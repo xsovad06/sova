@@ -2542,8 +2542,6 @@ async def project_agents(git_project: Path, fake_runtime: Any, fake_gh: Any, mon
 
     pool = agent_pool.ProjectAgents(project_dir=git_project.resolve())
     monkeypatch.setitem(agent_pool._projects, agent_pool._DEFAULT_SLUG, pool)
-    # Restored on teardown, so a later test on this worker does not resolve a deleted tmp project.
-    monkeypatch.setattr(agent_pool, "_default_project_dir", agent_pool._default_project_dir)
     agent_pool.set_project_dir(git_project)
     yield pool
     idle = await _wait_for_idle_database()
@@ -2556,7 +2554,8 @@ def restored_default_project() -> Iterator[None]:
     """Undo what ``create_app(project_dir=...)`` leaves process-wide: the agent pool's and the handoff store's
     default project dir (including the unset case) and the default pool's project dir.
 
-    For a test or fixture that builds its own app, so a later test does not resolve this one's project.
+    Every test runs inside one (``pytest_runtest_protocol``), so a later test does not resolve this one's project.
+    A fixture or helper needs its own only to undo the default before its test ends.
     """
     from sova.runs import handoff_store
     from sova.runs import pool as agent_pool
@@ -2576,6 +2575,14 @@ def restored_default_project() -> Iterator[None]:
         agent_pool._projects.update(saved_projects)
         for slug, pa in saved_projects.items():
             pa.project_dir = saved_dirs[slug]
+
+
+# A hook, not an autouse fixture: it must end after ``monkeypatch`` is undone, which can put back a default another
+# fixture set.
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_protocol() -> Iterator[None]:
+    with restored_default_project():
+        return (yield)
 
 
 INVARIANTS_DIR = Path(__file__).parent.parent / "invariants"
