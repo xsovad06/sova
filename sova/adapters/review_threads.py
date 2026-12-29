@@ -116,6 +116,11 @@ _PLATEX_BOOKKEEPING_RE = re.compile(r"<!--\s*dev-review-bot:review-approval:")
 _PLATEX_MARKER_RE = re.compile(r"<!--\s*dev-review-bot:")
 _PLATEX_FINDINGS_RE = re.compile(r"^#{2,4}\s*Findings\b.*$", re.MULTILINE)
 _PLATEX_CLOSED_STATUSES = ("rejected", "addressed")
+# SonarCloud's report comment: its gate line, and the linked counts a report of a passed gate states.
+_SONARCLOUD_LOGINS = frozenset({"sonarqubecloud", "sonarcloud"})
+_SONAR_GATE_PASSED_RE = re.compile(r"\*\*Quality Gate passed\*\*", re.IGNORECASE)
+_SONAR_NO_NEW_ISSUES_RE = re.compile(r"\[0 New issues\]\(", re.IGNORECASE)
+_SONAR_HOTSPOTS_RE = re.compile(r"\[[1-9]\d* Security Hotspots?\]\(", re.IGNORECASE)
 _HTML_TAG_RE = re.compile(r"<[^<>]{0,200}>")
 # A real HTML tag, by name: a CodeRabbit row keeps ``Map<String, Integer>``, ``Optional<int>`` and ``a<b && c>d``,
 # which a tag-shaped pattern would take for markup, and drops only a tag a review body is built from.
@@ -826,12 +831,21 @@ def _fullsend_items(body: str) -> list[tuple[str, str]]:
     return [(claim, fid if file and file in claim else "") for claim, (fid, file) in zip(claims, encoded, strict=True)]
 
 
+def _is_clean_sonar_report(login: str, body: str) -> bool:
+    """True for SonarCloud's report of a passed gate with no new issue or security hotspot, which asks for nothing."""
+    if _bare_login(login) not in _SONARCLOUD_LOGINS:
+        return False
+    passed = _SONAR_GATE_PASSED_RE.search(body) and _SONAR_NO_NEW_ISSUES_RE.search(body)
+    return bool(passed) and not _SONAR_HOTSPOTS_RE.search(body)
+
+
 def _comment_items(comment: dict, sova_login: str) -> list[tuple[str, str]]:
     """The (claim, provider finding id) pairs of a PR conversation comment; none for one that asks for no work.
 
-    SOVA's own comments, CodeRabbit's walkthroughs, a provider's status or bookkeeping comments, bot commands
-    and approval prose are no findings. Fullsend's report and Platex's question carry their own finding ids; any
-    other comment is read by the generic parser, so an unfamiliar reviewer stays visible for assessment.
+    SOVA's own comments, CodeRabbit's walkthroughs, a provider's status or bookkeeping comments, SonarCloud's clean
+    report (:func:`_is_clean_sonar_report`), bot commands and approval prose are no findings. Fullsend's report and
+    Platex's question carry their own finding ids; any other comment is read by the generic parser, so an unfamiliar
+    reviewer stays visible for assessment.
     """
     login = str((comment.get("user") or {}).get("login") or "")
     body = str(comment.get("body") or "")
@@ -842,6 +856,8 @@ def _comment_items(comment: dict, sova_login: str) -> list[tuple[str, str]]:
     if not sova_login and "<!-- sova-" in body:
         return []
     if _FULLSEND_STATUS_RE.search(body) or _PLATEX_BOOKKEEPING_RE.search(body) or _is_non_claim(body):
+        return []
+    if _is_clean_sonar_report(login, body):
         return []
     if _FULLSEND_REPORT_RE.search(body):
         return _fullsend_items(body)

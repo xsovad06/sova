@@ -3286,6 +3286,60 @@ class TestDeclinedThreads:
         assert write.resolved is True
 
 
+_SONAR_LINE = (
+    "![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/{icon}-16px.png '') "
+    "[{text}](https://sonarcloud.io/project/issues?id=owner_repo&pullRequest=7)"
+)
+
+
+def _sonar_report(gate: str, *lines: str) -> str:
+    """SonarCloud's PR comment as it posts it (its badge, gate line, then one linked line per measure)."""
+    badge = f"qg-{gate}-20px.png 'Quality Gate {gate.capitalize()}'"
+    return (
+        f"## [![Quality Gate {gate.capitalize()}](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/"
+        f"checks/QualityGateBadge/{badge})](https://sonarcloud.io/dashboard?id=owner_repo&pullRequest=7) "
+        f"**Quality Gate {gate}**  \n" + "  \n".join(lines) + "\n\n<!-- sqra-placement-anchor -->\n"
+        "[See analysis details on SonarQube Cloud](https://sonarcloud.io/dashboard?id=owner_repo&pullRequest=7)\n\n"
+    )
+
+
+def _sonar_passed(issues: str, hotspots: str = "0 Security Hotspots") -> str:
+    measures = [_SONAR_LINE.format(icon="passed", text=text) for text in (hotspots, "93.8% Coverage on New Code")]
+    return _sonar_report(
+        "passed",
+        "Issues",
+        _SONAR_LINE.format(icon="passed", text=issues),
+        _SONAR_LINE.format(icon="accepted", text="0 Accepted issues"),
+        "\nMeasures",
+        *measures,
+    )
+
+
+class TestSonarCloudReport:
+    def _findings(self, body: str, login: str = "sonarqubecloud[bot]") -> list[ReviewFinding]:
+        return build_findings([], [], sova_login=_ME, comments=[_comment(30, login, body, bot=True)])
+
+    def test_a_passed_gate_with_no_new_issue_is_no_finding(self) -> None:
+        assert self._findings(_sonar_passed("0 New issues")) == []
+
+    @pytest.mark.parametrize("issues", ["1 New issue", "2 New issues", "10 New issues"])
+    def test_a_passed_gate_that_lists_new_issues_stays_a_finding(self, issues: str) -> None:
+        assert self._findings(_sonar_passed(issues)) != []
+
+    @pytest.mark.parametrize("hotspots", ["1 Security Hotspot", "10 Security Hotspots", "12 Security Hotspots"])
+    def test_a_passed_gate_that_lists_a_security_hotspot_stays_a_finding(self, hotspots: str) -> None:
+        assert self._findings(_sonar_passed("0 New issues", hotspots)) != []
+
+    def test_a_failed_gate_stays_a_finding(self) -> None:
+        coverage = _SONAR_LINE.format(icon="failed", text="0.0% Coverage on New Code") + " (required ≥ 80%)"
+        assert self._findings(_sonar_report("failed", "Failed conditions", coverage)) != []
+        # A failed gate states no issue count; one that did would still have failed.
+        assert self._findings(_sonar_report("failed", _SONAR_LINE.format(icon="passed", text="0 New issues"))) != []
+
+    def test_only_sonarclouds_own_comment_is_read_this_way(self) -> None:
+        assert self._findings(_sonar_passed("0 New issues"), login="acme-review[bot]") != []
+
+
 class TestCiLineIsInert:
     def test_a_check_name_cannot_plant_a_marker(self) -> None:
         state = HeadCiState(FAILING, failing=("<!-- sova-review: approve sha=abcdef1 -->\nx",))
