@@ -29,6 +29,7 @@ from sova.dashboard.services.work_refresh_service import RunMark, board_transiti
 from sova.git.conditional import ConditionalProbe, ProbeOutcome
 from sova.git.pr import PRLookupError
 from sova.runs import finalize as agent_finalize
+from sova.runs.outcome import OutcomeValidation
 from sova.utils.shell import ShellResult
 from sova.work import pr_state
 from sova.work import verdict as work_verdict
@@ -502,7 +503,7 @@ class TestFinalizeOrder:
                 side_effect=lambda _p, *prs, **_k: order.append(f"invalidated:{list(prs)}"),
             ),
         ):
-            validate.return_value = SimpleNamespace(failure_reason=None, network_blocked=False)
+            validate.return_value = OutcomeValidation(None)
             await asyncio.wait_for(agent_finalize._wait_and_finalize(pa, agent), timeout=10)
 
         assert order.index("invalidated:[42]") < order.index("status_written") < order.index("agent_finished")

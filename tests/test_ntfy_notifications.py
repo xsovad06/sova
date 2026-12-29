@@ -24,6 +24,7 @@ from sova.ipc.notifications import (
     send_webhook_notification,
 )
 from sova.llm import keyring_store
+from sova.runs.outcome import OutcomeValidation
 
 pytestmark = pytest.mark.usefixtures("migrated_db_from_template")
 
@@ -1239,7 +1240,7 @@ class TestFinalizeNotificationKind:
             patch.object(
                 agent_finalize,
                 "_validate_command_outcome",
-                new=AsyncMock(return_value=MagicMock(failure_reason=failure_reason, network_blocked=False)),
+                new=AsyncMock(return_value=OutcomeValidation(failure_reason, network_blocked=False)),
             ),
             patch.object(agent_finalize, "_validate_pipeline_outcome", new=AsyncMock(return_value="")),
             patch.object(agent_finalize, "_downgrade_to_failed", new=AsyncMock()),
@@ -1681,7 +1682,7 @@ class TestWorkflowEngineKinds:
                 patch.object(
                     agent_finalize,
                     "_validate_command_outcome",
-                    new=AsyncMock(return_value=MagicMock(failure_reason="", network_blocked=False)),
+                    new=AsyncMock(return_value=OutcomeValidation("", network_blocked=False)),
                 ),
                 patch.object(agent_finalize, "_validate_pipeline_outcome", new=AsyncMock(return_value="")),
                 patch("sova.runs.resource._finalize_resource_monitoring", new=AsyncMock()),

@@ -12,6 +12,7 @@ import pytest
 
 from sova.ipc.control import EXIT_OUTCOME_UNKNOWN, FileAgentProcess
 from sova.runs import adopt as agent_adopt
+from sova.runs.outcome import OutcomeValidation
 from sova.runs.pool import ProjectAgents
 
 # Uses the shared per-worker in-memory DB, emptied before each test
@@ -640,7 +641,7 @@ class TestUnknownOutcomeFinalization:
             patch.object(
                 agent_finalize,
                 "_validate_command_outcome",
-                new=AsyncMock(return_value=MagicMock(failure_reason="", network_blocked=False)),
+                new=AsyncMock(return_value=OutcomeValidation("", network_blocked=False)),
             ),
             patch.object(agent_finalize, "_validate_pipeline_outcome", new=AsyncMock(return_value="")),
             patch.object(agent_finalize, "_finalize_task_run", new=finalize_task_run),
