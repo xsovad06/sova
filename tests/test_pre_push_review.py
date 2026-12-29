@@ -411,6 +411,13 @@ class TestReviewStep:
         prompts = [re.sub(r'id="[0-9a-f]+"', "", m.await_args.args[0]) for m in (step_model, role_model)]
         assert prompts[0] == prompts[1]
 
+    async def test_function_context_is_read_at_the_reviewed_commit(self, repo: Path) -> None:
+        ctx = _ctx(repo)
+        with patch("sova.core.review.run.function_context_diff", AsyncMock(return_value=None)) as read:
+            review = await _review(ctx, _model())
+
+        read.assert_awaited_once_with(repo, "main", review.reviewed_sha)
+
     async def test_no_findings_leave_nothing_to_address_or_post(self, repo: Path) -> None:
         ctx = _ctx(repo)
         review = await _review(ctx, _model())

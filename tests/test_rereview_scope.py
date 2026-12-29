@@ -435,7 +435,7 @@ class TestReviewerRereviewScope:
         assert await prompt_diff(ctx, gh_diff, "f" * 40) == gh_diff
         for other in (gh_diff.replace("func.py", "elsewhere.py"), gh_diff.replace("v30 = 31", "v30 = 32")):
             assert await prompt_diff(ctx, other, head) == other
-        with patch("sova.core.review.run._chunk_diff", side_effect=lambda d: [d] * (1 if d is gh_diff else 2)):
+        with patch("sova.core.review.run._chunk_diff", side_effect=lambda d, *_: [d] * (1 if d is gh_diff else 2)):
             assert await prompt_diff(ctx, gh_diff, head) is gh_diff
 
     @pytest.mark.asyncio
@@ -461,7 +461,6 @@ class TestReviewerRereviewScope:
         with (
             patch.object(ReviewerRole, "_is_rereview", AsyncMock(return_value=kind != "first")),
             patch.object(ReviewerRole, "_review_history", history),
-            patch("sova.roles.reviewer.prompt_diff", AsyncMock(return_value="wide diff")),
             patch.object(ReviewerRole, "_load_declined_findings", AsyncMock(return_value=[])),
             patch.object(ReviewerRole, "_load_addressed_findings", AsyncMock(return_value=[])),
             patch.object(ReviewerRole, "_resolve_task", AsyncMock(return_value=AsyncMock())),
@@ -480,7 +479,7 @@ class TestReviewerRereviewScope:
         _, posted, placed_from = post.await_args.args
         assert [f.severity for f in posted.findings] == [severity]
         assert placed_from == gh_diff
-        assert run_review.await_args.args[2] == (gh_diff if kind == "panel" else "wide diff")
+        assert (run_review.await_args.args[2], run_review.await_args.kwargs["head_sha"]) == (gh_diff, head)
         events = [
             c.kwargs["count"] for c in log.info.call_args_list if c.args[0] == "reviewer.unchanged_findings_lowered"
         ]

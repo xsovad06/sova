@@ -556,10 +556,10 @@ class TestRetroTopRulesCli:
         self.dated_catalog = AsyncMock()
         with (
             patch("sova.cli.commands.retro._project_dir", AsyncMock(return_value=tmp_path)),
-            patch("sova.cli.commands.retro.load_retro_rows", AsyncMock(side_effect=lambda _s: self.rows)),
-            patch("sova.cli.commands.retro.load_rule_bullets", self.bullets),
-            patch("sova.cli.commands.retro.load_rule_catalog", self.dated_catalog),
-            patch("sova.cli.commands.retro.get_session", AsyncMock(return_value=AsyncMock())),
+            patch("sova.knowledge.retro.load_retro_rows", AsyncMock(side_effect=lambda _s: self.rows)),
+            patch("sova.knowledge.retro.load_rule_bullets", self.bullets),
+            patch("sova.knowledge.retro.load_rule_catalog", self.dated_catalog),
+            patch("sova.knowledge.retro.get_session", AsyncMock(return_value=AsyncMock())),
         ):
             yield
 
@@ -592,7 +592,7 @@ class TestRetroTopRulesCli:
         [OSError("disk gone"), OperationalError("select", {}, Exception("refused"))],
     )
     def test_an_unreadable_database_exits_1_instead_of_printing_an_empty_list(self, error: Exception) -> None:
-        with patch("sova.cli.commands.retro.load_retro_rows", AsyncMock(side_effect=error)):
+        with patch("sova.knowledge.retro.load_retro_rows", AsyncMock(side_effect=error)):
             result = runner.invoke(retro_app, ["top-rules"])
 
         assert result.exit_code == 1

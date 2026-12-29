@@ -169,6 +169,12 @@ def _get_db_path_from_url(url: str) -> Path | None:
     return Path(path_str)
 
 
+def database_exists(project_dir: Path) -> bool:
+    """False for a SQLite file that is not there yet, which ``get_session()`` would create and migrate."""
+    db_path = _get_db_path_from_url(_get_database_url(project_dir, create_dirs=False))
+    return db_path is None or db_path.exists()
+
+
 _SQLITE_SIDECAR_SUFFIXES = ("-wal", "-shm")
 
 
