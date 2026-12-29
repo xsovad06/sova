@@ -584,6 +584,39 @@ class TestUpNext:
         assert [[entry["number"] for entry in chain["issues"]] for chain in result["chains"]] == [[1, 2]]
         assert result["people"] == ["Someone Else"], "the assignee choices ignore the Mine filter"
 
+    async def test_every_entry_carries_its_labels_without_the_priority_ones(self) -> None:
+        tasks = [
+            _task(1, labels=("agent:ready", "Priority: High", "team: infra")),
+            _task(2, labels=("agent:ready",), body="## Dependencies\n#1\n"),
+            _task(3, labels=()),
+        ]
+        items = [_item(1, "pr_awaiting_review", mode="autonomous", pr_number=20)]
+        with _sources(items=items, tasks=tasks, hidden=[3, 77]):
+            result = await board.build_board(PROJECT)
+            [found] = (await board.search_issues(PROJECT, "1"))["results"]
+
+        assert _entry(result, 1)["labels"] == found["labels"] == ["agent:ready", "team: infra"]
+        assert {e["number"]: e["labels"] for e in result["hidden"]} == {3: [], 77: None}, (
+            "an issue the graph lacks has unknown labels, not none"
+        )
+        assert [e["labels"] for e in result["chains"][0]["issues"]] == [["agent:ready", "team: infra"], ["agent:ready"]]
+
+    async def test_the_label_choices_are_the_owned_ones_and_those_in_use(self) -> None:
+        with _sources(tasks=[_task(1, labels=("Agent:Ready", "team: infra", "priority: high"))]):
+            choices = (await board.build_board(PROJECT))["label_choices"]
+
+        assert {"team: infra", "agent:human-only", "area: dashboard"} <= set(choices)
+        assert [c for c in choices if c.casefold() == "agent:ready"] == ["Agent:Ready"], "spelled as the issue has it"
+        assert not [c for c in choices if c.startswith("priority")], "the priority field has its own picker"
+        assert choices == sorted(choices, key=str.casefold)
+
+    async def test_a_jira_project_is_offered_no_label_with_a_space(self) -> None:
+        with _sources(tasks=[_task(1, labels=("backend",), jira_key="PROJ-1")]):
+            choices = (await board.build_board(PROJECT))["label_choices"]
+
+        assert {"backend", "agent:human-only"} <= set(choices)
+        assert not [c for c in choices if " " in c]
+
     def _pool(self, count: int) -> tuple[list[dict], list[Task]]:
         return [_item(n) for n in range(1, count + 1)], [_task(n) for n in range(1, count + 1)]
 
@@ -1631,6 +1664,30 @@ class TestInteractiveCards:
             assert (entry["start"], entry["actions"]) == (None, []), state
             assert not details.get("retry_allowed"), state
             assert not details.get("approve_allowed"), state
+
+    def test_a_merged_issue_keeps_the_actions_of_the_autonomous_lane(self) -> None:
+        offered = [
+            board._item_entry({**_action_item(1, "merged", lane, pr_number=20), "lane": lane}, board.WorkStage.DONE)[
+                "actions"
+            ]
+            for lane in ("autonomous", "interactive")
+        ]
+
+        assert offered[0] == offered[1]
+
+    @pytest.mark.parametrize("handler", ["start_agent", "run_command", "trigger_rebase", "resume", "approve_spec"])
+    def test_without_a_pr_no_handler_survives(self, handler: str) -> None:
+        action = {"handler": handler, "handler_args": {}}
+        entry = {"lane": "interactive", "pr": None, "start": action, "actions": [action]}
+
+        board._withhold_launches(entry, "autonomous")
+
+        assert (entry["start"], entry["actions"]) == (None, [])
+
+    def test_a_chain_issue_the_graph_lacks_has_unknown_assignees(self) -> None:
+        entry = board._chain_issue(9, {9}, DependencyGraph([]), {})
+
+        assert (entry["assignees"], entry["labels"]) == (None, None)
 
     @pytest.mark.parametrize("state", [TaskState.BACKLOG, TaskState.TRIAGED, TaskState.IN_PROGRESS])
     async def test_an_issue_off_the_work_items_offers_no_action(self, state: TaskState) -> None:

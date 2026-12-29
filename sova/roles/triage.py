@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 from sqlalchemy.exc import SQLAlchemyError
 
 from sova.adapters.base import Task, TaskAdapter, TaskState
-from sova.config.models import TriageConfig
+from sova.config.models import EXCLUSIVE_LABELS_BY_KEY, TriageConfig
 from sova.core.context import ExecutionContext
 from sova.core.schema_validation import ValidationError, validate_step_output
 from sova.core.schemas import get_triage_schema
@@ -322,18 +322,16 @@ class TriageRole(AgentRole):
     output_state = TaskState.TRIAGED
 
     _DEFAULT_LABELS: dict[str, str] = {
-        "ready": "agent:ready",
+        **EXCLUSIVE_LABELS_BY_KEY,
         "needs_spec": "agent:needs-spec",
         "needs_research": "agent:needs-research",
-        "human_only": "agent:human-only",
-        "interactive": "agent:interactive-recommended",
     }
     SUITABILITY_LABELS = _DEFAULT_LABELS
 
     # ready/interactive/human_only are mutually exclusive outcomes of the same
     # pickability question; needs_spec/needs_research are not part of this set
     # and are left untouched when one of these three is applied.
-    _EXCLUSIVE_SUITABILITY_KEYS: tuple[str, ...] = ("ready", "interactive", "human_only")
+    _EXCLUSIVE_SUITABILITY_KEYS: tuple[str, ...] = tuple(EXCLUSIVE_LABELS_BY_KEY)
 
     # Conservatism ranking among the exclusive keys above, least to most
     # blocking. Used to decide which stale labels an opted-out outcome may

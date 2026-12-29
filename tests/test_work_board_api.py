@@ -1,4 +1,5 @@
-"""Work board routes: GET /api/work/board, the hide and unhide routes, PUT /api/issues/{n}/priority and /assignee."""
+"""Work board routes: GET /api/work/board, the hide and unhide routes, PUT /api/issues/{n}/priority, /assignee and
+/labels."""
 
 from __future__ import annotations
 
@@ -10,7 +11,14 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.exc import OperationalError
 
-from sova.adapters.base import AdapterError, AssigneeUnavailableError, PriorityUnavailableError, Task, TaskState
+from sova.adapters.base import (
+    AdapterError,
+    AssigneeUnavailableError,
+    LabelUnavailableError,
+    PriorityUnavailableError,
+    Task,
+    TaskState,
+)
 from sova.adapters.priority import Priority
 from sova.dashboard.services import work_board_service, work_item_service
 from sova.dashboard.services.work_item_service import GraphConfigError
@@ -193,6 +201,7 @@ class TestMutatingRoutesRequireCsrf:
             ("DELETE", "/api/work/hidden/5", None),
             ("PUT", "/api/issues/5/priority", {"priority": "high"}),
             ("PUT", "/api/issues/5/assignee", {"assignee": "octo"}),
+            ("PUT", "/api/issues/5/labels", {"label": "agent:ready", "present": True}),
         ],
     )
     async def test_a_request_without_the_csrf_pair_is_rejected(
@@ -205,13 +214,14 @@ class TestMutatingRoutesRequireCsrf:
 
 
 class _FakeTracker:
-    """An adapter whose priority labels and assignees live in dicts, standing in for the tracker."""
+    """An adapter whose priority labels, assignees and labels live in dicts, standing in for the tracker."""
 
     repo = "owner/repo"
 
     def __init__(self, priorities: dict[int, Priority]) -> None:
         self.priorities = priorities
         self.assignees: dict[int, str] = {}
+        self.labels: dict[int, list[str]] = {n: ["agent:ready"] for n in priorities}
         self.fail: Exception | None = None
         self.closed = 0
         self.close_fail: Exception | None = None
@@ -231,13 +241,18 @@ class _FakeTracker:
             raise self.fail
         self.assignees[int(task_id)] = name
 
+    async def change_labels(self, task_id: str, *, add: list[str], remove: list[str]) -> None:
+        if self.fail is not None:
+            raise self.fail
+        self.labels[int(task_id)] = [name for name in self.labels[int(task_id)] if name not in remove] + add
+
     async def list_tasks(self, _filters: object = None) -> list[Task]:
         return [
             Task(
                 id=str(n),
                 title=f"Issue {n}",
                 state=TaskState.RESEARCHED,
-                labels=["agent:ready", p.github_label],
+                labels=[*self.labels[n], p.github_label],
                 priority=p,
                 assignees=[name] if (name := self.assignees.get(n)) else [],
             )
@@ -256,21 +271,28 @@ def tracker() -> Iterator[_FakeTracker]:
         yield tracker
 
 
+@pytest.fixture
+def empty_board_sources() -> Iterator[None]:
+    """Every board source but the tracker's graph answers empty."""
+    with (
+        patch.object(work_board_service, "get_work_items", AsyncMock(return_value={"items": []})),
+        patch.object(work_board_service, "board_exclusions", AsyncMock(return_value=(set(), set(), {}))),
+        patch.object(work_board_service, "load_task_queue", AsyncMock(return_value=[])),
+        patch.object(work_board_service, "load_hidden_issues", AsyncMock(return_value=[])),
+        patch.object(work_board_service, "_active_runs", AsyncMock(return_value={})),
+        patch.object(work_board_service, "_done_today", AsyncMock(return_value=[])),
+    ):
+        yield
+
+
 class TestAssigneeRoute:
+    @pytest.mark.usefixtures("empty_board_sources")
     async def test_the_next_board_shows_the_new_assignee_and_lists_them(
         self, client: AsyncClient, tracker: _FakeTracker
     ) -> None:
-        with (
-            patch.object(work_board_service, "get_work_items", AsyncMock(return_value={"items": []})),
-            patch.object(work_board_service, "board_exclusions", AsyncMock(return_value=(set(), set(), {}))),
-            patch.object(work_board_service, "load_task_queue", AsyncMock(return_value=[])),
-            patch.object(work_board_service, "load_hidden_issues", AsyncMock(return_value=[])),
-            patch.object(work_board_service, "_active_runs", AsyncMock(return_value={})),
-            patch.object(work_board_service, "_done_today", AsyncMock(return_value=[])),
-        ):
-            before = (await client.get("/api/work/board")).json()
-            resp = await client.put("/api/issues/1/assignee", json={"assignee": " octo "})
-            after = (await client.get("/api/work/board")).json()
+        before = (await client.get("/api/work/board")).json()
+        resp = await client.put("/api/issues/1/assignee", json={"assignee": " octo "})
+        after = (await client.get("/api/work/board")).json()
 
         assert before["people"] == []
         assert (resp.status_code, resp.json()) == (200, {"issue": 1, "assignee": "octo"})
@@ -308,6 +330,83 @@ class TestAssigneeRoute:
         tracker.fail = fail
 
         resp = await client.put("/api/issues/1/assignee", json={"assignee": "octo"})
+
+        assert (resp.status_code, resp.json()) == (status, {"detail": detail})
+
+
+class TestLabelRoute:
+    @pytest.mark.usefixtures("empty_board_sources")
+    async def test_the_next_board_shows_the_label_and_offers_it_as_a_choice(
+        self, client: AsyncClient, tracker: _FakeTracker
+    ) -> None:
+        before = (await client.get("/api/work/board")).json()
+        resp = await client.put("/api/issues/1/labels", json={"label": " team: infra ", "present": True})
+        after = (await client.get("/api/work/board")).json()
+
+        assert "team: infra" not in before["label_choices"]
+        assert (resp.status_code, resp.json()) == (200, {"issue": 1, "added": ["team: infra"], "removed": []})
+        assert {e["number"]: e["labels"] for e in after["up_next"]} == {
+            1: ["agent:ready", "team: infra"],
+            2: ["agent:ready"],
+        }
+        assert "team: infra" in after["label_choices"]
+        assert tracker.closed == 1
+
+    async def test_removing_a_label_leaves_the_others(self, client: AsyncClient, tracker: _FakeTracker) -> None:
+        tracker.labels[1] = ["agent:interactive-recommended", "area: core"]
+
+        resp = await client.put(
+            "/api/issues/1/labels", json={"label": "agent:interactive-recommended", "present": False}
+        )
+
+        assert resp.json() == {"issue": 1, "added": [], "removed": ["agent:interactive-recommended"]}
+        assert tracker.labels[1] == ["area: core"]
+
+    async def test_a_suitability_label_replaces_the_other_two(self, client: AsyncClient, tracker: _FakeTracker) -> None:
+        resp = await client.put(
+            "/api/issues/1/labels", json={"label": "agent:interactive-recommended", "present": True}
+        )
+
+        assert resp.json()["removed"] == ["agent:ready", "agent:human-only"]
+        assert tracker.labels[1] == ["agent:interactive-recommended"]
+
+    async def test_a_priority_label_is_rejected(self, client: AsyncClient, tracker: _FakeTracker) -> None:
+        resp = await client.put("/api/issues/1/labels", json={"label": "priority: high", "present": True})
+
+        assert resp.status_code == 400
+        assert tracker.labels[1] == ["agent:ready"]
+
+    async def test_a_failed_change_still_refreshes_the_boards(
+        self, client: AsyncClient, tracker: _FakeTracker, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        refreshed: list[object] = []
+        monkeypatch.setattr("sova.dashboard.services.work_board_service.refresh_board_snapshots", refreshed.append)
+        tracker.fail = RuntimeError("half done")
+
+        resp = await client.put("/api/issues/1/labels", json={"label": "area: core", "present": True})
+
+        assert (resp.status_code, len(refreshed)) == (502, 1)
+
+    async def test_a_blank_label_is_rejected(self, client: AsyncClient, tracker: _FakeTracker) -> None:
+        resp = await client.put("/api/issues/1/labels", json={"label": "  ", "present": True})
+
+        assert resp.status_code == 422
+        assert tracker.labels[1] == ["agent:ready"]
+
+    @pytest.mark.parametrize(
+        ("fail", "status", "detail"),
+        [
+            pytest.param(LabelUnavailableError("no such label"), 400, "no such label", id="refused"),
+            pytest.param(RuntimeError("gh exploded"), 502, "Failed to update the issue labels", id="tracker"),
+            pytest.param(AdapterError("down"), 502, "Failed to update the issue labels", id="adapter"),
+        ],
+    )
+    async def test_a_failure_says_what_happened_without_the_trackers_own_text(
+        self, client: AsyncClient, tracker: _FakeTracker, fail: Exception, status: int, detail: str
+    ) -> None:
+        tracker.fail = fail
+
+        resp = await client.put("/api/issues/1/labels", json={"label": "area: core", "present": True})
 
         assert (resp.status_code, resp.json()) == (status, {"detail": detail})
 

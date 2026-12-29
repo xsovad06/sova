@@ -1843,6 +1843,7 @@ if (scenario === 'start-no-slot') {
     routes['GET /api/work/board'] = [200, {
       columns: [{ stage: 'next', label: 'Next', color: 'gray', entries: 'up_next', column: 'next' }],
       github_user: 'octo-me', jira_display_name: 'Damian Sova', people: ['octo-other', 'Octo-Me'],
+      label_choices: ['agent:ready', 'agent:human-only', 'agent:interactive-recommended'],
       up_next: entries, chains: [{ issues: [{ number: 4, title: 'Unknown assignee' }] }], hidden: [],
     }];
   };
@@ -1890,6 +1891,8 @@ if (scenario === 'start-no-slot') {
   out.refused = shown();
   await board.loadBoard();
   out.refusedAfterReload = shown();
+  show(1);
+  out.refusedAfterReopen = shown();
   routes['PUT /api/issues/1/assignee'] = [200, { issue: 1, assignee: '' }];
   serve([entry(1, { assignees: [] })]);
   await pick('Unassigned');
@@ -1916,6 +1919,55 @@ if (scenario === 'start-no-slot') {
   out.prioritySent = requests.filter((r) => r.key.startsWith('PUT')).map((r) => [r.key, r.body]).at(-1);
   show(4);
   out.unknownHasPicker = !!picker();
+  out.unknownLabelsHavePicker = !!doc.getElementById('work-drawer-labels');
+
+  // The label field: the same picker holding several values.
+  let labels = () => doc.getElementById('work-drawer-labels');
+  const labelButton = () => labels().querySelector('.sova-option-picker-btn');
+  const labelOptions = () => labels().querySelectorAll('[role="option"]');
+  const labelState = () => ({
+    chips: labels().querySelectorAll('.rounded-full').map((c) => c.textContent),
+    button: labelButton().querySelector('.truncate').textContent,
+    name: labelButton().getAttribute('aria-label'),
+    error: labels().querySelector('[role="alert"]').textContent,
+  });
+  const toggle = async (text) => {
+    clickOn(labelButton());
+    clickOn(labelOptions().find((o) => o.getAttribute('data-value') === text));
+    const saving = labelButton().querySelector('.truncate').textContent;
+    for (let i = 0; i < 5; i++) await tick();
+    return saving;
+  };
+  const lastPut = () => requests.filter((r) => r.key.startsWith('PUT')).map((r) => [r.key, r.body]).at(-1);
+  const talk = 'agent:interactive-recommended';
+  serve([entry(5, { labels: [talk, 'own'] }), entry(6, { labels: [] })]);
+  await board.loadBoard();
+  show(5);
+  out.labels = labelState();
+  clickOn(labelButton());
+  out.labelMenu = labelOptions().map((o) => [o.getAttribute('data-value'), o.getAttribute('aria-selected')]);
+  out.labelMenuTakesSeveral = labels().querySelector('[role="listbox"]').getAttribute('aria-multiselectable');
+  clickOn(labelButton());
+  routes['PUT /api/issues/5/labels'] = [200, { issue: 5, added: [], removed: [talk] }];
+  serve([entry(5, { labels: ['own'] }), entry(6, { labels: [] })]);
+  await toggle(talk);
+  out.labelsAfterReload = { sent: lastPut(), ...labelState() };
+  show(6);
+  out.noLabels = labelState();
+  // A picker of its own, with no board to redraw it: what it shows after a save is what the save answered.
+  const pickers = await work('issue-pickers');
+  const alone = pickers.createLabelPicker([talk, 'own'], ['agent:ready'], { issue: 5 });
+  doc.body.appendChild(alone);
+  labels = () => alone;
+  routes['PUT /api/issues/5/labels'] = [200, { issue: 5, added: ['agent:ready'], removed: [talk, 'agent:human-only'] }];
+  out.labelSaving = await toggle('agent:ready');
+  out.labelAdded = { sent: lastPut(), ...labelState() };
+  routes['PUT /api/issues/5/labels'] = [200, { issue: 5, added: [], removed: ['agent:ready'] }];
+  await toggle('agent:ready');
+  out.labelRemoved = { sent: lastPut(), ...labelState() };
+  routes['PUT /api/issues/5/labels'] = [400, { detail: "owner/repo has no label 'agent:ready'" }];
+  await toggle('agent:ready');
+  out.labelRefused = labelState();
 } else if (scenario === 'drawer-entry') {
   const drawer = await work('drawer');
   const board = { entry: { number: 1, start: 'board' }, stage: 'next' };
@@ -3082,6 +3134,12 @@ class TestDecisionCards:
             [":", [copy]],
         ]
 
+    def test_a_card_with_a_pr_does_not_ask_for_a_prompt(self, tmp_path: Path) -> None:
+        out = _run_node(tmp_path, "decision-cards")
+
+        assert "No prompt is prepared" in out["noPrompt"]
+        assert out["noPromptWithPr"] == "", "the conversation is over once it has opened a PR"
+
     def test_several_questions_are_numbered_like_their_buttons(self, tmp_path: Path) -> None:
         out = _run_node(tmp_path, "decision-cards")
 
@@ -3217,12 +3275,6 @@ def _css_declarations(css: str, selector: str) -> dict[str, str]:
     body = re.sub(r"/\*.*?\*/", "", match.group(1), flags=re.DOTALL)
     pairs = (part.split(":", 1) for part in body.split(";") if ":" in part)
     return {name.strip(): value.strip() for name, value in pairs}
-
-    def test_a_card_with_a_pr_does_not_ask_for_a_prompt(self, tmp_path: Path) -> None:
-        out = _run_node(tmp_path, "decision-cards")
-
-        assert "No prompt is prepared" in out["noPrompt"]
-        assert out["noPromptWithPr"] == "", "the conversation is over once it has opened a PR"
 
 
 class TestDrawerOverlaysTheBoard:
@@ -3395,6 +3447,9 @@ class TestDrawerAssignee:
             assert state["text"] == "Octo-Me"
             assert state["error"] == "GitHub did not assign #1"
 
+    def test_reopening_the_drawer_forgets_an_earlier_refusal(self, assignee_out: dict) -> None:
+        assert assignee_out["refusedAfterReopen"]["error"] == ""
+
     def test_unassigned_clears_the_assignee(self, assignee_out: dict) -> None:
         assert assignee_out["clearedBody"] == {"assignee": ""}
         assert assignee_out["cleared"] == {"text": "Unassigned", "avatars": [], "error": ""}
@@ -3413,6 +3468,55 @@ class TestDrawerAssignee:
 
     def test_an_issue_with_no_known_assignee_shows_no_picker(self, assignee_out: dict) -> None:
         assert assignee_out["unknownHasPicker"] is False, "unknown must not read as unassigned"
+
+
+class TestDrawerLabels:
+    def test_the_labels_stand_beside_an_edit_button(self, assignee_out: dict) -> None:
+        assert assignee_out["labels"] == {
+            "chips": ["agent:interactive-recommended", "own"],
+            "button": "Edit",
+            "name": "Labels of #5: agent:interactive-recommended, own",
+            "error": "",
+        }
+        assert assignee_out["noLabels"]["chips"] == []
+        assert assignee_out["noLabels"]["name"] == "Labels of #6: No labels"
+
+    def test_the_menu_checks_the_current_labels_and_keeps_one_the_project_does_not_list(
+        self, assignee_out: dict
+    ) -> None:
+        assert assignee_out["labelMenu"] == [
+            ["agent:human-only", "false"],
+            ["agent:interactive-recommended", "true"],
+            ["agent:ready", "false"],
+            ["own", "true"],
+        ]
+        assert assignee_out["labelMenuTakesSeveral"] == "true"
+
+    def test_the_drawer_shows_the_change_without_a_reload(self, assignee_out: dict) -> None:
+        after = assignee_out["labelsAfterReload"]
+
+        assert after["sent"][1] == {"label": "agent:interactive-recommended", "present": False}
+        assert after["chips"] == ["own"]
+
+    def test_choosing_a_label_adds_it_and_drops_what_it_replaces(self, assignee_out: dict) -> None:
+        added = assignee_out["labelAdded"]
+
+        assert assignee_out["labelSaving"] == "Saving..."
+        assert added["sent"] == ["PUT /api/issues/5/labels", {"label": "agent:ready", "present": True}]
+        assert added["chips"] == ["agent:ready", "own"]
+
+    def test_choosing_a_current_label_removes_it(self, assignee_out: dict) -> None:
+        removed = assignee_out["labelRemoved"]
+
+        assert removed["sent"] == ["PUT /api/issues/5/labels", {"label": "agent:ready", "present": False}]
+        assert removed["chips"] == ["own"]
+
+    def test_a_refused_change_keeps_the_labels_and_gives_the_reason(self, assignee_out: dict) -> None:
+        assert assignee_out["labelRefused"]["chips"] == ["own"]
+        assert assignee_out["labelRefused"]["error"] == "owner/repo has no label 'agent:ready'"
+
+    def test_an_issue_with_unknown_labels_shows_no_picker(self, assignee_out: dict) -> None:
+        assert assignee_out["unknownLabelsHavePicker"] is False, "unknown must not read as no labels"
 
 
 class TestSearchIndexesTheBoardOnce:

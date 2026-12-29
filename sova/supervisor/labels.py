@@ -12,6 +12,8 @@ or the already-parsed `task.priority`.
 
 from __future__ import annotations
 
+from sova.config.models import EXCLUSIVE_LABELS_BY_KEY
+
 
 def is_epic(labels: list[str]) -> bool:
     """Return True if labels include 'type: epic' (case-insensitive).
@@ -53,6 +55,16 @@ def is_on_hold(labels: list[str]) -> bool:
 def is_ready(labels: list[str]) -> bool:
     """Return True if labels include 'agent:ready' (case-insensitive)."""
     return any(label.lower().strip() == "agent:ready" for label in labels)
+
+
+# Three answers to one question, who works on the issue, so an issue carries at most one of them.
+EXCLUSIVE_LABELS: tuple[str, ...] = tuple(EXCLUSIVE_LABELS_BY_KEY.values())
+
+
+def labels_replaced_by(label: str) -> list[str]:
+    """The labels an issue must lose when *label* is added to it: the other two exclusive ones, or none."""
+    name = label.lower().strip()
+    return [other for other in EXCLUSIVE_LABELS if other != name] if name in EXCLUSIVE_LABELS else []
 
 
 # Any of these pipeline-state labels mean the issue has moved past the point

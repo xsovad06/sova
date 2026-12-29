@@ -1,7 +1,7 @@
 import { createOptionPicker } from '../../components/option-picker.js';
 
-// The two things the issue drawer changes on the tracker: the issue's priority and its assignee, each a shared option
-// picker with this issue's choices. `opts` is what both pass on to it: { issue, error, iconHtml, onSaved, onFailed,
+// What the issue drawer changes on the tracker: the issue's priority, its assignee and its labels, each a shared option
+// picker with this issue's choices. `opts` is what all three pass on to it: { issue, error, iconHtml, onSaved, onFailed,
 // onIdle }.
 
 function _picker(field, label, opts, choices) {
@@ -94,5 +94,18 @@ export function createAssigneePicker(assignees, who, opts) {
         picture: function() { return _avatars(choice.names, who.isLogin, opts.iconHtml); },
       };
     }),
+  });
+}
+
+// `choices` are the labels the project offers; one the issue carries is offered whether or not it is among them.
+export function createLabelPicker(labels, choices, opts) {
+  var offered = labels.concat(choices).filter(function(name, i, all) { return all.indexOf(name) === i; });
+  offered.sort(function(a, b) { return a.localeCompare(b); });
+  return _picker('labels', 'Labels', opts, {
+    field: 'label',
+    value: labels,
+    emptyText: 'No labels',
+    buttonText: 'Edit',
+    options: offered.map(function(name) { return { value: name, text: name }; }),
   });
 }

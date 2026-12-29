@@ -4,13 +4,13 @@ import {
   actionSignature, blockerNote, cardParts, ciHtml, decisionsHtml, entryKey, getBoard, holdBoardScroll, iconHtml, lastRunHtml, loadBoard, onBoard, onBoardRendered, prFlags, prPill,
   queuePosition, sizeHtml, statePill, threadsHtml, waitingHtml,
 } from './board.js';
-import { createAssigneePicker, createPriorityPicker } from './issue-pickers.js';
+import { createAssigneePicker, createLabelPicker, createPriorityPicker } from './issue-pickers.js';
 import { clearSelection, downstreamOf, getSelected, onSelectionChange, selectionKey } from './selection.js';
 
 // The issue drawer (the ticket detail): why an issue is where it is, what it waits for, what it unblocks, its PR and
 // last run, its buttons (the same as on its card, then the work item's other actions from the server) and the
-// priority and assignee pickers. It is a shared side panel (components/side-panel.js), open while a card or chain node
-// is selected. It closes with Escape, its close button, a click outside it (a card, the search and the log viewer are
+// priority, assignee and label pickers. It is a shared side panel (components/side-panel.js), open while a card or
+// chain node is selected. It closes with Escape, its close button, a click outside it (a card, the search and the log viewer are
 // not outside it), a second click on the selected card, or the activity feed opening, and each of these also clears
 // the highlight.
 
@@ -59,9 +59,9 @@ async function _refreshOffBoard() {
 
 export function showOffBoard(entry) { _offBoard = entry || null; }
 
-// An issue the board does not show is drawn from the search's entry, which a board reload never refreshes, so a
-// saved priority or assignee is written into it. Returns that entry, or null when the saved issue is not the searched
-// one.
+// An issue the board does not show is drawn from the search's entry, so a saved priority, assignee or label change is
+// written into it at once; the board reload that follows re-reads the fields derived from it. Returns that entry, or
+// null when the saved issue is not the searched one.
 export function applySaved(number, saved) {
   return _offBoard && _offBoard.number === number ? Object.assign(_offBoard, saved) : null;
 }
@@ -284,9 +284,10 @@ function _render() {
       (question ? _section('Open question', question) : '') +
       (prOnly ? '' : '<div class="grid grid-cols-2 gap-4">' +
           _section('Priority', '<div id="work-drawer-priority"></div>') +
-          // No list means the board does not know the assignees, which must not read as nobody.
+          // No list means the board does not know the assignees (or the labels), which must not read as none.
           (entry.assignees ? _section('Assignee', '<div id="work-drawer-assignee"></div>') : '') +
         '</div>' +
+        (entry.labels ? _section('Labels', '<div id="work-drawer-labels"></div>') : '') +
         _section('Waits for',
           waits.map(function(n) { return _depRow(board, index, n); }).concat(external.map(function(ref) {
             return '<p class="text-sm text-gray-300 px-1.5 py-1 break-words">' + escapeHtml(ref) + '</p>';
@@ -323,9 +324,15 @@ function _render() {
       isLogin: isLogin,
     }, _pickerOpts(number, 'assignee', function(saved) { return { assignees: saved ? [saved] : [] }; })));
   }
+  var labelsHost = document.getElementById('work-drawer-labels');
+  if (labelsHost) {
+    labelsHost.appendChild(createLabelPicker(entry.labels, board.label_choices || [], _pickerOpts(number, 'labels', function(saved) {
+      return { labels: saved };
+    })));
+  }
 }
 
-// What both pickers do around a save; asSaved(value) is the entry's fields a saved value changes.
+// What the pickers do around a save; asSaved(value) is the entry's fields a saved value changes.
 function _pickerOpts(number, field, asSaved) {
   var failed = _saveErrors[field];
   return {
@@ -460,6 +467,8 @@ export function init() {
       onClose: function(reason) { if (reason !== 'deselected') clearSelection(); },
     });
   }
+  // A failed save's message belongs to the drawer as it was open then, not to a later visit.
+  onSelectionChange(function() { _saveErrors = {}; });
   onSelectionChange(_render);
   onSelectionChange(_revealIfNew);
   onBoardRendered(function() {

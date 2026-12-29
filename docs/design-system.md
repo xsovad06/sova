@@ -155,7 +155,7 @@ In a template, declare a placeholder and let `mountSettingControls(root, overrid
 
 ### Option Picker
 
-A choice that needs a picture beside its name (a priority's icon, a person's avatar) uses `createOptionPicker(opts)` from `static/js/components/option-picker.js`, since a native select cannot show one. It saves the choice with a PUT, shows the API's own message when that fails, and carries `data-open` or `data-saving` while a page redraw must wait. The Work drawer's priority and assignee are both built on it (`pages/work/issue-pickers.js`). A person's picture is a `.sova-avatar`: the GitHub avatar (`githubAvatarUrl(login)`, `core/links.js`) over the name's first letter.
+A choice that needs a picture beside its name (a priority's icon, a person's avatar) uses `createOptionPicker(opts)` from `static/js/components/option-picker.js`, since a native select cannot show one. It saves the choice with a PUT, shows the API's own message when that fails, and carries `data-open` or `data-saving` while a page redraw must wait. The Work drawer's priority, assignee and labels are all built on it (`pages/work/issue-pickers.js`). An array as the value makes it the variant for several (labels): the current ones stand as pills before an Edit button, each is checked in the menu, and choosing one adds or removes it. A person's picture is a `.sova-avatar`: the GitHub avatar (`githubAvatarUrl(login)`, `core/links.js`) over the name's first letter.
 
 ### Settings Page Rows
 
