@@ -515,6 +515,66 @@ class TestReviewRequestLoop:
             await asyncio.gather(task, return_exceptions=True)
         assert request_loop_alive(tmp_path) is False
 
+    async def test_a_pass_that_never_yields_still_finds_the_heartbeat(self, tmp_path: Path) -> None:
+        loop = ReviewRequestLoop(tmp_path)
+        alive: list[bool] = []
+
+        async def _pass() -> bool:
+            alive.append(request_loop_alive(tmp_path))
+            return True
+
+        with patch.object(loop, "_cycle", _pass):
+            task = asyncio.create_task(loop.run())
+            await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        assert alive == [True]
+
+    async def test_a_slow_pass_renews_the_heartbeat(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(review_requests, "LOOP_INTERVAL_SECONDS", 0.01)
+        loop = ReviewRequestLoop(tmp_path)
+        renewed = asyncio.Event()
+
+        async def _pass() -> bool:
+            os.utime(heartbeat_path(tmp_path), (0, 0))
+            assert request_loop_alive(tmp_path) is False
+            while not request_loop_alive(tmp_path):
+                await asyncio.sleep(0.01)
+            renewed.set()
+            return True
+
+        with patch.object(loop, "_cycle", _pass):
+            task = asyncio.create_task(loop.run())
+            try:
+                await asyncio.wait_for(renewed.wait(), timeout=5)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def test_repeated_failures_take_the_heartbeat_away_until_a_pass_succeeds(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(review_requests, "LOOP_INTERVAL_SECONDS", 0)
+        loop = ReviewRequestLoop(tmp_path)
+        failing = review_requests._MAX_FAILED_CYCLES
+        alive: list[bool] = []
+        done = asyncio.Event()
+
+        async def _pass() -> bool:
+            alive.append(request_loop_alive(tmp_path))
+            if len(alive) == failing + 2:
+                done.set()
+            return len(alive) > failing
+
+        with patch.object(loop, "_cycle", _pass):
+            task = asyncio.create_task(loop.run())
+            try:
+                await asyncio.wait_for(done.wait(), timeout=5)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        assert alive[: failing + 2] == [True] * failing + [False, True]
+
     async def test_one_failing_cycle_does_not_end_the_loop(self, tmp_path: Path) -> None:
         loop = ReviewRequestLoop(tmp_path)
         second = asyncio.Event()
