@@ -18,6 +18,7 @@ SCRIPTS = sorted([*REPO_ROOT.glob("invariants/*.sh"), *REPO_ROOT.glob(".github/s
 # The invariants that diff against origin/<base> (silent-revert-guard and cdn-integrity have their own handling).
 DIFF_INVARIANTS = (
     "commit-format",
+    "function-complexity",
     "no-ai-coauthor",
     "no-double-dash",
     "no-emojis",

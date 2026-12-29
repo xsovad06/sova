@@ -2,7 +2,8 @@
 
 `invariants/no-double-dash.sh --all` and `invariants/file-encoding.sh --all` used to run
 inside the suite (issue #1191 moved them: 33 s of a local run for the double-dash scan alone);
-`invariants/logger-name.sh --all` joined them in #1387.
+`invariants/logger-name.sh --all` joined them in #1387, the warning-only
+`invariants/function-complexity.sh --all` in #1386.
 Nothing else would notice if a later edit dropped them from both places, so this pins them.
 """
 
@@ -16,6 +17,7 @@ SCANS = (
     "bash invariants/no-double-dash.sh --all .",
     "bash invariants/file-encoding.sh --all .",
     "bash invariants/logger-name.sh --all .",
+    "bash invariants/function-complexity.sh --all .",
 )
 
 

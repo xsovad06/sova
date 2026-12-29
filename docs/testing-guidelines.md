@@ -386,7 +386,7 @@ Each invariant script must:
 2. Handle `--help` gracefully (`make test-bash` exits 1 when one does not, and `tests/test_bash_scripts.py` runs it for every script)
 3. Exit 1 when a diff against `origin/<base>` cannot be read, never pass unchecked (#1679; `tests/test_bash_scripts.py`)
 
-A script's own logic is tested in pytest against throwaway repositories; a scan of this repository's whole tree is not. `invariants/no-double-dash.sh --all`, `invariants/file-encoding.sh --all` and `invariants/logger-name.sh --all` run in `make lint-tree`, which `make lint` and CI's Static Checks job both run (#1191 moved the first two there, when inside pytest they cost 33 s of a local run). `invariants/structured-logging.sh` has no `--all` mode, so `tests/test_structured_logging.py` keeps its whole-tree test.
+A script's own logic is tested in pytest against throwaway repositories; a scan of this repository's whole tree is not. `invariants/no-double-dash.sh --all`, `invariants/file-encoding.sh --all`, `invariants/logger-name.sh --all` and `invariants/function-complexity.sh --all` run in `make lint-tree`, which `make lint` and CI's Static Checks job both run (#1191 moved the first two there, when inside pytest they cost 33 s of a local run). `invariants/structured-logging.sh` has no `--all` mode, so `tests/test_structured_logging.py` keeps its whole-tree test.
 
 Real-git tests are dominated by process starts, which a Mac runs several times slower than a CI runner, so build each history once and copy it:
 
