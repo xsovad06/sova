@@ -461,7 +461,7 @@ class TestReviewerRereviewScope:
         with (
             patch.object(ReviewerRole, "_is_rereview", AsyncMock(return_value=kind != "first")),
             patch.object(ReviewerRole, "_review_history", history),
-            patch.object(ReviewerRole, "_load_declined_findings", AsyncMock(return_value=[])),
+            patch.object(ReviewerRole, "_load_settled_or_waiting_findings", AsyncMock(return_value=[])),
             patch.object(ReviewerRole, "_load_addressed_findings", AsyncMock(return_value=[])),
             patch.object(ReviewerRole, "_resolve_task", AsyncMock(return_value=AsyncMock())),
             patch.object(ReviewerRole, "_discover_pr", AsyncMock(return_value=("", head))),

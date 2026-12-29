@@ -33,6 +33,7 @@ from sova.core.review.comments import (
     _make_incomplete_review_finding,
     _try_parse_findings,
     files_in_chunk,
+    is_earlier_decision,
     review_failure_cause,
     verify_evidence,
 )
@@ -337,7 +338,7 @@ async def run_single_review(
     )
 
     if runs_criteria_pass:
-        declined = [f for f in addressed_findings or [] if f.get("declined")]
+        declined = [f for f in addressed_findings or [] if is_earlier_decision(f)]
         await _run_criteria_pass(ctx, task, files, chunks, chunk_notes, model, share_budget, result, declined=declined)
 
     failed_chunks = len(chunks) - len(chunk_notes)
@@ -364,8 +365,8 @@ async def _run_criteria_pass(
 ) -> None:
     """Check the issue's acceptance criteria once for a diff split into several chunks.
 
-    *declined* is what earlier address cycles declined (``ReviewerRole._load_declined_findings()``), shown as in the
-    whole-diff prompt.
+    *declined* is what earlier address cycles declined or left for the operator
+    (``ReviewerRole._load_settled_or_waiting_findings()``), shown as in the whole-diff prompt.
 
     Each chunk prompt omits the criteria check (it cannot see a criterion another chunk meets), and every
     PR closes its issue, so without this pass the largest PRs would merge unchecked. A failure of the pass

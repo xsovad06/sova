@@ -59,6 +59,7 @@ def _no_gh_env_lookup():
         patch(f"{_MOD}.resolve_gh_env", new=AsyncMock(return_value=None)),
         patch(f"{_MOD}.read_head_ci_state", new=AsyncMock(return_value=HeadCiState(PENDING))),
         patch("sova.core.review_findings.read_pr_handoff_entries", new=AsyncMock(return_value=[])),
+        patch(f"{_MOD}.notify"),
     ):
         yield
 
@@ -375,6 +376,26 @@ class TestStepAppliesDecisions:
         assert "No changes were pushed in this cycle." in body
         assert "Open: reported fixed, but no change was pushed." in body
         assert "CI on" not in body
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("status", "reply_ok", "sent"),
+        [("needs_input", True, True), ("declined", True, False), ("needs_input", False, False)],
+        ids=["left-for-the-operator", "settled", "a-failed-write-is-retried-first"],
+    )
+    async def test_a_cycle_that_leaves_a_finding_asks_for_a_person(
+        self, tmp_path: Path, status: str, reply_ok: bool, sent: bool
+    ) -> None:
+        thread = _thread("T1", body="The exporter drops rows.", path="exporter.py")
+        ctx = _ctx(tmp_path, [_decision(thread, status, evidence="staging data", reply="Which port is right?")])
+        with _GitHub([thread]) as gh, patch(f"{_MOD}.notify") as notify:
+            gh.reply.return_value = reply_ok
+            await ResolveReviewThreadsStep().execute(ctx)
+
+        assert notify.called is sent
+        if sent:
+            assert notify.call_args.kwargs["kind"] == "needs_human"
+            assert "PR #1063: 1 finding waits for your decision" in notify.call_args.args[2]
 
     @pytest.mark.asyncio
     async def test_a_declined_thread_is_answered_and_resolved_and_needs_input_stays_open(self, tmp_path: Path) -> None:
