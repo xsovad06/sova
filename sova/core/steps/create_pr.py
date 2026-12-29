@@ -15,6 +15,7 @@ from sova.core.steps._pr_body import (
     add_evidence_to_body,
     compose_run_body,
     generate_pr_body_text,
+    record_section_hashes,
     split_title_tail,
 )
 from sova.core.steps._pr_body import (
@@ -407,7 +408,8 @@ class CreatePRStep(BaseStep):
         ):
             title = title_candidate
         title = await self._covering_title(ctx, title, enabled=request_title)
-        return compose_run_body(ctx, strip_preamble(body_text).strip()), title
+        body = compose_run_body(ctx, strip_preamble(body_text).strip())
+        return record_section_hashes(body), title
 
     @staticmethod
     async def _covering_title(ctx: ExecutionContext, title: str, *, enabled: bool) -> str:
@@ -442,7 +444,8 @@ class CreatePRStep(BaseStep):
         """Build a structured PR body without an LLM, for when body generation fails.
 
         The ``## Issue`` section still reads ``Closes #N``: :func:`compose_run_body` writes it
-        independently of any model output.
+        independently of any model output. The section hashes are recorded as for a model-written body, so the
+        next refresh replaces this stub's Summary unless a person edited it.
         """
         lines = [
             "## Summary",
@@ -472,7 +475,7 @@ class CreatePRStep(BaseStep):
                 "```",
             ]
         )
-        return compose_run_body(ctx, "\n".join(lines))
+        return record_section_hashes(compose_run_body(ctx, "\n".join(lines)))
 
     async def validate_output(self, ctx: ExecutionContext) -> GateCheckResult:
         """Gate: PR number must have been extracted."""

@@ -130,6 +130,19 @@ class TestParseIssueLinks:
         body = "## Summary\nCloses #4\n\n## Issue\nPart of #5"
         assert parse_issue_links(body) == IssueLinks(closes=("4",), part_of=("5",))
 
+    @pytest.mark.parametrize(
+        ("body", "closes"),
+        [
+            pytest.param("``fix `a` Closes #42``", (), id="double-backtick-with-inner"),
+            pytest.param("``` `x` Closes #42 ```", (), id="triple-backtick-inline"),
+            pytest.param("`Closes #41` and Closes #42", ("42",), id="single-backtick"),
+            pytest.param("a ` stray, Closes #42", ("42",), id="unmatched"),
+            pytest.param("a `` stray ` Closes #42", ("42",), id="unmatched-lengths"),
+        ],
+    )
+    def test_a_code_span_is_delimited_by_backtick_runs_of_one_length(self, body: str, closes: tuple[str, ...]) -> None:
+        assert parse_issue_links(body).closes == closes
+
     def test_code_spans_and_fenced_blocks_are_not_links(self) -> None:
         body = "A body with `Closes #12` stays open.\n\n```text\nFixes #13\nPart of #14\n```\n\n## Issue\nCloses #15"
         assert parse_issue_links(body) == IssueLinks(closes=("15",), part_of=())

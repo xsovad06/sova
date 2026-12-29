@@ -282,6 +282,12 @@ class TestUpsertSection:
         assert "New: 90/100" in result
         assert result.count("## Confidence Score") == 1
 
+    def test_a_heading_in_another_case_is_another_section(self) -> None:
+        from sova.utils.markdown import upsert_section
+
+        text = "## Intro\nHi.\n\n## Test Plan\nold\n\n## Footer\nBye."
+        assert upsert_section(text, "Test plan", "new") == f"{text}\n\n## Test plan\n\nnew\n"
+
 
 class TestSectionOffsetsAfterAFence:
     """A fenced ``## Research`` before the real section must not shift offsets taken on the masked copy.

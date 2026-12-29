@@ -7,6 +7,7 @@ from __future__ import annotations
 import re
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -14,11 +15,14 @@ import pytest
 from sova.adapters.base import Task, TaskState
 from sova.config.models import ProjectConfig
 from sova.core.context import ExecutionContext
+from sova.core.steps._pr_body import classify_sections, record_section_hashes
 from sova.core.steps.base import StepResult
-from sova.core.steps.create_pr import _title_from_branch
+from sova.core.steps.create_pr import CreatePRStep, _title_from_branch
 from sova.core.steps.refresh_pr_body import RefreshPrBodyStep
 from sova.llm.models import LLMResult
 from sova.utils.gh import parse_issue_links
+
+OWNED_BODY = record_section_hashes("## Summary\n- old")
 
 
 def _mock_adapter() -> AsyncMock:
@@ -71,7 +75,7 @@ class TestRefreshPrBodyStepSuccess:
             model="sonnet",
             cost_usd=Decimal("0.01"),
         )
-        mock_get_body.return_value = (
+        mock_get_body.return_value = record_section_hashes(
             "## Summary\nold summary\n\n## Review guidance\nold guidance\n\n"
             "## Test plan\nold plan\n\nCloses #42\n\n## Confidence Score\n\n**85/100**\n"
         )
@@ -109,7 +113,9 @@ class TestRefreshPrBodyStepSuccess:
             model="sonnet",
             cost_usd=Decimal("0.01"),
         )
-        mock_get_body.return_value = "## Summary\nold\n\n## Review guidance\nold\n\n## Test plan\nold\n\nCloses #42\n"
+        mock_get_body.return_value = record_section_hashes(
+            "## Summary\nold\n\n## Review guidance\nold\n\n## Test plan\nold\n\nCloses #42\n"
+        )
 
         ctx = _make_ctx(tmp_path)
         await RefreshPrBodyStep().execute(ctx)
@@ -134,7 +140,9 @@ class TestRefreshPrBodyStepSuccess:
             model="sonnet",
             cost_usd=Decimal("0.01"),
         )
-        mock_get_body.return_value = "## Summary\nold\n\n## Review guidance\nold\n\n## Test plan\nold\n\nCloses #42\n"
+        mock_get_body.return_value = record_section_hashes(
+            "## Summary\nold\n\n## Review guidance\nold\n\n## Test plan\nold\n\nCloses #42\n"
+        )
 
         adapter = _mock_adapter()
         adapter.get_task.return_value = Task(id="42", title="Fix the bug", body="Updated issue body")
@@ -182,9 +190,8 @@ class TestRefreshPrBodyStepSuccess:
     ) -> None:
         """The closing decision lives in its own ``## Issue`` section, so even
         when the LLM's heading casing drifts from the existing body's (``##
-        Test Plan`` vs ``## Test plan``) and the old section is orphaned
-        rather than replaced, the closing reference itself is never
-        duplicated or lost."""
+        Test Plan`` vs ``## Test plan``), the closing reference itself is
+        never duplicated or lost."""
         mock_run.side_effect = _git_results(
             "abc123 fix: address review\n", " src/app.py | 2 ++\n", "diff --git a/src/app.py\n+change\n"
         )
@@ -193,7 +200,7 @@ class TestRefreshPrBodyStepSuccess:
             model="sonnet",
             cost_usd=Decimal("0.01"),
         )
-        mock_get_body.return_value = (
+        mock_get_body.return_value = record_section_hashes(
             "## Summary\nold\n\n## Review guidance\nold\n\n## Test plan\nold plan\n\n"
             "## Issue\n\nCloses #42\n\n## Confidence Score\n\n**50/100**\n"
         )
@@ -217,9 +224,8 @@ class TestRefreshPrBodyStepSuccess:
         """A PR opened before the dedicated ``## Issue`` heading existed (or by
         the unchanged ``/pr`` command) carries its closing keyword as trailing
         text inside whatever section happens to be last, not under its own
-        heading. Combined with heading-case drift that orphans that old
-        section rather than replacing it, the stray keyword must still be
-        removed rather than surviving next to the fresh one."""
+        heading. The stray keyword must be removed rather than survive next
+        to the fresh one."""
         mock_run.side_effect = _git_results(
             "abc123 fix: address review\n", " src/app.py | 2 ++\n", "diff --git a/src/app.py\n+change\n"
         )
@@ -228,7 +234,7 @@ class TestRefreshPrBodyStepSuccess:
             model="sonnet",
             cost_usd=Decimal("0.01"),
         )
-        mock_get_body.return_value = "## Summary\nold\n\n## Test plan\nold plan\n\nCloses #42\n"
+        mock_get_body.return_value = record_section_hashes("## Summary\nold\n\n## Test plan\nold plan\n\nCloses #42\n")
 
         result = await RefreshPrBodyStep().execute(_make_ctx(tmp_path))
 
@@ -251,7 +257,9 @@ class TestRefreshPrBodyStepUnresolvedTask:
         mock_invoke.return_value = LLMResult(
             text="## Summary\n- new\n\n## Review guidance\n- new\n\n## Test plan\n- new", model="sonnet"
         )
-        mock_get_body.return_value = "## Summary\nold\n\n## Test plan\nold\n\n## Issue\n\nCloses #42\n"
+        mock_get_body.return_value = record_section_hashes(
+            "## Summary\nold\n\n## Test plan\nold\n\n## Issue\n\nCloses #42\n"
+        )
 
         adapter = _mock_adapter()
         adapter.get_task.side_effect = RuntimeError("gh issue view failed")
@@ -282,7 +290,7 @@ class TestRefreshPrBodyStepGitFailure:
         self, mock_run, mock_invoke, mock_get_body, mock_update_body, tmp_path: Path
     ) -> None:
         mock_run.return_value = MagicMock(success=False, stdout="")
-        mock_get_body.return_value = "## Summary\nold\n"
+        mock_get_body.return_value = record_section_hashes("## Summary\nold\n")
 
         adapter = _mock_adapter()
         adapter.get_task.return_value = Task(
@@ -300,7 +308,7 @@ class TestRefreshPrBodyStepGitFailure:
 
 
 class TestRefreshPrBodyStepFailures:
-    @patch("sova.core.steps.refresh_pr_body.get_pr_body", new_callable=AsyncMock, return_value="## Summary\n- old")
+    @patch("sova.core.steps.refresh_pr_body.get_pr_body", new_callable=AsyncMock, return_value=OWNED_BODY)
     @patch("sova.core.steps.refresh_pr_body.invoke")
     @patch("sova.core.steps.refresh_pr_body.run")
     async def test_llm_failure_is_non_fatal(self, mock_run, mock_invoke, _mock_get_body, tmp_path: Path) -> None:
@@ -311,9 +319,9 @@ class TestRefreshPrBodyStepFailures:
         result = await RefreshPrBodyStep().execute(ctx)
 
         assert result.success
-        assert "skipped" in result.summary
+        assert "skipped (non-fatal)" in result.summary
 
-    @patch("sova.core.steps.refresh_pr_body.get_pr_body", new_callable=AsyncMock, return_value="## Summary\n- old")
+    @patch("sova.core.steps.refresh_pr_body.get_pr_body", new_callable=AsyncMock, return_value=OWNED_BODY)
     @patch("sova.core.steps.refresh_pr_body.invoke")
     @patch("sova.core.steps.refresh_pr_body.run")
     async def test_llm_non_runtime_error_is_also_non_fatal(
@@ -330,7 +338,7 @@ class TestRefreshPrBodyStepFailures:
         result = await RefreshPrBodyStep().execute(ctx)
 
         assert result.success
-        assert "skipped" in result.summary
+        assert "skipped (non-fatal)" in result.summary
 
     @patch("sova.core.steps.refresh_pr_body.get_pr_body", new_callable=AsyncMock)
     @patch("sova.core.steps.refresh_pr_body.invoke")
@@ -385,6 +393,8 @@ class TestRefreshPrBodyStepNoSections:
         mock_invoke.return_value = LLMResult(
             text="Just some plain prose with no markdown headings at all.", model="sonnet"
         )
+
+        mock_get_body.return_value = OWNED_BODY
 
         ctx = _make_ctx(tmp_path, issue_number="")
         ctx.task = Task(id="", title="Ad-hoc cleanup", body="")
@@ -445,7 +455,7 @@ class TestRefreshPrBodyStepGitRanges:
         mock_invoke.return_value = LLMResult(
             text="## Summary\n- a\n\n## Review guidance\n- b\n\n## Test plan\n- c", model="sonnet"
         )
-        mock_get_body.return_value = "## Summary\nold\n"
+        mock_get_body.return_value = record_section_hashes("## Summary\nold\n")
 
         ctx = _make_ctx(tmp_path)
         result = await RefreshPrBodyStep().execute(ctx)
@@ -472,7 +482,7 @@ class TestRefreshPrBodyStepIssueless:
         mock_invoke.return_value = LLMResult(
             text="## Summary\n- cleanup\n\n## Review guidance\n- b\n\n## Test plan\n- c", model="sonnet"
         )
-        mock_get_body.return_value = "## Summary\nold\n"
+        mock_get_body.return_value = record_section_hashes("## Summary\nold\n")
 
         ctx = _make_ctx(tmp_path, issue_number="")
         ctx.task = Task(id="", title="Ad-hoc cleanup", body="")
@@ -520,8 +530,14 @@ class TestRefreshPrBodyStepIssueSectionMismatch:
         *,
         issue_number: str = "42",
         llm_text: str = "## Summary\n- new\n\n## Review guidance\n- new\n\n## Test plan\n- new",
+        owned: bool = True,
+        body_after_call: str | Exception | None = None,
         **ctx_kwargs,
     ) -> tuple[StepResult, AsyncMock, MagicMock]:
+        """Run the step on *existing_body*, with every generated section in it recorded as SOVA's unless *owned* is
+        False. *body_after_call* is what the PR's body reads as (or raises) once the model has answered."""
+        first_read = record_section_hashes(existing_body) if owned else existing_body
+        second_read = first_read if body_after_call is None else body_after_call
         with (
             patch("sova.core.steps.refresh_pr_body.update_pr_body", new_callable=AsyncMock) as mock_update_body,
             patch("sova.core.steps.refresh_pr_body.get_pr_body", new_callable=AsyncMock) as mock_get_body,
@@ -530,7 +546,7 @@ class TestRefreshPrBodyStepIssueSectionMismatch:
         ):
             mock_run.side_effect = _git_results("abc123 fix: thing\n", " src/app.py | 1 +\n", "diff --git a/x\n")
             mock_invoke.return_value = LLMResult(text=llm_text, model="sonnet")
-            mock_get_body.return_value = existing_body
+            mock_get_body.side_effect = [first_read, second_read]
             ctx = _make_ctx(tmp_path, issue_number=issue_number, **ctx_kwargs)
             result = await RefreshPrBodyStep().execute(ctx)
         return result, mock_update_body, mock_invoke
@@ -670,6 +686,310 @@ class TestRefreshPrBodyStepIssueSectionMismatch:
         update.assert_awaited_once()
 
 
+class TestRefreshPrBodyStepSectionOwnership:
+    """The refresh replaces a section only while it still holds the text SOVA recorded in the body's marker."""
+
+    _BODY = (
+        "## Summary\n- old summary\n\n## Review guidance\n- old guidance\n\n## Test plan\n- old plan\n\n"
+        "## Issue\n\nCloses #42\n"
+    )
+
+    @staticmethod
+    async def _run(tmp_path: Path, body: str, **kwargs: Any) -> tuple[StepResult, AsyncMock, MagicMock]:
+        return await TestRefreshPrBodyStepIssueSectionMismatch._run_step(tmp_path, body, owned=False, **kwargs)
+
+    @pytest.mark.parametrize(
+        ("body", "issue_number", "named"),
+        [
+            pytest.param(_BODY, "42", "Summary, Review guidance, Test plan", id="written-by-pr-command"),
+            pytest.param("## Test Plan\n- by hand\n\nCloses #42", "42", "kept Test plan", id="closes-in-a-section"),
+            pytest.param("## Summary\n- by hand\n\nPart of #42", "42", "kept existing Part of #42", id="part-of"),
+            pytest.param("## Motivation\nby hand", "", "no section SOVA generates", id="issueless-run"),
+        ],
+    )
+    async def test_a_linked_body_without_the_marker_is_left_alone_at_no_cost(
+        self, body: str, issue_number: str, named: str, tmp_path: Path
+    ) -> None:
+        with patch.object(RefreshPrBodyStep, "_collect_diff", new_callable=AsyncMock) as mock_collect:
+            result, update, invoke_mock = await self._run(tmp_path, body, issue_number=issue_number)
+            mock_collect.assert_not_awaited()
+
+        assert result.success
+        invoke_mock.assert_not_called()
+        update.assert_not_awaited()
+        assert "skipped" in result.summary
+        assert named in result.summary
+
+    @pytest.mark.parametrize(
+        ("body", "kept_text", "named"),
+        [
+            pytest.param(
+                "## Summary\n- by hand\n\n## Test Plan\n- by hand",
+                "## Summary\n- by hand\n\n## Test Plan\n- by hand\n\n",
+                "kept Summary, Test plan",
+                id="hand-written",
+            ),
+            pytest.param(
+                "## Motivation\nby hand", "## Motivation\nby hand\n\n", "no section SOVA generates", id="other-sections"
+            ),
+            pytest.param("", "", "no section SOVA generates", id="empty"),
+            pytest.param(
+                "## Summary\n```text\nby hand", "## Summary\n```text\nby hand\n```\n\n", "kept Summary", id="open-fence"
+            ),
+        ],
+    )
+    async def test_a_body_that_does_not_link_the_issue_gets_only_the_closing_section(
+        self, body: str, kept_text: str, named: str, tmp_path: Path
+    ) -> None:
+        """Without it the merged body names no issue, so the issue would stay open; a second round adds nothing."""
+        with patch.object(RefreshPrBodyStep, "_collect_diff", new_callable=AsyncMock) as mock_collect:
+            result, update, invoke_mock = await self._run(tmp_path, body)
+            new_body = update.call_args.kwargs["body"]
+            _, second_update, _ = await self._run(tmp_path, new_body)
+            mock_collect.assert_not_awaited()
+
+        invoke_mock.assert_not_called()
+        assert new_body == f"{kept_text}## Issue\n\nCloses #42\n"
+        assert result.summary.startswith("Refreshed PR #99 body (wrote only Issue; ")
+        assert named in result.summary
+        second_update.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        ("link", "written"),
+        [
+            pytest.param("[PROJ-42](https://jira.example.com/browse/PROJ-42)", False, id="linked"),
+            pytest.param("[`PROJ-42`](https://jira.example.com/browse/PROJ-42)", False, id="linked-from-code-text"),
+            pytest.param("https://jira.example.com/browse/PROJ-42", False, id="bare-url"),
+            pytest.param("[PROJ-421](https://jira.example.com/browse/PROJ-421)", True, id="another-ticket"),
+            pytest.param("`https://jira.example.com/browse/PROJ-42`", True, id="in-a-code-span"),
+            pytest.param("\n```text\nhttps://jira.example.com/browse/PROJ-42\n```", True, id="in-a-fenced-block"),
+        ],
+    )
+    async def test_a_jira_body_gets_the_ticket_link_only_when_it_has_none(
+        self, link: str, written: bool, tmp_path: Path
+    ) -> None:
+        config = ProjectConfig(
+            task_source={"type": "jira", "jira_project_key": "PROJ", "jira_base_url": "https://jira.example.com"}
+        )
+        body = f"## Summary\n- by hand, see {link}\n"
+        _, update, invoke_mock = await self._run(tmp_path, body, config=config)
+
+        invoke_mock.assert_not_called()
+        assert update.await_count == written
+        if written:
+            section = "## Issue\n\nJIRA: https://jira.example.com/browse/PROJ-42\n"
+            assert update.call_args.kwargs["body"] == f"{body}\n{section}"
+
+    async def test_evidence_is_written_beside_kept_sections_once(self, tmp_path: Path) -> None:
+        evidence = {"test_failure_evidence": "- broke it, saw it fail"}
+        result, update, _ = await self._run(tmp_path, self._BODY, **evidence)
+        new_body = update.call_args.kwargs["body"]
+        _, second_update, _ = await self._run(tmp_path, new_body.replace("\n", "\r\n"), **evidence)
+
+        assert new_body.startswith(self._BODY)
+        assert "- broke it, saw it fail" in new_body
+        assert "wrote only Test Failure Evidence" in result.summary
+        second_update.assert_not_awaited()
+
+    async def test_an_edited_section_is_kept_beside_refreshed_ones(self, tmp_path: Path) -> None:
+        """The edited section stays byte for byte, a closing line in it included, and stays kept on the next round."""
+        edited = "## Review guidance\n- a person's advice\n\nCloses #42\n\n"
+        body = record_section_hashes(self._BODY).replace("## Review guidance\n- old guidance\n\n", edited)
+        result, update, _ = await self._run(tmp_path, body)
+
+        new_body = update.call_args.kwargs["body"]
+        assert edited in new_body
+        assert "old summary" not in new_body
+        assert "old plan" not in new_body
+        assert "Review guidance" in result.summary
+        assert "Summary" not in result.summary
+        assert classify_sections(new_body) == (("Summary", "Test plan"), ("Review guidance",))
+
+    @pytest.mark.parametrize("heading", ["Notes", "Related"])
+    async def test_a_closing_line_in_a_persons_section_is_left_as_written(self, heading: str, tmp_path: Path) -> None:
+        by_hand = f"## {heading}\n\nCloses #42\n\n"
+        body = record_section_hashes(self._BODY.replace("## Issue", f"{by_hand}## Issue"))
+        _, update, _ = await self._run(tmp_path, body)
+
+        new_body = update.call_args.kwargs["body"]
+        assert by_hand in new_body
+        assert "old summary" not in new_body
+
+    async def test_a_closing_line_under_an_issue_heading_in_another_case_is_removed(self, tmp_path: Path) -> None:
+        body = record_section_hashes(self._BODY.replace("## Issue", "## issue"))
+        _, update, _ = await self._run(tmp_path, body)
+
+        assert update.call_args.kwargs["body"].count("Closes #42") == 1
+
+    @pytest.mark.parametrize("section", ["## Issue\n\n", "## Test Failure Evidence\n\n"])
+    async def test_a_marker_moved_into_a_code_composed_section_keeps_every_hash(
+        self, section: str, tmp_path: Path
+    ) -> None:
+        marked = record_section_hashes(f"{self._BODY}\n## Test Failure Evidence\n\n- old evidence\n")
+        marker, _, rest = marked.partition("\n\n")
+        body = rest.replace(section, f"{section}{marker}\n\n").replace("- old guidance", "- by hand")
+        _, update, _ = await self._run(tmp_path, body, test_failure_evidence="- new evidence")
+
+        new_body = update.call_args.kwargs["body"]
+        restored = new_body.replace("- by hand", "- old guidance")
+        assert "Review guidance" in classify_sections(restored).refreshable
+
+    async def test_a_test_plan_heading_in_another_case_is_replaced_not_duplicated(self, tmp_path: Path) -> None:
+        body = record_section_hashes(self._BODY.replace("## Test plan", "## Test Plan"))
+        _, update, _ = await self._run(tmp_path, body)
+
+        new_body = update.call_args.kwargs["body"]
+        assert re.findall(r"(?im)^## test plan$", new_body) == ["## Test Plan"]
+        assert "old plan" not in new_body
+
+    async def test_an_edit_made_during_the_model_call_is_kept(self, tmp_path: Path) -> None:
+        body = record_section_hashes(self._BODY)
+        result, update, _ = await self._run(
+            tmp_path, body, body_after_call=body.replace("- old summary", "- edited meanwhile")
+        )
+
+        new_body = update.call_args.kwargs["body"]
+        assert "- edited meanwhile" in new_body
+        assert "old plan" not in new_body
+        assert "kept Summary" in result.summary
+
+    @pytest.mark.parametrize(
+        ("body_after_call", "reason"),
+        [
+            pytest.param(RuntimeError("gh pr view failed"), "could not re-read PR body", id="read-failed"),
+            pytest.param(_BODY, "kept Summary, Review guidance, Test plan", id="marker-gone"),
+            pytest.param(_BODY.replace("#42", "#12"), "names #12", id="issue-section-changed"),
+        ],
+    )
+    async def test_nothing_is_written_when_the_second_read_forbids_it(
+        self, body_after_call: str | Exception, reason: str, tmp_path: Path
+    ) -> None:
+        result, update, invoke_mock = await self._run(
+            tmp_path, record_section_hashes(self._BODY), body_after_call=body_after_call
+        )
+
+        invoke_mock.assert_called_once()
+        update.assert_not_awaited()
+        assert result.success
+        assert "skipped" in result.summary
+        assert reason in result.summary
+
+    async def test_a_section_the_model_omits_keeps_its_text_and_stays_refreshable(self, tmp_path: Path) -> None:
+        result, update, _ = await self._run(
+            tmp_path, record_section_hashes(self._BODY), llm_text="## Summary\n- new\n\n## Review guidance\n"
+        )
+
+        new_body = update.call_args.kwargs["body"]
+        assert "- old guidance" in new_body
+        assert "- old plan" in new_body
+        assert "no new text for Review guidance, Test plan" in result.summary
+        assert classify_sections(new_body).kept == ()
+
+    async def test_no_write_when_the_model_only_wrote_kept_sections(self, tmp_path: Path) -> None:
+        body = record_section_hashes(self._BODY).replace("- old summary", "- edited")
+        result, update, _ = await self._run(tmp_path, body, llm_text="## Summary\n- new")
+
+        update.assert_not_awaited()
+        assert "kept Summary" in result.summary
+
+    async def test_the_closing_section_is_written_when_the_model_only_wrote_kept_sections(self, tmp_path: Path) -> None:
+        """The section still SOVA's keeps its text and its hash, so the next round can refresh it."""
+        body = record_section_hashes("## Summary\n- old\n\n## Test plan\n- old plan\n").replace("- old\n", "- edited\n")
+        result, update, _ = await self._run(tmp_path, body, llm_text="## Summary\n- new")
+
+        new_body = update.call_args.kwargs["body"]
+        assert new_body == f"{body}\n## Issue\n\nCloses #42\n"
+        assert classify_sections(new_body) == (("Test plan",), ("Summary",))
+        assert "wrote only Issue" in result.summary
+        assert "no new text for Test plan" in result.summary
+
+    async def test_the_issue_section_is_added_once_outside_a_fence_a_kept_section_leaves_open(
+        self, tmp_path: Path
+    ) -> None:
+        body = record_section_hashes("## Summary\n- old\n\n## Test plan\n- old plan\n")
+        body = body.replace("- old plan\n", "```text\nby hand\n")
+        _, update, _ = await self._run(tmp_path, body)
+        first = update.call_args.kwargs["body"]
+        _, second_update, _ = await self._run(tmp_path, first)
+
+        assert first.endswith("## Test plan\n```text\nby hand\n```\n\n## Issue\n\nCloses #42\n")
+        assert parse_issue_links(first).closes == ("42",)
+        assert second_update.call_args.kwargs["body"] == first
+
+    async def test_a_generated_section_the_body_lacks_is_not_added(self, tmp_path: Path) -> None:
+        body = record_section_hashes("## Summary\n- old\n\n## Issue\n\nCloses #42\n")
+        _, update, _ = await self._run(tmp_path, body)
+
+        assert re.findall(r"(?m)^## .*$", update.call_args.kwargs["body"]) == ["## Summary", "## Issue"]
+
+    async def test_a_created_body_keeps_its_closing_line_and_evidence_through_a_refresh(self, tmp_path: Path) -> None:
+        """Whatever create_pr puts below the last generated section is a section of its own, out of its hash."""
+        ctx = _make_ctx(tmp_path, pr_number=None, test_failure_evidence="- broke it, saw it fail")
+        text = "## Summary\n- old\n\n## Review guidance\n- old\n\n## Test plan\n- old plan\n\nCloses #42"
+        with (
+            patch("sova.core.steps.create_pr.run", new=AsyncMock(side_effect=_git_results("log", "stat", "+x"))),
+            patch("sova.core.steps.create_pr.invoke", new=AsyncMock(return_value=LLMResult(text=text, model="sonnet"))),
+        ):
+            body, _ = await CreatePRStep()._generate_pr_body(ctx, "Fix the bug", "fix(core): it", request_title=False)
+        result, update, _ = await self._run(tmp_path, body)
+
+        new_body = update.call_args.kwargs["body"]
+        assert result.summary == "Refreshed PR #99 body"
+        assert "old" not in new_body
+        assert "- broke it, saw it fail" in new_body
+        assert new_body.endswith("## Issue\n\nCloses #42\n")
+
+    @pytest.mark.parametrize("edited", [False, True])
+    async def test_a_fallback_summary_is_replaced_unless_edited(self, edited: bool, tmp_path: Path) -> None:
+        """One failed model call at PR creation must not leave its stub in place for the life of the PR."""
+        with (
+            patch("sova.core.steps.create_pr.run", new=AsyncMock(side_effect=_git_results("log", "stat", "+x"))),
+            patch("sova.core.steps.create_pr.invoke", new=AsyncMock(side_effect=RuntimeError("provider down"))),
+        ):
+            body, _ = await CreatePRStep()._generate_pr_body(
+                _make_ctx(tmp_path, pr_number=None), "Fix the bug", "fix(core): it", request_title=False
+            )
+        stub = "Automated changes for: Fix the bug"
+        assert stub in body
+        if edited:
+            body = body.replace(stub, f"{stub}, by hand")
+        _, update, _ = await self._run(tmp_path, body)
+
+        if edited:
+            update.assert_not_awaited()
+        else:
+            new_body = update.call_args.kwargs["body"]
+            assert stub not in new_body
+            assert "## Summary\n\n- new\n" in new_body
+
+    async def test_a_heading_the_model_invents_cannot_overwrite_a_section(self, tmp_path: Path) -> None:
+        body = record_section_hashes(self._BODY) + "\n## Notes\n\n- by hand\n"
+        _, update, _ = await self._run(tmp_path, body, llm_text="## Summary\n- new\n\n## Notes\n- invented")
+
+        new_body = update.call_args.kwargs["body"]
+        assert "- by hand" in new_body
+        assert "- invented" not in new_body
+
+    async def test_an_open_fence_in_the_new_text_does_not_claim_the_next_section(self, tmp_path: Path) -> None:
+        """Without a closing fence the recorded hash would cover the section below, and the next round delete it."""
+        body = record_section_hashes("## Summary\n- old\n\n## Notes\n\n- by hand\n")
+        _, update, _ = await self._run(tmp_path, body, issue_number="", llm_text="## Summary\n```text\nnew")
+        _, second_update, _ = await self._run(tmp_path, update.call_args.kwargs["body"], issue_number="")
+
+        assert "## Notes\n\n- by hand" in second_update.call_args.kwargs["body"]
+
+    async def test_a_fence_in_a_marker_the_model_wrote_does_not_claim_the_next_section(self, tmp_path: Path) -> None:
+        """A fence closed before the marker around it is stripped opens a block over the guidance kept below it."""
+        body = record_section_hashes(self._BODY).replace("- old guidance", "- by hand")
+        llm_text = "## Summary\n- new\n<!-- sova-pr-sections:\n```\n-->"
+        _, update, _ = await self._run(tmp_path, body, llm_text=llm_text)
+        first = update.call_args.kwargs["body"]
+        _, second_update, _ = await self._run(tmp_path, first)
+
+        assert classify_sections(first) == (("Summary", "Test plan"), ("Review guidance",))
+        assert "## Review guidance\n- by hand\n" in second_update.call_args.kwargs["body"]
+
+
 class TestRefreshPrBodyStepNonFatalFailures:
     @patch("sova.core.steps.refresh_pr_body.update_pr_body", new_callable=AsyncMock)
     @patch("sova.core.steps.refresh_pr_body.get_pr_body", new_callable=AsyncMock)
@@ -680,7 +1000,7 @@ class TestRefreshPrBodyStepNonFatalFailures:
     ) -> None:
         mock_run.side_effect = _git_results("abc fix\n", " a.py | 1 +\n", "+x\n")
         mock_invoke.side_effect = RuntimeError("provider down")
-        mock_get_body.return_value = "## Summary\nold\n"
+        mock_get_body.return_value = record_section_hashes("## Summary\nold\n")
 
         result = await RefreshPrBodyStep().execute(_make_ctx(tmp_path))
 
@@ -698,7 +1018,7 @@ class TestRefreshPrBodyStepNonFatalFailures:
     ) -> None:
         mock_run.side_effect = _git_results("abc fix\n", " a.py | 1 +\n", "+x\n")
         mock_invoke.return_value = LLMResult(text="## Summary\n- new", model="sonnet", cost_usd=Decimal("0.01"))
-        mock_get_body.return_value = "## Summary\nold\n"
+        mock_get_body.return_value = record_section_hashes("## Summary\nold\n")
         mock_update_body.side_effect = RuntimeError("gh auth")
 
         result = await RefreshPrBodyStep().execute(_make_ctx(tmp_path))
