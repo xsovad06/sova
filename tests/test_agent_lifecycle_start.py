@@ -2313,6 +2313,36 @@ class TestStartAgentModelParam:
             assert kwargs["model"] is None
 
 
+class TestLaunchPlanRepr:
+    """Every launch stage holds the plan, so a logged plan must not print the credentials it carries."""
+
+    def test_hides_the_github_token_and_the_config_secrets(self, project_agents: ProjectAgents) -> None:
+        from sova.config.models import ProjectConfig
+        from sova.runs.lifecycle import _LaunchPlan
+
+        plan = _LaunchPlan(
+            pa=project_agents,
+            cfg=ProjectConfig(task_source={"jira_api_token": "secret-jira-token"}),
+            issue="42",
+            role="developer",
+            pr_number=None,
+            resume_run_id=None,
+            force=False,
+            budget_override=False,
+            enforce_suitability=False,
+            override_suitability=False,
+            autonomous=False,
+            model=None,
+            llm_model_override=None,
+            skip_handoff_clear=False,
+        )
+        plan.gh_env = {"GH_TOKEN": "secret-gh-token"}
+
+        assert "secret-gh-token" not in repr(plan)
+        assert "secret-jira-token" not in repr(plan)
+        assert "issue='42'" in repr(plan)
+
+
 class TestStartAgentRefusesAnUnknownRole:
     """A role that is not built in is refused before any agent spawns (#1637)."""
 

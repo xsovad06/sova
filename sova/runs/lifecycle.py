@@ -14,6 +14,7 @@ import asyncio
 import os
 import shlex
 import time
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, NotRequired, TypedDict
@@ -93,6 +94,7 @@ from sova.runs.resource import (
 )
 from sova.runs.restart_hold import notify_restart_required_once, restart_hold_refusal
 from sova.runs.validation import (
+    ReviewMove,
     _check_issue_conflict,
     _transition_to_in_progress,
     blocked_by_label,
@@ -115,6 +117,7 @@ from sova.utils.formatting import as_utc, format_cost_usd
 from sova.utils.logging import get_logger
 
 if TYPE_CHECKING:
+    from sova.adapters.base import Task
     from sova.db.models import TaskRun
 
 log = get_logger(component="dashboard.control")
@@ -717,6 +720,441 @@ async def _record_credential_failure(
     return {"error": error, "code": CREDENTIAL_UNAVAILABLE, "run_id": run_id}
 
 
+@dataclass
+class _LaunchPlan:
+    """One ``start_agent()`` call: what was asked for, then what its stages resolved from it.
+
+    A stage returns the refusal that ends the start, or None to go on. The stages run in a fixed order: each check
+    is placed so that a start it refuses has not yet changed what a later one would have to undo.
+    """
+
+    pa: ProjectAgents
+    cfg: ProjectConfig
+    issue: str
+    # None leaves the choice to the dispatcher; ``effective_role`` is the role that will run.
+    role: str | None
+    pr_number: int | None
+    resume_run_id: int | None
+    force: bool
+    budget_override: bool
+    enforce_suitability: bool
+    override_suitability: bool
+    autonomous: bool
+    model: str | None
+    llm_model_override: str | None
+    skip_handoff_clear: bool
+
+    effective_role: str | None = None
+    # The tracker read shared between dispatch, the launch gates and the prior-state record.
+    task: Task | None = None
+    github_resolved: bool = False
+    # Holds the launch's GitHub token, so a logged plan or a traceback's locals must not print it.
+    gh_env: dict[str, str] | None = field(default=None, repr=False)
+    pre_run_sha: str | None = None
+    cwd: Path | None = None
+    budget_exceeded: dict | None = None
+    review_move: ReviewMove = field(default_factory=ReviewMove)
+    run_id: int | None = None
+    model_warning: str = ""
+    agent: AgentState | None = None
+
+    @property
+    def project_dir(self) -> Path:
+        return self.pa.project_dir
+
+    @property
+    def moves_issue_to_in_progress(self) -> bool:
+        """Only a run that dispatches to the developer does, so only it records the state to restore.
+
+        A role-less start routed to triage, research or review must not label the issue in progress.
+        """
+        return self.task is not None and not self.pr_number and self.effective_role == "developer"
+
+
+async def _refuse_for_credentials(plan: _LaunchPlan, error: str) -> dict:
+    role = plan.effective_role
+    if role is None:
+        role = canonical_role(plan.role, plan.cfg) if plan.role else ""
+    return await _record_credential_failure(plan.pa, plan.issue, role, plan.pr_number, error, force=plan.force)
+
+
+async def _resolve_github_credentials(plan: _LaunchPlan) -> dict | None:
+    try:
+        plan.gh_env = await _resolve_project_gh_env(plan.project_dir, required=True, config=plan.cfg)
+    except LaunchCredentialError as exc:
+        return await _refuse_for_credentials(plan, str(exc))
+    plan.github_resolved = True
+    return None
+
+
+async def _check_tracker_credentials(plan: _LaunchPlan) -> dict | None:
+    # Every sova run initializes the configured tracker adapter. Check Jira before any
+    # roleless dispatch reads the issue, so a missing token cannot look like an unknown role.
+    if error := jira_credential_error(plan.cfg):
+        return await _refuse_for_credentials(plan, error)
+    # GitHub-backed dispatch and PR-to-issue lookup must use a configured account if one is set.
+    if plan.cfg.task_source.type == "github" or plan.pr_number is not None:
+        return await _resolve_github_credentials(plan)
+    return None
+
+
+async def _inherit_resumed_suitability(plan: _LaunchPlan) -> None:
+    """Take over the suitability decision of the run being resumed.
+
+    A resume continues a run that already started: one the user launched anyway, or an autonomous one, is not
+    refused again for the issue's suitability (the run page has no override of its own).
+    """
+    if not (plan.issue and plan.resume_run_id and plan.enforce_suitability) or plan.override_suitability:
+        return
+    prior_check = await _load_suitability_check(plan.resume_run_id, plan.project_dir)
+    if prior_check in SUITABILITY_RESUMABLE:
+        log.info("start_agent.resume_suitability_inherited", run_id=plan.resume_run_id, prior=prior_check)
+        plan.enforce_suitability = prior_check != SUITABILITY_SKIPPED
+        plan.override_suitability = prior_check == SUITABILITY_OVERRIDDEN
+
+
+async def _resolve_launch_role(plan: _LaunchPlan) -> dict | None:
+    """Settle the role that will run and the PR it continues, reading the issue at most once."""
+    from sova.adapters.base import TaskState
+
+    issue, cfg, resume_run_id = plan.issue, plan.cfg, plan.resume_run_id
+    if plan.role is not None:
+        plan.effective_role = canonical_role(plan.role, cfg)
+    elif resume_run_id is not None:
+        try:
+            plan.role = plan.effective_role = await _load_task_run_role(resume_run_id, issue, plan.project_dir)
+        except (OSError, RuntimeError, SQLAlchemyError):
+            log.warning("task_run.role_load_failed", run_id=resume_run_id, exc_info=True)
+            return {
+                "error": f"Could not read the saved role for run #{resume_run_id}. Check database access and retry.",
+                "code": "resume_role_unavailable",
+            }
+    if issue and plan.effective_role == "developer":
+        try:
+            plan.pr_number = await _developer_pr_number(
+                issue, plan.pr_number, plan.project_dir, resuming=bool(resume_run_id)
+            )
+        except AmbiguousPRError as exc:
+            return _ambiguous_pr_refusal(issue, exc)
+
+    if issue and (plan.role is None or (plan.effective_role == "developer" and not plan.pr_number)):
+        plan.task = await fetch_launch_task(issue, plan.project_dir)
+    if plan.role is None:
+        if not issue:
+            return {"error": "Pick an explicit role for a run without an issue.", "code": "role_unresolved"}
+        if plan.task is None:
+            return {
+                "error": (
+                    f"Cannot read issue #{issue} to choose a role. Restore tracker access or pick an explicit role."
+                ),
+                "code": "suitability_role_unresolved" if plan.override_suitability else "role_unresolved",
+            }
+        if plan.override_suitability and not resume_run_id and plan.task.state == TaskState.HUMAN_ONLY:
+            plan.role = cfg.roles.default
+            plan.effective_role = canonical_role(plan.role, cfg)
+    if plan.effective_role is None and plan.task is not None:
+        plan.effective_role = dispatched_role(None, plan.task, cfg)
+
+    if issue and plan.role is None and not plan.pr_number and plan.effective_role not in (None, "triage"):
+        try:
+            plan.pr_number = await _recover_last_pr_number(issue, plan.project_dir)
+        except AmbiguousPRError as exc:
+            return _ambiguous_pr_refusal(issue, exc)
+    return None
+
+
+async def _check_launch_state(plan: _LaunchPlan) -> dict | None:
+    """Refuse a role the issue's state does not allow, or that SOVA does not have."""
+    if plan.task is not None and plan.effective_role == "developer" and not plan.autonomous:
+        # With a PR the issue is not read here, and move_to_review_for_launch() refuses the epic later.
+        if epic_refusal := human_only_epic_refusal(plan.issue, plan.task):
+            return epic_refusal
+
+    if plan.task is not None and not plan.pr_number and not plan.force:
+        # Before any spawn: a developer refused by its own Gate 3 would still have moved the issue to in progress.
+        # A role-less start is checked only when dispatch() would route it to the developer; triage, the
+        # researcher and the reviewer are let through to run their own agent.
+        state_error = await check_developer_state(
+            plan.issue,
+            plan.project_dir,
+            role=plan.effective_role,
+            override_suitability=plan.override_suitability,
+            task=plan.task,
+        )
+        if state_error:
+            return state_error
+    if plan.effective_role is None:
+        return {"error": f"No agent handles issue #{plan.issue} in its current state.", "code": "role_unresolved"}
+    # A role read from a resumed run (a command run, or a role SOVA no longer has) or from ``roles.default``.
+    return unknown_role_refusal(plan.effective_role)
+
+
+async def _check_launch_ownership(plan: _LaunchPlan) -> dict | None:
+    """Refuse a start whose role writes to GitHub without its credentials, or on another login's work."""
+    if not (plan.github_resolved or plan.pr_number is not None or plan.effective_role in _GITHUB_PR_ROLES):
+        return None
+    if not plan.github_resolved and (refusal := await _resolve_github_credentials(plan)):
+        return refusal
+
+    # Jira-only roles have no GitHub owner to check. PR writers still check the PR author,
+    # including a roleless start dispatched to the reviewer.
+    ownership = await check_write_ownership(
+        plan.issue,
+        plan.project_dir,
+        autonomous=plan.autonomous,
+        pr_number=plan.pr_number,
+        check_pr=plan.effective_role == "reviewer",
+        task=plan.task,
+    )
+    return ownership.refusal
+
+
+def _check_launch_host(plan: _LaunchPlan) -> dict | None:
+    """Refuse a start this machine has no memory or network for."""
+    if plan.force:
+        return None
+    mem_block, mem_warn = check_memory_pressure(plan.project_dir)
+    if mem_block:
+        return mem_block
+    if mem_warn:
+        log.warning("start_agent.memory_pressure_warning", message=mem_warn)
+
+    net_block, _ = check_network_connectivity(plan.project_dir)
+    if net_block:
+        log.warning("start_agent.network_unreachable", issue=plan.issue, role=plan.role)
+    return net_block
+
+
+async def _resolve_launch_plan(plan: _LaunchPlan) -> dict | None:
+    """Settle the issue, PR and role, checking credentials, issue state, ownership and this machine's resources.
+
+    ``start_agent()`` has already refused what its arguments, the config and the restart hold rule out.
+    """
+    from sova.runs.gh_reads import _capture_pr_head_sha
+
+    if refusal := await _check_tracker_credentials(plan):
+        return refusal
+    if not plan.issue and plan.pr_number:
+        plan.issue = await _resolve_issue_from_pr(plan.pr_number, plan.project_dir)
+    await _inherit_resumed_suitability(plan)
+    if refusal := await _resolve_launch_role(plan):
+        return refusal
+    if refusal := await _check_launch_state(plan):
+        return refusal
+    if refusal := await _check_launch_ownership(plan):
+        return refusal
+    if refusal := _check_launch_host(plan):
+        return refusal
+    if plan.pr_number:
+        plan.pre_run_sha = await _capture_pr_head_sha(plan.pr_number, plan.project_dir)
+    return None
+
+
+async def _claim_slot_and_worktree(plan: _LaunchPlan) -> dict | None:
+    """Check slot, conflict, suitability, worktree isolation and budget, then move the issue to in review.
+
+    Call it under ``pa._lock``.
+    """
+    pa, issue, pr_number, project_dir = plan.pa, plan.issue, plan.pr_number, plan.project_dir
+    if len(pa.agents) >= pa.max_concurrent:
+        return {
+            "error": f"Maximum concurrent agents reached ({pa.max_concurrent})",
+            "code": NO_FREE_SLOT,
+            "running": len(pa.agents),
+        }
+
+    suitability_error: dict | None = None
+    if issue:
+        if conflict := await _check_issue_conflict(issue, pa, force=plan.force):
+            return conflict
+        if plan.enforce_suitability and not plan.override_suitability:
+            suitability_error = await check_issue_suitability(issue, plan.role, project_dir, task=plan.task)
+            # On a person's start with a PR, moving the issue to in review below may answer a label's refusal.
+            move_may_answer = not plan.autonomous and pr_number and blocked_by_label(suitability_error)
+            if suitability_error and not move_may_answer:
+                return suitability_error
+
+    branch_name = await _resolve_branch_name(pr_number, project_dir)
+    isolation_reasons: list[str] = []
+    plan.cwd = await _resolve_issue_worktree(
+        issue, project_dir, branch_name=branch_name, pr_number=pr_number, reasons=isolation_reasons
+    )
+    if pr_number and plan.cwd.resolve() == project_dir.resolve():
+        log.error("agent.worktree_isolation_failed", pr=pr_number, issue=issue)
+        return {"error": _isolation_error("run", pr_number, branch_name, isolation_reasons)}
+
+    if issue:
+        plan.budget_exceeded = await check_issue_budget(issue, project_dir)
+        if plan.budget_exceeded and not plan.budget_override:
+            return plan.budget_exceeded
+    else:
+        log.info(
+            "agent.issueless_budget_skip",
+            role=plan.role,
+            detail="Per-issue budget N/A; per-run budget still applies",
+        )
+
+    # Last of the launch checks, so a start any other one refuses leaves the issue's labels alone.
+    plan.review_move = await move_to_review_for_launch(
+        issue, plan.effective_role, project_dir, pr_number=pr_number, autonomous=plan.autonomous
+    )
+    if plan.review_move.refusal:
+        return plan.review_move.refusal
+    if suitability_error and not plan.review_move.notice:
+        return suitability_error
+    if issue:
+        _evict_completed_for_issue(pa, issue)
+    return None
+
+
+async def _record_launch(plan: _LaunchPlan) -> dict | None:
+    """Create the run's record and clear the handoff it starts from."""
+    suitability_check = None
+    if plan.override_suitability:
+        suitability_check = SUITABILITY_OVERRIDDEN
+    elif plan.issue and not plan.enforce_suitability:
+        suitability_check = SUITABILITY_SKIPPED
+    assessment: dict = {SUITABILITY_CHECK_KEY: suitability_check} if suitability_check else {}
+    if plan.moves_issue_to_in_progress:
+        # Recorded with the run, before the spawn, so a run that fails fast always finds it at rollback.
+        assessment[PRIOR_STATE_KEY] = plan.task.state.value
+    run_id = await _create_task_run(
+        plan.issue or None,
+        plan.effective_role,
+        plan.project_dir,
+        pr_number=plan.pr_number,
+        assessment=assessment or None,
+    )
+    if run_id is None:
+        return _failed_start("Failed to create task run record", RUN_RECORD_FAILED, plan.review_move.notice)
+    plan.run_id = run_id
+
+    if plan.budget_exceeded:
+        await _record_budget_override(plan.issue, run_id, plan.budget_exceeded, plan.project_dir)
+
+    if not plan.skip_handoff_clear:
+        handoff_key = plan.issue or plan.effective_role
+        try:
+            from sova.runs import handoff_store
+
+            handoff_store.clear_handoff(plan.project_dir, issue=handoff_key)
+        except Exception:  # noqa: BLE001 (non-fatal: handoff cleanup must not block agent spawn)
+            log.debug("agent.clear_handoff_failed", issue=handoff_key, exc_info=True)
+    return None
+
+
+def _run_command(plan: _LaunchPlan) -> list[str]:
+    """The ``sova run`` command line of the launch."""
+    cmd_parts = ["sova", "run"]
+    if plan.issue:
+        cmd_parts.append(shlex.quote(plan.issue))
+    cmd_parts.extend(["--run-id", str(plan.run_id)])
+    if plan.resume_run_id:
+        cmd_parts.extend(["--resume", str(plan.resume_run_id)])
+    cmd_parts.extend(["--role", shlex.quote(plan.effective_role), "--canonical-role"])
+    if plan.force:
+        cmd_parts.append("--force")
+    if plan.budget_override:
+        cmd_parts.append("--budget-override")
+    if plan.override_suitability:
+        # The CLI's own suitability check is skipped for a --run-id spawn; the flag lets the developer
+        # role's state gate accept a human-only issue the user chose to launch anyway.
+        cmd_parts.append("--override-suitability")
+    if plan.pr_number:
+        cmd_parts.extend(["--pr", str(plan.pr_number)])
+    return cmd_parts
+
+
+def _launch_extra_env(plan: _LaunchPlan, gh_env: dict[str, str] | None) -> dict[str, str]:
+    """The run's own model overrides and Codex key.
+
+    Built fresh per call: this run's override must never be visible to a concurrently started run's environment.
+    """
+    role, model = plan.effective_role, plan.model
+    extra_env: dict[str, str] = {}
+    if role == "reviewer" and _resolve_repo_context_agent_enabled(plan.project_dir):
+        extra_env.update(_codex_extra_env(gh_env) or {})
+    if _is_runtime_model_pin(role, model):
+        extra_env[RUN_RUNTIME_MODEL_OVERRIDE_ENV] = model
+        log.info("agent.runtime_model_override", run_id=plan.run_id, role=role, model=model)
+    if plan.llm_model_override:
+        extra_env[RUN_MODEL_OVERRIDE_ENV] = plan.llm_model_override
+        log.info("agent.llm_model_override", run_id=plan.run_id, role=role, model=plan.llm_model_override)
+    return extra_env
+
+
+async def _spawn_and_register(plan: _LaunchPlan) -> dict | None:
+    """Spawn the run's process and put its agent in the pool. Call it under ``pa._lock``."""
+    from sova.runs.context import merge_mcp_env
+
+    run_id, role, project_dir = plan.run_id, plan.effective_role, plan.project_dir
+    cmd_parts = _run_command(plan)
+    # The address-review pipeline reads the variable: a person's start admits untrusted findings to assessment.
+    gh_env = _operator_env(merge_mcp_env(plan.gh_env, run_id, project_dir), grant=not plan.autonomous)
+    output_dir = project_dir / ".claude" / "agent-output"
+
+    try:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        if plan.model and not _is_runtime_model_pin(role, plan.model):
+            log.warning("agent.model_override_ignored", role=role, model=plan.model)
+            plan.model_warning = f"model override {plan.model!r} ignored: {role} runs resolve their model from config"
+        log.info("agent.spawn_direct", run_id=run_id, role=role, cwd=str(plan.cwd), cmd=cmd_parts[:4])
+        process = await spawn_direct(
+            cmd_parts,
+            plan.cwd,
+            env=gh_env,
+            output_dir=output_dir,
+            run_label=str(run_id),
+            extra_env=_launch_extra_env(plan, gh_env) or None,
+        )
+    except Exception as exc:  # noqa: BLE001 (any spawn failure must finalize the run rather than leave it orphaned)
+        log.error("agent.spawn_failed", run_id=run_id, error=str(exc), exc_info=True)
+        await _finalize_orphaned_run(run_id, project_dir)
+        return _failed_start(f"Failed to spawn agent process: {exc}", SPAWN_FAILED, plan.review_move.notice)
+
+    # The child is running: a cancellation here must not leave its pid unrecorded, or an approval's rollback finds
+    # no live run and puts the Approve button back beside a running agent (#1663). The write finishes first.
+    await _finish_despite_cancellation(_update_task_run_pid(run_id, process.pid, project_dir))
+    await _update_task_run_output_path(run_id, str(output_dir / f"{run_id}.stdout"), project_dir)
+
+    # Link to lifecycle (only for issue-based runs)
+    if plan.issue:
+        await _link_run_to_lifecycle(run_id, plan.issue, role, project_dir, pr_number=plan.pr_number)
+
+    plan.agent = AgentState(
+        run_id=run_id,
+        issue=plan.issue,
+        role=role,
+        process=process,
+        output_writer=make_output_writer(project_dir, run_id, role),
+        pr_number=plan.pr_number,
+        pre_run_sha=plan.pre_run_sha,
+        prompt=" ".join(cmd_parts),
+        project_dir=project_dir,
+        worktree_path=plan.cwd,
+    )
+    plan.pa.agents[run_id] = plan.agent
+    return None
+
+
+def _watch_started_agent(plan: _LaunchPlan) -> None:
+    """Start the background tasks that follow a registered agent to its end."""
+    from sova.runs.output import _read_output, _read_stderr
+
+    agent = plan.agent
+    agent.reader_task = asyncio.create_task(_read_output(agent))
+    agent.stderr_task = asyncio.create_task(_read_stderr(agent))
+    _start_resource_monitoring(agent, plan.project_dir, agent.process.pid)
+    wait_task = asyncio.create_task(_wait_and_finalize(plan.pa, agent))
+    _background_tasks.add(wait_task)
+    wait_task.add_done_callback(_background_tasks.discard)
+    hold_spawn_claim(plan.project_dir, agent.run_id, wait_task)
+    if plan.moves_issue_to_in_progress:
+        transition_task = asyncio.create_task(_transition_to_in_progress(plan.issue, plan.project_dir))
+        _background_tasks.add(transition_task)
+        transition_task.add_done_callback(_background_tasks.discard)
+
+
 async def start_agent(
     issue: str,
     *,
@@ -755,10 +1193,6 @@ async def start_agent(
     *role* on a human-only issue launches as the configured default role, since the dispatcher has no role for
     that state and the run would otherwise fail after being reported as started.
     """
-    from sova.adapters.base import TaskState
-    from sova.runs.gh_reads import _capture_pr_head_sha
-    from sova.runs.output import _read_output, _read_stderr
-
     if llm_model_override:
         role_error = llm_model_override_role_error(role)
         if role_error:
@@ -781,349 +1215,43 @@ async def start_agent(
     if role is not None and (role_refusal := unknown_role_refusal(canonical_role(role, cfg))):
         return role_refusal
 
-    # Every sova run initializes the configured tracker adapter. Check Jira before any
-    # roleless dispatch reads the issue, so a missing token cannot look like an unknown role.
-    if error := jira_credential_error(cfg):
-        failed_role = canonical_role(role, cfg) if role else ""
-        return await _record_credential_failure(pa, issue, failed_role, pr_number, error, force=force)
-
-    # GitHub-backed dispatch and PR-to-issue lookup must use a configured account if one is set.
-    github_required_at_start = cfg.task_source.type == "github" or pr_number is not None
-    gh_env = None
-    if github_required_at_start:
-        try:
-            gh_env = await _resolve_project_gh_env(project_dir, required=True, config=cfg)
-        except LaunchCredentialError as exc:
-            failed_role = canonical_role(role, cfg) if role else ""
-            return await _record_credential_failure(pa, issue, failed_role, pr_number, str(exc), force=force)
-
-    if not issue and pr_number:
-        issue = await _resolve_issue_from_pr(pr_number, project_dir)
-
-    if issue and resume_run_id and enforce_suitability and not override_suitability:
-        # A resume continues a run that already started: one the user launched anyway, or an autonomous one,
-        # is not refused again for the issue's suitability (the run page has no override of its own).
-        prior_check = await _load_suitability_check(resume_run_id, pa.project_dir)
-        if prior_check in SUITABILITY_RESUMABLE:
-            log.info("start_agent.resume_suitability_inherited", run_id=resume_run_id, prior=prior_check)
-            enforce_suitability = prior_check != SUITABILITY_SKIPPED
-            override_suitability = prior_check == SUITABILITY_OVERRIDDEN
-
-    requested_role = None
-    if role is not None:
-        requested_role = canonical_role(role, cfg)
-    elif resume_run_id is not None:
-        try:
-            requested_role = await _load_task_run_role(resume_run_id, issue, project_dir)
-        except (OSError, RuntimeError, SQLAlchemyError):
-            log.warning("task_run.role_load_failed", run_id=resume_run_id, exc_info=True)
-            return {
-                "error": f"Could not read the saved role for run #{resume_run_id}. Check database access and retry.",
-                "code": "resume_role_unavailable",
-            }
-        role = requested_role
-    if issue and requested_role == "developer":
-        try:
-            pr_number = await _developer_pr_number(issue, pr_number, project_dir, resuming=bool(resume_run_id))
-        except AmbiguousPRError as exc:
-            return _ambiguous_pr_refusal(issue, exc)
-
-    # Share the tracker read between dispatch, the launch gates and the prior-state record.
-    launch_task = None
-    if issue and (role is None or (requested_role == "developer" and not pr_number)):
-        launch_task = await fetch_launch_task(issue, project_dir)
-    if role is None:
-        if not issue:
-            return {"error": "Pick an explicit role for a run without an issue.", "code": "role_unresolved"}
-        if launch_task is None:
-            return {
-                "error": (
-                    f"Cannot read issue #{issue} to choose a role. Restore tracker access or pick an explicit role."
-                ),
-                "code": "suitability_role_unresolved" if override_suitability else "role_unresolved",
-            }
-        if override_suitability and not resume_run_id and launch_task.state == TaskState.HUMAN_ONLY:
-            role = cfg.roles.default
-            requested_role = canonical_role(role, cfg)
-    effective_role = requested_role
-    if effective_role is None and launch_task is not None:
-        effective_role = dispatched_role(None, launch_task, cfg)
-
-    if issue and role is None and not pr_number and effective_role not in (None, "triage"):
-        try:
-            pr_number = await _recover_last_pr_number(issue, project_dir)
-        except AmbiguousPRError as exc:
-            return _ambiguous_pr_refusal(issue, exc)
-
-    if launch_task is not None and effective_role == "developer" and not autonomous:
-        # With a PR the issue is not read here, and move_to_review_for_launch() refuses the epic below.
-        if epic_refusal := human_only_epic_refusal(issue, launch_task):
-            return epic_refusal
-
-    if launch_task is not None and not pr_number and not force:
-        # Before any spawn: a developer refused by its own Gate 3 would still have moved the issue to in progress.
-        # A role-less start is checked only when dispatch() would route it to the developer; triage, the
-        # researcher and the reviewer are let through to run their own agent.
-        state_error = await check_developer_state(
-            issue, pa.project_dir, role=effective_role, override_suitability=override_suitability, task=launch_task
-        )
-        if state_error:
-            return state_error
-    if effective_role is None:
-        return {"error": f"No agent handles issue #{issue} in its current state.", "code": "role_unresolved"}
-    # A role read from a resumed run (a command run, or a role SOVA no longer has) or from ``roles.default``.
-    if role_refusal := unknown_role_refusal(effective_role):
-        return role_refusal
-    # Only a run that dispatches to the developer moves the issue to in progress, so only it records the state to
-    # restore: a role-less start routed to triage, research or review must not label the issue in progress.
-    developer_launch = launch_task is not None and not pr_number and effective_role == "developer"
-
-    needs_github = github_required_at_start or pr_number is not None or effective_role in _GITHUB_PR_ROLES
-    if needs_github:
-        if not github_required_at_start:
-            try:
-                gh_env = await _resolve_project_gh_env(project_dir, required=True, config=cfg)
-            except LaunchCredentialError as exc:
-                return await _record_credential_failure(pa, issue, effective_role, pr_number, str(exc), force=force)
-
-        # Jira-only roles have no GitHub owner to check. PR writers still check the PR author,
-        # including a roleless start dispatched to the reviewer.
-        ownership = await check_write_ownership(
-            issue,
-            project_dir,
-            autonomous=autonomous,
-            pr_number=pr_number,
-            check_pr=effective_role == "reviewer",
-            task=launch_task,
-        )
-        if ownership.refusal:
-            return ownership.refusal
-
-    if not force:
-        mem_block, mem_warn = check_memory_pressure(pa.project_dir)
-        if mem_block:
-            return mem_block
-        if mem_warn:
-            log.warning("start_agent.memory_pressure_warning", message=mem_warn)
-
-        net_block, _ = check_network_connectivity(pa.project_dir)
-        if net_block:
-            log.warning("start_agent.network_unreachable", issue=issue, role=role)
-            return net_block
-
-    pre_run_sha = None
-    if pr_number:
-        pre_run_sha = await _capture_pr_head_sha(pr_number, pa.project_dir)
-
+    plan = _LaunchPlan(
+        pa=pa,
+        cfg=cfg,
+        issue=issue,
+        role=role,
+        pr_number=pr_number,
+        resume_run_id=resume_run_id,
+        force=force,
+        budget_override=budget_override,
+        enforce_suitability=enforce_suitability,
+        override_suitability=override_suitability,
+        autonomous=autonomous,
+        model=model,
+        llm_model_override=llm_model_override,
+        skip_handoff_clear=_skip_handoff_clear,
+    )
+    if refusal := await _resolve_launch_plan(plan):
+        return refusal
     async with pa._lock:
-        if len(pa.agents) >= pa.max_concurrent:
-            return {
-                "error": f"Maximum concurrent agents reached ({pa.max_concurrent})",
-                "code": NO_FREE_SLOT,
-                "running": len(pa.agents),
-            }
+        for stage in (_claim_slot_and_worktree, _record_launch, _spawn_and_register):
+            if refusal := await stage(plan):
+                return refusal
+    _watch_started_agent(plan)
 
-        suitability_error: dict | None = None
-        if issue:
-            conflict = await _check_issue_conflict(issue, pa, force=force)
-            if conflict:
-                return conflict
-            if enforce_suitability and not override_suitability:
-                suitability_error = await check_issue_suitability(issue, role, pa.project_dir, task=launch_task)
-                # On a person's start with a PR, moving the issue to in review below may answer a label's refusal.
-                move_may_answer = not autonomous and pr_number and blocked_by_label(suitability_error)
-                if suitability_error and not move_may_answer:
-                    return suitability_error
-
-        branch_name = await _resolve_branch_name(pr_number, project_dir)
-        isolation_reasons: list[str] = []
-        cwd = await _resolve_issue_worktree(
-            issue, project_dir, branch_name=branch_name, pr_number=pr_number, reasons=isolation_reasons
-        )
-
-        if pr_number and cwd.resolve() == project_dir.resolve():
-            log.error("agent.worktree_isolation_failed", pr=pr_number, issue=issue)
-            return {"error": _isolation_error("run", pr_number, branch_name, isolation_reasons)}
-
-        _budget_override_pending: dict | None = None
-        if issue:
-            budget_error = await check_issue_budget(issue, project_dir)
-            if budget_error:
-                if not budget_override:
-                    return budget_error
-                _budget_override_pending = budget_error
-        else:
-            log.info(
-                "agent.issueless_budget_skip",
-                role=role,
-                detail="Per-issue budget N/A; per-run budget still applies",
-            )
-
-        # Last of the launch checks, so a start any other one refuses leaves the issue's labels alone.
-        review_move = await move_to_review_for_launch(
-            issue, effective_role, project_dir, pr_number=pr_number, autonomous=autonomous
-        )
-        if review_move.refusal:
-            return review_move.refusal
-        if suitability_error and not review_move.notice:
-            return suitability_error
-        if issue:
-            _evict_completed_for_issue(pa, issue)
-
-        suitability_check = None
-        if override_suitability:
-            suitability_check = SUITABILITY_OVERRIDDEN
-        elif issue and not enforce_suitability:
-            suitability_check = SUITABILITY_SKIPPED
-        assessment: dict = {SUITABILITY_CHECK_KEY: suitability_check} if suitability_check else {}
-        if developer_launch:
-            # Recorded with the run, before the spawn, so a run that fails fast always finds it at rollback.
-            assessment[PRIOR_STATE_KEY] = launch_task.state.value
-        run_id = await _create_task_run(
-            issue or None,
-            effective_role,
-            project_dir,
-            pr_number=pr_number,
-            assessment=assessment or None,
-        )
-        if run_id is None:
-            return _failed_start("Failed to create task run record", RUN_RECORD_FAILED, review_move.notice)
-
-        if _budget_override_pending:
-            await _record_budget_override(issue, run_id, _budget_override_pending, project_dir)
-
-        if not _skip_handoff_clear:
-            try:
-                from sova.runs import handoff_store
-
-                if issue:
-                    handoff_store.clear_handoff(project_dir, issue=issue)
-                else:
-                    handoff_store.clear_handoff(project_dir, issue=effective_role)
-            except Exception:  # noqa: BLE001 (non-fatal: handoff cleanup must not block agent spawn)
-                log.debug("agent.clear_handoff_failed", issue=issue or effective_role, exc_info=True)
-
-        cmd_parts = ["sova", "run"]
-        if issue:
-            cmd_parts.append(shlex.quote(issue))
-        cmd_parts.extend(["--run-id", str(run_id)])
-        if resume_run_id:
-            cmd_parts.extend(["--resume", str(resume_run_id)])
-        cmd_parts.extend(["--role", shlex.quote(effective_role), "--canonical-role"])
-        if force:
-            cmd_parts.append("--force")
-        if budget_override:
-            cmd_parts.append("--budget-override")
-        if override_suitability:
-            # The CLI's own suitability check is skipped for a --run-id spawn; the flag lets the developer
-            # role's state gate accept a human-only issue the user chose to launch anyway.
-            cmd_parts.append("--override-suitability")
-        if pr_number:
-            cmd_parts.extend(["--pr", str(pr_number)])
-
-        from sova.runs.context import merge_mcp_env
-
-        # The address-review pipeline reads the variable: a person's start admits untrusted findings to assessment.
-        gh_env = _operator_env(merge_mcp_env(gh_env, run_id, project_dir), grant=not autonomous)
-        output_dir = project_dir / ".claude" / "agent-output"
-
-        try:
-            output_dir.mkdir(parents=True, exist_ok=True)
-
-            model_override_warning = None
-            if model and not _is_runtime_model_pin(effective_role, model):
-                log.warning("agent.model_override_ignored", role=effective_role, model=model)
-                model_override_warning = (
-                    f"model override {model!r} ignored: {effective_role} runs resolve their model from config"
-                )
-            log.info(
-                "agent.spawn_direct",
-                run_id=run_id,
-                role=effective_role,
-                cwd=str(cwd),
-                cmd=cmd_parts[:4],
-            )
-            # Built fresh per call: this run's override must never be
-            # visible to a concurrently started run's environment.
-            direct_extra_env: dict[str, str] = {}
-            if effective_role == "reviewer" and _resolve_repo_context_agent_enabled(project_dir):
-                direct_extra_env.update(_codex_extra_env(gh_env) or {})
-            if _is_runtime_model_pin(effective_role, model):
-                direct_extra_env[RUN_RUNTIME_MODEL_OVERRIDE_ENV] = model
-                log.info("agent.runtime_model_override", run_id=run_id, role=effective_role, model=model)
-            if llm_model_override:
-                direct_extra_env[RUN_MODEL_OVERRIDE_ENV] = llm_model_override
-                log.info(
-                    "agent.llm_model_override",
-                    run_id=run_id,
-                    role=effective_role,
-                    model=llm_model_override,
-                )
-            process = await spawn_direct(
-                cmd_parts,
-                cwd,
-                env=gh_env,
-                output_dir=output_dir,
-                run_label=str(run_id),
-                extra_env=direct_extra_env or None,
-            )
-        except Exception as exc:  # noqa: BLE001 (any spawn failure must finalize the run rather than leave it orphaned)
-            log.error("agent.spawn_failed", run_id=run_id, error=str(exc), exc_info=True)
-            await _finalize_orphaned_run(run_id, project_dir)
-            return _failed_start(f"Failed to spawn agent process: {exc}", SPAWN_FAILED, review_move.notice)
-
-        pid = process.pid
-        # The child is running: a cancellation here must not leave its pid unrecorded, or an approval's rollback finds
-        # no live run and puts the Approve button back beside a running agent (#1663). The write finishes first.
-        await _finish_despite_cancellation(_update_task_run_pid(run_id, pid, project_dir))
-        await _update_task_run_output_path(run_id, str(output_dir / f"{run_id}.stdout"), project_dir)
-
-        # Link to lifecycle (only for issue-based runs)
-        if issue:
-            await _link_run_to_lifecycle(run_id, issue, effective_role, project_dir, pr_number=pr_number)
-
-        writer = make_output_writer(project_dir, run_id, effective_role)
-
-        agent = AgentState(
-            run_id=run_id,
-            issue=issue,
-            role=effective_role,
-            process=process,
-            output_writer=writer,
-            pr_number=pr_number,
-            pre_run_sha=pre_run_sha,
-            prompt=" ".join(cmd_parts),
-            project_dir=project_dir,
-            worktree_path=cwd,
-        )
-        pa.agents[run_id] = agent
-
-    agent.reader_task = asyncio.create_task(_read_output(agent))
-    agent.stderr_task = asyncio.create_task(_read_stderr(agent))
-    _start_resource_monitoring(agent, project_dir, pid)
-    wait_task = asyncio.create_task(_wait_and_finalize(pa, agent))
-    _background_tasks.add(wait_task)
-    wait_task.add_done_callback(_background_tasks.discard)
-    hold_spawn_claim(project_dir, run_id, wait_task)
-    if developer_launch:
-        transition_task = asyncio.create_task(_transition_to_in_progress(issue, pa.project_dir))
-        _background_tasks.add(transition_task)
-        transition_task.add_done_callback(_background_tasks.discard)
-
-    log.info("agent.started", issue=issue, pid=pid, run_id=run_id, cwd=str(cwd), project_dir=str(project_dir))
-
+    issue, role, run_id, pid = plan.issue, plan.effective_role, plan.run_id, plan.agent.process.pid
+    log.info("agent.started", issue=issue, pid=pid, run_id=run_id, cwd=str(plan.cwd), project_dir=str(project_dir))
     label = f"#{issue}" if issue else "Agent"
-    role_label = effective_role.capitalize()
     hooks.emit_feed(
-        f"{label} {role_label} started",
+        f"{label} {role.capitalize()} started",
         category="agent",
-        metadata={"run_id": run_id, "issue": issue, "role": effective_role},
+        metadata={"run_id": run_id, "issue": issue, "role": role},
     )
 
-    result = {"status": "started", "pid": pid, "run_id": run_id, "role": effective_role}
-    if model_override_warning:
-        result["warnings"] = [model_override_warning]
-    return _with_notice(result, review_move.notice)
+    result = {"status": "started", "pid": pid, "run_id": run_id, "role": role}
+    if plan.model_warning:
+        result["warnings"] = [plan.model_warning]
+    return _with_notice(result, plan.review_move.notice)
 
 
 async def stop_agent(
