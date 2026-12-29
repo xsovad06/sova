@@ -13,7 +13,14 @@ import respx
 from httpx import Response
 from structlog.testing import capture_logs
 
-from sova.adapters.base import AdapterError, AssigneeUnavailableError, PriorityUnavailableError, TaskFilters, TaskState
+from sova.adapters.base import (
+    AdapterError,
+    AssigneeUnavailableError,
+    LabelUnavailableError,
+    PriorityUnavailableError,
+    TaskFilters,
+    TaskState,
+)
 from sova.adapters.jira import (
     _DEFAULT_TRANSITIONS,
     _JIRA_STATUS_TO_STATE,
@@ -1285,6 +1292,24 @@ class TestSetAssignee:
         ]
 
     @respx.mock
+    @pytest.mark.parametrize(
+        ("name", "reason"),
+        [
+            ("Jane Doe", "Jane Doe: they may not be assignable"),
+            ("", "may not allow unassigned issues"),
+        ],
+    )
+    async def test_a_refused_change_says_why(self, name: str, reason: str) -> None:
+        respx.get(self._SEARCH).mock(
+            return_value=Response(200, json=[{"accountId": "acc-123", "displayName": "Jane Doe"}])
+        )
+        respx.put(self._ISSUE).mock(return_value=Response(400, text="refused"))
+        adapter = _adapter()
+
+        with pytest.raises(AssigneeUnavailableError, match=reason):
+            await adapter.set_assignee("1", name)
+
+    @respx.mock
     async def test_a_forbidden_change_says_why(self) -> None:
         respx.put(self._ISSUE).mock(return_value=Response(403, text="Forbidden"))
         adapter = _adapter()
@@ -1324,6 +1349,7 @@ class TestSetAssignee:
             pytest.param(lambda adapter: adapter.set_assignee("1", ""), id="assignee"),
             pytest.param(lambda adapter: adapter.set_assignee("1", "Jane Doe"), id="people search"),
             pytest.param(lambda adapter: adapter.set_priority("1", Priority.HIGH), id="priority"),
+            pytest.param(lambda adapter: adapter.change_labels("1", add=["backend"]), id="labels"),
         ],
     )
     async def test_a_lost_connection_is_an_adapter_error(
@@ -1338,11 +1364,55 @@ class TestSetAssignee:
 
     @respx.mock
     async def test_a_rejected_update_raises(self) -> None:
-        respx.put(self._ISSUE).mock(return_value=Response(400, text="Bad request"))
+        respx.put(self._ISSUE).mock(return_value=Response(500, text="Bad request"))
         adapter = _adapter()
 
         with pytest.raises(RuntimeError, match="TEST-1"):
             await adapter.set_assignee("1", "")
+
+
+class TestChangeLabels:
+    _ISSUE = "https://test.atlassian.net/rest/api/3/issue/TEST-1"
+
+    @respx.mock
+    async def test_one_request_carries_every_change(self) -> None:
+        route = respx.put(self._ISSUE).mock(return_value=Response(204))
+
+        respx.get(self._ISSUE).mock(return_value=Response(200, json={"fields": {"labels": ["Agent:Human-Only"]}}))
+
+        await _adapter().change_labels("1", add=["agent:ready"], remove=["agent:human-only"])
+
+        [call] = route.calls
+        removals = [{"remove": "agent:human-only"}, {"remove": "Agent:Human-Only"}]
+        assert json.loads(call.request.content) == {"update": {"labels": [{"add": "agent:ready"}, *removals]}}
+
+    @respx.mock
+    @pytest.mark.parametrize(
+        ("status", "error", "reason"),
+        [
+            (400, LabelUnavailableError, "may not be editable"),
+            (403, LabelUnavailableError, "may not edit"),
+            (500, RuntimeError, "Failed to change the labels of issue TEST-1"),
+        ],
+    )
+    async def test_a_rejected_update_raises(self, status: int, error: type[Exception], reason: str) -> None:
+        respx.get(self._ISSUE).mock(return_value=Response(200, json={"fields": {"labels": []}}))
+        respx.put(self._ISSUE).mock(return_value=Response(status, text="Bad request"))
+        adapter = _adapter()
+
+        with pytest.raises(error, match=reason):
+            await adapter.change_labels("1", remove=["agent:ready"])
+
+    @respx.mock
+    async def test_a_label_with_a_space_is_refused_before_the_request(self) -> None:
+        route = respx.put(self._ISSUE)
+
+        adapter = _adapter()
+
+        with pytest.raises(LabelUnavailableError, match="area: core"):
+            await adapter.change_labels("1", add=["area: core"])
+
+        assert not route.called
 
 
 class TestAddReviewer:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -44,6 +44,10 @@ class PriorityUnavailableError(IssueChangeRefusedError):
 
 class AssigneeUnavailableError(IssueChangeRefusedError):
     """Raised when the tracker has no such person, or does not let them be assigned to the issue."""
+
+
+class LabelUnavailableError(IssueChangeRefusedError):
+    """Raised when the tracker has no such label, or cannot have one with that name."""
 
 
 class TaskState(StrEnum):
@@ -279,6 +283,16 @@ class TaskAdapter(ABC):
     @abstractmethod
     async def remove_label(self, task_id: str, label: str) -> None:
         """Remove a label from the task."""
+
+    @abstractmethod
+    async def change_labels(self, task_id: str, *, add: Sequence[str] = (), remove: Sequence[str] = ()) -> None:
+        """Add the labels in *add*, then remove those in *remove*, for a person editing the task.
+
+        Every other label stays, one in *remove* the task does not carry is no error, and unlike ``remove_label`` a
+        write the tracker does not do raises: ``LabelUnavailableError`` for a label it cannot give the task. Only a
+        label SOVA owns is ever created on the tracker for it, except on Jira, whose free-text labels come into
+        being on first use.
+        """
 
     # Egress-filtered methods (Template Method pattern) -------------------
 
