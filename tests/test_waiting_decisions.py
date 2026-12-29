@@ -15,6 +15,7 @@ import pytest
 
 from sova.config.models import ProjectConfig, SupervisorConfig
 from sova.core.steps.post_review_summary import _action
+from sova.dashboard.services.work_item_service import _build_pr_item
 from sova.git.pr import get_pr_review_data
 from sova.supervisor.progression import PRInfo, ProgressionAction, TaskProgressionEngine
 from sova.utils.review_markers import QUESTION_LABEL, RESOLVED_QUESTION_LABEL, format_address_summary
@@ -288,6 +289,46 @@ class TestResolution:
         assert primary is None
         assert [a["id"] for a in secondary] == ["address_pr", "review_pr", "integrate"]
         assert work_stage(WorkItemState.PR_NEEDS_DECISION) is WorkStage.NEEDS
+
+
+class TestTheCard:
+    def _item(self, *, cycles: int, cap: int, url: str = "https://github.com/o/r/pull/7") -> dict:
+        earlier = [_summary(head=_OLD, at=f"2026-12-1{n}T10:00:00Z") for n in range(1, cycles)]
+        review = _verdict_review("revise", at="2026-12-10T10:00:00Z", head=_OLD)
+        rows = [_row("thread:T1"), _row("comment:9@abcdef12", question="Which name?", comment_id=None)]
+        verdict = parse_review_history([review, *earlier, _summary(*rows)], trusted_login=_ME)
+        return _build_pr_item(_pr("T1", url=url), None, None, "5", sova_verdict=verdict, max_address_cycles=cap)
+
+    def test_it_lists_each_finding_with_its_question_and_link(self) -> None:
+        item = self._item(cycles=1, cap=3)
+
+        assert (item["state"], item["state_label"]) == ("pr_needs_decision", "Needs your decision")
+        finding = "docs/x.md:201: The 20% target is not met"
+        assert item["waiting_findings"] == [
+            {"finding": finding, "question": _QUESTION, "url": "https://github.com/o/r/pull/7#discussion_r991"},
+            {"finding": finding, "question": "Which name?", "url": "https://github.com/o/r/pull/7#issuecomment-9"},
+        ]
+        assert item["matched_reason"].startswith("2 findings wait for your decision")
+
+    @pytest.mark.parametrize(
+        ("cycles", "cap", "sentence"),
+        [
+            (2, 3, "uses cycle 3 of 3 of this PR's address budget."),
+            (3, 3, "This PR's address budget (3) is used up; a run that pushes a change is cycle 4."),
+            (2, 0, "is this PR's address cycle 3 (no limit is set)."),
+        ],
+    )
+    def test_address_pr_asks_first_and_names_the_cycle(self, cycles: int, cap: int, sentence: str) -> None:
+        item = self._item(cycles=cycles, cap=cap)
+
+        assert item["primary_action"] is None
+        by_id = {a["id"]: a for a in item["secondary_actions"]}
+        confirm = by_id["address_pr"]["confirm"]
+        assert "left 2 findings for you on purpose" in confirm["message"]
+        assert confirm["message"].endswith(sentence)
+        assert "confirm" not in by_id["review_pr"]
+        # Integrate keeps its own prompt, which names what is still open.
+        assert "2 findings wait for your decision." in by_id["integrate"]["merge_blockers"]
 
 
 class TestBatchedThreadIds:

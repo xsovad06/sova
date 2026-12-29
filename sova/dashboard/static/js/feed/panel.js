@@ -126,6 +126,9 @@ function _announce(open) {
 
 export function isOpen() { return !!(_panel && _panel.isOpen()); }
 
+// Opens the panel from outside the feed (the Work page's Ask SOVA). Nothing happens on a page without it.
+export function open() { if (_panel) _panel.open(); }
+
 export function init() {
   var el = document.getElementById('feed-panel');
   if (!el) return;

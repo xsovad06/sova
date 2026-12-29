@@ -340,6 +340,19 @@ sockets[0].onMessage({ type: 'conversation', event: 'proposal', conversation_id:
 sockets[0].onMessage({ type: 'conversation', event: 'turn_finished', conversation_id: 7, message_id: 2 });
 await tick();
 out.lateCardKeptAfterFetch = elements['feed-conversation'].innerHTML.includes('Start a run on #43');
+// A page that asks on the user's behalf (the Work page's Ask SOVA): one bound conversation, its first question sent.
+posts.length = 0;
+const asking = m.startConversation(42, 'What are my options?');
+out.askPosted = JSON.stringify(posts) === JSON.stringify([['/api/conversations', { issue: '42', message: 'What are my options?' }]]);
+answer(reply({ conversation: { id: 9, title: 'What are my options?', issue_number: '42', status: 'open' },
+               turn: { user_message: { id: 20, conversation_id: 9, role: 'user', content: 'What are my options?', status: 'done' },
+                       assistant_message: { id: 21, conversation_id: 9, role: 'assistant', content: '', status: 'running' } } }));
+await asking;
+out.askShown = m.activeTab() === 9 && elements['feed-conversation'].innerHTML.includes('What are my options?')
+  && elements['feed-tabs'].innerHTML.includes('is-running');
+const refused = m.startConversation(43, 'And this one?').then(() => 'opened', (e) => e.message);
+answer(reply({ detail: 'Two conversations already run' }, 409));
+out.askRefused = [await refused, m.activeTab()];
 console.log(JSON.stringify(out));
 """  # noqa: E501 (embedded JavaScript, wrapped by its own style)
 
@@ -407,3 +420,12 @@ def test_a_decided_card_is_never_put_back_to_pending(cards: dict) -> None:
 
 def test_a_card_the_socket_delivered_survives_an_older_catch_up_fetch(cards: dict) -> None:
     assert cards["lateCardKeptAfterFetch"]
+
+
+def test_a_page_can_open_a_bound_conversation_with_its_first_question_sent(cards: dict) -> None:
+    assert cards["askPosted"]
+    assert cards["askShown"]
+
+
+def test_a_refused_question_reaches_the_page_and_opens_no_tab(cards: dict) -> None:
+    assert cards["askRefused"] == ["Two conversations already run", 9]

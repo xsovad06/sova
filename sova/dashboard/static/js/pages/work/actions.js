@@ -1,4 +1,6 @@
 import { registerActions } from '../../components/actions.js';
+import { startConversation } from '../../feed/conversations.js';
+import { open as openFeed } from '../../feed/panel.js';
 import { openLog } from '../agents/log-viewer.js';
 import { loadBoard, setDragging, showStage, toggleGroup, toggleHidden } from './board.js';
 import { isSelected, select } from './selection.js';
@@ -151,9 +153,15 @@ function _prCommand(issue, prNumber, command) {
 // One of the work item's own actions (the board entry's `actions`, from sova.work.state on the server): its
 // handler and arguments say what to run, so the page needs no table of which state offers what. An action
 // carrying merge_blockers (an Integrate on a PR not fully ready) asks first, listing each unmet condition, in
-// the warning style (which opens with Cancel focused).
+// the warning style (which opens with Cancel focused), and so does one carrying the server's own `confirm`
+// (Address PR on a PR whose last cycle left findings for the user on purpose).
 async function _runServerAction(issue, action) {
   var a = (action && action.handler_args) || {};
+  var ask = action && action.confirm;
+  if (ask) {
+    var go = await sovaConfirm(ask.message, { title: ask.title, confirmText: ask.confirm_text, confirmClass: 'warning' });
+    if (!go) return;
+  }
   var blockers = (action && action.merge_blockers) || [];
   if (blockers.length) {
     var ok = await sovaConfirm('This PR is not fully ready to merge. Run ' + action.label + ' anyway?', {
@@ -208,6 +216,16 @@ function _copyPrompt(issue, pr, line, openIn) {
       throw new Error('Copying was refused.' + manual);
     }
     return 'Copied. Paste it into ' + where + '.';
+  });
+}
+
+// A question about the card's issue, answered in a new conversation tab of the activity panel. It starts a read-only
+// turn, never an agent run, so the board does not change and is not reloaded; a refusal shows on the card.
+function _ask(issue, pr, message) {
+  return runTrackedAction(actionKey(issue, pr), 'Asking SOVA', async function() {
+    await startConversation(issue, message);
+    openFeed();
+    return 'Asked. The answer comes in the activity panel.';
   });
 }
 
@@ -290,6 +308,7 @@ export function init() {
     'work-rebase': function(el, e, issue) { _rebase(issue); },
     'work-hide': function(el, e, issue) { _setHidden(issue, true); },
     'work-unhide': function(el, e, issue) { _setHidden(issue, false); },
+    'work-ask': function(el, e, issue, pr, message) { _ask(issue, pr, message); },
     'work-copy-prompt': function(el, e, issue, pr, line, openIn) { _copyPrompt(issue, pr, line, openIn); },
     'work-toggle-group': function(el, e, stage) { toggleGroup(stage); },
     'work-toggle-hidden': function() { toggleHidden(); },

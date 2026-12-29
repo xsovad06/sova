@@ -489,6 +489,37 @@ async def _pr_section(issue: str, cfg: ProjectConfig, project_dir: Path | None) 
         verdict=status.review_decision or None,
         mergeable=status.mergeable,
         url=status.url,
+        work_state=await _pr_work_state(issue, pr_number, cfg, project_dir)
+        if status.state == "OPEN"
+        else _not_applicable("The PR is not open"),
+    )
+
+
+async def _pr_work_state(issue: str, pr_number: int, cfg: ProjectConfig, project_dir: Path | None) -> dict:
+    """Where the Work board has the PR, the resolver's reasons, and the findings that wait for the operator.
+
+    A section of its own: a failed read leaves the PR's other fields standing and says that this one is unknown.
+    """
+    from sova.dashboard.services.work_item_service import get_pr_work_state
+
+    try:
+        running = await _newest_run(issue, TaskRun.status == "running", project_dir)
+        found = await get_pr_work_state(issue, pr_number, running=running is not None, cfg=cfg, project_dir=project_dir)
+    except Exception as e:  # noqa: BLE001 (a GitHub or config or database error leaves only this part unknown)
+        log.warning("mcp.explain.work_state_unavailable", pr=pr_number, error_type=type(e).__name__, exc_info=True)
+        return _unavailable(f"The PR's state could not be worked out ({type(e).__name__})")
+    if found is None:
+        # The caller has read the PR as open, so its absence from the list (a limit, a race) is an unknown.
+        return _unavailable("The PR was not in the list of open PRs, so its state is unknown")
+    waiting = [
+        {"finding": _clip(row["finding"], 500), "question": _clip(row["question"]), "url": row["url"]}
+        for row in found["waiting_findings"]
+    ]
+    return _ok(
+        state=found["state"],
+        label=found["state_label"],
+        reasons=[_clip(reason, 500) for reason in found["reasons"]],
+        waiting_findings=waiting,
     )
 
 
@@ -563,8 +594,9 @@ async def explain_issue(
 
     Sections: ``issue`` (title, state label, body, recent comments), ``runs`` (each run with its result line),
     ``failed_step`` (the newest failed run's step and error), ``last_output_lines`` (of the newest run), ``pr``
-    (state and verdict), ``handoff`` (the active one) and ``worktree`` (path, exists, dirty, branch_exists). An
-    issue with no runs has an empty ``runs`` list (a real result) and its run-derived sections not applicable.
+    (state, verdict and ``work_state``: its Work board state, why, and the findings left for the operator),
+    ``handoff`` (the active one) and ``worktree`` (path, exists, dirty, branch_exists). An issue with no runs has an
+    empty ``runs`` list (a real result) and its run-derived sections not applicable.
 
     Raises:
         RunNotFoundError: *run_id* names no run.

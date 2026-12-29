@@ -1512,6 +1512,82 @@ if (scenario === 'start-no-slot') {
   out.elsewhereWithoutClipboard = await click();
   setClipboard({ writeText: async (text) => { copied.push(text); } });
   out.elsewhere = await click();
+} else if (scenario === 'waiting-decision') {
+  // The card and the drawer of a PR that waits for the user's decision, over a board the real service built, then a
+  // click on each of its buttons: Address PR asks first, Ask SOVA starts a bound conversation and opens the panel.
+  const listeners = [];
+  document.body.addEventListener = (type, fn) => listeners.push(fn);
+  let html = '';
+  const drawerEl = panelStub();
+  Object.defineProperty(drawerEl, 'innerHTML', { get: () => html, set(v) { html = v; } });
+  const feedEl = panelStub();
+  const els = {
+    'work-board': {
+      innerHTML: '', scrollLeft: 0, contains: () => false, querySelectorAll: () => [], addEventListener() {},
+    },
+    'work-drawer': drawerEl, 'feed-panel': feedEl,
+    'work-board-error': { textContent: '', classList: { toggle() {} } },
+  };
+  document.getElementById = (id) => els[id] || null;
+  real('actionKey');
+  routes = { 'GET /api/work/board': [200, JSON.parse(process.env.BOARD_JSON)] };
+  const js = (...parts) => import(pathToFileURL(path.join(staticDir, 'js', ...parts)).href);
+  const shared = await js('components', 'actions.js');
+  const panel = await js('feed', 'panel.js');
+  const conversations = await js('feed', 'conversations.js');
+  const selection = await work('selection');
+  const board = await work('board');
+  const drawer = await work('drawer');
+  const actions = await work('actions');
+  shared.init();
+  actions.init();
+  drawer.init();
+  panel.init();
+  await board.loadBoard();
+  out.board = els['work-board'].innerHTML;
+  for (const key of JSON.parse(process.env.NUMBERS)) {
+    selection.select(key);
+    out[key] = html;
+  }
+  selection.select(3);
+  const runs = [];
+  globalThis.runTrackedAction = async (key, label, fn) => {
+    const run = { key, label };
+    runs.push(run);
+    try { run.message = await fn(); } catch (e) { run.error = e.message; }
+    return run;
+  };
+  const confirms = [];
+  let answer = false;
+  globalThis.sovaConfirm = async (message, opts) => { confirms.push({ message, opts }); return answer; };
+  const click = async (action) => {
+    const args = new RegExp('data-action="' + action + '" data-args="([^"]*)"').exec(out['3'])[1]
+      .replace(/&quot;/g, '"').replace(/&amp;/g, '&');
+    const attrs = { 'data-action': action, 'data-args': args };
+    listeners.forEach((fn) => fn({ target: { closest: () => ({ getAttribute: (k) => attrs[k] }) } }));
+    for (let i = 0; i < 20; i++) await tick();
+  };
+  const posted = () => requests.filter((r) => r.key.startsWith('POST'));
+  await click('work-run-action');
+  out.cancelled = { confirms: confirms.slice(), posts: posted().length, runs: runs.length };
+  answer = true;
+  routes['POST /api/agents/command'] = [200, {}];
+  await click('work-run-action');
+  out.confirmed = posted().map((r) => [r.key, r.body]);
+  requests.length = 0;
+  runs.length = 0;
+  routes['POST /api/conversations'] = [409, { detail: 'Two conversations already run' }];
+  await click('work-ask');
+  out.refused = { run: runs[0], open: feedEl.open, tab: conversations.activeTab() };
+  const turn = { user_message: { id: 1, role: 'user', content: 'q', status: 'done' },
+                 assistant_message: { id: 2, role: 'assistant', content: '', status: 'running' } };
+  routes['POST /api/conversations'] = [200, { conversation: { id: 12, title: 'q', issue_number: '3' }, turn }];
+  requests.length = 0;
+  await click('work-ask');
+  out.asked = {
+    posts: posted().map((r) => [r.key, r.body]), run: runs[1], open: feedEl.open, tab: conversations.activeTab(),
+    boardReloads: requests.filter((r) => r.key === 'GET /api/work/board').length,
+  };
 } else if (scenario === 'drawer-close') {
   // The drawer is a shared side panel: its outside-click rules are the panel's, with the drawer's keepOpen list.
   const drawerEl = panelStub({ contains: (t) => !!(t && t.inDrawer) });
@@ -2932,6 +3008,92 @@ class TestDecisionCards:
         assert out["elsewhere"]["message"] == "Copied. Paste it into a new session in /repo/primary."
         assert "a new session in /repo/primary" in out["elsewhereWithoutClipboard"]["error"]
         assert out["elsewhereWithoutClipboard"]["error"].endswith(line), "the line itself stays the server's text"
+
+
+class TestWaitingForADecision:
+    """A PR whose last address cycle left findings for the user: the card, the drawer and both buttons (#1717)."""
+
+    _URL = "https://github.com/o/r/pull/7#discussion_r991"
+    _WAITING = [
+        {"finding": "docs/x.md:201: the <b>target</b>", "question": "Widen the scope, or lower it?", "url": _URL},
+        {"finding": "a.py:3: the port", "question": "", "url": "javascript:alert(1)"},
+    ]
+
+    async def _render(self, tmp_path: Path) -> dict:
+        _, secondary = get_actions(WorkItemState.PR_NEEDS_DECISION, issue_number="3", pr_number=7)
+        confirm = {"title": "Address this PR again?", "message": "Cycle 3 of 3.", "confirm_text": "Address PR anyway"}
+        actions = [{**a, "confirm": confirm} if a["id"] == "address_pr" else a for a in secondary]
+        pr = {"number": 7, "url": "https://github.com/o/r/pull/7", "thread_total": 5, "thread_resolved": 3}
+        waiting = {"waiting_findings": self._WAITING, "secondary_actions": actions, "pr_number": 7, "pr_details": pr}
+        items = [
+            {**_item(3, "pr_needs_decision"), **waiting},
+            {**_item(4, "pr_needs_decision", mode="interactive"), **waiting},
+            {**_item(0, "pr_needs_decision"), **waiting, "issue_number": None, "suitability": None},
+        ]
+        payload = await _build(items, [_task(3), _task(4)], project=tmp_path)
+        env = {"BOARD_JSON": json.dumps(payload), "NUMBERS": json.dumps([3, 4, "pr:7"])}
+        return _run_node(tmp_path, "waiting-decision", env)
+
+    @staticmethod
+    def _actions(drawer: str) -> list[str]:
+        """The labels of the drawer's own buttons, its icon-only close button left out."""
+        return [label for label in _button_labels(drawer.partition("sova-work-drawer-body")[0]) if label]
+
+    async def test_the_card_names_how_many_wait_and_the_drawer_lists_each(self, tmp_path: Path) -> None:
+        out = await self._render(tmp_path)
+
+        assert out["board"].count("2 findings wait for your decision</span>") == 3
+        first, interactive, pr_only = out["board"].split("data-work-card")[1:4]
+        assert _button_labels(first) == ["Ask SOVA", "Address PR"]
+        ask, address = first.split("<button")[1:]
+        assert "sova-btn-primary" in ask
+        assert "sova-btn-primary" not in address
+        ask_args = re.search(r'data-action="work-ask" data-args="[^"]*"', ask)
+        assert ask_args
+        assert ask_args[0] in out["3"]
+        assert _button_labels(interactive) == ["Ask SOVA"]
+        assert "Ask SOVA" not in _button_labels(pr_only)
+        header, _, body = out["3"].partition("sova-work-drawer-body")
+        assert self._actions(out["3"]) == ["Ask SOVA", "Address PR", "Review PR", "Integrate PR"]
+        assert "sova-btn-primary" in header.partition("Ask SOVA")[0].rpartition("<button")[2]
+        assert body.count("data-waiting") == 2
+        assert ">1. Widen the scope, or lower it?</p>" in body
+        assert ">2. The agent gave no question for this finding.</p>" in body
+        assert f'href="{self._URL}"' in body
+        assert "the &lt;b&gt;target&lt;/b&gt;" in body
+        assert "javascript:" not in body
+
+    async def test_an_interactive_card_only_asks_and_a_pr_with_no_issue_only_addresses(self, tmp_path: Path) -> None:
+        """A conversation is bound to an issue, and an interactive issue starts no agent."""
+        out = await self._render(tmp_path)
+
+        assert self._actions(out["4"]) == ["Ask SOVA"]
+        assert self._actions(out["pr:7"]) == ["Address PR", "Review PR", "Integrate PR"]
+
+    async def test_address_pr_runs_only_after_its_confirmation(self, tmp_path: Path) -> None:
+        out = await self._render(tmp_path)
+
+        (asked,) = out["cancelled"]["confirms"]
+        assert asked["message"] == "Cycle 3 of 3."
+        assert (asked["opts"]["title"], asked["opts"]["confirmText"]) == ("Address this PR again?", "Address PR anyway")
+        assert (out["cancelled"]["posts"], out["cancelled"]["runs"]) == (0, 0)
+        command = {"command": "address-pr", "args": {"issue": "3", "pr": 7}}
+        assert out["confirmed"] == [["POST /api/agents/command", command]]
+
+    async def test_ask_sova_sends_the_first_question_in_a_bound_conversation(self, tmp_path: Path) -> None:
+        out = await self._render(tmp_path)
+
+        question = (
+            "PR #7 waits for my decision on 2 findings. What happened, what are my options for each, "
+            "and what do you recommend?"
+        )
+        assert out["asked"]["posts"] == [["POST /api/conversations", {"issue": "3", "message": question}]]
+        assert (out["asked"]["open"], out["asked"]["tab"]) == (True, 12)
+        assert out["asked"]["run"]["key"] == "issue:3"
+        assert out["asked"]["boardReloads"] == 0
+        # A refusal shows on the card and opens nothing.
+        assert out["refused"]["run"]["error"] == "Two conversations already run"
+        assert (out["refused"]["open"], out["refused"]["tab"]) == (False, "activity")
 
 
 class TestDrawerClosesOnAClickOutside:

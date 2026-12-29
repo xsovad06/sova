@@ -119,17 +119,23 @@ _NO_RUN_WINS = sys.maxsize
 _ORPHAN_KILL_AFTER = timedelta(days=2)
 
 _periods_cache: dict[tuple[str, str, date], tuple[float, list[dict]]] = {}
-# The work items whose review budget ran out, as last read from the snapshot, per project. The snapshot is dropped by
-# any write that changes it and absent before its first build; a need that is still true must not vanish then.
+# The work items held for the user (_HELD_STATES), as last read from the snapshot, per project. The snapshot is
+# dropped by any write that changes it and absent before its first build; a need that is still true must not vanish
+# then.
 # Process state: with more than one worker process each keeps its own copy, so a need whose snapshot was dropped in
 # one worker only can flip between requests. The dashboard server is one process per project.
-_last_exhausted: dict[str, list[dict]] = {}
+_last_held: dict[str, list[dict]] = {}
+# The work item states no agent moves on, and the kind of need each one is.
+_HELD_STATES = {
+    WorkItemState.PR_REVIEW_EXHAUSTED.value: "review_exhausted",
+    WorkItemState.PR_NEEDS_DECISION.value: "needs_decision",
+}
 
 
 def reset_activity_cache() -> None:
-    """Forget the cached period lines and the remembered review budgets. Test-only."""
+    """Forget the cached period lines and the remembered held items. Test-only."""
     _periods_cache.clear()
-    _last_exhausted.clear()
+    _last_held.clear()
 
 
 def resolve_zone(name: str | None) -> tzinfo:
@@ -514,36 +520,36 @@ def _group_entries(
     return entries
 
 
-def _exhausted_items(project_dir: Path | None) -> list[dict]:
-    """The work items whose address-review budget ran out, from the last work-items snapshot (never a build). With
-    no snapshot (none built yet, or a write dropped it) the items last seen stand, so a need that is still true does
-    not vanish and come back as new."""
+def _held_items(project_dir: Path | None) -> list[dict]:
+    """The work items held for the user (an address-review budget that ran out, or findings left for them to decide),
+    from the last work-items snapshot (never a build). With no snapshot (none built yet, or a write dropped it) the
+    items last seen stand, so a need that is still true does not vanish and come back as new."""
     memory_key = str(project_dir)
     snapshot = peek_snapshot("work_items", project_dir)
     if snapshot is None:
-        return list(_last_exhausted.get(memory_key, []))
-    exhausted = WorkItemState.PR_REVIEW_EXHAUSTED
+        return list(_last_held.get(memory_key, []))
     found = []
     for item in snapshot.payload.get("items") or []:
-        if not isinstance(item, dict) or item.get("state") != exhausted.value:
+        if not isinstance(item, dict) or item.get("state") not in _HELD_STATES:
             continue
         issue = str(item["issue_number"]) if item.get("issue_number") else None
         pr = item.get("pr_number")
         if issue or pr:
-            found.append({"issue_number": issue, "pr_number": pr})
-    _last_exhausted[memory_key] = found
+            waiting = len(item.get("waiting_findings") or [])
+            found.append({"issue_number": issue, "pr_number": pr, "state": item["state"], "waiting": waiting})
+    _last_held[memory_key] = found
     return found
 
 
-def _forget_exhausted(project_dir: Path | None, item: dict) -> None:
-    """Drop ``item`` from the remembered review budgets: its group has since merged, so it is no longer true."""
+def _forget_held(project_dir: Path | None, item: dict) -> None:
+    """Drop ``item`` from the remembered held items: its group has since merged, so it is no longer true."""
     memory_key = str(project_dir)
-    if memory_key in _last_exhausted:
-        _last_exhausted[memory_key] = [i for i in _last_exhausted[memory_key] if i != item]
+    if memory_key in _last_held:
+        _last_held[memory_key] = [i for i in _last_held[memory_key] if i != item]
 
 
-def _exhausted_key(item: dict, pr_keys: dict[int, str]) -> str:
-    """The group key of an exhausted work item: its issue, else the issue its PR's runs belong to, else the PR."""
+def _held_key(item: dict, pr_keys: dict[int, str]) -> str:
+    """The group key of a held work item: its issue, else the issue its PR's runs belong to, else the PR."""
     issue, pr = item["issue_number"], item["pr_number"]
     return f"issue:{issue}" if issue else pr_keys.get(pr, f"pr:{pr}")
 
@@ -629,7 +635,7 @@ def _kill_attention(
     return found
 
 
-def _exhausted_attention(
+def _held_attention(
     items: list[dict],
     pr_keys: dict[int, str],
     groups: dict[str, dict],
@@ -637,21 +643,20 @@ def _exhausted_attention(
     address_runs: dict[str, int],
     project_dir: Path | None,
 ) -> list[_Need]:
-    """One need per work item whose address-review budget ran out, under the key the run history gives its group
+    """One need per work item held for the user, under the key the run history gives its group
     (a PR-only item joins its issue when a run links them), skipping groups with a run going (a hand-started Address
-    review is in progress, not out of budget) and groups that have merged (the item is forgotten: it is stale, as
+    review is in progress, not waiting) and groups that have merged (the item is forgotten: it is stale, as
     when the snapshot was dropped by the merge write). The token is the PR and its last Address review run, which
-    stay fixed while the budget stays spent, so an unrelated later run does not make the same need new."""
-    color = state_color(WorkItemState.PR_REVIEW_EXHAUSTED)
+    stay fixed while the PR stays held, so an unrelated later run does not make the same need new."""
     found = []
     for item in items:
         pr = item["pr_number"]
-        key = _exhausted_key(item, pr_keys)
+        key = _held_key(item, pr_keys)
         if key in working:
             continue
         group = groups.get(key)
         if group is not None and HistoryState(group["state"]) == HistoryState.MERGED:
-            _forget_exhausted(project_dir, item)
+            _forget_held(project_dir, item)
             continue
         run_id = address_runs.get(key)
         if pr and run_id:
@@ -662,17 +667,16 @@ def _exhausted_attention(
             token = f"pr:{pr}"
         else:
             token = key
-        need_text = narrate.review_exhausted()
-        found.append(
-            _Need("review_exhausted", key, issue_of_key(key), pr, need_text, color, token, run_id or _NO_RUN_WINS)
-        )
+        kind, color = _HELD_STATES[item["state"]], state_color(item["state"])
+        text = narrate.needs_decision(item["waiting"]) if kind == "needs_decision" else narrate.review_exhausted()
+        found.append(_Need(kind, key, issue_of_key(key), pr, text, color, token, run_id or _NO_RUN_WINS))
     return found
 
 
 def _attention_items(needs: list[_Need], project_dir: Path | None) -> list[dict]:
     """What waits on the user, one item per issue (else PR, else run). On a clash the need about the newer run wins
     (a failure after the review budget ran out is shown as the failure, with its own identity); a tie goes to the
-    later need, so the caller lists a plain failure first, then a watchdog kill, then a review budget."""
+    later need, so the caller lists a plain failure first, then a watchdog kill, then a held PR."""
     chosen: dict[str, _Need] = {}
     for need in needs:
         held = chosen.get(need.key)
@@ -688,7 +692,7 @@ async def build_activity(project_dir: Path | None, tz_name: str | None, *, now: 
     today = now_utc.astimezone(zone).date()
     since = local_midnight(today, zone)
     attention_since = local_midnight(today - timedelta(days=_ATTENTION_DAYS), zone)
-    exhausted = _exhausted_items(project_dir)
+    held_prs = _held_items(project_dir)
 
     async with await get_session(project_dir) as session, session.begin():
         history = await get_grouped_history(session, since=since, limit=_TODAY_GROUP_LIMIT)
@@ -701,15 +705,15 @@ async def build_activity(project_dir: Path | None, tz_name: str | None, *, now: 
         background_counts = await _background_counts(session, since)
         conversation_entries = await _conversation_entries(session, since)
         # Attention is not a day's work: what still waits on the user from before midnight stays in view. It reads the
-        # group keys whose newest run did not succeed, plus the groups of the kills and review budgets, and judges
+        # group keys whose newest run did not succeed, plus the groups of the kills and held PRs, and judges
         # only those: no run of a group that is fine is loaded.
         kill_refs = await _kill_refs(session, kills)
-        pr_keys = await _pr_keys(session, {i["pr_number"] for i in exhausted if not i["issue_number"]})
-        exhausted_keys = [_exhausted_key(item, pr_keys) for item in exhausted]
+        pr_keys = await _pr_keys(session, {i["pr_number"] for i in held_prs if not i["issue_number"]})
+        held_keys = [_held_key(item, pr_keys) for item in held_prs]
         candidates = await unsettled_keys(session, attention_since, _ATTENTION_GROUP_LIMIT)
-        wanted = [*candidates, *(ref[0] for ref in kill_refs.values()), *exhausted_keys]
+        wanted = [*candidates, *(ref[0] for ref in kill_refs.values()), *held_keys]
         unsettled = await newest_groups(session, list(dict.fromkeys(wanted)))
-        address_runs = await newest_run_ids(session, exhausted_keys, "address-review")
+        address_runs = await newest_run_ids(session, held_keys, "address-review")
         periods = await _cached_periods(session, project_dir, today, zone)
 
     groups = {g["key"]: g for g in history["groups"]}
@@ -722,7 +726,7 @@ async def build_activity(project_dir: Path | None, tz_name: str | None, *, now: 
     needs = [
         *_group_attention(unsettled, candidates, working),
         *_kill_attention(unsettled, working, kills, kill_refs, now_utc),
-        *_exhausted_attention(exhausted, pr_keys, unsettled, working, address_runs, project_dir),
+        *_held_attention(held_prs, pr_keys, unsettled, working, address_runs, project_dir),
     ]
     attention = _attention_items(needs, project_dir)
     needing = {item["key"] for item in attention}

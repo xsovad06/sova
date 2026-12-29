@@ -491,6 +491,29 @@ function _copyPromptBtns(entry, off) {
   }).join('');
 }
 
+// The findings the PR's last address cycle left for the user (`waiting_findings`), for the drawer: each question whole,
+// then the finding it is about and where to read it. All of it is an agent's and a reviewer's text, so it is escaped.
+export function waitingHtml(entry) {
+  var waiting = entry.waiting_findings || [];
+  return waiting.map(function(w, i) {
+    var link = /^https:\/\//.test(w.url || '')
+      ? ' <a href="' + escapeHtml(w.url) + '" target="_blank" rel="noopener" class="text-accent hover:underline whitespace-nowrap">Open on GitHub</a>'
+      : '';
+    return '<div class="min-w-0 break-words" data-waiting>' +
+      '<p class="text-sm text-gray-200">' + (waiting.length > 1 ? (i + 1) + '. ' : '') +
+        escapeHtml(w.question || 'The agent gave no question for this finding.') + '</p>' +
+      '<p class="mt-1 text-xs text-gray-500">' + escapeHtml(w.finding) + link + '</p></div>';
+  }).join('');
+}
+
+// The first question of the conversation Ask SOVA opens. The server gives the agent the PR's state, why it is there
+// and the waiting findings themselves, so this only says what the user wants to know.
+function _askMessage(entry) {
+  var n = (entry.waiting_findings || []).length;
+  return 'PR #' + entry.pr_number + ' waits for my decision on ' + (n === 1 ? '1 finding' : n + ' findings') +
+    '. What happened, what are my options' + (n === 1 ? '' : ' for each') + ', and what do you recommend?';
+}
+
 // What a server action does, as `handler:command` or `handler:role`: how the drawer leaves out an action a
 // card button already offers, without the page knowing which state offers which action.
 export function actionSignature(action) {
@@ -640,6 +663,17 @@ export function cardParts(entry, stage) {
       var integrate = _serverAction(entry, 'run_command:integrate-pr');
       if (integrate) buttons = _btn('success', 'Integrate', 'work-run-action', [n, integrate], Object.assign({ icon: 'check' }, off));
       else if (entry.pr_number) buttons = _btn('success', 'Integrate', 'work-integrate', [n, entry.pr_number], Object.assign({ icon: 'check' }, off));
+    } else if (entry.kind === 'decision') {
+      // A conversation is bound to an issue, so a PR with none offers no Ask SOVA. Address PR is not the way on here
+      // (an agent stopped on these findings on purpose), so it is quiet and its action asks first (`confirm`).
+      if (n != null) {
+        buttons = _btn('primary', 'Ask SOVA', 'work-ask', [n, entry.pr_number, _askMessage(entry)], Object.assign({ icon: 'chat-bubble' }, off));
+      }
+      var again = _serverAction(entry, 'run_command:address-pr');
+      if (again) {
+        covers = ['run_command:address-pr'];
+        buttons += _btn('', 'Address PR', 'work-run-action', [n, again], Object.assign({ icon: 'play' }, off));
+      }
     } else if (entry.kind === 'spec') {
       if (entry.run_id && entry.approve_allowed !== false) buttons = _btn('success', 'Approve and start', 'work-approve', [entry.run_id, n], Object.assign({ icon: 'check' }, off));
       if (n != null) buttons += '<a class="sova-btn text-gray-400 hover:text-gray-200 hover:bg-surface-hover" href="' + escapeHtml(pageUrl('/spec/' + n)) + '" data-action="stop">Read spec</a>';
