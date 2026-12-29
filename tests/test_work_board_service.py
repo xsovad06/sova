@@ -1351,6 +1351,39 @@ class TestEntryDetails:
     def test_an_exhausted_review_budget_needs_the_user(self) -> None:
         assert board._reason_for_needs("pr_review_exhausted") == ("review_budget", "Review budget exhausted")
 
+    @pytest.mark.parametrize(
+        ("count", "reason"), [(1, "1 finding waits for your decision"), (2, "2 findings wait for your decision")]
+    )
+    async def test_findings_left_for_the_user_are_named_and_listed_in_needs_you(self, count: int, reason: str) -> None:
+        row = {
+            "finding": "docs/x.md:201: the target",
+            "question": "Which one?",
+            "url": "https://github.com/o/r/pull/7#d",
+        }
+        confirm = {"title": "Address this PR again?", "message": "m", "confirm_text": "Address PR anyway"}
+        address = {
+            "id": "address_pr",
+            "label": "Address PR",
+            "style": "neutral",
+            "handler": "run_command",
+            "handler_args": {"command": "address-pr", "pr": 7, "issue": "3"},
+            "confirm": confirm,
+        }
+        item = {
+            **_item(3, "pr_needs_decision", pr_number=7),
+            "waiting_findings": [row] * count,
+            "primary_action": None,
+            "secondary_actions": [address],
+        }
+        with _sources(items=[item], tasks=[_task(3)]):
+            result = await board.build_board(PROJECT)
+
+        (entry,) = result["needs"]
+        assert (entry["kind"], entry["reason"]) == ("decision", reason)
+        assert entry["waiting_findings"] == [row] * count
+        assert entry["actions"] == [address]
+        assert entry["state_label"] == "Needs your decision"
+
     @pytest.mark.parametrize("state", ["pr_merged_issue_open", "in_review_no_pr"])
     def test_a_stale_in_review_label_needs_the_user(self, state: str) -> None:
         assert board._reason_for_needs(state)[0] == "stale_label"

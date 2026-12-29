@@ -65,6 +65,7 @@ from sova.work.state import (
     start_action,
     state_color,
     state_label,
+    waiting_clause,
     work_stage,
 )
 
@@ -418,7 +419,7 @@ def _entry_is_mine(entry: dict, github_user: str, jira_display_name: str) -> boo
 
 # The handlers the Work page can run. A work-item action with another handler is left out, never shown dead.
 _RUNNABLE_HANDLERS = frozenset({"start_agent", "run_command", "trigger_rebase"})
-_ACTION_KEYS = ("id", "label", "style", "handler", "handler_args", "merge_blockers")
+_ACTION_KEYS = ("id", "label", "style", "handler", "handler_args", "merge_blockers", "confirm")
 
 
 def _item_actions(item: dict) -> list[dict]:
@@ -426,7 +427,8 @@ def _item_actions(item: dict) -> list[dict]:
     them.
 
     Each keeps ``id, label, style, handler, handler_args`` and, on an Integrate action, ``merge_blockers`` (the
-    unmet merge conditions the page confirms before running it).
+    unmet merge conditions the page confirms before running it). An action carrying ``confirm`` (``title``,
+    ``message``, ``confirm_text``) asks that first: Address PR on a PR that waits for the user's decision.
     """
     actions = [item.get("primary_action"), *(item.get("secondary_actions") or [])]
     return [
@@ -610,6 +612,8 @@ def _reason_for_needs(state: str) -> tuple[str, str]:
         return "merge", "Ready to merge"
     if state == WorkItemState.PR_REVIEW_EXHAUSTED:
         return "review_budget", "Review budget exhausted"
+    if state == WorkItemState.PR_NEEDS_DECISION:
+        return "decision", state_label(state)
     if state == WorkItemState.SPEC_REVIEW:
         return "spec", "Spec awaiting approval"
     if state == WorkItemState.PR_MERGED_ISSUE_OPEN:
@@ -1355,6 +1359,10 @@ def _needs_details(item: dict) -> dict:
         "run_id": last_run.get("id"),
         "role": last_run.get("role"),
     }
+    if kind == "decision":
+        waiting = item.get("waiting_findings") or []
+        details["waiting_findings"] = waiting
+        details["reason"] = waiting_clause(len(waiting))
     if kind == "failed_run":
         details["retry_allowed"] = item.get("lane") != "interactive" and _retry_allowed(
             item, last_run.get("role") or "developer"

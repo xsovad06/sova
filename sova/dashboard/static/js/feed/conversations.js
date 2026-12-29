@@ -433,6 +433,15 @@ function _addOpen(meta, turn) {
   _show(meta.id);
 }
 
+// A new conversation tab about *issue* with *message* already sent, for a page that asks on the user's behalf. Shows
+// the tab; opening the panel is the caller's. Rejects with the server's reason (too many turns running, say) and then
+// opens no tab, so the caller can show it where the user clicked.
+export function startConversation(issue, message) {
+  return _post('/conversations', { issue: String(issue), message: message }).then(function(data) {
+    _addOpen(data.conversation, data.turn);
+  });
+}
+
 function _fail(e) {
   showToast(e && e.message ? e.message : 'Request failed', 'error');
 }

@@ -2,7 +2,7 @@ import { createSidePanel } from '../../components/side-panel.js';
 import { actionAttrs } from '../../components/actions.js';
 import {
   actionSignature, blockerNote, cardParts, ciHtml, decisionsHtml, entryKey, getBoard, holdBoardScroll, iconHtml, lastRunHtml, loadBoard, onBoard, onBoardRendered, prFlags, prPill,
-  queuePosition, sizeHtml, statePill, threadsHtml,
+  queuePosition, sizeHtml, statePill, threadsHtml, waitingHtml,
 } from './board.js';
 import { createPriorityPicker } from './priority-picker.js';
 import { clearSelection, downstreamOf, getSelected, onSelectionChange, selectionKey } from './selection.js';
@@ -262,6 +262,7 @@ function _render() {
     (parts.buttons ? '<div class="flex flex-wrap items-center gap-0.5">' + parts.buttons + '</div>' : '') +
     _moreActions(entry, parts, busy);
   var question = decisionsHtml(entry);
+  var waiting = waitingHtml(entry);
   var actions = actionsInner
     ? '<div class="sova-work-drawer-actions flex flex-col gap-2 px-4 pt-2 pb-3 border-b border-gray-700/50">' + actionsInner + '</div>'
     : '';
@@ -280,6 +281,7 @@ function _render() {
       _section('Why it is here', '<p class="flex items-start gap-2 text-sm text-gray-300">' +
         '<span class="w-2 h-2 mt-1.5 rounded-full shrink-0" style="background:' + stateHex(col ? col.color : 'gray') + '"></span>' +
         '<span>' + escapeHtml(_why(entry, stage)) + '</span></p>') +
+      (waiting ? _section('Waits for your decision', '<div class="flex flex-col gap-3">' + waiting + '</div>') : '') +
       (question ? _section('Open question', question) : '') +
       (prOnly ? '' : _section('Priority', '<div id="work-drawer-priority"></div>') +
         _section('Waits for',

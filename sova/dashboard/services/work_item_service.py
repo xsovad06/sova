@@ -55,8 +55,9 @@ from sova.work.state import (
     sort_items,
     state_color,
     state_label,
+    waiting_on_operator,
 )
-from sova.work.verdict import fetch_sova_verdicts
+from sova.work.verdict import fetch_sova_verdicts, resolve_verdict_for_pr
 
 if TYPE_CHECKING:
     from sova.config.models import ProjectConfig
@@ -135,6 +136,25 @@ def _reason_chain_payload(resolution: Resolution, facts: PRFacts | None) -> list
     if facts is None:
         return []
     return describe_reason_chain(resolution.reason_chain, facts)
+
+
+def _waiting_findings_payload(sova_verdict: dict | None, pr_data: dict | None) -> list[dict]:
+    """What the PR's last address cycle left for the operator, as ``{finding, question, url}`` rows of plain text.
+
+    The findings :func:`waiting_on_operator` still counts, so the list and the state cannot disagree. ``url`` shows
+    the finding on GitHub, or the PR itself when nothing there shows it (a reviewer handoff's entry).
+    """
+    if not sova_verdict or not pr_data:
+        return []
+    pr_url = pr_data.get("url") or ""
+    return [
+        {
+            "finding": row["finding"],
+            "question": row["question"],
+            "url": f"{pr_url}#{row['anchor']}" if pr_url and row["anchor"] else pr_url,
+        }
+        for row in waiting_on_operator(sova_verdict, pr_data) or []
+    ]
 
 
 def _synthesize_spec_actions(issue_number: str) -> list[dict]:
@@ -730,6 +750,7 @@ def _build_task_item(
     matched_reason = reason_chain[-1] if reason_chain else ""
     primary, secondary = _drop_integrate_while_bot_rereview(primary, secondary, facts)
     _attach_merge_blockers(primary, secondary, resolution, facts)
+    _confirm_address_rerun(secondary, state, facts)
     owner = _item_owner(
         state,
         facts if pr_data else None,
@@ -753,6 +774,7 @@ def _build_task_item(
         running_agent=_format_running_agent(running) if running else None,
         pr_details=_format_pr_details(pr_data) if pr_data else None,
         sova_context=_format_sova_context(sova_verdict if pr_data else None),
+        waiting_findings=_waiting_findings_payload(sova_verdict, pr_data),
         reason_chain=reason_chain,
         matched_reason=matched_reason,
         labels=task.get("labels", []),
@@ -803,6 +825,7 @@ def _build_pr_item(
     primary, secondary = get_actions(state, issue_number=issue_num, pr_number=pr["number"])
     primary, secondary = _drop_integrate_while_bot_rereview(primary, secondary, facts)
     _attach_merge_blockers(primary, secondary, resolution, facts)
+    _confirm_address_rerun(secondary, state, facts)
     owner = _item_owner(state, facts, [], github_user=github_user, compare_assignees=False)
     handoff_actions = _extract_handoff_actions(handoff, state)
 
@@ -820,6 +843,7 @@ def _build_pr_item(
         running_agent=_format_running_agent(running) if running else None,
         pr_details=_format_pr_details(pr),
         sova_context=_format_sova_context(sova_verdict),
+        waiting_findings=_waiting_findings_payload(sova_verdict, pr),
         reason_chain=reason_chain,
         matched_reason=matched_reason,
         labels=pr.get("labels", []),
@@ -970,6 +994,32 @@ def _attach_merge_blockers(
             action["merge_blockers"] = blockers
 
 
+def _confirm_address_rerun(actions: list[dict], state: WorkItemState, facts: PRFacts | None) -> None:
+    """Make Address PR ask first on a PR that waits for the operator: the last cycle stopped there on purpose."""
+    if state is not WorkItemState.PR_NEEDS_DECISION or facts is None:
+        return
+    count = facts.waiting_findings
+    left = "a finding" if count == 1 else f"{count} findings"
+    for action in actions:
+        if action.get("id") == "address_pr":
+            action["confirm"] = {
+                "title": "Address this PR again?",
+                "message": f"The last address cycle left {left} for you on purpose: only you can decide. "
+                f"Until you do, another run is likely to stop there again. {_next_cycle(facts)}",
+                "confirm_text": "Address PR anyway",
+            }
+
+
+def _next_cycle(facts: PRFacts) -> str:
+    """Which cycle of the PR's address budget one more run uses, as a sentence."""
+    cycle, cap = facts.address_cycles - facts.pre_push_cycles + 1, facts.max_address_cycles
+    if cap <= 0:
+        return f"A run that pushes a change is this PR's address cycle {cycle} (no limit is set)."
+    if cycle > cap:
+        return f"This PR's address budget ({cap}) is used up; a run that pushes a change is cycle {cycle}."
+    return f"A run that pushes a change uses cycle {cycle} of {cap} of this PR's address budget."
+
+
 # Main entry point ------------------------------------------------------------
 
 
@@ -1050,6 +1100,40 @@ def _api_health(github_user: str) -> WorkItemsApiHealth:
     except Exception:  # noqa: BLE001 (quota banner is optional context)
         log.debug("work_items.quota_status_failed", exc_info=True)
     return {"status": "ok"}
+
+
+async def get_pr_work_state(
+    issue: str, pr_number: int, *, running: bool, cfg: ProjectConfig, project_dir: Path | None
+) -> dict | None:
+    """Where the Work board has one open PR and why: ``{state, state_label, reasons, waiting_findings}``.
+
+    Built from the same PR row, verdict and resolver as the PR's card, so a conversation about it cannot say something
+    else. None when the PR is not open. Raises when the open PRs could not be read.
+    """
+    from sova.work.pr_state import list_open_prs_with_state
+
+    rows = await list_open_prs_with_state(project_dir, raise_on_error=True)
+    pr = next((row for row in rows if row.get("number") == pr_number), None)
+    if pr is None:
+        return None
+    verdict = await resolve_verdict_for_pr(issue, pr_number=pr_number, project_dir=project_dir, config=cfg)
+    settings = _ItemSettings.from_config(cfg)
+    resolution, facts = compute_work_item_resolution(
+        task_state=None,
+        pr_data=pr,
+        running_agent={} if running else None,
+        sova_verdict=verdict,
+        external_reviews_enabled=settings.external_reviews_enabled,
+        max_address_cycles=settings.max_address_cycles,
+        github_user=settings.owner_check_user,
+        final_fix_pass_max_lines=settings.final_fix_pass_max_lines,
+    )
+    return {
+        "state": resolution.state.value,
+        "state_label": state_label(resolution.state),
+        "reasons": _reason_chain_payload(resolution, facts),
+        "waiting_findings": _waiting_findings_payload(verdict, pr),
+    }
 
 
 async def get_work_items(project_dir: Path | None = None) -> WorkItemsPayload:
@@ -1609,6 +1693,7 @@ def _build_item(**kwargs: object) -> dict:
         "running_agent": kwargs["running_agent"],
         "pr_details": kwargs["pr_details"],
         "sova_context": kwargs.get("sova_context") or {"has_sova_review": False, "verdict": None},
+        "waiting_findings": kwargs.get("waiting_findings") or [],
         "reason_chain": kwargs.get("reason_chain") or [],
         "matched_reason": kwargs.get("matched_reason") or "",
         "labels": kwargs["labels"],

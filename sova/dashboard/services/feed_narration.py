@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 
 from sova.dashboard.services.run_outcome import first_sentence
-from sova.work.state import HistoryState
+from sova.work.state import HistoryState, waiting_clause
 
 # A reason (an error message, a watchdog signal) is cut here so one long traceback line cannot fill a feed line.
 _REASON_MAX = 140
@@ -117,6 +117,11 @@ def needs_approval() -> str:
 
 def review_exhausted() -> str:
     return f"{NEED_YOU} the review budget ran out."
+
+
+def needs_decision(count: int) -> str:
+    """The attention line of a PR whose address cycle left ``count`` findings only the user can decide."""
+    return f"{NEED_YOU} {waiting_clause(count)}."
 
 
 def watchdog_kill(signal: object) -> str:
