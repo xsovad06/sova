@@ -298,6 +298,9 @@ class ExecutionContext:
     # it (RearrangeCommitsStep): the reason, which _preserve_partial_work_on_timeout() must not commit over.
     # WorkflowEngine clears it before every attempt.
     partial_work_blocked: str = ""
+    # The preserve commit DevelopStep last unwound into uncommitted changes for the project's check, or "":
+    # a failed step has to commit them again.
+    unwound_preserve_head: str = ""
 
     # Accumulated during the run
     files_changed: list[str] = field(default_factory=list)

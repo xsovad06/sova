@@ -78,6 +78,8 @@ def mock_ctx(tmp_path, mock_config):
     ctx = Mock(spec=ExecutionContext)
     ctx.project_dir = tmp_path
     ctx.working_dir = tmp_path
+    ctx.worktree_dir = None
+    ctx.unwound_preserve_head = ""
     ctx.issue_number = "689"
     ctx.config = mock_config
     ctx.cost_usd = Decimal("0.00")

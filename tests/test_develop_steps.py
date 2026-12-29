@@ -11,15 +11,18 @@ import os
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from structlog.testing import capture_logs
 
 from sova.config.models import ProjectConfig
 from sova.core.context import ExecutionContext
 from sova.core.steps.base import StepResult
+from tests.conftest import InvariantRepo
 from tests.core_helpers import _make_ctx
 from tests.process_fakes import EditingAgentRuntime
 
@@ -1502,6 +1505,11 @@ class TestDevelopStepInnerCheckLoop:
                 MagicMock(timed_out=False, success=False, stdout="FAIL", stderr=""),  # initial check
                 MagicMock(timed_out=False, success=True, stdout=""),  # _get_dirty_test_files pre
                 MagicMock(timed_out=False, success=True, stdout="abc123\n"),  # git rev-parse HEAD (pre)
+                MagicMock(timed_out=False, success=True, stdout=""),  # git diff (after the failed fix)
+                MagicMock(timed_out=False, success=True, stdout=""),  # git diff --cached
+                MagicMock(timed_out=False, success=True, stdout="abc123\n"),  # git rev-parse HEAD (post)
+                MagicMock(timed_out=False, success=True, stdout=""),  # git status
+                MagicMock(timed_out=False, success=True, stdout=""),  # _get_dirty_test_files post
             ]
             mock_invoke.side_effect = RuntimeError("LLM timeout")
             passed, summary = await step._run_inner_check_loop(ctx)
@@ -1534,6 +1542,7 @@ class TestDevelopStepInnerCheckLoop:
                 MagicMock(timed_out=False, success=True, stdout=""),  # git diff --cached
                 MagicMock(timed_out=False, success=True, stdout="abc123\n"),  # git rev-parse HEAD (post, same)
                 MagicMock(timed_out=False, success=True, stdout=""),  # git status --porcelain (no untracked)
+                MagicMock(timed_out=False, success=True, stdout="tests/test_foo.py\n"),  # git ls-tree HEAD
                 MagicMock(timed_out=False, success=True),  # git checkout to restore tests
             ]
             mock_invoke.return_value = LLMResult(
@@ -1552,9 +1561,9 @@ class TestDevelopStepInnerCheckLoop:
         assert passed is False
         assert "test weakening detected" in summary
 
-    async def test_committed_test_weakening_triggers_hard_reset(self, tmp_path: Path) -> None:
+    async def test_committed_test_weakening_undoes_the_commit(self, tmp_path: Path) -> None:
         """When the LLM commits test file changes (disobeying instructions),
-        git reset --hard pre_hash is used instead of git checkout HEAD."""
+        the commit is undone before the test files are restored."""
         from sova.config.models import DevelopConfig
         from sova.core.steps.develop import DevelopStep
         from sova.llm.models import LLMResult
@@ -1583,7 +1592,9 @@ class TestDevelopStepInnerCheckLoop:
                 MagicMock(
                     timed_out=False, success=True, stdout="tests/test_foo.py\n"
                 ),  # git diff --name-only abc123 HEAD
-                MagicMock(timed_out=False, success=True),  # git reset --hard abc123
+                MagicMock(timed_out=False, success=True),  # git reset --soft abc123
+                MagicMock(timed_out=False, success=True, stdout="tests/test_foo.py\n"),  # git ls-tree HEAD
+                MagicMock(timed_out=False, success=True),  # git checkout to restore tests
             ]
             mock_invoke.return_value = LLMResult(
                 text="Fixed",
@@ -1600,9 +1611,11 @@ class TestDevelopStepInnerCheckLoop:
 
         assert passed is False
         assert "test weakening detected" in summary
-        # Verify git reset --hard was called with the pre-fix hash
-        reset_call = mock_run.call_args_list[-1]
-        assert reset_call.args == ("git", "reset", "--hard", "abc123")
+        assert [call.args for call in mock_run.call_args_list[-3:]] == [
+            ("git", "reset", "--soft", "abc123"),
+            ("git", "ls-tree", "-r", "--name-only", "HEAD", "--", "tests/test_foo.py"),
+            ("git", "checkout", "HEAD", "--", "tests/test_foo.py"),
+        ]
 
     async def test_execute_includes_check_summary(self, tmp_path: Path) -> None:
         from sova.core.steps.develop import DevelopStep
@@ -1766,6 +1779,7 @@ class TestDevelopStepInnerCheckLoop:
                 MagicMock(timed_out=False, success=True, stdout=""),  # git diff --cached
                 MagicMock(timed_out=False, success=True, stdout="abc123\n"),  # rev-parse HEAD (post, same)
                 MagicMock(timed_out=False, success=True, stdout=""),  # git status --porcelain (no untracked)
+                MagicMock(timed_out=False, success=True, stdout="tests/test_foo.py\n"),  # git ls-tree HEAD
                 MagicMock(timed_out=False, success=True),  # git checkout to restore tests
                 # Cycle 2: no test weakening, re-check passes
                 MagicMock(timed_out=False, success=True, stdout="abc123\n"),  # rev-parse HEAD (pre)
@@ -1792,56 +1806,6 @@ class TestDevelopStepInnerCheckLoop:
 
         assert passed is True
         assert summary == "checks passed after 2 fix cycle(s)"
-
-    async def test_committed_test_weakening_detected(self, tmp_path: Path) -> None:
-        """Test weakening via committed test files uses git reset --hard, not checkout."""
-        from sova.config.models import DevelopConfig
-        from sova.core.steps.develop import DevelopStep
-        from sova.llm.models import LLMResult
-
-        cfg = ProjectConfig(
-            check_cmd="make check",
-            develop=DevelopConfig(max_fix_cycles=1, guard_test_weakening=True),
-        )
-        ctx = _make_ctx(tmp_path, config=cfg, worktree_dir=tmp_path / "worktree")
-        step = DevelopStep()
-
-        with (
-            patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.core.steps.develop.dispatch_prompt", new_callable=AsyncMock) as mock_invoke,
-            patch("sova.core.steps.develop._get_dirty_test_files", new_callable=AsyncMock) as mock_dirty,
-        ):
-            mock_run.side_effect = [
-                MagicMock(timed_out=False, success=True),  # command -v probe
-                MagicMock(timed_out=False, success=False, stdout="FAIL", stderr=""),  # initial check
-                # Cycle 1: LLM committed, so new commits exist
-                MagicMock(timed_out=False, success=True, stdout="abc123\n"),  # rev-parse HEAD (pre)
-                MagicMock(timed_out=False, success=True, stdout=""),  # git diff (no unstaged)
-                MagicMock(timed_out=False, success=True, stdout=""),  # git diff --cached (no staged)
-                MagicMock(timed_out=False, success=True, stdout="def456\n"),  # rev-parse HEAD (post, DIFFERENT)
-                MagicMock(timed_out=False, success=True, stdout=""),  # git status --porcelain (no untracked)
-                # _check_test_weakening: committed diff shows test file
-                MagicMock(timed_out=False, success=True, stdout="tests/test_bar.py\nsrc/bar.py\n"),
-                MagicMock(timed_out=False, success=True),  # git reset --hard pre_hash
-            ]
-            mock_invoke.return_value = LLMResult(
-                text="Fixed",
-                model="opus",
-                cost_usd=Decimal("0.10"),
-                input_tokens=100,
-                output_tokens=50,
-            )
-            mock_dirty.side_effect = [
-                set(),  # pre: no dirty test files
-                set(),  # post: no uncommitted dirty (committed instead)
-            ]
-            passed, summary = await step._run_inner_check_loop(ctx)
-
-        assert passed is False
-        assert "test weakening detected" in summary
-        # Verify git reset --hard was used (not git checkout HEAD --)
-        reset_call = mock_run.call_args_list[-1]
-        assert reset_call[0] == ("git", "reset", "--hard", "abc123")
 
     async def test_detect_fix_changes_all_sources(self, tmp_path: Path) -> None:
         """_detect_fix_changes detects unstaged, staged, and commit changes independently."""
@@ -2200,72 +2164,572 @@ class TestDuplicateFailureOfCutOutput:
         assert outcome == expected
 
 
-class TestDevelopStepVanishedPreservedFiles:
-    """Files a timeout of this step preserved and a later pass deleted are in no commit when a check runs (#1797)."""
+async def _run_develop(
+    ctx: ExecutionContext, *turns: Callable[[str], str | None]
+) -> tuple[StepResult, EditingAgentRuntime]:
+    """Run the whole step with an agent that edits real files, one turn per call."""
+    from sova.core.steps.develop import DevelopStep
 
-    async def _preserved_repo(self, tmp_path: Path) -> Path:
-        from sova.git.worktree import preserve_partial_work
+    runtime = EditingAgentRuntime(*turns)
+    with (
+        patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
+        patch("sova.core.steps.develop._append_implementation_notes", AsyncMock()),
+    ):
+        return await DevelopStep().execute(ctx), runtime
 
-        repo = await _feature_repo(tmp_path)
-        for name in ("feature.py", "scratch.py", "scratch2.py"):
-            _write_lines(repo / name, 3)
-        assert await preserve_partial_work(repo, "develop (timeout)", run_id=7, step_name="develop")
-        return repo
 
-    async def _history(self, repo: Path) -> list[str]:
-        from sova.utils.shell import run
+class TestDevelopStepUnwindsPreserveCommits:
+    """The project's check sees preserved work as uncommitted changes, as in a run that never timed out (#1821)."""
 
-        log = await run("git", "log", "--format=", "--name-status", "main..HEAD", cwd=repo)
-        return log.stdout.split()
+    GUARD = Path(__file__).parents[1] / "invariants" / "silent-revert-guard.sh"
 
-    def _ctx(self, repo: Path, max_fix_cycles: int) -> ExecutionContext:
-        from sova.config.models import DevelopConfig
+    @pytest.fixture
+    def repo(self, invariant_repo: InvariantRepo, monkeypatch: pytest.MonkeyPatch) -> InvariantRepo:
+        """A feature branch whose base holds a long file no commit scope of the project covers."""
+        for key, value in invariant_repo.env.items():
+            if key.startswith("GIT_"):
+                monkeypatch.setenv(key, value)
+        invariant_repo.write("e2e/long.py", "".join(f"check_number_{i}()\n" for i in range(80)))
+        for name in ("old", "edited"):
+            invariant_repo.write(f"tests/test_{name}.py", "assert True\n")
+        invariant_repo.write(".claude/commands/develop.md", "Develop $ARGUMENTS")
+        invariant_repo.land_on_main("feat(docs): add the suites")
+        invariant_repo.start_branch()
+        return invariant_repo
 
-        develop = DevelopConfig(max_fix_cycles=max_fix_cycles, guard_test_weakening=False)
-        ctx = _make_ctx(repo, config=ProjectConfig(check_cmd="make check", develop=develop), worktree_dir=repo)
+    @staticmethod
+    def _ctx(repo: InvariantRepo, check_cmd: str, *, max_fix_cycles: int = 1) -> ExecutionContext:
+        from sova.config.models import CommitConfig, DevelopConfig
+
+        config = ProjectConfig(
+            check_cmd=check_cmd,
+            commit=CommitConfig(types=["feat", "chore"], scopes=["docs"]),
+            develop=DevelopConfig(max_fix_cycles=max_fix_cycles),
+        )
+        ctx = _make_ctx(repo.dir, config=config, worktree_dir=repo.dir)
         ctx.task_run_id = 7
         return ctx
 
-    async def test_each_check_sees_a_history_without_them(self, tmp_path: Path) -> None:
-        from sova.core.steps.develop import DevelopStep, _CheckRun
-        from sova.utils.shell import ShellResult
+    @staticmethod
+    async def _preserve_in_earlier_runs(repo: InvariantRepo, ctx: ExecutionContext) -> None:
+        """One preserve commit from a stopped run and one from a run whose review timed out."""
+        from sova.cli.commands.run import _handle_sigterm_shutdown
+        from sova.core.steps.base import preserve_step_partial_work
 
-        repo = await self._preserved_repo(tmp_path)
-        (repo / "scratch.py").unlink()
-        step = DevelopStep()
-        seen: list[list[str]] = []
+        (repo.dir / "e2e" / "long.py").write_text("check_number_1()\n", encoding="utf-8")
+        repo.write("scratch.py", "tmp\n")
+        ctx.task_run_id = 5
+        await _handle_sigterm_shutdown(ctx, None)
+        repo.write("feature.py", "v1\n")
+        ctx.task_run_id = 6
+        assert await preserve_step_partial_work(ctx, "review")
+        ctx.task_run_id = 7
 
-        async def check(*_args: object, **_kwargs: object) -> _CheckRun:
-            seen.append(await self._history(repo))
-            return _CheckRun(result=ShellResult(1 if len(seen) == 1 else 0, "FAIL", ""))
+    @staticmethod
+    def _ahead(repo: InvariantRepo) -> list[str]:
+        return repo.git("log", "--format=%s", "origin/main..HEAD").splitlines()
 
-        async def fix(*_args: object) -> None:
-            (repo / "scratch2.py").unlink()
+    async def test_a_resumed_run_passes_the_silent_revert_guard(self, repo: InvariantRepo) -> None:
+        ctx = self._ctx(repo, f"bash '{self.GUARD}' . main && cat feature.py e2e/long.py > ../seen")
+        await self._preserve_in_earlier_runs(repo, ctx)
+        assert len(self._ahead(repo)) == 2
+        assert "e2e/long.py" in repo.run("silent-revert-guard.sh").stdout
 
-        with (
-            patch.object(step, "_resolve_and_verify_check_cmd", AsyncMock(return_value="make check")),
-            patch.object(step, "_run_check", side_effect=check),
-            patch.object(step, "_try_fix_cycle", side_effect=fix),
-        ):
-            passed, _ = await step._run_inner_check_loop(self._ctx(repo, max_fix_cycles=2))
+        result, _ = await _run_develop(ctx, lambda _prompt: repo.write("other.py", "new\n"))
 
-        assert passed is True
-        assert seen == [["A", "feature.py", "A", "scratch2.py"], ["A", "feature.py"]]
+        assert result.success, result.error
+        assert self._ahead(repo) == []
+        assert (repo.dir.parent / "seen").read_text(encoding="utf-8") == "v1\ncheck_number_1()\n"
 
-    @pytest.mark.parametrize("seconds_left", [None, 10], ids=["no-deadline", "near-the-deadline"])
-    async def test_dropped_when_no_check_runs(self, tmp_path: Path, seconds_left: int | None) -> None:
-        """A pass that succeeds just before the deadline never reaches the engine's own preserve."""
+    @pytest.mark.parametrize("max_fix_cycles", [0, 1], ids=["no-check", "check"])
+    async def test_the_final_commit_holds_only_what_is_left_in_the_worktree(
+        self, repo: InvariantRepo, max_fix_cycles: int
+    ) -> None:
+        from sova.core.steps.commit import CommitStep
+
+        ctx = self._ctx(repo, "true", max_fix_cycles=max_fix_cycles)
+        repo.write("renamed.py", "same\n" * 5)
+        await self._preserve_in_earlier_runs(repo, ctx)
+
+        def resume(_prompt: str) -> None:
+            (repo.dir / "scratch.py").unlink()
+            (repo.dir / "renamed.py").rename(repo.dir / "new-name.py")
+            repo.write("staged.py", "staged\n")
+            repo.git("add", "staged.py")
+            repo.write("feature.py", "v2\n")
+
+        result, _ = await _run_develop(ctx, resume)
+        assert result.success, result.error
+        with patch.object(CommitStep, "_build_commit_message", AsyncMock(return_value="feat(docs): work")):
+            assert (await CommitStep().execute(ctx)).success
+
+        assert self._ahead(repo) == ["feat(docs): work"]
+        committed = repo.git("show", "--format=", "--name-status", "--no-renames", "HEAD").splitlines()
+        assert committed == ["M\te2e/long.py", "A\tfeature.py", "A\tnew-name.py", "A\tstaged.py"]
+        assert repo.git("show", "HEAD:feature.py") == "v2"
+
+    @pytest.mark.parametrize("deleted_by", ["coding", "fix"])
+    async def test_a_deleted_preserved_file_is_not_listed_to_the_check(
+        self, repo: InvariantRepo, deleted_by: str
+    ) -> None:
+        ctx = self._ctx(repo, "git ls-files > ../listed; test -e fixed")
+        await self._preserve_in_earlier_runs(repo, ctx)
+
+        def develop(_prompt: str) -> None:
+            if deleted_by == "coding":
+                (repo.dir / "scratch.py").unlink()
+
+        def fix(_prompt: str) -> None:
+            (repo.dir / "scratch.py").unlink(missing_ok=True)
+            repo.write("fixed", "")
+
+        result, _ = await _run_develop(ctx, develop, fix)
+
+        assert result.success, result.error
+        listed = (repo.dir.parent / "listed").read_text(encoding="utf-8").splitlines()
+        assert "scratch.py" not in listed
+        assert "feature.py" in listed
+
+    async def test_a_preserve_commit_made_between_two_checks_is_unwound_too(self, repo: InvariantRepo) -> None:
+        ctx = self._ctx(repo, "echo run >> ../runs; git log --format=%s origin/main..HEAD >> ../runs; test -e fixed")
+
+        def fix(_prompt: str) -> None:
+            repo.write("fixed", "")
+            repo.commit("chore(docs): preserve partial work from develop (timeout)")
+
+        result, _ = await _run_develop(ctx, lambda _prompt: repo.write("feature.py", "v1\n"), fix)
+
+        assert result.success, result.error
+        assert (repo.dir.parent / "runs").read_text(encoding="utf-8") == "run\nrun\n"
+
+    @pytest.mark.parametrize("raises", [False, True])
+    async def test_a_failed_step_preserves_the_work_again(self, repo: InvariantRepo, raises: bool) -> None:
         from sova.core.steps.develop import DevelopStep
 
-        repo = await self._preserved_repo(tmp_path)
-        (repo / "scratch.py").unlink()
-        ctx = self._ctx(repo, max_fix_cycles=0)
-        ctx.step_started_at = time.monotonic()
-        ctx.step_deadline_seconds = seconds_left
+        ctx = self._ctx(repo, "false")
+        await self._preserve_in_earlier_runs(repo, ctx)
+        crash = patch.object(DevelopStep, "_run_check", side_effect=ValueError("crash"))
 
-        assert await DevelopStep()._run_inner_check_loop(ctx) == (True, "")
+        with crash if raises else nullcontext(), pytest.raises(ValueError) if raises else nullcontext():
+            result, _ = await _run_develop(ctx, lambda _prompt: repo.write("other.py", "new\n"))
+            assert not result.success
+            assert result.partial_work is True
 
-        assert await self._history(repo) == ["A", "feature.py", "A", "scratch2.py"]
+        assert self._ahead(repo) == ["chore(docs): preserve partial work from develop (failed)"]
+        assert repo.git("status", "--porcelain") == ""
+        assert repo.git("show", "HEAD:other.py", "HEAD:feature.py") == "new\nv1"
+
+    async def test_a_preserve_that_raises_does_not_replace_the_failure_of_the_step(self, repo: InvariantRepo) -> None:
+        from sova.core.steps import develop
+
+        ctx = self._ctx(repo, "false")
+        await self._preserve_in_earlier_runs(repo, ctx)
+        preserve = patch.object(develop, "preserve_step_partial_work", AsyncMock(side_effect=OSError("disk full")))
+
+        with preserve, capture_logs() as logs:
+            result, _ = await _run_develop(ctx, lambda _prompt: repo.write("other.py", "new\n"))
+
+        assert "checks still failing after 1 fix cycle(s)" in (result.error or "")
+        assert result.partial_work is False
+        assert "step.develop.preserve_unwound_failed" in {entry["event"] for entry in logs}
+        assert (repo.dir / "other.py").read_text(encoding="utf-8") == "new\n"
+
+    async def test_a_failed_step_that_unwound_nothing_commits_nothing(self, repo: InvariantRepo) -> None:
+        head = repo.git("rev-parse", "HEAD")
+
+        result, _ = await _run_develop(self._ctx(repo, "false"), lambda _prompt: repo.write("other.py", "new\n"))
+
+        assert not result.success
+        assert repo.git("rev-parse", "HEAD") == head
+        assert repo.git("status", "--porcelain") == "?? other.py"
+
+    @pytest.mark.parametrize("during", ["check", "unwind"])
+    async def test_the_step_deadline_leaves_one_preserve_commit(self, repo: InvariantRepo, during: str) -> None:
+        from sova.core.steps import _pre_push
+        from sova.core.steps.develop import DevelopStep
+        from sova.core.workflow import WorkflowEngine
+        from sova.utils.shell import run
+
+        ctx = self._ctx(repo, "true")
+        await self._preserve_in_earlier_runs(repo, ctx)
+
+        def expire() -> None:
+            assert ctx.step_timeout_scope is not None
+            ctx.step_timeout_scope.reschedule(asyncio.get_running_loop().time())
+
+        async def check(*_args: object, **_kwargs: object) -> None:
+            expire()
+            await asyncio.sleep(30)
+
+        async def git(*args: str, **kwargs: object) -> object:
+            if during == "unwind" and "reset" in args:
+                expire()
+                await asyncio.sleep(0.05)
+            return await run(*args, **kwargs)
+
+        class _Step(DevelopStep):
+            async def execute(self, ctx: ExecutionContext) -> StepResult:
+                return (await _run_develop(ctx, lambda _prompt: repo.write("other.py", "new\n")))[0]
+
+        with patch.object(DevelopStep, "_run_check", side_effect=check), patch.object(_pre_push, "run", git):
+            result = await WorkflowEngine(steps=[], ctx=ctx)._run_step_with_timeout(_Step())
+
+        assert result.error == "step_hard_timeout"
+        assert result.partial_work is True
+        assert self._ahead(repo) == ["chore(docs): preserve partial work from develop (timeout)"]
+        assert repo.git("status", "--porcelain") == ""
+
+    async def test_a_new_preserve_is_neither_timed_nor_cut_short(self, repo: InvariantRepo) -> None:
+        """A check may run up to the step deadline, and a killed `git commit` leaves a lock behind."""
+        from sova.git import worktree
+        from sova.utils.shell import run
+
+        ctx = self._ctx(repo, "false")
+        await self._preserve_in_earlier_runs(repo, ctx)
+        deadlines: list[float | None] = []
+
+        async def git(*args: str, **kwargs: object) -> object:
+            if "commit" in args:
+                assert ctx.step_timeout_scope is not None
+                deadlines.append(ctx.step_timeout_scope.when())
+                step.cancel()
+                await asyncio.sleep(0.05)
+            return await run(*args, **kwargs)
+
+        async def develop() -> None:
+            async with asyncio.timeout(60) as ctx.step_timeout_scope:
+                await _run_develop(ctx, lambda _prompt: repo.write("other.py", "new\n"))
+
+        with patch.object(worktree, "run", git):
+            step = asyncio.create_task(develop())
+            with pytest.raises(asyncio.CancelledError):
+                await step
+
+        assert deadlines == [None]
+        assert self._ahead(repo) == ["chore(docs): preserve partial work from develop (failed)"]
+        assert repo.git("status", "--porcelain") == ""
+
+    @pytest.mark.parametrize(
+        ("blocker", "event"),
+        [
+            ("rebase-merge/todo", "worktree.partial_work.unwind_unsafe"),
+            ("refs/heads/feat/work.lock", "step.develop.unwind_failed"),
+        ],
+        ids=["rebase-in-progress", "reset-fails"],
+    )
+    async def test_the_check_runs_on_an_unchanged_history_when_it_cannot_unwind(
+        self, repo: InvariantRepo, blocker: str, event: str
+    ) -> None:
+        ctx = self._ctx(repo, "echo run >> ../runs")
+        await self._preserve_in_earlier_runs(repo, ctx)
+        head = repo.git("rev-parse", "HEAD")
+        repo.write(f".git/{blocker}", "")
+
+        with capture_logs() as logs:
+            result, _ = await _run_develop(ctx, lambda _prompt: repo.write("other.py", "new\n"))
+
+        assert result.success, result.error
+        assert (repo.dir.parent / "runs").read_text(encoding="utf-8") == "run\n"
+        assert repo.git("rev-parse", "HEAD") == head
+        assert event in {entry["event"] for entry in logs if entry["log_level"] == "warning"}
+
+    async def test_undoing_a_fix_that_weakened_a_test_keeps_the_unwound_work(self, repo: InvariantRepo) -> None:
+        """The agent's own commit in a fix cycle takes the unwound work with it."""
+        ctx = self._ctx(repo, "false")
+        repo.write("tests/test_new.py", "assert 1\n")
+        repo.write("tests/test_edited.py", "assert 2\n")
+        await self._preserve_in_earlier_runs(repo, ctx)
+
+        def weaken(_prompt: str) -> None:
+            repo.write("tests/test_old.py", "")
+            repo.commit("fix(docs): make the check pass")
+
+        result, _ = await _run_develop(ctx, lambda _prompt: repo.write("other.py", "new\n"), weaken)
+
+        assert "test weakening detected" in (result.error or "")
+        assert self._ahead(repo) == ["chore(docs): preserve partial work from develop (failed)"]
+        changed = repo.git("show", "--format=", "--name-only", "HEAD").splitlines()
+        assert changed == [
+            "e2e/long.py",
+            "feature.py",
+            "other.py",
+            "scratch.py",
+            "tests/test_edited.py",
+            "tests/test_new.py",
+        ]
+
+    @pytest.mark.parametrize("change", ["commits-both", "edits-the-committed-new-test", "renames", "stages-both"])
+    async def test_a_weakened_test_is_restored_next_to_a_new_one(self, repo: InvariantRepo, change: str) -> None:
+        """git restores none of the listed paths when HEAD lacks one of them."""
+
+        def weaken(_prompt: str) -> None:
+            if change == "renames":
+                repo.git("mv", "tests/test_old.py", "tests/test_added.py")
+                return
+            repo.write("tests/test_old.py", "")
+            if change == "edits-the-committed-new-test":
+                repo.write("tests/test_added.py", "assert 1\n")
+            if change != "stages-both":
+                repo.commit("fix(docs): make the check pass")
+            repo.write("tests/test_added.py", "assert True\n")
+            repo.git("add", "tests/test_added.py")
+
+        head = repo.git("rev-parse", "HEAD")
+        result, _ = await _run_develop(
+            self._ctx(repo, "false"), lambda _prompt: repo.write("feature.py", "v1\n"), weaken
+        )
+
+        assert "(test weakening detected)" in (result.error or "")
+        assert repo.git("rev-parse", "HEAD") == head
+        repo.git("add", "-A")
+        assert repo.git("diff", "--cached", "--name-only", "--no-renames", "HEAD").splitlines() == [
+            "feature.py",
+            "tests/test_added.py",
+        ]
+        assert repo.git("show", ":tests/test_added.py") == "assert True"
+
+    @pytest.mark.parametrize("commits", [True, False], ids=["committed", "uncommitted"])
+    async def test_a_fix_that_deletes_a_test_the_step_edited_is_undone(
+        self, repo: InvariantRepo, commits: bool
+    ) -> None:
+        def develop(_prompt: str) -> None:
+            repo.write("tests/test_edited.py", "assert 2\n")
+
+        def delete(_prompt: str) -> None:
+            (repo.dir / "tests/test_edited.py").unlink()
+            if commits:
+                repo.commit("fix(docs): make the check pass")
+
+        head = repo.git("rev-parse", "HEAD")
+        result, _ = await _run_develop(self._ctx(repo, "! test -e tests/test_edited.py"), develop, delete)
+
+        assert "(test weakening detected)" in (result.error or "")
+        assert repo.git("rev-parse", "HEAD") == head
+        assert (repo.dir / "tests/test_edited.py").read_text(encoding="utf-8") == "assert 2\n"
+
+    async def test_a_fix_may_commit_the_edits_and_deletions_the_step_made(self, repo: InvariantRepo) -> None:
+        def develop(_prompt: str) -> None:
+            repo.write("tests/test_edited.py", "assert 2\n")
+            (repo.dir / "tests/test_old.py").unlink()
+
+        def fix(_prompt: str) -> None:
+            repo.write("fixed", "")
+            repo.commit("fix(docs): make the check pass")
+
+        result, _ = await _run_develop(self._ctx(repo, "test -e fixed"), develop, fix)
+
+        assert result.success, result.error
+        assert self._ahead(repo) == ["fix(docs): make the check pass"]
+
+    async def test_a_fix_that_deletes_an_untracked_new_test_is_undone(self, repo: InvariantRepo) -> None:
+        result, _ = await _run_develop(
+            self._ctx(repo, "! test -e tests/test_new.py"),
+            lambda _prompt: repo.write("tests/test_new.py", "assert 3\n"),
+            lambda _prompt: (repo.dir / "tests/test_new.py").unlink(),
+        )
+
+        assert "(test weakening detected)" in (result.error or "")
+        assert (repo.dir / "tests/test_new.py").read_text(encoding="utf-8") == "assert 3\n"
+
+    async def test_a_fix_may_stage_an_untracked_new_test(self, repo: InvariantRepo) -> None:
+        def fix(_prompt: str) -> None:
+            repo.write("fixed", "")
+            repo.git("add", "-A")
+
+        ctx = self._ctx(repo, "test -e fixed")
+        result, _ = await _run_develop(ctx, lambda _prompt: repo.write("tests/test_new.py", "assert 3\n"), fix)
+
+        assert result.success, result.error
+        assert repo.git("ls-files", "tests/test_new.py") == "tests/test_new.py"
+
+    @pytest.mark.parametrize("commits", [True, False], ids=["committed", "staged"])
+    async def test_a_fix_that_empties_an_untracked_new_test_is_undone(self, repo: InvariantRepo, commits: bool) -> None:
+        def empty(_prompt: str) -> None:
+            repo.write("tests/test_new.py", "")
+            if commits:
+                repo.commit("fix(docs): make the check pass")
+            else:
+                repo.git("add", "-A")
+
+        head = repo.git("rev-parse", "HEAD")
+        result, _ = await _run_develop(
+            self._ctx(repo, "false"), lambda _prompt: repo.write("tests/test_new.py", "assert 3\n"), empty
+        )
+
+        assert "(test weakening detected)" in (result.error or "")
+        assert repo.git("rev-parse", "HEAD") == head
+        assert (repo.dir / "tests/test_new.py").read_text(encoding="utf-8") == "assert 3\n"
+
+    async def test_a_test_deleted_by_a_fix_call_that_fails_is_restored(self, repo: InvariantRepo) -> None:
+        def delete(_prompt: str) -> None:
+            (repo.dir / "tests/test_old.py").unlink()
+            raise RuntimeError("model unavailable")
+
+        result, _ = await _run_develop(
+            self._ctx(repo, "false"), lambda _prompt: repo.write("feature.py", "v1\n"), delete
+        )
+
+        assert "model unavailable" in (result.error or "")
+        assert (repo.dir / "tests/test_old.py").read_text(encoding="utf-8") == "assert True\n"
+
+    async def test_a_test_only_the_fix_added_is_left_in_place(self, repo: InvariantRepo) -> None:
+        def add(_prompt: str) -> None:
+            repo.write("tests/test_added.py", "assert True\n")
+            repo.git("add", "tests/test_added.py")
+
+        result, _ = await _run_develop(self._ctx(repo, "false"), lambda _prompt: repo.write("feature.py", "v1\n"), add)
+
+        assert "after 1 fix cycle(s) (test weakening detected)" in (result.error or "")
+        assert repo.git("status", "--porcelain").splitlines() == ["A  tests/test_added.py", "?? feature.py"]
+
+    @pytest.mark.parametrize("how", ["staged", "untracked", "committed"])
+    async def test_a_fix_that_moves_an_untracked_new_test_is_kept(self, repo: InvariantRepo, how: str) -> None:
+        def develop(_prompt: str) -> None:
+            repo.write("tests/test_new.py", "assert 2\n")
+
+        def move(_prompt: str) -> None:
+            (repo.dir / "tests/unit").mkdir()
+            (repo.dir / "tests/test_new.py").rename(repo.dir / "tests/unit/test_new.py")
+            if how == "staged":
+                repo.git("add", "-A")
+            elif how == "committed":
+                repo.commit("fix(docs): make the check pass")
+
+        result, _ = await _run_develop(self._ctx(repo, "test -e tests/unit/test_new.py"), develop, move)
+
+        assert result.success, result.error
+        assert not (repo.dir / "tests/test_new.py").exists()
+
+    @pytest.mark.parametrize("how", ["commits", "unlinks", "git-rm"])
+    async def test_a_fix_that_deletes_a_test_only_preserve_commits_hold_is_undone(
+        self, repo: InvariantRepo, how: str
+    ) -> None:
+        ctx = self._ctx(repo, "! test -e tests/unit/test_new.py")
+        repo.write("tests/unit/test_new.py", "assert 3\n")
+        if how == "commits":
+            repo.write("feature.py", "v1\n")  # or the fix has nothing left to commit
+        repo.commit("chore(docs): preserve partial work from develop (timeout)")
+
+        def delete(_prompt: str) -> None:
+            if how == "git-rm":
+                repo.git("rm", "-rqf", "tests/unit")
+                return
+            (repo.dir / "tests/unit/test_new.py").unlink()
+            (repo.dir / "tests/unit").rmdir()
+            if how == "commits":
+                repo.commit("fix(docs): make the check pass")
+
+        result, _ = await _run_develop(ctx, lambda _prompt: None, delete)
+
+        assert "(test weakening detected)" in (result.error or "")
+        assert repo.git("show", "HEAD:tests/unit/test_new.py") == "assert 3"
+        assert (repo.dir / "tests/unit/test_new.py").read_text(encoding="utf-8") == "assert 3\n"
+
+    async def test_a_restored_test_is_back_in_the_index_for_the_next_cycle(self, repo: InvariantRepo) -> None:
+        ctx = self._ctx(repo, "git ls-files > ../listed; test -e fixed", max_fix_cycles=2)
+        repo.write("tests/unit/test_new.py", "assert 3\n")
+        repo.commit("chore(docs): preserve partial work from develop (timeout)")
+
+        def delete(_prompt: str) -> None:
+            repo.git("rm", "-rqf", "tests/unit")
+
+        result, _ = await _run_develop(ctx, lambda _prompt: None, delete, lambda _prompt: repo.write("fixed", ""))
+
+        assert result.success, result.error
+        assert "tests/unit/test_new.py" in (repo.dir.parent / "listed").read_text(encoding="utf-8").splitlines()
+
+    async def test_an_edited_test_that_cannot_be_rewritten_ends_the_loop(self, repo: InvariantRepo) -> None:
+        def develop(_prompt: str) -> None:
+            repo.write("tests/test_edited.py", "assert 2\n")
+
+        def delete(_prompt: str) -> None:
+            (repo.dir / "tests/test_edited.py").unlink()
+
+        ctx = self._ctx(repo, "false", max_fix_cycles=3)
+        with patch.object(Path, "write_bytes", side_effect=OSError("disk full")), capture_logs() as logs:
+            result, _ = await _run_develop(ctx, develop, delete)
+
+        reason = "the weakened tests could not be restored"
+        assert f"after 1 fix cycle(s) (test weakening detected, {reason})" in (result.error or "")
+        assert [e["error"] for e in logs if e["event"] == "step.develop.restore_tests_failed"] == ["disk full"]
+
+    @pytest.mark.parametrize(
+        ("refused", "reason", "event"),
+        [
+            ("reset", "the fix agent's commits could not be undone", "step.develop.undo_fix_commits_failed"),
+            ("checkout", "the weakened tests could not be restored", "step.develop.restore_tests_failed"),
+        ],
+    )
+    async def test_a_weakened_test_left_in_place_ends_the_loop(
+        self, repo: InvariantRepo, refused: str, reason: str, event: str
+    ) -> None:
+        """A later cycle would take it for the step's own edit and accept it."""
+        from sova.core.steps import develop
+        from sova.utils.shell import ShellResult, run
+
+        async def git(*args: str, **kwargs: object) -> ShellResult:
+            if args[:2] == ("git", refused):
+                return ShellResult(1, "", "fatal: refused")
+            return await run(*args, **kwargs)
+
+        def weaken(_prompt: str) -> None:
+            repo.write("tests/test_old.py", "")
+            repo.commit("fix(docs): make the check pass")
+
+        ctx = self._ctx(repo, "false", max_fix_cycles=3)
+        with patch.object(develop, "run", git), capture_logs() as logs:
+            result, runtime = await _run_develop(ctx, lambda _prompt: repo.write("feature.py", "v1\n"), weaken)
+
+        assert f"after 1 fix cycle(s) (test weakening detected, {reason})" in (result.error or "")
+        assert event in {entry["event"] for entry in logs}
+
+    async def test_a_cancelled_step_still_restores_a_weakened_test(self, repo: InvariantRepo) -> None:
+        """The preserve that follows would record it, and the next run would accept it as the step's own edit."""
+        from sova.core.steps import develop
+        from sova.utils.shell import ShellResult, run
+
+        async def git(*args: str, **kwargs: object) -> ShellResult:
+            if args[:3] == ("git", "reset", "--soft"):
+                step.cancel()
+                await asyncio.sleep(0.05)
+            return await run(*args, **kwargs)
+
+        def weaken(_prompt: str) -> None:
+            repo.write("tests/test_old.py", "")
+            repo.commit("fix(docs): make the check pass")
+
+        head = repo.git("rev-parse", "HEAD")
+        with patch.object(develop, "run", git):
+            step = asyncio.create_task(
+                _run_develop(self._ctx(repo, "false"), lambda _prompt: repo.write("feature.py", "v1\n"), weaken)
+            )
+            with pytest.raises(asyncio.CancelledError):
+                await step
+
+        assert repo.git("rev-parse", "HEAD") == head
+        assert (repo.dir / "tests/test_old.py").read_text(encoding="utf-8") == "assert True\n"
+
+    async def test_a_failed_unwind_is_reported_when_the_step_is_cancelled_meanwhile(self, repo: InvariantRepo) -> None:
+        from sova.core.steps import _pre_push
+        from sova.utils.shell import ShellResult, run
+
+        ctx = self._ctx(repo, "true")
+        await self._preserve_in_earlier_runs(repo, ctx)
+
+        async def git(*args: str, **kwargs: object) -> ShellResult:
+            if "reset" in args:
+                step.cancel()
+                await asyncio.sleep(0.05)
+                return ShellResult(1, "", "fatal: refused")
+            return await run(*args, **kwargs)
+
+        with patch.object(_pre_push, "run", git), capture_logs() as logs:
+            step = asyncio.create_task(_run_develop(ctx, lambda _prompt: repo.write("other.py", "new\n")))
+            with pytest.raises(asyncio.CancelledError):
+                await step
+
+        assert "step.develop.unwind_failed" in {entry["event"] for entry in logs}
+        assert ctx.unwound_preserve_head == ""
 
 
 # ---------------------------------------------------------------------------
@@ -2659,19 +3123,6 @@ class TestDevelopStepRendersGeneratedFiles:
         ctx.config.check_cmd = "echo run >> ../checks; cmp source.md rendered.md && ! test -e defect"
         return ctx
 
-    @staticmethod
-    async def _develop(
-        ctx: ExecutionContext, *turns: Callable[[str], str | None]
-    ) -> tuple[StepResult, EditingAgentRuntime]:
-        from sova.core.steps.develop import DevelopStep
-
-        runtime = EditingAgentRuntime(*turns)
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            patch("sova.core.steps.develop._append_implementation_notes", AsyncMock()),
-        ):
-            return await DevelopStep().execute(ctx), runtime
-
     @pytest.mark.parametrize("render", [True, False])
     async def test_an_agent_that_did_not_render_needs_no_fix_cycle(self, tmp_path: Path, render: bool) -> None:
         repo = await self._repo(tmp_path)
@@ -2681,7 +3132,7 @@ class TestDevelopStepRendersGeneratedFiles:
         def edit(_prompt: str) -> None:
             (repo / "source.md").write_text("new\n", encoding="utf-8")
 
-        result, runtime = await self._develop(ctx, edit)
+        result, runtime = await _run_develop(ctx, edit)
 
         assert result.success is render
         assert len(runtime.spawn_calls) == (1 if render else 2)
@@ -2698,7 +3149,7 @@ class TestDevelopStepRendersGeneratedFiles:
             (repo / "source.md").write_text("newer\n", encoding="utf-8")
             (repo / "defect").unlink()
 
-        result, runtime = await self._develop(self._ctx(tmp_path, repo), develop, fix)
+        result, runtime = await _run_develop(self._ctx(tmp_path, repo), develop, fix)
 
         assert result.success, result.error
         assert len(runtime.spawn_calls) == 2
@@ -2724,7 +3175,7 @@ class TestDevelopStepRendersGeneratedFiles:
                 record = record_result(repo, ctx.config.check_cmd, passed=True, pre_untracked=set())
                 assert pool.submit(asyncio.run, record).result()
 
-        result, _ = await self._develop(ctx, edit)
+        result, _ = await _run_develop(ctx, edit)
 
         assert result.success, result.error
         assert await has_recorded_pass(repo, ctx.config.check_cmd)
