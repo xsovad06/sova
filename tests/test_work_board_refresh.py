@@ -154,6 +154,8 @@ class TestBoardSnapshot:
         with (
             patch.object(work_board_service, "build_board", side_effect=build),
             patch.object(agents._ws_manager, "broadcast_event", broadcast),
+            # Some other default project: with tmp_path or none, sockets grouped under None are told as well.
+            patch("sova.runs.pool.get_default_project_dir", return_value=tmp_path / "x"),
         ):
             await work_board_service.get_board_snapshot(tmp_path)
             work_board_service.refresh_board_snapshots(tmp_path)
