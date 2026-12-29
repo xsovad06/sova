@@ -86,6 +86,8 @@ from sova.utils.review_markers import (
     parse_handled_refs,
     parse_waiting_rows,
 )
+from sova.work.state import WorkItemState, build_pr_facts, resolve_next_action
+from sova.work.verdict import parse_review_history
 from tests.process_fakes import FakeGh, git
 
 _HEAD = "892372e3512475e42638ffe7cab9a14d0734a2b5"
@@ -3464,6 +3466,39 @@ class TestQuestionsLeftForTheOperator:
         thread = _thread("T1", resolved=True, last="Still leaks, see b.py.", last_author="human")
         thread["resolvedBy"] = {"login": "pr-author"}
         return thread
+
+    async def test_a_question_on_a_thread_its_reviewer_reopened_unresolves_it(self) -> None:
+        thread = self._reopened_by_its_reviewer()
+        order: list[str] = []
+        unresolve = AsyncMock(side_effect=lambda *_a, **_k: order.append("unresolve") or True)
+        reply = AsyncMock(side_effect=lambda *_a, **_k: order.append("reply") or True)
+        outcome, adapter, _, resolve, _ = await _apply(
+            _snapshot([thread], []), [_asks()], unresolve=unresolve, reply=reply
+        )
+
+        assert order == ["unresolve", "reply"]
+        assert unresolve.await_args.args == ("T1",)
+        resolve.assert_not_awaited()
+        assert outcome.ok
+        assert outcome.waiting == ["thread:T1"]
+
+        # What GitHub shows next: the open thread is still listed, and the PR waits for the operator.
+        after = _thread("T1", last=reply.await_args.args[1])
+        assert [f.ref for f in build_findings([after], [], sova_login=_ME)] == ["thread:T1"]
+        body = adapter.post_pr_review.call_args.kwargs["body"]
+        review = {"state": "COMMENTED", "body": body, "submitted_at": "2026-12-18T10:00:00Z", "author": _ME}
+        pr = {
+            "number": 7,
+            "state": "OPEN",
+            "mergeable": "MERGEABLE",
+            "ci_status": "passed",
+            "head_sha": _HEAD,
+            "thread_total": 1,
+            "thread_resolved": 0,
+            "unresolved_thread_ids": ["T1"],
+        }
+        facts = build_pr_facts(pr, parse_review_history([review], trusted_login=_ME), external_reviews_enabled=False)
+        assert resolve_next_action(facts).state is WorkItemState.PR_NEEDS_DECISION
 
     @pytest.mark.parametrize(
         "unresolve",

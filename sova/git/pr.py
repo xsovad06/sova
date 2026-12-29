@@ -522,6 +522,9 @@ async def list_merged_prs_since(
 class PRReviewData:
     """Per-PR review signals batched from a single GraphQL call.
 
+    ``unresolved_thread_ids`` are the GraphQL node ids of the threads still open, so a caller can tell which are open
+    and not only how many: one thread resolved and one raised since leave the counts as they were.
+
     ``bot_cr_commit_sha`` is the commit SHA of the most recently submitted bot
     CHANGES_REQUESTED review with a known commit oid (empty if none). Kept for
     backward compatibility / display purposes; it is NOT sufficient on its own
@@ -543,8 +546,9 @@ class PRReviewData:
     replace it: a bot's later COMMENTED thread reply hides the change request there.
 
     ``review_history`` is the last 100 reviews (any state, including DISMISSED
-    and COMMENT), each as ``{"state", "body", "submitted_at", "author"}``
-    (``author`` is the review's lowercased GitHub login, or ``""`` when GitHub
+    and COMMENT), each as ``{"state", "body", "submitted_at", "edited_at", "author"}``
+    (``edited_at`` is when its body was last rewritten, ``""`` for never, and
+    ``author`` the review's lowercased GitHub login, or ``""`` when GitHub
     did not resolve one), for
     ``sova.work.verdict.parse_review_history()`` to scan for
     SOVA markers. Fetched in the same GraphQL call as the thread/bot-CR fields
@@ -572,6 +576,7 @@ class PRReviewData:
     standing_cr_reviews: list[dict] | None = None
     review_history: list[dict] = field(default_factory=list)
     review_history_truncated: bool = False
+    unresolved_thread_ids: list[str] = field(default_factory=list)
 
 
 async def _fetch_pr_review_data(
@@ -595,13 +600,13 @@ async def _fetch_pr_review_data(
         aliases.append(
             f"pr{pr_num}: pullRequest(number:{pr_num}) {{"
             f" headRefOid"
-            f" reviewThreads(first:100) {{ totalCount pageInfo {{ hasNextPage }} nodes {{ isResolved }} }}"
+            f" reviewThreads(first:100) {{ totalCount pageInfo {{ hasNextPage }} nodes {{ id isResolved }} }}"
             f" reviews: latestOpinionatedReviews(last:10) {{"
             f" pageInfo {{ hasPreviousPage }}"
             f" nodes {{ state commit {{ oid }} author {{ login __typename }} submittedAt }} }}"
             f" history: reviews(last:100) {{"
             f" pageInfo {{ hasPreviousPage }}"
-            f" nodes {{ state body submittedAt author {{ login }} }} }} }}"
+            f" nodes {{ state body submittedAt lastEditedAt author {{ login }} }} }} }}"
         )
 
     query = f'{{ repository(owner:"{owner}", name:"{name}") {{ {" ".join(aliases)} }} }}'
@@ -639,6 +644,8 @@ async def _fetch_pr_review_data(
             continue
         total = threads.get("totalCount", 0)
         resolved = sum(1 for n in threads.get("nodes", []) if n.get("isResolved"))
+        # An id GitHub did not send counts as an unknown open thread ("") rather than as none.
+        unresolved_ids = [str(n.get("id") or "") for n in threads.get("nodes", []) if not n.get("isResolved")]
         head_sha = pr_data.get("headRefOid") or ""
 
         reviews_conn = pr_data.get("reviews") or {}
@@ -699,6 +706,7 @@ async def _fetch_pr_review_data(
                 "state": n.get("state") or "",
                 "body": n.get("body") or "",
                 "submitted_at": n.get("submittedAt") or "",
+                "edited_at": n.get("lastEditedAt") or "",
                 "author": ((n.get("author") or {}).get("login") or "").lower(),
             }
             for n in history_conn.get("nodes", []) or []
@@ -713,6 +721,7 @@ async def _fetch_pr_review_data(
             standing_cr_reviews=None if reviews_truncated and not standing_cr_reviews else standing_cr_reviews,
             review_history=review_history,
             review_history_truncated=history_truncated,
+            unresolved_thread_ids=unresolved_ids,
         )
     return out
 

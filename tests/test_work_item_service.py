@@ -1135,6 +1135,7 @@ class TestResolveNextAction:
             "ci_failed",
             "ci_running",
             "review_history_unresolved",
+            "operator_decision_pending",
             "review_budget_exhausted",
             "sova_standing_changes",
             "sova_verdict_stale",

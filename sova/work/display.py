@@ -92,6 +92,7 @@ WORK_ITEM_STATES: dict[str, Display] = {
     "pr_ready_to_merge": Display("Ready to Merge", "green-strong"),
     "pr_sova_pending": Display("Sova Review Pending", "peach"),
     "pr_review_exhausted": Display("Review Budget Exhausted", "peach"),
+    "pr_needs_decision": Display("Needs your decision", "peach"),
     "pr_merged_issue_open": Display("PR Merged, Issue Open", "gray"),
     "pr_owned_by_other": Display("Owned by Another Login", "gray-dim"),
     "in_review_no_pr": Display("In Review, No PR", "gray"),

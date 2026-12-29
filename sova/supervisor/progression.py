@@ -108,13 +108,10 @@ _ACTION_TO_COMMAND: dict[ProgressionAction, str] = {
     ProgressionAction.SPAWN_ADDRESS_PR: "address-pr",
 }
 
-# Map resolve_next_action()'s Resolution.action_id to a ProgressionAction and the
-# SupervisorConfig flag gating it. Every action_id the resolver can emit is
-# mapped, so a PR is never parked at CHECKPOINT_NEEDED merely because its next
-# step is a (re-)review or an external-findings pass; only a None action_id
-# (agent running, merged, draft, CI running) falls back to CHECKPOINT_NEEDED.
-# The resolver decides what the action would be, config decides whether the
-# supervisor may actually take it.
+# Map resolve_next_action()'s Resolution.action_id to a ProgressionAction and the SupervisorConfig flag gating it: the
+# resolver decides what the action would be, config whether the supervisor may take it. Every action_id is mapped, so
+# only a None one (agent running, merged, draft, CI running, findings left for the operator) parks a PR at
+# CHECKPOINT_NEEDED.
 _ACTION_ID_TO_PROGRESSION: dict[str, tuple[ProgressionAction, str]] = {
     "integrate": (ProgressionAction.SPAWN_INTEGRATE, "auto_integrate"),
     "address_review": (ProgressionAction.SPAWN_ADDRESS_REVIEW, "auto_address_review"),

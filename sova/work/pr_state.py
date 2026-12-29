@@ -675,6 +675,8 @@ def _enrich_pr(raw: dict, now: float) -> dict:
         "labels": labels,
         "thread_total": thread_total,
         "thread_resolved": thread_resolved,
+        # None when the threads could not be read, never [] (which says that none is open).
+        "unresolved_thread_ids": raw.get("_unresolved_thread_ids"),
         "review_logins": _extract_review_logins(latest_reviews),
         "latest_reviews": latest_reviews or [],
         "latest_approval_at": _extract_latest_approval_at(latest_reviews),
@@ -808,10 +810,12 @@ async def _fetch_open_prs_with_state(
         rd = review_data.get(pr["number"])
         if rd is None:
             pr["_thread_counts"] = None
+            pr["_unresolved_thread_ids"] = None
             pr["_superseded_by_new_commit"] = False
             pr["_standing_cr_reviews"] = None
         else:
             pr["_thread_counts"] = (rd.thread_total, rd.thread_resolved)
+            pr["_unresolved_thread_ids"] = rd.unresolved_thread_ids
             pr["_superseded_by_new_commit"] = rd.bot_cr_superseded
             pr["_standing_cr_reviews"] = rd.standing_cr_reviews
         pr["_sova_verdict"] = resolve_head_verdict(
