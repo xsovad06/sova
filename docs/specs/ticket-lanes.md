@@ -36,6 +36,8 @@ A decision is a conversation, not a yes or no. An interactive card has no Approv
 
 Buttons on SOVA work stay as they are, "Approve and start" on a spec and Integrate on a pull request included.
 
+An interactive ticket whose session has opened a pull request keeps its lane and gets that pull request's buttons (Review, Address PR, Rebase, Integrate): the conversation is over, and the rest is the same work as on any pull request (#1842).
+
 ## What Counts as an Open Decision
 
 | Source | Example | Found by |
@@ -110,9 +112,9 @@ Slice 3 is a change to #1717 and #1718, not a new issue.
 
 - [ ] Every open, non-epic ticket with a suitability label and no hold has exactly one lane, the same on the Work board and in the Supervisor drawer
 - [ ] A blocked interactive ticket shows in the Interactive group and names its blocker
-- [ ] An interactive card has no control that starts an agent or records a verdict
+- [ ] An interactive card without a pull request has no control that starts an agent or records a verdict
 - [ ] The copied line starts a session that checks the question is still open, states it, and edits or files nothing before the owner answers
-- [ ] An interactive ticket with no prompt file says so on its card and still offers its ticket link
+- [ ] An interactive ticket with no pull request and no prompt file says so on its card and still offers its ticket link
 - [ ] A session started from a settled finding says it is settled and changes nothing
 - [ ] `/decisions` writes only to the decisions folder
 

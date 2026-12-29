@@ -360,25 +360,30 @@ def _item_entry(item: dict, stage: WorkStage) -> dict:
     return entry
 
 
-def _is_withheld(action: dict, mode: str | None) -> bool:
-    args = action.get("handler_args") or {}
-    # A start that names a PR works on that PR, so it is not a first start.
-    if action.get("handler") != "start_agent" or "pr" in args:
-        return False
-    return withholds_launch(mode, args.get("role"))
-
-
 def _withhold_launches(entry: dict, mode: str | None) -> None:
-    """Drop the first-start launches *mode* withholds from an entry's ``start`` and ``actions``.
+    """Drop the first starts *mode* withholds from an entry's ``start`` and ``actions``.
 
-    An interactive issue loses every action, whatever its mode: each one starts an agent or records a verdict, and
-    its question is settled in a conversation instead.
+    An interactive issue without a PR loses every action, since its question is settled in a conversation. With a
+    PR the conversation is over, so it loses only first starts, triage included. PR actions stay in every lane.
     """
     interactive = entry["lane"] == "interactive"
-    if entry["start"] and (interactive or _is_withheld(entry["start"], mode)):
+    if interactive and not (entry.get("pr_number") or entry.get("pr")):
+        entry["start"] = None
+        if "actions" in entry:
+            entry["actions"] = []
+        return
+
+    def withheld(action: dict) -> bool:
+        args = action.get("handler_args") or {}
+        # A start that names a PR works on that PR, so it is not a first start.
+        if action.get("handler") != "start_agent" or "pr" in args:
+            return False
+        return interactive or withholds_launch(mode, args.get("role"))
+
+    if entry["start"] and withheld(entry["start"]):
         entry["start"] = None
     if "actions" in entry:
-        entry["actions"] = [] if interactive else [a for a in entry["actions"] if not _is_withheld(a, mode)]
+        entry["actions"] = [action for action in entry["actions"] if not withheld(action)]
 
 
 def _attach_decisions(entry: dict, number: int | None, decisions: DecisionIndex | None) -> None:

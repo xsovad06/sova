@@ -1601,12 +1601,28 @@ class TestLaunchesByMode:
 
 class TestInteractiveCards:
     """An interactive issue is settled in a conversation, so nothing on the page starts an agent on it or records a
-    verdict (#1799)."""
+    verdict (#1799), until the conversation has opened a PR (#1842)."""
 
-    @pytest.mark.parametrize("mode", ["interactive", "blocked", "auto"])
-    async def test_no_state_offers_an_action(self, mode: str) -> None:
+    @pytest.mark.parametrize("mode", ["interactive", "blocked", "autonomous"])
+    @pytest.mark.parametrize("state", [s for s in WorkItemState if s.value.startswith("pr_")])
+    async def test_every_pr_state_keeps_its_actions(self, state: WorkItemState, mode: str) -> None:
+        offered = []
+        for lane, lane_mode in (("autonomous", "autonomous"), ("interactive", mode)):
+            item = {**_action_item(1, state.value, lane_mode, pr_number=20), "lane": lane}
+            with _sources(items=[item], tasks=[_task(1)]):
+                offered.append(_entry(await board.build_board(PROJECT), 1)["actions"])
+        primary, secondary = get_actions(state, issue_number="1", pr_number=20)
+        expected = [a["id"] for a in [primary, *secondary] if a]
+
+        assert offered[0] == offered[1]
+        assert [a["id"] for a in offered[1]] == expected
+
+    @pytest.mark.parametrize("mode", ["interactive", "blocked", "autonomous"])
+    async def test_no_state_without_a_pr_offers_an_action(self, mode: str) -> None:
         for state in WorkItemState:
-            item = _action_item(1, state.value, mode, pr_number=20 if state.value.startswith("pr_") else None)
+            if state.value.startswith("pr_"):
+                continue
+            item = _action_item(1, state.value, mode)
             item.update(lane="interactive", last_run={"id": 5, "role": "developer", "status": "failed"})
             with _sources(items=[item], tasks=[_task(1)], hidden=[1]):
                 [entry] = (await board.build_board(PROJECT))["hidden"]

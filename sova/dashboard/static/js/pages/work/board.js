@@ -457,12 +457,13 @@ function _startBtn(entry, variant, suffix, off) {
   return _btn(variant, entry.start.label + (suffix || ''), 'work-start', [entry.number, role, entry.owner || ''], Object.assign({ icon: 'play' }, off));
 }
 
-// The issue of an interactive card is settled in a conversation, so nothing on it starts an agent or gives a verdict.
-function _isInteractive(entry) { return entry.lane === 'interactive'; }
+// An interactive issue is settled in a conversation, so nothing on its card starts an agent or gives a verdict. Once
+// the conversation has opened a PR it is over, and the card is a PR's card like any other.
+function _needsTalk(entry) { return entry.lane === 'interactive' && !(entry.pr_number || entry.pr); }
 
 // The open questions about this card's issue or PR (`decisions`, from the prompt files the server read), each with
-// the date it was checked. An interactive card also says when it has none, with a link to its issue, or when they
-// could not be read (null), which is not the same as none. '' when there is nothing to say.
+// the date it was checked. A card that needs a conversation also says when it has none, with a link to its issue, or
+// when they could not be read (null), which is not the same as none. '' when there is nothing to say.
 export function decisionsHtml(entry) {
   var decisions = entry.decisions;
   if (decisions && decisions.length) {
@@ -472,7 +473,7 @@ export function decisionsHtml(entry) {
         '<p class="text-xs text-gray-500">Checked ' + escapeHtml(d.checked) + '</p></div>';
     }).join('');
   }
-  if (!_isInteractive(entry)) return '';
+  if (!_needsTalk(entry)) return '';
   if (!decisions) return '<p class="text-xs text-accent-yellow">The prepared prompts could not be read.</p>';
   var ref = entry.jira_key || '#' + entry.number;
   return '<p class="text-xs text-gray-400">No prompt is prepared.' + (/^https?:\/\//.test(entry.url || '')
@@ -486,7 +487,7 @@ function _copyPromptBtns(entry, off) {
   var pr = entry.pr_number || (entry.pr && entry.pr.number) || null;
   return decisions.map(function(d, i) {
     var label = 'Copy starting prompt' + (decisions.length > 1 ? ' ' + (i + 1) : '');
-    return _btn(_isInteractive(entry) ? 'primary' : '', label, 'work-copy-prompt', [entry.number, pr, d.copy, d.open_in],
+    return _btn(_needsTalk(entry) ? 'primary' : '', label, 'work-copy-prompt', [entry.number, pr, d.copy, d.open_in],
       Object.assign({ ariaLabel: label + ': ' + d.question }, off));
   }).join('');
 }
@@ -596,7 +597,7 @@ export function cardParts(entry, stage) {
   var body = '';
   var buttons = '';
   var covers = [];  // the server actions (actionSignature) these buttons already offer
-  var talk = _isInteractive(entry);
+  var talk = _needsTalk(entry);
   if (stage === 'next') {
     covers = entry.start ? [actionSignature(entry.start)] : [];
     right = entry.rank != null
@@ -639,7 +640,7 @@ export function cardParts(entry, stage) {
     covers = ['start_agent:reviewer', 'run_command:review-pr', 'trigger_rebase:'];
     right = statePill(entry);
     body = _prStrip(entry) + _sub([entry.pr && !entry.pr.threads_total ? _span('No review threads yet') : '', lastRunHtml(entry)]);
-    if (entry.pr_number && !talk) {
+    if (entry.pr_number) {
       buttons = _btn('primary', 'Review', 'work-review', [n, entry.pr_number], Object.assign({ icon: 'play' }, off));
       // Address PR beside Review: the work item's own action when the server offers one (it applies its own
       // conditions), else the command itself, but only while the PR has an unresolved review thread, so a click
@@ -654,11 +655,11 @@ export function cardParts(entry, stage) {
         buttons += _btn('', 'Address PR', 'work-address', [n, entry.pr_number], Object.assign({ icon: 'play' }, off));
       }
     }
-    if (!talk && entry.pr && entry.pr.mergeable === 'CONFLICTING') buttons += _btn('warning', 'Rebase', 'work-rebase', [n], off);
+    if (entry.pr && entry.pr.mergeable === 'CONFLICTING') buttons += _btn('warning', 'Rebase', 'work-rebase', [n], off);
   } else if (stage === 'needs') {
     body = _chips([entry.reason ? _notePill(entry.reason, 'bg-accent-peach/15 text-accent-peach') : '']) +
       _prStrip(entry) + (entry.kind === 'spec' ? specFactsHtml(entry.spec) : '') + _sub([lastRunHtml(entry)]);
-    if (!talk && (entry.kind === 'merge' || entry.kind === 'review_budget')) {
+    if (entry.kind === 'merge' || entry.kind === 'review_budget') {
       covers = ['run_command:integrate-pr'];
       var integrate = _serverAction(entry, 'run_command:integrate-pr');
       if (integrate) buttons = _btn('success', 'Integrate', 'work-run-action', [n, integrate], Object.assign({ icon: 'check' }, off));
