@@ -813,47 +813,63 @@ async def _inherit_resumed_suitability(plan: _LaunchPlan) -> None:
         plan.override_suitability = prior_check == SUITABILITY_OVERRIDDEN
 
 
-async def _resolve_launch_role(plan: _LaunchPlan) -> dict | None:
-    """Settle the role that will run and the PR it continues, reading the issue at most once."""
-    from sova.adapters.base import TaskState
-
-    issue, cfg, resume_run_id = plan.issue, plan.cfg, plan.resume_run_id
+async def _take_known_role(plan: _LaunchPlan) -> dict | None:
+    """Take the role the caller named, or the saved one of the run being resumed. Neither leaves it unset."""
+    resume_run_id = plan.resume_run_id
     if plan.role is not None:
-        plan.effective_role = canonical_role(plan.role, cfg)
+        plan.effective_role = canonical_role(plan.role, plan.cfg)
     elif resume_run_id is not None:
         try:
-            plan.role = plan.effective_role = await _load_task_run_role(resume_run_id, issue, plan.project_dir)
+            plan.role = plan.effective_role = await _load_task_run_role(resume_run_id, plan.issue, plan.project_dir)
         except (OSError, RuntimeError, SQLAlchemyError):
             log.warning("task_run.role_load_failed", run_id=resume_run_id, exc_info=True)
             return {
                 "error": f"Could not read the saved role for run #{resume_run_id}. Check database access and retry.",
                 "code": "resume_role_unavailable",
             }
+    return None
+
+
+def _route_roleless_start(plan: _LaunchPlan) -> dict | None:
+    """Pick the role of a start that has none from the state of its issue, which must have been read."""
+    from sova.adapters.base import TaskState
+
+    if plan.role is not None:
+        return None
+    if not plan.issue:
+        return {"error": "Pick an explicit role for a run without an issue.", "code": "role_unresolved"}
+    if plan.task is None:
+        return {
+            "error": (
+                f"Cannot read issue #{plan.issue} to choose a role. Restore tracker access or pick an explicit role."
+            ),
+            "code": "suitability_role_unresolved" if plan.override_suitability else "role_unresolved",
+        }
+    if plan.override_suitability and not plan.resume_run_id and plan.task.state == TaskState.HUMAN_ONLY:
+        plan.role = plan.cfg.roles.default
+        plan.effective_role = canonical_role(plan.role, plan.cfg)
+    else:
+        plan.effective_role = dispatched_role(None, plan.task, plan.cfg)
+    return None
+
+
+async def _resolve_launch_role(plan: _LaunchPlan) -> dict | None:
+    """Settle the role that will run and the PR it continues, reading the issue at most once."""
+    issue = plan.issue
+    if refusal := await _take_known_role(plan):
+        return refusal
     if issue and plan.effective_role == "developer":
         try:
             plan.pr_number = await _developer_pr_number(
-                issue, plan.pr_number, plan.project_dir, resuming=bool(resume_run_id)
+                issue, plan.pr_number, plan.project_dir, resuming=bool(plan.resume_run_id)
             )
         except AmbiguousPRError as exc:
             return _ambiguous_pr_refusal(issue, exc)
 
     if issue and (plan.role is None or (plan.effective_role == "developer" and not plan.pr_number)):
         plan.task = await fetch_launch_task(issue, plan.project_dir)
-    if plan.role is None:
-        if not issue:
-            return {"error": "Pick an explicit role for a run without an issue.", "code": "role_unresolved"}
-        if plan.task is None:
-            return {
-                "error": (
-                    f"Cannot read issue #{issue} to choose a role. Restore tracker access or pick an explicit role."
-                ),
-                "code": "suitability_role_unresolved" if plan.override_suitability else "role_unresolved",
-            }
-        if plan.override_suitability and not resume_run_id and plan.task.state == TaskState.HUMAN_ONLY:
-            plan.role = cfg.roles.default
-            plan.effective_role = canonical_role(plan.role, cfg)
-    if plan.effective_role is None and plan.task is not None:
-        plan.effective_role = dispatched_role(None, plan.task, cfg)
+    if refusal := _route_roleless_start(plan):
+        return refusal
 
     if issue and plan.role is None and not plan.pr_number and plan.effective_role not in (None, "triage"):
         try:
@@ -950,6 +966,40 @@ async def _resolve_launch_plan(plan: _LaunchPlan) -> dict | None:
     return None
 
 
+async def _suitability_refusal(plan: _LaunchPlan) -> dict | None:
+    """Why the issue is not suitable for an agent, or None when it is or the start does not ask."""
+    if not plan.issue or not plan.enforce_suitability or plan.override_suitability:
+        return None
+    return await check_issue_suitability(plan.issue, plan.role, plan.project_dir, task=plan.task)
+
+
+async def _claim_worktree(plan: _LaunchPlan) -> dict | None:
+    """Settle the directory the run works in, refusing a PR run that would edit the primary checkout."""
+    issue, pr_number, project_dir = plan.issue, plan.pr_number, plan.project_dir
+    branch_name = await _resolve_branch_name(pr_number, project_dir)
+    isolation_reasons: list[str] = []
+    plan.cwd = await _resolve_issue_worktree(
+        issue, project_dir, branch_name=branch_name, pr_number=pr_number, reasons=isolation_reasons
+    )
+    if pr_number and plan.cwd.resolve() == project_dir.resolve():
+        log.error("agent.worktree_isolation_failed", pr=pr_number, issue=issue)
+        return {"error": _isolation_error("run", pr_number, branch_name, isolation_reasons)}
+    return None
+
+
+async def _check_launch_budget(plan: _LaunchPlan) -> dict | None:
+    """Refuse an issue over its budget, unless the start overrides it; the overrun is kept for the run's record."""
+    if not plan.issue:
+        log.info(
+            "agent.issueless_budget_skip",
+            role=plan.role,
+            detail="Per-issue budget N/A; per-run budget still applies",
+        )
+        return None
+    plan.budget_exceeded = await check_issue_budget(plan.issue, plan.project_dir)
+    return None if plan.budget_override else plan.budget_exceeded
+
+
 async def _claim_slot_and_worktree(plan: _LaunchPlan) -> dict | None:
     """Check slot, conflict, suitability, worktree isolation and budget, then move the issue to in review.
 
@@ -963,36 +1013,18 @@ async def _claim_slot_and_worktree(plan: _LaunchPlan) -> dict | None:
             "running": len(pa.agents),
         }
 
-    suitability_error: dict | None = None
-    if issue:
-        if conflict := await _check_issue_conflict(issue, pa, force=plan.force):
-            return conflict
-        if plan.enforce_suitability and not plan.override_suitability:
-            suitability_error = await check_issue_suitability(issue, plan.role, project_dir, task=plan.task)
-            # On a person's start with a PR, moving the issue to in review below may answer a label's refusal.
-            move_may_answer = not plan.autonomous and pr_number and blocked_by_label(suitability_error)
-            if suitability_error and not move_may_answer:
-                return suitability_error
+    if issue and (conflict := await _check_issue_conflict(issue, pa, force=plan.force)):
+        return conflict
+    suitability_error = await _suitability_refusal(plan)
+    # On a person's start with a PR, moving the issue to in review below may answer a label's refusal.
+    move_may_answer = not plan.autonomous and pr_number and blocked_by_label(suitability_error)
+    if suitability_error and not move_may_answer:
+        return suitability_error
 
-    branch_name = await _resolve_branch_name(pr_number, project_dir)
-    isolation_reasons: list[str] = []
-    plan.cwd = await _resolve_issue_worktree(
-        issue, project_dir, branch_name=branch_name, pr_number=pr_number, reasons=isolation_reasons
-    )
-    if pr_number and plan.cwd.resolve() == project_dir.resolve():
-        log.error("agent.worktree_isolation_failed", pr=pr_number, issue=issue)
-        return {"error": _isolation_error("run", pr_number, branch_name, isolation_reasons)}
-
-    if issue:
-        plan.budget_exceeded = await check_issue_budget(issue, project_dir)
-        if plan.budget_exceeded and not plan.budget_override:
-            return plan.budget_exceeded
-    else:
-        log.info(
-            "agent.issueless_budget_skip",
-            role=plan.role,
-            detail="Per-issue budget N/A; per-run budget still applies",
-        )
+    if refusal := await _claim_worktree(plan):
+        return refusal
+    if refusal := await _check_launch_budget(plan):
+        return refusal
 
     # Last of the launch checks, so a start any other one refuses leaves the issue's labels alone.
     plan.review_move = await move_to_review_for_launch(
