@@ -54,7 +54,9 @@ async def _child(script: str) -> AsyncIterator[asyncio.subprocess.Process]:
     finally:
         if proc.returncode is None:
             proc.kill()
-            await proc.wait()
+        # Reads to the end of stdout: a killed shell's last `sleep` still holds the pipe, and since Python 3.14.7
+        # wait() no longer waits for that (gh-119710), which would leave the transport open when the loop closes.
+        await proc.communicate()
 
 
 _IGNORES_SIGTERM = "trap '' TERM; echo ready; while :; do sleep 0.05; done"
