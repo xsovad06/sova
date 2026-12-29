@@ -1,4 +1,4 @@
-.PHONY: serve dev test lint lint-bash lint-py lint-js lint-imports format check check-fast install-deps sync setup help css css-watch marketplace commands-render skills-render test-ci next-version changelog
+.PHONY: serve dev test lint lint-bash lint-py lint-js lint-imports format check check-fast install-deps sync setup help css css-watch marketplace commands-render skills-render test-ci test-redundancy next-version changelog
 
 SHELL := /bin/bash
 
@@ -96,6 +96,23 @@ test-codex-smoke: ## Run the opt-in Codex CLI smoke test (requires: codex CLI in
 
 test-evaluation: ## Run the model-evaluation harness against live providers (requires: SOVA_EVAL_MODEL_ID and provider credentials)
 	SOVA_EVAL_LIVE=1 $(PYTEST) tests/evaluation/ -v -s -m evaluation
+
+# The redundancy report (issue #1816): the suite once with per-test coverage, then the tests whose coverage other tests
+# of the same file repeat, in $(REDUNDANCY_DIR)/report.md. On demand only, on an otherwise idle machine: it runs the
+# whole suite under a slower tracer than test-ci's, so neither `make check` nor CI runs it. COVERAGE_CORE=ctrace
+# because the sysmon core, the default on Python 3.14, records no per-test contexts. A failing test (pytest's exit
+# code 1) is left out of the report rather than stopping it; any other failure stops here. Name some test files with
+# REDUNDANCY_TESTS="tests/test_x.py tests/test_y.py".
+REDUNDANCY_TESTS ?= tests/
+REDUNDANCY_DIR ?= build/test-redundancy
+
+test-redundancy: ## Report the tests that add no coverage of their own (slow, on demand; see docs/testing-guidelines.md)
+	@mkdir -p "$(REDUNDANCY_DIR)"
+	@rm -f "$(REDUNDANCY_DIR)/coverage.db" "$(REDUNDANCY_DIR)/junit.xml" "$(REDUNDANCY_DIR)/report.md"
+	COVERAGE_CORE=ctrace COVERAGE_FILE="$(abspath $(REDUNDANCY_DIR))/coverage.db" $(PYTEST) $(REDUNDANCY_TESTS) -n auto -q \
+		--cov=sova --cov-branch --cov-context=test --cov-report= --timeout=180 \
+		-o junit_family=xunit1 --junitxml="$(abspath $(REDUNDANCY_DIR))/junit.xml" || [ $$? -eq 1 ]
+	@python3 scripts/redundant_tests.py "$(REDUNDANCY_DIR)"
 
 # ── Linting ───────────────────────────────────────────────────
 
