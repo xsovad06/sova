@@ -464,6 +464,24 @@ class TestAddressReviewHelpers:
         ):
             assert await _load_handoff_findings(ctx) == []
 
+    @pytest.mark.parametrize("by_issue", [[], None, [{"file": "a.py", "description": "bug"}]])
+    async def test_a_corrupt_handoff_file_fails_the_load_unless_the_database_has_the_findings(
+        self, tmp_path: Path, by_issue: list[dict] | None
+    ) -> None:
+        from sova.core.steps.address_review import IncompleteReviewRead, _load_handoff_findings
+
+        ctx = _make_ctx(tmp_path)
+        control_dir = tmp_path / ".claude" / "agent-control"
+        control_dir.mkdir(parents=True, exist_ok=True)
+        (control_dir / f"handoff-{ctx.issue_number}.json").write_text('{"source": "reviewer", "det', encoding="utf-8")
+        with patch(f"{_AR}._load_review_findings_by_issue", new=AsyncMock(return_value=by_issue)):
+            if by_issue:
+                assert await _load_handoff_findings(ctx) == by_issue
+            else:
+                with pytest.raises(IncompleteReviewRead, match=f"handoff-{ctx.issue_number}.json") as raised:
+                    await _load_handoff_findings(ctx)
+                assert ("database could not be read" in str(raised.value)) is (by_issue is None)
+
     async def test_execute_fails_instead_of_reporting_no_findings_on_a_db_outage(self, tmp_path: Path) -> None:
         """Without a PR the handoff is all there is: an unreadable one fails the step, it is not a clean review."""
         from sova.core.steps.address_review import AddressReviewStep
@@ -479,7 +497,7 @@ class TestAddressReviewHelpers:
             result = await AddressReviewStep().execute(ctx)
 
         assert result.success is False
-        assert "Could not read the reviewer handoff" in result.summary
+        assert "Could not read the reviewer handoff; nothing" in result.summary, "an outage blames no file"
         mock_invoke.assert_not_called()
 
     async def test_execute_falls_back_to_the_prs_reviewer_run(self, tmp_path: Path) -> None:

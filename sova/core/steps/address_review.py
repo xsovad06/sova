@@ -37,7 +37,7 @@ from sova.core.steps._pre_push import (
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
 from sova.core.steps.commit import is_agent_artifact
 from sova.db.session import get_session
-from sova.ipc.handoff import handoff_findings, read_handoff, read_handoff_file
+from sova.ipc.handoff import UnreadableHandoffError, handoff_findings, read_handoff, read_handoff_file
 from sova.llm.guard import sanitize_external_input, scan_prompt
 from sova.llm.payload import trim_payload
 from sova.utils.gh import TRUSTED_AUTHOR_ASSOCIATIONS
@@ -148,7 +148,10 @@ def _is_coderabbit(login: str) -> bool:
 
 
 def _load_review_findings(project_dir: Path, issue: str = "") -> list[dict]:
-    """Load review findings from the reviewer's handoff file (a run with no PR; a PR's handoff is read by PR)."""
+    """Load review findings from the reviewer's handoff file (a run with no PR; a PR's handoff is read by PR).
+
+    Raises :class:`UnreadableHandoffError` when the file is there but cannot be read.
+    """
     handoff = read_handoff_file(project_dir, issue=issue or None)
     return handoff_findings(handoff) if handoff is not None else []
 
@@ -933,9 +936,10 @@ async def _stamp_checked_state(ctx: ExecutionContext) -> None:
 class IncompleteReviewRead(RuntimeError):
     """A review source of the PR could not be read in full, so no fix may rest on part of the feedback."""
 
-    def __init__(self, source: str) -> None:
+    def __init__(self, source: str, detail: str = "") -> None:
         if source == "handoff":
-            message = "Could not read the reviewer handoff; nothing was addressed"
+            cause = f" ({detail})" if detail else ""
+            message = f"Could not read the reviewer handoff{cause}; nothing was addressed"
         else:
             what = "head commit" if source == "head" else f"review {source} in full"
             message = f"Could not read the PR's {what}; nothing was addressed"
@@ -1015,20 +1019,29 @@ def _is_trusted(finding: ReviewFinding, own_logins: set[str]) -> bool:
 async def _load_handoff_findings(ctx: ExecutionContext) -> list[dict]:
     """The reviewer handoff's findings for a run with no PR: the handoff file, the resumed run, then the most
     recent reviewer for this issue. A PR's handoff is read by PR instead (:func:`read_address_snapshot`).
-    Raises :class:`IncompleteReviewRead` when no source has findings and a database read failed: an outage
-    must not read as "no findings to address".
+    Raises :class:`IncompleteReviewRead` when no source has findings and one could not be read: an outage or a
+    corrupt file must not read as "no findings to address". The error names a corrupt file, which a retry cannot
+    clear as it may an outage.
     """
-    findings = _load_review_findings(ctx.project_dir, issue=ctx.issue_number)
-    if findings:
-        return findings
+    unreadable_file = ""
+    try:
+        from_file = _load_review_findings(ctx.project_dir, issue=ctx.issue_number)
+    except UnreadableHandoffError as exc:
+        from_file, unreadable_file = [], str(exc)
+    if from_file:
+        return from_file
     from_run = await _load_review_findings_from_db(ctx.resume_run_id)
     if from_run:
         return from_run
     by_issue = await _load_review_findings_by_issue(ctx.issue_number)
     if by_issue:
         return by_issue
-    if from_run is None or by_issue is None:
-        raise IncompleteReviewRead("handoff")
+    db_failed = from_run is None or by_issue is None
+    if unreadable_file or db_failed:
+        detail = unreadable_file
+        if unreadable_file and db_failed:
+            detail += "; the database could not be read either"
+        raise IncompleteReviewRead("handoff", detail)
     return []
 
 

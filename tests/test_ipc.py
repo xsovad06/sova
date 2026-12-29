@@ -139,14 +139,44 @@ class TestHandoffFile:
 
         assert read_handoff_file(tmp_path) is None
 
-    def test_read_invalid_json_returns_none(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("content", ["not valid json{{{", '{"source": "reviewer"}', "[]", '"x"', "1", "null"])
+    @pytest.mark.parametrize(
+        ("name", "issue"), [("handoff-3.json", "3"), ("handoff-3.json", None), ("handoff.json", None)]
+    )
+    def test_an_unreadable_file_is_not_a_missing_one(
+        self, tmp_path: Path, name: str, issue: str | None, content: str
+    ) -> None:
+        from sova.ipc.handoff import UnreadableHandoffError, read_handoff_file
+
+        control_dir = tmp_path / ".claude" / "agent-control"
+        control_dir.mkdir(parents=True)
+        (control_dir / name).write_text(content, encoding="utf-8")
+
+        with pytest.raises(UnreadableHandoffError, match=name):
+            read_handoff_file(tmp_path, issue)
+
+    def test_an_unreadable_legacy_file_is_not_read_as_an_issues_handoff(self, tmp_path: Path) -> None:
+        """Every run without an issue shares that file, so it says nothing about issue 3."""
         from sova.ipc.handoff import read_handoff_file
 
         control_dir = tmp_path / ".claude" / "agent-control"
         control_dir.mkdir(parents=True)
-        (control_dir / "handoff.json").write_text("not valid json{{{")
+        (control_dir / "handoff.json").write_text("not valid json{{{", encoding="utf-8")
 
-        assert read_handoff_file(tmp_path) is None
+        assert read_handoff_file(tmp_path, "3") is None
+
+    def test_a_file_cleared_during_the_read_is_a_missing_one(self, tmp_path: Path) -> None:
+        """The auto-handoff clears a handoff before it spawns the next agent."""
+        from sova.ipc.handoff import DashboardHandoff, read_handoff_file, write_handoff_file
+
+        path = write_handoff_file(tmp_path, DashboardHandoff(source="t", status="completed", summary="s", issue="3"))
+
+        def cleared(*_args: object, **_kwargs: object) -> str:
+            path.unlink()
+            raise FileNotFoundError(path)
+
+        with patch("pathlib.Path.read_text", side_effect=cleared):
+            assert read_handoff_file(tmp_path, "3") is None
 
     def test_write_leaves_only_the_handoff_file(self, tmp_path: Path) -> None:
         """The write is atomic (temp file then replace), so no temp file may outlive it."""
@@ -203,16 +233,6 @@ class TestHandoffFile:
 
         assert mock_log.warning.call_count == 1
         assert mock_log.debug.call_count == 1
-
-    @pytest.mark.parametrize("content", ["[]", '"x"', "1", "null"])
-    def test_non_object_json_is_unreadable(self, tmp_path: Path, content: str) -> None:
-        from sova.ipc.handoff import read_handoff_file
-
-        control_dir = tmp_path / ".claude" / "agent-control"
-        control_dir.mkdir(parents=True)
-        (control_dir / "handoff-3.json").write_text(content, encoding="utf-8")
-
-        assert read_handoff_file(tmp_path, "3") is None
 
     def test_write_creates_directory(self, tmp_path: Path) -> None:
         from sova.ipc.handoff import DashboardHandoff, write_handoff_file

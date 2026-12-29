@@ -4059,6 +4059,17 @@ class TestSpecAnchoredReview:
 
         assert await ReviewerRole()._load_addressed_findings(ctx) == findings
 
+    async def test_a_corrupt_handoff_file_does_not_stop_the_other_sources(self, tmp_path: Path) -> None:
+        from sova.roles.reviewer import ReviewerRole
+
+        control_dir = tmp_path / ".claude" / "agent-control"
+        control_dir.mkdir(parents=True)
+        (control_dir / "handoff-42.json").write_text("not json", encoding="utf-8")
+        findings = [{"source": "sonarcloud", "message": "Issue"}]
+        ctx = _make_ctx(tmp_path, issue_number="42", resume_run_id=7)
+        with patch("sova.ipc.handoff.read_handoff", AsyncMock(return_value=MagicMock(addressed_findings=findings))):
+            assert await ReviewerRole()._load_addressed_findings(ctx) == findings
+
     async def test_load_addressed_findings_from_resume_run(self, tmp_path: Path) -> None:
         from sova.db.models import TaskRun
         from sova.db.session import get_session
