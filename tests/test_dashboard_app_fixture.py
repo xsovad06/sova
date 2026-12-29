@@ -2,8 +2,8 @@
 
 The app is built once per test module and reused, so whatever one test changes on it
 must be undone before the next. Two tests in this file are not guaranteed to share a
-pytest-xdist worker (see ``tests/test_shared_db_fixture.py``), so the cross-test check
-runs a generated two-test module in a subprocess, where they always run in order.
+pytest-xdist worker (see ``tests/test_shared_db_fixture.py``), so each cross-test check
+runs a generated module in a subprocess, where its tests always run in order.
 """
 
 from __future__ import annotations
@@ -15,9 +15,9 @@ from pathlib import Path
 import pytest
 
 
-def test_an_override_set_in_one_test_is_gone_in_the_next(
-    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.fixture
+def isolated_pytester(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> pytest.Pytester:
+    """A ``pytester`` whose subprocess can import this repository and its installed dependencies."""
     repo_root = Path(__file__).resolve().parent.parent
     pytester.syspathinsert(repo_root)
     # pytester points HOME at a throwaway directory, which hides user site-packages from
@@ -29,7 +29,11 @@ def test_an_override_set_in_one_test_is_gone_in_the_next(
         asyncio_mode = auto
         """
     )
-    pytester.makepyfile(
+    return pytester
+
+
+def test_an_override_set_in_one_test_is_gone_in_the_next(isolated_pytester: pytest.Pytester) -> None:
+    isolated_pytester.makepyfile(
         test_two_tests_share_an_app="""
         from __future__ import annotations
 
@@ -57,5 +61,58 @@ def test_an_override_set_in_one_test_is_gone_in_the_next(
                 assert (await client.get("/api/health/connectivity")).status_code == 200
         """
     )
-    result = pytester.runpytest_subprocess()
+    result = isolated_pytester.runpytest_subprocess()
     result.assert_outcomes(passed=2)
+
+
+def test_no_test_leaves_a_default_project_to_the_next(isolated_pytester: pytest.Pytester) -> None:
+    """A leftover default made a board refresh test pass in its file and fail when run alone."""
+    isolated_pytester.makepyfile(
+        test_the_default_project_is_undone="""
+        from __future__ import annotations
+
+        from pathlib import Path
+
+        from sova.dashboard.app import create_app
+        from sova.runs import handoff_store
+        from sova.runs import pool as agent_pool
+
+        pytest_plugins = ["tests.conftest"]
+
+
+        def assert_nothing_left() -> None:
+            assert agent_pool.get_default_project_dir() is None
+            assert handoff_store._default_project_dir is None
+            assert agent_pool._projects == {}
+
+
+        def test_1_uses_the_shared_app(dashboard_app) -> None:
+            assert agent_pool.get_default_project_dir() == Path.cwd().resolve()
+
+
+        def test_2_sees_nothing() -> None:
+            assert_nothing_left()
+
+
+        # monkeypatch is undone after dashboard_app, so it puts back the default that fixture set.
+        def test_3_patches_the_default_over_the_apps(dashboard_app, monkeypatch, tmp_path) -> None:
+            monkeypatch.setattr(agent_pool, "_default_project_dir", tmp_path)
+
+
+        def test_4_sees_nothing() -> None:
+            assert_nothing_left()
+
+
+        def test_5_builds_its_own_app(tmp_path) -> None:
+            create_app(project_dir=tmp_path)
+            assert agent_pool.get_default_project_dir() == tmp_path.resolve()
+            assert handoff_store._default_project_dir is not None
+            agent_pool._projects["left-over"] = agent_pool.ProjectAgents(project_dir=tmp_path)
+
+
+        def test_6_sees_nothing() -> None:
+            assert_nothing_left()
+        """
+    )
+    result = isolated_pytester.runpytest_subprocess()
+    result.assert_outcomes(passed=6)
