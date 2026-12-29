@@ -10,7 +10,15 @@ from urllib.parse import unquote
 import pytest
 from structlog.testing import capture_logs
 
-from sova.adapters.base import AssigneeUnavailableError, Milestone, Task, TaskAdapter, TaskFilters, TaskState
+from sova.adapters.base import (
+    AssigneeUnavailableError,
+    LabelUnavailableError,
+    Milestone,
+    Task,
+    TaskAdapter,
+    TaskFilters,
+    TaskState,
+)
 from sova.adapters.github import _STATE_LABELS, _STATE_TO_BOARD_NAMES, GitHubAdapter, _parse_issue
 from sova.adapters.priority import Priority
 from sova.config.models import _VALID_TASK_STATES
@@ -152,6 +160,7 @@ class TestTaskAdapterInterface:
             "add_reviewer",
             "add_label",
             "remove_label",
+            "change_labels",
             "post_comment",
             "post_pr_comment",
             "edit_body",
@@ -875,6 +884,123 @@ class TestGitHubAdapter:
             await self.adapter.add_label("42", "agent:ready")
 
         assert mock_run.call_count == 1
+
+    async def test_change_labels_adds_before_it_removes(self, mock_run: AsyncMock) -> None:
+        mock_run.return_value = _shell_result(stdout='{"labels": [{"name": "agent:human-only"}, {"name": "a/b"}]}')
+
+        await self.adapter.change_labels("42", add=["agent:ready"], remove=["agent:human-only", "a/b"])
+
+        _read, add, *deletes = [call.args for call in mock_run.await_args_list]
+        assert add[-2:] == ("--add-label", "agent:ready")
+        assert [args[-3:] for args in deletes] == [
+            ("repos/user/repo/issues/42/labels/agent%3Ahuman-only", "--method", "DELETE"),
+            ("repos/user/repo/issues/42/labels/a%2Fb", "--method", "DELETE"),
+        ]
+
+    async def test_change_labels_raises_when_github_refuses_a_removal(self, mock_run: AsyncMock) -> None:
+        mock_run.return_value = _shell_result(returncode=1, stderr="gh: Forbidden (HTTP 403)")
+
+        with pytest.raises(LabelUnavailableError, match="may not edit"):
+            await self.adapter.change_labels("42", remove=["agent:ready"])
+
+    @pytest.mark.parametrize(
+        "stderr",
+        ["gh: Forbidden (HTTP 403)", "GraphQL: u does not have the correct permissions to execute `AddLabels`"],
+    )
+    async def test_change_labels_says_why_github_refused_an_addition(self, mock_run: AsyncMock, stderr: str) -> None:
+        mock_run.return_value = _shell_result(returncode=1, stderr=stderr)
+
+        with pytest.raises(LabelUnavailableError, match="may not edit"):
+            await self.adapter.change_labels("42", add=["agent:ready"])
+
+    async def test_change_labels_keeps_a_label_the_issue_already_had(self, mock_run: AsyncMock) -> None:
+        mock_run.side_effect = [
+            _shell_result(stdout='{"labels": [{"name": "agent:ready"}, {"name": "agent:human-only"}]}'),
+            _shell_result(),
+            _shell_result(returncode=1, stderr="gh: Forbidden (HTTP 403)"),
+        ]
+
+        with pytest.raises(LabelUnavailableError):
+            await self.adapter.change_labels("42", add=["agent:ready"], remove=["agent:human-only"])
+
+        assert mock_run.await_count == 3
+
+    async def test_change_labels_adds_a_name_with_a_comma_as_one_label(self, mock_run: AsyncMock) -> None:
+        mock_run.return_value = _shell_result()
+
+        await self.adapter.change_labels("42", add=['area: "a", b'])
+
+        assert mock_run.await_args.args[-2:] == ("--add-label", '"area: ""a"", b"')
+
+    async def test_change_labels_takes_an_absent_label_as_removed(self, mock_run: AsyncMock) -> None:
+        mock_run.side_effect = [
+            _shell_result(
+                stdout='{"labels": [{"name": "agent:interactive-recommended"}, {"name": "agent:human-only"}]}'
+            ),
+            _shell_result(),
+            _shell_result(returncode=1, stderr="gh: Label does not exist (HTTP 404)"),
+            _shell_result(),
+        ]
+
+        await self.adapter.change_labels(
+            "42", add=["agent:ready"], remove=["agent:interactive-recommended", "agent:human-only"]
+        )
+
+        assert [call.args[-1] for call in mock_run.await_args_list].count("DELETE") == 2
+
+    async def test_change_labels_takes_back_its_addition_when_a_removal_fails(self, mock_run: AsyncMock) -> None:
+        mock_run.side_effect = [
+            _shell_result(stdout='{"labels": [{"name": "agent:human-only"}]}'),
+            _shell_result(),
+            _shell_result(returncode=1, stderr="gh: Forbidden (HTTP 403)"),
+            _shell_result(),
+        ]
+
+        with pytest.raises(LabelUnavailableError, match="may not edit"):
+            await self.adapter.change_labels("42", add=["agent:ready"], remove=["agent:human-only"])
+
+        assert mock_run.await_args_list[-1].args[-3] == "repos/user/repo/issues/42/labels/agent%3Aready"
+
+    async def test_change_labels_deletes_only_what_the_issue_carries(self, mock_run: AsyncMock) -> None:
+        mock_run.return_value = _shell_result(stdout='{"labels": [{"name": "agent:ready"}]}')
+
+        await self.adapter.change_labels(
+            "42", add=["agent:human-only"], remove=["agent:ready", "agent:interactive-recommended"]
+        )
+
+        deletes = [call.args for call in mock_run.await_args_list if call.args[-1] == "DELETE"]
+        assert [args[-3] for args in deletes] == ["repos/user/repo/issues/42/labels/agent%3Aready"]
+
+    async def test_change_labels_restores_a_removed_label_when_a_later_removal_fails(self, mock_run: AsyncMock) -> None:
+        mock_run.side_effect = [
+            _shell_result(stdout='{"labels": [{"name": "Agent:Ready"}, {"name": "agent:interactive-recommended"}]}'),
+            _shell_result(),
+            _shell_result(),
+            _shell_result(returncode=1, stderr="gh: Forbidden (HTTP 403)"),
+            _shell_result(),
+            _shell_result(),
+        ]
+
+        with pytest.raises(LabelUnavailableError, match="may not edit"):
+            await self.adapter.change_labels(
+                "42", add=["agent:human-only"], remove=["agent:ready", "agent:interactive-recommended"]
+            )
+
+        restore, take_back = [call.args for call in mock_run.await_args_list[-2:]]
+        assert restore[-2:] == ("--add-label", "Agent:Ready")
+        assert take_back[-3] == "repos/user/repo/issues/42/labels/agent%3Ahuman-only"
+
+    async def test_change_labels_creates_only_a_label_sova_owns(self, mock_run: AsyncMock) -> None:
+        mock_run.side_effect = [_shell_result(returncode=1, stderr="'my own' not found")]
+        with pytest.raises(LabelUnavailableError, match="user/repo has no label 'my own'"):
+            await self.adapter.change_labels("42", add=["my own"])
+
+        mock_run.reset_mock()
+        missing = _shell_result(returncode=1, stderr="'agent:ready' not found")
+        mock_run.side_effect = [missing, _shell_result(), _shell_result()]
+        await self.adapter.change_labels("42", add=["agent:ready"])
+
+        assert mock_run.await_args_list[1].args[1:4] == ("label", "create", "agent:ready")
 
     async def test_remove_label(self, mock_run: AsyncMock) -> None:
         mock_run.return_value = _shell_result()

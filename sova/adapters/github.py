@@ -5,13 +5,15 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from urllib.parse import quote
 
 from sova.adapters.base import (
     AdapterError,
     AssigneeUnavailableError,
+    LabelUnavailableError,
     Milestone,
     NativeRelationships,
     OriginCheck,
@@ -33,8 +35,8 @@ _COL_TODO = "to do"  # with space; "todo" (no space) is a separate board column 
 _COL_BACKLOG = "backlog"
 _COL_READY = "ready"
 
-# Labels the not-found retry in `_do_create_issue()` is permitted to mint on
-# the repo: SOVA's own priority levels plus the settings page's required
+# Labels the not-found retry in `_do_create_issue()`, and a person's
+# `change_labels()`, is permitted to mint on the repo: SOVA's own priority levels plus the settings page's required
 # taxonomy. Anything else (e.g. the planner's free-text `area: <component>`)
 # is dropped from the retry instead of being created, since the repo's label
 # set must never be mutated by unvalidated caller-supplied text.
@@ -133,6 +135,19 @@ def _is_permission_refusal(error: str) -> bool:
     """Whether gh's error text says the account may not do this. A rate limit is a 403 too, and is not that."""
     text = error.lower()
     return "rate limit" not in text and ("http 403" in text or "does not have the correct permissions" in text)
+
+
+@contextmanager
+def _label_refusal_explained(task_id: str) -> Iterator[None]:
+    """Turn a permission failure of a label write into a refusal that carries the reason."""
+    try:
+        yield
+    except RuntimeError as e:
+        if not _is_permission_refusal(str(e)):
+            raise
+        raise LabelUnavailableError(
+            f"GitHub did not change the labels of #{task_id}: this project's GitHub account may not edit them"
+        ) from e
 
 
 class GitHubAdapter(TaskAdapter):
@@ -606,6 +621,43 @@ class GitHubAdapter(TaskAdapter):
                 label,
             )
 
+    async def change_labels(self, task_id: str, *, add: Sequence[str] = (), remove: Sequence[str] = ()) -> None:
+        with _label_refusal_explained(task_id):
+            carried: dict[str, str] = {}
+            if add and remove:
+                async with self._label_lock(task_id):
+                    data = await self._read_for_label_write(task_id, "labels")
+                carried = {lbl["name"].casefold(): lbl["name"] for lbl in data.get("labels", [])}
+                remove = [label for label in remove if label.casefold() in carried]
+            for label in add:
+                await self._add_label(task_id, label, create_missing=label in _AUTO_CREATABLE_LABELS)
+            removed: list[str] = []
+            try:
+                for label in remove:
+                    await self._delete_label(task_id, label)
+                    removed.append(label)
+            except RuntimeError:
+                await self._undo_label_change(task_id, add, removed, carried)
+                raise
+        log.info("change_labels", issue=task_id, added=list(add), removed=list(remove), repo=self.repo)
+
+    async def _undo_label_change(
+        self, task_id: str, added: Sequence[str], removed: Sequence[str], carried: dict[str, str]
+    ) -> None:
+        """Put a half-done swap back: restore what it removed and take back what it added. Failures are logged."""
+        for label in removed:
+            if name := carried.get(label.casefold()):
+                try:
+                    await self._add_label(task_id, name, create_missing=False)
+                except (RuntimeError, LabelUnavailableError):
+                    log.warning("change_labels.rollback_failed", issue=task_id, label=name, exc_info=True)
+        for label in added:
+            if label.casefold() not in carried:
+                try:
+                    await self._delete_label(task_id, label)
+                except RuntimeError:
+                    log.warning("change_labels.rollback_failed", issue=task_id, label=label, exc_info=True)
+
     async def _do_post_comment(self, task_id: str, body: str) -> None:
         log.info("post_comment", issue=task_id, body_len=len(body), repo=self.repo)
         await self._gh(
@@ -1054,14 +1106,17 @@ class GitHubAdapter(TaskAdapter):
             return
         raise RuntimeError(f"Failed to remove label '{label}' from issue #{task_id}: {result.stderr[:200]}")
 
-    async def _add_label(self, task_id: str, label: str) -> None:
-        """Add a label to an issue, creating the label on the repo if it doesn't exist.
+    async def _add_label(self, task_id: str, label: str, *, create_missing: bool = True) -> None:
+        """Add a label to an issue, creating the label on the repo if it doesn't exist (``create_missing``).
 
         Serialized on the same per-issue lock as ``_set_state_label`` so this
         add can never land inside that method's read-then-PATCH window (see
         ``_label_lock`` for why the window exists and what the lock does and
         does not protect).
         """
+        # gh reads --add-label as a CSV list, and a label name may hold a comma.
+        quoted = label.replace('"', '""')
+        value = f'"{quoted}"' if "," in label or '"' in label else label
         async with self._label_lock(task_id):
             result = await self._gh(
                 "issue",
@@ -1070,7 +1125,7 @@ class GitHubAdapter(TaskAdapter):
                 "--repo",
                 self.repo,
                 "--add-label",
-                label,
+                value,
             )
             if result.success:
                 return
@@ -1080,6 +1135,8 @@ class GitHubAdapter(TaskAdapter):
             stderr_lower = result.stderr.lower()
             label_lower = label.lower()
             if "not found" in stderr_lower and label_lower in stderr_lower:
+                if not create_missing:
+                    raise LabelUnavailableError(f"{self.repo} has no label '{label}'")
                 await self._create_label(label)
                 result = await self._gh(
                     "issue",
@@ -1088,7 +1145,7 @@ class GitHubAdapter(TaskAdapter):
                     "--repo",
                     self.repo,
                     "--add-label",
-                    label,
+                    value,
                 )
                 if result.success:
                     return

@@ -9,7 +9,7 @@ import itertools
 import json
 import math
 import re
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from urllib.parse import quote
 
@@ -18,6 +18,7 @@ import httpx
 from sova.adapters.base import (
     AdapterError,
     AssigneeUnavailableError,
+    LabelUnavailableError,
     Milestone,
     OriginCheck,
     PriorityUnavailableError,
@@ -519,9 +520,11 @@ class JiraAdapter(TaskAdapter):
                 self._issue_path(issue_key),
                 json={"fields": {"assignee": {"accountId": account_id} if account_id else None}},
             )
-        if name and response.status_code == 400:
+        if response.status_code == 400:
             raise AssigneeUnavailableError(
                 f"Jira did not assign {issue_key} to {name}: they may not be assignable in this project"
+                if name
+                else f"Jira did not clear the assignee of {issue_key}: this project may not allow unassigned issues"
             )
         if response.status_code == 403:
             raise AssigneeUnavailableError(
@@ -596,6 +599,43 @@ class JiraAdapter(TaskAdapter):
                 status=response.status_code,
                 detail=response.text[:200],
             )
+
+    async def change_labels(self, task_id: str, *, add: Sequence[str] = (), remove: Sequence[str] = ()) -> None:
+        """See the base method. One request carries every change, so Jira does all of them or none.
+
+        Jira labels are free text that comes into being on first use, so any label without a space is accepted. They
+        are case-sensitive, so a removal names every spelling the issue carries.
+        """
+        issue_key = self._resolve_key(task_id)
+        if spaced := [label for label in add if any(char.isspace() for char in label)]:
+            raise LabelUnavailableError(f"A Jira label cannot contain a space: '{spaced[0]}'")
+        with _lost_connection_as_adapter_error(f"change the labels of issue {issue_key}"):
+            if remove:
+                remove = await self._spellings_of(issue_key, remove)
+            changes = [{"add": label} for label in add] + [{"remove": label} for label in remove]
+            response = await self._http.put(self._issue_path(issue_key), json={"update": {"labels": changes}})
+        if response.status_code == 400:
+            raise LabelUnavailableError(
+                f"Jira did not change the labels of {issue_key}: the labels field may not be editable in this project"
+            )
+        if response.status_code == 403:
+            raise LabelUnavailableError(
+                f"Jira did not change the labels of {issue_key}: this account may not edit the issue"
+            )
+        if response.status_code not in (200, 204):
+            raise RuntimeError(f"Failed to change the labels of issue {issue_key}: {response.text[:200]}")
+
+    async def _spellings_of(self, issue_key: str, labels: Sequence[str]) -> list[str]:
+        """*labels* plus every other spelling of them the issue carries."""
+        response = await self._http.get(self._issue_path(issue_key), params={"fields": "labels"})
+        if response.status_code != 200:
+            raise RuntimeError(f"Failed to read the labels of issue {issue_key}: HTTP {response.status_code}")
+        try:
+            carried = response.json()["fields"]["labels"]
+        except (ValueError, KeyError, TypeError) as e:
+            raise RuntimeError(f"Failed to parse the labels of issue {issue_key}") from e
+        wanted = {label.casefold() for label in labels}
+        return list(dict.fromkeys([*labels, *(name for name in carried if name.casefold() in wanted)]))
 
     async def _do_post_comment(self, task_id: str, body: str) -> None:
         issue_key = self._resolve_key(task_id)
