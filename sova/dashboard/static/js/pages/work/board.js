@@ -457,8 +457,38 @@ function _startBtn(entry, variant, suffix, off) {
   return _btn(variant, entry.start.label + (suffix || ''), 'work-start', [entry.number, role, entry.owner || ''], Object.assign({ icon: 'play' }, off));
 }
 
-function _copyCommandBtn(entry, off) {
-  return _btn('', 'Copy session command', 'work-copy-command', [entry.number, entry.session_command], off);
+// The issue of an interactive card is settled in a conversation, so nothing on it starts an agent or gives a verdict.
+function _isInteractive(entry) { return entry.lane === 'interactive'; }
+
+// The open questions about this card's issue or PR (`decisions`, from the prompt files the server read), each with
+// the date it was checked. An interactive card also says when it has none, with a link to its issue, or when they
+// could not be read (null), which is not the same as none. '' when there is nothing to say.
+export function decisionsHtml(entry) {
+  var decisions = entry.decisions;
+  if (decisions && decisions.length) {
+    return decisions.map(function(d, i) {
+      return '<div class="min-w-0 break-words" data-decision>' +
+        '<p class="text-sm text-gray-200">' + (decisions.length > 1 ? (i + 1) + '. ' : '') + escapeHtml(d.question) + '</p>' +
+        '<p class="text-xs text-gray-500">Checked ' + escapeHtml(d.checked) + '</p></div>';
+    }).join('');
+  }
+  if (!_isInteractive(entry)) return '';
+  if (!decisions) return '<p class="text-xs text-accent-yellow">The prepared prompts could not be read.</p>';
+  var ref = entry.jira_key || '#' + entry.number;
+  return '<p class="text-xs text-gray-400">No prompt is prepared.' + (/^https?:\/\//.test(entry.url || '')
+    ? ' <a href="' + escapeHtml(entry.url) + '" target="_blank" rel="noopener" data-action="stop" class="text-accent hover:underline">Open ' +
+      escapeHtml(ref) + '</a>' : '') + '</p>';
+}
+
+// One copy button per question, numbered like the questions when there are several.
+function _copyPromptBtns(entry, off) {
+  var decisions = entry.decisions || [];
+  var pr = entry.pr_number || (entry.pr && entry.pr.number) || null;
+  return decisions.map(function(d, i) {
+    var label = 'Copy starting prompt' + (decisions.length > 1 ? ' ' + (i + 1) : '');
+    return _btn(_isInteractive(entry) ? 'primary' : '', label, 'work-copy-prompt', [entry.number, pr, d.copy, d.open_in],
+      Object.assign({ ariaLabel: label + ': ' + d.question }, off));
+  }).join('');
 }
 
 // What a server action does, as `handler:command` or `handler:role`: how the drawer leaves out an action a
@@ -543,6 +573,7 @@ export function cardParts(entry, stage) {
   var body = '';
   var buttons = '';
   var covers = [];  // the server actions (actionSignature) these buttons already offer
+  var talk = _isInteractive(entry);
   if (stage === 'next') {
     covers = entry.start ? [actionSignature(entry.start)] : [];
     right = entry.rank != null
@@ -585,7 +616,7 @@ export function cardParts(entry, stage) {
     covers = ['start_agent:reviewer', 'run_command:review-pr', 'trigger_rebase:'];
     right = statePill(entry);
     body = _prStrip(entry) + _sub([entry.pr && !entry.pr.threads_total ? _span('No review threads yet') : '', lastRunHtml(entry)]);
-    if (entry.pr_number) {
+    if (entry.pr_number && !talk) {
       buttons = _btn('primary', 'Review', 'work-review', [n, entry.pr_number], Object.assign({ icon: 'play' }, off));
       // Address PR beside Review: the work item's own action when the server offers one (it applies its own
       // conditions), else the command itself, but only while the PR has an unresolved review thread, so a click
@@ -600,11 +631,11 @@ export function cardParts(entry, stage) {
         buttons += _btn('', 'Address PR', 'work-address', [n, entry.pr_number], Object.assign({ icon: 'play' }, off));
       }
     }
-    if (entry.pr && entry.pr.mergeable === 'CONFLICTING') buttons += _btn('warning', 'Rebase', 'work-rebase', [n], off);
+    if (!talk && entry.pr && entry.pr.mergeable === 'CONFLICTING') buttons += _btn('warning', 'Rebase', 'work-rebase', [n], off);
   } else if (stage === 'needs') {
     body = _chips([entry.reason ? _notePill(entry.reason, 'bg-accent-peach/15 text-accent-peach') : '']) +
       _prStrip(entry) + (entry.kind === 'spec' ? specFactsHtml(entry.spec) : '') + _sub([lastRunHtml(entry)]);
-    if (entry.kind === 'merge' || entry.kind === 'review_budget') {
+    if (!talk && (entry.kind === 'merge' || entry.kind === 'review_budget')) {
       covers = ['run_command:integrate-pr'];
       var integrate = _serverAction(entry, 'run_command:integrate-pr');
       if (integrate) buttons = _btn('success', 'Integrate', 'work-run-action', [n, integrate], Object.assign({ icon: 'check' }, off));
@@ -636,7 +667,7 @@ export function cardParts(entry, stage) {
       _prStrip(entry);
     // Not sorted holds epics and unlabeled issues only, and the mode of an unlabeled one an open issue blocks is
     // 'blocked', so there everything but an epic offers Triage.
-    if (!entry.session_command && (entry.mode === 'unclassified' || (stage === 'unsorted' && entry.mode !== 'epic'))) {
+    if (!talk && (entry.mode === 'unclassified' || (stage === 'unsorted' && entry.mode !== 'epic'))) {
       buttons = _btn('primary', 'Triage', 'work-triage', [n], Object.assign({ icon: 'play' }, off));
     }
   } else if (stage === 'done') {
@@ -647,11 +678,11 @@ export function cardParts(entry, stage) {
     buttons = _btn('', 'Unhide', 'work-unhide', [n], off);
   }
   // Drawn wherever the server sends one, in any stage or none (a search result).
-  if (entry.session_command) buttons += _copyCommandBtn(entry, off);
+  buttons += _copyPromptBtns(entry, off);
   // Another login owns it (#1594): the card says so and keeps its buttons, since a button runs as this install's
   // own account whoever opened the PR. Only automatic work leaves such an item alone.
   if (entry.owner && stage !== 'running' && stage !== 'hidden') body = ownerLine(entry.owner) + body;
-  return { right: right, body: body, buttons: _fixButton(entryKey(entry), entry.number) + buttons, covers: covers };
+  return { right: right, body: body, buttons: (talk ? '' : _fixButton(entryKey(entry), entry.number)) + buttons, covers: covers };
 }
 
 // The note on an item another login owns, naming the account its buttons run as (the board's github_user). It
@@ -688,7 +719,7 @@ function _card(entry, stage) {
       '<span class="ml-auto flex items-center justify-end gap-1.5 text-xs text-gray-500 min-w-0 overflow-hidden whitespace-nowrap">' + parts.right + '</span>' +
     '</div>' +
     '<div class="text-sm text-gray-200 line-clamp-2 break-words">' + escapeHtml(entry.title || '') + '</div>' +
-    _contributors(entry) + parts.body + status +
+    _contributors(entry) + parts.body + decisionsHtml(entry) + status +
     (parts.buttons ? '<div class="flex flex-wrap items-center gap-0.5">' + parts.buttons + '</div>' : '') +
   '</div>';
 }
@@ -752,6 +783,7 @@ function _otherRunCard(run) {
   var ref = run.issue_number ? (run.jira_key || '#' + run.issue_number) : (run.pr_number ? 'PR #' + run.pr_number : '');
   var key = actionKey(run.issue_number, run.pr_number, run.run_id);
   var busy = actionIsRunning(key);
+  var card = { number: run.issue_number || null, pr_number: run.pr_number, decisions: run.decisions };
   return '<div class="sova-work-card">' +
     '<div class="flex items-center gap-1.5 min-w-0">' +
       (ref ? '<span class="text-xs font-bold text-accent tabular-nums shrink-0">' + escapeHtml(ref) + '</span>' : '') +
@@ -762,11 +794,13 @@ function _otherRunCard(run) {
     _contributors(run) +
     _sub([run.step_name ? _span(humanStep(run.step_name)) : '']) +
     _runActivity(run.run_id) +
+    decisionsHtml(card) +
     actionStatusHtml(key) +
     '<div class="flex flex-wrap items-center gap-0.5">' +
       (run.role === 'supervisor:rebase' ? '' :
         _btn('', 'Stop', 'work-stop', [run.run_id, run.issue_number || null, run.pr_number || null], { icon: 'stop', disabled: busy })) +
       _btn('', 'View log', 'work-view-log', [run.run_id, 'running'], {}) +
+      _copyPromptBtns(card, { disabled: busy }) +
     '</div>' +
   '</div>';
 }

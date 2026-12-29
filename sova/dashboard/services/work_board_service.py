@@ -20,6 +20,7 @@ from sova.adapters.base import Task, TaskState
 from sova.config.db_loader import load_hidden_issues, load_task_queue, remove_from_task_queue
 from sova.config.loader import load_config
 from sova.core.ownership import issue_owned_by_other
+from sova.dashboard.services.decision_files import DecisionIndex, load_decisions
 from sova.dashboard.services.snapshot_service import (
     Snapshot,
     get_snapshot,
@@ -349,7 +350,7 @@ def _item_entry(item: dict, stage: WorkStage) -> dict:
         priority=item.get("issue_priority", ""),
     )
     entry.update(_item_extras(item))
-    _withhold_with_command(entry, _item_mode(item), stage)
+    _withhold_launches(entry, _item_mode(item))
     return entry
 
 
@@ -362,23 +363,23 @@ def _is_withheld(action: dict, mode: str | None) -> bool:
 
 
 def _withhold_launches(entry: dict, mode: str | None) -> None:
-    """Drop the first-start launches *mode* withholds from an entry's ``start`` and ``actions``."""
-    if entry["start"] and _is_withheld(entry["start"], mode):
+    """Drop the first-start launches *mode* withholds from an entry's ``start`` and ``actions``.
+
+    An interactive issue loses every action, whatever its mode: each one starts an agent or records a verdict, and
+    its question is settled in a conversation instead.
+    """
+    interactive = entry["lane"] == "interactive"
+    if entry["start"] and (interactive or _is_withheld(entry["start"], mode)):
         entry["start"] = None
     if "actions" in entry:
-        entry["actions"] = [a for a in entry["actions"] if not _is_withheld(a, mode)]
+        entry["actions"] = [] if interactive else [a for a in entry["actions"] if not _is_withheld(a, mode)]
 
 
-def _withhold_with_command(entry: dict, mode: str | None, stage: WorkStage | None) -> None:
-    """Withhold *mode*'s launches and, where that removes an interactive issue's ``start``, put its session command
-    in its place.
-
-    A Running entry gets none here: only an idle one offers the command (``_stage_details()``).
-    """
-    had_start = entry["start"]
-    _withhold_launches(entry, mode)
-    if had_start and not entry["start"] and stage is not WorkStage.RUNNING:
-        entry.update(_session_command(entry["lane"], entry["number"], entry.get("jira_key") or ""))
+def _attach_decisions(entry: dict, number: int | None, decisions: DecisionIndex | None) -> None:
+    """Set the entry's ``decisions``: the open questions about its issue or PR, or None when they could not be read,
+    so that no card claims there are none."""
+    pr = entry.get("pr_number") or (entry.get("pr") or {}).get("number")
+    entry["decisions"] = decisions.for_card(number, pr) if decisions is not None else None
 
 
 def _item_extras(item: dict) -> dict:
@@ -496,7 +497,7 @@ def _fallback_entry(
     mode = suitability.mode.value
     entry.update(assignees=list(task.assignees), jira_key=task.metadata.get("key", ""), mode=mode)
     entry.update(lane_payload(issue_lane(task, by_label)))
-    _withhold_with_command(entry, mode, stage)
+    _withhold_launches(entry, mode)
     return entry
 
 
@@ -642,21 +643,6 @@ def _reason_no_agent(item: dict, stage: WorkStage) -> dict:
         first = reasons[0]
         return {"reason": str(first.get("value", mode)), "reason_source": str(first.get("source", ""))}
     return {"reason": mode, "reason_source": "suitability"}
-
-
-def _session_command(lane: str | None, number: int | str | None, jira_key: str = "") -> dict:
-    """An interactive issue's ``session_command`` (the full workflow with a person in it), else nothing to add.
-
-    By the lane, not the mode, so an issue an open dependency blocks keeps the command. A Jira issue is named by its
-    full key: a bare number would be read as a GitHub issue of the terminal's repository.
-    """
-    if lane != "interactive":
-        return {}
-    return {"session_command": f'claude "/develop-full {jira_key or number}"'}
-
-
-def _item_session_command(item: dict) -> dict:
-    return _session_command(item.get("lane"), item.get("issue_number", ""), item.get("jira_key") or "")
 
 
 def _running_details(item: dict, runs: dict[str, dict]) -> dict:
@@ -1155,6 +1141,7 @@ def _chain_issue(issue: int, group: set[int], graph: DependencyGraph, stages: di
     return {
         "number": issue,
         "title": task.title if task is not None else "",
+        "url": task.url if task is not None else "",
         "state": state,
         "state_label": state_label(state) if state else "",
         "state_color": state_color(state) if state else "",
@@ -1244,7 +1231,10 @@ _STAGE_HELP: dict[WorkStage, str] = {
         "Review threads show findings."
     ),
     WorkStage.NEEDS: "A decision or retry needs you, including merge-ready PRs and failed runs.",
-    WorkStage.INTERACTIVE: "Issues that need you in the session with the agent. One that waits for another names it.",
+    WorkStage.INTERACTIVE: (
+        "Issues to talk through with an agent. /decisions prepares a starting prompt for each open question. "
+        "One that waits for another names it."
+    ),
     WorkStage.HUMAN: "Issues only a person can finish.",
     WorkStage.UNSORTED: (
         "Epics, and issues with no suitability label yet. Triage gives an issue one. "
@@ -1366,11 +1356,14 @@ def _needs_details(item: dict) -> dict:
         "role": last_run.get("role"),
     }
     if kind == "failed_run":
-        details["retry_allowed"] = _retry_allowed(item, last_run.get("role") or "developer")
+        details["retry_allowed"] = item.get("lane") != "interactive" and _retry_allowed(
+            item, last_run.get("role") or "developer"
+        )
     if kind == "spec":
-        details["approve_allowed"] = not withholds_launch(_item_mode(item), "developer")
-    # The kinds whose next step is an agent run rather than a PR or label decision.
-    return {**details, **_item_session_command(item)} if kind in ("spec", "failed_run") else details
+        details["approve_allowed"] = item.get("lane") != "interactive" and not withholds_launch(
+            _item_mode(item), "developer"
+        )
+    return details
 
 
 def _blockers(item: dict) -> dict:
@@ -1391,16 +1384,13 @@ def _blockers(item: dict) -> dict:
 def _stage_details(item: dict, stage: WorkStage, runs: dict[str, dict]) -> dict:
     """The fields a column adds to an item's entry, none for a stage whose cards show nothing more."""
     if stage is WorkStage.RUNNING:
-        details = _running_details(item, runs)
-        # In progress with no agent on it: the state's Resume is withheld from an interactive or blocked issue.
-        idle = item.get("state") == WorkItemState.IN_PROGRESS and not details["run_id"]
-        return {**details, **_item_session_command(item)} if idle else details
+        return _running_details(item, runs)
     if stage is WorkStage.REVIEW:
         return _review_details(item)
     if stage is WorkStage.NEEDS:
         return _needs_details(item)
     if stage in (WorkStage.INTERACTIVE, WorkStage.UNSORTED):
-        return {**_reason_no_agent(item, stage), **_item_session_command(item), **_blockers(item)}
+        return {**_reason_no_agent(item, stage), **_blockers(item)}
     if stage is WorkStage.HUMAN:
         return _reason_no_agent(item, stage)
     if stage is WorkStage.BLOCKED:
@@ -1467,7 +1457,6 @@ def _classify_queue_fallbacks(
             "suitability": suitability,
             "label_suitability": by_label,
             "lane": entry["lane"],
-            "jira_key": entry.get("jira_key"),
         }
         entry.update(_stage_details(item, stage, runs))
         board.stage_of[issue] = stage
@@ -1534,6 +1523,7 @@ async def search_issues(project_dir: Path | None, query: str, limit: int = SEARC
         return {"results": [], "more": 0}
     words = q.split()
     graph = await load_ranking_graph(project_dir)
+    decisions = await load_decisions(_resolve_project(project_dir))
     scored: list[tuple[int, int, Task]] = []
     for number in graph.nodes:
         task = graph.get_task(number)
@@ -1564,7 +1554,8 @@ async def search_issues(project_dir: Path | None, query: str, limit: int = SEARC
         if mode in _NO_START_MODES:
             entry["start"] = None
         entry["actions"] = [entry["start"]] if entry["start"] else []
-        _withhold_with_command(entry, mode, None)
+        _withhold_launches(entry, mode)
+        _attach_decisions(entry, number, decisions)
         entry.update(_relations(number, graph, open_nodes))
         results.append(entry)
     return {"results": results, "more": max(0, len(scored) - limit)}
@@ -1577,9 +1568,9 @@ async def build_board(
     running, other_runs, review, needs, interactive, human, unsorted, blocked, done_today, chains, other_blocked,
     hidden, unavailable}``.
 
-    Every entry carries ``depends_on`` and ``dependents`` (open, non-epic issue numbers), its ``milestone`` and its
-    ``lane``; work-item entries add ``mode``, ``pr`` and ``last_run``. Running and needs entries carry the ``run_id``
-    their buttons act on.
+    Every entry carries ``depends_on`` and ``dependents`` (open, non-epic issue numbers), its ``milestone``, its
+    ``lane`` and its ``decisions`` (``_attach_decisions()``); work-item entries add ``mode``, ``pr`` and
+    ``last_run``. Running and needs entries carry the ``run_id`` their buttons act on.
 
     ``queue_order`` is the whole saved queue (closed issues pruned), including a queued issue that sits in another
     column, so a card's Move up and Move down read its place in the order the move acts on.
@@ -1606,6 +1597,8 @@ async def build_board(
         _active_runs(project_dir),
         _done_today(project_dir, now),
     )
+    # Read after the cached tracker data, so a prompt file written or deleted meanwhile counts.
+    decisions = await load_decisions(project_dir)
     queue, prune_failed = await _prune_closed_queue(project_dir, queue, graph)
     queue_set = set(queue)
     hidden = set(hidden_list)
@@ -1668,6 +1661,7 @@ async def build_board(
         task = graph.get_task(issue) if issue is not None else None
         if task is not None:
             run.update(assignees=list(task.assignees), jira_key=task.metadata.get("key", ""))
+        _attach_decisions(run, issue, decisions)
 
     on_board_entries = [
         *up_next,
@@ -1702,6 +1696,10 @@ async def build_board(
         *hidden_entries,
     ]:
         entry.update(_relations(entry["number"], graph, open_nodes))
+        _attach_decisions(entry, entry["number"], decisions)
+    for chain in chains:
+        for node in chain["issues"]:
+            _attach_decisions(node, node["number"], decisions)
 
     return {
         "stages": [stage.value for stage in WorkStage],
@@ -1740,6 +1738,7 @@ async def build_board(
                 ("active_runs", runs is None),
                 ("queue_prune", prune_failed),
                 ("spec_facts", spec_facts_failed),
+                ("decisions", decisions is None),
             )
             if failed
         ],

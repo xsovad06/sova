@@ -27,7 +27,7 @@ SOVA is a standalone application that turns GitHub Issues into merged pull reque
 - **Web Dashboard**: 24-page UI for monitoring runs, costs, agent control, lifecycle tracking, and configuration
 - **24/7 Server Mode**: an optional scheduler (off by default) whose watch loop picks up issues from trusted authors through the same checks as a dashboard start; `sova parallel` runs several issues concurrently
 - **Handoff System**: per-issue handoff files eliminate race conditions in parallel agent runs; dashboard renders action buttons for human decisions
-- **28 Standardized Commands**: develop, test, review, PR, ship, debug, and more. Works on any project
+- **29 Standardized Commands**: develop, test, review, PR, ship, debug, and more. Works on any project
 - **Markdown Knowledge System**: project rules plus agent memory captured via `/extract-knowledge`, and a review retro (`sova retro`) that tracks repeated findings ([details](knowledge/KNOWLEDGE.md))
 - **Stack Detection**: detects your tech stack from marker files and shows it on the Settings page
 - **Pluggable Task Sources**: GitHub Issues and Jira Cloud supported, Linear planned
@@ -136,7 +136,7 @@ On a machine with no browser, use `claude setup-token`. The [AI Provider Setup G
 sova dashboard --project /path/to/project    # http://localhost:8111
 ```
 
-The Work page shows what is running, what needs you and what to start next. Other pages cover run detail, costs, the batch queue, commands and settings, and a phone view works over Tailscale. See [Dashboard](docs/dashboard.md) for every page and the board's stages.
+The Work page shows what is running, what needs you and what to start next. Run `/decisions` to prepare a session for each open question only you can answer; its card then shows the question and copies the line that starts the session. Other pages cover run detail, costs, the batch queue, commands and settings, and a phone view works over Tailscale. See [Dashboard](docs/dashboard.md) for every page and the board's stages.
 
 ## How It Works
 
