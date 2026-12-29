@@ -115,32 +115,30 @@ def extract_section(text: str, heading: str, *, ignore_case: bool = False) -> st
     return text[span[0] : span[1]].strip()
 
 
+def replace_section_body(text: str, span: tuple[int, int], content: str) -> str:
+    """Replace the section body at *span* of *text* with *content*, leaving its heading line as spelled."""
+    start, end = span
+    replaced = f"{text[:start].rstrip()}\n\n{content.strip()}\n"
+    if end < len(text):
+        # Preserve the blank line that separated this section from the next
+        # heading, rather than splicing the new content directly against it.
+        replaced += "\n"
+    return (replaced + text[end:].lstrip("\n")).strip() + "\n"
+
+
 def upsert_section(text: str, heading: str, content: str) -> str:
     """Insert or replace a ``## heading`` section with *content*.
 
     If the heading already exists, its body (up to the next ``## `` heading or
     EOF) is replaced in place, making repeated calls idempotent. Otherwise the
-    section is appended to the end. Ignores ``## `` lines inside fenced code
-    blocks so they are not treated as section boundaries. Tolerates the same
-    whitespace between ``##`` and *heading* as :func:`extract_section`, so the
-    two helpers always agree on what counts as the same heading.
+    section is appended to the end. Boundaries come from :func:`section_span`,
+    so the helpers always agree on what counts as the same heading.
     """
-    masked = mask_fenced_blocks(text)
-    pattern = rf"^##[ \t]+{re.escape(heading)}[ \t\r]*$"
-    match = re.search(pattern, masked, re.MULTILINE)
-    new_section = f"## {heading}\n\n{content.strip()}\n"
-
-    if not match:
+    span = section_span(text, heading)
+    if span is None:
         sep = "\n\n" if text.strip() else ""
-        return f"{text.rstrip()}{sep}{new_section}".strip() + "\n"
-
-    next_heading = re.search(r"^##[ \t]", masked[match.end() :], re.MULTILINE)
-    if next_heading:
-        # Preserve the blank line that separated this section from the next
-        # heading, rather than splicing the new content directly against it.
-        end = match.end() + next_heading.start()
-        return (text[: match.start()] + new_section + "\n" + text[end:].lstrip("\n")).strip() + "\n"
-    return (text[: match.start()] + new_section).strip() + "\n"
+        return f"{text.rstrip()}{sep}## {heading}\n\n{content.strip()}\n".strip() + "\n"
+    return replace_section_body(text, span, content)
 
 
 def _strip_glued_closing_fence(line: str, width: int) -> str:

@@ -4,6 +4,7 @@ and section-based body assembly.
 
 from __future__ import annotations
 
+import re
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -16,10 +17,13 @@ from sova.core.context import ExecutionContext
 from sova.core.steps._pr_body import (
     TITLE_MARKER,
     apply_sections,
+    classify_sections,
     compose_body,
     generate_pr_body_text,
+    record_section_hashes,
     split_sections,
     split_title_tail,
+    strip_ownership_marker,
     truncate_diff,
 )
 from sova.core.steps._pr_body import build_prompt as build_pr_body_prompt
@@ -223,6 +227,150 @@ class TestSplitAndApplySections:
         assert "stale item" not in updated
         assert "**50/100**" in updated
 
+    def test_a_generated_heading_in_another_case_is_replaced_and_keeps_its_spelling(self) -> None:
+        updated = apply_sections("## Test Plan\nold\n", split_sections("## TEST PLAN\nnew"))
+        assert updated == "## Test Plan\n\nnew\n"
+
+    @pytest.mark.parametrize(
+        "heading",
+        [
+            pytest.param("##  Test Plan \r", id="irregular-whitespace-and-crlf"),
+            pytest.param("## Test plan\u00a0", id="trailing-no-break-space"),
+        ],
+    )
+    def test_a_generated_section_is_replaced_in_place_whatever_its_heading_spacing(self, heading: str) -> None:
+        updated = apply_sections(f"## Intro\nHi.\n\n{heading}\nold\n\n## Footer\nBye.", {"Test plan": "new"})
+        assert updated == f"## Intro\nHi.\n\n{heading.rstrip()}\n\nnew\n\n## Footer\nBye.\n"
+
+    def test_a_heading_only_unicode_case_folding_matches_is_not_replaced(self) -> None:
+        """``re.IGNORECASE`` takes U+017F for an "s", but the ownership check does not: a person wrote that section."""
+        by_hand = "## \u017fummary\n- by hand\n\n"
+        body = record_section_hashes(f"{by_hand}## Summary\n- old\n")
+        assert classify_sections(body) == (("Summary",), ())
+
+        updated = apply_sections(body, {"Summary": "- new"})
+        assert by_hand in updated
+        assert updated.endswith("## Summary\n\n- new\n")
+
+    def test_a_generated_heading_restated_in_another_case_is_one_section(self) -> None:
+        assert split_sections("## Test plan\n- a\n\n## Test Plan\n- b") == {"Test plan": "- a\n\n- b"}
+
+    def test_other_headings_stay_case_sensitive(self) -> None:
+        assert apply_sections("## issue\nold\n", {"Issue": "new"}) == "## issue\nold\n\n## Issue\n\nnew\n"
+
+
+class TestSectionOwnership:
+    """The marker proves a section is still SOVA's text; any doubt about it keeps the section."""
+
+    _BODY = "## Summary\n- a\n- b\n\n## Review guidance\n- c\n\n## Test plan\n- d\n\n## Issue\n\nCloses #42\n"
+    _ALL = ("Summary", "Review guidance", "Test plan")
+
+    def test_the_marker_is_one_html_comment_above_the_first_heading(self) -> None:
+        marker, _, rest = record_section_hashes(self._BODY).partition("\n\n")
+        assert re.fullmatch(
+            r"<!-- sova-pr-sections: summary=[0-9a-f]{16}, review guidance=[0-9a-f]{16}, test plan=[0-9a-f]{16} -->",
+            marker,
+        )
+        assert rest == self._BODY
+
+    @pytest.mark.parametrize(
+        ("old", "new"),
+        [
+            pytest.param("", "", id="untouched"),
+            pytest.param("\n", "\r\n", id="crlf"),
+            pytest.param("## Summary\n", "## Summary\n\n  \n", id="leading-blank-lines"),
+            pytest.param("- b\n", "- b  \n \n\n", id="trailing-blank-lines"),
+            pytest.param("## Test plan", "## Test Plan", id="heading-case"),
+        ],
+    )
+    def test_a_change_of_layout_only_leaves_every_section_refreshable(self, old: str, new: str) -> None:
+        body = record_section_hashes(self._BODY)
+        assert classify_sections(body.replace(old, new) if old else body) == (self._ALL, ())
+
+    @pytest.mark.parametrize(
+        ("old", "new", "kept"),
+        [
+            pytest.param("- a\n", "- a, reworded\n", "Summary", id="edited-text"),
+            pytest.param("- a\n- b", "- a\n\n- b", "Summary", id="inner-blank-line"),
+            pytest.param("- a\n", "- a  \n", "Summary", id="hard-line-break"),
+            pytest.param("## Summary\n", "## Summary\n    ", "Summary", id="first-line-indented-to-code"),
+            pytest.param("## Issue\n", "A note without a heading.\n\n## Issue\n", "Test plan", id="text-appended"),
+            pytest.param("## Issue\n", "## SUMMARY\n- a\n- b\n\n## Issue\n", "Summary", id="heading-repeated"),
+        ],
+    )
+    def test_an_edited_section_is_kept_and_restoring_it_makes_it_refreshable(
+        self, old: str, new: str, kept: str
+    ) -> None:
+        edited = record_section_hashes(self._BODY).replace(old, new)
+        others = tuple(name for name in self._ALL if name != kept)
+        assert classify_sections(edited) == (others, (kept,))
+
+        restored = record_section_hashes(edited, others).replace(new, old)
+        assert classify_sections(restored) == (self._ALL, ())
+
+    @pytest.mark.parametrize(
+        ("pattern", "replacement"),
+        [
+            pytest.param(r"<!--.*-->", "", id="absent"),
+            pytest.param(r"(<!--.*-->)", r"\1\n\1", id="twice"),
+            pytest.param(r"(<!--.*-->)", r"\1\n<!-- sova-pr-sections", id="second-one-unterminated"),
+            pytest.param(r" -->", "", id="unterminated"),
+            pytest.param(r": summary=.*-->", "-->", id="empty"),
+            pytest.param(r"summary=\w+", "summary=xyz", id="not-a-hash"),
+            pytest.param(r"summary=", "overview=", id="unknown-section"),
+            pytest.param(r"(summary=\w+)", r"\1, \1", id="section-listed-twice"),
+        ],
+    )
+    def test_a_marker_that_is_not_exactly_one_valid_one_keeps_everything(self, pattern: str, replacement: str) -> None:
+        body = re.sub(pattern, replacement, record_section_hashes(self._BODY), count=1)
+        assert classify_sections(body) == ((), self._ALL)
+
+    def test_the_marker_is_found_and_updated_where_a_person_moved_it(self) -> None:
+        marker, _, rest = record_section_hashes(self._BODY).partition("\n\n")
+        moved = f"Intro by hand.\n\n{marker}\n\n{rest}"
+        assert classify_sections(moved).refreshable == self._ALL
+
+        rewritten = record_section_hashes(moved.replace("- d", "- new plan"), ["Test plan"])
+        assert classify_sections(rewritten).refreshable == self._ALL
+        assert rewritten.startswith("Intro by hand.\n\n<!-- sova-pr-sections:")
+        assert rewritten.count("sova-pr-sections") == 1
+
+    def test_a_repeated_section_gets_no_hash(self) -> None:
+        body = record_section_hashes("## Summary\n- a\n\n## Test plan\n- b\n\n## Test Plan\n- c\n")
+        assert classify_sections(body) == (("Summary",), ("Test plan",))
+        assert "test plan=" not in body.partition("\n")[0]
+
+    def test_a_body_without_generated_sections_gets_no_marker(self) -> None:
+        assert record_section_hashes("## Issue\n\nCloses #42\n") == "## Issue\n\nCloses #42\n"
+
+    @pytest.mark.parametrize(
+        ("text", "stripped"),
+        [
+            pytest.param("a <!-- sova-pr-sections: summary=0 --> b", "a  b", id="inline"),
+            pytest.param("a\n<!--\nSOVA-PR-SECTIONS\nx\n-->\nb", "a\n\nb", id="multi-line"),
+            pytest.param("<!-- sova-pr-sections: x\n<!-- keep -->\nb", " x\n<!-- keep -->\nb", id="unterminated"),
+            pytest.param("<!-- sova-confidence: 5 -->", "<!-- sova-confidence: 5 -->", id="another-marker"),
+        ],
+    )
+    def test_strip_removes_markers_only(self, text: str, stripped: str) -> None:
+        assert strip_ownership_marker(text) == stripped
+
+    @pytest.mark.parametrize(
+        "quoted",
+        [
+            pytest.param("- adds the `<!-- sova-pr-sections` marker", id="code-span"),
+            pytest.param("```html\n<!-- sova-pr-sections\n```", id="fence"),
+        ],
+    )
+    def test_a_marker_quoted_in_code_is_text(self, quoted: str) -> None:
+        text = f"{quoted}\n\n## Test plan\n- a --> b"
+        assert strip_ownership_marker(text) == text
+
+        body = record_section_hashes(f"## Summary\n{quoted}\n")
+        assert body.startswith("<!-- sova-pr-sections: summary=")
+        assert quoted in body
+        assert classify_sections(body).refreshable == ("Summary",)
+
 
 class TestBuildPrompt:
     """The prompt's issue section: it never asks for acceptance verdicts."""
@@ -259,6 +407,35 @@ class TestBuildPrompt:
         assert "Task: Ad-hoc cleanup" in prompt
         assert "Closes #" not in prompt
         assert TITLE_MARKER in prompt
+
+    @pytest.mark.parametrize("issue_cut", [False, True])
+    @pytest.mark.parametrize("diff_cut", [False, True])
+    def test_a_cut_input_replaces_the_gap_check(self, diff_cut: bool, issue_cut: bool, tmp_path: Path) -> None:
+        """Told to report gaps against text it was not shown, the model calls the part that was cut missing."""
+        prompt = build_pr_body_prompt(
+            _ctx(tmp_path),
+            task_title="Fix the bug",
+            issue_body="b" * (501 if issue_cut else 500),
+            commit_log="",
+            diff_stat="",
+            diff_content=truncate_diff("+" * (101 if diff_cut else 100), True, 100),
+        )
+
+        assert ("The diff content below was cut" in prompt) is diff_cut
+        assert ("The issue body below was cut" in prompt) is issue_cut
+        assert ("Never mention in the description that any input was cut" in prompt) is (diff_cut or issue_cut)
+        assert ("note it explicitly" in prompt) is not (diff_cut or issue_cut)
+
+    def test_an_issueless_run_is_not_told_about_an_issue_body_it_does_not_get(self, tmp_path: Path) -> None:
+        prompt = build_pr_body_prompt(
+            _ctx(tmp_path, issue_number=""),
+            task_title="Ad-hoc cleanup",
+            issue_body="b" * 501,
+            commit_log="",
+            diff_stat="",
+            diff_content="",
+        )
+        assert "The issue body below was cut" not in prompt
 
 
 class TestBuildPromptTitleRequest:
@@ -455,6 +632,7 @@ class TestGeneratePrBodyText:
 
         assert invoke.await_count == 2
         retry_prompt = invoke.call_args.args[0]
+        assert "The diff content below was cut" in retry_prompt
         assert "x" * 100 in retry_prompt
         assert "x" * 101 not in retry_prompt
 

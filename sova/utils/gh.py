@@ -425,7 +425,8 @@ _PART_OF_RE = re.compile(r"part of\s+#(\d+)", re.IGNORECASE)
 
 # GitHub links nothing written in a code span, so a PR body that quotes `Closes #12` while
 # describing a test must not close #12.
-INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
+# A span ends at the next backtick run as long as the one that opened it; a run with no partner is text.
+INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`)[^\n]+?(?<!`)\1(?!`)")
 
 
 @dataclass(frozen=True)
@@ -442,7 +443,7 @@ class IssueLinks:
     part_of: tuple[str, ...]
 
 
-def _linkable_prose(body: str) -> str:
+def linkable_prose(body: str) -> str:
     """*body* without its fenced blocks and code spans, where GitHub links nothing."""
     return INLINE_CODE_RE.sub(" ", mask_fenced_blocks(body))
 
@@ -454,7 +455,7 @@ def closing_issue_refs(body: str, *, repo: str) -> set[tuple[str, int]]:
     """
     return {
         ((m["repo"] or m["url_repo"] or repo).lower(), int(m["number"]))
-        for m in _CLOSES_ANY_REPO_RE.finditer(_linkable_prose(body))
+        for m in _CLOSES_ANY_REPO_RE.finditer(linkable_prose(body))
     }
 
 
@@ -473,7 +474,7 @@ def parse_issue_links(body: str) -> IssueLinks:
     phrase without linking has to put it in a code span or fenced block, or word it differently
     (for example "stays open" instead of "does not close #12").
     """
-    prose = _linkable_prose(body)
+    prose = linkable_prose(body)
     closes = tuple(dict.fromkeys(m.group(1) for m in CLOSES_RE.finditer(prose)))
     part_of_scope = extract_section(prose, "Issue") or prose
     part_of = tuple(

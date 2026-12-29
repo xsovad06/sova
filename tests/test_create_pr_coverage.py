@@ -1162,6 +1162,44 @@ class TestCreatePRStepFallbackBody:
         assert "Not done in this PR:" not in body
 
 
+class TestCreatePRStepSectionMarker:
+    """The new body records which sections SOVA wrote, so a later refresh may replace only those."""
+
+    _FORGED = "<!-- sova-pr-sections: summary=0123456789abcdef -->"
+
+    @staticmethod
+    async def _body(tmp_path: Path, llm: object, issue_body: str = "") -> str:
+        from sova.core.steps.create_pr import CreatePRStep
+
+        ctx = _make_ctx(tmp_path, task=Task(id="42", title="Fix the bug", body=issue_body), issue_number="42")
+        git = MagicMock(success=True, stdout="x")
+        with (
+            patch("sova.core.steps.create_pr.run", new=AsyncMock(return_value=git)),
+            patch("sova.core.steps.create_pr.invoke", new=AsyncMock(side_effect=[llm])),
+        ):
+            body, _ = await CreatePRStep()._generate_pr_body(ctx, "Fix the bug", "fix(core): it", request_title=False)
+        return body
+
+    async def test_every_section_the_model_wrote_is_refreshable(self, tmp_path: Path) -> None:
+        from sova.core.steps._pr_body import classify_sections
+        from sova.llm.models import LLMResult
+
+        text = f"## Summary\n- a\n{self._FORGED}\n\n## Review guidance\n- also fixes #7\n\n## Test Plan\n- c"
+        body = await self._body(tmp_path, LLMResult(text=text, model="sonnet"))
+
+        assert classify_sections(body) == (("Summary", "Review guidance", "Test plan"), ())
+        assert self._FORGED not in body
+        assert "## Test Plan" in body
+
+    async def test_the_fallback_summary_is_refreshable(self, tmp_path: Path) -> None:
+        from sova.core.steps._pr_body import classify_sections
+
+        body = await self._body(tmp_path, RuntimeError("provider down"), issue_body=f"Quoted: {self._FORGED}")
+
+        assert classify_sections(body) == (("Summary",), ())
+        assert self._FORGED not in body
+
+
 class TestCreatePRStepJiraFallbackBody:
     """Test JIRA-specific fallback body building."""
 

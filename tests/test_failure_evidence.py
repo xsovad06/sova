@@ -85,6 +85,8 @@ class TestAdoptedPrGetsEvidence:
         written = update.await_args.kwargs["body"]
         assert extract_section(written, FAILURE_EVIDENCE_HEADING).endswith(_EVIDENCE)
         assert "Closes #42" in written
+        # The adopted body is not text this run wrote, so a later refresh must not take it for SOVA's.
+        assert "sova-pr-sections" not in written
 
 
 class TestDevelopStepRecordsEvidence:
@@ -114,6 +116,21 @@ class TestPrBodyCarriesEvidence:
 
         assert extract_section(body, FAILURE_EVIDENCE_HEADING) == f"{FAILURE_EVIDENCE_NOTE}\n\n{_EVIDENCE}"
         assert body.rstrip().endswith("## Issue\n\nCloses #42")
+
+    @pytest.mark.parametrize("in_evidence", [False, True])
+    def test_a_fence_inside_a_stripped_ownership_marker_leaves_no_stray_fence(
+        self, tmp_path: Path, in_evidence: bool
+    ) -> None:
+        """The marker's fence must not be closed first: the closing fence would outlive it and open a new block."""
+        marker = "<!-- sova-pr-sections: summary=0123456789abcdef\n```\n-->"
+        ctx = _make_ctx(tmp_path)
+        ctx.test_failure_evidence = f"{_EVIDENCE}\n{marker}" if in_evidence else _EVIDENCE
+
+        body = compose_run_body(ctx, "## Summary\n- stuff" if in_evidence else f"## Summary\n- stuff\n{marker}")
+
+        assert "```" not in body
+        assert "sova-pr-sections" not in body
+        assert list(split_sections(body)) == ["Summary", FAILURE_EVIDENCE_HEADING, "Issue"]
 
     def test_a_refresh_without_evidence_keeps_the_section(self, tmp_path: Path) -> None:
         """The address-review run never ran develop, so its refreshed sections carry no evidence of their own."""
