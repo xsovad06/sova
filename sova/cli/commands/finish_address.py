@@ -435,7 +435,9 @@ async def _phase_one(
         apply_dispositions,
         check_listed_claims,
         unknown_refs,
+        untrusted_undecided,
     )
+    from sova.core.ownership import operator_started
     from sova.git.head_ci import confirm_head_ci, read_head_ci_state
     from sova.git.required_checks import RequiredChecks
 
@@ -469,6 +471,10 @@ async def _phase_one(
         await _load_listing(pr),
         cycle_files=await _cycle_files(base, pr, head, root, amend_round=amend_round),
     )
+    # An unattended agent gives an untrusted author's finding no disposition: it is the operator's to assess. In a run
+    # a person started, that start is the assessment, so one left undecided is unprocessed work, as in the pipeline.
+    own = {login.lower() for login in (config.github_user, snapshot.sova_login) if login}
+    untrusted = {} if operator_started() else untrusted_undecided(snapshot, dispositions, pending, own)
     required = RequiredChecks(pr, repo=config.github_repo, ci=config.ci, github_user=config.github_user)
     ci = await read_head_ci_state(head, required)
     moved = await _head_moved(config, pr, head)
@@ -489,7 +495,10 @@ async def _phase_one(
             allow=allow_dismiss, ci_passing=ci.passing, still_head=still_head, still_passing=still_passing
         ),
         round_ctx=RoundContext(
-            amend_round=amend_round, pending=pending, pass_lines=changes.line_count if readable else None
+            amend_round=amend_round,
+            pending={**untrusted, **pending},
+            assessment=frozenset(untrusted),
+            pass_lines=changes.line_count if readable else None,
         ),
     )
     if confirmed is not None and not confirmed.passing:

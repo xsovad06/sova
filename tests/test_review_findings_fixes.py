@@ -450,11 +450,11 @@ class TestTheStepActsOnTrustedCopies:
     def test_a_named_review_bot_is_trusted_only_as_a_bot(
         self, author: str, bot: bool, association: str, trusted: bool
     ) -> None:
-        from sova.core.steps.address_review import _is_trusted
+        from sova.adapters.review_threads import is_trusted_finding
 
         finding = self._finding("review:1@aaaaaaaa", author, association)
         finding.author_is_bot = bot
-        assert _is_trusted(finding, {_ME}) is trusted
+        assert is_trusted_finding(finding, {_ME}) is trusted
 
 
 class TestGithubFindingContract:

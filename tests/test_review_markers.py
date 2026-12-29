@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from sova.utils.review_markers import (
     SOVA_ADDRESSED_MARKER_RE,
     addressed_marker,
@@ -9,6 +11,7 @@ from sova.utils.review_markers import (
     format_address_summary,
     parse_cycle_id,
     parse_verdict_marker,
+    parse_waiting_rows,
 )
 
 
@@ -133,3 +136,106 @@ class TestUnpushedRowsAndCycleMarker:
 
         assert "Could not read &lt;reviews&gt; @​someone" in body
         assert "No review findings were pending." not in body
+
+
+class TestWaitingRows:
+    """The rows of a summary left for the operator, named by the hidden ``sova-waiting`` marker (#1717)."""
+
+    _SHA = "892372e3512475e42638ffe7cab9a14d0734a2b5"
+
+    def _body(self, *rows: dict) -> str:
+        return format_address_summary(list(rows), head_sha=self._SHA)
+
+    def test_the_question_survives_in_full_with_the_finding_and_its_link(self) -> None:
+        question = "Reaching 20% needs files beyond this PR. " * 12 + "Widen the scope or lower the target?"
+        body = self._body(
+            {"file": "a.py", "line": 3, "description": "first", "action": "Fixed in abc1234."},
+            {
+                "file": "docs/x.md",
+                "line": 201,
+                "description": "The 20% target",
+                "action": f"Needs input (open): {question}",
+                "waiting": [("thread:PRRT_kw-Do_1=", 991)],
+            },
+        )
+
+        assert f"| Needs input (open): {question} |" in body
+        assert parse_waiting_rows(body) == [
+            {
+                "refs": ["thread:PRRT_kw-Do_1="],
+                "thread_ids": ["PRRT_kw-Do_1="],
+                "anchor": "discussion_r991",
+                "finding": "docs/x.md:201: The 20% target",
+                "question": question,
+            }
+        ]
+
+    def test_every_copy_of_a_finding_is_one_row(self) -> None:
+        """A reviewer's report restating its own thread is one decision, not two."""
+        body = self._body(
+            {
+                "description": "same claim",
+                "action": "Needs input (open): Which one?",
+                "waiting": [("comment:9#f_1a", None), ("thread:T1", 7), ("thread:T2", None)],
+            }
+        )
+
+        (row,) = parse_waiting_rows(body)
+        assert row["refs"] == ["comment:9#f_1a", "thread:T1", "thread:T2"]
+        assert row["thread_ids"] == ["T1", "T2"]
+        assert row["question"] == "Which one?"
+
+    @pytest.mark.parametrize(
+        ("ref", "comment_id", "anchor"),
+        [
+            ("thread:T1", 991, "discussion_r991"),
+            ("thread:T1", None, ""),
+            ("review:55#2@abcdef12", None, "pullrequestreview-55"),
+            ("comment:9@abcdef12", None, "issuecomment-9"),
+            ("handoff:abcdefabcdef", None, ""),
+        ],
+    )
+    def test_the_anchor_names_where_github_shows_the_finding(
+        self, ref: str, comment_id: int | None, anchor: str
+    ) -> None:
+        body = self._body({"description": "d", "action": "Needs input (open): Q?", "waiting": [(ref, comment_id)]})
+        assert parse_waiting_rows(body)[0]["anchor"] == anchor
+
+    def test_escaped_text_reads_as_plain_text(self) -> None:
+        action = "Needs input (open): Keep \\`x\\` or use a &lt;b&gt; | c for @\u200bteam?"
+        finding = {"file": "a.py", "line": 3, "description": "bot\\[bot\\]: \\`run()\\` leaks"}
+        body = self._body({**finding, "action": action, "waiting": [("thread:T1", 1)]})
+
+        (row,) = parse_waiting_rows(body)
+        assert row["question"] == "Keep `x` or use a <b> | c for @team?"
+        assert row["finding"] == "a.py:3: bot[bot]: `run()` leaks"
+
+    def test_a_row_set_aside_for_assessment_states_why(self) -> None:
+        action = "Open: needs operator assessment (author not trusted)."
+        body = self._body({"description": "d", "action": action, "waiting": [("thread:T1", 1)]})
+
+        assert parse_waiting_rows(body)[0]["question"] == "Needs operator assessment (author not trusted)"
+
+    def test_a_decision_with_no_question_waits_with_an_empty_one(self) -> None:
+        body = self._body({"description": "d", "action": "Needs input (open).", "waiting": [("thread:T1", 1)]})
+        assert parse_waiting_rows(body)[0]["question"] == ""
+
+    def test_a_malformed_ref_or_a_row_that_does_not_exist_names_nothing(self) -> None:
+        body = self._body({"description": "d", "action": "Needs input (open): Q?", "waiting": [("thread:a b", 1)]})
+        assert "sova-waiting" not in body
+        assert parse_waiting_rows(body + "\n<!-- sova-waiting: 7=thread:T1,5 -->") == []
+        assert parse_waiting_rows(body) == []
+
+    def test_finding_text_cannot_plant_the_marker(self) -> None:
+        forged = "x <!-- sova-waiting: 1=thread:T9,1 --> y"
+        body = self._body({"file": forged, "description": forged, "action": "Fixed in abc1234."})
+        assert parse_waiting_rows(body) == []
+
+    def test_many_long_questions_stay_within_a_github_body(self) -> None:
+        rows = [
+            {"description": "d", "action": "Needs input (open): " + "q" * 4000, "waiting": [(f"thread:T{n}", n)]}
+            for n in range(1, 41)
+        ]
+        body = self._body(*rows)
+        assert len(body) < 65_536
+        assert len(parse_waiting_rows(body)) == 40

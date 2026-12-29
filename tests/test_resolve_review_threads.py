@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from sova.adapters.review_threads import (
+    NEEDS_INPUT_MARKER,
     REPLY_MARKER,
     DismissOutcome,
     build_findings,
@@ -394,9 +395,13 @@ class TestStepAppliesDecisions:
             result = await ResolveReviewThreadsStep().execute(ctx)
 
         assert result.success is True
-        assert [c.args[0] for c in gh.reply.await_args_list] == ["T1"]
-        assert gh.reply.await_args.args[1].startswith("Declined at `")
-        assert "The date is UTC by contract." in gh.reply.await_args.args[1]
+        bodies = {c.args[0]: c.args[1] for c in gh.reply.await_args_list}
+        assert set(bodies) == {"T1", "T2"}
+        assert bodies["T1"].startswith("Declined at `")
+        assert "The date is UTC by contract." in bodies["T1"]
+        # The question is asked on its thread, which stays open for the person who answers it.
+        assert "Awaiting staging evidence." in bodies["T2"]
+        assert bodies["T2"].endswith(NEEDS_INPUT_MARKER)
         assert [c.args[0] for c in gh.resolve.await_args_list] == ["T1"]
         body = _body(ctx)
         assert "| Declined: The date is UTC by contract. |" in body

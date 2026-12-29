@@ -22,6 +22,7 @@ from typer.testing import CliRunner
 from sova.adapters.review_threads import (
     _ANY_SOVA_REPLY,
     DECLINED_MARKER,
+    NEEDS_INPUT_MARKER,
     REPLY_MARKER,
     SUMMARY_POSTED,
     SUMMARY_UPDATED,
@@ -32,6 +33,7 @@ from sova.adapters.review_threads import (
     ReviewFinding,
     ReviewSnapshot,
     RoundContext,
+    _latest_sova_reply_kind,
     apply_dispositions,
     build_findings,
     claim_fingerprint,
@@ -53,11 +55,13 @@ from sova.adapters.review_threads import (
     stale_dispositions,
     thread_already_replied,
     unknown_refs,
+    untrusted_undecided,
     verify_decisions,
 )
 from sova.adapters.review_threads import _is_sova_reply as is_sova_reply
 from sova.cli.app import app
 from sova.config.models import CIConfig, ProjectConfig
+from sova.core.ownership import OPERATOR_START_ENV
 from sova.git import pr_phases, required_checks
 from sova.git.diff import PatchUnreadable
 from sova.git.head_ci import (
@@ -80,6 +84,7 @@ from sova.utils.review_markers import (
     handled_marker,
     parse_declined_closed,
     parse_handled_refs,
+    parse_waiting_rows,
 )
 from tests.process_fakes import FakeGh, git
 
@@ -362,6 +367,12 @@ class TestDispositions:
         with pytest.raises(DispositionsError):
             load_dispositions(tmp_path / "absent.json", pr_number=7)
 
+    @pytest.mark.parametrize("reply", ["", "  ", "<!-- note -->"])
+    def test_needs_input_without_a_question_is_rejected(self, reply: str) -> None:
+        doc = self._doc(status="needs_input", reply=reply)
+        with pytest.raises(DispositionsError, match="must state the question"):
+            parse_dispositions(doc, pr_number=7)
+
     def test_stale_decisions_are_named(self) -> None:
         stale = stale_dispositions([_disp("thread:T1", head=_HEAD[:7]), _disp("thread:T2", head=_OLD)], _HEAD)
         assert stale == ["thread:T2"]
@@ -379,6 +390,7 @@ async def _apply(
     adapter: AsyncMock | None = None,
     reply: AsyncMock | None = None,
     resolve: AsyncMock | None = None,
+    unresolve: AsyncMock | None = None,
     ci: HeadCiState | None = None,
     allow_dismiss: tuple[int, ...] = (),
     still_passing: AsyncMock | None = None,
@@ -392,6 +404,7 @@ async def _apply(
     with (
         patch(f"{_EXT}.reply_to_review_thread", new=reply),
         patch(f"{_EXT}.resolve_review_thread", new=resolve),
+        patch(f"{_EXT}.unresolve_review_thread", new=unresolve or AsyncMock(return_value=True)),
         patch("sova.utils.gh.resolve_gh_env", new=AsyncMock(return_value=None)),
         patch("sova.adapters.review_threads.run", new=AsyncMock(return_value=MagicMock(success=True))) as run,
     ):
@@ -2465,6 +2478,43 @@ class TestFinishAddressThroughGh:
         assert not fake_gh.called_with("id=T2")
         assert fake_gh.called_with("pulls/7/reviews", "--input")
 
+    @pytest.mark.parametrize("operator", [False, True])
+    def test_an_untrusted_authors_undecided_finding_is_left_for_the_operator(
+        self, gh_project: Path, fake_gh: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operator: bool
+    ) -> None:
+        """The agent may not decide it, so it waits for a person; a trusted one it left out is unprocessed work.
+
+        In a run a person started, their start is the assessment: one the agent left out is unprocessed too.
+        """
+        monkeypatch.setenv("SOVA_GITHUB_USER", _ME)
+        monkeypatch.setenv(OPERATOR_START_ENV, "1" if operator else "")
+        trusted = _thread("T3", path="c.py", body="third")
+        trusted["comments"]["nodes"][0]["authorAssociation"] = "MEMBER"
+        threads = [
+            _thread("T1", author="stranger"),
+            _thread("T2", path="b.py", body="other", author="stranger"),
+            trusted,
+            _thread("T4", path="d.py", body="other", author="stranger", line=9),
+        ]
+        _script_pr(fake_gh, threads=threads, reviews=[])
+        assert runner.invoke(app, ["finish-address", "7", "--list", "--project", str(gh_project)]).exit_code == 0
+
+        path = _write(tmp_path, [_entry("thread:T1")])
+        result = runner.invoke(app, ["finish-address", "7", "--dispositions", str(path), "--project", str(gh_project)])
+
+        assert result.exit_code == 0, result.output
+        data = _json(result.stdout)
+        left = "unprocessed" if operator else "needs_assessment"
+        assert [(r["ref"], r["kind"]) for r in data["remaining"]] == [
+            ("thread:T2", left),
+            ("thread:T3", "unprocessed"),
+            ("thread:T4", left),
+        ]
+        assert data["waiting"] == ([] if operator else ["thread:T2", "thread:T4"])
+        (summary,) = fake_gh.inputs("pulls/7/reviews")
+        questions = [r["question"] for r in parse_waiting_rows(json.loads(summary)["body"])]
+        assert questions == ([] if operator else ["Needs operator assessment (author not trusted)"] * 2)
+
     @pytest.mark.parametrize(
         ("changed", "reason"),
         [
@@ -2931,12 +2981,12 @@ class TestDeclinedThreads:
     @pytest.mark.parametrize(
         "status_and_pending",
         [
-            ("needs_input", {}),
+            ("needs_input", {"pending": {"thread:T1": "the claim changed after the decision: re-assess"}}),
             ("declined", {"pending": {"thread:T1": "the claim changed after the decision: re-assess"}}),
             ("declined", {"pending": {"thread:T1": "text withheld"}, "assessment": frozenset({"thread:T1"})}),
         ],
     )
-    async def test_needs_input_pending_and_withheld_findings_get_no_write(self, status_and_pending: tuple) -> None:
+    async def test_pending_and_withheld_findings_get_no_write(self, status_and_pending: tuple) -> None:
         status, extra = status_and_pending
         decision = Disposition("thread:T1", status, _HEAD, evidence="x", reply="A reason.")
         outcome, _, reply, resolve, _ = await _apply(_snapshot([_thread("T1")], []), [decision], **extra)
@@ -3286,6 +3336,185 @@ class TestDeclinedThreads:
         assert write.resolved is True
 
 
+_QUESTION = (
+    "The measured saving is 223 s (16%) against the 20% target. What remains is a scope call:\n\n"
+    "- widen this PR to the per-test setup (about 18 s more), or\n"
+    "- accept 16% and lower the target in the issue.\n\n"
+    "I suggest the second, since the first touches forty files for little gain."
+)
+
+
+def _asks(ref: str = "thread:T1", reply: str = _QUESTION) -> Disposition:
+    return Disposition(ref, "needs_input", _HEAD, evidence="private: measured twice", reply=reply)
+
+
+def _asked(question: str = _QUESTION) -> str:
+    return format_thread_reply(_HEAD, status="needs_input", text=question)
+
+
+class TestQuestionsLeftForTheOperator:
+    """Issue #1717: a needs-input decision asks its question on the thread and in the summary, in full."""
+
+    async def test_the_question_is_posted_in_full_and_the_thread_stays_open(self) -> None:
+        thread = _thread("T1")
+        thread["comments"]["nodes"][0]["databaseId"] = 991
+        outcome, adapter, reply, resolve, _ = await _apply(_snapshot([thread], []), [_asks()], pushed=False)
+
+        thread_id, posted = reply.await_args.args
+        assert thread_id == "T1"
+        for line in _QUESTION.splitlines():
+            assert line in posted.splitlines()
+        assert posted.endswith(NEEDS_INPUT_MARKER)
+        assert REPLY_MARKER not in posted
+        resolve.assert_not_awaited()
+        assert outcome.ok
+        assert [(r["ref"], r["kind"]) for r in outcome.remaining] == [("thread:T1", "needs_input")]
+        assert outcome.waiting == ["thread:T1"]
+        body = adapter.post_pr_review.call_args.kwargs["body"]
+        assert "private" not in body
+        (row,) = parse_waiting_rows(body)
+        assert row["question"] == " ".join(_QUESTION.split())
+        assert (row["thread_ids"], row["anchor"]) == (["T1"], "discussion_r991")
+
+    async def test_the_same_question_is_not_posted_twice(self) -> None:
+        thread = _thread("T1", last=_asked().replace("\n", "\r\n"))
+        outcome, _, reply, _, _ = await _apply(_snapshot([thread], []), [_asks()])
+
+        reply.assert_not_awaited()
+        assert outcome.waiting == ["thread:T1"]
+
+    @pytest.mark.parametrize(
+        ("last", "author"),
+        [(_asked("Another question?"), _ME), (_asked(), "someone"), ("Take the second option.", "human")],
+        ids=["another-question", "pasted-by-another-login", "answered-since"],
+    )
+    async def test_a_new_question_or_one_after_an_answer_is_posted(self, last: str, author: str) -> None:
+        thread = _thread("T1", last=last, last_author=author)
+        _, _, reply, resolve, _ = await _apply(_snapshot([thread], []), [_asks()])
+
+        reply.assert_awaited_once()
+        resolve.assert_not_awaited()
+
+    async def test_a_decision_with_no_question_posts_nothing_and_still_waits(self) -> None:
+        outcome, adapter, reply, _, _ = await _apply(_snapshot([_thread("T1")], []), [_asks(reply=REPLY_MARKER)])
+
+        reply.assert_not_awaited()
+        assert outcome.waiting == ["thread:T1"]
+        assert "| Needs input (open). |" in adapter.post_pr_review.call_args.kwargs["body"]
+
+    async def test_a_failed_reply_is_a_failed_write_not_a_waiting_decision(self) -> None:
+        outcome, adapter, *_ = await _apply(
+            _snapshot([_thread("T1")], []), [_asks()], reply=AsyncMock(return_value=False)
+        )
+
+        assert outcome.failed == [{"ref": "thread:T1", "action": "reply", "error": "reply failed"}]
+        assert outcome.waiting == []
+        assert parse_waiting_rows(adapter.post_pr_review.call_args.kwargs["body"]) == []
+
+    async def test_the_question_is_inert(self) -> None:
+        text = f"Ask @org/team {REPLY_MARKER} about [this](https://e.io)?\n<b>x</b> | y"
+        _, adapter, reply, *_ = await _apply(_snapshot([_thread("T1")], []), [_asks(reply=text)])
+
+        posted, body = reply.await_args.args[1], adapter.post_pr_review.call_args.kwargs["body"]
+        for written in (posted, body):
+            assert "@org" not in written
+            assert REPLY_MARKER not in written
+            assert "\\[this\\]" in written
+            assert "<b>" not in written
+        assert len(parse_waiting_rows(body)) == 1
+
+    async def test_every_copy_of_a_claim_waits_with_it(self) -> None:
+        threads = [_thread("T1", body="same claim"), _thread("T2", body="same claim")]
+        outcome, adapter, reply, *_ = await _apply(_snapshot(threads, []), [_asks()])
+
+        assert [c.args[0] for c in reply.await_args_list] == ["T1", "T2"]
+        # One decision, so one finding waits, and its row names both threads.
+        assert outcome.waiting == ["thread:T1"]
+        (row,) = parse_waiting_rows(adapter.post_pr_review.call_args.kwargs["body"])
+        assert row["thread_ids"] == ["T1", "T2"]
+
+    async def test_a_body_claim_and_one_set_aside_wait_but_declined_and_unprocessed_do_not(self) -> None:
+        threads = [_thread(f"T{n}", path=f"{n}.py", body=f"claim {n}") for n in range(1, 5)]
+        snapshot = _snapshot(threads, [_review(5, "human", "- Rename the helper", state="COMMENTED")])
+        claim = snapshot.findings[-1].ref
+        outcome, adapter, *_ = await _apply(
+            snapshot,
+            [_asks("thread:T1"), _disp("thread:T2", "declined"), _asks(claim, "Which name?")],
+            pending={"thread:T3": "needs operator assessment (author not trusted)."},
+            assessment=frozenset({"thread:T3"}),
+        )
+
+        assert outcome.waiting == ["thread:T1", "thread:T3", claim]
+        body = adapter.post_pr_review.call_args.kwargs["body"]
+        assert [r["refs"] for r in parse_waiting_rows(body)] == [["thread:T1"], ["thread:T3"], [claim]]
+        assert "(author not trusted). |" in body
+
+    async def test_a_question_on_a_thread_a_person_resolved_waits_for_nobody(self) -> None:
+        thread = _thread("T1", resolved=True, last="Closing.", last_author="pr-author")
+        thread["resolvedBy"] = {"login": "pr-author"}
+        outcome, adapter, reply, *_ = await _apply(_snapshot([thread], []), [_asks()])
+
+        reply.assert_not_awaited()
+        assert outcome.waiting == []
+        assert parse_waiting_rows(adapter.post_pr_review.call_args.kwargs["body"]) == []
+
+    @staticmethod
+    def _reopened_by_its_reviewer() -> dict:
+        """GitHub still shows the thread as resolved; its reviewer's new claim is the last word."""
+        thread = _thread("T1", resolved=True, last="Still leaks, see b.py.", last_author="human")
+        thread["resolvedBy"] = {"login": "pr-author"}
+        return thread
+
+    @pytest.mark.parametrize(
+        "unresolve",
+        [AsyncMock(return_value=False), AsyncMock(side_effect=OSError("gh missing"))],
+        ids=["refused", "raised"],
+    )
+    async def test_a_thread_that_could_not_be_unresolved_is_not_asked_on(self, unresolve: AsyncMock) -> None:
+        """Asking anyway would make SOVA's question the last word on a resolved thread, which nothing lists."""
+        snapshot = _snapshot([self._reopened_by_its_reviewer()], [])
+        outcome, adapter, reply, *_ = await _apply(snapshot, [_asks()], unresolve=unresolve)
+
+        reply.assert_not_awaited()
+        assert outcome.failed == [{"ref": "thread:T1", "action": "unresolve", "error": "unresolve failed"}]
+        assert [(r["ref"], r["kind"]) for r in outcome.remaining] == [("thread:T1", "write_failed")]
+        assert outcome.waiting == []
+        assert "Open: the unresolve failed." in adapter.post_pr_review.call_args.kwargs["body"]
+
+    @pytest.mark.parametrize("status", ["needs_input", "declined", "fixed"])
+    async def test_a_credential_in_a_dispositions_file_reaches_no_public_text(self, status: str) -> None:
+        secret = "ghp_" + "a1B2" * 9
+        entry = {**_entry(), "status": status, "reply": f"Rotate {secret}, or keep it?"}
+        dispositions = parse_dispositions({"pr": 7, "dispositions": [entry]}, pr_number=7)
+        _, adapter, reply, *_ = await _apply(_snapshot([_thread("T1")], []), dispositions)
+
+        posted, body = reply.await_args.args[1], adapter.post_pr_review.call_args.kwargs["body"]
+        assert "REDACTED" in posted
+        for written in (posted, body):
+            assert "a1B2a1B2" not in written
+
+    @pytest.mark.parametrize("resolved", [False, True])
+    def test_sovas_question_is_never_read_as_the_reviewers_own_follow_up(self, resolved: bool) -> None:
+        """SOVA and the thread's reviewer are often one login, so only the marker tells the two apart."""
+        thread = _thread("T1", author=_ME, resolved=resolved, last=_asked())
+        thread["resolvedBy"] = {"login": "someone"} if resolved else None
+        findings = build_findings([thread], [], sova_login=_ME)
+
+        assert [f.reply for f in findings] == ([] if resolved else [""])
+        assert [f.followup_digest for f in findings] == ([] if resolved else [""])
+
+    def test_a_question_after_a_decline_is_sovas_last_word(self) -> None:
+        thread = _thread("T1", resolved=True)
+        thread["resolvedBy"] = {"login": "someone"}
+        thread["lastComment"]["nodes"] = [
+            {"body": _declined_reply(), "author": {"login": _ME}},
+            {"body": _asked(), "author": {"login": _ME}},
+        ]
+        _, verified = resolved_thread_evidence([thread], _ME)
+        assert verified == set()
+        assert _latest_sova_reply_kind(thread, _ME) == NEEDS_INPUT_MARKER
+
+
 _SONAR_LINE = (
     "![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/{icon}-16px.png '') "
     "[{text}](https://sonarcloud.io/project/issues?id=owner_repo&pullRequest=7)"
@@ -3313,6 +3542,32 @@ def _sonar_passed(issues: str, hotspots: str = "0 Security Hotspots") -> str:
         "\nMeasures",
         *measures,
     )
+
+
+class TestUntrustedUndecided:
+    """Which findings of an author the cycle does not trust are left for the operator."""
+
+    def _snapshot(self, *reviews: dict) -> ReviewSnapshot:
+        claim = _review(5, "stranger", "- Rename the helper", state="COMMENTED")
+        threads = [_thread("T1", author="stranger")]
+        return replace(_snapshot(threads, [claim, *reviews]), head_sha=_HEAD)
+
+    def test_every_undecided_one_that_is_not_pending_for_another_reason(self) -> None:
+        snapshot = self._snapshot()
+        claim = snapshot.findings[-1].ref
+
+        assert set(untrusted_undecided(snapshot, [], {}, {_ME})) == {"thread:T1", claim}
+        assert set(untrusted_undecided(snapshot, [_disp("thread:T1")], {}, {_ME})) == {claim}
+        assert set(untrusted_undecided(snapshot, [], {"thread:T1": "re-assess"}, {_ME})) == {claim}
+        assert untrusted_undecided(snapshot, [], {}, {_ME, "stranger"}) == {}
+
+    def test_one_this_heads_summary_already_verified_does_not_wait(self) -> None:
+        """A person's run fixed it on this head; an unattended rerun must not hand it back to them."""
+        claim = self._snapshot().findings[-1].ref
+        summary = format_address_summary([], head_sha=_HEAD, handled_refs=[claim])
+        snapshot = self._snapshot(_review(6, _ME, summary, state="COMMENTED"))
+
+        assert set(untrusted_undecided(snapshot, [], {}, {_ME})) == {"thread:T1"}
 
 
 class TestSonarCloudReport:

@@ -31,6 +31,7 @@ from sova.core.steps.address_review import (
     _FINDING_TEXT_LIMIT,
     AddressReviewStep,
     _checked_content,
+    _decisions_prompt,
     _finding_location,
     _format_findings_prompt,
     _github_finding,
@@ -40,6 +41,7 @@ from sova.core.steps.address_review import (
 )
 from sova.llm.models import LLMResult
 from sova.llm.payload import TRUNCATION_MARKER
+from sova.utils.review_markers import QUESTION_MAX_CHARS, format_address_summary, parse_waiting_rows
 from tests.core_helpers import empty_review_snapshot
 
 # The address-review step reads the PR head before it collects the findings.
@@ -780,13 +782,18 @@ class TestOnlyTrustedFindingsAreFixed:
         ],
     )
     def test_trust(self, author: str, bot: bool, association: str, trusted: bool) -> None:
-        from sova.adapters.review_threads import ReviewFinding
-        from sova.core.steps.address_review import _is_trusted
+        from sova.adapters.review_threads import ReviewFinding, is_trusted_finding
 
         finding = ReviewFinding(
             ref="thread:T1", kind="thread", author=author, author_is_bot=bot, body="x", author_association=association
         )
-        assert _is_trusted(finding, {"me"}) is trusted
+        assert is_trusted_finding(finding, {"me"}) is trusted
+
+    def test_an_apps_own_login_is_trusted_with_or_without_the_bot_suffix(self) -> None:
+        from sova.adapters.review_threads import ReviewFinding, is_trusted_finding
+
+        finding = ReviewFinding(ref="thread:T1", kind="thread", author="my-app", author_is_bot=True, body="x")
+        assert is_trusted_finding(finding, {"my-app[bot]"})
 
 
 class TestGithubFindingShape:
@@ -910,6 +917,15 @@ class TestAgentDecisions:
         assert len(errors) == 1
         assert error in errors[0]
 
+    def test_a_question_with_raw_newlines_does_not_lose_the_block(self) -> None:
+        entries = [{"ref": "thread:T1", "status": "needs_input", "evidence": "x", "reply": "A?\nB?"}]
+        text = _reply(entries).replace("\\n", "\n")
+
+        decisions, errors = parse_decisions(text, _GIVEN, _NONCE)
+
+        assert errors == []
+        assert decisions[0]["reply"] == "A?\nB?"
+
     def test_every_entry_of_a_repeated_ref_is_rejected_and_the_rest_kept(self) -> None:
         entries = [
             {"ref": "thread:T1", "status": "fixed", "evidence": "x"},
@@ -972,9 +988,29 @@ class TestAgentDecisions:
         assert "sova-handled" not in note
         assert "[this](" not in note
 
-    def test_a_credential_never_reaches_the_public_note(self) -> None:
+    def test_a_question_for_the_operator_is_kept_whole(self) -> None:
+        question = "Which limit applies?\n\n- `a`: keep 20% " + "(more work) " * 40 + "\n- b: accept 16%"
+        entries = [{"ref": "thread:T1", "status": "needs_input", "evidence": "a scope call", "reply": question}]
+        decisions, _ = parse_decisions(_reply(entries), _GIVEN, _NONCE)
+
+        assert decisions[0]["reply"] == question
+        entries[0]["reply"] = "x" * 5000
+        decisions, _ = parse_decisions(_reply(entries), _GIVEN, _NONCE)
+        assert len(decisions[0]["reply"]) == QUESTION_MAX_CHARS
+
+    def test_both_address_paths_ask_for_the_question_length_the_writers_keep(self) -> None:
+        command = Path(__file__).parents[1] / "sova" / "commands" / "data" / "commands" / "address-pr.md"
+
+        assert f"at most {QUESTION_MAX_CHARS} characters, line breaks" in " ".join(_decisions_prompt(_NONCE))
+        assert f"up to {QUESTION_MAX_CHARS} characters" in command.read_text(encoding="utf-8")
+        row = {"action": f"Needs input (open): {'x' * QUESTION_MAX_CHARS}", "waiting": [("thread:T1", 1)]}
+        (kept,) = parse_waiting_rows(format_address_summary([row], head_sha="a" * 40))
+        assert kept["question"] == "x" * QUESTION_MAX_CHARS
+
+    @pytest.mark.parametrize("status", ["fixed", "needs_input"])
+    def test_a_credential_never_reaches_the_public_note(self, status: str) -> None:
         secret = "ghp_" + "a1B2" * 9
-        entries = [{"ref": "thread:T1", "status": "fixed", "evidence": "a.py:3", "reply": f"Token {secret} moved."}]
+        entries = [{"ref": "thread:T1", "status": status, "evidence": "a.py:3", "reply": f"Token {secret} moved."}]
         decisions, _ = parse_decisions(_reply(entries), _GIVEN, _NONCE)
 
         assert secret not in decisions[0]["reply"]

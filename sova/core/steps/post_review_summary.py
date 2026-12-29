@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from sova.adapters.review_threads import (
+    QUESTION_WRITE_MAX_CHARS,
     SUMMARY_FAILED,
     RoundContext,
     TreeDrift,
@@ -16,6 +17,7 @@ from sova.adapters.review_threads import (
     _is_sova_summary,
     fetch_pr_reviews,
     handoff_finding,
+    inert_excerpt,
     post_address_summary,
     resolve_sova_login,
 )
@@ -28,7 +30,7 @@ from sova.core.steps.resolve_review_threads import _diff_paths
 from sova.git.diff import PatchUnreadable, compare_pr_patches
 from sova.git.pr import get_pr_branch_and_head_sha
 from sova.utils.logging import get_logger
-from sova.utils.review_markers import parse_cycle_id, parse_summary_rows
+from sova.utils.review_markers import PIPELINE_QUESTION_LEAD, parse_cycle_id, parse_summary_rows
 from sova.utils.shell import run
 
 log = get_logger(component="step.post_review_summary")
@@ -173,7 +175,7 @@ def _action(finding: dict, decision: dict | None, withheld: list[str], pushed: _
     status, reply = decision.get("status"), str(decision.get("reply") or "")
     if status == "needs_input":
         # Not "Declined": later reviews are told not to raise a declined finding again, and this one is undecided.
-        return f"Open: needs operator input: {reply}"
+        return f"{PIPELINE_QUESTION_LEAD}: {inert_excerpt(reply, QUESTION_WRITE_MAX_CHARS)}"
     if status == "fixed" and not pushed.changed:
         return "Open: no file the fix changed could be read: re-assess."
     pending = _decision_pending_reason(

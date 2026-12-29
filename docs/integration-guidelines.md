@@ -115,7 +115,7 @@ Every address route applies the agent's per-finding decision (`fixed`, `already_
 | `sova address-pr <pr>` (CLI) | `/address-pr` command | `/address-pr` command |
 | Autonomous address-review run (handoff chain, `sova run`) | native pipeline | native pipeline |
 
-Both routes apply one verification rule (`claim_pending_reason()`): a `fixed` or `already_fixed` decision must cite a file, test or commit as evidence, and a claim edited or a thread answered after the agent decided stays open for re-assessment. `sova finish-address --list` records each finding's fingerprints in the checkout's git dir for phase 1 to check, as the pipeline checks the fingerprints its decisions carry.
+Both routes apply one verification rule (`claim_pending_reason()`): a `fixed` or `already_fixed` decision must cite a file, test or commit as evidence, and a claim edited or a thread answered after the agent decided stays open for re-assessment. A `needs_input` decision's question is posted whole on its thread, which stays open, and the PR then waits for the operator (full entry: docs/architecture-deep-dive.md, "A PR whose address cycle left findings for the operator waits for their decision, not for another cycle"). `sova finish-address --list` records each finding's fingerprints in the checkout's git dir for phase 1 to check, as the pipeline checks the fingerprints its decisions carry.
 
 Automated tests replay sanitized captures of project-kessel/insights-rbac #3659 and #3688 (`tests/fixtures/review_findings/`) and never write to those PRs. The live pilot below is a separate rollout step, run only with the PR owner's authorization:
 
