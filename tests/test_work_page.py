@@ -1439,8 +1439,8 @@ if (scenario === 'start-no-slot') {
     out[number] = html;
   }
 } else if (scenario === 'decision-cards') {
-  // The buttons of an interactive card in every stage a person or an agent can be in, the card of a run no other card
-  // shows, and a click on a rendered copy button.
+  // The buttons of an interactive card in every stage a person or an agent can be in, with and without a PR, the card
+  // of a run no other card shows, and a click on a rendered copy button.
   const listeners = [];
   document.body.addEventListener = (type, fn) => listeners.push(fn);
   const host = {
@@ -1460,6 +1460,7 @@ if (scenario === 'start-no-slot') {
   const decisions = [{ file: '7-q.md', question: 'Q?', checked: 'today', copy: line }];
   const pr = { number: 70, mergeable: 'CONFLICTING', threads_total: 2, threads_resolved: 0 };
   const cards = [
+    ['review', {}],
     ['review', { pr_number: 70, pr }],
     ['needs', { kind: 'merge', pr_number: 70, pr }],
     ['needs', { kind: 'review_budget', pr_number: 70, pr }],
@@ -1475,6 +1476,9 @@ if (scenario === 'start-no-slot') {
   out.buttons = cards.map(([stage, extra]) => [stage + ':' + (extra.kind || ''),
     labels(board.cardParts(Object.assign({}, entry, extra), stage).buttons)]);
   globalThis.actionStateFor = () => '';
+  const silent = { number: 7, lane: 'interactive', url: 'https://example.test/7', decisions: [] };
+  out.noPrompt = board.decisionsHtml(silent);
+  out.noPromptWithPr = board.decisionsHtml({ ...silent, pr });
   const two = decisions.concat([{ file: '7-r.md', question: 'R?', checked: 'today', copy: 'Read 7-r.md' }]);
   out.two = labels(board.cardParts({ number: 7, lane: 'autonomous', decisions: two }, 'done').buttons);
   out.twoQuestions = board.decisionsHtml({ number: 7, decisions: two });
@@ -3060,14 +3064,16 @@ class TestDecisionCards:
             assert f">{escaped}</p>" in html
             assert f'aria-label="Copy starting prompt: {escaped}"' in html
 
-    def test_no_stage_puts_an_agent_or_a_verdict_on_an_interactive_card(self, tmp_path: Path) -> None:
+    def test_an_interactive_card_has_an_agent_or_a_verdict_only_on_its_pr(self, tmp_path: Path) -> None:
         out = _run_node(tmp_path, "decision-cards")
 
         copy = "Copy starting prompt"
+        retry = "Retry rebase"  # the fix of the card's failed action
         assert out["buttons"] == [
             ["review:", [copy]],
-            ["needs:merge", [copy]],
-            ["needs:review_budget", [copy]],
+            ["review:", [retry, "Review", "Address PR", "Rebase", copy]],
+            ["needs:merge", [retry, "Integrate", copy]],
+            ["needs:review_budget", [retry, "Integrate", copy]],
             ["needs:spec", ["Read spec", copy]],
             ["needs:failed_run", ["View log", copy]],
             ["running:", ["Stop", "View log", copy]],
@@ -3139,7 +3145,7 @@ class TestWaitingForADecision:
         ask_args = re.search(r'data-action="work-ask" data-args="[^"]*"', ask)
         assert ask_args
         assert ask_args[0] in out["3"]
-        assert _button_labels(interactive) == ["Ask SOVA"]
+        assert _button_labels(interactive) == ["Ask SOVA", "Address PR"]
         assert "Ask SOVA" not in _button_labels(pr_only)
         header, _, body = out["3"].partition("sova-work-drawer-body")
         assert self._actions(out["3"]) == ["Ask SOVA", "Address PR", "Review PR", "Integrate PR"]
@@ -3151,11 +3157,11 @@ class TestWaitingForADecision:
         assert "the &lt;b&gt;target&lt;/b&gt;" in body
         assert "javascript:" not in body
 
-    async def test_an_interactive_card_only_asks_and_a_pr_with_no_issue_only_addresses(self, tmp_path: Path) -> None:
-        """A conversation is bound to an issue, and an interactive issue starts no agent."""
+    async def test_an_interactive_pr_keeps_its_actions_and_a_pr_with_no_issue_cannot_ask(self, tmp_path: Path) -> None:
+        """A conversation is bound to an issue, and an interactive issue with a PR is a PR like any other."""
         out = await self._render(tmp_path)
 
-        assert self._actions(out["4"]) == ["Ask SOVA"]
+        assert self._actions(out["4"]) == ["Ask SOVA", "Address PR", "Review PR", "Integrate PR"]
         assert self._actions(out["pr:7"]) == ["Address PR", "Review PR", "Integrate PR"]
 
     async def test_address_pr_runs_only_after_its_confirmation(self, tmp_path: Path) -> None:
@@ -3211,6 +3217,12 @@ def _css_declarations(css: str, selector: str) -> dict[str, str]:
     body = re.sub(r"/\*.*?\*/", "", match.group(1), flags=re.DOTALL)
     pairs = (part.split(":", 1) for part in body.split(";") if ":" in part)
     return {name.strip(): value.strip() for name, value in pairs}
+
+    def test_a_card_with_a_pr_does_not_ask_for_a_prompt(self, tmp_path: Path) -> None:
+        out = _run_node(tmp_path, "decision-cards")
+
+        assert "No prompt is prepared" in out["noPrompt"]
+        assert out["noPromptWithPr"] == "", "the conversation is over once it has opened a PR"
 
 
 class TestDrawerOverlaysTheBoard:

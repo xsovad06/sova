@@ -22,10 +22,10 @@ On the Work board, **Up next** ranks issues ready for an agent. **Queued** is th
 
 ## Open Decisions
 
-An interactive issue holds a question only you can answer, so its card starts a conversation instead of an agent run.
+An interactive issue holds a question only you can answer, so its card starts a conversation instead of an agent run. The conversation is over once it has opened a PR: from then on the card has the PR's own buttons, and the label can stay.
 
 1. Run `/decisions` in a session in the project when you want the open questions prepared. It reads the interactive and ready issues and the reviews waiting for a person, and writes one prompt file per open question into `.claude/agent-control/decisions/` in the primary checkout (untracked). A later run updates the files of questions still open, including which cards they name, and deletes the settled ones. It changes nothing on the tracker, and its report names the issues it thinks are in the wrong lane.
-2. Every card the file names (an issue, a PR, or several) shows the question, the date it was checked and **Copy starting prompt**. On a card that is not interactive the button is added after the ones already there. An interactive card with no file says that no prompt is prepared and links to its issue.
+2. Every card the file names (an issue, a PR, or several) shows the question, the date it was checked and **Copy starting prompt**. On a card that is not interactive the button is added after the ones already there. An interactive card with no PR and no file says that no prompt is prepared and links to its issue.
 3. Paste the copied line into a new session in the project (for a dashboard run from a linked worktree, in the primary checkout, which the button's message then names). The session checks that the question is still open, talks it through with one recommendation, files the result after you agree, records the decision and deletes the prompt file.
 
 The board reads the files on every rebuild, so a new or deleted one shows on the next refresh. A file with broken frontmatter, or a name that is not lowercase words or digits joined by single hyphens (at most 120 characters), is logged and skipped.
