@@ -1,4 +1,4 @@
-"""Issues API router: changes to one tracker issue (its priority and its assignee)."""
+"""Issues API router: changes to one tracker issue (its priority, its assignee and its labels)."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from sova.adapters.base import AdapterError, IssueChangeRefusedError
 from sova.adapters.priority import Priority
 from sova.config.loader import load_config
 from sova.dashboard.project import ActiveProject
+from sova.supervisor.labels import labels_replaced_by
 from sova.utils.formatting import normalize_issue_key
 from sova.utils.logging import get_logger
 
@@ -37,6 +38,17 @@ class AssigneeRequest(BaseModel):
 class AssigneeResponse(BaseModel):
     issue: int
     assignee: str
+
+
+class LabelRequest(BaseModel):
+    label: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
+    present: bool
+
+
+class LabelResponse(BaseModel):
+    issue: int
+    added: list[str]
+    removed: list[str]
 
 
 def _invalidate_ranking_caches(project_dir: pathlib.Path, adapter: TaskAdapter) -> None:
@@ -156,6 +168,36 @@ async def set_assignee(
         lambda adapter: adapter.set_assignee(str(number), body.assignee),
     )
     return AssigneeResponse(issue=number, assignee=body.assignee)
+
+
+@router.put(
+    "/{number}/labels",
+    responses={
+        400: {"description": "The tracker has no such label, or it is a priority label"},
+        502: {"description": "The tracker rejected or failed the update"},
+        503: {"description": "Project configuration unavailable"},
+    },
+)
+async def set_label(
+    project_dir: ActiveProject, number: Annotated[int, Path(gt=0)], body: LabelRequest
+) -> LabelResponse:
+    """Add one label to an issue, or remove it; every other label stays.
+
+    Adding ``agent:ready``, ``agent:interactive-recommended`` or ``agent:human-only`` removes the other two, so
+    ``removed`` can name labels the issue did not carry.
+    """
+    if Priority.has_label([body.label]):
+        raise HTTPException(status_code=400, detail="Set a priority label through the priority field")
+    added = [body.label] if body.present else []
+    removed = labels_replaced_by(body.label) if body.present else [body.label]
+    await _change_issue(
+        project_dir,
+        number,
+        "labels",
+        f"{'+' if body.present else '-'}{body.label}",
+        lambda adapter: adapter.change_labels(str(number), add=added, remove=removed),
+    )
+    return LabelResponse(issue=number, added=added, removed=removed)
 
 
 @router.get(

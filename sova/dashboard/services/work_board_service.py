@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from sova.adapters.base import Task, TaskState
+from sova.adapters.label_catalog import LABEL_CATALOG
+from sova.adapters.priority import Priority
 from sova.config.db_loader import load_hidden_issues, load_task_queue, remove_from_task_queue
 from sova.config.loader import load_config
 from sova.core.ownership import issue_owned_by_other
@@ -1163,6 +1165,7 @@ def _chain_issue(issue: int, group: set[int], graph: DependencyGraph, stages: di
         "stage": stages[issue].value if issue in stages else None,
         "assignees": list(task.assignees) if task is not None else None,
         "jira_key": task.metadata.get("key", "") if task is not None else "",
+        "labels": _shown_labels(task) if task is not None else None,
         "depends_on": sorted(graph.get_dependencies(issue) & group),
         **lane_payload(issue_lane(task) if task is not None else None),
     }
@@ -1194,19 +1197,25 @@ def _chains(graph: DependencyGraph, on_board: set[int], stages: dict[int, WorkSt
 
 
 def _relations(number: int | None, graph: DependencyGraph, open_nodes: set[int]) -> dict:
-    """What an issue waits for and what waits for it (open, non-epic issues, ascending), and its milestone.
+    """What an issue waits for and what waits for it (open, non-epic issues, ascending), its milestone and labels.
 
     An issue the graph lacks (a merged PR's closed issue, a hidden issue gone from the tracker) has no
-    relations rather than an error.
+    relations rather than an error, and None for its labels, which are not known.
     """
     task = graph.get_task(number) if number is not None else None
     if task is None:
-        return {"depends_on": [], "dependents": [], "milestone": ""}
+        return {"depends_on": [], "dependents": [], "milestone": "", "labels": None}
     return {
         "depends_on": sorted(unsatisfied_dependencies(number, graph) or []),
         "dependents": sorted(graph.get_dependents(number) & open_nodes),
         "milestone": task.milestone,
+        "labels": _shown_labels(task),
     }
+
+
+def _shown_labels(task: Task) -> list[str]:
+    """The issue's labels for the label field, without the priority ones: the priority field shows those."""
+    return [label for label in task.labels if not Priority.has_label([label])]
 
 
 def _milestones(graph: DependencyGraph, *, running: set[int], open_prs: set[int]) -> list[str]:
@@ -1220,6 +1229,18 @@ def _people(graph: DependencyGraph) -> list[str]:
     """Everyone assigned to an issue of the project, whatever the board's filters: the assignee picker's choices."""
     tasks = (graph.get_task(number) for number in graph.nodes)
     return sorted({name for task in tasks if task is not None for name in task.assignees}, key=str.casefold)
+
+
+def _label_choices(graph: DependencyGraph) -> list[str]:
+    """The labels the label field offers: those SOVA owns and those an open issue carries, spelled as the issue does.
+
+    A Jira label cannot hold a space, so a Jira project is not offered the catalog's names that do.
+    """
+    tasks = [task for number in graph.nodes if (task := graph.get_task(number)) is not None]
+    is_jira = any(task.metadata.get("key") for task in tasks)
+    owned = [name for name in LABEL_CATALOG if not Priority.has_label([name]) and not (is_jira and " " in name)]
+    used = [label for task in tasks for label in _shown_labels(task)]
+    return sorted({label.casefold(): label for label in [*owned, *used]}.values(), key=str.casefold)
 
 
 # Columns ---------------------------------------------------------------------
@@ -1540,9 +1561,9 @@ async def search_issues(project_dir: Path | None, query: str, limit: int = SEARC
     Exact Jira keys and numbers (``1418`` or ``#1418``) rank first. A number also matches issues starting with those
     digits. Words match titles holding every word, ignoring case. Newest first within each kind of match. Each entry
     has the board entry's fields except ``stage`` (``start`` included, so the drawer can offer the run the issue's
-    state calls for, and ``None`` where the issue's ``mode`` withholds it), plus its relations and milestone. Reads
-    the dependency graph the board uses, which lists every open issue, so a search makes no tracker call of its own;
-    a graph failure raises, like the board's.
+    state calls for, and ``None`` where the issue's ``mode`` withholds it), plus its relations, milestone and labels.
+    Reads the dependency graph the board uses, which lists every open issue, so a search makes no tracker call of its
+    own; a graph failure raises, like the board's.
     """
     q = query.strip().lstrip("#").strip().lower()
     if not q:
@@ -1590,9 +1611,9 @@ async def search_issues(project_dir: Path | None, query: str, limit: int = SEARC
 async def build_board(
     project_dir: Path | None, milestone: str = "", *, owner: str = "all", now: datetime | None = None
 ) -> dict:
-    """The Work board: ``{stages, columns, agents, api_health, milestones, people, up_next, more_ready, queued,
-    queue_order, running, other_runs, review, needs, interactive, human, unsorted, blocked, done_today, chains,
-    other_blocked, hidden, unavailable}``.
+    """The Work board: ``{stages, columns, agents, api_health, milestones, people, label_choices, up_next, more_ready,
+    queued, queue_order, running, other_runs, review, needs, interactive, human, unsorted, blocked, done_today,
+    chains, other_blocked, hidden, unavailable}``.
 
     Every entry carries ``depends_on`` and ``dependents`` (open, non-epic issue numbers), its ``milestone``, its
     ``lane`` and its ``decisions`` (``_attach_decisions()``); work-item entries add ``mode``, ``pr`` and
@@ -1740,6 +1761,7 @@ async def build_board(
         "jira_display_name": items_data.get("jira_display_name") or "",
         "milestones": _milestones(graph, running=running, open_prs=open_prs),
         "people": _people(graph),
+        "label_choices": _label_choices(graph),
         "up_next": up_next,
         "more_ready": more_ready,
         "queued": queued,

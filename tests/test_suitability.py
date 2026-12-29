@@ -9,6 +9,7 @@ import pytest
 from sova.adapters.base import Task, TaskState
 from sova.adapters.priority import Priority
 from sova.supervisor.dependency_graph import DependencyGraph
+from sova.supervisor.labels import labels_replaced_by
 from sova.supervisor.suitability import (
     AGENT_ELIGIBLE_MODES,
     CROSS_REPO_BLOCKER,
@@ -968,3 +969,12 @@ class TestRankAndCountNextTasks:
 
     def test_empty_pool(self) -> None:
         assert rank_and_count_next_tasks([], DependencyGraph([]), running=set(), open_prs=set()) == ([], 0)
+
+
+class TestLabelsReplacedBy:
+    def test_the_suitability_labels_replace_each_other_and_no_other_label(self) -> None:
+        names = {"agent:ready", "agent:interactive-recommended", "agent:human-only"}
+        for label in names:
+            assert sorted(labels_replaced_by(label)) == sorted(names - {label})
+        assert labels_replaced_by("Agent:Ready") == labels_replaced_by("agent:ready"), "label names ignore case"
+        assert labels_replaced_by("agent:on-hold") == []

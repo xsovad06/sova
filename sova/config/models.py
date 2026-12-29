@@ -640,6 +640,14 @@ class CommitConfig(BaseSettings):
         return cleaned
 
 
+# The suitability labels by triage verdict. An issue carries at most one of them.
+EXCLUSIVE_LABELS_BY_KEY: dict[str, str] = {
+    "ready": "agent:ready",
+    "interactive": "agent:interactive-recommended",
+    "human_only": "agent:human-only",
+}
+
+
 class TriageConfig(BaseSettings):
     """Triage role configuration."""
 

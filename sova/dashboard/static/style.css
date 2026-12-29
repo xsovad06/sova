@@ -2290,6 +2290,7 @@ body[data-sidebar-collapsed="true"] .sidebar [data-tooltip]::after {
 .sova-avatar {
   position: relative;
   display: inline-flex;
+  flex-shrink: 0;
   align-items: center;
   justify-content: center;
   width: 1.25rem;
