@@ -4,9 +4,16 @@ from __future__ import annotations
 
 from sova.utils.review_markers import (
     SOVA_ADDRESSED_MARKER_RE,
+    accepted_rows,
+    decide_waiting_row,
     format_address_summary,
+    parse_declined_closed,
+    parse_handled_refs,
+    parse_operator_decisions,
+    parse_summary_rows,
     parse_verdict_marker,
     parse_waiting_rows,
+    waiting_row_version,
 )
 
 
@@ -81,3 +88,65 @@ class TestWaitingRows:
         forged = "x <!-- sova-waiting: 1=thread:T9,1 --> y"
         body = self._body({"file": forged, "description": forged, "action": "Fixed in abc1234."})
         assert parse_waiting_rows(body) == []
+
+
+class TestTheOperatorsDecision:
+    """One waiting row is settled or answered; every other row and marker stays as it was (#1718)."""
+
+    _SHA = "892372e3512475e42638ffe7cab9a14d0734a2b5"
+    _FIXED = {"file": "a.py", "line": 1, "description": "a | b", "action": "Fixed in 892372e."}
+
+    def _body(self) -> str:
+        rows = [
+            self._FIXED,
+            {"description": "one", "action": "Needs input (open): Ship | wait?", "waiting": [("thread:T1", 1)]},
+            {
+                "description": "two",
+                "action": "Needs input (open): Which name?",
+                "waiting": [("thread:T2", 2), ("review:9@abcdef12", None)],
+            },
+        ]
+        return format_address_summary(rows, head_sha=self._SHA, handled_refs=["review:8@abcdef12"], ci_line="CI: ok")
+
+    def test_accepting_settles_the_row_and_leaves_the_others_waiting(self) -> None:
+        body = decide_waiting_row(self._body(), "review:9@abcdef12", "Fine | as it is", accept=True)
+
+        assert [(r["refs"], r["question"]) for r in parse_waiting_rows(body)] == [(["thread:T1"], "Ship | wait?")]
+        assert [action for _, action in parse_summary_rows(body)] == [
+            "Fixed in 892372e.",
+            "Needs input (open): Ship | wait?",
+            "Declined by the operator: Fine | as it is",
+        ]
+        assert parse_declined_closed(body) == {"T2"}
+        assert parse_handled_refs(body) == {"review:8@abcdef12"}
+        # Every copy of the finding is decided, the one with no thread included.
+        decided = "Accepted as it is, so change nothing for it: Fine | as it is"
+        assert parse_operator_decisions(body) == {"thread:T2": decided, "review:9@abcdef12": decided}
+
+    def test_an_answer_keeps_the_question_and_a_second_one_replaces_the_first(self) -> None:
+        body = decide_waiting_row(self._body(), "thread:T1", "Wait.", accept=False)
+        body = decide_waiting_row(body, "thread:T1", "Ship | now", accept=False)
+
+        row = parse_waiting_rows(body)[0]
+        assert (row["question"], row["answer"]) == ("Ship | wait?", "Ship | now")
+        assert parse_operator_decisions(body) == {"thread:T1": "Ship | now"}
+        assert decide_waiting_row(body, "thread:T1", "Ship | now", accept=False) == body
+
+    def test_an_answer_is_no_other_question(self) -> None:
+        before = parse_waiting_rows(self._body())[0]
+        after = parse_waiting_rows(decide_waiting_row(self._body(), "thread:T1", "Ship", accept=False))[0]
+
+        assert waiting_row_version(self._SHA, before) == waiting_row_version(self._SHA, after)
+        assert waiting_row_version(self._SHA, before) != waiting_row_version("b" * 40, before)
+        assert waiting_row_version(self._SHA, before) != waiting_row_version(self._SHA, {**before, "question": "Ship?"})
+
+    def test_a_finding_that_does_not_wait_has_no_row_to_decide(self) -> None:
+        settled = decide_waiting_row(self._body(), "thread:T1", "Fine", accept=True)
+        assert decide_waiting_row(settled, "thread:T1", "Fine", accept=True) is None
+
+    def test_an_accepted_row_is_written_again_as_it_was(self) -> None:
+        settled = decide_waiting_row(self._body(), "thread:T1", "Fine | ok", accept=True)
+        rewritten = format_address_summary([self._FIXED, *accepted_rows(settled)], head_sha=self._SHA)
+
+        assert parse_summary_rows(rewritten)[1] == ("one", "Declined by the operator: Fine | ok")
+        assert parse_operator_decisions(rewritten) == parse_operator_decisions(settled)

@@ -101,7 +101,8 @@ async def read_address_snapshot(
     head_sha: str | None,
     project_dir: Path | None,
 ) -> ReviewSnapshot:
-    """The PR's findings: :func:`read_review_snapshot`, plus the PR's handoff entries GitHub does not show.
+    """The PR's findings: :func:`read_review_snapshot`, plus the PR's handoff entries GitHub does not show, each with
+    what the operator decided on it, if anything (``ReviewFinding.operator_answer``).
 
     ``head_sha`` is the commit this round verifies, whose own summary retires nothing; every route passes the
     PR's current head, so they retire the same claims. A source that could not be read is named in
@@ -111,4 +112,5 @@ async def read_address_snapshot(
     snapshot = await review_threads.read_review_snapshot(repo, pr_number, github_user=github_user, head_sha=head_sha)
     if snapshot.complete:
         merge_handoff(snapshot, await read_pr_handoff_entries(project_dir, pr_number))
+        review_threads.attach_operator_decisions(snapshot)
     return snapshot

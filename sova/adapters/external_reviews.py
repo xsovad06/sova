@@ -398,6 +398,7 @@ query($owner: String!, $name: String!, $pr: Int!, $cursor: String) {
             nodes {
               databaseId
               body
+              createdAt
               author { login }
             }
           }

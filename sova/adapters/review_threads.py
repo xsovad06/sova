@@ -28,8 +28,10 @@ from sova.adapters.external_reviews import DEFAULT_CODERABBIT_AUTHORS
 from sova.utils.gh import TRUSTED_AUTHOR_ASSOCIATIONS
 from sova.utils.logging import get_logger
 from sova.utils.review_markers import (
+    ANSWER_KEPT_MARKER,
     INCOMPLETE_REVIEW_CATEGORY,
     INLINE_COMMENT_STUB,
+    OPERATOR_ANSWER_MARKER,
     QUESTION_LABEL,
     QUESTION_WRITE_MAX_CHARS,
     RESOLVED_QUESTION_LABEL,
@@ -37,11 +39,14 @@ from sova.utils.review_markers import (
     SOVA_ADDRESSED_MARKER_RE,
     SOVA_VERDICT_MARKER_RE,
     UNPUSHED_FIX_REASON,
+    accepted_rows,
     format_address_summary,
     is_pre_push_summary,
     parse_cycle_id,
     parse_declined_closed,
     parse_handled_refs,
+    parse_operator_answer,
+    parse_operator_decisions,
     parse_verdict_marker,
 )
 from sova.utils.shell import run
@@ -223,6 +228,8 @@ class ReviewFinding:
     ``reply`` is a thread's latest comment when its own reviewer wrote it as a follow-up (why it was reopened).
     ``followup_digest`` is a digest of a thread's last comment when anyone but SOVA wrote it after the opening
     one (:func:`followup_fingerprint`): only the digest, so another participant's text never rides into a prompt.
+    ``operator_answer`` is what the operator decided when an address cycle left this finding for them, read only from
+    what SOVA's own login wrote (:func:`_operator_answer`).
     """
 
     ref: str
@@ -246,6 +253,7 @@ class ReviewFinding:
     author_association: str = ""
     reply: str = ""
     followup_digest: str = ""
+    operator_answer: str = ""
 
     def to_dict(self) -> dict:
         data = asdict(self)
@@ -351,6 +359,11 @@ def _is_sova_reply(thread: dict, sova_login: str, *markers: str) -> bool:
     return bool(sova_login) and author == _bare_login(sova_login)
 
 
+def is_sova_comment(thread: dict, sova_login: str) -> bool:
+    """True when the thread's last comment is one SOVA wrote for itself or for the operator, by its own login."""
+    return _is_sova_reply(thread, sova_login, *_ANY_SOVA_REPLY, OPERATOR_ANSWER_MARKER)
+
+
 def _latest_sova_reply_kind(thread: dict, sova_login: str) -> str:
     """The marker of SOVA's latest reply among the comments the thread query read, or "" when it read none.
 
@@ -369,6 +382,37 @@ def _latest_sova_reply_kind(thread: dict, sova_login: str) -> str:
         if kind:
             return kind
     return ""
+
+
+def _operator_answer(thread: dict, sova_login: str) -> str | None:
+    """The operator's answer when it is the latest thing SOVA's login wrote on the thread, "" when something else is.
+
+    A reviewer's comment after it does not take it back; a later question, decline or fix reply of SOVA's does. None
+    when none of the comments the thread query read is SOVA's, so the thread does not tell.
+    """
+    login = _bare_login(sova_login)
+    for node in reversed((thread.get("lastComment") or {}).get("nodes") or []):
+        body = str((node or {}).get("body") or "")
+        if not login or _bare_login(((node or {}).get("author") or {}).get("login")) != login:
+            continue
+        if any(marker in body for marker in (*_ANY_SOVA_REPLY, OPERATOR_ANSWER_MARKER)):
+            return parse_operator_answer(body)
+    return None
+
+
+def newest_sova_summary(reviews: Iterable[dict], sova_login: str) -> dict:
+    """The address summary SOVA's own login posted last (a REST review), or {} for none."""
+    ours = [r for r in reviews if _is_sova_summary(r, sova_login) and r.get("state") != "DISMISSED"]
+    return max(ours, key=lambda r: str(r.get("submitted_at") or ""), default={})
+
+
+def attach_operator_decisions(snapshot: ReviewSnapshot) -> None:
+    """Set each finding's ``operator_answer``: from its thread, else from the row of SOVA's newest address summary."""
+    login = snapshot.sova_login
+    decisions = parse_operator_decisions(str(newest_sova_summary(snapshot.reviews, login).get("body") or ""))
+    for finding in snapshot.findings:
+        on_thread = _operator_answer(snapshot.threads.get(finding.thread_id) or {}, login)
+        finding.operator_answer = on_thread if on_thread is not None else decisions.get(finding.ref, "")
 
 
 def thread_already_replied(
@@ -487,7 +531,7 @@ def _reopened(thread: dict, sova_login: str) -> bool:
     thread's own reviewer reopens it, and only with a reply that is itself a claim (:func:`_reviewer_reply`). A
     reviewer who resolved the thread themselves, or a SOVA reply (of either kind) as the last word, leaves it closed.
     """
-    if not thread.get("isResolved") or _is_sova_reply(thread, sova_login, *_ANY_SOVA_REPLY):
+    if not thread.get("isResolved") or is_sova_comment(thread, sova_login):
         return False
     first = next(iter((thread.get("comments") or {}).get("nodes") or []), None) or {}
     reviewer = _bare_login((first.get("author") or {}).get("login"))
@@ -526,7 +570,7 @@ def _thread_finding(thread: dict, sova_login: str) -> ReviewFinding:
         provider_id=provider.group(1) if provider else "",
         reopened=_reopened(thread, sova_login),
         author_association=str(first.get("authorAssociation") or ""),
-        reply="" if _is_sova_reply(thread, sova_login, *_ANY_SOVA_REPLY) else _reviewer_reply(thread),
+        reply="" if is_sova_comment(thread, sova_login) else _reviewer_reply(thread),
         followup_digest=_last_word_digest(thread, sova_login),
     )
 
@@ -536,7 +580,8 @@ def _last_word_digest(thread: dict, sova_login: str) -> str:
 
     A thread lists only its first and last comment, so a reviewer's pushback followed by anyone else's comment,
     or a pushback from another participant, is visible only as a new last comment: any such comment changes the
-    digest (its id is part of it), an acknowledgement included, since it can hide an objection posted before it.
+    digest (its id is part of it), an acknowledgement included, since it can hide an objection posted before it. The
+    operator's answer is one too, though SOVA's login posts it: the finding it decides must be assessed again.
     """
     if _is_sova_reply(thread, sova_login, *_ANY_SOVA_REPLY):
         return ""
@@ -1561,6 +1606,11 @@ def _question(text: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", "\n".join(lines))
 
 
+def inert_text(text: str) -> str:
+    """:func:`_question` for a caller outside this module: a person's text, its line breaks kept, for a public write."""
+    return _question(text)
+
+
 def format_thread_reply(head_sha: str, *, status: str = "fixed", text: str = "") -> str:
     """The public reply for a verified or declined thread, or the question a needs-input decision asks on one.
 
@@ -1795,6 +1845,7 @@ async def post_address_summary(
         declined_closed=declined_closed,
         pass_lines=round_ctx.pass_lines,
         pre_push=round_ctx.pre_push,
+        answer_kept=round_ctx.answer_kept,
     )
     try:
         posted = await adapter.post_pr_review(pr_number, body=body, event="COMMENT", comments=[])
@@ -2462,6 +2513,8 @@ class RoundContext:
     pass_lines: int | None = None
     # The run and the reviewed commit of the review made before the PR existed, for its summary alone.
     pre_push: tuple[int, str] | None = None
+    # A finding was declined as the operator's answer asked (``ANSWER_KEPT_MARKER``).
+    answer_kept: bool = False
 
 
 @dataclass
@@ -2993,6 +3046,9 @@ async def apply_dispositions(
     if outcome.remaining or outcome.failed:
         # A round with work left states no size, so it never reads as a final fix pass that needs no re-review.
         round_ctx = replace(round_ctx, pass_lines=None)
+    answered = {f.ref for f in snapshot.findings if f.operator_answer}
+    if any(h["ref"] in answered and h["status"] == "declined" for h in outcome.handled):
+        round_ctx = replace(round_ctx, answer_kept=True)
     outcome.summary = await _publish_summary(
         adapter,
         repo,
@@ -3094,10 +3150,17 @@ async def _publish_summary(
     # summary re-anchored to another head, an earlier verification carries forward only for a claim the fresh read
     # still retires (verified at an earlier commit): anything else must be verified again by this call.
     kept = parse_handled_refs(bodies[position]) - unverified - set(round_ctx.pending)
+    # A finding the operator accepted is closed, so this call has no row for it: its own row is written again.
+    listed = {f.ref for f in snapshot.findings}
+    accepted = [r for r in accepted_rows(bodies[position]) if not any(ref in listed for ref, _ in r["accepted"])]
     if not _summary_matches(bodies[position], head_sha):
         kept &= {f.ref for f in snapshot.retired}
+    # A retried write no longer sees the answered thread it resolved, so the head's own marker is carried.
+    answer_kept = round_ctx.answer_kept or (
+        _summary_matches(bodies[position], head_sha) and ANSWER_KEPT_MARKER in bodies[position]
+    )
     body = format_address_summary(
-        rows,
+        [*rows, *accepted],
         head_sha=head_sha,
         round_no=position + 1,
         pushed=pushed,
@@ -3107,6 +3170,7 @@ async def _publish_summary(
         cycle_id=round_ctx.cycle_id or parse_cycle_id(bodies[position]),
         declined_closed=declined_closed,
         pass_lines=round_ctx.pass_lines,
+        answer_kept=answer_kept,
     )
     return await _update_summary(repo, pr_number, target["id"], body, github_user)
 
