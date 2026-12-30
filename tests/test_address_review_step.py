@@ -24,7 +24,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from sova.adapters.base import TaskState
-from sova.adapters.review_threads import ReviewFinding, handoff_ref
+from sova.adapters.review_threads import ReviewFinding, ReviewSnapshot, handoff_ref
 from sova.config.models import RolesConfig, SecurityConfig
 from sova.core.context import ExecutionContext
 from sova.core.steps import address_review
@@ -40,6 +40,7 @@ from sova.core.steps.address_review import (
     _format_findings_prompt,
     _github_finding,
     _GuardScreen,
+    _select_snapshot_findings,
     _split_on_fix_marker,
     _withheld_findings,
     parse_decisions,
@@ -857,3 +858,36 @@ class TestFindingsPromptQuotesReviewText:
         assert blocks[0][0] != blocks[1][0]
         # The new header is SOVA-authored text that dispatch_prompt() guards fail-closed.
         assert scan_prompt(prompt).risk_score < 0.5
+
+
+class TestTheOperatorsAnswer:
+    """The person's answer reaches the fix agent beside its finding, as the decision for it (#1718)."""
+
+    @staticmethod
+    def _claim(ref: str, answer: str = "", duplicate_of: str = "") -> ReviewFinding:
+        return ReviewFinding(
+            ref=ref, kind="summary", author="me", author_is_bot=False, body=f"Claim {ref}", operator_answer=answer,
+            duplicate_of=duplicate_of,
+        )  # fmt: skip
+
+    def _prompt(self, *found: ReviewFinding) -> str:
+        snapshot = ReviewSnapshot(findings=list(found), threads={}, reviews=[], sova_login="me")
+        rows, _ = _select_snapshot_findings(snapshot, "me")
+        return _format_findings_prompt(rows, decisions_nonce=_NONCE)
+
+    def test_it_follows_its_own_finding_and_the_prompt_says_it_decides(self) -> None:
+        prompt = self._prompt(self._claim("review:1"), self._claim("review:2"), self._claim("review:3", "Keep 16%."))
+        answered = prompt.index("Claim review:3")
+
+        assert prompt.count("<operator_answer ") == 1
+        assert answered < prompt.index("Keep 16%.")
+        assert "It is the decision for that one finding" in prompt
+
+    def test_an_answer_to_a_copy_of_the_claim_counts(self) -> None:
+        prompt = self._prompt(self._claim("review:1"), self._claim("review:2", "Keep 16%.", duplicate_of="review:1"))
+        assert "Keep 16%." in prompt
+
+    def test_without_an_answer_the_prompt_does_not_mention_one(self) -> None:
+        prompt = self._prompt(self._claim("review:1"))
+        assert "<operator_answer" not in prompt
+        assert "It is the decision for that one finding" not in prompt

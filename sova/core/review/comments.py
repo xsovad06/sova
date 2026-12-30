@@ -45,6 +45,7 @@ from sova.utils.markdown import strip_code_fences as _strip_code_fences
 from sova.utils.prompt_quoting import quote_untrusted as _quote_untrusted
 from sova.utils.review_markers import (
     INCOMPLETE_REVIEW_CATEGORY,
+    OPERATOR_DECLINED_LEAD,
     REVIEW_UNAVAILABLE_PARTIAL,
     REVIEW_UNAVAILABLE_PREFIX,
 )
@@ -261,24 +262,41 @@ def _format_addressed_finding(item: dict) -> str:
     return f"- [{severity}]{tool_tag} `{file_path}`: {msg}"
 
 
+_OPERATOR_DECLINED_RULE = (
+    f'An outcome that opens with "{OPERATOR_DECLINED_LEAD}" is the decision of the person who owns the PR: never '
+    "report that finding again, an unmet acceptance criterion included."
+)
+
+
+def _operator_declined(finding: dict) -> bool:
+    """True for a declined finding whose summary row says a person accepted the code as it is, not an agent."""
+    return str(finding.get("reason") or "").startswith(OPERATOR_DECLINED_LEAD)
+
+
 def _format_declined_findings(findings: list[dict]) -> str:
     """The findings earlier address cycles declined, with SOVA's reason, as a prompt section ("" for none).
 
     Each entry comes from ``ReviewerRole._load_settled_or_waiting_findings()``. Its text is a reviewer's finding and an
     agent's reason, so it is quoted as untrusted. ``closes_issue`` decides the acceptance-criteria rule: a PR that
-    closes its issue still gets an unmet criterion reported, since merging would close the issue with it unmet.
+    closes its issue still gets an unmet criterion reported, since merging would close the issue with it unmet. The
+    operator's own decline (:func:`_operator_declined`) stands for a criterion too.
     """
     if not findings:
         return ""
     items = "\n".join(f"- {f.get('description') or ''}\n  Outcome: {f.get('reason') or ''}" for f in findings)
     nonce, quoted = _quote_untrusted("declined_findings", items)
-    if any(f.get("closes_issue") for f in findings):
+    by_agent = [f for f in findings if not _operator_declined(f)]
+    if not by_agent:
+        criteria = _OPERATOR_DECLINED_RULE
+    elif any(f.get("closes_issue") for f in by_agent):
         criteria = (
             "This PR closes its issue, so an unmet acceptance criterion is still reported even if it was declined: "
             "merging would close the issue with it unmet."
         )
     else:
         criteria = "This PR does not close its issue, so a declined acceptance criterion is not reported again."
+    if by_agent and len(by_agent) < len(findings):
+        criteria += f" {_OPERATOR_DECLINED_RULE}"
     return (
         "## Declined in Earlier Rounds\n"
         "An earlier address cycle on this PR declined these findings and gave its reason; the person who merges the "

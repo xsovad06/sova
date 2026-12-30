@@ -110,6 +110,26 @@ _UNVERIFIED_CLAIM_PROMPT = (
 )
 
 
+# Shown above the findings when the operator answered one an earlier cycle left for them.
+_OPERATOR_ANSWER_PROMPT = (
+    'A finding followed by "Decision of the person who owns this PR" was left for that person by an earlier cycle, and',
+    "the quoted text under it is their answer. It is the decision for that one finding: carry it out in the code and",
+    "mark the finding fixed, or decline it with their reason when they keep the code as it is. Do not ask again, and",
+    "use needs_input only when the answer leaves open something you cannot settle from the code.",
+    "",
+)
+
+
+def _operator_answer_lines(finding: dict, *, loc: str, screen: _GuardScreen) -> list[str]:
+    """The operator's answer to ``finding`` as prompt lines, [] when they gave none."""
+    answer = finding.get("operator_answer")
+    if not answer:
+        return []
+    text = trim_payload(str(answer), _FINDING_TEXT_LIMIT, label="operator_answer", keep="head")
+    text = _fence_if_high_risk(text, source="operator_answer", loc=loc, screen=screen)
+    return ["   Decision of the person who owns this PR:", quote_untrusted("operator_answer", text)[1]]
+
+
 def _decisions_nonce() -> str:
     """A fresh random id for this cycle's decisions block."""
     return secrets.token_hex(8)
@@ -628,6 +648,8 @@ def _format_findings_prompt(
         )
         if any(f.get("untrusted") for f in findings):
             lines.extend(_UNVERIFIED_CLAIM_PROMPT)
+        if any(f.get("operator_answer") for f in findings):
+            lines.extend(_OPERATOR_ANSWER_PROMPT)
         for i, f in enumerate(findings, 1):
             loc = _finding_location(f)
             location_withheld = screen.hit(loc) is not None
@@ -655,6 +677,7 @@ def _format_findings_prompt(
             # SOVA-authored scaffolding text).
             if location_withheld:
                 lines.append(quote_untrusted("review_finding", _WITHHELD_LOCATION_TEXT)[1])
+                lines.extend(_operator_answer_lines(f, loc=loc, screen=screen))
                 lines.append("")
                 continue
             source = f.get("source") or "review_finding"
@@ -669,6 +692,7 @@ def _format_findings_prompt(
                 suggestion = _fence_if_high_risk(suggestion, source=source, loc=loc, screen=screen)
                 lines.append("   Fix:")
                 lines.append(quote_untrusted("review_finding", suggestion)[1])
+            lines.extend(_operator_answer_lines(f, loc=loc, screen=screen))
             lines.append("")
         lines.extend(
             [
@@ -1173,6 +1197,9 @@ def _claim_row(
         row.pop("comment_id", None)
         if canonical.github_id is not None:
             row["comment_id"] = canonical.github_id
+    answer = next((f.operator_answer for f in (canonical, *group) if f.operator_answer), "")
+    if answer:
+        row["operator_answer"] = answer
     others = [f.ref for f in group if f.ref != canonical.ref]
     if others:
         row["duplicate_refs"] = others

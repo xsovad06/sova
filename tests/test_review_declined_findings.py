@@ -18,7 +18,7 @@ import pytest
 from sova.adapters.base import Task, TaskState
 from sova.config.models import ProjectConfig
 from sova.core.context import ExecutionContext
-from sova.core.review.comments import _format_addressed_findings
+from sova.core.review.comments import _format_addressed_findings, _format_declined_findings
 from sova.llm.models import LLMResult
 from sova.roles.reviewer import ReviewerRole
 from sova.utils.review_markers import format_address_summary, parse_summary_rows
@@ -216,3 +216,23 @@ class TestReviewerLoadsDeclines:
 
         prompts = [str(call.args[0] if call.args else call.kwargs.get("prompt", "")) for call in llm.await_args_list]
         assert any("## Declined in Earlier Rounds" in p and _REASON in p for p in prompts), prompts
+
+
+class TestTheOperatorsOwnDecline:
+    """A criterion the operator accepted as unmet is not reported again, whatever the PR closes (#1718)."""
+
+    _MINE = {"description": "x", "reason": "Declined by the operator: 16% is enough", "closes_issue": True}
+    _AGENTS = {"description": "y", "reason": "Declined: not needed", "closes_issue": True}
+
+    @pytest.mark.parametrize(
+        ("findings", "reports_criteria", "names_operator"),
+        [([_MINE], False, True), ([_AGENTS], True, False), ([_MINE, _AGENTS], True, True)],
+        ids=["operator", "agent", "both"],
+    )
+    def test_the_criteria_rule_leaves_out_what_the_operator_accepted(
+        self, findings: list[dict], reports_criteria: bool, names_operator: bool
+    ) -> None:
+        section = _format_declined_findings(findings)
+
+        assert ("still reported even if it was declined" in section) is reports_criteria
+        assert ('opens with "Declined by the operator"' in section) is names_operator

@@ -54,10 +54,10 @@ CodeRabbit does NOT auto-review this repository. Auto-review unlocks at 10+ GitH
 
 ## Issue State Management
 
-SOVA agents own issue state on the tracker. When working on an issue:
+SOVA agents own issue state on the tracker:
 - **Starting**: assign yourself, move to "In Progress" on the project board
-- **PR created**: move to "In Review"
+- **PR created**: `sova linked-issues <PR> --mark-in-review` (a label: the board has no such column)
 - **Completed**: move to "Done", close the issue
 - **Blocked**: post a comment explaining the blocker, do NOT close
-- **Add a newly created issue to the board**: `gh project item-add 2 --owner xsovad06 --url <issue-url>`; on a `project` or `read:org` scope error, apply the fix in the token doc rather than leaving the issue off the board (full entry: docs/github-token-setup.md, "Project Board Scopes").
+- **Add a newly created issue to the board**: `gh project item-add 2 --owner xsovad06 --url <issue-url>`; on a `project` or `read:org` scope error, apply the fix in the token doc (full entry: docs/github-token-setup.md, "Project Board Scopes").
 
