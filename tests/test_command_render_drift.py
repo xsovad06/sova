@@ -18,6 +18,7 @@ artifact, and CI must not silently rewrite it.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -103,6 +104,24 @@ class TestNoUnrenderedPlaceholders:
             f"commands/ uses placeholders with no pinned value: {sorted(missing)}. "
             "Add them to SELF_VARIABLES in sova/commands/self_render.py."
         )
+
+
+def test_no_command_or_skill_has_a_positional_parameter() -> None:
+    """Claude Code replaces `$0`, `$1`, ... with the caller's words, in shell functions and awk programs too."""
+    sources = [
+        *_CANONICAL_DIR.glob("*.md"),
+        *_CANONICAL_DIR.parent.glob("skills/*/SKILL.md"),
+        *_RENDERED_DIR.glob("*.md"),
+        *_ROOT.glob(".claude/skills/*/SKILL.md"),
+        *_ROOT.glob("plugins/sova/commands/*.md"),
+    ]
+    hits = [
+        f"{path.relative_to(_ROOT)}:{number}: {line.strip()}"
+        for path in sorted(sources)
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1)
+        if re.search(r"\$\d+(?!\.\d)\b", line)  # a price such as $0.01 is left alone
+    ]
+    assert not hits, "Use a named variable in shell, and $(2) or $NF in awk:\n" + "\n".join(hits)
 
 
 class TestRenderedTreeShape:
