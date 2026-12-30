@@ -16,18 +16,29 @@ import os
 from collections.abc import Iterator
 from itertools import chain, repeat
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from structlog.testing import capture_logs
 
 from sova.db.models import TaskRun
 from sova.db.session import get_session
-from sova.ipc.handoff import DashboardHandoff, handoff_filename, write_handoff_file
-from sova.runs.pool import ProjectAgents
+from sova.db.session import get_session as real_get_session
+from sova.ipc.handoff import DashboardHandoff, HandoffAction, handoff_filename, write_handoff_file
+from sova.runs import lifecycle as agent_lifecycle
+from sova.runs import pool as agent_pool
+from sova.runs.handoff import (
+    _check_address_review_circuit_breaker,
+    _persist_completing_agent_handoff,
+    _process_auto_handoff,
+    _restore_refused_follow_up,
+    _slug_for_project,
+)
+from sova.runs.pool import AgentState, ProjectAgents
+from sova.runs.restart_hold import RESTART_REQUIRED_CODE
 from sova.runs.validation import check_memory_pressure
 from sova.utils.memory import KernelPressure
-from sova.work.verdict import _NO_REVIEW, UNRESOLVED_KEY
+from sova.work.verdict import _NO_REVIEW, TRUNCATED_KEY, UNRESOLVED_KEY
 
 # agent_handoff.py imports `get_session` and `load_config` at module scope, so a test
 # patches them in its namespace ("sova.runs.handoff.get_session"),
@@ -113,11 +124,6 @@ def _assert_untouched(project_dir: Path, handoff: DashboardHandoff, filed_under_
 class TestAutoHandoffIssueMismatch:
     async def test_skips_when_handoff_issue_mismatches(self, tmp_path: Path) -> None:
         """Auto-handoff should not execute if handoff is for a different issue."""
-        from unittest.mock import AsyncMock
-
-        from sova.ipc.handoff import HandoffAction
-        from sova.runs.handoff import _process_auto_handoff
-
         agent = type(
             "AgentState",
             (),
@@ -145,12 +151,6 @@ class TestAutoHandoffIssueMismatch:
     async def test_persists_handoff_details_to_completing_run(self, tmp_path: Path) -> None:
         """_process_auto_handoff must persist reviewer handoff details to TaskRun.handoff_json
         before clearing the file, so every other consumer of it finds the real verdict later."""
-        from unittest.mock import AsyncMock, MagicMock
-
-        from sova.db.session import get_session as real_get_session
-        from sova.ipc.handoff import HandoffAction
-        from sova.runs.handoff import _process_auto_handoff
-
         findings = [{"file": "a.py", "line": 1, "severity": 9, "category": "bug", "description": "X", "suggestion": ""}]
 
         async with await get_session() as session:
@@ -221,11 +221,6 @@ class TestAutoHandoffCircuitBreaker:
     )
     async def test_blocks_after_max_cycles(self, tmp_path: Path, verdict: dict, headline: str) -> None:
         """Circuit breaker should block auto address-review after max cycles, or on an unknown count."""
-        from unittest.mock import AsyncMock, MagicMock
-
-        from sova.ipc.handoff import HandoffAction
-        from sova.runs.handoff import _process_auto_handoff
-
         agent = type(
             "AgentState",
             (),
@@ -289,11 +284,6 @@ class TestAutoHandoffCircuitBreaker:
 
     async def test_allows_under_limit(self, tmp_path: Path) -> None:
         """Circuit breaker should allow address-review when under the limit."""
-        from unittest.mock import AsyncMock, MagicMock
-
-        from sova.ipc.handoff import HandoffAction
-        from sova.runs.handoff import _process_auto_handoff
-
         agent = type(
             "AgentState",
             (),
@@ -339,11 +329,6 @@ class TestAutoHandoffCircuitBreaker:
 
     async def test_blocks_when_cycle_count_is_unverifiable(self, tmp_path: Path) -> None:
         """An unreadable review history means an unknown count, never zero cycles."""
-        from unittest.mock import AsyncMock, MagicMock
-
-        from sova.runs.handoff import _check_address_review_circuit_breaker
-        from sova.work.verdict import UNRESOLVED_KEY
-
         mock_cfg = MagicMock()
         mock_cfg.pipeline.max_address_review_cycles = 3
         with (
@@ -361,11 +346,6 @@ class TestAutoHandoffCircuitBreaker:
 
     async def test_truncated_history_reads_as_exhausted_not_an_outage(self, tmp_path: Path) -> None:
         """A history past the window never clears on a retry, so the reason must not blame GitHub."""
-        from unittest.mock import AsyncMock, MagicMock
-
-        from sova.runs.handoff import _check_address_review_circuit_breaker
-        from sova.work.verdict import TRUNCATED_KEY, UNRESOLVED_KEY
-
         mock_cfg = MagicMock()
         mock_cfg.pipeline.max_address_review_cycles = 3
         with (
@@ -387,13 +367,6 @@ class TestAutoHandoffCircuitBreaker:
 class TestAutoHandoff:
     async def test_auto_handoff_claude_command(self, tmp_path: Path) -> None:
         """_process_auto_handoff should run claude-command actions with auto_execute."""
-        from unittest.mock import AsyncMock, MagicMock
-
-        from sova.ipc.handoff import HandoffAction
-        from sova.runs import lifecycle as agent_lifecycle
-        from sova.runs.handoff import _process_auto_handoff
-        from sova.runs.pool import AgentState
-
         agent = AgentState(
             run_id=1,
             issue="42",
@@ -433,12 +406,6 @@ class TestAutoHandoff:
 
     async def test_auto_handoff_unknown_command_is_refused(self, project_agents, fake_runtime) -> None:
         """The real start_command() refuses a command outside the catalog, and the refusal is logged as one."""
-        from unittest.mock import MagicMock
-
-        from sova.ipc.handoff import HandoffAction
-        from sova.runs.handoff import _process_auto_handoff
-        from sova.runs.pool import AgentState
-
         project_dir = project_agents.project_dir
         agent = AgentState(run_id=1, issue="42", role="reviewer", process=MagicMock(), project_dir=project_dir)
         handoff = DashboardHandoff(
@@ -473,13 +440,6 @@ class TestAutoHandoff:
     async def test_auto_handoff_invalid_pr_number_falls_back_to_none(self, tmp_path: Path) -> None:
         """When args['pr'] is non-numeric, int() raises ValueError.
         _process_auto_handoff must catch it, log a warning, and continue with pr_num=None."""
-        from unittest.mock import AsyncMock, MagicMock
-
-        from sova.ipc.handoff import HandoffAction
-        from sova.runs import lifecycle as agent_lifecycle
-        from sova.runs.handoff import _process_auto_handoff
-        from sova.runs.pool import AgentState
-
         agent = AgentState(run_id=5, issue="55", role="developer", process=MagicMock(), project_dir=tmp_path)
 
         handoff = DashboardHandoff(
@@ -521,13 +481,6 @@ class TestAutoHandoff:
         the developer wrote a "please review" handoff after the reviewer finished),
         _process_auto_handoff must not spawn a duplicate reviewer: it should clear
         the stale handoff and return instead. Regression coverage for PR #514."""
-        from unittest.mock import AsyncMock, MagicMock
-
-        from sova.ipc.handoff import HandoffAction
-        from sova.runs import lifecycle as agent_lifecycle
-        from sova.runs.handoff import _process_auto_handoff
-        from sova.runs.pool import AgentState
-
         agent = AgentState(run_id=9, issue="90", role="developer", process=MagicMock(), project_dir=tmp_path)
 
         handoff = DashboardHandoff(
@@ -569,13 +522,6 @@ class TestAutoHandoff:
         point resolve_sova_verdict() reports "addressed" (a review exists, but an
         address cycle completed after it), which the stale-review guard must read as
         "re-review the new head", not as a duplicate review to suppress."""
-        from unittest.mock import AsyncMock, MagicMock
-
-        from sova.ipc.handoff import HandoffAction
-        from sova.runs import lifecycle as agent_lifecycle
-        from sova.runs.handoff import _process_auto_handoff
-        from sova.runs.pool import AgentState
-
         agent = AgentState(run_id=9, issue="90", role="developer", process=MagicMock(), project_dir=tmp_path)
 
         handoff = DashboardHandoff(
@@ -637,11 +583,6 @@ class TestAutoHandoffMemoryGate:
     async def test_memory_block_stops_auto_handoff(
         self, tmp_path: Path, source: str, answer: object, refusal: str
     ) -> None:
-        from unittest.mock import AsyncMock
-
-        from sova.ipc.handoff import HandoffAction
-        from sova.runs.handoff import _process_auto_handoff
-
         agent = type(
             "AgentState",
             (),
@@ -701,11 +642,6 @@ class TestAutoHandoffMemoryGate:
 class TestAutoHandoffRestartHold:
     async def test_restart_hold_keeps_the_follow_up_as_a_manual_action(self, tmp_path: Path) -> None:
         """A held automatic follow-up is left for a person to start, not cleared and lost (issue #1675)."""
-        from unittest.mock import AsyncMock
-
-        from sova.ipc.handoff import HandoffAction
-        from sova.runs.handoff import _process_auto_handoff
-
         agent = type("AgentState", (), {"run_id": 1, "issue": "42", "project_dir": tmp_path, "pr_number": None})()
         handoff = DashboardHandoff(
             source="developer",
@@ -746,8 +682,6 @@ class TestAutoHandoffRestartHold:
 
     @staticmethod
     def _review_handoff(tmp_path: Path) -> DashboardHandoff:
-        from sova.ipc.handoff import HandoffAction
-
         handoff = DashboardHandoff(
             source="developer",
             status="awaiting_action",
@@ -769,10 +703,6 @@ class TestAutoHandoffRestartHold:
 
     async def test_a_failed_manual_copy_write_keeps_the_pending_follow_up(self, tmp_path: Path) -> None:
         """The held follow-up is replaced only once its manual copy is written: a full disk loses nothing."""
-        from unittest.mock import AsyncMock
-
-        from sova.runs.handoff import _process_auto_handoff
-
         agent = type("AgentState", (), {"run_id": 1, "issue": "42", "project_dir": tmp_path, "pr_number": None})()
         handoff = self._review_handoff(tmp_path)
         mock_start = AsyncMock()
@@ -792,8 +722,6 @@ class TestAutoHandoffRestartHold:
         self, project_agents: ProjectAgents
     ) -> None:
         """The real start refuses on the kernel level its caller did not see yet, and the action stays available."""
-        from sova.runs.handoff import _process_auto_handoff
-
         project_dir = project_agents.project_dir
         agent = type("AgentState", (), {"run_id": 1, "issue": "42", "project_dir": project_dir, "pr_number": None})()
         handoff = self._review_handoff(project_dir)
@@ -815,8 +743,6 @@ class TestAutoHandoffRestartHold:
 
     def test_a_handoff_written_after_the_check_is_not_overwritten(self, tmp_path: Path) -> None:
         """The check and the write are one step: a handoff landing after the newer-handoff check still wins."""
-        from sova.runs.handoff import _restore_refused_follow_up
-
         agent = type("AgentState", (), {"run_id": 1, "issue": "42", "project_dir": tmp_path, "pr_number": None})()
         handoff = self._review_handoff(tmp_path)
         newer_handoff = DashboardHandoff(source="reviewer", status="awaiting_action", issue="42", summary="newer")
@@ -832,12 +758,6 @@ class TestAutoHandoffRestartHold:
 
     async def test_an_issue_less_handoff_of_an_issue_run_is_restored_to_the_issue_file(self, tmp_path: Path) -> None:
         """A handoff naming no issue, read from the run's issue file, comes back to that file, not handoff.json."""
-        from unittest.mock import AsyncMock
-
-        from sova.ipc.handoff import HandoffAction
-        from sova.runs.handoff import _process_auto_handoff
-        from sova.runs.restart_hold import RESTART_REQUIRED_CODE
-
         agent = type("AgentState", (), {"run_id": 1, "issue": "42", "project_dir": tmp_path, "pr_number": None})()
         handoff = DashboardHandoff(
             source="developer",
@@ -875,8 +795,6 @@ class TestAutoHandoffRestartHold:
 
 class TestPersistCompletingAgentHandoff:
     async def test_missing_run_does_not_raise(self, tmp_path: Path) -> None:
-        from sova.runs.handoff import _persist_completing_agent_handoff
-
         handoff = DashboardHandoff(
             source="reviewer", status="awaiting_action", issue="93", summary="x", details={"a": 1}
         )
@@ -887,8 +805,6 @@ class TestPersistCompletingAgentHandoff:
         assert [e["event"] for e in logs] == []
 
     async def test_exception_is_swallowed(self, monkeypatch, tmp_path: Path) -> None:
-        from sova.runs.handoff import _persist_completing_agent_handoff
-
         async def _boom(**kwargs):
             raise RuntimeError("db unavailable")
 
@@ -921,10 +837,6 @@ class TestFollowUpSlug:
     def test_resolution(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pools: dict, registered: dict, expected: str | None
     ) -> None:
-        from sova.runs import pool as agent_pool
-        from sova.runs.handoff import _slug_for_project
-        from sova.runs.pool import ProjectAgents
-
         (tmp_path / "proj").mkdir()
         monkeypatch.setattr(
             agent_pool, "_projects", {s: ProjectAgents(project_dir=tmp_path / d) for s, d in pools.items()}
@@ -937,10 +849,6 @@ class TestFollowUpSlug:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """On a hub, ``__default__`` and the primary project's slug share a directory: the run's own pool is used."""
-        from sova.runs import pool as agent_pool
-        from sova.runs.handoff import _slug_for_project
-        from sova.runs.pool import ProjectAgents
-
         first, owner = ProjectAgents(project_dir=tmp_path), ProjectAgents(project_dir=tmp_path)
         monkeypatch.setattr(agent_pool, "_projects", {"__default__": first, "sova": owner})
 
@@ -950,28 +858,17 @@ class TestFollowUpSlug:
     def test_a_pool_no_longer_listed_falls_back_to_the_directory(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from sova.runs import pool as agent_pool
-        from sova.runs.handoff import _slug_for_project
-        from sova.runs.pool import ProjectAgents
-
         monkeypatch.setattr(agent_pool, "_projects", {"sova": ProjectAgents(project_dir=tmp_path)})
 
         assert _slug_for_project(tmp_path, ProjectAgents(project_dir=tmp_path)) == "sova"
 
     def test_no_project_dir_is_none(self) -> None:
-        from sova.runs.handoff import _slug_for_project
-
         assert _slug_for_project(None) is None
 
 
 class TestIssueLessAutoHandoff:
     async def test_a_pr_only_run_ignores_a_newer_issue_handoff(self, tmp_path: Path) -> None:
         """A newer issue-scoped handoff is neither run nor cleared by a PR-only run; its own older one still runs."""
-        from unittest.mock import AsyncMock
-
-        from sova.ipc.handoff import HandoffAction
-        from sova.runs.handoff import _process_auto_handoff
-
         agent = type("AgentState", (), {"run_id": None, "issue": "", "pr_number": 7, "project_dir": tmp_path})()
         pr_only = DashboardHandoff(
             source="reviewer",
@@ -1003,11 +900,6 @@ class TestIssueLessAutoHandoff:
 
     async def test_a_pr_only_run_ignores_another_prs_handoff(self, tmp_path: Path) -> None:
         """Every PR-only handoff shares handoff.json: PR 7's run must not run or clear the one PR 9's run wrote."""
-        from unittest.mock import AsyncMock
-
-        from sova.ipc.handoff import HandoffAction
-        from sova.runs.handoff import _process_auto_handoff
-
         agent = type("AgentState", (), {"run_id": None, "issue": "", "pr_number": 7, "project_dir": tmp_path})()
         other_pr = DashboardHandoff(
             source="reviewer",
@@ -1026,8 +918,6 @@ class TestIssueLessAutoHandoff:
 
 
 def _auto_review_handoff(issue: str = "42") -> DashboardHandoff:
-    from sova.ipc.handoff import HandoffAction
-
     return DashboardHandoff(
         source="developer",
         status="awaiting_action",
@@ -1051,10 +941,6 @@ class TestAutoHandoffClearsBeforeStart:
 
     async def test_the_trigger_is_gone_when_the_follow_up_starts(self, tmp_path: Path) -> None:
         """The follow-up must not read the trigger, and the dashboard must not offer it as a button meanwhile."""
-        from unittest.mock import AsyncMock
-
-        from sova.runs.handoff import _process_auto_handoff
-
         write_handoff_file(tmp_path, _auto_review_handoff())
         agent = type("AgentState", (), {"run_id": None, "issue": "42", "pr_number": None, "project_dir": tmp_path})()
         seen: list[bool] = []
@@ -1070,11 +956,6 @@ class TestAutoHandoffClearsBeforeStart:
 
     async def test_an_empty_command_still_clears_the_handoff(self, tmp_path: Path) -> None:
         """A claude-command action naming no command starts nothing, and its handoff is cleared as before."""
-        from unittest.mock import AsyncMock
-
-        from sova.ipc.handoff import HandoffAction
-        from sova.runs.handoff import _process_auto_handoff
-
         handoff = DashboardHandoff(
             source="developer",
             status="awaiting_action",

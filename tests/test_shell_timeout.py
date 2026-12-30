@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from sova.utils.shell import _signal_group, run, run_sync, write_stdin_and_close
 from tests.conftest import skip_in_agent_sandbox
 
 
@@ -35,8 +36,6 @@ class TestShellKillTimeout:
 
         The kill bounds are patched down from seconds: the bounds are what is under test, not their length.
         """
-        from sova.utils.shell import run
-
         mock_proc = _mock_proc(communicate=TimeoutError)
 
         async def hanging_wait() -> None:
@@ -60,8 +59,6 @@ class TestShellKillTimeout:
         assert [c.args for c in mock_killpg.call_args_list] == [(12345, signal.SIGTERM), (12345, signal.SIGKILL)]
 
     async def test_run_starts_child_in_its_own_session(self) -> None:
-        from sova.utils.shell import run
-
         mock_proc = _mock_proc(returncode=0)
         mock_proc.communicate = AsyncMock(return_value=(b"", b""))
 
@@ -72,8 +69,6 @@ class TestShellKillTimeout:
 
     async def test_timeout_terminates_then_kills_the_group(self) -> None:
         """SIGTERM first, then an unconditional group SIGKILL, even though the leader exited on SIGTERM."""
-        from sova.utils.shell import run
-
         mock_proc = _mock_proc(communicate=TimeoutError)
 
         with patch("asyncio.create_subprocess_exec", return_value=mock_proc), patch("os.killpg") as mock_killpg:
@@ -92,8 +87,6 @@ class TestShellKillTimeout:
         self, spawn_error: OSError | None, cancels: int
     ) -> None:
         """The child can already have children when the spawn call returns, so a cancel in between kills the group."""
-        from sova.utils.shell import run
-
         mock_proc = _mock_proc()
         starting, release = asyncio.Event(), asyncio.Event()
 
@@ -121,8 +114,6 @@ class TestShellKillTimeout:
     @pytest.mark.parametrize("pid", [None, 0, -5])
     async def test_invalid_pid_never_reaches_killpg(self, pid: int | None) -> None:
         """A missing or non-positive pid (0 would signal our own group) falls back to proc.kill() for SIGKILL."""
-        from sova.utils.shell import run
-
         mock_proc = _mock_proc(pid=pid, communicate=TimeoutError)
 
         with patch("asyncio.create_subprocess_exec", return_value=mock_proc), patch("os.killpg") as mock_killpg:
@@ -133,8 +124,6 @@ class TestShellKillTimeout:
         assert result.timed_out is True
 
     async def test_permission_error_is_logged(self) -> None:
-        from sova.utils.shell import _signal_group
-
         mock_proc = _mock_proc()
 
         with patch("os.killpg", side_effect=PermissionError), patch("sova.utils.shell.log") as mock_log:
@@ -144,8 +133,6 @@ class TestShellKillTimeout:
 
     async def test_run_nonzero_exit_returns_code_and_logs_failure(self) -> None:
         """A failing command keeps its exit code and output, logs it, and sends no signal to its group."""
-        from sova.utils.shell import run
-
         mock_proc = _mock_proc(returncode=3)
         mock_proc.communicate = AsyncMock(return_value=(b"partial", b"boom"))
 
@@ -169,8 +156,6 @@ class TestWriteStdinAndClose:
 
     async def test_noop_when_stdin_is_none(self) -> None:
         """Inherited stdin (or a test double with none configured) is a no-op."""
-        from sova.utils.shell import write_stdin_and_close
-
         mock_proc = MagicMock()
         mock_proc.stdin = None
 
@@ -179,8 +164,6 @@ class TestWriteStdinAndClose:
         assert mock_proc.mock_calls == []
 
     async def test_connection_reset_is_swallowed_and_child_is_killed(self) -> None:
-        from sova.utils.shell import write_stdin_and_close
-
         mock_proc = MagicMock()
         mock_proc.pid = 999
         mock_proc.stdin = MagicMock()
@@ -196,8 +179,6 @@ class TestWriteStdinAndClose:
 
     async def test_timeout_is_swallowed_and_child_is_killed(self) -> None:
         """A write that never drains (child not reading stdin) times out, not hangs."""
-        from sova.utils.shell import write_stdin_and_close
-
         mock_proc = MagicMock()
         mock_proc.pid = 999
         mock_proc.stdin = MagicMock()
@@ -213,8 +194,6 @@ class TestWriteStdinAndClose:
 
     async def test_kill_already_dead_process_is_a_noop(self) -> None:
         """A process that already exited (e.g. the broken pipe's own cause) is fine to kill twice."""
-        from sova.utils.shell import write_stdin_and_close
-
         mock_proc = MagicMock()
         mock_proc.pid = 999
         mock_proc.stdin = MagicMock()
@@ -234,8 +213,6 @@ class TestWriteStdinAndClose:
         ``FileAgentProcess``) when cancellation interrupts the drain, so this
         is the only place that can clean up the already-spawned child.
         """
-        from sova.utils.shell import write_stdin_and_close
-
         mock_proc = MagicMock()
         mock_proc.pid = 999
         mock_proc.stdin = MagicMock()
@@ -293,8 +270,6 @@ class TestShellKillsDescendants:
 
 class TestRunSync:
     def test_a_timeout_is_a_result_not_an_exception(self) -> None:
-        from sova.utils.shell import run_sync
-
         result = run_sync("python3", "-c", "import time; time.sleep(5)", timeout=0.2)
         assert result.timed_out
         assert result.returncode == -1

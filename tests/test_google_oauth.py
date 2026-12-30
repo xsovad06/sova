@@ -15,6 +15,8 @@ from sova.awareness.auth.google_oauth import (
     DEFAULT_CREDENTIALS_PATH,
     DEFAULT_TOKEN_PATH,
     _creds_cache,
+    _load_token,
+    _save_token,
     authenticate_google,
 )
 from sova.config.models import AwarenessConfig
@@ -204,8 +206,6 @@ def test_non_interactive_never_starts_consent_flow(
 
 
 def test_save_token_creates_directory(tmp_path: Path) -> None:
-    from sova.awareness.auth.google_oauth import _save_token
-
     deep_path = tmp_path / "sova" / "b" / "token.pickle"
     obj = {"scopes": ["test"]}
     with patch(f"{_MOD}._ALLOWED_ROOTS", frozenset({tmp_path / "sova"})):
@@ -222,14 +222,10 @@ def test_save_token_creates_directory(tmp_path: Path) -> None:
 
 
 def test_load_token_returns_none_for_missing(tmp_path: Path) -> None:
-    from sova.awareness.auth.google_oauth import _load_token
-
     assert _load_token(tmp_path / "nope.pickle") is None
 
 
 def test_load_token_returns_none_for_corrupted(tmp_path: Path) -> None:
-    from sova.awareness.auth.google_oauth import _load_token
-
     bad = tmp_path / "sova" / "bad.pickle"
     bad.parent.mkdir(parents=True, exist_ok=True)
     bad.write_bytes(b"not-a-pickle")
@@ -270,8 +266,6 @@ def test_raises_when_google_libs_missing(awareness_config: AwarenessConfig, toke
     ],
 )
 def test_path_validation_rejects_outside_allowed(func_name: str, args: tuple, tmp_path: Path) -> None:
-    from sova.awareness.auth.google_oauth import _load_token, _save_token
-
     func = _load_token if func_name == "_load_token" else _save_token
     if func_name == "_load_token":
         fake_exists = patch.object(Path, "exists", return_value=True)
@@ -339,8 +333,6 @@ def test_cache_expires_after_ttl(awareness_config: AwarenessConfig, token_path: 
 
 
 def test_save_token_propagates_os_error(tmp_path: Path) -> None:
-    from sova.awareness.auth.google_oauth import _save_token
-
     ro_path = tmp_path / "sova" / "token.pickle"
     # Mock the tempfile context manager to raise OSError during file operations
     with (
@@ -388,8 +380,6 @@ def test_malformed_credentials_json(awareness_config: AwarenessConfig, token_pat
 
 def test_save_token_fixes_existing_file_permissions(tmp_path: Path) -> None:
     """Verify existing token files get chmod to 0o600 even if they have broader permissions."""
-    from sova.awareness.auth.google_oauth import _save_token
-
     token_path = tmp_path / "sova" / "token.pickle"
     token_path.parent.mkdir(parents=True, exist_ok=True)
 

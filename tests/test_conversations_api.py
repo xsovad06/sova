@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 from httpx import AsyncClient
 
+from sova.dashboard.routers.conversations import router
 from sova.dashboard.services import conversation_service as svc
 from tests.conversation_helpers import FakeProcess, FakeRuntime, drop_live_turns
 
@@ -144,8 +145,6 @@ class TestConversationsAPI:
         assert (await client.get("/api/conversations")).json()["open"] == []
 
     def test_the_message_routes_document_400_and_404(self) -> None:
-        from sova.dashboard.routers.conversations import router
-
         documented = {
             (route.path, tuple(sorted(route.responses))) for route in router.routes if "POST" in route.methods
         }

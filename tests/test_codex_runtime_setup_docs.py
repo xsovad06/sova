@@ -13,6 +13,7 @@ import typing
 from pathlib import Path
 
 from sova.agents.registry import ADAPTERS
+from sova.cli.app import app
 from sova.config.models import CodexConfig
 from sova.ipc import codex_runtime as codex_runtime_module
 from sova.ipc import runtime as runtime_module
@@ -92,8 +93,6 @@ def test_auth_probe_commands_documented() -> None:
 
 
 def test_doctor_verify_command_documented() -> None:
-    from sova.cli.app import app
-
     registered = {command.name for command in app.registered_commands}
     assert "doctor" in registered
     assert "sova doctor" in _doc_text()

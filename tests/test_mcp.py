@@ -7,8 +7,12 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
+from typer.testing import CliRunner
 
 from sova.llm.models import LLMResult
+from sova.mcp.server import create_server
+from sova.mcp.tools import _read_project_context, _validate_project_dir
 
 # ---------------------------------------------------------------------------
 # Server creation
@@ -22,8 +26,6 @@ from sova.llm.models import LLMResult
 
 class TestValidateProjectDir:
     def test_file_not_directory(self, tmp_path: Path) -> None:
-        from sova.mcp.tools import _validate_project_dir
-
         f = tmp_path / "afile.txt"
         f.write_text("hello")
 
@@ -31,8 +33,6 @@ class TestValidateProjectDir:
             _validate_project_dir(str(f), allowed_root=None)
 
     def test_path_equals_allowed_root(self, tmp_path: Path) -> None:
-        from sova.mcp.tools import _validate_project_dir
-
         result = _validate_project_dir(str(tmp_path), allowed_root=tmp_path)
         assert result == tmp_path.resolve()
 
@@ -44,8 +44,6 @@ class TestValidateProjectDir:
 
 class TestReadProjectTool:
     def test_returns_message_when_no_context(self, tmp_path: Path) -> None:
-        from sova.mcp.tools import _read_project_context
-
         result = _read_project_context(str(tmp_path))
         assert "No SOVA project context found" in result
 
@@ -62,10 +60,6 @@ class TestReadProjectTool:
 
 class TestDevelopValidation:
     async def test_zero_issue_number(self, tmp_path: Path) -> None:
-        from mcp.server.mcpserver.exceptions import ToolError
-
-        from sova.mcp.server import create_server
-
         server = create_server()
         with pytest.raises(ToolError, match="Must be positive"):
             await server.call_tool("sova_develop", {"issue_number": 0, "project_dir": str(tmp_path)})
@@ -73,10 +67,6 @@ class TestDevelopValidation:
 
 class TestAddressReviewValidation:
     async def test_zero_pr_number(self, tmp_path: Path) -> None:
-        from mcp.server.mcpserver.exceptions import ToolError
-
-        from sova.mcp.server import create_server
-
         server = create_server()
         with pytest.raises(ToolError, match="Must be positive"):
             await server.call_tool("sova_address_review", {"pr_number": 0, "project_dir": str(tmp_path)})
@@ -90,10 +80,6 @@ class TestClientVisibleErrors:
     can carry config or LLM-client internals."""
 
     async def test_missing_project_dir_keeps_its_message(self, tmp_path: Path) -> None:
-        from mcp.server.mcpserver.exceptions import ToolError
-
-        from sova.mcp.server import create_server
-
         with pytest.raises(ToolError, match="Project directory not found"):
             await create_server().call_tool("sova_test", {"project_dir": str(tmp_path / "missing")})
 
@@ -107,10 +93,6 @@ class TestClientVisibleErrors:
     async def test_value_error_past_validation_stays_opaque(
         self, tmp_path: Path, patch_target: str, mock_class: type
     ) -> None:
-        from mcp.server.mcpserver.exceptions import UnexpectedToolError
-
-        from sova.mcp.server import create_server
-
         failing = mock_class(side_effect=ValueError("secret detail"))
         with (
             patch("sova.mcp.tools.load_config"),
@@ -226,7 +208,6 @@ class TestToolCallIntegration:
 
 class TestMCPCLI:
     def test_mcp_app_has_serve(self) -> None:
-        from typer.testing import CliRunner
 
         from sova.cli.commands.mcp import app
 
@@ -241,7 +222,6 @@ class TestMCPCLI:
         assert "mcp" in group_names
 
     def test_invalid_transport_rejected(self) -> None:
-        from typer.testing import CliRunner
 
         from sova.cli.commands.mcp import app
 
@@ -250,7 +230,6 @@ class TestMCPCLI:
         assert result.exit_code != 0
 
     def test_nonexistent_project_dir(self) -> None:
-        from typer.testing import CliRunner
 
         from sova.cli.commands.mcp import app
 
@@ -259,9 +238,6 @@ class TestMCPCLI:
         assert result.exit_code != 0
 
     def test_serve_stdio_runs_server(self, tmp_path: Path) -> None:
-        from unittest.mock import MagicMock
-
-        from typer.testing import CliRunner
 
         from sova.cli.commands.mcp import app
 
@@ -279,9 +255,6 @@ class TestMCPCLI:
 
     def test_transport_is_case_insensitive(self, tmp_path: Path) -> None:
         """``--transport SSE`` selects the SSE server, not stdio."""
-        from unittest.mock import MagicMock
-
-        from typer.testing import CliRunner
 
         from sova.cli.commands.mcp import app
 
@@ -299,9 +272,6 @@ class TestMCPCLI:
         mock_server.run_stdio_async.assert_not_called()
 
     def test_serve_keyboard_interrupt(self, tmp_path: Path) -> None:
-        from unittest.mock import MagicMock
-
-        from typer.testing import CliRunner
 
         from sova.cli.commands.mcp import app
 

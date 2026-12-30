@@ -27,7 +27,10 @@ from sova.adapters.review_threads import (
 )
 from sova.config.models import ProjectConfig
 from sova.core.context import ExecutionContext
+from sova.core.steps._commit_fold import note_address_tree_change
+from sova.core.steps.address_review import _stamp_checked_state
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
+from sova.core.steps.resolve_external_reviews import ResolveExternalReviewsStep
 from sova.core.steps.resolve_review_threads import (
     ResolveReviewThreadsStep,
     _head_moved,
@@ -35,6 +38,7 @@ from sova.core.steps.resolve_review_threads import (
 )
 from sova.core.workflow import WorkflowEngine
 from sova.git.head_ci import PENDING, HeadCiState
+from tests.process_fakes import add_origin, git, init_git_project
 
 _BASE = "1111111111111111111111111111111111111111"
 _HEAD = "892372e3512475e42638ffe7cab9a14d0734a2b5"
@@ -600,8 +604,6 @@ class TestOverrideWithoutTheStep:
 
     @pytest.mark.asyncio
     async def test_resolve_external_reviews_posts_the_marker_exactly_once(self, tmp_path: Path) -> None:
-        from sova.core.steps.resolve_external_reviews import ResolveExternalReviewsStep
-
         ctx = _unrecorded(tmp_path)
         engine = WorkflowEngine(steps=[_FakeAddress(), ResolveExternalReviewsStep()], ctx=ctx)
         dismiss = AsyncMock(return_value=DismissOutcome())
@@ -618,8 +620,6 @@ class TestOverrideWithoutTheStep:
 
     @pytest.mark.asyncio
     async def test_fallback_fails_when_summary_post_fails(self, tmp_path: Path) -> None:
-        from sova.core.steps.resolve_external_reviews import ResolveExternalReviewsStep
-
         ctx = _ctx(tmp_path)
         ctx.adapter.post_pr_review = AsyncMock(side_effect=RuntimeError("GitHub unavailable"))
         dismiss = AsyncMock(return_value=DismissOutcome())
@@ -677,9 +677,6 @@ class TestStampFoldResolveOnARealRepository:
     # Issue #1721: a force-added spec under an ignored folder once left the checked tree empty and the thread open.
     @pytest.mark.parametrize("fixed", ["README.md", ".claude/specs/1-spec.md"])
     async def test_a_verified_fix_closes_its_thread_after_the_fold(self, tmp_path: Path, fixed: str) -> None:
-        from sova.core.steps.address_review import _stamp_checked_state
-        from tests.process_fakes import add_origin, git, init_git_project
-
         root = init_git_project(tmp_path / "project")
         add_origin(root, tmp_path / "origin.git")
         git(root, "checkout", "-q", "-b", "fix/x")
@@ -727,8 +724,6 @@ class TestStampFoldResolveOnARealRepository:
         self, tmp_path: Path, rebase_edit: bool, lines: int
     ) -> None:
         """A cycle that declined everything changed no line, unless its rebase step's conflict resolution did."""
-        from tests.process_fakes import add_origin, git, init_git_project
-
         root = init_git_project(tmp_path / "project")
         add_origin(root, tmp_path / "origin.git")
         git(root, "checkout", "-q", "-b", "fix/x")
@@ -761,10 +756,6 @@ class TestALaterStepChangingOtherFilesOnARealRepository:
 
     @pytest.mark.asyncio
     async def test_a_decline_on_a_file_the_step_left_alone_is_still_answered(self, tmp_path: Path) -> None:
-        from sova.core.steps._commit_fold import note_address_tree_change
-        from sova.core.steps.address_review import _stamp_checked_state
-        from tests.process_fakes import add_origin, git, init_git_project
-
         root = init_git_project(tmp_path / "project")
         add_origin(root, tmp_path / "origin.git")
         git(root, "checkout", "-q", "-b", "fix/x")
@@ -814,8 +805,6 @@ class TestTreeChangeNote:
     async def test_a_later_step_that_changed_the_tree_is_recorded(
         self, tmp_path: Path, variant: str, tree: str, expected: dict
     ) -> None:
-        from sova.core.steps._commit_fold import note_address_tree_change
-
         ctx = _ctx(tmp_path, [_decision(_thread("T1"))])
         ctx.pipeline_variant = variant
         rev = AsyncMock(return_value=MagicMock(success=True, stdout=f"{tree}\n"))

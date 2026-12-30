@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 
 from sova.adapters.base import Task, TaskState
 from sova.adapters.priority import Priority
+from sova.config.models import ProjectConfig, TaskSourceConfig
 from sova.dashboard.services import work_board_service as board
 from sova.runs.validation import check_developer_state
 from sova.supervisor.dependency_graph import DependencyGraph
@@ -607,8 +608,6 @@ class TestDoneToday:
         assert all(e["_closes"] is True for e in entries)
 
     async def test_jira_board_uses_project_key_and_ignores_another_projects_pr(self) -> None:
-        from sova.config.models import ProjectConfig, TaskSourceConfig
-
         midnight = board._local_midnight(self.NOW)
         prs = [
             self._merged(1, midnight, body="JIRA: https://jira.example.test/browse/PROJ-42", closing=[42]),

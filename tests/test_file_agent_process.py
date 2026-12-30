@@ -8,6 +8,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from structlog.testing import capture_logs
 
+from sova.ipc.control import AdoptedProcess, FileAgentProcess
+from sova.ipc.runtime import AiderRuntime, ClaudeCodeRuntime
+
 
 def _stdin_mock() -> MagicMock:
     """A stdin mock shaped like a real StreamWriter: write/close are sync, drain is async."""
@@ -18,8 +21,6 @@ def _stdin_mock() -> MagicMock:
 
 class TestFileAgentProcessInit:
     def test_stores_file_paths(self, tmp_path: Path) -> None:
-        from sova.ipc.control import FileAgentProcess
-
         stdout_path = tmp_path / "test.stdout"
         stderr_path = tmp_path / "test.stderr"
         stdout_path.touch()
@@ -35,8 +36,6 @@ class TestFileAgentProcessInit:
         assert fp.stderr_path == stderr_path
 
     def test_returncode_after_exit(self, tmp_path: Path) -> None:
-        from sova.ipc.control import FileAgentProcess
-
         stdout_path = tmp_path / "test.stdout"
         stderr_path = tmp_path / "test.stderr"
         stdout_path.touch()
@@ -52,8 +51,6 @@ class TestFileAgentProcessInit:
 
 class TestFileAgentProcessStop:
     async def test_stop_terminates_process(self, tmp_path: Path) -> None:
-        from sova.ipc.control import FileAgentProcess
-
         stdout_path = tmp_path / "test.stdout"
         stderr_path = tmp_path / "test.stderr"
         stdout_path.touch()
@@ -74,8 +71,6 @@ class TestFileAgentProcessStop:
 
 class TestFileAgentProcessStdoutLines:
     async def test_tails_existing_lines(self, tmp_path: Path) -> None:
-        from sova.ipc.control import FileAgentProcess
-
         stdout_path = tmp_path / "test.stdout"
         stderr_path = tmp_path / "test.stderr"
         stderr_path.touch()
@@ -95,8 +90,6 @@ class TestFileAgentProcessStdoutLines:
 
 class TestFileAgentProcessStderrLines:
     async def test_tails_stderr(self, tmp_path: Path) -> None:
-        from sova.ipc.control import FileAgentProcess
-
         stdout_path = tmp_path / "test.stdout"
         stderr_path = tmp_path / "test.stderr"
         stdout_path.touch()
@@ -118,9 +111,6 @@ class TestRuntimeFileOutput:
     """Test that runtimes use file-based output when output_dir is provided."""
 
     async def test_aider_spawn_with_output_dir(self, tmp_path: Path) -> None:
-        from sova.ipc.control import FileAgentProcess
-        from sova.ipc.runtime import AiderRuntime
-
         output_dir = tmp_path / "agent-output"
         output_dir.mkdir()
 
@@ -136,8 +126,6 @@ class TestRuntimeFileOutput:
         assert result.stdout_path == output_dir / "200.stdout"
 
     async def test_output_files_created_on_spawn(self, tmp_path: Path) -> None:
-        from sova.ipc.runtime import ClaudeCodeRuntime
-
         output_dir = tmp_path / "agent-output"
         output_dir.mkdir()
 
@@ -158,8 +146,6 @@ class TestAdoptedProcess:
     """AdoptedProcess: a live process this server did not spawn, polled instead of waited on."""
 
     async def test_wait_returns_the_derived_code_once_the_process_is_gone(self) -> None:
-        from sova.ipc.control import AdoptedProcess
-
         alive = iter([True, True, False])
         proc = AdoptedProcess(4242, is_alive=lambda: next(alive), resolve_exit_code=AsyncMock(return_value=7))
 
@@ -168,8 +154,6 @@ class TestAdoptedProcess:
         assert proc.returncode == 7
 
     async def test_signals_are_sent_only_while_the_identity_still_matches(self) -> None:
-        from sova.ipc.control import AdoptedProcess
-
         state = {"alive": True}
         proc = AdoptedProcess(4242, is_alive=lambda: state["alive"], resolve_exit_code=AsyncMock(return_value=0))
 
@@ -183,8 +167,6 @@ class TestAdoptedProcess:
             kill.assert_not_called()
 
     async def test_a_pid_owned_by_another_user_is_not_signalled_and_does_not_raise(self) -> None:
-        from sova.ipc.control import AdoptedProcess
-
         proc = AdoptedProcess(4242, is_alive=lambda: True, resolve_exit_code=AsyncMock(return_value=0))
         with patch("sova.ipc.control.os.kill", side_effect=PermissionError("not permitted")) as kill:
             proc.terminate()
@@ -192,8 +174,6 @@ class TestAdoptedProcess:
         assert kill.call_count == 2
 
     async def test_file_process_over_an_adopted_proc_tails_from_the_end(self, tmp_path: Path) -> None:
-        from sova.ipc.control import AdoptedProcess, FileAgentProcess
-
         stdout_path = tmp_path / "7.stdout"
         stdout_path.write_text("already captured\n", encoding="utf-8")
         stderr_path = tmp_path / "7.stderr"
@@ -217,8 +197,6 @@ class TestAdoptedProcess:
         assert lines == ["written after adoption"]
 
     async def test_a_process_that_exits_before_the_signal_lands_is_not_an_error(self) -> None:
-        from sova.ipc.control import AdoptedProcess
-
         proc = AdoptedProcess(4242, is_alive=lambda: True, resolve_exit_code=AsyncMock(return_value=0))
 
         with patch("sova.ipc.control.os.kill", side_effect=ProcessLookupError) as kill, capture_logs() as logs:
@@ -229,8 +207,6 @@ class TestAdoptedProcess:
         assert [e for e in logs if e["log_level"] == "warning"] == []
 
     async def test_tailing_skips_the_line_the_agent_was_mid_way_through_writing(self, tmp_path: Path) -> None:
-        from sova.ipc.control import AdoptedProcess, FileAgentProcess
-
         stdout_path = tmp_path / "8.stdout"
         stdout_path.write_text('{"type":"assistant"}\n{"type":"res', encoding="utf-8")
         proc = AdoptedProcess(4242, is_alive=lambda: True, resolve_exit_code=AsyncMock(return_value=0))
@@ -253,8 +229,6 @@ class TestAdoptedProcess:
         assert lines == ['{"type":"next"}']
 
     async def test_a_partial_line_still_open_at_exit_is_dropped(self, tmp_path: Path) -> None:
-        from sova.ipc.control import AdoptedProcess, FileAgentProcess
-
         stdout_path = tmp_path / "9.stdout"
         stdout_path.write_text('{"type":"par', encoding="utf-8")
         proc = AdoptedProcess(4242, is_alive=lambda: True, resolve_exit_code=AsyncMock(return_value=0))

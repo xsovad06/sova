@@ -14,6 +14,7 @@ import pytest
 
 from sova.core.workflow import _is_billing_failure
 from sova.llm.complexity import ComplexityTier
+from sova.llm.models import CURATED_MODELS
 from sova.llm.routing import (
     resolve_extraction_model,
     route_model,
@@ -75,8 +76,6 @@ class TestTaskTypeModelCompatible:
     def test_dated_fable_id_is_compatible_with_curated_catalog(self) -> None:
         """Issue #780 review: a dated, pinned id in a recognized family (the
         configuration AGENTS.md recommends) must not be judged incompatible."""
-        from sova.llm.models import CURATED_MODELS
-
         catalog = [m.id for m in CURATED_MODELS]
         assert task_type_model_compatible("claude-fable-5-1-20260301", catalog) is True
 
@@ -84,8 +83,6 @@ class TestTaskTypeModelCompatible:
         """A future CURATED_MODELS addition must stay compatible with itself:
         guards against a new family silently regressing this check (issue #780
         review)."""
-        from sova.llm.models import CURATED_MODELS
-
         catalog = [m.id for m in CURATED_MODELS]
         for model_id in catalog:
             assert task_type_model_compatible(model_id, catalog) is True, model_id

@@ -8,6 +8,11 @@ database for the startup project, with the working directory elsewhere: only the
 
 from __future__ import annotations
 
+from pathlib import Path
+
+from sova.dashboard.routers import settings
+from tests.test_dashboard_project import _resolver_uses
+
 
 def test_every_settings_route_resolves_its_project_through_one_dependency() -> None:
     """Config reads and saves, secret routes and the rest of the router take the ``ActiveProject`` dependency, so the
@@ -15,9 +20,4 @@ def test_every_settings_route_resolves_its_project_through_one_dependency() -> N
 
     The same AST scan ``tests/test_dashboard_project.py`` runs over every router, so an aliased import is caught too.
     """
-    from pathlib import Path
-
-    from sova.dashboard.routers import settings
-    from tests.test_dashboard_project import _resolver_uses
-
     assert _resolver_uses(Path(settings.__file__).read_text(encoding="utf-8")) == []

@@ -17,18 +17,23 @@ import re
 import shutil
 import subprocess
 from collections.abc import AsyncIterator, Iterator
+from html.parser import HTMLParser
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
 
 from sova.adapters.base import Task, TaskState
 from sova.adapters.priority import Priority
 from sova.config.models import ProjectConfig
-from sova.dashboard.services import action_registry, work_board_service
+from sova.dashboard.services import action_registry, queue_service, work_board_service
+from sova.dashboard.services.queue_service import _TaskRead
+from sova.dashboard.services.work_board_service import _pr_summary
 from sova.supervisor.dependency_graph import DependencyGraph
 from sova.work.display import LANE_LABELS
+from sova.work.pr_state import ComputedPRState
 from sova.work.state import WorkItemState, WorkStage, get_actions
 from tests.conftest import DASHBOARD_DIR, csrf_request_headers
 from tests.core_js import NODE_CORE_JS_READER
@@ -70,8 +75,6 @@ def _fresh_state() -> Iterator[None]:
 
 
 def _task_read(tasks: list[Task], *, failed: bool = False) -> object:
-    from sova.dashboard.services.queue_service import _TaskRead
-
     return _TaskRead(tasks, failed=failed)
 
 
@@ -121,8 +124,6 @@ class TestPage:
     async def test_the_queue_service_returns_whether_its_tracker_read_failed(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, failed: bool
     ) -> None:
-        from sova.dashboard.services import queue_service
-
         monkeypatch.setattr(queue_service, "_queue_cache", {})
         with _tracker(queue_service, case):
             read = await queue_service._read_actionable_tasks(tmp_path)
@@ -134,8 +135,6 @@ class TestPage:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The failure travels with each read: a failed one never sticks to the project's later reads."""
-        from sova.dashboard.services import queue_service
-
         monkeypatch.setattr(queue_service, "_queue_cache", {})
         with _tracker(queue_service, "adapter"):
             assert await queue_service.untriaged_issues(tmp_path) is None
@@ -147,8 +146,6 @@ class TestPage:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A stale cached list is dropped, not served, when the refetch fails: the backlog is then unknown."""
-        from sova.dashboard.services import queue_service
-
         stale = [Task(id="5", title="Five", state=TaskState.BACKLOG)]
         expired = queue_service.time.monotonic() - queue_service._QUEUE_CACHE_TTL - 1
         monkeypatch.setattr(queue_service, "_queue_cache", {str(tmp_path): (expired, stale)})
@@ -2365,8 +2362,6 @@ def _run_node(tmp_path: Path, scenario: str, env: dict[str, str] | None = None) 
 
 def _pr_state_env() -> dict[str, str]:
     """The server's PR state keys, for a scenario that must not hard-code them."""
-    from sova.work.pr_state import ComputedPRState
-
     return {"STATE_CONFLICTED": ComputedPRState.CONFLICTED.value, "STATE_DRAFT": ComputedPRState.DRAFT.value}
 
 
@@ -2964,9 +2959,6 @@ class TestDrawerOverlaysTheBoard:
         assert ">Conflicts<" in out["flagsBesideDraftState"]
 
     def test_the_server_emits_the_state_key_the_duplicate_is_matched_on(self) -> None:
-        from sova.dashboard.services.work_board_service import _pr_summary
-        from sova.work.pr_state import ComputedPRState
-
         for state in (ComputedPRState.CONFLICTED, ComputedPRState.DRAFT):
             summary = _pr_summary({"pr_details": {"number": 3, "computed_state": state.value, "state_label": "x"}})
             assert summary is not None
@@ -3427,8 +3419,6 @@ class TestActionStateHelper:
 
 class TestActionRegistry:
     async def test_a_failure_keeps_the_http_detail_until_dismissed(self) -> None:
-        from fastapi import HTTPException
-
         with pytest.raises(HTTPException):
             async with action_registry.tracked_action(PROJECT, kind="stop", label="Stopping", issue=6):
                 raise HTTPException(status_code=409, detail="Run 3 was started outside the dashboard")
@@ -3644,8 +3634,6 @@ class TestStatToneBeatsTheNeutralDetailColour:
     def test_the_tone_spans_sit_inside_a_tile_and_only_they_are_toned(self) -> None:
         """`.sova-work-stat .sova-tone-*` only applies below a tile, and a count or amount beside the comparison
         (the `-text` span) must stay neutral, so header.js may tone nothing but a `-trend` span."""
-        from html.parser import HTMLParser
-
         template = (_TEMPLATES / "work.html").read_text(encoding="utf-8")
         void = {"br", "img", "input", "hr", "meta", "link"}
         found: dict[str, bool] = {}

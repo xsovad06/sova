@@ -4,21 +4,42 @@ from __future__ import annotations
 
 import asyncio
 import os
+import plistlib
 import signal
+import threading
 import time
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
+import uvicorn
+from httpx import ASGITransport
 from structlog.testing import capture_logs
+from typer.testing import CliRunner
 
-from sova.adapters.base import OriginCheck, Task, TaskState
-from sova.config.models import ProjectConfig, ServerConfig, WatchConfig
-from sova.scheduler.server import StopResult
+from sova.adapters.base import AdapterError, OriginCheck, Task, TaskState
+from sova.config import registry
+from sova.config.models import NotificationConfig, ProjectConfig, ServerConfig, WatchConfig
+from sova.db.models import CostRecord
+from sova.ipc import notifications
+from sova.scheduler import server as server_mod
+from sova.scheduler import watch as watch_module
+from sova.scheduler.server import (
+    StopResult,
+    _build_ready_notifying_server,
+    _wait_for_pid_death,
+    query_digest_stats,
+    read_pid_file,
+    stop_server,
+)
+from sova.scheduler.watch import WatchLoop
 from sova.utils import daemon_health
+from sova.utils.version import get_git_sha
 from tests.conftest import skip_in_agent_sandbox
 
 if TYPE_CHECKING:
@@ -89,8 +110,6 @@ def _server_with_watch_health(**health: object) -> SOVAServer:
 @pytest.fixture
 def hub_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     """The one project ("alpha") registered on the hub under test, its database probe answering "ok"."""
-    from sova.config import registry
-
     monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
     project = tmp_path / "alpha"
     (project / ".claude").mkdir(parents=True)
@@ -120,7 +139,6 @@ def _invoke_install_service(
     Linux, which would otherwise make every systemd test here collide with that
     guard. Only the tests exercising the guard itself pass the real roots.
     """
-    from typer.testing import CliRunner
 
     from sova.cli.commands.server import app
 
@@ -171,9 +189,6 @@ class TestWatchLoop:
     )
     async def test_run_holds_tasks_while_a_restart_is_required(self, held_sequence: list[bool]) -> None:
         """A server running older code than its checkout dispatches nothing and asks for a restart (#1675)."""
-        from sova.scheduler import watch as watch_module
-        from sova.scheduler.watch import WatchLoop
-
         loop = WatchLoop(
             config=_make_config(),
             adapter=_mock_adapter(tasks=[_make_task("1", state=TaskState.RESEARCHED)]),
@@ -197,8 +212,6 @@ class TestWatchLoop:
         notify_once.assert_called_once()
 
     async def test_veto_window_skips_task_when_vetoed(self) -> None:
-        from sova.scheduler.watch import WatchLoop
-
         config = _make_config(watch=WatchConfig(veto_seconds=1))
         adapter = _mock_adapter()
         loop = WatchLoop(config=config, adapter=adapter, project_dir=_NO_SPECS_PROJECT)
@@ -209,8 +222,6 @@ class TestWatchLoop:
         assert can_proceed is True
 
     async def test_is_running_reflects_state(self) -> None:
-        from sova.scheduler.watch import WatchLoop
-
         config = _make_config()
         adapter = _mock_adapter()
         loop = WatchLoop(config=config, adapter=adapter, project_dir=_NO_SPECS_PROJECT)
@@ -221,8 +232,6 @@ class TestWatchLoop:
         assert loop.is_running is False
 
     async def test_health_tracks_scan_count(self) -> None:
-        from sova.scheduler.watch import WatchLoop
-
         tasks = [_make_task("1", state=TaskState.TRIAGED)]
         adapter = _mock_adapter(tasks=tasks)
         config = _make_config()
@@ -256,8 +265,6 @@ class TestSOVAServer:
         assert "http://127.0.0.1:9123" in app.state.allowed_origins
 
     async def test_server_health_endpoint_returns_metrics(self) -> None:
-        import httpx
-        from httpx import ASGITransport
 
         from sova.scheduler.server import SOVAServer
 
@@ -280,8 +287,6 @@ class TestSOVAServer:
         assert "db" in data
 
     async def test_server_digest_endpoint_returns_summary(self) -> None:
-        import httpx
-        from httpx import ASGITransport
 
         from sova.scheduler.server import SOVAServer
 
@@ -302,8 +307,6 @@ class TestSOVAServer:
         assert isinstance(data["cost_usd"], (int, float))
 
     async def test_digest_summary_keeps_two_decimal_places(self) -> None:
-        from decimal import Decimal
-        from unittest.mock import AsyncMock, MagicMock, patch
 
         from sova.scheduler.server import SOVAServer
 
@@ -320,11 +323,6 @@ class TestSOVAServer:
         assert digest["cost_usd"] == 1.5
 
     async def test_query_digest_stats_sums_cost_as_a_decimal(self, session: AsyncSession) -> None:
-        from decimal import Decimal
-
-        from sova.db.models import CostRecord
-        from sova.scheduler.server import query_digest_stats
-
         cutoff = datetime.now(UTC) - timedelta(hours=1)
         assert await query_digest_stats(session, cutoff) == (0, 0, 0, Decimal("0"))
         *_, empty_total = await query_digest_stats(session, cutoff)
@@ -363,7 +361,6 @@ class TestServerCLI:
 
     def test_server_status_shows_orphaned_when_port_listening(self, tmp_path: Path) -> None:
         """status() reports an orphaned server when the PID file is gone but the port is live."""
-        from typer.testing import CliRunner
 
         from sova.cli.app import app
 
@@ -393,7 +390,6 @@ class TestMultiProjectPidDiscovery:
 
     @staticmethod
     def _invoke(args: list[str], *, has_projects: bool) -> Result:
-        from typer.testing import CliRunner
 
         from sova.cli.commands.server import app
 
@@ -524,8 +520,6 @@ class TestServerConfig:
     """Tests for sova.config.models.ServerConfig."""
 
     def test_defaults(self) -> None:
-        from sova.config.models import ServerConfig
-
         cfg = ServerConfig()
         assert cfg.host == "127.0.0.1"
         assert cfg.port == 8111
@@ -533,8 +527,6 @@ class TestServerConfig:
         assert cfg.scheduler_enabled is False
 
     def test_env_override(self) -> None:
-        from sova.config.models import ServerConfig
-
         os.environ["SOVA_SERVER_HOST"] = "0.0.0.0"
         os.environ["SOVA_SERVER_PORT"] = "9000"
         try:
@@ -556,8 +548,6 @@ class TestWatchLoopEdgeCases:
 
     @pytest.mark.parametrize("veto_seconds", [0.0, -1.0])
     async def test_check_veto_non_positive_seconds_fast_paths(self, veto_seconds: float) -> None:
-        from sova.scheduler.watch import WatchLoop
-
         config = _make_config()
         adapter = _mock_adapter()
         loop = WatchLoop(config=config, adapter=adapter, project_dir=_NO_SPECS_PROJECT)
@@ -569,8 +559,6 @@ class TestWatchLoopEdgeCases:
         assert result is True
 
     async def test_check_veto_cancelled_by_stop(self) -> None:
-        from sova.scheduler.watch import WatchLoop
-
         config = _make_config(watch=WatchConfig(veto_seconds=60))
         adapter = _mock_adapter()
         loop = WatchLoop(config=config, adapter=adapter, project_dir=_NO_SPECS_PROJECT)
@@ -585,8 +573,6 @@ class TestWatchLoopEdgeCases:
         assert result is False
 
     async def test_run_idle_cycle_then_stop(self) -> None:
-        from sova.scheduler.watch import WatchLoop
-
         adapter = _mock_adapter(tasks=[])
         config = _make_config()
         config.watch.interval_idle = 1  # type: ignore[assignment]
@@ -608,8 +594,6 @@ class TestWatchLoopEdgeCases:
         assert call_count >= 2
 
     async def test_run_handles_scan_exception(self) -> None:
-        from sova.scheduler.watch import WatchLoop
-
         adapter = _mock_adapter()
         adapter.list_tasks.side_effect = [RuntimeError("boom"), []]
         config = _make_config()
@@ -633,8 +617,6 @@ class TestWatchLoopEdgeCases:
         assert loop.is_running is False
 
     async def test_run_sets_running_flag(self) -> None:
-        from sova.scheduler.watch import WatchLoop
-
         adapter = _mock_adapter(tasks=[])
         config = _make_config()
         config.watch.interval_idle = 1  # type: ignore[assignment]
@@ -656,8 +638,6 @@ class TestWatchLoopEdgeCases:
         assert loop.is_running is False
 
     async def test_stop_sets_event_and_flag(self) -> None:
-        from sova.scheduler.watch import WatchLoop
-
         loop = WatchLoop(config=_make_config(), adapter=_mock_adapter(), project_dir=_NO_SPECS_PROJECT)
         assert loop._stop_event.is_set() is False
 
@@ -675,16 +655,12 @@ class TestReadPidFile:
     """Tests for sova.scheduler.server.read_pid_file module-level function."""
 
     def test_read_pid_file_empty_file(self, tmp_path: Path) -> None:
-        from sova.scheduler.server import read_pid_file
-
         pid_file = tmp_path / "empty.pid"
         pid_file.write_text("")
         config = _make_config(server={"pid_file": str(pid_file)})
         assert read_pid_file(config) is None
 
     def test_read_pid_file_rejects_negative_pid(self, tmp_path: Path) -> None:
-        from sova.scheduler.server import read_pid_file
-
         pid_file = tmp_path / "negative.pid"
         pid_file.write_text("-1")
         config = _make_config(server={"pid_file": str(pid_file)})
@@ -700,16 +676,12 @@ class TestStopServer:
     """Tests for sova.scheduler.server.stop_server module-level function."""
 
     def test_stop_server_no_running_server(self, tmp_path: Path) -> None:
-        from sova.scheduler.server import StopResult, stop_server
-
         config = _make_config(server={"pid_file": str(tmp_path / "missing.pid")})
         with patch("sova.scheduler.server._is_port_listening", return_value=False):
             assert stop_server(config) is StopResult.NOT_RUNNING
 
     def test_stop_server_orphaned_port_listening_returns_not_running(self, tmp_path: Path) -> None:
         """No PID file, but something is bound to the configured port: still can't signal it."""
-        from sova.scheduler.server import StopResult, stop_server
-
         config = _make_config(server={"pid_file": str(tmp_path / "missing.pid")})
         with patch("sova.scheduler.server._is_port_listening", return_value=True) as mock_listening:
             result = stop_server(config)
@@ -718,8 +690,6 @@ class TestStopServer:
         assert mock_listening.called
 
     def test_stop_server_sends_sigterm(self, tmp_path: Path) -> None:
-        from sova.scheduler.server import StopResult, stop_server
-
         pid_file = tmp_path / "server.pid"
         pid_file.write_text(str(os.getpid()))
         config = _make_config(server={"pid_file": str(pid_file)})
@@ -743,8 +713,6 @@ class TestStopServer:
         assert not pid_file.exists(), "PID file should be removed once death is confirmed"
 
     def test_stop_server_sigterm_send_fails_returns_failed(self, tmp_path: Path) -> None:
-        from sova.scheduler.server import StopResult, stop_server
-
         pid_file = tmp_path / "server.pid"
         pid_file.write_text(str(os.getpid()))
         config = _make_config(server={"pid_file": str(pid_file)})
@@ -765,8 +733,6 @@ class TestStopServer:
 
     def test_stop_server_sigterm_timeout_then_sigkill_succeeds(self, tmp_path: Path) -> None:
         """Process ignores SIGTERM but dies once SIGKILL is sent."""
-        from sova.scheduler.server import StopResult, stop_server
-
         pid_file = tmp_path / "server.pid"
         pid_file.write_text(str(os.getpid()))
         config = _make_config(server={"pid_file": str(pid_file)})
@@ -796,8 +762,6 @@ class TestStopServer:
 
     def test_stop_server_sigterm_and_sigkill_both_ignored(self, tmp_path: Path) -> None:
         """Process survives both SIGTERM and SIGKILL within their timeouts: give up, return FAILED."""
-        from sova.scheduler.server import StopResult, stop_server
-
         pid_file = tmp_path / "server.pid"
         pid_file.write_text(str(os.getpid()))
         config = _make_config(server={"pid_file": str(pid_file)})
@@ -815,8 +779,6 @@ class TestStopServer:
 
     def test_stop_server_sigkill_send_fails_returns_failed(self, tmp_path: Path) -> None:
         """SIGTERM times out, and the SIGKILL send itself fails (e.g. permission denied)."""
-        from sova.scheduler.server import StopResult, stop_server
-
         pid_file = tmp_path / "server.pid"
         pid_file.write_text(str(os.getpid()))
         config = _make_config(server={"pid_file": str(pid_file)})
@@ -838,8 +800,6 @@ class TestStopServer:
 
     def test_wait_for_pid_death_permission_error_treated_as_alive(self) -> None:
         """EPERM means the process exists but we can't signal it: still alive, not dead."""
-        from sova.scheduler.server import _wait_for_pid_death
-
         with patch("sova.scheduler.server.os.kill", side_effect=PermissionError("EPERM")):
             result = _wait_for_pid_death(12345, timeout=0.05, poll_interval=0.01)
 
@@ -895,9 +855,6 @@ class TestSOVAServerEdgeCases:
 
     def test_push_report_survives_an_unloadable_config(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """A single-project server falls back to its startup config; the hub still reports a failing project."""
-        from sova.config import registry
-        from sova.config.models import NotificationConfig
-        from sova.ipc import notifications
         from sova.scheduler.server import SOVAServer
 
         monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
@@ -935,9 +892,7 @@ class TestSOVAServerEdgeCases:
 
     async def test_a_stalled_push_report_is_bounded(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """A locked project database must not stall the health endpoint a service manager polls."""
-        import threading
 
-        from sova.scheduler import server as server_mod
         from sova.scheduler.server import SOVAServer
 
         release = threading.Event()
@@ -976,11 +931,8 @@ class TestSOVAServerEdgeCases:
 
     async def test_watchdog_keeps_pinging_while_scan_raises_adapter_errors(self, monkeypatch) -> None:
         """A persistent AdapterError leaves last_scan_at stale; the server is degraded but alive."""
-        import asyncio
 
-        from sova.adapters.base import AdapterError
         from sova.scheduler.server import SOVAServer
-        from sova.scheduler.watch import WatchLoop
 
         monkeypatch.setenv("WATCHDOG_USEC", "100000")
         monkeypatch.delenv("WATCHDOG_PID", raising=False)
@@ -1066,8 +1018,6 @@ class TestSOVAServerEdgeCases:
 
     async def test_health_check_reports_a_crashed_watch_loop_as_503(self) -> None:
         """The loop task dies on an exception: /api/health must not read the cleared loop as "not started"."""
-        import httpx
-        from httpx import ASGITransport
 
         from sova.scheduler.server import SOVAServer
 
@@ -1098,7 +1048,6 @@ class TestSOVAServerEdgeCases:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """One probe per project; a removed project directory is unreachable and is not recreated by a probe."""
-        from sova.config import registry
         from sova.scheduler.server import SOVAServer
 
         monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
@@ -1168,7 +1117,6 @@ class TestSOVAServerEdgeCases:
     def test_run_warms_git_sha_before_serving(self, tmp_path: Path) -> None:
         """/api/health reads get_git_sha() from an async handler; its subprocess must not run there."""
         from sova.scheduler.server import SOVAServer
-        from sova.utils.version import get_git_sha
 
         get_git_sha.cache_clear()
         server = SOVAServer(config=_make_config(), project_dir=tmp_path)
@@ -1212,7 +1160,6 @@ class TestSOVAServerEdgeCases:
 
     def test_ctrl_c_after_a_graceful_shutdown_is_a_clean_exit_that_removes_the_pid_file(self, tmp_path: Path) -> None:
         """uvicorn re-raises the captured SIGINT after shutdown; run() must swallow it as uvicorn.run does."""
-        import uvicorn
 
         from sova.scheduler.server import SOVAServer
 
@@ -1229,9 +1176,6 @@ class TestSOVAServerEdgeCases:
 
     async def test_ready_is_sent_only_after_the_port_is_bound(self) -> None:
         """READY=1 follows uvicorn's startup() with `started` set, never the lifespan alone."""
-        import uvicorn
-
-        from sova.scheduler.server import _build_ready_notifying_server
 
         async def fake_startup(self, sockets=None) -> None:
             self.started = True
@@ -1330,8 +1274,6 @@ class TestSOVAServerEdgeCases:
 
     async def test_read_pid_file_stale_unlink_failure(self, tmp_path: Path) -> None:
         """read_pid_file() returns None even if stale PID file can't be removed."""
-        from sova.scheduler.server import read_pid_file
-
         pid_file = tmp_path / "stale.pid"
         pid_file.write_text("99999999")
         config = _make_config(server={"pid_file": str(pid_file)})
@@ -1350,10 +1292,8 @@ class TestServerCLICommands:
 
     def test_restart_command_calls_stop_then_start(self, tmp_path: Path) -> None:
         """restart command calls stop() then start()."""
-        from typer.testing import CliRunner
 
         from sova.cli.commands.server import app
-        from sova.scheduler.server import StopResult
 
         runner = CliRunner()
         pid_file = tmp_path / "test.pid"
@@ -1378,10 +1318,8 @@ class TestServerCLICommands:
 
     def test_restart_command_aborts_when_orphaned_and_port_still_listening(self, tmp_path: Path) -> None:
         """restart aborts instead of starting a second server when the old one won't die."""
-        from typer.testing import CliRunner
 
         from sova.cli.commands.server import app
-        from sova.scheduler.server import StopResult
 
         runner = CliRunner()
         pid_file = tmp_path / "test.pid"
@@ -1412,10 +1350,8 @@ class TestServerCLICommands:
         the CLI-supplied one can miss a still-live orphan on the real address and let a
         second server bind on top of it. Issue #996.
         """
-        from typer.testing import CliRunner
 
         from sova.cli.commands.server import app
-        from sova.scheduler.server import StopResult
 
         runner = CliRunner()
         pid_file = tmp_path / "test.pid"
@@ -1442,10 +1378,8 @@ class TestServerCLICommands:
         not detectable via the port probe alone, so FAILED must short-circuit
         before the port-listening fallback is ever consulted.
         """
-        from typer.testing import CliRunner
 
         from sova.cli.commands.server import app
-        from sova.scheduler.server import StopResult
 
         runner = CliRunner()
         pid_file = tmp_path / "test.pid"
@@ -1467,10 +1401,8 @@ class TestServerCLICommands:
             assert not mock_server.run.called
 
     def test_stop_command_reports_stopped(self, tmp_path: Path) -> None:
-        from typer.testing import CliRunner
 
         from sova.cli.app import app
-        from sova.scheduler.server import StopResult
 
         runner = CliRunner()
         with patch("sova.scheduler.server.stop_server", return_value=StopResult.STOPPED):
@@ -1479,10 +1411,8 @@ class TestServerCLICommands:
         assert "stopped" in result.output.lower()
 
     def test_stop_command_reports_not_running(self, tmp_path: Path) -> None:
-        from typer.testing import CliRunner
 
         from sova.cli.app import app
-        from sova.scheduler.server import StopResult
 
         runner = CliRunner()
         with (
@@ -1495,10 +1425,8 @@ class TestServerCLICommands:
 
     def test_stop_command_reports_still_running_when_port_listening(self, tmp_path: Path) -> None:
         """No live PID but something is bound to the configured port: exit nonzero, not 'stopped'."""
-        from typer.testing import CliRunner
 
         from sova.cli.app import app
-        from sova.scheduler.server import StopResult
 
         runner = CliRunner()
         with (
@@ -1518,10 +1446,8 @@ class TestServerCLICommands:
         after already closing its listening socket must not be reported as
         "not running" just because the port fallback comes back clean.
         """
-        from typer.testing import CliRunner
 
         from sova.cli.app import app
-        from sova.scheduler.server import StopResult
 
         runner = CliRunner()
         with (
@@ -1536,7 +1462,6 @@ class TestServerCLICommands:
 
     def test_digest_command_prints_summary(self, tmp_path: Path) -> None:
         """digest command queries DB and prints summary."""
-        from typer.testing import CliRunner
 
         from sova.cli.commands.server import app
 
@@ -1616,9 +1541,6 @@ class TestServerCLICommands:
 
     def test_install_service_launchd_sets_path_to_resolved_tool_dirs(self, tmp_path: Path) -> None:
         """launchd's default PATH misses where claude and sova live, so the plist names their directories."""
-        import plistlib
-
-        from typer.testing import CliRunner
 
         from sova.cli.commands.server import app
 
@@ -1719,7 +1641,6 @@ class TestServerCLICommands:
 
     def test_install_service_refuses_overwrite_without_force(self, tmp_path: Path) -> None:
         """install-service refuses to overwrite existing file without --force."""
-        from typer.testing import CliRunner
 
         from sova.cli.commands.server import app
 
@@ -1744,8 +1665,6 @@ class TestServerCLICommands:
     @staticmethod
     def _register_projects(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *names: str) -> list[Path]:
         """Register projects as a hub has them: reset_db_rows' SOVA_DATABASE_URL would refuse a second one."""
-        from sova.config import registry
-
         monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
         dirs = []
         for name in names:
@@ -1780,8 +1699,6 @@ class TestServerCLICommands:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A corrupt registry reads as empty: the unit would list no writable project, so the install stops."""
-        from sova.config import registry
-
         home_dir = tmp_path / "home"
         home_dir.mkdir()
         self._register_projects(tmp_path, monkeypatch, "alpha")
@@ -1847,7 +1764,6 @@ class TestServerCLICommands:
         assert not (home_dir / ".config" / "systemd" / "user" / "sova-server.service").exists()
 
     def test_start_multi_refuses_a_shared_database_url(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        from typer.testing import CliRunner
 
         from sova.cli.commands.server import app
 

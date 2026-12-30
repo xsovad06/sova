@@ -13,6 +13,8 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from sova.dashboard.services.queue_service import _milestone_badge
+from sova.dashboard.services.work_service import _compute_duration_ms
 from sova.db.models import CostRecord
 
 # Uses the shared per-worker in-memory DB, emptied before each test
@@ -187,13 +189,9 @@ class TestMilestoneBadge:
         ],
     )
     def test_badge(self, milestone: str, expected: str) -> None:
-        from sova.dashboard.services.queue_service import _milestone_badge
-
         assert _milestone_badge(milestone) == expected
 
     def test_long_prefix_truncated(self) -> None:
-        from sova.dashboard.services.queue_service import _milestone_badge
-
         assert _milestone_badge("VeryLongPrefix: something") == "VeryLong"
         assert len(_milestone_badge("VeryLongPrefix: something")) <= 8
 
@@ -202,8 +200,6 @@ class TestComputeDurationMs:
     """Unit tests for _compute_duration_ms, the module's one duration-in-milliseconds helper."""
 
     def test_naive_datetimes(self) -> None:
-        from sova.dashboard.services.work_service import _compute_duration_ms
-
         start = datetime(2026, 1, 1, 12, 0, 0)
         end = datetime(2026, 1, 1, 12, 0, 10)
         assert _compute_duration_ms(start, end) == 10_000

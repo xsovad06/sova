@@ -11,6 +11,8 @@ import pytest
 from sova.adapters.base import Task, TaskState
 from sova.config.models import ProjectConfig
 from sova.core.context import ExecutionContext
+from sova.core.steps.capture_baseline import CaptureBaselineStep
+from sova.core.steps.validate import ValidateStep
 from sova.core.test_baseline import (
     BaselineSnapshot,
     RegressionReport,
@@ -21,6 +23,7 @@ from sova.core.test_baseline import (
     run_test_suite,
     save_baseline,
 )
+from sova.git.worktree import _exclude_venv_link, link_worktree_env
 from sova.utils.check_turn import TurnOwner, acquire_check_turn, release_check_turn
 from sova.utils.shell import run
 
@@ -225,8 +228,6 @@ class TestRunTestSuite:
 
 class TestCaptureBaselineStep:
     async def test_execute_captures_baseline(self, tmp_path: Path) -> None:
-        from sova.core.steps.capture_baseline import CaptureBaselineStep
-
         worktree = tmp_path / "worktree"
         worktree.mkdir()
         ctx = _make_ctx(tmp_path, worktree_dir=worktree)
@@ -244,8 +245,6 @@ class TestCaptureBaselineStep:
         assert ctx.test_baseline_path.exists()
 
     async def test_a_turn_that_never_came_is_not_measured_rather_than_empty(self, tmp_path: Path) -> None:
-        from sova.core.steps.capture_baseline import CaptureBaselineStep
-
         config = ProjectConfig(develop={"check_queue_timeout": 1})
         ctx = _make_ctx(tmp_path, config=config, worktree_dir=tmp_path)
         turn = await acquire_check_turn(TurnOwner(project="other"), max_wait=0)
@@ -262,8 +261,6 @@ class TestCaptureBaselineStep:
         assert not baseline_path(tmp_path).exists()
 
     async def test_disabled_via_config(self, tmp_path: Path) -> None:
-        from sova.core.steps.capture_baseline import CaptureBaselineStep
-
         config = ProjectConfig(testing={"baseline_enabled": False})
         ctx = _make_ctx(tmp_path, config=config, worktree_dir=tmp_path / "wt")
         result = await CaptureBaselineStep().execute(ctx)
@@ -271,8 +268,6 @@ class TestCaptureBaselineStep:
         assert "disabled" in result.summary
 
     async def test_no_test_cmd(self, tmp_path: Path) -> None:
-        from sova.core.steps.capture_baseline import CaptureBaselineStep
-
         config = ProjectConfig(test_cmd="")
         ctx = _make_ctx(tmp_path, config=config, worktree_dir=tmp_path / "wt")
         result = await CaptureBaselineStep().execute(ctx)
@@ -280,16 +275,12 @@ class TestCaptureBaselineStep:
         assert "no test command" in result.summary.lower()
 
     async def test_no_worktree(self, tmp_path: Path) -> None:
-        from sova.core.steps.capture_baseline import CaptureBaselineStep
-
         ctx = _make_ctx(tmp_path, worktree_dir=None)
         result = await CaptureBaselineStep().execute(ctx)
         assert result.success
         assert "no worktree" in result.summary.lower()
 
     async def test_capture_failure_non_fatal(self, tmp_path: Path) -> None:
-        from sova.core.steps.capture_baseline import CaptureBaselineStep
-
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "wt")
         with patch("sova.core.steps.capture_baseline.run_test_suite", new_callable=AsyncMock) as mock_run:
             mock_run.side_effect = RuntimeError("timeout")
@@ -300,8 +291,6 @@ class TestCaptureBaselineStep:
         assert ctx.test_baseline_path is None
 
     async def test_can_skip_when_baseline_exists(self, tmp_path: Path) -> None:
-        from sova.core.steps.capture_baseline import CaptureBaselineStep
-
         worktree = tmp_path / "worktree"
         (worktree / ".sova").mkdir(parents=True)
         (worktree / ".sova" / "test-baseline.json").write_text('{"mode":"exit_code","exit_code":0,"tests":[]}')
@@ -312,14 +301,10 @@ class TestCaptureBaselineStep:
         assert ctx.test_baseline_path is not None
 
     async def test_can_skip_when_completed(self, tmp_path: Path) -> None:
-        from sova.core.steps.capture_baseline import CaptureBaselineStep
-
         ctx = _make_ctx(tmp_path, completed_steps=frozenset({"capture_baseline"}))
         assert await CaptureBaselineStep().can_skip(ctx)
 
     async def test_clears_stale_check_cache_marker(self, tmp_path: Path) -> None:
-        from sova.core.steps.capture_baseline import CaptureBaselineStep
-
         worktree = tmp_path / "worktree"
         worktree.mkdir()
         ctx = _make_ctx(tmp_path, worktree_dir=worktree)
@@ -338,8 +323,6 @@ class TestCaptureBaselineStep:
     async def test_links_venv_before_the_run_and_keeps_it_untracked(
         self, tmp_path: Path, ignore_line: str, prelinked: bool
     ) -> None:
-        from sova.core.steps.capture_baseline import CaptureBaselineStep
-
         project, worktree = await _git_project_with_worktree(tmp_path, ignore_line)
         (project / ".venv").mkdir()
         if prelinked:  # create_worktree already linked it because copy_files lists ".venv"
@@ -362,8 +345,6 @@ class TestCaptureBaselineStep:
         assert ("/.venv" in _common_exclude_lines(project)) is (ignore_line == ".venv/")
 
     async def test_file_blocking_the_venv_link_is_non_fatal(self, tmp_path: Path) -> None:
-        from sova.core.steps.capture_baseline import CaptureBaselineStep
-
         project = tmp_path / "project"
         (project / ".venv").mkdir(parents=True)
         (project / ".env").write_text("A=1\n", encoding="utf-8")
@@ -391,8 +372,6 @@ class TestLinkWorktreeEnv:
     async def test_failed_exclude_skips_an_unrequested_venv(
         self, tmp_path: Path, copy_files: list[str], linked: bool
     ) -> None:
-        from sova.git.worktree import link_worktree_env
-
         project = tmp_path / "project"
         (project / ".venv").mkdir(parents=True)
         worktree = tmp_path / "wt"
@@ -405,8 +384,6 @@ class TestLinkWorktreeEnv:
 
     @pytest.mark.parametrize("worktree_has_env", [True, False])
     async def test_keeps_the_compose_project_name(self, tmp_path: Path, worktree_has_env: bool) -> None:
-        from sova.git.worktree import link_worktree_env
-
         project = tmp_path / "project"
         project.mkdir()
         (project / ".env").write_text("A=1\n", encoding="utf-8")
@@ -421,8 +398,6 @@ class TestLinkWorktreeEnv:
         assert (worktree / ".env").read_text(encoding="utf-8") == "A=1\nCOMPOSE_PROJECT_NAME=project\n"
 
     async def test_an_entry_that_fails_to_copy_does_not_stop_the_others(self, tmp_path: Path) -> None:
-        from sova.git.worktree import link_worktree_env
-
         project = tmp_path / "project"
         project.mkdir()
         (project / "a.txt").write_text("a", encoding="utf-8")
@@ -442,8 +417,6 @@ class TestLinkWorktreeEnv:
         assert (worktree / "b.txt").exists()
 
     async def test_compose_project_name_failure_is_not_fatal(self, tmp_path: Path) -> None:
-        from sova.git.worktree import link_worktree_env
-
         project = tmp_path / "project"
         project.mkdir()
         (project / ".env").write_text("A=1\n", encoding="utf-8")
@@ -464,15 +437,11 @@ class TestExcludeVenvLink:
         return MagicMock(success=success, stdout=stdout)
 
     async def test_unresolvable_git_path_reports_failure(self, tmp_path: Path) -> None:
-        from sova.git.worktree import _exclude_venv_link
-
         results = [self._result(False), self._result(False)]
         with patch("sova.git.worktree.run", new_callable=AsyncMock, side_effect=results):
             assert await _exclude_venv_link(tmp_path) is False
 
     async def test_unwritable_exclude_file_reports_failure(self, tmp_path: Path) -> None:
-        from sova.git.worktree import _exclude_venv_link
-
         results = [self._result(False), self._result(True, "info/exclude\n")]
         with (
             patch("sova.git.worktree.run", new_callable=AsyncMock, side_effect=results),
@@ -486,8 +455,6 @@ class TestExcludeVenvLink:
 
 class TestValidateStepRegressions:
     async def test_no_regression_passes_gate(self, tmp_path: Path) -> None:
-        from sova.core.steps.validate import ValidateStep
-
         worktree = tmp_path / "worktree"
         (worktree / ".sova").mkdir(parents=True)
         baseline = BaselineSnapshot(
@@ -510,8 +477,6 @@ class TestValidateStepRegressions:
         assert gate.passed
 
     async def test_no_baseline_skips_regression_check(self, tmp_path: Path) -> None:
-        from sova.core.steps.validate import ValidateStep
-
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "wt", test_baseline_path=None)
         gate = await ValidateStep().verify_output(ctx)
 
@@ -520,8 +485,6 @@ class TestValidateStepRegressions:
     async def test_regression_loads_baseline_from_worktree_dir(self, tmp_path: Path) -> None:
         """Verify _check_regressions uses worktree_dir (where baseline is saved),
         not project_dir, when they differ."""
-        from sova.core.steps.validate import ValidateStep
-
         worktree = tmp_path / "worktree"
         project = tmp_path / "project"
         worktree.mkdir()
@@ -560,8 +523,6 @@ class TestValidateStepRegressions:
 
     @pytest.mark.parametrize(("mode", "runs_suite"), [("exit_code", False), ("per_test", True)])
     async def test_only_a_per_test_baseline_runs_the_suite(self, tmp_path: Path, mode: str, runs_suite: bool) -> None:
-        from sova.core.steps.validate import ValidateStep
-
         worktree = tmp_path / "worktree"
         save_baseline(BaselineSnapshot(mode=mode, exit_code=0, tests=[]), worktree)
         ctx = _make_ctx(tmp_path, worktree_dir=worktree, test_baseline_path=baseline_path(worktree))
@@ -580,8 +541,6 @@ class TestValidateStepRegressions:
         assert skip_logged is not runs_suite
 
     async def test_regression_check_failure_non_fatal(self, tmp_path: Path) -> None:
-        from sova.core.steps.validate import ValidateStep
-
         worktree = tmp_path / "worktree"
         (worktree / ".sova").mkdir(parents=True)
         baseline = BaselineSnapshot(mode="per_test", exit_code=0, tests=[])

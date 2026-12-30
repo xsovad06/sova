@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import shutil
+import subprocess
+import time
 from collections import deque
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import psutil
 import pytest
@@ -17,8 +21,27 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog.testing import capture_logs
 
+import sova.monitoring.system_metrics as rs
+from sova.config.models import MemoryGuardConfig
+from sova.dashboard.services import resource_service
+from sova.dashboard.services.resource_service import (
+    _downsample,
+    _summary_to_dict,
+    get_resource_samples,
+    get_resource_summary,
+    with_agent_variants,
+)
+from sova.dashboard.services.work_service import _resolve_variant, _run_to_dict, get_run, get_work_detail
 from sova.db.models import ResourceSampleRecord, ResourceSummaryRecord, StepExecution, TaskRun
 from sova.db.session import get_session
+from sova.monitoring.collector import ResourceSummary
+from sova.monitoring.cross_project import _aggregate_totals
+from sova.monitoring.models import ResourceSample
+from sova.monitoring.system_metrics import get_live_metrics, get_system_metrics
+from sova.runs.pool import AgentState, get_project_agents
+from sova.runs.resource import _compute_and_store_energy
+from sova.runs.status import _compute_live_fields
+from sova.utils.memory import KernelPressure
 from tests.conftest import page_source
 from tests.core_js import core_js_bundle, require_node
 
@@ -116,8 +139,6 @@ async def seed_run_without_resources(session: AsyncSession):
 class TestResourceService:
     @pytest.mark.asyncio
     async def test_get_resource_summary_with_data(self, session: AsyncSession, seed_run_with_resources) -> None:
-        from sova.dashboard.services.resource_service import get_resource_summary
-
         result = await get_resource_summary(session, seed_run_with_resources.id)
         assert result is not None
         assert result["run_id"] == seed_run_with_resources.id
@@ -131,23 +152,17 @@ class TestResourceService:
 
     @pytest.mark.asyncio
     async def test_get_resource_summary_no_data(self, session: AsyncSession, seed_run_without_resources) -> None:
-        from sova.dashboard.services.resource_service import get_resource_summary
-
         result = await get_resource_summary(session, seed_run_without_resources.id)
         assert result is not None
         assert result["summary"] is None
 
     @pytest.mark.asyncio
     async def test_get_resource_summary_nonexistent_run(self, session: AsyncSession) -> None:
-        from sova.dashboard.services.resource_service import get_resource_summary
-
         result = await get_resource_summary(session, 99999)
         assert result is None
 
     @pytest.mark.asyncio
     async def test_get_resource_samples(self, session: AsyncSession, seed_run_with_resources) -> None:
-        from sova.dashboard.services.resource_service import get_resource_samples
-
         result = await get_resource_samples(session, seed_run_with_resources.id)
         assert result is not None
         assert result["total_count"] == 10
@@ -160,8 +175,6 @@ class TestResourceService:
 
     @pytest.mark.asyncio
     async def test_get_resource_samples_downsampling(self, session: AsyncSession, seed_run_with_resources) -> None:
-        from sova.dashboard.services.resource_service import get_resource_samples
-
         result = await get_resource_samples(session, seed_run_with_resources.id, limit=5)
         assert result is not None
         assert result["total_count"] == 10
@@ -169,43 +182,29 @@ class TestResourceService:
 
     @pytest.mark.asyncio
     async def test_get_resource_samples_nonexistent_run(self, session: AsyncSession) -> None:
-        from sova.dashboard.services.resource_service import get_resource_samples
-
         result = await get_resource_samples(session, 99999)
         assert result is None
 
     def test_downsample_zero_limit_raises(self) -> None:
-        from sova.dashboard.services.resource_service import _downsample
-
         with pytest.raises(ValueError, match="limit must be positive"):
             _downsample(list(range(10)), 0)
 
 
 class TestWithAgentVariants:
     def setup_method(self) -> None:
-        from sova.dashboard.services import resource_service
-
         resource_service._variant_cache.clear()
 
     def teardown_method(self) -> None:
-        from sova.dashboard.services import resource_service
-
         resource_service._variant_cache.clear()
 
     @pytest.mark.asyncio
     async def test_with_agent_variants_no_agents_returns_metrics_unchanged(self) -> None:
-        from sova.dashboard.services.resource_service import with_agent_variants
-
         metrics = {"cpu_percent": 3.0, "agents": []}
         assert await with_agent_variants(metrics) is metrics
 
     @pytest.mark.asyncio
     async def test_with_agent_variants_reuses_a_fresh_lookup(self) -> None:
         """Every open page polls the metrics; the same run set within the TTL costs one lookup, a new set another."""
-        from unittest.mock import AsyncMock, patch
-
-        from sova.dashboard.services.resource_service import with_agent_variants
-
         lookup = AsyncMock(return_value={5: "developer"})
         with patch("sova.dashboard.services.work_service.get_run_variants", lookup):
             first = await with_agent_variants({"agents": [{"run_id": 5}]})
@@ -217,10 +216,6 @@ class TestWithAgentVariants:
 
     @pytest.mark.asyncio
     async def test_with_agent_variants_does_not_cache_a_failed_lookup(self) -> None:
-        from unittest.mock import AsyncMock, patch
-
-        from sova.dashboard.services.resource_service import with_agent_variants
-
         lookup = AsyncMock(side_effect=[RuntimeError("db down"), {5: "developer"}])
         with patch("sova.dashboard.services.work_service.get_run_variants", lookup):
             failed = await with_agent_variants({"agents": [{"run_id": 5}]})
@@ -235,9 +230,6 @@ class TestNoCpuReadingYet:
 
     @staticmethod
     def _agent_with_unmeasured_sample(run_id: int):
-        from sova.monitoring.models import ResourceSample
-        from sova.runs.pool import AgentState
-
         process = MagicMock()
         process.pid = 12345
         agent = AgentState(run_id=run_id, issue="60", role="developer", process=process)
@@ -260,9 +252,6 @@ class TestNoCpuReadingYet:
         return agent
 
     def test_live_metrics_report_null_cpu_with_the_memory_reading(self) -> None:
-        from sova.monitoring.system_metrics import get_live_metrics
-        from sova.runs.pool import get_project_agents
-
         pa = get_project_agents()
         pa.agents[880] = self._agent_with_unmeasured_sample(880)
         try:
@@ -272,8 +261,6 @@ class TestNoCpuReadingYet:
         assert result == {"run_id": 880, "cpu_percent": None, "memory_rss_bytes": 150_000_000}
 
     def test_fleet_totals_sum_only_the_measured_agents(self) -> None:
-        from sova.monitoring.cross_project import _aggregate_totals
-
         project = {
             "agent_slots": {"used": 2, "max": 4},
             "agents": [
@@ -289,8 +276,6 @@ class TestNoCpuReadingYet:
         assert totals["agents_running"] == 2
 
     def test_agent_status_live_fields_report_null_cpu(self) -> None:
-        from sova.runs.status import _compute_live_fields
-
         agent = self._agent_with_unmeasured_sample(883)
         fields = _compute_live_fields(MagicMock(id=883), {883: agent})
         assert fields["cpu_percent"] is None
@@ -335,12 +320,6 @@ class TestResourceRouter:
 
     @pytest.mark.asyncio
     async def test_live_metrics_endpoint_with_agent(self, client: AsyncClient) -> None:
-        from collections import deque
-        from unittest.mock import MagicMock
-
-        from sova.monitoring.models import ResourceSample
-        from sova.runs.pool import AgentState, get_project_agents
-
         pa = get_project_agents()
         mock_process = MagicMock()
         mock_process.pid = 12345
@@ -379,14 +358,10 @@ class TestResourceRouter:
 
 class TestWorkHistoryHelpers:
     def test_resolve_variant_researcher(self) -> None:
-        from sova.dashboard.services.work_service import _resolve_variant
-
         result = _resolve_variant({"research", "spec"}, None, "researcher", None)
         assert result == "researcher"
 
     def test_resolve_variant_developer_fallback(self) -> None:
-        from sova.dashboard.services.work_service import _resolve_variant
-
         result = _resolve_variant({"develop", "commit"}, "develop", "developer", None)
         assert result == "developer"
 
@@ -396,8 +371,6 @@ class TestRunToDict:
     async def test_run_to_dict_skips_an_unloaded_summary_without_lazy_loading(
         self, session: AsyncSession, seed_run_with_resources
     ) -> None:
-        from sova.dashboard.services.work_service import _run_to_dict
-
         session.expire(seed_run_with_resources, ["resource_summary"])
 
         with capture_logs() as logs:
@@ -414,8 +387,6 @@ class TestRunToDict:
     async def test_run_to_dict_keeps_a_missing_peak_cpu_as_none(
         self, session: AsyncSession, seed_run_without_resources
     ) -> None:
-        from sova.dashboard.services.work_service import get_run
-
         session.add(
             ResourceSummaryRecord(
                 task_run_id=seed_run_without_resources.id,
@@ -437,8 +408,6 @@ class TestRunToDict:
     async def test_get_work_detail_includes_the_summary_of_a_held_run(
         self, session: AsyncSession, seed_run_with_resources
     ) -> None:
-        from sova.dashboard.services.work_service import get_work_detail
-
         detail = await get_work_detail(session, seed_run_with_resources.id)
 
         assert detail is not None
@@ -447,20 +416,14 @@ class TestRunToDict:
 
     @pytest.mark.asyncio
     async def test_get_work_detail_returns_none_for_unknown_run(self, session: AsyncSession) -> None:
-        from sova.dashboard.services.work_service import get_work_detail
-
         assert await get_work_detail(session, 999_999) is None
 
 
 class TestSystemMetricsService:
     def setup_method(self) -> None:
-        import sova.monitoring.system_metrics as rs
-
         rs._metrics_cache.clear()
 
     def test_returns_available_and_system_data(self) -> None:
-        from sova.monitoring.system_metrics import get_system_metrics
-
         result = get_system_metrics()
         assert result["available"] is True
         assert "system" in result
@@ -477,8 +440,6 @@ class TestSystemMetricsService:
         assert isinstance(sys["cpu_percent"], (int, float))
 
     def test_load_avg_present_on_unix(self) -> None:
-        from sova.monitoring.system_metrics import get_system_metrics
-
         result = get_system_metrics()
         # On macOS/Linux, load_avg should be a list of 3 floats
         if hasattr(os, "getloadavg"):
@@ -487,8 +448,6 @@ class TestSystemMetricsService:
 
     @pytest.mark.parametrize("error", [RuntimeError("no psutil"), psutil.AccessDenied(pid=1)])
     def test_a_machine_nothing_can_be_read_from_is_not_available(self, error: Exception) -> None:
-        import sova.monitoring.system_metrics as rs
-
         with patch("psutil.cpu_percent", side_effect=error), patch("psutil.virtual_memory", side_effect=error):
             result = rs.get_system_metrics()
         assert result == {"available": False}
@@ -496,10 +455,6 @@ class TestSystemMetricsService:
 
     def test_a_failed_memory_read_keeps_the_kernel_verdict(self) -> None:
         """A start is refused on the kernel level alone, so the payload must still say why (issue #1750)."""
-        import sova.monitoring.system_metrics as rs
-        from sova.config.models import MemoryGuardConfig
-        from sova.utils.memory import KernelPressure
-
         with (
             patch("psutil.virtual_memory", side_effect=OSError("host_statistics64")),
             patch("sova.utils.memory.read_kernel_pressure", return_value=KernelPressure.CRITICAL),
@@ -519,8 +474,6 @@ class TestSystemMetricsService:
 
 class TestSystemMetricsRouter:
     def setup_method(self) -> None:
-        import sova.monitoring.system_metrics as rs
-
         rs._metrics_cache.clear()
 
     @pytest.mark.asyncio
@@ -538,8 +491,6 @@ class TestSystemMetricsRouter:
 
     @pytest.mark.asyncio
     async def test_agent_rows_carry_the_pipeline_variant(self, client: AsyncClient, session: AsyncSession) -> None:
-        from sova.runs.pool import AgentState, get_project_agents
-
         async with session.begin():
             # At monitor_ci, a step both pipelines share: only the step history tells the address-review run apart.
             address = TaskRun(
@@ -579,32 +530,22 @@ class TestSystemMetricsRouter:
 
 class TestSystemMetricsHistory:
     def setup_method(self) -> None:
-        import sova.monitoring.system_metrics as rs
-
         # The machine reading is cached under _MACHINE_CACHE_KEY and appends to the history: start every test without
         # either, so no test depends on what an earlier one (in any order, on any worker) left within the TTL.
         rs._metrics_cache.clear()
         rs._system_metrics_history.clear()
 
     def teardown_method(self) -> None:
-        import sova.monitoring.system_metrics as rs
-
         rs._metrics_cache.clear()
         rs._system_metrics_history.clear()
 
     def test_expired_cache_entries_are_evicted(self) -> None:
-        import time
-
-        import sova.monitoring.system_metrics as rs
-
         rs._metrics_cache["other-project"] = (time.monotonic() - rs._METRICS_CACHE_TTL - 1, {})
         rs.get_system_metrics("this-project")
         assert set(rs._metrics_cache) == {"this-project", rs._MACHINE_CACHE_KEY}
 
     def test_a_project_answer_expires_with_the_machine_reading_it_reuses(self) -> None:
         """A project polled late in the machine reading's TTL must not serve that reading for another full TTL."""
-
-        import sova.monitoring.system_metrics as rs
 
         rs.get_system_metrics("stamp-alpha")
         machine_stamp = rs._metrics_cache[rs._MACHINE_CACHE_KEY][0]
@@ -618,8 +559,6 @@ class TestSystemMetricsHistory:
 
     @pytest.mark.asyncio
     async def test_history_endpoint_500(self, client: AsyncClient) -> None:
-        from unittest.mock import patch
-
         target = "sova.monitoring.system_metrics.get_system_metrics_history"
         with patch(target, side_effect=RuntimeError("oops")):
             resp = await client.get("/api/resources/system/history")
@@ -652,11 +591,6 @@ class TestComputeAndStoreEnergy:
     @pytest.mark.asyncio
     async def test_computes_and_stores(self, session: AsyncSession) -> None:
         """End-to-end: _compute_and_store_energy updates ResourceSummaryRecord."""
-        from unittest.mock import patch
-
-        from sova.monitoring.collector import ResourceSummary
-        from sova.runs.resource import _compute_and_store_energy
-
         now = datetime.now(timezone.utc)
         run = TaskRun(
             issue_number="300",
@@ -720,11 +654,6 @@ class TestComputeAndStoreEnergy:
     @pytest.mark.asyncio
     async def test_no_task_run_noop(self) -> None:
         """Missing TaskRun is a no-op."""
-        from unittest.mock import patch
-
-        from sova.monitoring.collector import ResourceSummary
-        from sova.runs.resource import _compute_and_store_energy
-
         summary = ResourceSummary(
             sample_count=5,
             peak_cpu_percent=40.0,
@@ -742,9 +671,6 @@ class TestComputeAndStoreEnergy:
     @pytest.mark.asyncio
     async def test_zero_duration_noop(self, session: AsyncSession) -> None:
         """Zero-duration estimate returns None, no DB update."""
-        from sova.monitoring.collector import ResourceSummary
-        from sova.runs.resource import _compute_and_store_energy
-
         now = datetime.now(timezone.utc)
         run = TaskRun(
             issue_number="301",
@@ -794,8 +720,6 @@ class TestComputeAndStoreEnergy:
 class TestSummaryToDictEnergy:
     @pytest.mark.asyncio
     async def test_includes_energy_fields(self, session: AsyncSession) -> None:
-        from sova.dashboard.services.resource_service import _summary_to_dict
-
         now = datetime.now(timezone.utc)
         run = TaskRun(
             issue_number="400",
@@ -848,10 +772,6 @@ class TestCpuRenderingInTheClient:
 
     @staticmethod
     def _format(values: list[float | None], name: str = "formatCpuCores") -> list[str]:
-        import json
-        import shutil
-        import subprocess
-
         if shutil.which("node") is None:
             if os.environ.get("CI"):
                 pytest.fail(f"node is required in CI: {name} is evaluated with node")
@@ -916,10 +836,6 @@ class TestCpuRenderingInTheClient:
         The script slices the helpers (``machineProjects`` to ``agentLabel``) out of the widget source, failing with a
         message naming the marker when one is renamed or moved, and runs them with ``isHub()`` answering *hub*.
         """
-        import json
-        import shutil
-        import subprocess
-
         if shutil.which("node") is None:
             if os.environ.get("CI"):
                 pytest.fail("node is required in CI: the Machine section's helpers are evaluated with node")
@@ -950,8 +866,6 @@ class TestCpuRenderingInTheClient:
 
     @classmethod
     def _machine_rows(cls, projects: list[dict]) -> list[dict]:
-        import json
-
         return cls._widget_call(f"machineProjectRows({json.dumps(projects)})")  # type: ignore[return-value]
 
     @staticmethod
@@ -1025,9 +939,6 @@ class TestCpuRenderingInTheClient:
     @staticmethod
     def _memory_view(samples: list[dict]) -> list[dict]:
         """Draw each ``system`` sample in turn into base.html's own rows, as the widget's poll does, with node."""
-        import json
-        import subprocess
-
         require_node("node is required to draw the resource popup's memory rows")
         static = TestCpuRenderingInTheClient._STATIC
         base = (TestCpuRenderingInTheClient._TEMPLATES / "base.html").read_text(encoding="utf-8")

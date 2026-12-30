@@ -7,16 +7,21 @@ planner send OpenAI model names to the Claude CLI, and its dashboard commands sp
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
-from sova.config.models import CodexConfig, LLMConfig, ProjectConfig
+from sova.config.models import CodexConfig, LLMConfig, OversightConfig, ProjectConfig
+from sova.dashboard.app import create_app
+from sova.dashboard.services import settings_service
 from sova.ipc import runtime as runtime_mod
 from sova.llm import client
 from sova.llm.models import LLMResult
+from sova.oversight.agent import OversightAgent
+from sova.runs import lifecycle as agent_lifecycle
 from sova.runs.pool import set_server_project_dir
 
 
@@ -81,8 +86,6 @@ class TestSettingsReloadOnMultiProjectServer:
     """A settings save for one project must not swap the server-wide provider or runtime to that project's."""
 
     async def test_llm_save_drops_that_projects_provider_without_replacing_the_global_one(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import settings_service
-
         rbac, turnpike = _project(tmp_path, "rbac"), _project(tmp_path, "turnpike")
         set_server_project_dir(_project(tmp_path, "hub"))
         client.enable_project_scoped_providers()
@@ -98,8 +101,6 @@ class TestSettingsReloadOnMultiProjectServer:
     async def test_runtime_save_drops_that_projects_runtime_without_replacing_the_global_one(
         self, tmp_path: Path
     ) -> None:
-        from sova.dashboard.services import settings_service
-
         rbac, turnpike = _project(tmp_path, "rbac"), _project(tmp_path, "turnpike")
         set_server_project_dir(_project(tmp_path, "hub"))
         runtime_mod.enable_project_scoped_runtimes()
@@ -116,8 +117,6 @@ class TestSettingsReloadOnMultiProjectServer:
         self, tmp_path: Path, target: str
     ) -> None:
         """Callers with no project in scope still use the global provider and runtime: they must switch too."""
-        from sova.dashboard.services import settings_service
-
         hub = _project(tmp_path, "hub")
         set_server_project_dir(hub)
         client.enable_project_scoped_providers()
@@ -137,8 +136,6 @@ class TestSettingsReloadOnMultiProjectServer:
     @pytest.mark.parametrize("target", ["llm", "runtime"])
     async def test_a_save_without_scoping_reloads_the_global_backend(self, tmp_path: Path, target: str) -> None:
         """A single-project server has no per-project registry: every save swaps the one global backend."""
-        from sova.dashboard.services import settings_service
-
         rbac = _project(tmp_path, "rbac")
         cfg = _openai_cfg()
         with (
@@ -157,8 +154,6 @@ class TestOffTheEventLoop:
     """Building a project's provider or runtime reads its config or the keyring: never on the event loop."""
 
     async def test_provider_for_async_builds_a_missing_provider_in_a_worker_thread(self, tmp_path: Path) -> None:
-        import threading
-
         rbac = _project(tmp_path, "rbac")
         loop_thread = threading.get_ident()
         built_on: list[int] = []
@@ -177,10 +172,6 @@ class TestOffTheEventLoop:
 
     async def test_start_agent_runtime_is_resolved_off_the_loop_after_an_invalidation(self, tmp_path: Path) -> None:
         """A settings save empties the cache; the next spawn's config read must not run on the loop."""
-        import threading
-
-        from sova.runs import lifecycle as agent_lifecycle
-
         rbac = _project(tmp_path, "rbac")
         loop_thread = threading.get_ident()
         loaded_on: list[int] = []
@@ -210,8 +201,6 @@ class TestOffTheEventLoop:
         load.assert_not_called()
 
     async def test_runtime_for_async_builds_the_projects_runtime_in_a_worker_thread(self, tmp_path: Path) -> None:
-        import threading
-
         rbac = _project(tmp_path, "rbac")
         loop_thread = threading.get_ident()
         built_on: list[int] = []
@@ -236,9 +225,6 @@ class TestOffTheEventLoop:
 
 class TestOversightProvider:
     async def test_unscoped_oversight_uses_the_global_provider_without_loading_config(self, tmp_path: Path) -> None:
-        from sova.config.models import OversightConfig
-        from sova.oversight.agent import OversightAgent
-
         agent = OversightAgent(OversightConfig(), project_dir=str(tmp_path))
         hub = object()
         with (
@@ -258,8 +244,6 @@ class TestServerLifespanScoping:
                 return client.project_scoped_providers_enabled(), runtime_mod.project_scoped_runtimes_enabled()
 
     async def test_single_project_server_keeps_the_global_backends(self, tmp_path: Path) -> None:
-        from sova.dashboard.app import create_app
-
         project = _project(tmp_path, "solo")
         (project / ".claude").mkdir()
         client.enable_project_scoped_providers()  # a stale switch from an earlier server must be turned off

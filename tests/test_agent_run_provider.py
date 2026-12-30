@@ -9,7 +9,9 @@ from pathlib import Path
 import aiosqlite
 import pytest
 
+from sova.awareness import _PROVIDER_REGISTRY
 from sova.awareness.base import ItemCategory
+from sova.awareness.providers.agent_runs import AgentRunProvider
 from sova.config.models import AwarenessConfig
 
 # ---------------------------------------------------------------------------
@@ -78,8 +80,6 @@ def _handoff(needs_human: bool = False, next_action: str = "") -> str:
 
 @pytest.mark.asyncio
 async def test_is_configured_false_when_no_projects(monkeypatch: pytest.MonkeyPatch) -> None:
-    from sova.awareness.providers.agent_runs import AgentRunProvider
-
     monkeypatch.setattr("sova.awareness.providers.agent_runs.list_projects", lambda: {})
     provider = AgentRunProvider(AwarenessConfig())
     assert await provider.is_configured() is False
@@ -92,8 +92,6 @@ async def test_is_configured_false_when_no_projects(monkeypatch: pytest.MonkeyPa
 
 @pytest.mark.asyncio
 async def test_fetch_items_empty_when_no_projects(monkeypatch: pytest.MonkeyPatch) -> None:
-    from sova.awareness.providers.agent_runs import AgentRunProvider
-
     monkeypatch.setattr("sova.awareness.providers.agent_runs.list_projects", lambda: {})
     provider = AgentRunProvider(AwarenessConfig())
     items = await provider.fetch_items()
@@ -102,8 +100,6 @@ async def test_fetch_items_empty_when_no_projects(monkeypatch: pytest.MonkeyPatc
 
 @pytest.mark.asyncio
 async def test_fetch_items_skips_missing_db(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    from sova.awareness.providers.agent_runs import AgentRunProvider
-
     no_db_path = tmp_path / "no-db-project"
     no_db_path.mkdir()
     monkeypatch.setattr(
@@ -117,8 +113,6 @@ async def test_fetch_items_skips_missing_db(monkeypatch: pytest.MonkeyPatch, tmp
 
 @pytest.mark.asyncio
 async def test_fetch_items_skips_db_without_task_runs_table(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from sova.awareness.providers.agent_runs import AgentRunProvider
-
     db_path = tmp_path / ".claude" / "sova.db"
     db_path.parent.mkdir(parents=True)
     async with aiosqlite.connect(str(db_path)) as db:
@@ -455,8 +449,6 @@ async def test_null_issue_number_no_crash(tmp_path: Path, monkeypatch: pytest.Mo
 
 async def _fetch_for(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rows: list[dict]) -> dict[int, ItemCategory]:
     """Fetch items for one project holding *rows*, keyed by run id."""
-    from sova.awareness.providers.agent_runs import AgentRunProvider
-
     db_path = tmp_path / ".claude" / "sova.db"
     db_path.parent.mkdir(parents=True)
     await _make_db(db_path, rows)
@@ -514,6 +506,4 @@ async def test_an_older_informational_run_keeps_its_category(tmp_path: Path, mon
 
 
 def test_provider_auto_registered() -> None:
-    from sova.awareness import _PROVIDER_REGISTRY
-
     assert "agent_runs" in _PROVIDER_REGISTRY

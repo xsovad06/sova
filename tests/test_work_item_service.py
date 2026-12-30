@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -12,6 +13,8 @@ import pytest
 from sova.adapters.base import Task, TaskState
 from sova.adapters.priority import Priority
 from sova.config.models import ProjectConfig, TaskSourceConfig
+from sova.dashboard.routers.dependencies import _PR_STATE_ACTIONS, _PR_STATE_MAP
+from sova.dashboard.services import work_item_service
 from sova.dashboard.services.work_item_service import (
     GraphConfigError,
     _append_standalone_pr_items,
@@ -20,6 +23,7 @@ from sova.dashboard.services.work_item_service import (
     _build_task_item,
     _classify_queue_item,
     _extract_handoff_summary,
+    _fetch_all_sources,
     _format_pr_details,
     _format_running_agent,
     _format_sova_context,
@@ -28,7 +32,9 @@ from sova.dashboard.services.work_item_service import (
     _index_running_agents,
     _issues_linked_by_prs,
     _jira_project_prs,
+    _KnownGraph,
     _load_graph_or_none,
+    _lookup_outside_queue_tickets,
     board_exclusions,
     cancel_graph_builds,
     get_work_items,
@@ -37,18 +43,34 @@ from sova.dashboard.services.work_item_service import (
     next_task_exclusions,
     rank_graph_entries,
 )
+from sova.git.pr import PRReviewData
+from sova.supervisor import planner
 from sova.supervisor.dependency_graph import DependencyGraph
+from sova.supervisor.github_quota import GitHubQuotaStatus
+from sova.work import verdict as work_verdict
+from sova.work.pr_state import ComputedPRState
 from sova.work.state import (
     PRFacts,
     Resolution,
     WorkItemState,
     WorkStage,
+    build_pr_facts,
     compute_work_item_state,
     describe_reason_chain,
     get_actions,
     resolve_next_action,
     sort_items,
     work_stage,
+)
+from sova.work.verdict import (
+    TRUNCATED_KEY,
+    UNRESOLVED_KEY,
+    _cache_get,
+    _prewarm_verdict_cache,
+    clear_verdict_cache,
+    fetch_sova_verdicts,
+    parse_review_history,
+    resolve_sova_verdict,
 )
 
 
@@ -1029,8 +1051,6 @@ class TestGetWorkItems:
         assert item["jira_key"].upper() == "ARVAC-7"
 
     async def test_github_project_never_looks_up_jira_tickets(self) -> None:
-        from sova.dashboard.services.work_item_service import _lookup_outside_queue_tickets
-
         lookup = AsyncMock(return_value={})
         prs = [{"number": 1, "linked_issue": 7, "linked_jira_key": "ARVAC-7"}]
         with patch("sova.dashboard.services.jira_ticket_service.lookup_jira_tickets", lookup):
@@ -1040,8 +1060,6 @@ class TestGetWorkItems:
     async def test_lookup_skips_prs_the_queue_or_graph_covers(self) -> None:
         """Only a PR whose issue neither the queue nor the graph carries is looked up; a non-numeric linked issue
         is never a graph task and never raises."""
-        from sova.dashboard.services.work_item_service import _lookup_outside_queue_tickets
-
         graph = MagicMock()
         graph.get_task.side_effect = lambda n: object() if n == 5 else None
         cfg = ProjectConfig(
@@ -1319,8 +1337,6 @@ class TestParseReviewHistory:
 
     def test_review_without_marker_is_skipped(self) -> None:
         """A human review (no SOVA marker) must not satisfy the verdict scan."""
-        from sova.work.verdict import parse_review_history
-
         reviews = [{"state": "APPROVED", "body": "Looks good to me!", "submitted_at": "2026-01-01T00:00:00Z"}]
         result = parse_review_history(reviews)
         assert result["has_sova_review"] is False
@@ -1331,15 +1347,12 @@ class TestResolveSovaVerdict:
 
     @pytest.mark.asyncio
     async def test_no_pr_number_returns_no_review(self) -> None:
-        from sova.work.verdict import resolve_sova_verdict
-
         result = await resolve_sova_verdict("42", pr_number=None)
         assert result["has_sova_review"] is False
 
     @pytest.mark.asyncio
     async def test_no_login_to_trust_fails_closed(self, monkeypatch) -> None:
         """No configured github_user and no active gh account: fail closed, not unfiltered."""
-        from sova.work.verdict import UNRESOLVED_KEY, resolve_sova_verdict
 
         async def _no_active_user() -> str | None:
             return None
@@ -1358,8 +1371,6 @@ class TestResolveSovaVerdict:
     @pytest.mark.asyncio
     async def test_unconfigured_github_user_falls_back_to_active_gh_account(self, monkeypatch) -> None:
         """No configured github_user: trust the ambient gh account instead of disabling the filter."""
-        from sova.git.pr import PRReviewData
-        from sova.work.verdict import resolve_sova_verdict
 
         async def _active_user() -> str | None:
             return "dsova06"
@@ -1397,8 +1408,6 @@ class TestResolveSovaVerdict:
 
     @pytest.mark.asyncio
     async def test_fetch_failure_fails_open(self, monkeypatch) -> None:
-        from sova.work.verdict import UNRESOLVED_KEY, resolve_sova_verdict
-
         async def _boom(pr_numbers, *, repo, github_user=""):
             raise RuntimeError("API down")
 
@@ -1412,14 +1421,6 @@ class TestResolveSovaVerdict:
     @pytest.mark.asyncio
     async def test_truncated_history_fails_closed(self, monkeypatch) -> None:
         """A last-30 window that missed older reviews must not report an undercount."""
-        from sova.git.pr import PRReviewData
-        from sova.work.verdict import (
-            TRUNCATED_KEY,
-            UNRESOLVED_KEY,
-            clear_verdict_cache,
-            resolve_sova_verdict,
-        )
-
         clear_verdict_cache()
 
         async def _truncated(pr_numbers, *, repo, github_user=""):
@@ -1449,9 +1450,6 @@ class TestResolveSovaVerdict:
 
     @pytest.mark.asyncio
     async def test_prewarm_resolves_many_prs_in_one_call(self, monkeypatch) -> None:
-        from sova.git.pr import PRReviewData
-        from sova.work.verdict import clear_verdict_cache, fetch_sova_verdicts
-
         clear_verdict_cache()
         seen: list[list[int]] = []
 
@@ -1491,9 +1489,6 @@ class TestResolveSovaVerdict:
 
     @pytest.mark.asyncio
     async def test_cache_hit_skips_refetch(self, monkeypatch) -> None:
-        from sova.git.pr import PRReviewData
-        from sova.work.verdict import clear_verdict_cache, resolve_sova_verdict
-
         clear_verdict_cache()
         calls = 0
 
@@ -1515,9 +1510,6 @@ class TestResolveSovaVerdict:
     @pytest.mark.asyncio
     async def test_same_pr_number_in_two_projects_does_not_share_verdict(self, monkeypatch, tmp_path: Path) -> None:
         """The verdict cache must not let one project answer for another's PR number."""
-        from sova.git.pr import PRReviewData
-        from sova.work.verdict import clear_verdict_cache, resolve_sova_verdict
-
         clear_verdict_cache()
         repo_verdicts = {"org/project-a": "approve", "org/project-b": "revise"}
 
@@ -1556,8 +1548,6 @@ class TestPrewarmVerdictCache:
 
     @pytest.mark.asyncio
     async def test_no_login_to_trust_skips_prewarm_entirely(self, monkeypatch) -> None:
-        from sova.work.verdict import _cache_get, _prewarm_verdict_cache, clear_verdict_cache
-
         clear_verdict_cache()
 
         async def _no_active_user() -> str | None:
@@ -1581,8 +1571,6 @@ class TestFetchSovaVerdictsBatch:
 
     @pytest.mark.asyncio
     async def test_linked_and_unlinked_prs_both_resolve(self, monkeypatch) -> None:
-        from sova.work.verdict import fetch_sova_verdicts
-
         monkeypatch.setattr("sova.work.verdict.load_config", MagicMock(return_value=MagicMock()))
         monkeypatch.setattr(
             "sova.adapters.create_adapter",
@@ -1601,9 +1589,6 @@ class TestFetchSovaVerdictsBatch:
 
     @pytest.mark.asyncio
     async def test_resolve_sova_verdict_exception_does_not_abort_the_batch(self, monkeypatch) -> None:
-        from sova.work import verdict as work_verdict
-        from sova.work.verdict import fetch_sova_verdicts
-
         calls: list[tuple] = []
 
         async def _boom(*args, **kwargs):
@@ -1626,8 +1611,6 @@ class TestFetchAllSourcesProjectDir:
         project_dir, so it fell back to the request context or Path.cwd() instead of
         the explicit project_dir already in scope, letting a multi-project poll mix
         another project's PRs into this one's verdicts and integration gates."""
-        from sova.dashboard.services.work_item_service import _fetch_all_sources
-
         with (
             patch(
                 "sova.dashboard.services.queue_service.get_priority_queue",
@@ -1661,9 +1644,6 @@ class TestBuildPrFactsMergeState:
     def test_unresolved_verdict_sets_review_history_unresolved(self) -> None:
         """A verdict dict carrying UNRESOLVED_KEY (GitHub unreachable) must flow
         through to PRFacts so resolve_next_action() can fail closed on it."""
-        from sova.work.state import build_pr_facts
-        from sova.work.verdict import UNRESOLVED_KEY
-
         facts = build_pr_facts(
             {"state": "OPEN", "ci_status": "passed", "mergeable": "MERGEABLE"},
             {"has_sova_review": False, "address_cycles": 0, UNRESOLVED_KEY: True},
@@ -1721,9 +1701,6 @@ class TestAwaitingBotRereview:
         assert fragment in sentences[0]
 
     def test_dependency_graph_maps_awaiting_bot_rereview_to_awaiting_review(self) -> None:
-        from sova.dashboard.routers.dependencies import _PR_STATE_ACTIONS, _PR_STATE_MAP
-        from sova.work.pr_state import ComputedPRState
-
         pr_state = _PR_STATE_MAP[ComputedPRState.AWAITING_BOT_REREVIEW]
         assert pr_state == "awaiting_review"
         assert all(a.get("id") != "integrate-pr" for a in _PR_STATE_ACTIONS.get(pr_state, []))
@@ -1759,10 +1736,6 @@ class TestAwaitingBotRereview:
 
     def test_planner_passes_awaiting_bot_rereview_through_as_text(self) -> None:
         """The planner only prints computed_state into its prompt table; it keys no bucket on it."""
-        import inspect
-
-        from sova.supervisor import planner
-
         source = inspect.getsource(planner)
         assert "ComputedPRState" not in source
         assert "approved_ci_green" not in source
@@ -1774,8 +1747,6 @@ class TestApiHealth:
     @pytest.mark.asyncio
     async def test_api_health_rate_limited(self, monkeypatch, tmp_path) -> None:
         """When GitHub quota tracker reports limited, api_health reflects it."""
-        from sova.supervisor.github_quota import GitHubQuotaStatus
-
         monkeypatch.setattr(
             "sova.dashboard.services.work_item_service._fetch_all_sources",
             AsyncMock(return_value=([], [], [], {"agents": [], "completed": []})),
@@ -1799,8 +1770,6 @@ class TestApiHealth:
     @pytest.mark.asyncio
     async def test_api_health_ok_when_not_limited(self, monkeypatch, tmp_path) -> None:
         """When GitHub quota tracker reports OK, api_health is ok."""
-        from sova.supervisor.github_quota import GitHubQuotaStatus
-
         monkeypatch.setattr(
             "sova.dashboard.services.work_item_service._fetch_all_sources",
             AsyncMock(return_value=([], [], [], {"agents": [], "completed": []})),
@@ -1850,8 +1819,6 @@ class TestApiHealth:
 
 def _known(graph: DependencyGraph):
     """A graph as ``work_item_service`` remembers a finished build."""
-    from sova.dashboard.services.work_item_service import _KnownGraph
-
     return _KnownGraph(graph=graph, built_at=time.monotonic(), digest="")
 
 
@@ -1864,8 +1831,6 @@ def _graph_task(
     milestone: str = "",
     ready: bool = True,
 ) -> Task:
-    from sova.adapters.priority import Priority
-
     all_labels = list(labels or [])
     if ready:
         all_labels.append("agent:ready")
@@ -2037,8 +2002,6 @@ class TestBoundedGraphLoad:
 
     @pytest.mark.asyncio
     async def test_a_successful_build_clears_the_recorded_failure(self, _no_real_dependency_graph) -> None:
-        from sova.dashboard.services import work_item_service
-
         work_item_service._graph_failures[_graph_key(None)] = (0.0, RuntimeError("old"))  # long past any backoff
         _no_real_dependency_graph.return_value = DependencyGraph([])
 
@@ -2069,8 +2032,6 @@ class TestBoundedGraphLoad:
         self, _no_real_dependency_graph
     ) -> None:
         """One transient tracker error must not turn every card to blocked (the spec's stale-graph edge case)."""
-        from sova.dashboard.services import work_item_service
-
         graph = DependencyGraph([_graph_task(1)])
         _no_real_dependency_graph.side_effect = [graph, RuntimeError("tracker down")]
 
@@ -2096,8 +2057,6 @@ class TestBoundedGraphLoad:
         self, _no_real_dependency_graph
     ) -> None:
         """Other open boards showed the graph forget_graph() dropped (a priority change), so the next one is news."""
-        from sova.dashboard.services import work_item_service
-
         notified: list[Path] = []
 
         async def listener(project_dir: Path) -> None:
@@ -2120,8 +2079,6 @@ class TestBoundedGraphLoad:
         self, _no_real_dependency_graph
     ) -> None:
         """The board must hear that its ranking is old, and that it is current again, not every failed attempt."""
-        from sova.dashboard.services import work_item_service
-
         notified: list[Path] = []
 
         async def listener(project_dir: Path) -> None:
@@ -2181,8 +2138,6 @@ class TestForgetGraph:
 
     @pytest.mark.asyncio
     async def test_the_last_graph_and_a_recorded_failure_are_dropped(self) -> None:
-        from sova.dashboard.services import work_item_service
-
         work_item_service._last_graphs[_graph_key(None)] = _known(DependencyGraph([_graph_task(1)]))
         work_item_service._graph_failures[_graph_key(None)] = (0.0, RuntimeError("old"))
 
@@ -2193,8 +2148,6 @@ class TestForgetGraph:
 
     @pytest.mark.asyncio
     async def test_a_retired_build_is_still_cancelled_at_shutdown(self, _no_real_dependency_graph) -> None:
-        from sova.dashboard.services import work_item_service
-
         async def hang(project_dir, milestone=""):
             await asyncio.Event().wait()
 
@@ -2212,8 +2165,6 @@ class TestForgetGraph:
 
     @pytest.mark.asyncio
     async def test_a_retired_build_is_untracked_once_it_finishes(self, _no_real_dependency_graph) -> None:
-        from sova.dashboard.services import work_item_service
-
         release = asyncio.Event()
 
         async def slow_load(project_dir, milestone=""):
@@ -2242,8 +2193,6 @@ class TestRankingGraphLoad:
     @pytest.mark.asyncio
     async def test_a_previous_graph_answers_at_once_while_the_rebuild_hangs(self, _no_real_dependency_graph) -> None:
         """The board and Up next must not stall on the tracker each time the 180 s graph cache expires (#1459)."""
-        from sova.dashboard.services import work_item_service
-
         first = DependencyGraph([_graph_task(1)])
         second = DependencyGraph([_graph_task(1), _graph_task(2)])
         release = asyncio.Event()

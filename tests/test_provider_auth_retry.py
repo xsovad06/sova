@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from sova.config.loader import invalidate_config_cache
+from sova.config.models import LLMConfig
 from sova.llm import client
 from sova.llm.errors import (
     ConfigurationError,
@@ -277,9 +278,6 @@ class TestRetryDestination:
     async def test_a_changed_destination_gets_no_replay(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: dict[str, str]
     ) -> None:
-        from sova.config.models import LLMConfig
-        from sova.llm import client
-
         base = {"provider": "openai", "model": "gpt-5"}
         configs = [LLMConfig(**base), LLMConfig(**{**base, **changed})]
         monkeypatch.setattr(client, "create_provider", lambda _llm, _dir: MagicMock())
@@ -293,9 +291,6 @@ class TestRetryDestination:
             client.enable_project_scoped_providers(False)
 
     def test_a_config_read_before_a_save_is_not_cached(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        from sova.config.models import LLMConfig
-        from sova.llm import client
-
         def build_during_a_save(_llm: object, _dir: object) -> MagicMock:
             client.clear_project_providers()
             return MagicMock()

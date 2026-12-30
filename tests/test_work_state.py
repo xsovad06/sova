@@ -7,7 +7,7 @@ import pytest
 from sova.adapters.base import Task, TaskState
 from sova.supervisor.dependency_graph import DependencyGraph
 from sova.supervisor.suitability import SuitabilityMode, assess_suitability
-from sova.work.state import WorkStage, work_stage
+from sova.work.state import WorkStage, start_action, work_stage
 
 # (labels, stage with nothing open to wait for, stage with an open dependency), at least one row per mode.
 _STAGE_BY_LABELS = [
@@ -66,8 +66,6 @@ class TestStartAction:
         ],
     )
     def test_a_pre_pr_state_starts_the_agent_its_stage_needs(self, state: str, role: str, label: str) -> None:
-        from sova.work.state import start_action
-
         action = start_action(state, 1418)
 
         assert action is not None

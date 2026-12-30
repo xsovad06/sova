@@ -9,11 +9,17 @@ import logging.handlers
 import time
 from pathlib import Path
 from typing import IO
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import structlog
 from structlog.testing import capture_logs
 
+from sova.cli.commands.run import _run_workflow
+from sova.config.models import ProjectConfig
+from sova.roles.base import RoleResult
+from sova.utils import logging as logging_mod
+from sova.utils.logging import _release_rotation_locks, _rotate_unowned_log, get_logger, rotation_kwargs, setup_logging
 from tests.conftest import configure_test_logging
 
 try:
@@ -36,8 +42,6 @@ def log_dir(tmp_path: Path) -> Path:
 @pytest.fixture(autouse=True)
 def cleanup_logging():
     """Clean up logging handlers, rotation locks and the test structlog config between tests."""
-    from sova.utils.logging import _release_rotation_locks
-
     # Clear all handlers before test
     root = logging.getLogger()
     for handler in root.handlers[:]:
@@ -99,8 +103,6 @@ class TestLogRotation:
 
     def test_setup_logging_without_log_file(self) -> None:
         """setup_logging() without log_file does not create a RotatingFileHandler."""
-        from sova.utils.logging import setup_logging
-
         setup_logging()
 
         root = logging.getLogger()
@@ -112,14 +114,10 @@ class TestRotationKwargs:
     """rotation_kwargs() is the one place a configured rotation limit is translated."""
 
     def test_forwards_configured_values(self) -> None:
-        from sova.utils.logging import rotation_kwargs
-
         assert rotation_kwargs(1024, 2) == {"max_bytes": 1024, "backup_count": 2}
 
     def test_omits_zero_so_setup_logging_defaults_apply(self) -> None:
         """maxBytes=0 never rolls over, so 0 must mean "use the default", not "never rotate"."""
-        from sova.utils.logging import rotation_kwargs
-
         assert rotation_kwargs(0, 0) == {}
         assert rotation_kwargs(1024, 0) == {"max_bytes": 1024}
         assert rotation_kwargs(0, 2) == {"backup_count": 2}
@@ -129,8 +127,6 @@ class TestOnlyTheServerRotates:
     """`sova run` shares .claude/sova.log with the server, and only the server rolls it over (issue #1675)."""
 
     def test_an_appending_writer_follows_a_rotation_it_did_not_make(self, log_dir: Path) -> None:
-        from sova.utils.logging import get_logger, setup_logging
-
         log_file = log_dir / "sova.log"
         setup_logging(log_file=log_file, rotate=False, max_bytes=1)
         handlers = [h for h in logging.getLogger().handlers if getattr(h, "baseFilename", None) == str(log_file)]
@@ -144,12 +140,6 @@ class TestOnlyTheServerRotates:
         assert "after.rotation" in log_file.read_text(encoding="utf-8")
 
     async def test_run_workflow_appends_without_rotating(self, tmp_path: Path) -> None:
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.cli.commands.run import _run_workflow
-        from sova.config.models import ProjectConfig
-        from sova.roles.base import RoleResult
-
         cfg = ProjectConfig(server={"log_max_bytes": 4096, "log_backup_count": 9})
         role = MagicMock()
         role.name = "researcher"
@@ -199,8 +189,6 @@ class TestRotationIsOptIn:
     """Only the server claims rotation; a caller that forgets the flag appends (issue #1675)."""
 
     def test_the_default_writer_does_not_rotate(self, log_dir: Path) -> None:
-        from sova.utils.logging import setup_logging
-
         log_file = log_dir / "sova.log"
         setup_logging(log_file=log_file)
 
@@ -241,8 +229,6 @@ class TestOneRotationOwner:
     """With no server for the project, a `sova run` still bounds its log, one process at a time (issue #1675)."""
 
     def test_an_unowned_oversized_log_is_rolled_over_once_at_start(self, log_dir: Path) -> None:
-        from sova.utils.logging import setup_logging
-
         log_file = log_dir / "sova.log"
         log_file.write_text("x" * 200, encoding="utf-8")
         (log_dir / "sova.log.1").write_text("older", encoding="utf-8")
@@ -256,8 +242,6 @@ class TestOneRotationOwner:
     @pytest.mark.parametrize(("max_bytes", "backup_count"), [(0, 2), (100, 0), (-1, 2)])
     def test_a_non_positive_limit_never_rolls_over(self, log_dir: Path, max_bytes: int, backup_count: int) -> None:
         """As in RotatingFileHandler, maxBytes or backupCount of 0 means never roll over."""
-        from sova.utils.logging import _rotate_unowned_log
-
         log_file = log_dir / "sova.log"
         log_file.write_text("x" * 200, encoding="utf-8")
 
@@ -267,8 +251,6 @@ class TestOneRotationOwner:
         assert log_file.read_text(encoding="utf-8") == "x" * 200
 
     def test_a_log_whose_rotation_is_owned_elsewhere_is_never_rolled_over(self, log_dir: Path) -> None:
-        from sova.utils.logging import setup_logging
-
         log_file = log_dir / "sova.log"
         log_file.write_text("x" * 200, encoding="utf-8")
         owner = _hold_lock(log_file)
@@ -281,8 +263,6 @@ class TestOneRotationOwner:
         assert log_file.read_text(encoding="utf-8").startswith("x" * 200)
 
     def test_the_rotating_server_holds_the_lock_for_its_lifetime(self, log_dir: Path) -> None:
-        from sova.utils.logging import setup_logging
-
         log_file = log_dir / "sova.log"
         setup_logging(log_file=log_file, rotate=True, max_bytes=1024, backup_count=3)
 
@@ -297,8 +277,6 @@ class TestServerTakesOverAHeldLock:
     def test_rotation_waits_for_the_lock_then_the_server_takes_over(
         self, log_dir: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from sova.utils import logging as logging_mod
-
         monkeypatch.setattr(logging_mod, "_OWNER_RETRY_S", 0.0)
         log_file = log_dir / "sova.log"
         renames_by_holder: list[bool] = []
@@ -338,8 +316,6 @@ class TestServerTakesOverAHeldLock:
     def test_a_waiting_server_follows_a_rollover_the_holder_made(
         self, log_dir: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from sova.utils import logging as logging_mod
-
         monkeypatch.setattr(logging_mod, "_OWNER_RETRY_S", 0.0)
         log_file = log_dir / "sova.log"
         holder = _hold_lock(log_file)
@@ -364,8 +340,6 @@ class TestLockFailures:
     def test_try_lock_closes_the_file_and_raises_on_a_non_contention_error(
         self, log_dir: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from sova.utils import logging as logging_mod
-
         opened: list[IO[str]] = []
 
         def recording_open(*args: object, **kwargs: object) -> IO[str]:
@@ -390,8 +364,6 @@ class TestLockFailures:
     def test_an_unusable_lock_leaves_the_server_the_single_owner_and_is_logged(
         self, log_dir: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        from sova.utils import logging as logging_mod
-
         def failing_flock(_fd: int, _op: int) -> None:
             raise OSError(errno.EOPNOTSUPP, "operation not supported")
 

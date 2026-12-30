@@ -2,39 +2,65 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
 import re
+import site
+import sqlite3
+import subprocess
+import sys
 import typing
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from click.testing import Result
 from pydantic import BaseModel, ValidationError
+from sqlalchemy import select
 from structlog.testing import capture_logs
+from typer.testing import CliRunner
 
+from sova.adapters.priority import Priority
+from sova.cli.app import app
+from sova.cli.commands.project import _verify_install
+from sova.config import db_loader, registry
+from sova.config.db_loader import (
+    _flatten_config_dict,
+    _is_db_confirmed_empty,
+    _rows_to_nested,
+    _save_config_to_db_sync,
+    _try_load_from_db,
+    save_config_to_db,
+)
 from sova.config.loader import load_config
 from sova.config.models import (
+    _VALID_PRIORITY_LEVELS,
+    RUNTIME_MODEL_PIN_ROLES,
     AgentConfig,
+    CodexConfig,
     CommitConfig,
     ConfidenceConfig,
+    DashboardConfig,
+    NetworkGuardConfig,
     PipelineDefinitions,
     ProjectConfig,
     ReviewConfig,
+    ServerConfig,
     TaskSourceConfig,
     TriageConfig,
     ValidateConfig,
 )
+from sova.config.registry import _validate_project_path
+from sova.core.steps import get_address_review_step_names, get_developer_step_names, get_researcher_step_names
+from sova.dashboard.services.setup_service import TomlConfig, generate_config_dict
+from sova.db.models import ProjectSetting
+from sova.db.session import get_session, init_db
 
 pytestmark = pytest.mark.usefixtures("migrated_db_from_template")
 
 
 def test_pipeline_definitions_defaults_match_builtin_pipelines() -> None:
     """PipelineDefinitions defaults mirror the hardcoded factories in core/steps."""
-    from sova.core.steps import (
-        get_address_review_step_names,
-        get_developer_step_names,
-        get_researcher_step_names,
-    )
-
     defs = PipelineDefinitions()
     assert defs.developer == get_developer_step_names()
     assert defs.address_review == get_address_review_step_names()
@@ -43,8 +69,6 @@ def test_pipeline_definitions_defaults_match_builtin_pipelines() -> None:
 
 def test_server_config_log_rotation_defaults() -> None:
     """ServerConfig has correct log rotation defaults."""
-    from sova.config.models import ServerConfig
-
     cfg = ServerConfig()
     assert cfg.log_max_bytes == 10_485_760  # 10 MB
     assert cfg.log_backup_count == 5
@@ -65,29 +89,21 @@ check_cmd = "make check"
 
 @pytest.mark.parametrize("value", [[0], [-4], ["12"], [True], "12"])
 def test_dashboard_hidden_issues_rejects_anything_but_positive_ints(value: object) -> None:
-    from sova.config.models import DashboardConfig
-
     with pytest.raises(ValidationError):
         DashboardConfig(hidden_issues=value)
 
 
 def test_dashboard_hidden_issues_accepts_positive_ints() -> None:
-    from sova.config.models import DashboardConfig
-
     assert DashboardConfig(hidden_issues=[3, 12]).hidden_issues == [3, 12]
 
 
 def test_agent_runtime_accepts_codex() -> None:
     """agent.runtime = "codex" is a valid Literal value."""
-    from sova.config.models import AgentConfig
-
     cfg = AgentConfig(runtime="codex")
     assert cfg.runtime == "codex"
 
 
 def test_codex_config_defaults() -> None:
-    from sova.config.models import CodexConfig
-
     cfg = CodexConfig()
     assert cfg.model == ""
     assert cfg.sandbox == "workspace-write"
@@ -97,8 +113,6 @@ def test_codex_config_defaults() -> None:
 
 def test_codex_config_rejects_danger_full_access() -> None:
     """danger-full-access must be unreachable from config: it is absent from the Literal."""
-    from sova.config.models import CodexConfig
-
     with pytest.raises(ValidationError):
         CodexConfig(sandbox="danger-full-access")
 
@@ -110,8 +124,6 @@ def test_codex_config_rejects_non_positive_reader_drain_timeout() -> None:
     non-positive value would silently disable stream-failure detection on
     every Codex agent exit rather than raising a loud config error.
     """
-    from sova.config.models import CodexConfig
-
     with pytest.raises(ValidationError):
         CodexConfig(reader_drain_timeout=0)
 
@@ -126,8 +138,6 @@ class TestProjectRegistry:
     """Tests for sova.config.registry."""
 
     def test_unregister(self, tmp_path: Path, monkeypatch: object) -> None:
-        from sova.config import registry
-
         reg_file = tmp_path / "projects.json"
         monkeypatch.setattr(registry, "_REGISTRY_FILE", reg_file)
         monkeypatch.setattr(registry, "_REGISTRY_DIR", tmp_path)
@@ -141,8 +151,6 @@ class TestProjectRegistry:
         assert registry.list_projects() == {}
 
     def test_slug_deduplication(self, tmp_path: Path, monkeypatch: object) -> None:
-        from sova.config import registry
-
         reg_file = tmp_path / "projects.json"
         monkeypatch.setattr(registry, "_REGISTRY_FILE", reg_file)
         monkeypatch.setattr(registry, "_REGISTRY_DIR", tmp_path)
@@ -159,8 +167,6 @@ class TestProjectRegistry:
         assert slug2 == "proj-2"
 
     def test_find_slug_for_path(self, tmp_path: Path, monkeypatch: object) -> None:
-        from sova.config import registry
-
         reg_file = tmp_path / "projects.json"
         monkeypatch.setattr(registry, "_REGISTRY_FILE", reg_file)
         monkeypatch.setattr(registry, "_REGISTRY_DIR", tmp_path)
@@ -173,8 +179,6 @@ class TestProjectRegistry:
         assert registry.find_slug_for_path(tmp_path / "other") is None
 
     def test_re_register_same_path(self, tmp_path: Path, monkeypatch: object) -> None:
-        from sova.config import registry
-
         reg_file = tmp_path / "projects.json"
         monkeypatch.setattr(registry, "_REGISTRY_FILE", reg_file)
         monkeypatch.setattr(registry, "_REGISTRY_DIR", tmp_path)
@@ -187,8 +191,6 @@ class TestProjectRegistry:
         assert slug1 == slug2  # Same path re-registers under same slug
 
     def test_validate_project_path_rejects_file(self, tmp_path: Path) -> None:
-        from sova.config.registry import _validate_project_path
-
         f = tmp_path / "file.txt"
         f.write_text("data")
         with pytest.raises(ValueError, match="Not a directory"):
@@ -207,10 +209,6 @@ class TestHomeConfigIsolation:
     """
 
     def test_registry_resolves_under_fake_home(self) -> None:
-        import os
-
-        from sova.config import registry
-
         real_home = os.path.expanduser("~")
 
         assert registry._REGISTRY_DIR.is_relative_to(Path.home())
@@ -245,9 +243,6 @@ class TestConfidenceConfig:
 
 class TestJiraPriorityMappingConfig:
     def test_valid_levels_match_the_priority_registry(self) -> None:
-        from sova.adapters.priority import Priority
-        from sova.config.models import _VALID_PRIORITY_LEVELS
-
         assert {p.value for p in Priority} == _VALID_PRIORITY_LEVELS
 
 
@@ -269,16 +264,12 @@ class TestJiraStatusMappingConfig:
 
 class TestFlattenConfigDict:
     def test_nested_keys(self) -> None:
-        from sova.config.db_loader import _flatten_config_dict
-
         result = _flatten_config_dict({"task_source": {"type": "github"}, "agent": {"model": "opus"}})
         assert result == {"task_source.type": "github", "agent.model": "opus"}
 
 
 class TestSaveConfigToDbSync:
     def test_skips_when_no_db_file(self, tmp_path: Path) -> None:
-        from sova.config.db_loader import _save_config_to_db_sync
-
         with capture_logs() as logs:
             _save_config_to_db_sync(tmp_path, {"github_repo": "a/b"})
 
@@ -286,11 +277,6 @@ class TestSaveConfigToDbSync:
         assert not (tmp_path / ".claude" / "sova.db").exists()
 
     def test_idempotent_upsert(self, tmp_path: Path) -> None:
-        import asyncio
-
-        from sova.config.db_loader import _save_config_to_db_sync, _try_load_from_db
-        from sova.db.session import init_db
-
         asyncio.run(init_db(tmp_path))
         _save_config_to_db_sync(tmp_path, {"github_repo": "first/repo"})
         _save_config_to_db_sync(tmp_path, {"github_repo": "second/repo"})
@@ -299,11 +285,6 @@ class TestSaveConfigToDbSync:
         assert loaded["github_repo"] == "second/repo"
 
     def test_jira_to_github_removes_stale_keys(self, tmp_path: Path) -> None:
-        import asyncio
-
-        from sova.config.db_loader import _save_config_to_db_sync, _try_load_from_db
-        from sova.db.session import init_db
-
         asyncio.run(init_db(tmp_path))
         jira_config = {
             "github_repo": "",
@@ -337,12 +318,6 @@ class TestSaveConfigToDbSync:
 
     def test_immediate_lock_rolls_back_and_is_swallowed(self, tmp_path: Path) -> None:
         """A write failure under only_if_empty rolls back, re-raises, and is swallowed by the sync bridge."""
-        import asyncio
-        from unittest.mock import patch
-
-        from sova.config import db_loader
-        from sova.db.session import init_db
-
         asyncio.run(init_db(tmp_path))
         with (
             patch.object(db_loader, "_write_flat_config", side_effect=RuntimeError("disk full")),
@@ -355,12 +330,6 @@ class TestSaveConfigToDbSync:
 
     def test_is_db_confirmed_empty_fails_closed_on_error(self, tmp_path: Path) -> None:
         """Any error probing the DB reports not-confirmed-empty rather than raising."""
-        import asyncio
-        from unittest.mock import patch
-
-        from sova.config.db_loader import _is_db_confirmed_empty
-        from sova.db.session import init_db
-
         asyncio.run(init_db(tmp_path))
         with patch("sqlalchemy.create_engine", side_effect=RuntimeError("engine unavailable")):
             assert _is_db_confirmed_empty(tmp_path) is False
@@ -368,11 +337,6 @@ class TestSaveConfigToDbSync:
 
 async def _load_all_settings(session: object) -> dict[str, object] | None:
     """Read back every row written by save_config_to_db, as a nested dict."""
-    from sqlalchemy import select
-
-    from sova.config.db_loader import _rows_to_nested
-    from sova.db.models import ProjectSetting
-
     result = await session.execute(select(ProjectSetting).order_by(ProjectSetting.key))
     return _rows_to_nested(result.scalars().all())
 
@@ -381,9 +345,6 @@ async def _load_all_settings(session: object) -> dict[str, object] | None:
 @pytest.mark.usefixtures("reset_db_rows")
 class TestSaveConfigToDbAsync:
     async def test_jira_to_github_removes_stale_keys_async(self) -> None:
-        from sova.config.db_loader import save_config_to_db
-        from sova.db.session import get_session
-
         async with await get_session() as session:
             async with session.begin():
                 await save_config_to_db(
@@ -419,8 +380,6 @@ class TestSaveConfigToDbAsync:
 
 class TestGenerateConfigDict:
     def test_jira_config(self) -> None:
-        from sova.dashboard.services.setup_service import TomlConfig, generate_config_dict
-
         cfg = TomlConfig(
             task_source="jira",
             jira_base_url="https://jira.example.com",
@@ -440,8 +399,6 @@ class TestGenerateConfigDict:
 
 class TestVerifyInstall:
     def test_no_config_anywhere(self, tmp_path: Path) -> None:
-        from sova.cli.commands.project import _verify_install
-
         (tmp_path / ".claude" / "commands").mkdir(parents=True)
         (tmp_path / ".claude" / "commands" / "test.md").write_text("# test")
         (tmp_path / ".claude" / "agent-memory").mkdir(parents=True)
@@ -449,12 +406,6 @@ class TestVerifyInstall:
         assert any("no configuration found" in p for p in problems)
 
     def test_warns_about_legacy_toml_alongside_db(self, tmp_path: Path) -> None:
-        import asyncio
-
-        from sova.cli.commands.project import _verify_install
-        from sova.config.db_loader import _save_config_to_db_sync
-        from sova.db.session import init_db
-
         asyncio.run(init_db(tmp_path))
         _save_config_to_db_sync(tmp_path, {"github_repo": "a/b"})
         (tmp_path / "sova.toml").write_text("github_repo = 'a/b'")
@@ -487,8 +438,6 @@ def test_validate_config_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
 
 class TestNetworkGuardConfig:
     def test_defaults(self) -> None:
-        from sova.config.models import NetworkGuardConfig
-
         cfg = NetworkGuardConfig()
         assert cfg.enabled is True
         assert cfg.block_spawns is True
@@ -623,10 +572,6 @@ def test_the_unread_field_guard_does_not_count_an_attribute_assignment_as_a_read
 
 def _run_config_get(key: str, project: Path) -> Result:
     """Invoke `sova config get <key> --project <project>` against the real app."""
-    from typer.testing import CliRunner
-
-    from sova.cli.app import app
-
     return CliRunner().invoke(app, ["config", "get", key, "--project", str(project)])
 
 
@@ -680,12 +625,6 @@ class TestConfigGet:
         Run in a real subprocess: this suite's `configure_test_logging()` deliberately
         binds structlog to stdout, so an in-process `CliRunner` cannot see the default.
         """
-        import os
-        import site
-        import sqlite3
-        import subprocess
-        import sys
-
         claude_dir = tmp_path / ".claude"
         claude_dir.mkdir()
         conn = sqlite3.connect(claude_dir / "sova.db")
@@ -745,8 +684,6 @@ class TestRoleRuntimeModel:
 
     def test_pin_roles_are_exactly_the_roles_with_a_field(self) -> None:
         """resolve_runtime_model_pin() gates both pin sources on this one set."""
-        from sova.config.models import RUNTIME_MODEL_PIN_ROLES
-
         assert RUNTIME_MODEL_PIN_ROLES == frozenset({"developer"})
 
 
@@ -780,37 +717,25 @@ class TestProjectRegistryUnreadable:
 
     @pytest.fixture
     def unreadable_registry(self) -> Path:
-        from sova.config import registry
-
         registry._REGISTRY_DIR.mkdir(parents=True, exist_ok=True)
         registry._REGISTRY_FILE.write_bytes(b'{"alpha": "/somewhere\xff"}')
         return registry._REGISTRY_FILE
 
     def test_lookups_treat_it_as_empty(self, unreadable_registry: Path) -> None:
-        from sova.config import registry
-
         assert registry.list_projects() == {}
         assert registry.has_projects() is False
 
     def test_unregister_refuses_and_keeps_the_file(self, unreadable_registry: Path) -> None:
-        from sova.config import registry
-
         original = unreadable_registry.read_bytes()
         with pytest.raises(RuntimeError, match="unreadable or malformed"):
             registry.unregister_project("alpha")
         assert unreadable_registry.read_bytes() == original
 
     def test_the_error_is_still_a_runtime_error(self) -> None:
-        from sova.config import registry
-
         assert issubclass(registry.RegistryUnreadableError, RuntimeError)
 
     def test_a_failed_save_leaves_the_previous_registry_readable(self, tmp_path: Path) -> None:
         """The refusal above turns a truncated registry into a standing failure, so a save must not truncate."""
-        from unittest.mock import patch
-
-        from sova.config import registry
-
         first = tmp_path / "first"
         first.mkdir()
         second = tmp_path / "second"

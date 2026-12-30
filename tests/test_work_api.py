@@ -5,6 +5,8 @@ Split from tests/test_dashboard.py; see docs/testing-guidelines.md, "Test File L
 
 from __future__ import annotations
 
+import asyncio
+import re
 from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -13,10 +15,37 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from sova.db.models import StepExecution, TaskRun
+from sova.adapters.base import Task, TaskState
+from sova.dashboard.routers import work as work_router
+from sova.dashboard.services import action_registry
+from sova.dashboard.services.queue_service import (
+    _ACTIONABLE_STATES,
+    _RECOMMENDED_ACTION,
+    _STATE_PRIORITY,
+    VALID_STATES_FOR_ACTION,
+    _enrich_spec_status,
+    _get_last_runs_by_issue,
+    page_queue,
+)
+from sova.dashboard.services.work_item_service import _build_task_item
+from sova.dashboard.services.work_service import (
+    _TERMINAL,
+    get_active_work,
+    get_active_work_grouped,
+    get_run_steps,
+    get_runs_for_issue,
+    get_work_summary,
+    list_runs,
+    mark_run_failed,
+)
+from sova.db.limits import LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX
+from sova.db.models import StepExecution, TaskAssessmentRecord, TaskRun
 from sova.db.session import get_session
+from sova.llm.complexity import ComplexityTier
+from sova.work.state import WorkItemState
 from tests.conftest import DASHBOARD_DIR
 
 # Uses the shared per-worker in-memory DB, emptied before each test
@@ -35,8 +64,6 @@ pytestmark = pytest.mark.usefixtures("reset_db_rows")
 class TestQueueServicePrLookup:
     async def test_pr_number_from_latest_run(self) -> None:
         """When latest run has pr_number, it should be used directly."""
-        from sova.dashboard.services.queue_service import _get_last_runs_by_issue
-
         session = await get_session()
         async with session.begin():
             session.add(TaskRun(issue_number="113", role="developer", status="done", pr_number=130))
@@ -46,8 +73,6 @@ class TestQueueServicePrLookup:
 
     async def test_unreadable_run_history_is_none_not_empty(self) -> None:
         """No runs and could-not-read differ: the board marks an in-review issue with no run as having no PR."""
-        from sova.dashboard.services.queue_service import _get_last_runs_by_issue
-
         with patch("sova.dashboard.services.queue_service.get_session", side_effect=OSError("db gone")):
             assert await _get_last_runs_by_issue(None) is None
 
@@ -61,8 +86,6 @@ class TestQueuePage:
     ]
 
     def test_page_queue_since_leaves_out_an_unreadable_creation_time(self) -> None:
-        from sova.dashboard.services.queue_service import page_queue
-
         items = [{"issue": "5", "created_at": "not a date"}, {"issue": "6", "created_at": "2026-12-02T00:00:00Z"}]
         page = page_queue(items, limit=10, since=datetime(2026, 12, 1, tzinfo=timezone.utc))
         assert [item["issue"] for item in page["queue"]] == ["6"]
@@ -77,10 +100,6 @@ class TestQueuePage:
 
 def test_the_queue_page_asks_for_exactly_the_server_ceiling() -> None:
     """The Queue page requests ``LIST_LIMIT_MAX`` rows: a lowered ceiling would turn its request into a 422."""
-    import re
-
-    from sova.db.limits import LIST_LIMIT_MAX
-
     source = (DASHBOARD_DIR / "static" / "js" / "pages" / "queue" / "queue.js").read_text(encoding="utf-8")
     limits = re.findall(r"/queue\?limit=(\d+)", source)
     assert limits, "the Queue page no longer requests a limit: update this test"
@@ -91,30 +110,18 @@ class TestQueueServiceEnrichment:
     """Tests for NEEDS_SPEC inclusion and recommended actions in queue_service."""
 
     def test_needs_spec_in_actionable_states(self) -> None:
-        from sova.adapters.base import TaskState
-        from sova.dashboard.services.queue_service import _ACTIONABLE_STATES
-
         assert TaskState.NEEDS_SPEC in _ACTIONABLE_STATES
 
     def test_needs_spec_has_state_priority(self) -> None:
-        from sova.adapters.base import TaskState
-        from sova.dashboard.services.queue_service import _STATE_PRIORITY
-
         assert TaskState.NEEDS_SPEC in _STATE_PRIORITY
         assert _STATE_PRIORITY[TaskState.NEEDS_SPEC] > _STATE_PRIORITY[TaskState.BACKLOG]
 
     def test_needs_spec_recommended_action(self) -> None:
-        from sova.adapters.base import TaskState
-        from sova.dashboard.services.queue_service import _RECOMMENDED_ACTION, VALID_STATES_FOR_ACTION
-
         # The researcher only accepts TRIAGED, so a parked NEEDS_SPEC issue exits through harden.
         assert _RECOMMENDED_ACTION[TaskState.NEEDS_SPEC] == "harden"
         assert TaskState.NEEDS_SPEC in VALID_STATES_FOR_ACTION["harden"]
 
     def test_researched_default_action_is_review_spec(self) -> None:
-        from sova.adapters.base import TaskState
-        from sova.dashboard.services.queue_service import _RECOMMENDED_ACTION
-
         assert _RECOMMENDED_ACTION[TaskState.RESEARCHED] == "review_spec"
 
 
@@ -134,8 +141,6 @@ class TestEnrichSpecStatus:
     async def test_researched_spec_action(
         self, tmp_path: Path, spec: dict[str, str] | None, expected_status: str, expected_action: str
     ) -> None:
-        from sova.dashboard.services.queue_service import _enrich_spec_status
-
         queue = [{"state": "researched", "issue": "10", "action": "review_spec"}]
         with patch("sova.core.spec_utils.read_spec", return_value=spec):
             await _enrich_spec_status(queue, tmp_path)
@@ -143,10 +148,6 @@ class TestEnrichSpecStatus:
         assert queue[0]["action"] == expected_action
 
     async def test_read_spec_exception_falls_back_to_missing(self, tmp_path: Path) -> None:
-        from unittest.mock import patch
-
-        from sova.dashboard.services.queue_service import _enrich_spec_status
-
         queue = [{"state": "researched", "issue": "14", "action": "review_spec"}]
         with patch(
             "sova.core.spec_utils.read_spec",
@@ -190,8 +191,6 @@ class TestWorkAPI:
 
     async def test_work_mark_failed_stops_agent(self, client: AsyncClient, session: AsyncSession) -> None:
         """Mark-failed should call stop_agent before updating the DB."""
-        from unittest.mock import AsyncMock, patch
-
         now = datetime.now(timezone.utc)
         run = TaskRun(issue_number="99", role="developer", status="running", started_at=now)
         session.add(run)
@@ -212,12 +211,6 @@ class TestWorkAPI:
 
         The outcome is recorded on the issue's action, so the card shows it when the rebase ends.
         """
-        import asyncio
-        from unittest.mock import AsyncMock, patch
-
-        from sova.dashboard.routers import work as work_router
-        from sova.dashboard.services import action_registry
-
         action_registry.reset_actions()
         expected = {"status": "success", "pr_number": 123, "conflicts_resolved": 2}
         with patch(
@@ -359,9 +352,6 @@ class TestWorkServiceDirect:
         assert "total" in data
 
     async def test_get_work_summary_active_is_not_capped_by_the_list_limit(self, session: AsyncSession) -> None:
-        from sova.dashboard.services.work_service import get_active_work, get_active_work_grouped, get_work_summary
-        from sova.db.limits import LIST_LIMIT_DEFAULT
-
         now = datetime.now(timezone.utc)
         async with session.begin():
             session.add_all(
@@ -377,8 +367,6 @@ class TestWorkServiceDirect:
 
     async def test_get_work_summary_active_matches_the_grouping(self, session: AsyncSession) -> None:
         """Superseded issues drop out, and the issue-less runs count once, as get_active_work_grouped() groups them."""
-        from sova.dashboard.services.work_service import get_active_work_grouped, get_work_summary
-
         now = datetime.now(timezone.utc)
         async with session.begin():
             session.add(TaskRun(issue_number="7", role="dev", status="developing", started_at=now))
@@ -397,8 +385,6 @@ class TestWorkServiceDirect:
         assert (await get_work_summary(session))["active"] == len(await get_active_work_grouped(session)) == 2
 
     async def test_mark_run_failed(self, session: AsyncSession) -> None:
-        from sova.dashboard.services.work_service import mark_run_failed
-
         async with session.begin():
             run = TaskRun(issue_number="1", role="dev", status="developing")
             session.add(run)
@@ -411,8 +397,6 @@ class TestWorkServiceDirect:
         assert result["error_message"] == "Manually stopped"
 
     async def test_mark_run_failed_rejects_terminal(self, session: AsyncSession) -> None:
-        from sova.dashboard.services.work_service import mark_run_failed
-
         async with session.begin():
             run = TaskRun(issue_number="1", role="dev", status="done")
             session.add(run)
@@ -425,14 +409,10 @@ class TestWorkServiceDirect:
         assert "already done" in result["error"]
 
     async def test_mark_run_failed_returns_none_for_missing(self, session: AsyncSession) -> None:
-        from sova.dashboard.services.work_service import mark_run_failed
-
         result = await mark_run_failed(session, 999)
         assert result is None
 
     async def test_list_runs_status_filter(self, session: AsyncSession) -> None:
-        from sova.dashboard.services.work_service import list_runs
-
         now = datetime.now(timezone.utc)
         async with session.begin():
             session.add(TaskRun(issue_number="1", role="dev", status="done", started_at=now))
@@ -443,8 +423,6 @@ class TestWorkServiceDirect:
         assert result[0]["status"] == "running"
 
     async def test_get_runs_for_issue_keeps_the_newest_within_limit(self, session: AsyncSession) -> None:
-        from sova.dashboard.services.work_service import get_runs_for_issue
-
         now = datetime.now(timezone.utc)
         async with session.begin():
             for age in (3, 1, 2):
@@ -456,8 +434,6 @@ class TestWorkServiceDirect:
         assert [r["role"] for r in result] == ["dev1", "dev2"]
 
     async def test_terminal_set_includes_interrupted(self) -> None:
-        from sova.dashboard.services.work_service import _TERMINAL
-
         assert "interrupted" in _TERMINAL
         assert "done" in _TERMINAL
         assert "failed" in _TERMINAL
@@ -465,8 +441,6 @@ class TestWorkServiceDirect:
         assert "developing" not in _TERMINAL
 
     async def test_get_run_steps_deduplicates(self, session: AsyncSession) -> None:
-        from sova.dashboard.services.work_service import get_run_steps
-
         now = datetime.now(timezone.utc)
         async with session.begin():
             run = TaskRun(issue_number="11", role="developer", status="done", started_at=now, ended_at=now)
@@ -547,9 +521,6 @@ class TestWorkItemAwaitingApprovalFallback:
 
     def test_awaiting_approval_no_handoff_synthesizes_spec_actions(self) -> None:
         """When handoff file is missing, synthesize approve/reject actions for the UI."""
-        from sova.dashboard.services.work_item_service import _build_task_item
-        from sova.work.state import WorkItemState
-
         task = {
             "issue": 258,
             "state": "in_progress",
@@ -567,9 +538,6 @@ class TestWorkItemAwaitingApprovalFallback:
 
     def test_awaiting_approval_with_handoff_uses_handoff_actions(self) -> None:
         """When handoff file exists, use its actions instead of synthesized ones."""
-        from sova.dashboard.services.work_item_service import _build_task_item
-        from sova.work.state import WorkItemState
-
         task = {
             "issue": 99,
             "state": "in_progress",
@@ -597,16 +565,12 @@ class TestComplexityEndpoint:
 
         Tests that need a task patch ``sova.adapters.create_adapter`` themselves, which takes precedence.
         """
-        from unittest.mock import AsyncMock, patch
-
         adapter = AsyncMock()
         adapter.get_task = AsyncMock(return_value=None)
         with patch("sova.adapters.create_adapter", return_value=adapter):
             yield
 
     async def test_complexity_from_db_assessment(self, client: AsyncClient, session: AsyncSession) -> None:
-        from sova.db.models import TaskAssessmentRecord
-
         record = TaskAssessmentRecord(
             issue_number="99",
             suitability="suitable",
@@ -628,8 +592,6 @@ class TestComplexityEndpoint:
         assert "model_options" not in data
 
     async def test_complexity_suggestion_id_falls_back_to_alias_on_resolve_failure(self, client: AsyncClient) -> None:
-        from unittest.mock import AsyncMock, patch
-
         mock_adapter = AsyncMock()
         mock_adapter.get_task = AsyncMock(side_effect=RuntimeError("API error"))
 
@@ -642,10 +604,6 @@ class TestComplexityEndpoint:
         assert resp.json()["suggested_model_id"] == "sonnet"
 
     async def test_complexity_fallback_to_adapter(self, client: AsyncClient) -> None:
-        from unittest.mock import AsyncMock, patch
-
-        from sova.adapters.base import Task
-
         mock_task = Task(
             id="100",
             title="Refactor the authentication module",
@@ -667,10 +625,6 @@ class TestComplexityEndpoint:
     async def test_complexity_survives_a_failed_assessment_lookup(self, client: AsyncClient) -> None:
         """With the issue unreadable, a database failure on the stored-assessment lookup costs the fallback, not
         the launch modal: the tier is moderate."""
-        from unittest.mock import AsyncMock, patch
-
-        from sqlalchemy.exc import OperationalError
-
         with patch(
             "sova.dashboard.services.llm_suggestion_service.get_session",
             new_callable=AsyncMock,
@@ -685,11 +639,6 @@ class TestComplexityEndpoint:
     async def test_unreadable_issue_takes_the_spec_rating_before_the_stored_assessment(
         self, client: AsyncClient, session: AsyncSession
     ) -> None:
-        from unittest.mock import patch
-
-        from sova.db.models import TaskAssessmentRecord
-        from sova.llm.complexity import ComplexityTier
-
         session.add(
             TaskAssessmentRecord(
                 issue_number="104",
@@ -730,8 +679,6 @@ class TestWorkItemReasonChainPayload:
         return pr
 
     def _build(self, **kwargs: object) -> dict:
-        from sova.dashboard.services.work_item_service import _build_task_item
-
         return _build_task_item(self._task(), **kwargs)  # type: ignore[arg-type]
 
     def test_standing_sova_revise_verdict_is_named(self) -> None:

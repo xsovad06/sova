@@ -4,6 +4,7 @@ templates in ``feed_narration``."""
 
 from __future__ import annotations
 
+import inspect
 import re
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
@@ -14,11 +15,13 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from sova.core.state import TASK_RUN_TERMINAL
 from sova.dashboard.services import (
     feed_activity_service,
     feed_narration,
     snapshot_service,
     work_history_service,
+    work_service,
 )
 from sova.dashboard.services.feed_activity_service import build_activity, resolve_zone
 from sova.db.models import FeedEventRecord, StepExecution, TaskRun
@@ -418,9 +421,6 @@ class TestKillAttention:
 
 class TestOneDefinitionOfFinished:
     def test_the_history_and_the_feed_share_one_terminal_set(self) -> None:
-        from sova.core.state import TASK_RUN_TERMINAL
-        from sova.dashboard.services import work_service
-
         assert work_service._TERMINAL == TASK_RUN_TERMINAL
         assert "awaiting_approval" in TASK_RUN_TERMINAL
 
@@ -473,8 +473,6 @@ class TestStaleAndMergedStates:
 class TestNoModelCalls:
     def test_the_modules_do_not_import_a_provider_or_runtime(self) -> None:
         """A module that bound ``get_provider`` by name would bypass the patches below, so the imports are checked."""
-        import inspect
-
         for module in (feed_activity_service, feed_narration):
             source = inspect.getsource(module)
             assert not re.search(r"^\s*(from|import)\s+sova\.(llm|core\.agent_dispatch)", source, re.MULTILINE)

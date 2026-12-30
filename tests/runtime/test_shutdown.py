@@ -18,7 +18,12 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from structlog.testing import capture_logs
 
-from sova.runs.pool import AgentState
+from sova.dashboard.services.batch_service import BatchJob, _active_batches, cancel_all_batches
+from sova.ipc.testing import MockAgentProcess
+from sova.runs import resource as agent_resource
+from sova.runs.finalize import _wait_and_finalize
+from sova.runs.pool import AgentState, get_project_agents
+from sova.runs.resource import cancel_background_tasks
 
 
 @pytest.mark.runtime
@@ -67,12 +72,6 @@ class TestShutdownCancelsBatchTasks:
 
     async def test_cancel_all_batches_stops_running_batches(self, tmp_path: Path) -> None:
         """cancel_all_batches() cancels tasks in _active_batches."""
-        from sova.dashboard.services.batch_service import (
-            BatchJob,
-            _active_batches,
-            cancel_all_batches,
-        )
-
         finished = False
 
         async def _fake_batch() -> None:
@@ -102,9 +101,6 @@ class TestShutdownCancelsAllAgentTasks:
 
     async def test_cancels_reader_stderr_resource_tasks(self, clean_agent_state) -> None:
         """cancel_background_tasks() cancels all three per-agent task types."""
-        from sova.runs.pool import get_project_agents
-        from sova.runs.resource import cancel_background_tasks
-
         pa = get_project_agents()
         mock_process = MagicMock()
         mock_process.pid = 99999
@@ -129,9 +125,6 @@ class TestShutdownCancelsAllAgentTasks:
 
     async def test_stops_resource_collectors(self, clean_agent_state) -> None:
         """cancel_background_tasks() stops ResourceCollectors on each agent."""
-        from sova.runs.pool import get_project_agents
-        from sova.runs.resource import cancel_background_tasks
-
         pa = get_project_agents()
         mock_process = MagicMock()
         mock_process.pid = 99999
@@ -154,8 +147,6 @@ class TestShutdownTimeout:
 
     async def test_cancel_background_tasks_timeout_on_stuck_task(self) -> None:
         """If a task's CancelledError handler blocks, shutdown still completes."""
-        from sova.runs import resource as agent_resource
-        from sova.runs.resource import cancel_background_tasks
 
         async def _sticky_task() -> None:
             try:
@@ -188,10 +179,6 @@ class TestWaitAndFinalizeCancellation:
 
     async def test_cancellation_terminates_process(self) -> None:
         """When _wait_and_finalize is cancelled, it terminates the agent process."""
-        from sova.ipc.testing import MockAgentProcess
-        from sova.runs.finalize import _wait_and_finalize
-        from sova.runs.pool import AgentState, get_project_agents
-
         pa = get_project_agents()
         process = MockAgentProcess(should_hang=True)
         agent = AgentState(run_id=9999, issue="999", role="developer", process=process)

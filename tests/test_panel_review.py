@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import warnings
 from decimal import Decimal
 from unittest.mock import AsyncMock, patch
 
@@ -20,6 +21,7 @@ from sova.core.review.panel import (
 )
 from sova.llm.models import LLMResult
 from sova.roles.reviewer import ReviewFinding, ReviewResult
+from sova.utils.review_markers import reviewed_nothing
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``).
@@ -171,8 +173,6 @@ class TestRunPanelReview:
         assert result.summary == "All dimensions report no issues: code looks good."
 
     async def test_one_dimension_failing_still_counts_as_a_partial_review(self) -> None:
-        from sova.utils.review_markers import reviewed_nothing
-
         panel_config = ReviewPanelConfig(enabled=True, combined=False, dimensions=["correctness", "security"])
 
         async def mock_invoke(prompt, *, model=None, task_type=None, cwd=None, **kwargs):
@@ -367,8 +367,6 @@ class TestParseMultiDimensionFindings:
 
 class TestReviewPanelConfig:
     def test_unknown_dimension_warns(self) -> None:
-        import warnings
-
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
             ReviewPanelConfig(dimensions=["correctness", "typo_dim"])

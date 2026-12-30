@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -12,9 +13,11 @@ from sova.adapters.base import Task, TaskState
 from sova.config.models import ProjectConfig
 from sova.core.context import ExecutionContext
 from sova.core.planning import PlannedTask, PlanResult, ProjectScanResult
+from sova.core.steps import get_planner_step_names
 from sova.core.steps.generate_tasks import GenerateTasksStep, _parse_tasks
 from sova.core.steps.scan_project import ScanProjectStep, _scan_project_root
-from sova.core.steps.validate_tasks import ValidateTasksStep, _word_overlap
+from sova.core.steps.validate_tasks import ValidateTasksStep, _validate_task, _word_overlap
+from sova.runs.progress import _detect_pipeline
 
 
 def _mock_adapter() -> AsyncMock:
@@ -249,8 +252,6 @@ class TestParseTasks:
         assert _parse_tasks("not json at all") == []
 
     def test_skips_missing_title(self) -> None:
-        import json
-
         data = json.dumps([{"body": "has body", "labels": [], "priority": "low", "complexity": "small"}])
         result = _parse_tasks(data)
         assert result is not None
@@ -264,16 +265,12 @@ class TestParseTasks:
         ],
     )
     def test_skips_blank_field(self, title: str, body: str) -> None:
-        import json
-
         data = json.dumps([{"title": title, "body": body, "labels": [], "priority": "low", "complexity": "small"}])
         result = _parse_tasks(data)
         assert result is not None
         assert len(result) == 0
 
     def test_labels_not_list(self) -> None:
-        import json
-
         data = json.dumps([{"title": "t", "body": "b", "labels": "bug"}])
         result = _parse_tasks(data)
         assert result is not None
@@ -281,8 +278,6 @@ class TestParseTasks:
         assert result[0].labels == []
 
     def test_wrapped_in_object_with_tasks_key(self) -> None:
-        import json
-
         data = json.dumps(
             {
                 "tasks": [
@@ -296,8 +291,6 @@ class TestParseTasks:
         assert result[0].title == "test"
 
     def test_non_dict_items_skipped(self) -> None:
-        import json
-
         data = json.dumps(["just a string", {"title": "good", "body": "body text", "labels": []}])
         result = _parse_tasks(data)
         assert result is not None
@@ -442,8 +435,6 @@ class TestWordOverlap:
 
 class TestPlannerPipeline:
     def test_get_planner_step_names(self) -> None:
-        from sova.core.steps import get_planner_step_names
-
         names = get_planner_step_names()
         assert names == ["scan_project", "generate_tasks", "validate_tasks"]
 
@@ -455,8 +446,6 @@ class TestPlannerPipeline:
 
 class TestValidateTaskHelper:
     def test_rejects_missing_acceptance_criteria(self) -> None:
-        from sova.core.steps.validate_tasks import _validate_task
-
         task = _make_valid_task()
         task.body = (
             "This task involves a significant refactor of the data pipeline to improve throughput and reduce latency."
@@ -466,8 +455,6 @@ class TestValidateTaskHelper:
         assert "acceptance criteria" in reason.lower()
 
     def test_rejects_duplicate_of_open_issue(self) -> None:
-        from sova.core.steps.validate_tasks import _validate_task
-
         task = _make_valid_task("fix(auth): fix login bug in module")
         issues = [{"number": "10", "title": "fix login bug in authentication module"}]
         reason = _validate_task(task, issues, [])
@@ -475,8 +462,6 @@ class TestValidateTaskHelper:
         assert "duplicate" in reason.lower()
 
     def test_rejects_self_duplicate(self) -> None:
-        from sova.core.steps.validate_tasks import _validate_task
-
         task = _make_valid_task("feat(core): add validation layer for inputs")
         accepted = ["feat(core): add validation layer for all inputs"]
         reason = _validate_task(task, [], accepted)
@@ -493,7 +478,5 @@ class TestDetectPipeline:
     @pytest.mark.parametrize("marker", ["refresh_pr_body", "resolve_external_reviews"])
     def test_history_with_only_a_late_marker_is_address_review(self, marker: str) -> None:
         """With the built-in developer pipeline, a late address-only step in the history settles a shared step."""
-        from sova.runs.progress import _detect_pipeline
-
         _steps, variant = _detect_pipeline("monitor_ci", "developer", 7, executed_steps=("validate", "push", marker))
         assert variant == "address_review"

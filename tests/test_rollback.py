@@ -16,6 +16,9 @@ from structlog.testing import capture_logs
 from sova.adapters.base import AdapterError, TaskAdapter, TaskState
 from sova.db.models import TaskRun
 from sova.db.session import get_session
+from sova.runs import recovery
+from sova.runs import recovery as agent_recovery
+from sova.runs.recovery import rollback_issue_state
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``).
@@ -53,8 +56,6 @@ class TestRollbackIssueState:
 
     async def test_rollback_developer_to_researched(self, session, mock_adapter, mock_config, tmp_path):
         """Developer role without PR restores the state the run moved the issue out of (researched here)."""
-        from sova.runs.recovery import rollback_issue_state
-
         task_run = TaskRun(
             issue_number="42",
             role="developer",
@@ -78,8 +79,6 @@ class TestRollbackIssueState:
         self, session, mock_adapter, mock_config, tmp_path, state
     ):
         """The tracker no longer shows in progress (something moved the issue since): nothing to undo."""
-        from sova.runs.recovery import rollback_issue_state
-
         mock_adapter.get_task.return_value = MagicMock(state=state)
         task_run = TaskRun(
             issue_number="42",
@@ -111,8 +110,6 @@ class TestRollbackIssueState:
     ):
         """A Resume on an issue already in progress is a failed run whose tracker state reads in progress too, but
         this run never set it: its failure must not move the issue back to researched."""
-        from sova.runs.recovery import rollback_issue_state
-
         task_run = TaskRun(
             issue_number="42",
             role="developer",
@@ -139,8 +136,6 @@ class TestRollbackIssueState:
     ):
         """A run launched before the record existed (or whose state was unreadable at launch) is never guessed at:
         the issue is left alone, and when it reads in progress that is said in the feed, not only in a log."""
-        from sova.runs.recovery import rollback_issue_state
-
         mock_adapter.get_task.return_value = MagicMock(state=tracker_state)
         task_run = TaskRun(
             issue_number="42",
@@ -166,8 +161,6 @@ class TestRollbackIssueState:
     ):
         """A force-started developer on a triaged issue moved it to in progress; its failure puts it back to
         triaged, not to researched (the #1418 promotion)."""
-        from sova.runs.recovery import rollback_issue_state
-
         task_run = TaskRun(
             issue_number="42",
             role="developer",
@@ -219,8 +212,6 @@ class TestRollbackIssueState:
         label: str,
     ) -> None:
         """These states are a person's call or past review: a run that ended badly must not undo them (#1748)."""
-        from sova.runs.recovery import rollback_issue_state
-
         mock_adapter.remove_label = AsyncMock()
         mock_adapter.get_task.return_value = MagicMock(state=state, labels=[label] if label else [])
         task_run = TaskRun(
@@ -252,8 +243,6 @@ class TestRollbackIssueState:
         monkeypatch: pytest.MonkeyPatch,
         answer: str,
     ) -> None:
-        from sova.runs import recovery
-
         async def hang(_issue: str) -> None:
             await asyncio.sleep(60)
 
@@ -286,9 +275,6 @@ class TestRollbackIssueState:
     ):
         """A tracker read failure is not "in progress": the read is retried once, then the rollback changes nothing
         and the stranded issue is surfaced as a feed event rather than only a log line."""
-        from sova.runs import recovery as agent_recovery
-        from sova.runs.recovery import rollback_issue_state
-
         monkeypatch.setattr(agent_recovery, "_STATE_READ_RETRY_DELAY_S", 0)
         mock_adapter.get_task.side_effect = RuntimeError("Failed to fetch issue #42")
         task_run = TaskRun(
@@ -331,8 +317,6 @@ class TestRollbackIssueState:
         remove_effect: list | None,
         moved: bool,
     ) -> None:
-        from sova.runs.recovery import rollback_issue_state
-
         task_run = TaskRun(issue_number="42", role="triage", status="failed", started_at=datetime.now(timezone.utc))
         session.add(task_run)
         await session.commit()
@@ -361,8 +345,6 @@ class TestRollbackIssueState:
         kept: str,
     ) -> None:
         """Both say a person has to act first, so a failed triage run must not lift them."""
-        from sova.runs.recovery import rollback_issue_state
-
         task_run = TaskRun(
             issue_number="42",
             role="triage",
@@ -395,8 +377,6 @@ class TestRollbackIssueState:
         label: str,
     ) -> None:
         """The label removal reads the issue again, so a protected state set in between keeps every label."""
-        from sova.runs.recovery import rollback_issue_state
-
         task_run = TaskRun(issue_number="42", role="triage", status="failed", started_at=datetime.now(timezone.utc))
         session.add(task_run)
         await session.commit()
@@ -430,8 +410,6 @@ class TestRollbackIssueState:
         self, session, mock_adapter, mock_config, tmp_path, role, pr_number, first_labels, changed_to, labels
     ):
         """The write checks the issue again, so a label set between the two reads stays."""
-        from sova.runs.recovery import rollback_issue_state
-
         task_run = TaskRun(
             issue_number="42",
             role=role,
@@ -460,8 +438,6 @@ class TestRollbackIssueState:
     async def test_rollback_keeps_a_needs_spec_issue_moved_to_review_before_the_write(
         self, session, mock_adapter, mock_config, tmp_path
     ):
-        from sova.runs.recovery import rollback_issue_state
-
         task_run = TaskRun(issue_number="42", role="reviewer", status="failed", started_at=datetime.now(timezone.utc))
         session.add(task_run)
         await session.commit()
@@ -477,8 +453,6 @@ class TestRollbackIssueState:
         mock_adapter.transition_state.assert_not_awaited()
 
     async def test_a_failed_write_surfaces_the_stranded_issue(self, session, mock_adapter, mock_config, tmp_path):
-        from sova.runs.recovery import rollback_issue_state
-
         task_run = TaskRun(issue_number="42", role="researcher", status="failed", started_at=datetime.now(timezone.utc))
         session.add(task_run)
         await session.commit()

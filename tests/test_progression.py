@@ -4,30 +4,57 @@ from __future__ import annotations
 
 import inspect
 import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+import sova.runs.recovery as recovery
 from sova.adapters.base import Task, TaskAdapter, TaskState
-from sova.config.models import ProjectConfig, SupervisorConfig
-from sova.git.pr import PRInfo
+from sova.commands.staleness import StaleCopy, StaleReason
+from sova.config.models import (
+    CodeRabbitQuotaConfig,
+    MemoryGuardConfig,
+    NetworkGuardConfig,
+    PipelineConfig,
+    ProjectConfig,
+    SupervisorConfig,
+)
+from sova.db.models import SupervisorDecision, TaskRun
+from sova.db.session import close_db, get_session_factory, init_db
+from sova.git.pr import PRInfo, PRLookupError
+from sova.knowledge.assessments import set_assessment
+from sova.roles.researcher import ResearcherRole
+from sova.supervisor import github_quota
+from sova.supervisor.ci_budget import _UNLIMITED_SENTINEL, CIBudget
+from sova.supervisor.coderabbit_quota import QuotaStatus
+from sova.supervisor.dependency_graph import DependencyGraph
+from sova.supervisor.file_overlap import BranchFileSet
 from sova.supervisor.gates.already_running import check_already_running
 from sova.supervisor.gates.budget import check_budget_gate
 from sova.supervisor.gates.ci_budget import check_ci_budget_gate
+from sova.supervisor.gates.connectivity import check_connectivity_gate
 from sova.supervisor.gates.dependency import check_dependency_gate
 from sova.supervisor.gates.file_conflict import check_file_overlap_gate
-from sova.supervisor.gates.human_involvement import check_human_involvement_gate
+from sova.supervisor.gates.human_involvement import _BLOCKING_MODES, check_human_involvement_gate
 from sova.supervisor.gates.memory_pressure import check_memory_pressure_gate
 from sova.supervisor.gates.ownership import check_ownership_gate
+from sova.supervisor.gates.rate_limit import check_github_rate_limit_gate
 from sova.supervisor.gates.repeated_failure import check_repeated_failures_gate
 from sova.supervisor.gates.slots import check_slot_gate, get_alive_count
+from sova.supervisor.network_health import ConnectivityStatus
+from sova.supervisor.planner import PlannedAction, PlanResult
 from sova.supervisor.progression import (
+    _ACTION_ID_TO_PROGRESSION,
+    _ACTION_TO_COMMAND,
+    _ACTION_TO_ROLE,
     BlockReason,
     ProgressionAction,
     ProgressionDecision,
     TaskProgressionEngine,
 )
+from sova.supervisor.suitability import Suitability, SuitabilityMode
 
 pytestmark = pytest.mark.usefixtures("migrated_db_from_template")
 
@@ -179,8 +206,6 @@ class TestDetermineTransition:
 
     def test_needs_spec_is_a_parked_state_the_researcher_does_not_accept(self) -> None:
         """NEEDS_SPEC waits for a human or `sova harden`; neither scheduling nor the researcher picks it up."""
-        from sova.roles.researcher import ResearcherRole
-
         assert TaskState.NEEDS_SPEC not in ResearcherRole.allowed_input_states
 
 
@@ -191,8 +216,6 @@ class TestDetermineTransition:
 
 class TestDependencyGate:
     def test_missing_dep_blocks(self) -> None:
-        from sova.supervisor.dependency_graph import DependencyGraph
-
         tasks = [
             _task(1, body="## Dependencies\n- #99\n", state=TaskState.TRIAGED),
         ]
@@ -203,8 +226,6 @@ class TestDependencyGate:
         assert "missing" in result.detail.lower()
 
     def test_unverified_relationships_block(self) -> None:
-        from sova.supervisor.dependency_graph import DependencyGraph
-
         graph = DependencyGraph([_task(1, state=TaskState.TRIAGED)], unverified={1})
         result = check_dependency_gate(1, graph)
         assert result is not None
@@ -212,8 +233,6 @@ class TestDependencyGate:
         assert "unverified" in result.detail
 
     def test_an_open_cross_repository_blocker_blocks(self) -> None:
-        from sova.supervisor.dependency_graph import DependencyGraph
-
         graph = DependencyGraph([_task(1, state=TaskState.TRIAGED)], external_blockers={1: {"other/repo#5"}})
         result = check_dependency_gate(1, graph)
         assert result is not None
@@ -327,8 +346,6 @@ class TestDeveloperRepeatedFailuresGate:
     @pytest.mark.asyncio
     async def test_gate_integrated_in_evaluate_task(self) -> None:
         """Test that developer repeated failures gate is called when evaluating RESEARCHED tasks."""
-        from sova.adapters.base import TaskState
-
         adapter = AsyncMock()
         adapter.get_state = AsyncMock(return_value=TaskState.RESEARCHED)
         adapter.list_tasks = AsyncMock(return_value=[_task(42, state=TaskState.RESEARCHED)])
@@ -356,8 +373,6 @@ class TestDeveloperRepeatedFailuresGateIntegration:
 
     @pytest.fixture
     async def db_engine(self, reset_db_rows: None, tmp_path: Path) -> TaskProgressionEngine:
-        from sova.db.session import get_session_factory
-
         project_dir = tmp_path
         sf = await get_session_factory(project_dir)
         engine = _make_engine(config=SupervisorConfig(max_developer_failures=3))
@@ -366,10 +381,6 @@ class TestDeveloperRepeatedFailuresGateIntegration:
 
     @staticmethod
     def _dev_run(issue: str, status: str, hours_ago: int) -> object:
-        from datetime import datetime, timedelta, timezone
-
-        from sova.db.models import TaskRun
-
         return TaskRun(
             issue_number=issue,
             role="developer",
@@ -513,8 +524,6 @@ class TestEvaluateTask:
     @pytest.mark.asyncio
     async def test_human_only_gate_extracts_labels_from_graph_when_none(self) -> None:
         """When task_labels=None, _collect_gate_blockers extracts labels from the graph."""
-        from sova.supervisor.dependency_graph import DependencyGraph
-
         tasks = [_task(1, state=TaskState.TRIAGED, labels=["agent:human-only"])]
         graph = DependencyGraph(tasks)
         engine = _make_engine(
@@ -667,15 +676,11 @@ class TestSupervisorConfig:
 
 class TestMemoryGuardConfig:
     def test_custom_values(self) -> None:
-        from sova.config.models import MemoryGuardConfig
-
         cfg = MemoryGuardConfig(block_threshold_gb=0.5, warn_threshold_gb=1.5)
         assert cfg.block_threshold_gb == 0.5
         assert cfg.warn_threshold_gb == 1.5
 
     def test_block_below_warn_validation(self) -> None:
-        from sova.config.models import MemoryGuardConfig
-
         with pytest.raises(ValueError, match="block_threshold_gb"):
             MemoryGuardConfig(block_threshold_gb=5.0, warn_threshold_gb=3.0)
 
@@ -687,8 +692,6 @@ class TestMemoryGuardConfig:
 
 class TestMemoryPressureGate:
     def test_below_block_threshold_blocks(self) -> None:
-        from sova.config.models import MemoryGuardConfig
-
         mem_mock = MagicMock()
         mem_mock.available = int(0.5 * 1024**3)  # 0.5 GB
         mg = MemoryGuardConfig(block_threshold_gb=1.0, warn_threshold_gb=2.0)
@@ -699,8 +702,6 @@ class TestMemoryPressureGate:
         assert "0.5" in result.detail
 
     def test_between_warn_and_block_logs_warning(self) -> None:
-        from sova.config.models import MemoryGuardConfig
-
         mem_mock = MagicMock()
         mem_mock.available = int(1.5 * 1024**3)  # 1.5 GB (between 1.0 block and 2.0 warn)
         mg = MemoryGuardConfig(block_threshold_gb=1.0, warn_threshold_gb=2.0)
@@ -718,8 +719,6 @@ class TestMemoryPressureGate:
 
     def test_disabled_memory_guard_skips_check(self) -> None:
         """When memory_guard.enabled is False, the gate is skipped entirely."""
-        from sova.config.models import MemoryGuardConfig
-
         mg = MemoryGuardConfig(enabled=False, block_threshold_gb=10.0, warn_threshold_gb=20.0)
         result = check_memory_pressure_gate(mg)
         assert result is None
@@ -728,8 +727,6 @@ class TestMemoryPressureGate:
 class TestConnectivityGate:
     @staticmethod
     def _status(*, is_down: bool):
-        from sova.supervisor.network_health import ConnectivityStatus
-
         return ConnectivityStatus(
             is_down=is_down,
             down_for_seconds=75.0 if is_down else 0.0,
@@ -739,9 +736,6 @@ class TestConnectivityGate:
         )
 
     def test_network_down_blocks(self) -> None:
-        from sova.config.models import NetworkGuardConfig
-        from sova.supervisor.gates.connectivity import check_connectivity_gate
-
         with patch("sova.supervisor.network_health.get_connectivity_status", return_value=self._status(is_down=True)):
             result = check_connectivity_gate(NetworkGuardConfig())
         assert result is not None
@@ -749,24 +743,16 @@ class TestConnectivityGate:
         assert "75s" in result.detail
 
     def test_disabled_guard_skips_check(self) -> None:
-        from sova.config.models import NetworkGuardConfig
-        from sova.supervisor.gates.connectivity import check_connectivity_gate
-
         with patch("sova.supervisor.network_health.get_connectivity_status", return_value=self._status(is_down=True)):
             assert check_connectivity_gate(NetworkGuardConfig(enabled=False)) is None
             assert check_connectivity_gate(NetworkGuardConfig(block_spawns=False)) is None
 
     def test_unevaluable_gate_fails_open(self) -> None:
-        from sova.config.models import NetworkGuardConfig
-        from sova.supervisor.gates.connectivity import check_connectivity_gate
-
         with patch("sova.supervisor.network_health.get_connectivity_status", side_effect=RuntimeError("boom")):
             assert check_connectivity_gate(NetworkGuardConfig()) is None
 
     def test_psutil_exception_fails_open(self) -> None:
         """Any exception during the check fails open."""
-        from sova.config.models import MemoryGuardConfig
-
         with patch("psutil.virtual_memory", side_effect=RuntimeError("fake error")):
             result = check_memory_pressure_gate(MemoryGuardConfig())
         assert result is None
@@ -784,9 +770,6 @@ class TestStaleCommandCopyDoesNotBlockProgression:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("candidate", [ProgressionAction.SPAWN_ADDRESS_PR, ProgressionAction.SPAWN_INTEGRATE])
     async def test_command_actions_are_not_blocked_by_a_stale_copy(self, candidate: ProgressionAction) -> None:
-        from sova.commands.staleness import StaleCopy, StaleReason
-        from sova.supervisor.dependency_graph import DependencyGraph
-
         engine = _make_engine(SupervisorConfig(respect_ownership=False))
         stale = StaleCopy(StaleReason.OUTDATED, customized=False)
         with (
@@ -860,8 +843,6 @@ class TestGetAliveCountIntegration:
 
     @pytest.fixture
     async def session_factory(self, reset_db_rows: None, tmp_path: Path):
-        from sova.db.session import get_session_factory
-
         project_dir = tmp_path
         sf = await get_session_factory(project_dir)
         return sf
@@ -874,8 +855,6 @@ class TestGetAliveCountIntegration:
         member of TASK_RUN_TERMINAL, so get_alive_count()'s query excludes it
         outright: it never reaches the Python-side PID liveness check.
         """
-        from sova.db.models import TaskRun
-
         async with session_factory() as session:
             async with session.begin():
                 session.add(
@@ -989,9 +968,6 @@ class TestEvaluateAllEdgeCases:
     @pytest.mark.asyncio
     async def test_a_used_up_coderabbit_limit_does_not_hold_back_developers(self) -> None:
         """Only the review request waits for CodeRabbit (issue #1811), so both developers start in one cycle."""
-        from sova.config.models import CodeRabbitQuotaConfig
-        from sova.supervisor.coderabbit_quota import QuotaStatus
-
         used_up = QuotaStatus(
             enabled=True,
             reviews_in_window=1,
@@ -1124,15 +1100,11 @@ class TestResolveGlobalGates:
 
 class TestFileOverlapGate:
     def test_no_candidate_files_passes(self) -> None:
-        from sova.supervisor.file_overlap import BranchFileSet
-
         bfs = BranchFileSet("10", 1, None, "feat/issue-10", frozenset(["sova/core/foo.py"]))
         result = check_file_overlap_gate(42, [bfs], [], "", 0.0)
         assert result is None
 
     def test_overlap_detected_blocks(self) -> None:
-        from sova.supervisor.file_overlap import BranchFileSet
-
         bfs = BranchFileSet("10", 1, None, "feat/issue-10", frozenset(["sova/core/foo.py"]))
         result = check_file_overlap_gate(42, [bfs], ["area:core"], "", 0.0)
         assert result is not None
@@ -1140,8 +1112,6 @@ class TestFileOverlapGate:
         assert "#10" in result.detail
 
     def test_no_overlap_passes(self) -> None:
-        from sova.supervisor.file_overlap import BranchFileSet
-
         bfs = BranchFileSet("10", 1, None, "feat/issue-10", frozenset(["sova/dashboard/app.py"]))
         result = check_file_overlap_gate(42, [bfs], ["area:cli"], "", 0.0)
         assert result is None
@@ -1257,8 +1227,6 @@ class TestDecisionStalenessWatchdog:
 
     @pytest.fixture
     async def db_engine(self) -> TaskProgressionEngine:
-        from sova.db.session import close_db, get_session_factory, init_db
-
         project_dir = Path(tempfile.mkdtemp())
         await init_db(project_dir)
         sf = await get_session_factory(project_dir)
@@ -1272,10 +1240,6 @@ class TestDecisionStalenessWatchdog:
 
     @staticmethod
     async def _add_decision(engine: TaskProgressionEngine, issue: str, hours_ago: float) -> None:
-        from datetime import datetime, timedelta, timezone
-
-        from sova.db.models import SupervisorDecision
-
         async with engine._session_factory() as session:
             async with session.begin():
                 session.add(
@@ -1323,16 +1287,12 @@ class TestDecisionStalenessWatchdog:
 
     @pytest.mark.asyncio
     async def test_issue_with_no_prior_decision_not_flagged(self, db_engine: TaskProgressionEngine) -> None:
-        from sova.supervisor.dependency_graph import DependencyGraph
-
         graph = DependencyGraph([_task(999, state=TaskState.IN_PROGRESS)])
         stale = await db_engine._check_decision_staleness([999], graph, evaluated_issues=set())
         assert stale == []
 
     @pytest.mark.asyncio
     async def test_db_failure_fails_open(self) -> None:
-        from sova.supervisor.dependency_graph import DependencyGraph
-
         engine = _make_engine(SupervisorConfig(decision_staleness_threshold_seconds=60))
         engine._session_factory = MagicMock(side_effect=RuntimeError("db down"))
         graph = DependencyGraph([_task(1, state=TaskState.IN_PROGRESS)])
@@ -1527,8 +1487,6 @@ class TestRefineInReviewAction:
         the parameter's 0 default the rule reads as "unlimited" and a standing
         revise verdict re-spawns address cycles forever.
         """
-        from sova.config.models import PipelineConfig
-
         engine = _make_engine(
             SupervisorConfig(auto_address_review=True, auto_integrate=False),
             project_overrides={"pipeline": PipelineConfig(max_address_review_cycles=2)},
@@ -1713,9 +1671,6 @@ class TestEvaluateTaskAddressReview:
 class TestRateLimitGate:
     def test_gate_blocks_during_cooldown(self) -> None:
         """The gate itself, which the engine tests below patch out."""
-        from sova.supervisor import github_quota
-        from sova.supervisor.gates.rate_limit import check_github_rate_limit_gate
-
         github_quota._trackers.clear()
         try:
             assert check_github_rate_limit_gate("gate-user") is None
@@ -1827,8 +1782,6 @@ class TestCIBudgetGate:
     @pytest.mark.asyncio
     @patch("sova.supervisor.ci_budget.get_ci_budget_tracker")
     async def test_remaining_above_threshold_passes(self, mock_factory: MagicMock) -> None:
-        from sova.supervisor.ci_budget import CIBudget
-
         mock_tracker = AsyncMock()
         mock_tracker.get_budget = AsyncMock(return_value=CIBudget(total=2000, used=1800, remaining=200, pct_used=90.0))
         mock_factory.return_value = mock_tracker
@@ -1840,8 +1793,6 @@ class TestCIBudgetGate:
     @pytest.mark.asyncio
     @patch("sova.supervisor.ci_budget.get_ci_budget_tracker")
     async def test_remaining_below_threshold_blocks(self, mock_factory: MagicMock) -> None:
-        from sova.supervisor.ci_budget import CIBudget
-
         mock_tracker = AsyncMock()
         mock_tracker.get_budget = AsyncMock(return_value=CIBudget(total=2000, used=1970, remaining=30, pct_used=98.5))
         mock_factory.return_value = mock_tracker
@@ -1855,8 +1806,6 @@ class TestCIBudgetGate:
     @pytest.mark.asyncio
     @patch("sova.supervisor.ci_budget.get_ci_budget_tracker")
     async def test_unlimited_plan_passes(self, mock_factory: MagicMock) -> None:
-        from sova.supervisor.ci_budget import _UNLIMITED_SENTINEL, CIBudget
-
         mock_tracker = AsyncMock()
         mock_tracker.get_budget = AsyncMock(
             return_value=CIBudget(total=0, used=500, remaining=_UNLIMITED_SENTINEL, pct_used=0.0)
@@ -1878,8 +1827,6 @@ class TestCIBudgetGate:
     @pytest.mark.asyncio
     @patch("sova.supervisor.ci_budget.get_ci_budget_tracker")
     async def test_api_error_zero_budget_fails_open(self, mock_factory: MagicMock) -> None:
-        from sova.supervisor.ci_budget import CIBudget
-
         mock_tracker = AsyncMock()
         mock_tracker.get_budget = AsyncMock(return_value=CIBudget(total=0, used=0, remaining=0, pct_used=0.0))
         mock_factory.return_value = mock_tracker
@@ -1938,11 +1885,6 @@ class TestHumanInvolvementGate:
         not block"; without an explicit `_BLOCKING_MODES` check a future
         blocking mode with no mapped entry would silently allow the spawn.
         """
-        from unittest.mock import patch
-
-        from sova.supervisor.gates.human_involvement import _BLOCKING_MODES
-        from sova.supervisor.suitability import Suitability, SuitabilityMode
-
         assert SuitabilityMode.EPIC in _BLOCKING_MODES
 
         with patch(
@@ -1961,15 +1903,11 @@ class TestHumanInvolvementGateLocalRecord:
 
     @pytest.fixture
     async def session_factory(self, reset_db_rows: None, tmp_path: Path):
-        from sova.db.session import get_session_factory
-
         project_dir = tmp_path
         return await get_session_factory(project_dir)
 
     @staticmethod
     async def _record(session_factory, suitability: str, *, issue: str = "1", project: str = "owner/repo") -> None:
-        from sova.knowledge.assessments import set_assessment
-
         async with session_factory() as session:
             await set_assessment(
                 session,
@@ -2066,8 +2004,6 @@ class TestStaleInProgressReset:
     @pytest.mark.asyncio
     async def test_pr_lookup_failure_returns_wait_not_reset(self) -> None:
         """A PR lookup failure (PRLookupError) must not be treated as 'confirmed no PR'."""
-        from sova.git.pr import PRLookupError
-
         engine = _make_engine()
         with (
             patch("sova.supervisor.progression.check_already_running", new_callable=AsyncMock, return_value=None),
@@ -2197,8 +2133,6 @@ class TestStaleInProgressReset:
         apply_plan() treats REPAIR_TO_IN_REVIEW as actionable, so it can only
         survive plan filtering if the planner is able to name it as approved.
         """
-        from sova.supervisor.planner import PlannedAction, PlanResult
-
         engine = _make_engine()
         decision = ProgressionDecision(
             issue_number=1,
@@ -2420,15 +2354,11 @@ class TestReviewLoopActionMapping:
     human clicked Review or Address. Both are now mapped, each behind its own flag."""
 
     def test_every_resolver_action_id_is_mapped(self) -> None:
-        from sova.supervisor.progression import _ACTION_ID_TO_PROGRESSION
-
         assert set(_ACTION_ID_TO_PROGRESSION) == {"integrate", "address_review", "address_pr", "review_pr", "rebase"}
         assert _ACTION_ID_TO_PROGRESSION["review_pr"] == (ProgressionAction.SPAWN_REVIEWER, "auto_review")
         assert _ACTION_ID_TO_PROGRESSION["address_pr"] == (ProgressionAction.SPAWN_ADDRESS_PR, "auto_address_review")
 
     def test_role_mapping_for_new_actions(self) -> None:
-        from sova.supervisor.progression import _ACTION_TO_ROLE
-
         assert _ACTION_TO_ROLE[ProgressionAction.SPAWN_REVIEWER] == "reviewer"
         assert _ACTION_TO_ROLE[ProgressionAction.SPAWN_ADDRESS_PR] == "command:address-pr"
 
@@ -2504,8 +2434,6 @@ class TestExecuteDecisionReviewLoop:
     async def test_command_actions_never_reach_start_agent(self, mock_start: AsyncMock, _slug: MagicMock) -> None:
         """Regression guard: start_agent() forwards its role to `sova run --role`, which
         cannot dispatch a command: role. Every command-backed action must bypass it."""
-        from sova.supervisor.progression import _ACTION_TO_COMMAND
-
         engine = _make_engine()
         for action in _ACTION_TO_COMMAND:
             with patch(
@@ -2572,8 +2500,6 @@ class TestResetStuckIssue:
         assert result == {"refused": True, "issue": 42, "reason": reason}
 
     async def test_unreadable_pr_lookup_refuses(self) -> None:
-        from sova.git.pr import PRLookupError
-
         engine = self._engine(TaskState.IN_PROGRESS)
         with (
             patch("sova.supervisor.progression.check_already_running", new_callable=AsyncMock, return_value=None),
@@ -2610,8 +2536,6 @@ class TestResetStuckIssue:
         ],
     )
     async def test_an_agent_started_after_the_blocker_check_is_not_rolled_back(self, late: BlockReason) -> None:
-        import sova.runs.recovery as recovery
-
         engine = self._engine(TaskState.IN_PROGRESS)
         self._with_last_run(engine)
         alive = AsyncMock(side_effect=[None, late])
@@ -2629,8 +2553,6 @@ class TestResetStuckIssue:
         emit.assert_not_called()
 
     async def test_a_conversation_reset_writes_no_line_of_its_own(self) -> None:
-        import sova.runs.recovery as recovery
-
         engine = self._engine(TaskState.IN_PROGRESS)
         self._with_last_run(engine)
         with (
@@ -2669,8 +2591,6 @@ class TestResetStuckIssue:
 
     @pytest.mark.parametrize(("emit_feed", "emitted"), [(True, 1), (False, 0)])
     async def test_stale_reset_emits_its_own_line_only_when_asked(self, emit_feed: bool, emitted: int) -> None:
-        import sova.runs.recovery as recovery
-
         engine = self._engine(TaskState.IN_PROGRESS)
         self._with_last_run(engine)
         with (
@@ -2682,8 +2602,6 @@ class TestResetStuckIssue:
         assert emit.call_count == emitted
 
     async def test_stale_reset_that_did_not_move_the_issue_is_an_error(self) -> None:
-        import sova.runs.recovery as recovery
-
         engine = self._engine(TaskState.IN_PROGRESS)
         self._with_last_run(engine)
         with (

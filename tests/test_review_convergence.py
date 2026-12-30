@@ -21,8 +21,11 @@ from sova.core.review.comments import (
     _build_review_prompt,
     verify_evidence,
 )
+from sova.db.models import TaskRun
+from sova.db.session import get_session
 from sova.llm.models import LLMResult
 from sova.roles.reviewer import ReviewerRole, _review_next_action
+from sova.utils.review_markers import reviewed_nothing
 
 # Captured at import, before tests/conftest.py's autouse stand-in replaces the method for the run.
 _REAL_IS_REREVIEW = ReviewerRole._is_rereview
@@ -202,9 +205,6 @@ class TestIncompleteReviewRetry:
 @pytest.mark.usefixtures("reset_db_rows")
 class TestIncompleteBefore:
     async def _add_review_run(self, handoff: dict, pr_number: int = 99) -> None:
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session
-
         async with await get_session() as session:
             session.add(
                 TaskRun(issue_number="42", role="reviewer", status="done", pr_number=pr_number, handoff_json=handoff)
@@ -238,8 +238,6 @@ class TestIncompleteBefore:
 class TestSpecFreshnessNote:
     async def test_note_is_appended_so_a_total_failure_still_reads_as_one(self, tmp_path: Path) -> None:
         """The failure marker stays at the start of the summary, where reviewed_nothing() reads it."""
-        from sova.utils.review_markers import reviewed_nothing
-
         ctx = _ctx(tmp_path, pr_number=99)
         ctx.config.review.panel.enabled = True
         total_failure = ReviewResult(unreviewed_files=["a.py"])

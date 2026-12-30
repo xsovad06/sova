@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from sova.config.models import _RUNTIME_MODEL_FIELDS
 from sova.ipc.runtime import RUN_RUNTIME_MODEL_OVERRIDE_ENV, _inject_agent_marker
 from sova.llm.client import RUN_MODEL_OVERRIDE_ENV
 from sova.runs import lifecycle as agent_lifecycle
@@ -268,8 +269,6 @@ class TestRuntimeModelOverrideStart:
         """A role accepted here without a roles.<role>_runtime_model field (or the
         reverse) would mean the launch modal and settings disagree about which
         roles a runtime model reaches."""
-        from sova.config.models import _RUNTIME_MODEL_FIELDS
-
         assert agent_lifecycle.RUNTIME_MODEL_PIN_ROLES == frozenset(_RUNTIME_MODEL_FIELDS)
         assert agent_lifecycle.RUNTIME_MODEL_PIN_ROLES <= agent_lifecycle._DIRECT_SPAWN_ROLES
 

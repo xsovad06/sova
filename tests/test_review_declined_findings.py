@@ -19,6 +19,8 @@ from sova.adapters.base import Task, TaskState
 from sova.config.models import ProjectConfig
 from sova.core.context import ExecutionContext
 from sova.core.review.comments import _format_addressed_findings
+from sova.llm.models import LLMResult
+from sova.roles.reviewer import ReviewerRole
 from sova.utils.review_markers import format_address_summary, parse_summary_rows
 from sova.work.verdict import declined_findings
 
@@ -145,8 +147,6 @@ class TestReviewerLoadsDeclines:
     async def test_each_decline_carries_whether_the_pr_closes_its_issue(
         self, tmp_path: Path, body: str, closes: bool
     ) -> None:
-        from sova.roles.reviewer import ReviewerRole
-
         with (
             patch(
                 "sova.git.pr.get_pr_review_data", new=AsyncMock(return_value=_history(("y.py", 3, _CRITERION, _REASON)))
@@ -162,7 +162,6 @@ class TestReviewerLoadsDeclines:
     @pytest.mark.asyncio
     async def test_what_the_last_cycle_left_for_the_operator_is_not_raised_again(self, tmp_path: Path) -> None:
         """PR #1715: each re-review raised the undecided criterion as a new thread. Only the newest summary counts."""
-        from sova.roles.reviewer import ReviewerRole
 
         def left(question: str, at: str) -> dict:
             row = {
@@ -184,8 +183,6 @@ class TestReviewerLoadsDeclines:
 
     @pytest.mark.asyncio
     async def test_an_unread_pr_body_keeps_unmet_criteria_reportable(self, tmp_path: Path) -> None:
-        from sova.roles.reviewer import ReviewerRole
-
         with (
             patch(
                 "sova.git.pr.get_pr_review_data", new=AsyncMock(return_value=_history(("y.py", 3, _CRITERION, _REASON)))
@@ -198,9 +195,6 @@ class TestReviewerLoadsDeclines:
 
     @pytest.mark.asyncio
     async def test_the_review_prompt_lists_the_declines(self, tmp_path: Path) -> None:
-        from sova.llm.models import LLMResult
-        from sova.roles.reviewer import ReviewerRole
-
         ctx = _ctx(tmp_path)
         # As the other end-to-end reviewer tests: no configured login, so no gh token is read for it.
         ctx.config = ProjectConfig()

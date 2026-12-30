@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from sova.dashboard import app as dashboard_app
 from tests.conftest import DASHBOARD_DIR
 from tests.dashboard_helpers import PHONE_MEDIA
 from tests.dashboard_helpers import css_rule as _rule
@@ -88,8 +89,6 @@ class TestShellStyle:
         assert "display: none" in _rule(_phone_block(), ".sova-needs-chip[hidden]")
 
     def test_the_home_screen_colours_match_the_stylesheet_tokens(self) -> None:
-        from sova.dashboard import app as dashboard_app
-
         def token(name: str) -> str:
             match = re.search(rf"--{name}:\s*(#[0-9a-fA-F]{{6}});", _STYLE_CSS)
             assert match, name

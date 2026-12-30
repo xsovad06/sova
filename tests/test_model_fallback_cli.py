@@ -9,10 +9,13 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from sova.adapters.base import Task
+from sova.config.models import AgentConfig, ProjectConfig
+from sova.core.context import ExecutionContext
+from sova.core.steps.develop import DevelopStep
 from sova.llm.client import invoke, invoke_command
 from sova.llm.models import LLMResult
 from sova.llm.provider import LLMProvider
-from sova.llm.providers.claude_code import ClaudeCodeProvider
+from sova.llm.providers.claude_code import ClaudeCodeProvider, _build_args
 
 
 class TestFallbackModelPassthrough:
@@ -55,8 +58,6 @@ class TestFallbackModelPassthrough:
 
     async def test_claude_code_provider_builds_args_with_fallback(self) -> None:
         """ClaudeCodeProvider should include --fallback-model flag when fallback_model is provided."""
-        from sova.llm.providers.claude_code import _build_args
-
         args = _build_args(model="opus", fallback_model="sonnet")
 
         assert "--model" in args
@@ -66,8 +67,6 @@ class TestFallbackModelPassthrough:
 
     async def test_claude_code_provider_omits_fallback_when_none(self) -> None:
         """ClaudeCodeProvider should NOT include --fallback-model flag when fallback_model is None."""
-        from sova.llm.providers.claude_code import _build_args
-
         args = _build_args(model="opus", fallback_model=None)
 
         assert "--model" in args
@@ -87,10 +86,6 @@ class TestStepInvokesFallback:
 
     async def test_step_passes_next_fallback_to_invoke_command(self, tmp_path: Path) -> None:
         """Steps should pass fallback_models[fallback_model_index] as fallback_model parameter."""
-        from sova.config.models import AgentConfig, ProjectConfig
-        from sova.core.context import ExecutionContext
-        from sova.core.steps.develop import DevelopStep
-
         config = ProjectConfig(
             github_repo="test/repo",
             agent=AgentConfig(model="opus", fallback_models=["sonnet", "haiku"]),
@@ -125,10 +120,6 @@ class TestStepInvokesFallback:
 
     async def test_step_passes_correct_fallback_after_index_advance(self, tmp_path: Path) -> None:
         """After fallback_model_index advances, steps should pass the next fallback."""
-        from sova.config.models import AgentConfig, ProjectConfig
-        from sova.core.context import ExecutionContext
-        from sova.core.steps.develop import DevelopStep
-
         config = ProjectConfig(
             github_repo="test/repo",
             agent=AgentConfig(model="opus", fallback_models=["sonnet", "haiku"]),
@@ -161,10 +152,6 @@ class TestStepInvokesFallback:
 
     async def test_step_passes_no_fallback_when_exhausted(self, tmp_path: Path) -> None:
         """When fallback_model_index >= len(fallback_models), no fallback should be passed."""
-        from sova.config.models import AgentConfig, ProjectConfig
-        from sova.core.context import ExecutionContext
-        from sova.core.steps.develop import DevelopStep
-
         config = ProjectConfig(
             github_repo="test/repo",
             agent=AgentConfig(model="opus", fallback_models=["sonnet", "haiku"]),

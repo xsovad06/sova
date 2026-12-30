@@ -6,21 +6,43 @@ Split from tests/test_dashboard.py; see docs/testing-guidelines.md, "Test File L
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import dataclasses
+import json
 import os
+import subprocess
 from collections.abc import Iterator
+from contextlib import ExitStack
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
+from structlog.testing import capture_logs
 
+from sova.core.output import OutputWriter, read_lines
+from sova.core.state import OUTCOME_UNVERIFIED_KEY
+from sova.dashboard.routers.agents import _ConnectionManager, _ws_manager
+from sova.dashboard.run_hooks import DASHBOARD_RUN_HOOKS
+from sova.dashboard.services import work_refresh_service
 from sova.db.models import CostRecord, StepExecution, TaskRun
 from sova.db.session import get_session
 from sova.ipc.handoff import DashboardHandoff, HandoffAction, read_handoff_file, write_handoff_file
-from sova.runs.finalize import _wait_and_finalize
+from sova.ipc.testing import MockAgentProcess
+from sova.runs import finalize as agent_finalize
+from sova.runs import lifecycle as agent_lifecycle
+from sova.runs.db import _downgrade_to_failed, _finalize_task_run, _record_cost
+from sova.runs.finalize import _is_run_terminal_in_db, _wait_and_finalize, _wait_with_terminal_check
+from sova.runs.hooks import register_run_hooks
 from sova.runs.lifecycle import start_command
-from sova.runs.pool import AgentState, ProjectAgents
+from sova.runs.outcome import _validate_pipeline_outcome
+from sova.runs.output import _parse_stream_line
+from sova.runs.pool import AgentState, ProjectAgents, _projects
+from sova.runs.validation import _check_pr_merged_on_failure
 from tests.process_fakes import FakeAgentProcess, FakeAgentRuntime, FakeGh, add_issue_worktree
 
 # Uses the shared per-worker in-memory DB, emptied before each test
@@ -38,8 +60,6 @@ pytestmark = pytest.mark.usefixtures("reset_db_rows", "no_pr_head_gh")
 
 async def _finalized(run_id: int) -> TaskRun:
     """Await the finalizer of *run_id*'s agent, then return its TaskRun row."""
-    from sova.runs import lifecycle as agent_lifecycle
-
     pending = [t for t in agent_lifecycle._background_tasks if "_wait_and_finalize" in repr(t.get_coro())]
     await asyncio.gather(*pending)
     async with await get_session() as session:
@@ -134,8 +154,6 @@ class _DashboardSocket:
 @pytest.fixture
 def dashboard_socket(project_agents: ProjectAgents, monkeypatch: pytest.MonkeyPatch) -> _DashboardSocket:
     """A dashboard connected to the status socket of ``project_agents``' project."""
-    from sova.dashboard.routers.agents import _ws_manager
-
     socket = _DashboardSocket(project_agents)
     monkeypatch.setitem(_ws_manager._groups, project_agents.project_dir.resolve(), [socket])
     return socket
@@ -207,11 +225,6 @@ class TestFinalizeTaskRunGuard:
 
     async def test_finalize_still_updates_cost_on_terminal(self) -> None:
         """Even when status is terminal, stream cost should be written (more accurate)."""
-        from unittest.mock import MagicMock
-
-        from sova.runs.db import _finalize_task_run
-        from sova.runs.pool import AgentState
-
         async with await get_session() as session:
             async with session.begin():
                 run = TaskRun(
@@ -252,10 +265,6 @@ class TestFinalizeTaskRunGuard:
         _finalize_task_run runs, causing an early-return. handoff_json must still
         be set so every other consumer of TaskRun.handoff_json finds it.
         """
-        from unittest.mock import MagicMock
-
-        from sova.runs.db import _finalize_task_run
-
         async with await get_session() as session:
             async with session.begin():
                 run = TaskRun(
@@ -324,10 +333,6 @@ class TestMergeAwareFinalization:
         ],
     )
     async def test_pr_state(self, state: str, expected: bool) -> None:
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.runs.validation import _check_pr_merged_on_failure
-
         mock_cfg = MagicMock(github_repo="owner/repo", github_user="user")
         mock_status = MagicMock(state=state)
         with (
@@ -337,10 +342,6 @@ class TestMergeAwareFinalization:
             assert await _check_pr_merged_on_failure(pr_number=88, project_dir=None) is expected
 
     async def test_returns_false_on_gh_failure(self) -> None:
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.runs.validation import _check_pr_merged_on_failure
-
         mock_cfg = MagicMock(github_repo="owner/repo", github_user="user")
         with (
             patch("sova.runs.validation.load_config", return_value=mock_cfg),
@@ -349,8 +350,6 @@ class TestMergeAwareFinalization:
             assert await _check_pr_merged_on_failure(pr_number=88, project_dir=None) is False
 
     async def test_returns_false_when_no_pr(self) -> None:
-        from sova.runs.validation import _check_pr_merged_on_failure
-
         assert await _check_pr_merged_on_failure(pr_number=None, project_dir=None) is False
 
     async def test_start_command_passes_pr_number_to_task_run(
@@ -368,8 +367,6 @@ class TestMergeAwareFinalization:
         self, project_agents: ProjectAgents, fake_gh: FakeGh, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """``gh pr view`` failing resolves the issue to "", which must not clear other issues' handoffs (#1569)."""
-        import json
-
         monkeypatch.setenv("SOVA_GITHUB_REPO", "owner/repo")
         fake_gh.respond("closingIssuesReferences", stderr="gh: not found", returncode=1)
         fake_gh.respond("pr", "view", "88", "--json headRefName", stdout='{"headRefName": "feat/pr-88"}\n')
@@ -456,8 +453,6 @@ class TestMergeAwareFinalization:
 class TestBroadcastEvent:
     async def test_noop_when_no_connections(self) -> None:
         """Nothing to send to: the call returns without registering the project as a socket group."""
-        from sova.dashboard.routers.agents import _ConnectionManager
-
         mgr = _ConnectionManager()
         await mgr.broadcast_event("graph_invalidated", None)
 
@@ -467,11 +462,6 @@ class TestBroadcastEvent:
 
 class TestFinalizeTaskRunReturnValue:
     async def test_returns_false_for_missing_run(self) -> None:
-        from unittest.mock import MagicMock
-
-        from sova.runs.db import _finalize_task_run
-        from sova.runs.pool import AgentState
-
         mock_agent = MagicMock(spec=AgentState)
         mock_agent.last_result_cost = 0.0
         mock_agent.runtime_model = None
@@ -504,10 +494,6 @@ class TestFinalizeTaskRunRuntimeSessionId:
                 return run.id
 
     def _agent(self, *, runtime_session_id):
-        from unittest.mock import MagicMock
-
-        from sova.runs.pool import AgentState
-
         mock_agent = MagicMock(spec=AgentState)
         mock_agent.last_result_cost = 0.0
         mock_agent.runtime_model = None
@@ -525,8 +511,6 @@ class TestFinalizeTaskRunRuntimeSessionId:
         return mock_agent
 
     async def test_session_id_persisted_on_new_run(self) -> None:
-        from sova.runs.db import _finalize_task_run
-
         run_id = await self._make_run()
         await _finalize_task_run(run_id, exit_code=0, agent=self._agent(runtime_session_id="thread-abc"))
 
@@ -542,8 +526,6 @@ class TestFinalizeTaskRunRuntimeSessionId:
         merge runs before the return precisely so this common path still keeps the
         diagnostic id. Regression test for the gap CodeRabbit flagged on PR #1085.
         """
-        from sova.runs.db import _finalize_task_run
-
         run_id = await self._make_run(status="done")
         await _finalize_task_run(run_id, exit_code=0, agent=self._agent(runtime_session_id="thread-terminal"))
 
@@ -569,8 +551,6 @@ class TestRecordCostRuntimeModel:
                 return run.id
 
     async def _cost_records(self, run_id: int) -> list[CostRecord]:
-        from sqlalchemy import select
-
         async with await get_session() as session:
             rows = await session.execute(select(CostRecord).where(CostRecord.task_run_id == run_id))
             return list(rows.scalars().all())
@@ -580,11 +560,6 @@ class TestRecordCostRuntimeModel:
         runtime_model never gets set, but the run was still spawned through the Codex
         AgentRuntime, so attribution must fall back to that runtime's own name rather
         than the hardcoded Claude Code default (issue #1128 review)."""
-        from decimal import Decimal
-
-        from sova.runs.db import _record_cost
-        from sova.runs.pool import AgentState
-
         run_id = await self._make_run()
         agent = AgentState(run_id=run_id, issue="700", role="developer", process=None, runtime_name="codex")
         agent.last_result_cost = 0.0
@@ -605,12 +580,6 @@ class TestRecordCostRuntimeModel:
         Drives a real Claude "result" JSONL event (carrying the model under
         modelUsage) through _parse_stream_line so runtime_model is set from
         it, and the real model id must win over the runtime_name fallback."""
-        from decimal import Decimal
-
-        from sova.runs.db import _record_cost
-        from sova.runs.output import _parse_stream_line
-        from sova.runs.pool import AgentState
-
         run_id = await self._make_run()
         agent = AgentState(run_id=run_id, issue="700", role="developer", process=None, runtime_name="claude-code")
 
@@ -639,11 +608,6 @@ class TestRecordCostRuntimeModel:
         runtime_model stays None) must still fall back to the "claude" literal,
         not the runtime name itself, so the historical cost-by-model bucket is
         not split across a "claude"/"claude-code" boundary (issue #1128 review)."""
-        from decimal import Decimal
-
-        from sova.runs.db import _record_cost
-        from sova.runs.pool import AgentState
-
         run_id = await self._make_run()
         agent = AgentState(run_id=run_id, issue="700", role="developer", process=None, runtime_name="claude-code")
         agent.last_result_cost = 1.5
@@ -660,11 +624,6 @@ class TestRecordCostRuntimeModel:
     async def test_no_terminal_event_writes_no_record(self) -> None:
         """Neither last_result_cost nor runtime_model ever got set (no terminal
         stream event arrived): nothing to attribute, so no record is written."""
-        from decimal import Decimal
-
-        from sova.runs.db import _record_cost
-        from sova.runs.pool import AgentState
-
         run_id = await self._make_run()
         agent = AgentState(run_id=run_id, issue="700", role="developer", process=None)
 
@@ -721,8 +680,6 @@ class TestWaitAndFinalizeGraphBroadcast:
         assert [agent.run_id in running for running in running_at_send] == [False, False]
 
     async def test_invalidates_queue_and_pr_caches(self, project_agents: ProjectAgents) -> None:
-        from unittest.mock import MagicMock, call, patch
-
         agent = await _exited_agent(project_agents, issue="1148", role="researcher", status="done", pr_number=99)
         project = project_agents.project_dir
         cfg = MagicMock()
@@ -751,10 +708,6 @@ class TestWaitAndFinalizeGraphBroadcast:
         agent_finished previously left the Tasks list showing a superseded verdict
         for up to 5 minutes since nothing invalidated work_verdict's own cache).
         """
-        from unittest.mock import patch
-
-        from sova.dashboard.services import work_refresh_service
-
         with (
             patch("sova.dashboard.services.work_refresh_service.load_config", side_effect=RuntimeError("bad config")),
             patch("sova.dashboard.services.queue_service.invalidate_queue_cache", side_effect=OSError("boom")),
@@ -768,10 +721,6 @@ class TestWaitAndFinalizeGraphBroadcast:
 
     def test_pr_cache_invalidated_even_when_queue_cache_invalidation_fails(self, tmp_path: Path) -> None:
         """A failed queue cache invalidation degrades to stale-until-TTL, not a propagated exception (#1149 review)."""
-        from unittest.mock import MagicMock, patch
-
-        from sova.dashboard.services import work_refresh_service
-
         cfg = MagicMock()
         cfg.github_repo = "owner/repo"
         with (
@@ -785,12 +734,6 @@ class TestWaitAndFinalizeGraphBroadcast:
 
     def test_verdict_cache_invalidation_failure_does_not_raise(self, tmp_path: Path) -> None:
         """A failed verdict-cache drop degrades to stale-until-TTL, not a propagated exception."""
-        from unittest.mock import patch
-
-        from structlog.testing import capture_logs
-
-        from sova.dashboard.services import work_refresh_service
-
         with (
             capture_logs() as logs,
             patch("sova.dashboard.services.work_refresh_service.load_config", side_effect=RuntimeError("bad config")),
@@ -806,10 +749,6 @@ class TestWaitAndFinalizeGraphBroadcast:
         ]
 
     def test_repo_context_agent_defaults_off_when_config_load_fails(self, tmp_path: Path) -> None:
-        from unittest.mock import patch
-
-        from sova.runs import lifecycle as agent_lifecycle
-
         with patch("sova.runs.lifecycle.load_config", side_effect=RuntimeError("bad config")):
             assert agent_lifecycle._resolve_repo_context_agent_enabled(tmp_path) is False
 
@@ -823,17 +762,11 @@ class TestWaitWithTerminalCheck:
     """Tests for _wait_with_terminal_check and _is_run_terminal_in_db."""
 
     async def test_is_run_terminal_in_db_missing(self) -> None:
-        from sova.runs.finalize import _is_run_terminal_in_db
-
         result = await _is_run_terminal_in_db(99999, None)
         assert result is True
 
     async def test_is_run_terminal_in_db_returns_false_on_db_error(self) -> None:
         """DB errors should return False (fail open for polling safety)."""
-        from unittest.mock import patch
-
-        from sova.runs.finalize import _is_run_terminal_in_db
-
         with patch("sova.runs.finalize.get_session", side_effect=Exception("db broken")):
             result = await _is_run_terminal_in_db(1, None)
         assert result is False
@@ -841,8 +774,6 @@ class TestWaitWithTerminalCheck:
     @pytest.fixture
     def fast_terminal_poll(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Re-check the DB every 0.1 s instead of every 30 s, so a hanging process is noticed within the test."""
-        from sova.runs import finalize as agent_finalize
-
         monkeypatch.setattr(agent_finalize, "_DB_TERMINAL_POLL_INTERVAL", 0.1)
 
     @pytest.mark.parametrize(
@@ -860,12 +791,6 @@ class TestWaitWithTerminalCheck:
     async def test_wait_with_terminal_check_exit_code(
         self, issue_number: str, db_status: str, should_hang: bool, exit_code: int, pid: int
     ) -> None:
-        import asyncio
-        from types import SimpleNamespace
-
-        from sova.ipc.testing import MockAgentProcess
-        from sova.runs.finalize import _wait_with_terminal_check
-
         session = await get_session()
         async with session.begin():
             run = TaskRun(issue_number=issue_number, role="dev", status=db_status)
@@ -883,12 +808,6 @@ class TestWaitWithTerminalCheck:
     @pytest.mark.usefixtures("fast_terminal_poll")
     async def test_wait_with_terminal_check_stop_failure_escalates_to_kill(self) -> None:
         """When stop() raises, the process should be killed via _proc.kill()."""
-        import asyncio
-        from types import SimpleNamespace
-        from unittest.mock import AsyncMock, MagicMock
-
-        from sova.runs.finalize import _wait_with_terminal_check
-
         session = await get_session()
         async with session.begin():
             run = TaskRun(issue_number="923", role="dev", status="done")
@@ -920,10 +839,6 @@ class TestWaitWithTerminalCheck:
         The lifespan shutdown does exactly this to every reaper task; *os_process* is the OS process handle the
         cancellation path terminates (``agent.process._proc``).
         """
-        import asyncio
-        from types import SimpleNamespace
-        from unittest.mock import MagicMock
-
         waiting = asyncio.Event()
 
         async def hang() -> int:
@@ -948,8 +863,6 @@ class TestWaitWithTerminalCheck:
 
     async def test_wait_and_finalize_cancellation_terminates_process(self) -> None:
         """CancelledError during wait should terminate the process."""
-        from unittest.mock import AsyncMock, MagicMock
-
         os_process = MagicMock()
         os_process.wait = AsyncMock(return_value=0)
 
@@ -965,9 +878,6 @@ class TestDowngradeToFailed:
 
     async def test_an_unverified_outcome_is_marked_as_such(self) -> None:
         """An "interrupted" downgrade marks its message as a validation reason, keeping the run's assessment."""
-        from sova.core.state import OUTCOME_UNVERIFIED_KEY
-        from sova.runs.db import _downgrade_to_failed
-
         session = await get_session()
         async with session.begin():
             run = TaskRun(
@@ -986,8 +896,6 @@ class TestDowngradeToFailed:
             assert refreshed.assessment_json == {"suitability": "x", OUTCOME_UNVERIFIED_KEY: True}
 
     async def test_does_not_downgrade_non_done(self) -> None:
-        from sova.runs.db import _downgrade_to_failed
-
         session = await get_session()
         async with session.begin():
             run = TaskRun(issue_number="321", role="developer", status="failed", error_message="Original error")
@@ -1008,11 +916,6 @@ class TestOrphanedStepFinalization:
     """_finalize_task_run must mark running steps as interrupted."""
 
     async def test_running_step_marked_interrupted(self) -> None:
-        from unittest.mock import MagicMock
-
-        from sova.runs.db import _finalize_task_run
-        from sova.runs.pool import AgentState
-
         async with await get_session() as session:
             async with session.begin():
                 run = TaskRun(issue_number="628", role="developer", status="running")
@@ -1050,11 +953,6 @@ class TestOrphanedStepFinalization:
 
     async def test_already_terminal_run_still_finalizes_steps(self) -> None:
         """Regression: already-terminal early-return path must also finalize orphaned steps."""
-        from unittest.mock import MagicMock
-
-        from sova.runs.db import _finalize_task_run
-        from sova.runs.pool import AgentState
-
         async with await get_session() as session:
             async with session.begin():
                 run = TaskRun(issue_number="628b", role="developer", status="done")
@@ -1095,11 +993,6 @@ class TestInterruptedStepValidation:
     """_validate_pipeline_outcome catches runs with interrupted last step."""
 
     async def test_interrupted_last_step_detected(self) -> None:
-        from unittest.mock import MagicMock
-
-        from sova.runs.outcome import _validate_pipeline_outcome
-        from sova.runs.pool import AgentState
-
         async with await get_session() as session:
             async with session.begin():
                 run = TaskRun(
@@ -1137,11 +1030,6 @@ class TestWaitAndFinalizeOrdering:
     def _record_finalize_events(pa: ProjectAgents, agent: AgentState) -> list[tuple[str, bool]]:
         """Each feed line ``_finalize_task_run`` writes once the terminal status is committed, with whether
         *agent* was still in *pa* at that moment."""
-        import dataclasses
-
-        from sova.dashboard.run_hooks import DASHBOARD_RUN_HOOKS
-        from sova.runs.hooks import register_run_hooks
-
         seen: list[tuple[str, bool]] = []
 
         def emit_feed(title: str, *, category: str, **_kwargs: object) -> None:
@@ -1174,8 +1062,6 @@ _DEAD_PIDS: set[int] = set()
 
 def _dead_pid() -> int:
     """The PID of a process that has exited and been reaped, as a crashed agent's is."""
-    import subprocess
-
     child = subprocess.Popen(["true"])
     child.wait()
     _DEAD_PIDS.add(child.pid)
@@ -1206,8 +1092,6 @@ class TestLivenessSweepMergeCheck:
     @staticmethod
     def _patch_sweep_deps(**extra_patches):
         """Context manager patching sweep dependencies to use the test in-memory DB."""
-        from contextlib import ExitStack
-        from unittest.mock import patch
 
         async def _test_get_session(project_dir=None):  # noqa: ARG001
             return await get_session()
@@ -1220,10 +1104,6 @@ class TestLivenessSweepMergeCheck:
 
     async def test_sweep_skips_managed_runs(self) -> None:
         """Runs still in pa.agents should be skipped by the sweep."""
-        from unittest.mock import MagicMock
-
-        from sova.runs.pool import _projects
-
         async with await get_session() as session:
             async with session.begin():
                 run = TaskRun(
@@ -1259,8 +1139,6 @@ class TestLivenessSweepMergeCheck:
 
     async def test_sweep_logs_every_run_it_marks(self) -> None:
         """A status the sweep writes is visible in the log, with the status it replaced (#1663)."""
-        from unittest.mock import patch
-
         pid = _dead_pid()
         async with await get_session() as session:
             async with session.begin():
@@ -1303,8 +1181,6 @@ class TestLivenessSweepMergeCheck:
     @pytest.mark.parametrize("error", [RuntimeError("gh failed"), OSError("no gh")])
     async def test_sweep_marks_run_interrupted_when_the_merge_check_fails(self, error: Exception) -> None:
         """An unanswered merge check is not a merge, and must not keep the dead run alive."""
-        from unittest.mock import AsyncMock
-
         run_id = await self._add_dead_merge_run()
 
         with self._patch_sweep_deps(
@@ -1373,8 +1249,6 @@ class TestLivenessSweepMergeCheck:
         avoid. The run should be left untouched (still its original status)
         rather than the sweep crashing.
         """
-        from sqlalchemy.exc import OperationalError
-
         async with await get_session() as session:
             async with session.begin():
                 run = TaskRun(
@@ -1438,8 +1312,6 @@ class TestWaitAndFinalizeOutputWriter:
 
     async def test_output_writer_close_called(self, project_agents: ProjectAgents) -> None:
         """Closing the writer stores the lines it still buffered: the run's output ends with its last line."""
-        from sova.core.output import OutputWriter, read_lines
-
         agent = await _exited_agent(project_agents, issue="200")
         agent.output_writer = OutputWriter(project_agents.project_dir, agent.run_id, flush_interval=60.0)
         agent.output_writer.write_line("last words")
@@ -1507,11 +1379,6 @@ class TestWaitAndFinalizeStreamFailure:
 
         *drain_timeout* is the bound the runtime declared at spawn time (``stream_reader_drain_timeout``).
         """
-        import contextlib
-        from unittest.mock import patch
-
-        from sova.runs import finalize as agent_finalize
-
         agent = await _exited_agent(
             pa,
             issue=issue,
@@ -1537,8 +1404,6 @@ class TestWaitAndFinalizeStreamFailure:
 
     async def test_drain_timeout_falls_back_to_the_exit_code(self, project_agents: ProjectAgents) -> None:
         """A reader that overruns the bound is logged; finalization proceeds rather than hanging."""
-        from unittest.mock import MagicMock
-
         run, mock_log, _agent = await self._finalize_with_late_reader(
             project_agents, issue="303", stream_parser=MagicMock(), reader_delay=5.0, drain_timeout=0.01
         )
@@ -1548,12 +1413,6 @@ class TestWaitAndFinalizeStreamFailure:
 
     async def test_drain_logs_when_reader_task_raises(self, tmp_path: Path) -> None:
         """A reader task that crashes mid-drain must be logged, not silently treated as a clean drain."""
-        import asyncio
-        from unittest.mock import patch
-
-        from sova.runs import finalize as agent_finalize
-        from sova.runs.pool import AgentState
-
         agent = AgentState(
             run_id=76,
             issue="304",
@@ -1580,13 +1439,6 @@ class TestWaitAndFinalizeStreamFailure:
         that would silently reintroduce the crashed-reader gap, only narrowed to this timing
         window instead of the mid-drain window covered by test_drain_logs_when_reader_task_raises.
         """
-        import asyncio
-        import contextlib
-        from unittest.mock import patch
-
-        from sova.runs import finalize as agent_finalize
-        from sova.runs.pool import AgentState
-
         agent = AgentState(
             run_id=79,
             issue="307",

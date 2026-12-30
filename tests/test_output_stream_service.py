@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from collections import deque
 from datetime import datetime, timezone
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+import sova.runs.output_stream as mod
+from sova.dashboard.routers.agents import _check_run_terminal, get_agent_output, stream_agent_output
+from sova.runs.output import _buffer_line
 from sova.runs.output_stream import (
     OutputStreamService,
 )
+from sova.runs.pool import AgentState
 from tests.conftest import closing_stand_in
 
 _T0 = datetime(2026, 11, 1, 12, 0, 0, tzinfo=timezone.utc)
@@ -68,8 +74,6 @@ class TestOutputStreamService:
 @pytest.mark.asyncio
 async def test_output_stream_sends_connected_event(reset_db_rows) -> None:
     """SSE stream should emit 'connected' as the first event."""
-    from sova.dashboard.routers.agents import stream_agent_output
-
     mock_request = AsyncMock()
     # Disconnect after first yield
     call_count = 0
@@ -99,8 +103,6 @@ async def test_output_stream_sends_connected_event(reset_db_rows) -> None:
 @pytest.mark.asyncio
 async def test_output_stream_reports_a_dropped_line_as_a_gap_event(reset_db_rows) -> None:
     """A slow reader's full queue drops a line; the stream says so, since the client cannot find the hole."""
-    import sova.runs.output_stream as mod
-
     svc = OutputStreamService()
     mod._output_stream_service = svc
 
@@ -131,8 +133,6 @@ async def test_output_stream_reports_a_dropped_line_as_a_gap_event(reset_db_rows
 
 @pytest.mark.asyncio
 async def test_output_stream_sends_no_gap_when_nothing_was_dropped(reset_db_rows) -> None:
-    import sova.runs.output_stream as mod
-
     svc = OutputStreamService()
     mod._output_stream_service = svc
 
@@ -163,8 +163,6 @@ async def test_output_stream_sends_no_gap_when_nothing_was_dropped(reset_db_rows
 @pytest.mark.asyncio
 async def test_output_stream_sends_done_on_terminal_run(reset_db_rows) -> None:
     """When the run reaches terminal status, stream sends 'done' event."""
-    import sova.runs.output_stream as mod
-
     svc = OutputStreamService()
     mod._output_stream_service = svc
 
@@ -201,8 +199,6 @@ async def test_output_stream_sends_done_on_terminal_run(reset_db_rows) -> None:
 @pytest.mark.asyncio
 async def test_check_run_terminal_exception_returns_false(reset_db_rows) -> None:
     """_check_run_terminal returns False and logs on DB errors."""
-    from sova.dashboard.routers.agents import _check_run_terminal
-
     with patch("sova.dashboard.routers.agents.get_session", side_effect=RuntimeError("db down")):
         result = await _check_run_terminal(run_id=999)
     assert result is False
@@ -212,10 +208,6 @@ async def test_check_run_terminal_exception_returns_false(reset_db_rows) -> None
 
 
 def _fake_agent(run_id: int, existing: list[str] | None = None):
-    from collections import deque
-
-    from sova.runs.pool import AgentState
-
     agent = AgentState.__new__(AgentState)
     agent.run_id = run_id
     agent.output_lines = deque(existing or [], maxlen=5000)
@@ -228,10 +220,6 @@ def _fake_agent(run_id: int, existing: list[str] | None = None):
 @pytest.mark.asyncio
 async def test_buffer_line_counts_every_line_and_keeps_counting_past_the_deque_cap(reset_db_rows) -> None:
     """output_seq is the run's lifetime line count, so it is not capped like the deque is."""
-    from collections import deque
-
-    from sova.runs.output import _buffer_line
-
     agent = _fake_agent(11)
     agent.output_lines = deque(maxlen=2)
     agent.output_times = deque(maxlen=2)
@@ -245,10 +233,6 @@ async def test_buffer_line_counts_every_line_and_keeps_counting_past_the_deque_c
 
 @pytest.mark.asyncio
 async def test_output_endpoint_returns_the_sequence_read_with_the_lines(reset_db_rows) -> None:
-    from unittest.mock import MagicMock
-
-    from sova.dashboard.routers.agents import get_agent_output
-
     pa = MagicMock()
     pa.agents = {42: _fake_agent(42, ["x", "y", "z"])}
     with patch("sova.runs.pool.get_project_agents", return_value=pa):
@@ -262,11 +246,6 @@ async def test_output_endpoint_returns_the_sequence_read_with_the_lines(reset_db
 
 @pytest.mark.asyncio
 async def test_connected_event_has_no_sequence_for_an_agent_not_in_memory(reset_db_rows) -> None:
-    import json
-    from unittest.mock import MagicMock
-
-    from sova.dashboard.routers.agents import stream_agent_output
-
     pa = MagicMock()
     pa.agents = {}
     mock_request = AsyncMock()

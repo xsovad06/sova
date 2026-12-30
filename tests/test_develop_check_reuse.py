@@ -15,7 +15,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from sova.config.models import DevelopConfig, ProjectConfig
-from sova.core.check_cache import PIPELINE_STAGE_ENV_KEY, has_recorded_pass, record_result
+from sova.core.check_cache import (
+    PENDING_FILENAME,
+    PIPELINE_STAGE_ENV_KEY,
+    has_recorded_pass,
+    record_result,
+    should_skip,
+)
 from sova.core.context import ExecutionContext
 from sova.core.steps.develop import DevelopStep
 from tests.conftest import InvariantRepo
@@ -97,8 +103,6 @@ class TestInnerLoopRecordsItsOwnFullPass:
 
     async def test_a_failed_snapshot_does_not_consume_the_agents_note(self, invariant_repo: InvariantRepo) -> None:
         """Without a snapshot the record excludes nothing, instead of reading the agent's should-skip note."""
-        from sova.core.check_cache import PENDING_FILENAME, should_skip
-
         worktree = invariant_repo.dir
         with patch.dict("os.environ", {PIPELINE_STAGE_ENV_KEY: "1"}):
             await should_skip(worktree, CHECK_CMD)  # the agent's note

@@ -20,9 +20,11 @@ from sova.dashboard.services.merge_queue_monitor import (
 )
 from sova.db.models import MergeQueueEntry
 from sova.db.session import get_session
-from sova.git.merge import MergeQueueStatus
+from sova.git.merge import MergedIssues, MergeQueueStatus
 from sova.ipc.notifications import NotificationKind
+from sova.runs.finalize import _check_merge_queue_marker_file, _check_merge_queue_on_failure
 from sova.runs.merge_queue import create_merge_queue_entry
+from sova.runs.recovery import _get_recovery_config
 from sova.utils.shell import ShellResult
 
 # Uses the shared per-worker in-memory DB, emptied before each test
@@ -500,8 +502,6 @@ class TestNotify:
 class TestCheckMergeQueueMarkerFile:
     @pytest.mark.asyncio
     async def test_creates_entry_from_marker(self, project_dir: Path) -> None:
-        from sova.runs.finalize import _check_merge_queue_marker_file
-
         agent_control = project_dir / ".claude" / "agent-control"
         agent_control.mkdir(parents=True)
         marker = agent_control / "merge-queue.json"
@@ -544,8 +544,6 @@ class TestCheckMergeQueueMarkerFile:
 
     @pytest.mark.asyncio
     async def test_noop_when_no_cwd(self) -> None:
-        from sova.runs.finalize import _check_merge_queue_marker_file
-
         agent = MagicMock()
         agent.cwd = None
         agent.project_dir = None
@@ -560,8 +558,6 @@ class TestCheckMergeQueueMarkerFile:
 
     @pytest.mark.asyncio
     async def test_noop_when_missing_pr_number(self, project_dir: Path) -> None:
-        from sova.runs.finalize import _check_merge_queue_marker_file
-
         agent_control = project_dir / ".claude" / "agent-control"
         agent_control.mkdir(parents=True)
         marker = agent_control / "merge-queue.json"
@@ -588,8 +584,6 @@ class TestCheckMergeQueueMarkerFile:
 class TestCheckMergeQueueOnFailure:
     @pytest.mark.asyncio
     async def test_creates_entry_when_in_queue(self, project_dir: Path) -> None:
-        from sova.runs.finalize import _check_merge_queue_on_failure
-
         agent = MagicMock()
         agent.project_dir = project_dir
         agent.pr_number = 42
@@ -630,8 +624,6 @@ class TestCheckMergeQueueOnFailure:
 
     @pytest.mark.asyncio
     async def test_returns_unchanged_when_not_in_queue(self, project_dir: Path) -> None:
-        from sova.runs.finalize import _check_merge_queue_on_failure
-
         agent = MagicMock()
         agent.project_dir = project_dir
         agent.pr_number = 42
@@ -660,8 +652,6 @@ class TestCheckMergeQueueOnFailure:
 
     @pytest.mark.asyncio
     async def test_returns_unchanged_when_no_repo(self, project_dir: Path) -> None:
-        from sova.runs.finalize import _check_merge_queue_on_failure
-
         agent = MagicMock()
         agent.project_dir = project_dir
         agent.pr_number = 42
@@ -780,8 +770,6 @@ class TestTransitionIssueState:
     @pytest.mark.asyncio
     async def test_github_reports_a_workflow_label_left_on_a_closed_issue(self, project_dir: Path) -> None:
         """The feed event names the label the strip could not remove (#1425)."""
-        from sova.git.merge import MergedIssues
-
         monitor = _make_monitor(project_dir)
         merged = MergedIssues(transitioned=["10"], labels_left={"10": ("agent:in-review",)})
         with (
@@ -853,8 +841,6 @@ class TestCheckPrMergedDirectly:
 
 class TestRecoveryHelpers:
     def test_get_recovery_config_returns_repo_and_user(self, project_dir: Path) -> None:
-        from sova.runs.recovery import _get_recovery_config
-
         with patch("sova.runs.recovery.load_config") as mock_cfg:
             cfg = MagicMock()
             cfg.github_repo = "owner/repo"

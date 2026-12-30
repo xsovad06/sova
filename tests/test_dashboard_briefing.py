@@ -8,7 +8,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError, OperationalError
 
+from sova.config.models import AwarenessConfig
+from sova.db.models import DismissedItem
+from sova.db.session import ProjectNotResolvedError, get_session
+from sova.db.session import get_session as real_get_session
 from tests.conftest import csrf_request_headers as _csrf_request_headers
 
 # Uses the shared per-worker in-memory DB, emptied before each test
@@ -194,19 +200,11 @@ async def _attention_ids(client: AsyncClient, *items: SimpleNamespace, config: M
 
 
 async def _rows() -> list:
-    from sqlalchemy import select
-
-    from sova.db.models import DismissedItem
-    from sova.db.session import get_session
-
     async with await get_session() as session:
         return list((await session.execute(select(DismissedItem).order_by(DismissedItem.item_id))).scalars())
 
 
 async def _seed(item_id: str, *, expires_in: timedelta, provider: str = "gmail") -> None:
-    from sova.db.models import DismissedItem
-    from sova.db.session import get_session
-
     now = datetime.now(timezone.utc)
     async with await get_session() as session:
         session.add(
@@ -282,7 +280,6 @@ async def test_dismiss_records_the_provider_the_briefing_showed(client: AsyncCli
 
 @pytest.mark.asyncio
 async def test_unreadable_dismissals_still_serve_the_briefing(client: AsyncClient) -> None:
-    from sqlalchemy.exc import OperationalError
 
     import sova.dashboard.services.awareness_service as mod
 
@@ -302,8 +299,6 @@ async def test_unreadable_dismissals_still_serve_the_briefing(client: AsyncClien
 
 @pytest.mark.asyncio
 async def test_an_unresolved_project_is_a_503_not_an_unlogged_500(client: AsyncClient) -> None:
-    from sova.db.session import ProjectNotResolvedError
-
     with patch(
         "sova.dashboard.services.awareness_service.get_session",
         side_effect=ProjectNotResolvedError("no project"),
@@ -315,8 +310,6 @@ async def test_an_unresolved_project_is_a_503_not_an_unlogged_500(client: AsyncC
 
 @pytest.mark.asyncio
 async def test_a_config_load_failure_falls_back_to_the_default_expiry(client: AsyncClient) -> None:
-    from sova.config.models import AwarenessConfig
-
     with patch("sova.dashboard.services.awareness_service.load_config", side_effect=ValueError("bad stored value")):
         resp = await client.post("/api/briefing/gmail:1/dismiss")
 
@@ -327,10 +320,8 @@ async def test_a_config_load_failure_falls_back_to_the_default_expiry(client: As
 
 @pytest.mark.asyncio
 async def test_a_losing_concurrent_insert_is_retried_as_an_update(client: AsyncClient) -> None:
-    from sqlalchemy.exc import IntegrityError
 
     from sova.dashboard.services import awareness_service as mod
-    from sova.db.session import get_session as real_get_session
 
     calls = 0
 

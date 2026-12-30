@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from structlog.testing import capture_logs
 
 from sova.ipc import handoff as ipc_handoff
 from sova.ipc.handoff import UnreadableHandoffError
 from sova.runs import handoff_store, hooks
+from sova.runs import lifecycle as agent_lifecycle
 from sova.runs.handoff_store import ActionOutcome
 from sova.utils.dedup_log import warn_key
 
@@ -198,8 +202,6 @@ class TestReadCachedPathEdges:
 
 
 def _write(control: Path, name: str, **data: object) -> Path:
-    import json
-
     path = control / name
     path.write_text(json.dumps({"source": "developer", "status": "awaiting_action", **data}), encoding="utf-8")
     return path
@@ -357,8 +359,6 @@ class TestExecuteAction:
 
     @pytest.fixture(autouse=True)
     def snapshot_invalidate(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> MagicMock:
-        from unittest.mock import AsyncMock
-
         monkeypatch.setattr(handoff_store, "current_project_dir", lambda: tmp_path)
         monkeypatch.setattr(handoff_store, "get_synthesized_handoff", AsyncMock(return_value=None))
         handoff_store._handoff_caches.clear()
@@ -367,10 +367,6 @@ class TestExecuteAction:
         return snapshot
 
     async def test_a_pr_only_handoff_clears_its_own_file_and_leaves_two_others_pending(self, tmp_path: Path) -> None:
-        from unittest.mock import AsyncMock
-
-        from sova.runs import lifecycle as agent_lifecycle
-
         control = _control_dir(tmp_path)
         legacy = _write(control, "handoff.json", pr_number=7, next_actions=[_AGENT_ACTION])
         _write(control, "handoff-1.json", issue="1", next_actions=[_AGENT_ACTION])
@@ -394,8 +390,6 @@ class TestExecuteAction:
     async def test_a_started_action_clears_both_files_as_they_were_before_the_start(
         self, tmp_path: Path, own: str, held: dict, ref: str, rewritten: bool
     ) -> None:
-        from sova.runs import lifecycle as agent_lifecycle
-
         control = _control_dir(tmp_path)
         _write(control, own, summary="own", next_actions=[_AGENT_ACTION], **held)
         _write(control, "handoff.json", summary="legacy", next_actions=[_AGENT_ACTION], **held)
@@ -423,10 +417,6 @@ class TestExecuteAction:
     async def test_a_refused_start_leaves_the_handoff_pending_and_a_retry_clears_it(
         self, tmp_path: Path, snapshot_invalidate: MagicMock, refusal: dict
     ) -> None:
-        from unittest.mock import AsyncMock
-
-        from sova.runs import lifecycle as agent_lifecycle
-
         hf = _write(_control_dir(tmp_path), "handoff-1.json", issue="1", next_actions=[_AGENT_ACTION])
         start = AsyncMock(side_effect=[refusal, {"status": "started"}])
 
@@ -448,10 +438,6 @@ class TestExecuteAction:
     async def test_a_synthesized_handoff_drops_its_cache_only_after_a_start(
         self, monkeypatch: pytest.MonkeyPatch, start_result: dict, invalidated: bool
     ) -> None:
-        from unittest.mock import AsyncMock
-
-        from sova.runs import lifecycle as agent_lifecycle
-
         synthesized = {"source": "pr-review-state", "issue": "4", "pr_number": 9, "next_actions": [_AGENT_ACTION]}
         monkeypatch.setattr(handoff_store, "get_synthesized_handoff", AsyncMock(return_value=synthesized))
         invalidate = MagicMock()
@@ -474,10 +460,6 @@ class TestExecuteAction:
         assert hf.exists()
 
     async def test_a_started_action_leaves_another_prs_handoff_of_the_same_issue(self, tmp_path: Path) -> None:
-        from unittest.mock import AsyncMock
-
-        from sova.runs import lifecycle as agent_lifecycle
-
         control = _control_dir(tmp_path)
         own = _write(control, "handoff-42.json", issue="42", pr_number=7, next_actions=[_AGENT_ACTION])
         other = _write(control, "handoff.json", issue="42", pr_number=8, next_actions=[_AGENT_ACTION])
@@ -488,10 +470,6 @@ class TestExecuteAction:
         assert (own.exists(), other.exists()) == (False, True)
 
     async def test_an_action_keeps_the_targets_other_file_that_does_not_offer_it(self, tmp_path: Path) -> None:
-        from unittest.mock import AsyncMock
-
-        from sova.runs import lifecycle as agent_lifecycle
-
         control = _control_dir(tmp_path)
         own = _write(control, "handoff-pr-7.json", pr_number=7, next_actions=[_AGENT_ACTION])
         newer = _write(control, "handoff.json", pr_number=7, next_actions=[{**_AGENT_ACTION, "id": "x", "label": "X"}])
@@ -502,10 +480,6 @@ class TestExecuteAction:
         assert (own.exists(), newer.exists()) == (False, True)
 
     async def test_an_action_of_a_prs_own_file_clears_that_file(self, tmp_path: Path) -> None:
-        from unittest.mock import AsyncMock
-
-        from sova.runs import lifecycle as agent_lifecycle
-
         control = _control_dir(tmp_path)
         own = _write(control, "handoff-pr-7.json", pr_number=7, next_actions=[_AGENT_ACTION])
         other = _write(control, "handoff.json", pr_number=8, next_actions=[_AGENT_ACTION])
@@ -518,10 +492,6 @@ class TestExecuteAction:
     async def test_an_action_of_a_handoff_that_names_no_target_clears_only_the_legacy_file(
         self, tmp_path: Path
     ) -> None:
-        from unittest.mock import AsyncMock
-
-        from sova.runs import lifecycle as agent_lifecycle
-
         control = _control_dir(tmp_path)
         legacy = _write(control, "handoff.json", next_actions=[_AGENT_ACTION])
         others = [_write(control, "handoff-1.json", issue="1"), _write(control, "handoff-pr-7.json", pr_number=7)]
@@ -535,11 +505,6 @@ class TestExecuteAction:
 
     async def test_concurrent_requests_for_one_handoff_start_it_once(self, tmp_path: Path) -> None:
         """The handoff stays listed during the start, so a second request must be refused, not started again."""
-        import asyncio
-        from unittest.mock import AsyncMock
-
-        from sova.runs import lifecycle as agent_lifecycle
-
         hf = _write(_control_dir(tmp_path), "handoff-1.json", issue="1", next_actions=[_AGENT_ACTION])
         release = asyncio.Event()
 
@@ -561,10 +526,6 @@ class TestExecuteAction:
         assert not hf.exists()
 
     async def test_a_command_action_starts_without_clearing_first(self, tmp_path: Path) -> None:
-        from unittest.mock import AsyncMock
-
-        from sova.runs import lifecycle as agent_lifecycle
-
         action = {"id": "merge", "label": "Merge", "mode": "claude-command", "command": "integrate-pr", "args": {}}
         hf = _write(_control_dir(tmp_path), "handoff-1.json", issue="1", next_actions=[action])
 
@@ -595,12 +556,6 @@ class TestExecuteAction:
     async def test_a_failed_clear_after_a_start_is_logged_not_raised(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, snapshot_invalidate: MagicMock
     ) -> None:
-        from unittest.mock import AsyncMock
-
-        from structlog.testing import capture_logs
-
-        from sova.runs import lifecycle as agent_lifecycle
-
         _write(_control_dir(tmp_path), "handoff-1.json", issue="1", next_actions=[_AGENT_ACTION])
         monkeypatch.setattr(handoff_store, "clear_handoff", MagicMock(side_effect=OSError("read-only")))
 

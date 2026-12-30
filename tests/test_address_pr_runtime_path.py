@@ -1,5 +1,6 @@
 """Codex Address PR runs through the host-owned review pipeline."""
 
+import json
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -7,12 +8,20 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from sova.config.models import ProjectConfig
+from sova.core.steps.rearrange_commits import RearrangeCommitsStep
+from sova.runs import lifecycle as agent_lifecycle
+from sova.runs.outcome import (
+    _address_summary_shas,
+    _check_address_summary,
+    _validate_address_pr,
+    _validate_command_outcome,
+)
+from sova.runs.pool import AgentState, ProjectAgents
+
 
 class TestCodexAddressPrDispatch:
     async def test_pr_command_uses_project_runtime_in_multi_project_server(self, tmp_path: Path) -> None:
-        from sova.runs import lifecycle as agent_lifecycle
-        from sova.runs.pool import ProjectAgents
-
         pa = ProjectAgents()
         pa.project_dir = tmp_path
         server_runtime = MagicMock()
@@ -38,9 +47,6 @@ class TestCodexAddressPrDispatch:
         )
 
     async def test_pr_command_requires_pr_number(self, tmp_path: Path) -> None:
-        from sova.runs import lifecycle as agent_lifecycle
-        from sova.runs.pool import ProjectAgents
-
         pa = ProjectAgents()
         pa.project_dir = tmp_path
         project_config = MagicMock()
@@ -70,11 +76,6 @@ class TestAddressPrOutcome:
         ],
     )
     async def test_summary_must_be_posted_during_run(self, tmp_path: Path, reviews: list[dict], expected: bool) -> None:
-        import json
-
-        from sova.runs.outcome import _check_address_summary
-        from sova.runs.pool import AgentState
-
         agent = MagicMock(spec=AgentState)
         agent.pr_number = 1496
         agent.project_dir = tmp_path
@@ -98,9 +99,6 @@ class TestAddressPrOutcome:
     async def test_check_address_summary_is_unknown_when_reviews_cannot_be_read(
         self, tmp_path: Path, fetched: tuple[str | None, bool], expected: tuple[bool | None, bool]
     ) -> None:
-        from sova.runs.outcome import _check_address_summary
-        from sova.runs.pool import AgentState
-
         agent = MagicMock(spec=AgentState)
         agent.pr_number = 1496
         agent.project_dir = tmp_path
@@ -118,18 +116,12 @@ class TestAddressPrOutcome:
         ],
     )
     def test_address_summary_shas_skips_unusable_reviews(self, reviews: list) -> None:
-        from sova.runs.outcome import _address_summary_shas
-        from sova.runs.pool import AgentState
-
         agent = MagicMock(spec=AgentState)
         agent.started_at_utc = datetime(2026, 11, 18, 18, 0)
 
         assert _address_summary_shas(reviews, agent) == []
 
     async def test_pushed_run_without_summary_fails(self, tmp_path: Path) -> None:
-        from sova.runs.outcome import _validate_address_pr
-        from sova.runs.pool import AgentState
-
         agent = MagicMock(spec=AgentState)
         agent.pr_number = 1496
         agent.project_dir = tmp_path
@@ -156,9 +148,6 @@ class TestAddressPrOutcome:
         assert result.failure_reason == "address-pr exited before posting the address summary for PR #1496"
 
     async def test_unreachable_reviews_leave_outcome_unverified(self, tmp_path: Path) -> None:
-        from sova.runs.outcome import _validate_address_pr
-        from sova.runs.pool import AgentState
-
         agent = MagicMock(spec=AgentState)
         agent.pr_number = 1496
         agent.project_dir = tmp_path
@@ -186,9 +175,6 @@ class TestAddressPrOutcome:
         assert "unverified" in result.failure_reason
 
     async def test_validator_exception_cannot_mark_run_done(self, tmp_path: Path) -> None:
-        from sova.runs.outcome import _validate_command_outcome
-        from sova.runs.pool import AgentState
-
         agent = MagicMock(spec=AgentState)
         agent.role = "command:/address-pr"
         with patch.dict(
@@ -202,9 +188,6 @@ class TestAddressPrOutcome:
 
 class TestHostCommitFold:
     async def test_codex_fixes_are_amended_by_sova(self, tmp_path: Path) -> None:
-        from sova.config.models import ProjectConfig
-        from sova.core.steps.rearrange_commits import RearrangeCommitsStep
-
         def git(*args: str) -> str:
             return subprocess.run(
                 ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True

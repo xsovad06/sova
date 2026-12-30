@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -11,8 +12,12 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from structlog.testing import capture_logs
 
+from sova.config.models import OversightConfig
 from sova.db.models import Base, OversightFinding, OversightRun, OversightRunStatus
+from sova.llm.errors import CredentialRejectedError
 from sova.llm.models import LLMResult
+from sova.oversight.actions import _find_existing_issue_by_fingerprint
+from sova.oversight.agent import OversightAgent
 from sova.oversight.analysis import (
     _build_prompt,
     _clamp,
@@ -448,30 +453,20 @@ class TestAnalyzeSnapshotEdgeCases:
 @pytest.mark.usefixtures("_stub_start_run")
 class TestOversightAgentUnit:
     def test_determine_outcome_done(self) -> None:
-        from sova.oversight.agent import OversightAgent
-
         status, err = OversightAgent._determine_outcome({"data": 1}, None)
         assert status == OversightRunStatus.DONE
         assert err is None
 
     def test_determine_outcome_analysis_error(self) -> None:
-        from sova.oversight.agent import OversightAgent
-
         status, err = OversightAgent._determine_outcome({"data": 1}, "some error")
         assert status == OversightRunStatus.ERROR
         assert err == "some error"
 
     def test_get_system_prompt_empty(self) -> None:
-        from sova.config.models import OversightConfig
-        from sova.oversight.agent import OversightAgent
-
         agent = OversightAgent(config=OversightConfig())
         assert agent.get_system_prompt() == ""
 
     def test_get_system_prompt_with_persona(self) -> None:
-        from sova.config.models import OversightConfig
-        from sova.oversight.agent import OversightAgent
-
         agent = OversightAgent(config=OversightConfig())
         agent._persona = "Be strict about failures"
         prompt = agent.get_system_prompt()
@@ -480,9 +475,6 @@ class TestOversightAgentUnit:
 
     @pytest.mark.asyncio
     async def test_record_error_safe_swallows_exception(self) -> None:
-        from sova.config.models import OversightConfig
-        from sova.oversight.agent import OversightAgent
-
         agent = OversightAgent(config=OversightConfig())
 
         async def _failing_record(*args, **kwargs):
@@ -520,18 +512,12 @@ class TestConfigReload:
     """Tests for OversightAgent config hot-reload."""
 
     def test_reload_config_returns_config(self) -> None:
-        from sova.config.models import OversightConfig
-        from sova.oversight.agent import OversightAgent
-
         cfg = OversightConfig(enabled=True)
         agent = OversightAgent(config=cfg)
         result = agent.reload_config()
         assert isinstance(result, OversightConfig)
 
     def test_reload_config_falls_back_on_error(self) -> None:
-        from sova.config.models import OversightConfig
-        from sova.oversight.agent import OversightAgent
-
         cfg = OversightConfig(enabled=True, wake_interval_minutes=60)
         agent = OversightAgent(config=cfg)
 
@@ -547,8 +533,6 @@ class TestFingerprintCrossCheck:
 
     @pytest.mark.asyncio
     async def test_returns_none_when_no_match(self) -> None:
-        from sova.oversight.actions import _find_existing_issue_by_fingerprint
-
         mock_session = AsyncMock()
         mock_result = MagicMock()
         mock_result.first.return_value = None
@@ -564,9 +548,6 @@ class TestFingerprintCrossCheck:
 
 async def test_analyze_snapshot_shares_one_timeout_between_both_attempts() -> None:
     """A 401 and the retry after it end within analysis_timeout together: the cycle lock is held meanwhile."""
-    import asyncio
-
-    from sova.llm.errors import CredentialRejectedError
 
     async def _slow_rejection(*_args: object, **_kwargs: object) -> None:
         await asyncio.sleep(0.05)

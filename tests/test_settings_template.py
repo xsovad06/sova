@@ -24,6 +24,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from sova.config.settings_meta import GROUP_ORDER, GROUPS, OVERVIEW_KEYS, REGISTRY, SECTION_LABELS, SECTIONS
+from sova.runs.lifecycle import LLM_MODEL_OVERRIDE_ROLES, RUNTIME_MODEL_PIN_ROLES
 from tests.conftest import agents_page_source
 
 _PAGE_JS = Path(__file__).resolve().parents[1] / "sova" / "dashboard" / "static" / "js" / "pages" / "settings"
@@ -309,8 +310,6 @@ class TestLaunchModalLlmOverride:
         assert "suggested_model" not in body
 
     def test_roles_mirror_the_server_side_set(self, agents_source: str) -> None:
-        from sova.runs.lifecycle import LLM_MODEL_OVERRIDE_ROLES
-
         match = re.search(r"var _LLM_OVERRIDE_ROLES = \{([^}]*)\};", agents_source)
         assert match, "_LLM_OVERRIDE_ROLES not found in the Agents page source"
         client_roles = set(re.findall(r"(\w+): true", match.group(1)))
@@ -362,8 +361,6 @@ class TestRuntimeModelSelectors:
         )
 
     def test_pin_roles_mirror_the_server_side_set(self, agents_source: str) -> None:
-        from sova.runs.lifecycle import RUNTIME_MODEL_PIN_ROLES
-
         match = re.search(r"var _RUNTIME_MODEL_PIN_ROLES = \{([^}]*)\};", agents_source)
         assert match, "_RUNTIME_MODEL_PIN_ROLES not found in the Agents page source"
         assert set(re.findall(r"(\w+): true", match.group(1))) == set(RUNTIME_MODEL_PIN_ROLES)

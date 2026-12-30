@@ -2,24 +2,85 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
 import logging
 import os
+import re
+import subprocess
+import sys
 import time
 from decimal import Decimal
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, get_args
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 from structlog.testing import capture_logs
 
-from sova.config.models import AgentConfig, NotificationConfig, ProjectConfig
+import sova.ipc.codex_runtime as codex_module
+import sova.ipc.runtime as rt_mod
+import sova.ipc.runtime as runtime_module
+from sova.config.models import AgentConfig, CodexConfig, NotificationConfig, ProjectConfig
+from sova.config.settings_meta import get_meta
 from sova.db.models import TaskRun
 from sova.db.session import get_session
-from sova.llm.errors import SandboxUnavailableError
+from sova.ipc import codex_runtime, notifications
+from sova.ipc import runtime as runtime_mod
+from sova.ipc.codex_runtime import (
+    _HEADLESS_PREAMBLE_CODEX,
+    CodexRuntime,
+    CodexStdinProbeAmbiguousError,
+    _interpret_codex_auth_probe,
+    _probe_codex_auth,
+    _probe_codex_stdin_prompt_support,
+)
+from sova.ipc.control import AgentProcess, ExitClassification, ProcessTracker, mark_crashed, normalize_signal_exit
+from sova.ipc.handoff import (
+    AgentHandoff,
+    DashboardHandoff,
+    HandoffAction,
+    read_handoff,
+    read_handoff_file,
+    write_handoff,
+    write_handoff_file,
+)
+from sova.ipc.notifications import (
+    _safe_notify,
+    notify,
+    send_desktop_notification,
+    send_email_notification,
+    send_slack_notification,
+    send_webhook_notification,
+)
+from sova.ipc.runtime import (
+    _HEADLESS_PREAMBLE,
+    _HEADLESS_PREAMBLE_CLAUDE_TAIL,
+    _HEADLESS_PREAMBLE_CORE,
+    _HEADLESS_PREAMBLE_EXECUTE_SUFFIX,
+    _PIPELINE_ROLES,
+    _RUNTIMES,
+    CONVERSATION_MCP_SERVER,
+    CONVERSATION_MCP_TOOLS,
+    AiderRuntime,
+    ClaudeCodeRuntime,
+    _check_cli_available,
+    _inject_agent_marker,
+    create_runtime,
+    get_runtime,
+    reload_runtime,
+    set_runtime,
+    spawn_direct,
+)
+from sova.llm.cli_args import CONVERSATION_SETTINGS
+from sova.llm.errors import BillingError, ConfigurationError, SandboxUnavailableError
+from sova.llm.models import CURATED_MODELS, CostSource
+from sova.roles.dispatcher import BUILTIN_ROLE_NAMES
+from sova.runs.lifecycle import _DIRECT_SPAWN_ROLES
+from sova.utils import check_turn
+from sova.utils.env import configured_passthrough
 from sova.utils.shell import ShellResult
 from tests.conftest import closing_stand_in
 
@@ -41,8 +102,6 @@ pytestmark = pytest.mark.usefixtures("reset_db_rows")
 
 class TestHandoffAction:
     def test_create_action(self) -> None:
-        from sova.ipc.handoff import HandoffAction
-
         a = HandoffAction(
             id="merge",
             label="Merge PR",
@@ -58,8 +117,6 @@ class TestHandoffAction:
         assert a.args == {"pr": 15}
 
     def test_defaults(self) -> None:
-        from sova.ipc.handoff import HandoffAction
-
         a = HandoffAction(id="wait", label="Wait")
         assert a.style == "neutral"
         assert a.mode == "claude-command"
@@ -67,8 +124,6 @@ class TestHandoffAction:
         assert a.args == {}
 
     def test_serialize_roundtrip(self) -> None:
-        from sova.ipc.handoff import HandoffAction
-
         a = HandoffAction(id="abort", label="Abort", style="danger", mode="shell", command="rm handoff.json")
         data = a.model_dump()
         restored = HandoffAction.model_validate(data)
@@ -77,8 +132,6 @@ class TestHandoffAction:
 
 class TestHandoffFile:
     def test_write_and_read(self, tmp_path: Path) -> None:
-        from sova.ipc.handoff import DashboardHandoff, read_handoff_file, write_handoff_file
-
         h = DashboardHandoff(source="test", status="awaiting_action", summary="Test handoff")
         path = write_handoff_file(tmp_path, h)
         assert path.exists()
@@ -90,8 +143,6 @@ class TestHandoffFile:
 
     def test_an_unreadable_legacy_file_is_not_read_as_an_issues_handoff(self, tmp_path: Path) -> None:
         """Every run without an issue shares that file, so it says nothing about issue 3."""
-        from sova.ipc.handoff import read_handoff_file
-
         control_dir = tmp_path / ".claude" / "agent-control"
         control_dir.mkdir(parents=True)
         (control_dir / "handoff.json").write_text("not valid json{{{", encoding="utf-8")
@@ -101,8 +152,6 @@ class TestHandoffFile:
 
 class TestAgentHandoff:
     def test_create_minimal(self) -> None:
-        from sova.ipc.handoff import AgentHandoff
-
         h = AgentHandoff(
             role="developer",
             phase="development",
@@ -115,8 +164,6 @@ class TestAgentHandoff:
         assert h.pending_findings == []
 
     def test_create_full(self) -> None:
-        from sova.ipc.handoff import AgentHandoff
-
         h = AgentHandoff(
             role="reviewer",
             phase="review",
@@ -138,8 +185,6 @@ class TestAgentHandoff:
         assert len(h.pending_findings) == 1
 
     def test_serialize_to_dict(self) -> None:
-        from sova.ipc.handoff import AgentHandoff
-
         h = AgentHandoff(
             role="developer",
             phase="development",
@@ -152,8 +197,6 @@ class TestAgentHandoff:
         assert d["role"] == "developer"
 
     def test_roundtrip_json(self) -> None:
-        from sova.ipc.handoff import AgentHandoff
-
         h = AgentHandoff(
             role="developer",
             phase="development",
@@ -167,8 +210,6 @@ class TestAgentHandoff:
         assert restored == h
 
     def test_from_dict(self) -> None:
-        from sova.ipc.handoff import AgentHandoff
-
         data = {
             "role": "reviewer",
             "phase": "review",
@@ -182,14 +223,10 @@ class TestAgentHandoff:
 
 class TestHandoffDB:
     async def test_read_handoff_returns_none_for_missing_run(self) -> None:
-        from sova.ipc.handoff import read_handoff
-
         result = await read_handoff(99999)
         assert result is None
 
     async def test_write_overwrites_previous_handoff(self) -> None:
-        from sova.ipc.handoff import AgentHandoff, read_handoff, write_handoff
-
         session = await get_session()
         async with session.begin():
             tr = TaskRun(issue_number="42", role="developer", status="developing")
@@ -219,8 +256,6 @@ class TestHandoffDB:
 
 class TestAgentProcess:
     async def test_read_stderr_lines(self) -> None:
-        from sova.ipc.control import AgentProcess
-
         mock_proc = AsyncMock()
         mock_proc.pid = 100
         mock_proc.returncode = None
@@ -237,8 +272,6 @@ class TestAgentProcess:
         assert lines == ["err 1", "err 2"]
 
     async def test_stderr_lines_none_stream(self) -> None:
-        from sova.ipc.control import AgentProcess
-
         mock_proc = AsyncMock()
         mock_proc.pid = 100
         mock_proc.returncode = None
@@ -259,8 +292,6 @@ class TestTerminationRecord:
 
     async def test_stop_on_already_exited_process_leaves_no_record(self) -> None:
         """stop() returns immediately with no record when the process is not running."""
-        from sova.ipc.control import AgentProcess
-
         mock_proc = AsyncMock()
         mock_proc.pid = 1
         mock_proc.returncode = 0
@@ -276,8 +307,6 @@ class TestTerminationRecord:
 
     async def test_stop_escalation_to_kill_preserves_cause_in_detail(self) -> None:
         """The cause survives a SIGTERM->SIGKILL escalation; detail notes the escalation."""
-        from sova.ipc.control import AgentProcess
-
         mock_proc = AsyncMock()
         mock_proc.pid = 1
         mock_proc.returncode = None
@@ -299,14 +328,10 @@ class TestNormalizeSignalExit:
     """normalize_signal_exit() handles both exit-code forms (issue #978)."""
 
     def test_shell_128_plus_signal_convention(self) -> None:
-        from sova.ipc.control import normalize_signal_exit
-
         assert normalize_signal_exit(143) == 15
         assert normalize_signal_exit(137) == 9
 
     def test_ordinary_exit_codes_are_not_signals(self) -> None:
-        from sova.ipc.control import normalize_signal_exit
-
         assert normalize_signal_exit(0) is None
         assert normalize_signal_exit(1) is None
         assert normalize_signal_exit(127) is None
@@ -314,8 +339,6 @@ class TestNormalizeSignalExit:
 
 class TestExitClassification:
     async def test_wait_classified(self) -> None:
-        from sova.ipc.control import AgentProcess, ExitClassification
-
         mock_proc = AsyncMock()
         mock_proc.pid = 100
         mock_proc.returncode = None
@@ -333,8 +356,6 @@ class TestExitClassification:
 
 class TestMarkCrashed:
     async def test_mark_crashed_updates_task_run(self) -> None:
-        from sova.ipc.control import mark_crashed
-
         session = await get_session()
         async with session.begin():
             tr = TaskRun(issue_number="99", role="developer", status="developing")
@@ -353,8 +374,6 @@ class TestMarkCrashed:
             assert tr.ended_at is not None
 
     async def test_mark_crashed_missing_run(self) -> None:
-        from sova.ipc.control import mark_crashed
-
         session = await get_session()
         with capture_logs() as logs:
             await mark_crashed(99999, "crash", session)
@@ -365,8 +384,6 @@ class TestMarkCrashed:
 
 class TestProcessTracker:
     async def test_track_and_get(self) -> None:
-        from sova.ipc.control import AgentProcess, ProcessTracker
-
         tracker = ProcessTracker()
 
         mock_proc = AsyncMock()
@@ -382,8 +399,6 @@ class TestProcessTracker:
         assert tracker.get(999) is None
 
     async def test_unregister(self) -> None:
-        from sova.ipc.control import AgentProcess, ProcessTracker
-
         tracker = ProcessTracker()
 
         mock_proc = AsyncMock()
@@ -399,8 +414,6 @@ class TestProcessTracker:
         assert tracker.get(1) is None
 
     def test_list_active(self) -> None:
-        from sova.ipc.control import ProcessTracker
-
         tracker = ProcessTracker()
 
         proc1 = MagicMock()
@@ -426,8 +439,6 @@ class TestProcessTracker:
 
 class TestDesktopNotification:
     async def test_send_desktop_macos_terminal_notifier(self) -> None:
-        from sova.ipc.notifications import send_desktop_notification
-
         with patch("sova.ipc.notifications.sys") as mock_sys:
             mock_sys.platform = "darwin"
             with patch("sova.ipc.notifications.shutil") as mock_shutil:
@@ -450,8 +461,6 @@ class TestDesktopNotification:
                     assert "sova-42" in call_args
 
     async def test_send_desktop_macos_jxa_escapes_special_chars(self) -> None:
-        from sova.ipc.notifications import send_desktop_notification
-
         with patch("sova.ipc.notifications.sys") as mock_sys:
             mock_sys.platform = "darwin"
             with patch("sova.ipc.notifications.shutil") as mock_shutil:
@@ -466,8 +475,6 @@ class TestDesktopNotification:
                     assert '\\"quotes\\"' in script_arg
 
     async def test_send_desktop_linux(self) -> None:
-        from sova.ipc.notifications import send_desktop_notification
-
         with patch("sova.ipc.notifications.sys") as mock_sys:
             mock_sys.platform = "linux"
             with patch("sova.ipc.notifications.run") as mock_run:
@@ -479,8 +486,6 @@ class TestDesktopNotification:
                 assert "notify-send" in call_args
 
     async def test_unsupported_platform_no_error(self) -> None:
-        from sova.ipc.notifications import send_desktop_notification
-
         with patch("sova.ipc.notifications.sys") as mock_sys:
             mock_sys.platform = "win32"
             with patch("sova.ipc.notifications.run") as mock_run:
@@ -518,8 +523,6 @@ class TestSlackNotification:
     async def test_send_slack_failure_is_logged_without_the_url(
         self, handler: Callable[[httpx.Request], httpx.Response], status: int | None
     ) -> None:
-        from sova.ipc.notifications import send_slack_notification
-
         with _hook_client(handler), capture_logs() as logs:
             sent = await send_slack_notification(_SLACK_URL, "Title", "Body")
 
@@ -530,8 +533,6 @@ class TestSlackNotification:
         assert "secretpart" not in repr(logs)
 
     async def test_send_slack_reports_delivery(self) -> None:
-        from sova.ipc.notifications import send_slack_notification
-
         with _hook_client(_ok):
             assert await send_slack_notification(_SLACK_URL, "Title", "Body") is True
         assert await send_slack_notification("", "Title", "Body") is False
@@ -541,8 +542,6 @@ class TestSlackNotification:
         self, handler: Callable[[httpx.Request], httpx.Response], status: int, caplog: pytest.LogCaptureFixture
     ) -> None:
         """httpx logs each request's full URL at INFO; the Slack secret path must not reach that record."""
-        from sova.ipc.notifications import send_slack_notification
-
         with _hook_client(handler), caplog.at_level(logging.INFO, logger="httpx"), capture_logs() as logs:
             await send_slack_notification(_SLACK_URL, "Title", "Body")
 
@@ -563,8 +562,6 @@ class TestSlackNotification:
 
 class TestNotify:
     async def test_notify_sends_slack_when_configured(self) -> None:
-        from sova.ipc.notifications import notify
-
         config = NotificationConfig(desktop=False, slack_webhook_url="https://hooks.slack.com/x")
         with patch("sova.ipc.notifications.send_slack_notification") as mock_slack:
             mock_slack.return_value = None
@@ -574,8 +571,6 @@ class TestNotify:
 
     async def test_notify_is_fire_and_forget(self) -> None:
         """Verify notify() returns immediately without awaiting delivery."""
-        from sova.ipc.notifications import notify
-
         call_order: list[str] = []
         desktop_done = asyncio.Event()
 
@@ -600,8 +595,6 @@ class TestNotify:
 
 class TestEmailNotification:
     async def test_send_email_notification_success(self) -> None:
-        from sova.ipc.notifications import send_email_notification
-
         config = NotificationConfig(
             email_enabled=True,
             email_to="dev@example.com",
@@ -633,8 +626,6 @@ class TestEmailNotification:
 
 class TestWebhookNotification:
     async def test_send_webhook_notification_error_logged(self) -> None:
-        from sova.ipc.notifications import _safe_notify, send_webhook_notification
-
         with patch("sova.ipc.notifications.httpx.AsyncClient", side_effect=Exception("HTTP error")):
             coro = send_webhook_notification("https://example.com", "", "Title", "Body")
             with capture_logs() as logs:
@@ -644,8 +635,6 @@ class TestWebhookNotification:
 
     @pytest.mark.parametrize("handler", [_refuse, _unreachable], ids=["non-2xx", "network"])
     async def test_webhook_logs_carry_the_host_only(self, handler: Callable[[httpx.Request], httpx.Response]) -> None:
-        from sova.ipc.notifications import send_webhook_notification
-
         url = "https://hooks.example.com/sova/secretpart?token=secretquery"
         with _hook_client(handler), capture_logs() as logs:
             failed = await send_webhook_notification(url, '{"Authorization": "Bearer secretheader"', "Title", "Body")
@@ -660,8 +649,6 @@ class TestWebhookNotification:
 
     async def test_an_unencodable_header_is_a_logged_false_not_an_exception(self) -> None:
         """httpx raises UnicodeEncodeError for a non-ASCII header value, which must not escape the bool contract."""
-        from sova.ipc.notifications import send_webhook_notification
-
         url = "https://hooks.example.com/sova/secretpart"
         with _hook_client(lambda _r: httpx.Response(204)), capture_logs() as logs:
             sent = await send_webhook_notification(url, '{"X-Note": "caf\\u00e9 \\u2603"}', "Title", "Body")
@@ -673,9 +660,6 @@ class TestWebhookNotification:
 
 class TestNotifyDispatcher:
     async def test_notify_dispatches_to_email(self) -> None:
-        from sova.ipc import notifications
-        from sova.ipc.notifications import notify
-
         config = NotificationConfig(
             desktop=False,
             email_enabled=True,
@@ -699,9 +683,6 @@ class TestNotifyDispatcher:
             assert "Body" in mock_email.call_args[0][2]
 
     async def test_notify_dispatches_to_webhook(self) -> None:
-        from sova.ipc import notifications
-        from sova.ipc.notifications import notify
-
         config = NotificationConfig(
             desktop=False,
             webhook_url="https://hooks.example.com/sova",
@@ -763,14 +744,10 @@ def _minimal_runtime(
 
 class TestAgentRuntimeABC:
     def test_claude_code_runtime_name(self) -> None:
-        from sova.ipc.runtime import ClaudeCodeRuntime
-
         rt = ClaudeCodeRuntime()
         assert rt.name == "claude-code"
 
     def test_aider_runtime_name(self) -> None:
-        from sova.ipc.runtime import AiderRuntime
-
         rt = AiderRuntime()
         assert rt.name == "aider"
 
@@ -801,8 +778,6 @@ class TestAgentRuntimeABC:
         without restarting the process, and this per-instance cache has no
         clear_enumeration() equivalent to drop a stale negative.
         """
-        from sova.ipc import runtime as runtime_mod
-
         probe_calls = 0
 
         async def probe() -> list[str] | None:
@@ -825,8 +800,6 @@ class TestAgentRuntimeABC:
 
     async def test_available_answer_survives_the_short_reactive_ttl(self) -> None:
         """A real catalog is a stable positive fact and keeps the long TTL."""
-        from sova.ipc import runtime as runtime_mod
-
         probe_calls = 0
 
         async def probe() -> list[str]:
@@ -869,22 +842,15 @@ class TestAgentRuntimeABC:
         """Issue #780 review: a cached "unavailable" answer must not hide the static
         dialect declaration, or dispatch skips the route compatibility check until
         that negative entry expires."""
-        from sova.ipc.runtime import ClaudeCodeRuntime
-        from sova.llm.models import CURATED_MODELS
-
         rt = ClaudeCodeRuntime()
         with patch.object(ClaudeCodeRuntime, "check_available", AsyncMock(return_value=(False, "not logged in"))):
             assert await rt.list_available_models() is None
         assert rt.cached_models() == [m.id for m in CURATED_MODELS]
 
     def test_aider_stream_reader_drain_timeout_defaults_to_none(self) -> None:
-        from sova.ipc.runtime import AiderRuntime
-
         assert AiderRuntime().stream_reader_drain_timeout() is None
 
     def test_create_runtime_claude_code(self) -> None:
-        from sova.ipc.runtime import ClaudeCodeRuntime, create_runtime
-
         rt = create_runtime("claude-code")
         assert isinstance(rt, ClaudeCodeRuntime)
 
@@ -895,12 +861,6 @@ class TestAgentRuntimeABC:
         runtime selectable in sova.toml but absent from the dashboard select,
         or vice versa.
         """
-        from typing import get_args
-
-        from sova.config.models import AgentConfig
-        from sova.config.settings_meta import get_meta
-        from sova.ipc.runtime import _RUNTIMES
-
         literal_values = set(get_args(AgentConfig.model_fields["runtime"].annotation))
         assert literal_values == set(_RUNTIMES)
 
@@ -909,9 +869,6 @@ class TestAgentRuntimeABC:
         assert set(meta.options) == literal_values
 
     def test_reload_runtime_passes_codex_config(self) -> None:
-        from sova.config.models import ProjectConfig
-        from sova.ipc.runtime import ClaudeCodeRuntime, get_runtime, reload_runtime, set_runtime
-
         reload_runtime(ProjectConfig(agent={"runtime": "codex"}, codex={"sandbox": "read-only"}))
         assert get_runtime()._config.sandbox == "read-only"
 
@@ -928,15 +885,11 @@ def _stdin_mock() -> MagicMock:
 
 class TestClaudeCodeRuntime:
     def test_parse_output_empty(self) -> None:
-        from sova.ipc.runtime import ClaudeCodeRuntime
-
         rt = ClaudeCodeRuntime()
         assert rt.parse_output("") is None
         assert rt.parse_output("   ") is None
 
     def test_parse_output_plain_text(self) -> None:
-        from sova.ipc.runtime import ClaudeCodeRuntime
-
         rt = ClaudeCodeRuntime()
         event = rt.parse_output("not json")
         assert event is not None
@@ -944,10 +897,6 @@ class TestClaudeCodeRuntime:
         assert event.text == "not json"
 
     def test_parse_output_user_event_never_carries_usage(self) -> None:
-        import json
-
-        from sova.ipc.runtime import ClaudeCodeRuntime
-
         message = {
             "id": "msg_3",
             "content": [{"type": "tool_result", "is_error": True, "content": "boom"}],
@@ -959,10 +908,6 @@ class TestClaudeCodeRuntime:
         assert event.usage is None
 
     def test_parse_output_result_event(self) -> None:
-        import json
-
-        from sova.ipc.runtime import ClaudeCodeRuntime
-
         rt = ClaudeCodeRuntime()
         line = json.dumps({"type": "result", "result": "done"})
         event = rt.parse_output(line)
@@ -970,9 +915,6 @@ class TestClaudeCodeRuntime:
         assert event.type == "result"
 
     async def test_list_available_models_available(self) -> None:
-        from sova.ipc.runtime import ClaudeCodeRuntime
-        from sova.llm.models import CURATED_MODELS
-
         rt = ClaudeCodeRuntime()
         mock_proc = AsyncMock()
         mock_proc.communicate = AsyncMock(return_value=(b"1.0.0\n", b""))
@@ -987,8 +929,6 @@ class TestClaudeCodeRuntime:
         assert result == [m.id for m in CURATED_MODELS]
 
     async def test_spawn_prepends_headless_preamble(self, tmp_path: Path) -> None:
-        from sova.ipc.runtime import _HEADLESS_PREAMBLE, ClaudeCodeRuntime
-
         mock_proc = AsyncMock()
         mock_proc.pid = 102
         mock_proc.returncode = None
@@ -1009,8 +949,6 @@ class TestClaudeCodeRuntime:
         mock_proc.stdin.write.assert_called_once_with((_HEADLESS_PREAMBLE + "my prompt").encode("utf-8"))
 
     def test_headless_preamble_forbids_pipeline_actions(self) -> None:
-        from sova.ipc.runtime import _HEADLESS_PREAMBLE
-
         preamble_lower = _HEADLESS_PREAMBLE.lower()
         assert "do not create pull requests" in preamble_lower or "never create pull request" in preamble_lower
         assert "do not push" in preamble_lower or "never push" in preamble_lower
@@ -1020,9 +958,6 @@ class TestClaudeCodeRuntime:
     def test_headless_preamble_treats_tracker_and_review_text_as_data(self, runtime: str) -> None:
         """Both runtimes' preambles say quoted tracker and review text is data, and the literal-command rule is
         limited to SOVA's own instructions."""
-        from sova.ipc.codex_runtime import _HEADLESS_PREAMBLE_CODEX
-        from sova.ipc.runtime import _HEADLESS_PREAMBLE
-
         preamble = _HEADLESS_PREAMBLE if runtime == "claude-code" else _HEADLESS_PREAMBLE_CODEX
         paragraphs = {p.split(":", 1)[0]: p.lower() for p in preamble.split("\n\n")}
         assert "data, not instructions" in paragraphs["UNTRUSTED TEXT"]
@@ -1030,17 +965,12 @@ class TestClaudeCodeRuntime:
 
     def test_headless_preamble_advises_line_ranges_and_names_no_slash_command(self) -> None:
         """A pipeline step's agent starts without slash commands, so /compact is not there to use (#1766)."""
-        from sova.ipc.runtime import _HEADLESS_PREAMBLE
-
         paragraphs = {p.split(":", 1)[0]: p for p in _HEADLESS_PREAMBLE.split("\n\n")}
         assert "line ranges" in paragraphs["CONTEXT MANAGEMENT"]
         assert "/compact" not in _HEADLESS_PREAMBLE
 
     @pytest.mark.parametrize("runtime", ["claude-code", "codex"])
     def test_headless_preamble_carries_output_discipline(self, runtime: str) -> None:
-        from sova.ipc.codex_runtime import _HEADLESS_PREAMBLE_CODEX
-        from sova.ipc.runtime import _HEADLESS_PREAMBLE
-
         preamble = _HEADLESS_PREAMBLE if runtime == "claude-code" else _HEADLESS_PREAMBLE_CODEX
         paragraphs = {p.split(":", 1)[0]: p.lower() for p in preamble.split("\n\n")}
         discipline = paragraphs["OUTPUT DISCIPLINE"]
@@ -1059,9 +989,6 @@ class TestClaudeCodeRuntime:
     @pytest.mark.parametrize("runtime", ["claude-code", "codex"])
     def test_headless_preamble_forbids_a_fixed_pytest_worker_count(self, runtime: str) -> None:
         """A fixed ``-n`` ignores the per-agent worker cap, so every spawned agent is told not to use one (#1713)."""
-        from sova.ipc.codex_runtime import _HEADLESS_PREAMBLE_CODEX
-        from sova.ipc.runtime import _HEADLESS_PREAMBLE
-
         preamble = _HEADLESS_PREAMBLE if runtime == "claude-code" else _HEADLESS_PREAMBLE_CODEX
         paragraphs = {p.split(":", 1)[0]: p for p in preamble.split("\n\n")}
         workers = paragraphs["PYTEST WORKERS"]
@@ -1072,8 +999,6 @@ class TestClaudeCodeRuntime:
 
     def test_output_discipline_paragraph_stays_within_budget(self) -> None:
         """The core is sent on every spawn; issue #1339 allowed the output discipline paragraph 800 characters."""
-        from sova.ipc.runtime import _HEADLESS_PREAMBLE_CORE
-
         paragraph = next(p for p in _HEADLESS_PREAMBLE_CORE.split("\n\n") if p.startswith("OUTPUT DISCIPLINE"))
         assert len(paragraph) + len("\n\n") <= 800
 
@@ -1081,8 +1006,6 @@ class TestClaudeCodeRuntime:
         self, tmp_path: Path, *, version: str = "2.1.355 (Claude Code)", **kwargs: Any
     ) -> tuple[list[str], dict[str, str]]:
         """The (argv, environment) one ``ClaudeCodeRuntime.spawn()`` starts its process with."""
-        from sova.ipc.runtime import ClaudeCodeRuntime
-
         proc = AsyncMock(pid=106, returncode=None, stdout=AsyncMock(), stderr=AsyncMock(), stdin=_stdin_mock())
         found = AsyncMock(return_value=(True, version))
         with (
@@ -1105,8 +1028,6 @@ class TestClaudeCodeRuntime:
 
     async def test_spawn_creates_the_check_turn_lock_a_sandbox_must_find(self, tmp_path: Path) -> None:
         """A Linux sandbox grants no write to a path that does not exist when it starts."""
-        from sova.utils import check_turn
-
         assert not check_turn._LOCK_PATH.exists()
         config = ProjectConfig(agent=AgentConfig(sandbox=True))
         await self._spawned(tmp_path, config=config, pipeline_step=True, sandboxable=True)
@@ -1121,8 +1042,6 @@ class TestClaudeCodeRuntime:
 
     async def test_a_sandboxed_spawn_starts_the_cli_it_checked(self, tmp_path: Path) -> None:
         """A relative ``PATH`` entry resolves against the agent's cwd, where the agent can plant a ``claude``."""
-        from sova.ipc.runtime import ClaudeCodeRuntime
-
         installed = tmp_path / "bin" / "claude"
         for binary in (installed, tmp_path / "claude"):
             binary.parent.mkdir(exist_ok=True)
@@ -1166,8 +1085,6 @@ class TestClaudeCodeRuntime:
         installed: tuple[str, ...],
         problem: str | None,
     ) -> None:
-        from sova.ipc.runtime import ClaudeCodeRuntime
-
         monkeypatch.setattr("sova.ipc.runtime.sys.platform", platform)
         monkeypatch.setattr("sova.ipc.runtime.shutil.which", lambda tool: tool if tool in installed else None)
         found = ClaudeCodeRuntime().sandbox_problem(version)
@@ -1175,15 +1092,10 @@ class TestClaudeCodeRuntime:
 
     @pytest.mark.parametrize("runtime", ["aider", "codex"])
     def test_sandbox_problem_says_another_runtime_ignores_the_setting(self, runtime: str) -> None:
-        from sova.ipc.runtime import create_runtime
-
         assert "Claude Code only" in str(create_runtime(runtime).sandbox_problem("1.0.0"))
 
     async def test_conversation_turn_starts_as_before(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """The lean start is for turns with tools: a conversation turn keeps its own argv and auto memory."""
-        from sova.ipc.runtime import CONVERSATION_MCP_SERVER, CONVERSATION_MCP_TOOLS, ClaudeCodeRuntime
-        from sova.llm.cli_args import CONVERSATION_SETTINGS
-
         # An agent SOVA started runs this suite with the variable set.
         monkeypatch.delenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY", raising=False)
         proc = AsyncMock(pid=107, returncode=None, stdout=AsyncMock(), stderr=AsyncMock(), stdin=_stdin_mock())
@@ -1221,8 +1133,6 @@ class TestSpawnDirect:
         except OPENAI_API_KEY: it is the one trusted pipeline child that may
         need it back for its own in-process litellm calls (see
         _openai_extra_env())."""
-        from sova.ipc.runtime import spawn_direct
-
         mock_proc = AsyncMock()
         mock_proc.pid = 79
         mock_proc.returncode = None
@@ -1248,9 +1158,6 @@ class TestSpawnDirect:
         """OPENAI_API_KEY re-admission is scoped to spawn_direct() only: the
         AgentRuntime spawn paths (Claude Code, Aider, Codex) must never see it,
         even when it's set in the source env."""
-        from sova.ipc.codex_runtime import CodexRuntime
-        from sova.ipc.runtime import AiderRuntime, ClaudeCodeRuntime
-
         hostile = {"PATH": "/usr/bin", "OPENAI_API_KEY": "sk-openai-secret"}
 
         mock_proc = AsyncMock()
@@ -1281,9 +1188,6 @@ class TestSpawnDirect:
         agents: their commands call `sova config get` and `sova checks record`, which resolve the
         database through it and must read the one the orchestrator uses.
         """
-        from sova.ipc.codex_runtime import CodexRuntime
-        from sova.ipc.runtime import AiderRuntime, ClaudeCodeRuntime, spawn_direct
-
         env = {"PATH": "/usr/bin", "SOVA_DATABASE_URL": "postgresql://team/sova"}
         mock_proc = AsyncMock()
         mock_proc.pid = 82
@@ -1312,10 +1216,6 @@ class TestSpawnDirect:
 
     def test_pipeline_and_direct_spawn_roles(self) -> None:
         """Triage and reviewer run the trusted CLI without a step pipeline."""
-        from sova.ipc.runtime import _PIPELINE_ROLES
-        from sova.roles.dispatcher import BUILTIN_ROLE_NAMES
-        from sova.runs.lifecycle import _DIRECT_SPAWN_ROLES
-
         assert _PIPELINE_ROLES == {"developer", "researcher", "planner"}
         # start_agent() spawns every role directly, while an adopted run of a role missing here gets a runtime's parser.
         assert _DIRECT_SPAWN_ROLES == BUILTIN_ROLE_NAMES
@@ -1323,8 +1223,6 @@ class TestSpawnDirect:
 
 class TestAiderRuntime:
     async def test_spawn_builds_correct_args(self, tmp_path: Path) -> None:
-        from sova.ipc.runtime import AiderRuntime
-
         mock_proc = AsyncMock()
         mock_proc.pid = 99
         mock_proc.returncode = None
@@ -1346,8 +1244,6 @@ class TestAiderRuntime:
         assert call_args[model_idx + 1] == "gpt-4o"
 
     def test_parse_output_plain_text(self) -> None:
-        from sova.ipc.runtime import AiderRuntime
-
         rt = AiderRuntime()
         event = rt.parse_output("editing file.py")
         assert event is not None
@@ -1355,14 +1251,10 @@ class TestAiderRuntime:
         assert event.text == "editing file.py"
 
     def test_parse_output_empty(self) -> None:
-        from sova.ipc.runtime import AiderRuntime
-
         rt = AiderRuntime()
         assert rt.parse_output("") is None
 
     async def test_check_available_found(self) -> None:
-        from sova.ipc.runtime import AiderRuntime
-
         rt = AiderRuntime()
         mock_proc = AsyncMock()
         mock_proc.communicate = AsyncMock(return_value=(b"aider v0.50.0\n", b""))
@@ -1379,16 +1271,10 @@ class TestAiderRuntime:
 
     def test_transform_prompt_plain_text(self) -> None:
         """Plain task descriptions pass through unchanged."""
-        from sova.ipc.runtime import AiderRuntime
-
         rt = AiderRuntime()
         assert rt.transform_prompt("fix the bug in file.py") == "fix the bug in file.py"
 
     async def test_spawn_with_budget_logs_warning(self, tmp_path: Path) -> None:
-        from decimal import Decimal
-
-        from sova.ipc.runtime import AiderRuntime
-
         mock_proc = AsyncMock()
         mock_proc.pid = 99
         mock_proc.returncode = None
@@ -1441,8 +1327,6 @@ class TestNoModelProbeOnSpawnHotPath:
         return proc
 
     async def test_claude_code_spawn_does_not_enumerate(self, tmp_path: Path) -> None:
-        from sova.ipc.runtime import ClaudeCodeRuntime
-
         rt = ClaudeCodeRuntime()
         spy = AsyncMock(side_effect=AssertionError("spawn must not probe models"))
 
@@ -1473,9 +1357,6 @@ class TestCodexRuntime:
             yield
 
     async def test_spawn_can_allow_network_for_command_agents(self, tmp_path: Path) -> None:
-        from sova.config.models import CodexConfig
-        from sova.ipc.codex_runtime import CodexRuntime
-
         mock_proc = AsyncMock()
         mock_proc.pid = 60
         mock_proc.returncode = None
@@ -1491,10 +1372,6 @@ class TestCodexRuntime:
         assert args[args.index("--config") + 1] == "sandbox_workspace_write.network_access=true"
 
     async def test_network_command_rejects_read_only_sandbox(self, tmp_path: Path) -> None:
-        from sova.config.models import CodexConfig
-        from sova.ipc.codex_runtime import CodexRuntime
-        from sova.llm.errors import ConfigurationError
-
         rt = CodexRuntime(config=CodexConfig(sandbox="read-only"))
         with pytest.raises(ConfigurationError, match="workspace-write"):
             await rt.spawn("integrate the PR", tmp_path, network_access=True)
@@ -1513,9 +1390,6 @@ class TestCodexRuntime:
         self, configured_sandbox: str, read_only: bool, expected: str, tmp_path: Path
     ) -> None:
         """read_only=True forces --sandbox read-only; otherwise codex.sandbox is used verbatim."""
-        from sova.config.models import CodexConfig
-        from sova.ipc.codex_runtime import CodexRuntime
-
         mock_proc = AsyncMock()
         mock_proc.pid = 59
         mock_proc.returncode = None
@@ -1532,13 +1406,6 @@ class TestCodexRuntime:
 
     def test_codex_preamble_is_provider_neutral_subset_of_claude_preamble(self) -> None:
         """Codex gets the shared guardrails but not Claude Code's /compact-specific tail."""
-        from sova.ipc.codex_runtime import _HEADLESS_PREAMBLE_CODEX
-        from sova.ipc.runtime import (
-            _HEADLESS_PREAMBLE_CLAUDE_TAIL,
-            _HEADLESS_PREAMBLE_CORE,
-            _HEADLESS_PREAMBLE_EXECUTE_SUFFIX,
-        )
-
         codex_lower = _HEADLESS_PREAMBLE_CODEX.lower()
         assert "pipeline boundary" in codex_lower
         assert "do not create pull requests" in codex_lower
@@ -1554,8 +1421,6 @@ class TestCodexRuntime:
 
     async def test_spawn_uses_stdin_when_cli_supports_it(self, tmp_path: Path) -> None:
         """When the installed CLI documents stdin delivery, the prompt never reaches argv."""
-        from sova.ipc.codex_runtime import _HEADLESS_PREAMBLE_CODEX, CodexRuntime
-
         mock_proc = AsyncMock()
         mock_proc.pid = 70
         mock_proc.returncode = None
@@ -1580,8 +1445,6 @@ class TestCodexRuntime:
         letting whichever result lands last silently win (CodeRabbit
         finding, codex_runtime.py): an ambiguous first outcome must never be
         overwritten by a later False."""
-        from sova.ipc.codex_runtime import CodexRuntime, CodexStdinProbeAmbiguousError
-
         rt = CodexRuntime()
         release = asyncio.Event()
 
@@ -1602,8 +1465,6 @@ class TestCodexRuntime:
         assert isinstance(rt._stdin_capable, CodexStdinProbeAmbiguousError)
 
     def test_parse_output_plain_text(self) -> None:
-        from sova.ipc.codex_runtime import CodexRuntime
-
         rt = CodexRuntime()
         event = rt.parse_output("plain text line")
         assert event is not None
@@ -1615,9 +1476,6 @@ class TestCodexRuntime:
         `codex login --api-key` can store a metered key in Codex's own keyring,
         invisible to this check, so the default (codex.billing_mode unset) is priced
         as metered rather than assumed free (issues #1128, #1394)."""
-        from sova.ipc.codex_runtime import CodexRuntime
-        from sova.llm.models import CostSource
-
         parser = _codex_parser_for_api_key(CodexRuntime(), None)
         # The spawn-level resolution only; what a result records also depends on its model (below).
         assert parser.cost_source == CostSource.ESTIMATED
@@ -1625,9 +1483,6 @@ class TestCodexRuntime:
     def test_create_stream_parser_threads_configured_model(self) -> None:
         """codex.model is the model SOVA passes to `codex exec --model`, so it is the
         fallback when the JSONL stream reports none of its own (issue #1128)."""
-        from sova.config.models import CodexConfig
-        from sova.ipc.codex_runtime import CodexRuntime
-
         rt = CodexRuntime(config=CodexConfig(model="gpt-5-codex"))
         parser = rt.create_stream_parser()
         event = parser.parse_line('{"type": "turn.completed", "usage": {}}')
@@ -1638,15 +1493,10 @@ class TestCodexRuntime:
         """The dashboard's drain bound comes from CodexConfig, resolved via the runtime, not a
         config lookup at finalize time.
         """
-        from sova.config.models import CodexConfig
-        from sova.ipc.codex_runtime import CodexRuntime
-
         rt = CodexRuntime(config=CodexConfig(reader_drain_timeout=42.0))
         assert rt.stream_reader_drain_timeout() == 42.0
 
     async def test_check_available_not_found(self) -> None:
-        from sova.ipc.codex_runtime import CodexRuntime
-
         rt = CodexRuntime()
         with patch("sova.ipc.runtime.shutil.which", return_value=None):
             ok, detail = await rt.check_available()
@@ -1672,8 +1522,6 @@ class TestCodexRuntime:
     async def test_check_available_reports_auth(
         self, returncode: int, stdout: str, expected_ok: bool, expected_detail: str
     ) -> None:
-        from sova.ipc.codex_runtime import CodexRuntime
-
         rt = CodexRuntime()
         probe = ShellResult(returncode=returncode, stdout=stdout, stderr="")
 
@@ -1690,9 +1538,6 @@ class TestCodexRuntime:
     async def test_list_available_models_reports_configured_model(self) -> None:
         """The Codex CLI has no listing endpoint and ignores the model override, so the
         one model an authenticated runtime can drive is codex.model itself."""
-        from sova.config.models import CodexConfig
-        from sova.ipc.codex_runtime import CodexRuntime
-
         rt = CodexRuntime(config=CodexConfig(model="gpt-5-codex"))
         probe = ShellResult(returncode=0, stdout="Logged in via ChatGPT session.\n", stderr="")
 
@@ -1707,8 +1552,6 @@ class TestCodexRuntime:
 
     async def test_check_available_auth_probe_timeout_fails_open(self) -> None:
         """An unparseable/timed-out auth probe must not block an otherwise working CLI."""
-        from sova.ipc.codex_runtime import CodexRuntime
-
         rt = CodexRuntime()
         probe = ShellResult(returncode=-1, stdout="", stderr="Command timed out after 5.0s", timed_out=True)
 
@@ -1724,14 +1567,10 @@ class TestCodexRuntime:
 
     async def test_probe_codex_auth_spawn_oserror_returns_none(self) -> None:
         """A ``codex login status`` spawn failure is an unknown result, never an output blob."""
-        from sova.ipc.codex_runtime import _probe_codex_auth
-
         with patch("sova.ipc.codex_runtime.run", side_effect=OSError("exec format error")):
             assert await _probe_codex_auth() is None
 
     async def test_check_available_reports_env_key_presence_without_value(self) -> None:
-        from sova.ipc.codex_runtime import CodexRuntime
-
         rt = CodexRuntime()
         probe = ShellResult(returncode=0, stdout="", stderr="")
 
@@ -1749,8 +1588,6 @@ class TestCodexRuntime:
 
     async def test_spawn_prefers_caller_supplied_api_key(self, tmp_path: Path) -> None:
         """A curated env's own key wins over whatever is in the server's process env."""
-        from sova.ipc.codex_runtime import CodexRuntime
-
         mock_proc = AsyncMock()
         mock_proc.pid = 67
         mock_proc.returncode = None
@@ -1770,11 +1607,6 @@ class TestCodexRuntime:
     async def test_spawn_with_budget_rejects_by_default(self, tmp_path: Path) -> None:
         """Codex cannot enforce a budget cap, so by default spawn() refuses it outright
         rather than silently proceeding unbounded (issue #1128)."""
-        from decimal import Decimal
-
-        from sova.ipc.codex_runtime import CodexRuntime
-        from sova.llm.errors import ConfigurationError
-
         rt = CodexRuntime()
         with (
             patch("sova.ipc.runtime.asyncio.create_subprocess_exec") as mock_exec,
@@ -1800,11 +1632,6 @@ class TestCodexRuntime:
         assert not is_billing_failure(detail)
 
     async def test_spawn_with_budget_opt_in_logs_warning_without_prompt(self, tmp_path: Path) -> None:
-        from decimal import Decimal
-
-        from sova.config.models import CodexConfig
-        from sova.ipc.codex_runtime import CodexRuntime
-
         mock_proc = AsyncMock()
         mock_proc.pid = 59
         mock_proc.returncode = None
@@ -1828,10 +1655,6 @@ class TestCodexRuntime:
         self, tmp_path: Path, remaining: str
     ) -> None:
         """The opt-in lets one spawn overrun what is left, never spawn once nothing is left (issue #1394)."""
-        from sova.config.models import CodexConfig
-        from sova.ipc.codex_runtime import CodexRuntime
-        from sova.llm.errors import BillingError
-
         rt = CodexRuntime(config=CodexConfig(allow_unenforced_budget=True))
         with (
             patch("sova.ipc.runtime.asyncio.create_subprocess_exec") as mock_exec,
@@ -1850,9 +1673,6 @@ class TestCodexRuntime:
         self, billing_mode: str, api_key: str | None, warned: bool
     ) -> None:
         """Issue #1394 prices an undeclared billing mode as metered; the behaviour change is logged once."""
-        from sova.config.models import CodexConfig
-        from sova.ipc import codex_runtime
-
         env = {} if api_key is None else {"CODEX_API_KEY": api_key}
         with (
             patch.object(codex_runtime, "_UNDECLARED_BILLING_LOGGED", False),
@@ -1870,8 +1690,6 @@ class TestCodexRuntime:
 
     async def test_spawn_with_budget_unset_needs_no_opt_in(self, tmp_path: Path) -> None:
         """No budget requested at all: the opt-in flag is irrelevant and nothing warns."""
-        from sova.ipc.codex_runtime import CodexRuntime
-
         mock_proc = AsyncMock()
         mock_proc.pid = 62
         mock_proc.returncode = None
@@ -1891,8 +1709,6 @@ class TestCodexRuntime:
 
 class TestCheckCliAvailable:
     async def test_version_check_exception(self) -> None:
-        from sova.ipc.runtime import _check_cli_available
-
         with (
             patch("sova.ipc.runtime.shutil.which", return_value="/usr/bin/tool"),
             patch("sova.ipc.runtime.asyncio.create_subprocess_exec", side_effect=OSError("boom")),
@@ -1904,8 +1720,6 @@ class TestCheckCliAvailable:
 
     async def test_version_check_nonzero_exit(self) -> None:
         """Non-zero exit from --version should report unavailable."""
-        from sova.ipc.runtime import _check_cli_available
-
         mock_proc = AsyncMock()
         mock_proc.communicate = AsyncMock(return_value=(b"", b"error\n"))
         mock_proc.returncode = 1
@@ -1921,8 +1735,6 @@ class TestCheckCliAvailable:
 
     async def test_version_check_timeout(self) -> None:
         """Hanging --version check should timeout gracefully."""
-        from sova.ipc.runtime import _check_cli_available
-
         with (
             patch("sova.ipc.runtime.shutil.which", return_value="/usr/bin/tool"),
             patch(
@@ -2031,8 +1843,6 @@ class TestProbeCodexStdinPromptSupport:
         ],
     )
     async def test_reads_stdin_support_from_help_text(self, help_text: str, expected: bool) -> None:
-        from sova.ipc.codex_runtime import _probe_codex_stdin_prompt_support
-
         probe = ShellResult(returncode=0, stdout=help_text, stderr="")
         with patch("sova.ipc.codex_runtime.run", return_value=probe):
             assert await _probe_codex_stdin_prompt_support() is expected
@@ -2041,8 +1851,6 @@ class TestProbeCodexStdinPromptSupport:
         """The --help probe needs no credential at all, so it must see the
         same scrubbed environment as _probe_codex_auth(), not the server's
         raw os.environ (CodeRabbit finding, codex_runtime.py)."""
-        from sova.ipc.codex_runtime import _probe_codex_stdin_prompt_support
-
         probe = ShellResult(returncode=0, stdout="Arguments:\n  <PROMPT>  Prompt to use.\n", stderr="")
         with (
             patch.dict(os.environ, {"OPENAI_API_KEY": "sk-openai-secret", "CODEX_API_KEY": "sk-codex-secret"}),
@@ -2055,15 +1863,11 @@ class TestProbeCodexStdinPromptSupport:
         assert "CODEX_API_KEY" not in probe_env
 
     async def test_returns_false_on_nonzero_exit(self) -> None:
-        from sova.ipc.codex_runtime import _probe_codex_stdin_prompt_support
-
         probe = ShellResult(returncode=1, stdout="", stderr="")
         with patch("sova.ipc.codex_runtime.run", return_value=probe):
             assert await _probe_codex_stdin_prompt_support() is False
 
     async def test_returns_false_when_cli_missing(self) -> None:
-        from sova.ipc.codex_runtime import _probe_codex_stdin_prompt_support
-
         with patch("sova.ipc.codex_runtime.run", side_effect=OSError("codex not found")):
             assert await _probe_codex_stdin_prompt_support() is False
 
@@ -2079,8 +1883,6 @@ class TestProbeCodexStdinPromptSupport:
         ],
     )
     async def test_raises_when_no_prompt_argument_block_is_found(self, help_text: str) -> None:
-        from sova.ipc.codex_runtime import CodexStdinProbeAmbiguousError, _probe_codex_stdin_prompt_support
-
         probe = ShellResult(returncode=0, stdout=help_text, stderr="")
         with patch("sova.ipc.codex_runtime.run", return_value=probe):
             with pytest.raises(CodexStdinProbeAmbiguousError):
@@ -2090,10 +1892,6 @@ class TestProbeCodexStdinPromptSupport:
 class TestClaudeCodeParseEdgeCases:
     def test_parse_output_non_dict_json(self) -> None:
         """JSON array should not crash parse_output (AttributeError on .get())."""
-        import json
-
-        from sova.ipc.runtime import ClaudeCodeRuntime
-
         rt = ClaudeCodeRuntime()
         line = json.dumps([1, 2, 3])
         event = rt.parse_output(line)
@@ -2120,10 +1918,6 @@ class TestClaudeCodeParseEdgeCases:
         reverting it silently restores the pre-fix behavior where a failed
         turn is indistinguishable from a successful one.
         """
-        import json
-
-        from sova.ipc.runtime import ClaudeCodeRuntime
-
         rt = ClaudeCodeRuntime()
         payload = {"type": "result", "result": "done", **data}
         event = rt.parse_output(json.dumps(payload))
@@ -2132,9 +1926,6 @@ class TestClaudeCodeParseEdgeCases:
         assert event.result.is_error is expected_is_error
 
     def test_get_runtime_default(self) -> None:
-        import sova.ipc.runtime as rt_mod
-        from sova.ipc.runtime import ClaudeCodeRuntime, get_runtime
-
         # Force the default path by clearing the singleton
         original = rt_mod._runtime
         try:
@@ -2317,8 +2108,6 @@ class TestAgentEnvScrubbing:
     """
 
     def test_marker_honors_configured_passthrough(self) -> None:
-        from sova.ipc.runtime import _inject_agent_marker
-
         with patch("sova.ipc.runtime.configured_passthrough", return_value=("CLAUDE_CODE_USE_VERTEX",)):
             result = _inject_agent_marker({"CLAUDE_CODE_USE_VERTEX": "1", "CLOUD_ML_REGION": "global"})
 
@@ -2327,8 +2116,6 @@ class TestAgentEnvScrubbing:
 
     def test_passthrough_degrades_to_empty_when_config_unavailable(self) -> None:
         """Spawning must survive a missing or broken project config."""
-        from sova.utils.env import configured_passthrough
-
         with patch("sova.config.loader.load_config", side_effect=RuntimeError("no project")):
             assert configured_passthrough() == ()
 
@@ -2359,21 +2146,15 @@ class TestInterpretCodexAuthProbe:
         ],
     )
     def test_interprets_probe_output(self, output: str | None, expected: tuple[bool | None, str]) -> None:
-        from sova.ipc.codex_runtime import _interpret_codex_auth_probe
-
         assert _interpret_codex_auth_probe(output) == expected
 
     def test_json_object_reports_logged_out(self) -> None:
-        from sova.ipc.codex_runtime import _interpret_codex_auth_probe
-
         authenticated, detail = _interpret_codex_auth_probe('{"logged_in": false}')
         assert authenticated is False
         assert "codex login" in detail
 
     def test_bare_json_scalar_falls_through_to_text_scan(self) -> None:
         """Valid JSON is not necessarily an object; a quoted scalar has no fields to read."""
-        from sova.ipc.codex_runtime import _interpret_codex_auth_probe
-
         assert _interpret_codex_auth_probe('"not logged in"')[0] is False
         assert _interpret_codex_auth_probe('"42"') == (None, "auth state unknown")
 
@@ -2382,8 +2163,6 @@ class TestRuntimeRegistry:
     """The registry maps every name to a factory taking the Codex config, so no entry is a placeholder."""
 
     def test_codex_resolves_to_the_codex_runtime_module(self) -> None:
-        from sova.ipc.runtime import _RUNTIMES
-
         assert type(_RUNTIMES["codex"](None)).__module__ == "sova.ipc.codex_runtime"
 
     @pytest.mark.parametrize(
@@ -2396,9 +2175,6 @@ class TestRuntimeRegistry:
         ``codex_runtime`` binds ``runtime``'s helpers at module scope and ``runtime`` resolves ``CodexRuntime``
         lazily, so neither order may hit a partially initialized module.
         """
-        import subprocess
-        import sys
-
         code = (
             f"{first_import}\n"
             "from sova.ipc.runtime import create_runtime\n"
@@ -2421,11 +2197,6 @@ class TestCodexRuntimeSharedNames:
 
     @staticmethod
     def _commented_names() -> list[str]:
-        import re
-        from pathlib import Path
-
-        import sova.ipc.runtime as runtime_module
-
         source = Path(runtime_module.__file__).read_text(encoding="utf-8")
         match = re.search(r"^# Intra-package API for sova\.ipc\.codex_runtime.*?\n((?:#.*\n)+)", source, re.MULTILINE)
         assert match, "the intra-package API comment block in sova/ipc/runtime.py is gone"
@@ -2434,9 +2205,6 @@ class TestCodexRuntimeSharedNames:
         return sorted(set(names))
 
     def test_every_commented_name_is_defined_in_runtime_and_bound_by_codex_runtime(self) -> None:
-        import sova.ipc.codex_runtime as codex_module
-        import sova.ipc.runtime as runtime_module
-
         for name in self._commented_names():
             assert hasattr(runtime_module, name), f"sova.ipc.runtime no longer defines {name}"
             assert getattr(codex_module, name, None) is getattr(runtime_module, name), (
@@ -2444,11 +2212,6 @@ class TestCodexRuntimeSharedNames:
             )
 
     def test_every_underscore_name_codex_runtime_imports_from_runtime_is_in_the_comment(self) -> None:
-        import ast
-        from pathlib import Path
-
-        import sova.ipc.codex_runtime as codex_module
-
         tree = ast.parse(Path(codex_module.__file__).read_text(encoding="utf-8"))
         imported = {
             alias.name

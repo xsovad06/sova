@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 import sova.runs.pool as pool_mod
+from sova.runs import pool as agent_pool
 from sova.runs.pool import (
+    CompletedAgent,
+    ProjectAgents,
+    _evict_completed_for_issue,
+    _prune_completed,
     get_project_agents,
 )
 
@@ -83,14 +89,6 @@ class TestGetProjectAgents:
 class TestPruneCompleted:
     def test_prune_completed_default_now(self) -> None:
         """_prune_completed uses time.monotonic() when now=None."""
-        import time
-
-        from sova.runs.pool import (
-            CompletedAgent,
-            ProjectAgents,
-            _prune_completed,
-        )
-
         pa = ProjectAgents()
         pa.recently_completed.append(
             CompletedAgent(
@@ -106,10 +104,6 @@ class TestAgentPoolConfig:
         """The Agents page stepper can lower max_parallel_agents under the number running (#1461): the
         pool keeps every agent, and start_agent()'s len(pa.agents) >= max_concurrent check refuses new
         starts until the count drops below the new limit."""
-        from unittest.mock import MagicMock
-
-        from sova.runs import pool as agent_pool
-
         mock_cfg = MagicMock()
         mock_cfg.max_parallel_agents = 1
         monkeypatch.setattr("sova.runs.pool.load_config", MagicMock(return_value=mock_cfg))
@@ -132,10 +126,6 @@ class TestAgentPoolConfig:
             agent_pool._projects.update(old_projects)
 
     def test_sync_max_concurrent_swallows_config_errors(self, monkeypatch):
-        from unittest.mock import MagicMock
-
-        from sova.runs import pool as agent_pool
-
         mock_load_config = MagicMock(side_effect=RuntimeError("no config"))
         monkeypatch.setattr("sova.runs.pool.load_config", mock_load_config)
         old_projects = agent_pool._projects.copy()
@@ -153,8 +143,6 @@ class TestAgentPoolConfig:
 
 class TestEvictCompletedForIssue:
     def test_noop_when_no_match(self) -> None:
-        from sova.runs.pool import CompletedAgent, ProjectAgents, _evict_completed_for_issue
-
         pa = ProjectAgents()
         pa.recently_completed.append(CompletedAgent(run_id=1, issue="5", role="dev", status="done", cost=0.1))
 

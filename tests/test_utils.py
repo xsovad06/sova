@@ -9,6 +9,9 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from sova.utils.formatting import branch_name, decimal_to_float, truncate
+from sova.utils.gh import PushPermission, _push_permission_cache, check_push_permission
+from sova.utils.markdown import upsert_section
+from sova.utils.shell import ShellResult, check_git_identity
 
 
 def test_branch_name_default() -> None:
@@ -46,8 +49,6 @@ class TestSectionOffsetsAfterAFence:
     )
 
     def test_upsert_replaces_the_real_section_before_a_following_heading(self) -> None:
-        from sova.utils.markdown import upsert_section
-
         text = self._PREFIX + "## Research\nReal findings.\n\n## Next\nOther stuff that must survive.\n"
         assert upsert_section(text, "Research", "New findings.") == (
             self._PREFIX + "## Research\n\nNew findings.\n\n## Next\nOther stuff that must survive.\n"
@@ -67,16 +68,12 @@ class TestSectionOffsetsAfterAFence:
 class TestCheckPushPermission:
     @pytest.fixture(autouse=True)
     def _clear_push_permission_cache(self):
-        from sova.utils.gh import _push_permission_cache
-
         _push_permission_cache.clear()
         yield
         _push_permission_cache.clear()
 
     @pytest.mark.asyncio
     async def test_returns_unknown_when_no_repo(self) -> None:
-        from sova.utils.gh import PushPermission, check_push_permission
-
         result = await check_push_permission("")
         assert result.permission is PushPermission.UNKNOWN
         assert result.checked_as is None
@@ -101,9 +98,6 @@ class TestCheckPushPermission:
     async def test_reads_permission_from_api_result(
         self, mock_run: AsyncMock, returncode: int, stdout: str, stderr: str, expected: str
     ) -> None:
-        from sova.utils.gh import PushPermission, check_push_permission
-        from sova.utils.shell import ShellResult
-
         mock_run.return_value = ShellResult(returncode=returncode, stdout=stdout, stderr=stderr)
 
         result = await check_push_permission("owner/repo")
@@ -112,8 +106,6 @@ class TestCheckPushPermission:
     @pytest.mark.asyncio
     @patch("sova.utils.gh.run", new_callable=AsyncMock)
     async def test_returns_unknown_when_gh_not_installed(self, mock_run: AsyncMock) -> None:
-        from sova.utils.gh import PushPermission, check_push_permission
-
         mock_run.side_effect = FileNotFoundError("gh not found")
 
         result = await check_push_permission("owner/repo")
@@ -125,8 +117,6 @@ class TestCheckPushPermission:
         """check_push_permission() verifies a GitHub REST API token, which has no
         bearing on SSH push auth. Skip the API call entirely for an SSH remote
         rather than reporting a verdict for an auth path the real push won't use."""
-        from sova.utils.gh import PushPermission, check_push_permission
-        from sova.utils.shell import ShellResult
 
         def fake_run(*args: str, **kwargs: object) -> ShellResult:
             if args[:3] == ("git", "remote", "get-url"):
@@ -143,9 +133,6 @@ class TestCheckPushPermission:
     @pytest.mark.asyncio
     @patch("sova.utils.gh.run", new_callable=AsyncMock)
     async def test_checks_api_for_https_remote(self, mock_run: AsyncMock, tmp_path: Path) -> None:
-        from sova.utils.gh import PushPermission, check_push_permission
-        from sova.utils.shell import ShellResult
-
         def fake_run(*args: str, **kwargs: object) -> ShellResult:
             if args[:3] == ("git", "remote", "get-url"):
                 return ShellResult(returncode=0, stdout="https://github.com/owner/repo.git\n", stderr="")
@@ -165,9 +152,6 @@ class TestCheckPushPermission:
         """Caching applies once an identity is actually confirmed (checked_as
         is not None); see test_does_not_cache_ambient_result below for the
         unresolved-identity case, where caching must be skipped instead."""
-        from sova.utils.gh import PushPermission, check_push_permission
-        from sova.utils.shell import ShellResult
-
         mock_env.return_value = {"GH_TOKEN": "abc"}
         mock_run.return_value = ShellResult(returncode=0, stdout="false\n", stderr="")
 
@@ -188,9 +172,6 @@ class TestCheckPushPermission:
         on a shared runner), so a confirmed result must never be cached
         under an unresolved identity: doing so risks a later check silently
         reusing a different account's verdict."""
-        from sova.utils.gh import PushPermission, check_push_permission
-        from sova.utils.shell import ShellResult
-
         mock_run.return_value = ShellResult(returncode=0, stdout="false\n", stderr="")
 
         first = await check_push_permission("owner/repo")
@@ -207,8 +188,6 @@ class TestCheckPushPermission:
         missing) before the API-call try/except is ever reached. This must
         still fail open like every other gh-unavailable path, not propagate
         out of check_push_permission and crash SyncStep."""
-        from sova.utils.gh import PushPermission, check_push_permission
-
         mock_env.side_effect = FileNotFoundError("gh")
 
         result = await check_push_permission("owner/repo", github_user="xsovad06")
@@ -227,9 +206,6 @@ class TestCheckPushPermission:
         actually runs under the ambient account, so the quota hit must not be
         credited to the unexercised configured identity (the same misattribution
         bug this PR fixed for the user-facing error message)."""
-        from sova.utils.gh import check_push_permission
-        from sova.utils.shell import ShellResult
-
         mock_env.return_value = None
         mock_run.return_value = ShellResult(returncode=0, stdout="true\n", stderr="")
 
@@ -249,8 +225,6 @@ class TestCheckGitIdentity:
     @pytest.mark.asyncio
     @patch("sova.utils.shell.run", new_callable=AsyncMock)
     async def test_both_configured(self, mock_run: AsyncMock) -> None:
-        from sova.utils.shell import ShellResult, check_git_identity
-
         mock_run.side_effect = [
             ShellResult(returncode=0, stdout="Test User\n", stderr=""),
             ShellResult(returncode=0, stdout="test@example.com\n", stderr=""),
@@ -264,8 +238,6 @@ class TestCheckGitIdentity:
     @pytest.mark.asyncio
     @patch("sova.utils.shell.run", new_callable=AsyncMock)
     async def test_oserror_returns_empty_identity(self, mock_run: AsyncMock) -> None:
-        from sova.utils.shell import check_git_identity
-
         mock_run.side_effect = OSError("No such file or directory")
         result = await check_git_identity()
         assert not result.valid

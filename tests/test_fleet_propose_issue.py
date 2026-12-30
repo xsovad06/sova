@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from sova.adapters.base import Task
 from sova.dashboard.routers.fleet_insights import _get_fleet_service
 from sova.oversight.fleet import (
     STEP_AREA_MAP,
@@ -217,8 +218,6 @@ class TestIssueDraftEndpoint:
 
 class TestProposeIssueEndpoint:
     async def test_uses_config_when_project_dir_available(self, client: AsyncClient, tmp_path: Path) -> None:
-        from sova.adapters.base import Task
-
         mock_task = Task(id="500", title="x", url="https://github.com/xsovad06/sova/issues/500")
         mock_cfg = AsyncMock()
         mock_cfg.github_user = "testuser"

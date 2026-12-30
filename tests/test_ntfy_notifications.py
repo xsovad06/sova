@@ -4,25 +4,65 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import fcntl
 import json
 import os
+import subprocess
+import sys
+import threading
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+import structlog
+from sqlalchemy.exc import SQLAlchemyError
 
+from sova.adapters.base import Task, TaskState
+from sova.config.loader import load_config
 from sova.config.models import NotificationConfig
+from sova.core.context import ExecutionContext
+from sova.core.steps._handoff_helpers import HandoffSpec, write_step_handoff
+from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
+from sova.core.steps.spec import SpecStep
+from sova.core.workflow import WorkflowEngine
+from sova.db.models import APPROVAL_CLAIMED_KEY, FINISH_ANNOUNCED_KEY, TaskRun
+from sova.db.session import get_session
+from sova.ipc import notifications
 from sova.ipc import notifications as notifications_mod
 from sova.ipc.notifications import (
+    _DESKTOP_FALLBACK_BUDGET_SECONDS,
+    _DRAIN_TIMEOUT_SECONDS,
+    _NTFY_ATTEMPT_TIMEOUT_SECONDS,
+    _NTFY_ATTEMPTS,
+    _NTFY_RETRY_DELAYS_SECONDS,
+    _NTFY_TAGS,
+    _NTFY_WORST_CASE_SECONDS,
+    _STATE_FILE_BUDGET_SECONDS,
+    _STATE_LOCK_TIMEOUT_SECONDS,
+    PUSH_STATE_FILENAME,
+    RUN_PAGE_PATH,
+    WORK_PAGE_PATH,
     NotificationKind,
     SendOutcome,
+    _deliver_ntfy,
     build_item_url,
+    drain_notifications,
     notify,
+    push_status,
+    record_push_result,
     send_ntfy_notification,
 )
 from sova.llm import keyring_store
+from sova.llm.models import LLMResult
+from sova.runs import finalize as agent_finalize
+from sova.runs.db import _engine_announced_failure, _engine_announced_finish, _engine_announced_pause
+from sova.runs.handoff import _notify_budget_exhausted
 from sova.runs.outcome import OutcomeValidation
+from sova.runs.pool import AgentState, ProjectAgents
+from sova.utils.logging import setup_logging
+from sova.utils.shell import run
 
 pytestmark = pytest.mark.usefixtures("migrated_db_from_template")
 
@@ -87,8 +127,6 @@ class TestBuildItemUrl:
 
     def test_link_paths_are_real_dashboard_pages(self) -> None:
         """A route rename must break this test, not every notification link (a 404 or a redirect hop)."""
-        from sova.ipc.notifications import RUN_PAGE_PATH, WORK_PAGE_PATH
-
         source = (SOVA_ROOT / "dashboard" / "app.py").read_text(encoding="utf-8")
         run_route = RUN_PAGE_PATH.format(run_id="{run_id}")
         assert f'@app.get("{run_route}")' in source
@@ -100,8 +138,6 @@ class TestBuildItemUrl:
 
 class TestNtfyDispatch:
     async def test_unknown_event_warns_once_per_process(self) -> None:
-        from sova.ipc import notifications
-
         notifications._warned_unknown_events.clear()
         config = _ntfy_config(ntfy_events=["bogus", "failed"])
         with (
@@ -146,8 +182,6 @@ class TestNtfyDispatch:
 class TestNtfyTagNames:
     def test_every_tag_is_a_name_ntfy_renders_as_an_emoji(self) -> None:
         """A name outside ntfy's emoji list shows no symbol (``raised_hand`` shipped that way), so pin the names."""
-        from sova.ipc.notifications import _NTFY_TAGS
-
         # Names checked against https://docs.ntfy.sh/emojis/ on 2026-11-24.
         known = {"bell", "warning", "white_check_mark", "information_source"}
         assert {tag for tags in _NTFY_TAGS.values() for tag in tags} <= known
@@ -222,8 +256,6 @@ def _status_error(status: int) -> MagicMock:
 @pytest.fixture
 def push_states():
     """The in-memory push records; conftest's autouse ``_reset_push_states`` clears them around every test."""
-    from sova.ipc import notifications
-
     return notifications._push_states
 
 
@@ -266,8 +298,6 @@ class TestNtfyRetry:
     async def test_retries_only_a_retryable_failure_and_counts_the_final_outcome(
         self, push_states: dict, tmp_path: Path, outcomes: list, delivered: bool, failures: int, sleeps: list
     ) -> None:
-        from sova.ipc.notifications import _deliver_ntfy, push_status
-
         send = AsyncMock(side_effect=outcomes)
         with (
             patch("sova.ipc.notifications.send_ntfy_notification", new=send),
@@ -288,8 +318,6 @@ class TestNtfyRetry:
     async def test_success_resets_the_failure_count_and_projects_are_kept_apart(
         self, push_states: dict, tmp_path: Path
     ) -> None:
-        from sova.ipc.notifications import push_status, record_push_result
-
         alpha, beta = tmp_path / "alpha", tmp_path / "beta"
         assert [record_push_result(alpha, False) for _ in range(2)] == [1, 2]
         record_push_result(beta, True)
@@ -304,8 +332,6 @@ class TestNtfyRetry:
     async def test_unconfigured_ntfy_reports_nothing_and_records_nothing(
         self, push_states: dict, tmp_path: Path
     ) -> None:
-        from sova.ipc.notifications import _deliver_ntfy, push_status
-
         config = _ntfy_config(ntfy_topic="")
         assert not await _deliver_ntfy(
             config, "T", "Body", kind=NotificationKind.FAILED, click_url="", project_dir=tmp_path
@@ -322,8 +348,6 @@ class TestNtfyRetry:
         self, push_states: dict, tmp_path: Path
     ) -> None:
         """Fail, fail, succeed, fail: one banner per run of failures, so two in all."""
-        from sova.ipc.notifications import _deliver_ntfy
-
         config = _ntfy_config(desktop=True)
         outcomes = [SendOutcome.REJECTED, SendOutcome.REJECTED, SendOutcome.SENT, SendOutcome.REJECTED]
         send = AsyncMock(side_effect=outcomes)
@@ -340,7 +364,6 @@ class TestNtfyRetry:
 
     async def test_a_hanging_desktop_banner_is_cut_off_at_its_budget(self, push_states: dict, tmp_path: Path) -> None:
         """The fallback shares the drain window, so a stuck notifier must not outlast its allowance."""
-        from sova.ipc.notifications import _deliver_ntfy
 
         async def hang(*_args: object, **_kwargs: object) -> None:
             await asyncio.sleep(60)
@@ -363,8 +386,6 @@ class TestNtfyRetry:
         assert delivered is False
 
     async def test_drain_waits_for_the_whole_retry_sequence(self, push_states: dict, tmp_path: Path) -> None:
-        from sova.ipc.notifications import drain_notifications, push_status
-
         send = AsyncMock(side_effect=[SendOutcome.RETRYABLE, SendOutcome.RETRYABLE, SendOutcome.SENT])
         with (
             patch("sova.ipc.notifications.send_ntfy_notification", new=send),
@@ -378,7 +399,6 @@ class TestNtfyRetry:
 
     async def test_a_hanging_post_is_bounded_end_to_end_and_retried(self, tmp_path: Path) -> None:
         """httpx's timeout is per phase; a trickling server must still end each attempt at the attempt bound."""
-        from sova.ipc.notifications import _deliver_ntfy, push_status
 
         async def hang(*_args: object, **_kwargs: object) -> None:
             await asyncio.sleep(60)
@@ -405,11 +425,6 @@ class TestNtfyRetry:
         self, tmp_path: Path
     ) -> None:
         """Drive the real delivery path with a URL, topic and token, and a failing send, in a separate process."""
-        import subprocess
-        import sys
-
-        from sova.ipc.notifications import PUSH_STATE_FILENAME
-
         (tmp_path / ".claude").mkdir()
         script = (
             "import asyncio, sys\n"
@@ -443,8 +458,6 @@ class TestNtfyRetry:
         ids=["infinite-count", "naive-timestamp"],
     )
     def test_oddly_damaged_state_files_never_raise(self, tmp_path: Path, content: bytes) -> None:
-        from sova.ipc.notifications import PUSH_STATE_FILENAME, push_status, record_push_result
-
         state_file = tmp_path / ".claude" / "agent-control" / PUSH_STATE_FILENAME
         state_file.parent.mkdir(parents=True)
         state_file.write_bytes(content)
@@ -457,10 +470,6 @@ class TestNtfyRetry:
         assert record_push_result(tmp_path, False) >= 1
 
     def test_a_held_state_file_lock_times_out_instead_of_blocking(self, tmp_path: Path) -> None:
-        import fcntl
-
-        from sova.ipc.notifications import PUSH_STATE_FILENAME, record_push_result
-
         state_file = tmp_path / ".claude" / "agent-control" / PUSH_STATE_FILENAME
         state_file.parent.mkdir(parents=True)
         with state_file.open("wb") as holder:
@@ -472,10 +481,6 @@ class TestNtfyRetry:
                 assert record_push_result(tmp_path, False) == 1
 
     async def test_a_state_write_that_outlasts_its_budget_does_not_hold_the_delivery(self, tmp_path: Path) -> None:
-        import threading
-
-        from sova.ipc.notifications import _deliver_ntfy
-
         release = threading.Event()
         written = threading.Event()
 
@@ -503,8 +508,6 @@ class TestNtfyRetry:
 
     def test_a_state_file_that_is_not_utf8_starts_the_record_over(self, tmp_path: Path) -> None:
         """The writer decodes like the reader: a corrupt byte must not freeze the counters or skip the fallback."""
-        from sova.ipc.notifications import PUSH_STATE_FILENAME, push_status, record_push_result
-
         state_file = tmp_path / ".claude" / "agent-control" / PUSH_STATE_FILENAME
         state_file.parent.mkdir(parents=True)
         state_file.write_bytes(b"\xff\xfe")
@@ -518,8 +521,6 @@ class TestNtfyRetry:
         self, push_states: dict, tmp_path: Path
     ) -> None:
         """The outcome kept in memory must reach health and the phone page, not the stale file contents."""
-        from sova.ipc.notifications import PUSH_STATE_FILENAME, push_status, record_push_result
-
         state_file = tmp_path / ".claude" / "agent-control" / PUSH_STATE_FILENAME
         state_file.parent.mkdir(parents=True)
         assert record_push_result(tmp_path, True) == 0
@@ -534,17 +535,6 @@ class TestNtfyRetry:
 
     def test_worst_case_retry_sequence_fits_the_default_drain_wait(self) -> None:
         """A short-lived command drains before exiting; the whole task must fit, banner and state file included."""
-        from sova.ipc.notifications import (
-            _DESKTOP_FALLBACK_BUDGET_SECONDS,
-            _DRAIN_TIMEOUT_SECONDS,
-            _NTFY_ATTEMPT_TIMEOUT_SECONDS,
-            _NTFY_ATTEMPTS,
-            _NTFY_RETRY_DELAYS_SECONDS,
-            _NTFY_WORST_CASE_SECONDS,
-            _STATE_FILE_BUDGET_SECONDS,
-            _STATE_LOCK_TIMEOUT_SECONDS,
-        )
-
         assert _NTFY_WORST_CASE_SECONDS == _NTFY_ATTEMPTS * _NTFY_ATTEMPT_TIMEOUT_SECONDS + sum(
             _NTFY_RETRY_DELAYS_SECONDS
         )
@@ -572,10 +562,6 @@ class TestTokenAbsentFromRenderedLogs:
     async def test_token_never_appears_in_rendered_output(
         self, capsys: pytest.CaptureFixture[str], json_output: bool, failure: str
     ) -> None:
-        import structlog
-
-        from sova.utils.logging import setup_logging
-
         def handler(request: httpx.Request) -> httpx.Response:
             assert request.headers["Authorization"] == f"Bearer {TOKEN}"
             if failure == "connect_error":
@@ -660,8 +646,6 @@ class TestHandoffKind:
         ],
     )
     async def test_kind(self, tmp_path: Path, needs_human: bool, awaiting_approval: bool, expected: str | None) -> None:
-        from sova.core.steps._handoff_helpers import HandoffSpec, write_step_handoff
-
         ctx = MagicMock(
             task_run_id=None,
             project_dir=tmp_path,
@@ -798,8 +782,6 @@ class TestNotifyKindGuardChecker:
 
 class TestBudgetExhaustedNotification:
     def _agent(self, tmp_path: Path, **overrides: object):
-        from sova.runs.pool import AgentState
-
         values: dict[str, object] = {
             "run_id": 11,
             "issue": "42",
@@ -812,8 +794,6 @@ class TestBudgetExhaustedNotification:
         return AgentState(**values)
 
     def test_notify_budget_exhausted_without_issue_uses_generic_group(self, tmp_path: Path) -> None:
-        from sova.runs.handoff import _notify_budget_exhausted
-
         with (
             patch("sova.runs.handoff.load_config", return_value=MagicMock(notification=_ntfy_config())),
             patch("sova.ipc.notifications.notify") as mock_notify,
@@ -826,8 +806,6 @@ class TestBudgetExhaustedNotification:
         assert kwargs["subtitle"] == "Budget unknown Agent"
 
     def test_notify_budget_exhausted_swallows_config_load_failure(self, tmp_path: Path) -> None:
-        from sova.runs.handoff import _notify_budget_exhausted
-
         with (
             patch("sova.runs.handoff.load_config", side_effect=RuntimeError("db locked")),
             patch("sova.ipc.notifications.notify") as mock_notify,
@@ -855,9 +833,6 @@ class TestFinalizeNotificationKind:
         engine_paused: bool = True,
         role: str = "developer",
     ) -> MagicMock:
-        from sova.runs import finalize as agent_finalize
-        from sova.runs.pool import AgentState, ProjectAgents
-
         agent = AgentState(run_id=5, issue="77", role=role, process=MagicMock(), project_dir=tmp_path)
         pa = ProjectAgents(project_dir=tmp_path)
         pa.agents[5] = agent
@@ -937,8 +912,6 @@ class TestFinalizeNotificationKind:
 
     async def test_a_paused_run_whose_process_exits_abnormally_is_logged(self, tmp_path: Path) -> None:
         """The pause was announced, so no second notice, but the abnormal exit must not vanish everywhere."""
-        from sova.runs import finalize as agent_finalize
-
         with patch.object(agent_finalize, "log") as log:
             mock_notify = await self._finalize(tmp_path, 3, db_status="awaiting_approval", status_changed=False)
 
@@ -1013,8 +986,6 @@ class _OutcomeStep:
 
     @staticmethod
     def make(name: str, result_kwargs: dict[str, object]):
-        from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
-
         class Step(BaseStep):
             async def execute(self, ctx):  # type: ignore[no-untyped-def]
                 return StepResult(**result_kwargs)
@@ -1031,10 +1002,6 @@ class TestWorkflowEngineKinds:
 
     @pytest.fixture
     async def engine_parts(self, tmp_path: Path, reset_db_rows):
-        from sova.config.loader import load_config
-        from sova.core.context import ExecutionContext
-        from sova.utils.shell import run
-
         await run("git", "init", cwd=tmp_path)
         (tmp_path / "sova.toml").write_text("github_repo = 'test/repo'\n", encoding="utf-8")
         ctx = ExecutionContext(
@@ -1048,17 +1015,12 @@ class TestWorkflowEngineKinds:
         return ctx, tmp_path
 
     async def _run(self, ctx, steps):
-        from sova.core.workflow import WorkflowEngine
-
         with patch("sova.core.workflow.notify") as mock_notify:
             result = await WorkflowEngine(steps=steps, ctx=ctx).run()
         return result, mock_notify
 
     async def test_a_step_handoff_approval_pause_is_announced_once_with_the_steps_reason(self, engine_parts) -> None:
         """SpecStep's handoff notice and the engine's pause notice both went to the desktop (#1663): one remains."""
-        from sova.core.steps._handoff_helpers import HandoffSpec, write_step_handoff
-        from sova.core.steps.base import BaseStep, GateCheckResult
-
         ctx, _ = engine_parts
 
         class SpecLikeStep(BaseStep):
@@ -1106,15 +1068,6 @@ class TestWorkflowEngineKinds:
         dashboard finalizes the exited process. Counted at the channel senders below notify(), so a notify() a
         future change adds to any of the three shows up here.
         """
-        from decimal import Decimal
-
-        from sova.adapters.base import Task, TaskState
-        from sova.core.steps.spec import SpecStep
-        from sova.core.workflow import WorkflowEngine
-        from sova.llm.models import LLMResult
-        from sova.runs import finalize as agent_finalize
-        from sova.runs.pool import AgentState, ProjectAgents
-
         ctx, tmp_path = engine_parts
         cfg = _ntfy_config(desktop=True, ntfy_events=["needs_human", "failed", "finished", "info"])
         ctx.config.notification = cfg
@@ -1172,9 +1125,6 @@ class TestWorkflowEngineKinds:
         Mirrors the spec-pause test for a successful run: the engine writes its finish marker for real and the exit
         summary reads it for real, counted at the channel senders below notify().
         """
-        from sova.runs import finalize as agent_finalize
-        from sova.runs.pool import AgentState, ProjectAgents
-
         ctx, tmp_path = engine_parts
         cfg = _ntfy_config(desktop=True, ntfy_events=["needs_human", "failed", "finished", "info"])
         ctx.config.notification = cfg
@@ -1224,8 +1174,6 @@ class TestWorkflowEngineKinds:
 
     async def test_success_leaves_the_finish_marker_the_dashboard_reads(self, engine_parts) -> None:
         """The exit summary skips a done the engine announced by this marker, not by the run's role (#1663)."""
-        from sova.runs.db import _engine_announced_finish
-
         ctx, tmp_path = engine_parts
         ctx.role = "planner"
         step = _OutcomeStep.make("fine", {"success": True, "summary": "done"})
@@ -1238,10 +1186,6 @@ class TestWorkflowEngineKinds:
 
     async def test_an_approval_claim_counts_as_an_announced_finish(self, engine_parts) -> None:
         """A researcher run a person approved straight to done carries APPROVAL_CLAIMED_KEY, not the engine's marker."""
-        from sova.db.models import APPROVAL_CLAIMED_KEY, TaskRun
-        from sova.db.session import get_session
-        from sova.runs.db import _engine_announced_finish
-
         ctx, tmp_path = engine_parts
         step = _OutcomeStep.make("approve", {"success": True, "summary": "wait", "awaiting_approval": True})
         result, _ = await self._run(ctx, [step])
@@ -1256,11 +1200,6 @@ class TestWorkflowEngineKinds:
 
     async def test_an_unwritable_finish_marker_is_logged_not_raised(self, engine_parts) -> None:
         """A failed marker write errs toward a duplicate notice and must never fail the finished run."""
-        from sqlalchemy.exc import SQLAlchemyError
-
-        from sova.core.workflow import WorkflowEngine
-        from sova.db.models import FINISH_ANNOUNCED_KEY
-
         ctx, _ = engine_parts
         engine = WorkflowEngine(steps=[], ctx=ctx)
         engine._task_run_id = 1
@@ -1275,8 +1214,6 @@ class TestWorkflowEngineKinds:
 
     async def test_an_approval_pause_leaves_the_pause_marker_after_its_notice(self, engine_parts) -> None:
         """The exit summary announces an awaiting_approval run itself unless the engine's notice was sent (#1663)."""
-        from sova.runs.db import _engine_announced_pause
-
         ctx, tmp_path = engine_parts
         step = _OutcomeStep.make("approve", {"success": True, "summary": "wait", "awaiting_approval": True})
 
@@ -1286,8 +1223,6 @@ class TestWorkflowEngineKinds:
         assert await _engine_announced_pause(result.task_run_id, tmp_path) is True
 
     async def test_a_pause_send_that_did_not_finish_leaves_no_pause_marker(self, engine_parts) -> None:
-        from sova.runs.db import _engine_announced_pause
-
         ctx, tmp_path = engine_parts
         step = _OutcomeStep.make("approve", {"success": True, "summary": "wait", "awaiting_approval": True})
 
@@ -1299,8 +1234,6 @@ class TestWorkflowEngineKinds:
     @pytest.mark.parametrize("drained", [True, False])
     async def test_a_failed_step_drains_its_push_before_the_run_returns(self, engine_parts, drained: bool) -> None:
         """The failure is already marked announced, so its push must finish its retries before `sova run` exits."""
-        from sova.core.workflow import WorkflowEngine
-
         ctx, _ = engine_parts
         step = _OutcomeStep.make("boom", {"success": False, "error": "it broke"})
         order: list[str] = []
@@ -1323,16 +1256,10 @@ class TestWorkflowEngineKinds:
         assert bool(undrained) is not drained
 
     async def test_an_unreadable_pause_marker_reads_as_not_announced(self, tmp_path: Path) -> None:
-        from sqlalchemy.exc import SQLAlchemyError
-
-        from sova.runs.db import _engine_announced_pause
-
         with patch("sova.runs.db.get_session", side_effect=SQLAlchemyError("db down")):
             assert await _engine_announced_pause(1, tmp_path) is False
 
     async def test_drain_waits_for_queued_sends_and_reports_a_timeout(self) -> None:
-        from sova.ipc import notifications
-
         assert await notifications.drain_notifications() is True
 
         gate = asyncio.Event()
@@ -1350,17 +1277,11 @@ class TestWorkflowEngineKinds:
 
     async def test_an_unreadable_finish_marker_reads_as_not_announced(self, tmp_path: Path) -> None:
         """An unreadable DB costs a possible duplicate notice, never a silent finish."""
-        from sqlalchemy.exc import SQLAlchemyError
-
-        from sova.runs.db import _engine_announced_finish
-
         with patch("sova.runs.db.get_session", side_effect=SQLAlchemyError("db down")):
             assert await _engine_announced_finish(1, tmp_path) is False
 
     async def test_failure_recorded_without_a_push_has_no_marker(self, engine_parts) -> None:
         """A worktree deleted mid-run marks the run failed with no engine notice, so the dashboard must announce it."""
-        from sova.runs.db import _engine_announced_failure
-
         ctx, tmp_path = engine_parts
         ctx.worktree_dir = tmp_path / "gone"
         step = _OutcomeStep.make("fine", {"success": True})
@@ -1373,9 +1294,6 @@ class TestWorkflowEngineKinds:
 
     async def test_adopting_a_run_for_resume_clears_the_stale_marker(self, engine_parts) -> None:
         """Announced failure, then the same run is resumed and crashes without a push: it must read as unannounced."""
-        from sova.core.workflow import WorkflowEngine
-        from sova.runs.db import _engine_announced_failure
-
         ctx, tmp_path = engine_parts
         step = _OutcomeStep.make("boom", {"success": False, "error": "it broke"})
         with patch("asyncio.sleep", new_callable=AsyncMock):
@@ -1390,6 +1308,4 @@ class TestWorkflowEngineKinds:
         assert await _engine_announced_failure(result.task_run_id, tmp_path) is False
 
     async def test_unknown_run_has_no_marker(self, tmp_path: Path) -> None:
-        from sova.runs.db import _engine_announced_failure
-
         assert await _engine_announced_failure(999, tmp_path) is False

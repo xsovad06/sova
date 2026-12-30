@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
@@ -133,7 +134,6 @@ class TestActiveAgentCount:
 
     def test_a_caller_outside_a_concurrent_pipeline_is_not_covered_by_it(self, lease_dir: Path) -> None:
         """The server's WatchLoop holds inherit=False leases; a dashboard request spawns an independent agent."""
-        import asyncio
 
         async def scenario() -> tuple[int, int]:
             inside_counts: list[int] = []

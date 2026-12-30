@@ -14,6 +14,7 @@ error surfaced anywhere.
 from __future__ import annotations
 
 import json
+import re
 import time
 from decimal import Decimal
 from pathlib import Path
@@ -26,21 +27,28 @@ from sova.adapters.base import TaskState
 from sova.adapters.review_threads import ReviewFinding, handoff_ref
 from sova.config.models import RolesConfig, SecurityConfig
 from sova.core.context import ExecutionContext
+from sova.core.steps import address_review
 from sova.core.steps._commit_fold import _Status
 from sova.core.steps.address_review import (
     _FINDING_TEXT_LIMIT,
+    _INLINE_COMMENT_HEAD_RE,
+    _INLINE_SUGGESTION_RE,
     AddressReviewStep,
     _checked_content,
+    _checked_tree,
     _finding_location,
     _format_findings_prompt,
     _github_finding,
     _GuardScreen,
+    _split_on_fix_marker,
     _withheld_findings,
     parse_decisions,
 )
+from sova.llm.guard import scan_prompt
 from sova.llm.models import LLMResult
 from sova.llm.payload import TRUNCATION_MARKER
 from tests.core_helpers import empty_review_snapshot
+from tests.process_fakes import git, init_git_project
 
 # The address-review step reads the PR head before it collects the findings.
 pytestmark = pytest.mark.usefixtures("stub_pr_head")
@@ -396,35 +404,25 @@ class TestAddressReviewStepRecordsAddressedFindings:
 
 class TestAddressReviewRegexesPinned:
     def test_fix_split_re_pinned(self) -> None:
-        from sova.core.steps.address_review import _split_on_fix_marker
-
         parts = _split_on_fix_marker("Description text   Fix:   suggestion")
         assert parts == ("Description text", "suggestion")
 
     def test_inline_comment_head_re_pinned(self) -> None:
-        from sova.core.steps.address_review import _INLINE_COMMENT_HEAD_RE
-
         text = "**[HIGH] bug**: the description"
         stripped = _INLINE_COMMENT_HEAD_RE.sub("", text, count=1)
         assert stripped == "the description"
 
     def test_inline_comment_head_re_adversarial(self) -> None:
-        from sova.core.steps.address_review import _INLINE_COMMENT_HEAD_RE
-
         text = "**[HIGH] " + "a" * 20000
         start = time.monotonic()
         _INLINE_COMMENT_HEAD_RE.match(text)
         assert time.monotonic() - start < 2.0
 
     def test_inline_suggestion_re_pinned(self) -> None:
-        from sova.core.steps.address_review import _INLINE_SUGGESTION_RE
-
         parts = _INLINE_SUGGESTION_RE.split("description\n\n**Suggestion**: fix it", maxsplit=1)
         assert parts == ["description", "fix it"]
 
     def test_inline_suggestion_re_adversarial(self) -> None:
-        from sova.core.steps.address_review import _INLINE_SUGGESTION_RE
-
         text = "\n" * 20000
         start = time.monotonic()
         _INLINE_SUGGESTION_RE.split(text, maxsplit=1)
@@ -758,9 +756,6 @@ class TestCheckedTreeOnARealRepository:
     async def test_a_tracked_file_in_an_ignored_folder_is_checked(self, tmp_path: Path) -> None:
         """Issue #1721: a force-added spec under the ignored `.claude/specs/` is part of the checked tree, and an
         untracked file beside it never is."""
-        from sova.core.steps.address_review import _checked_tree
-        from tests.process_fakes import git, init_git_project
-
         root = init_git_project(tmp_path / "project")
         specs = root / ".claude" / "specs"
         specs.mkdir(parents=True)
@@ -790,9 +785,6 @@ class TestCheckedTreeOnARealRepository:
     @pytest.mark.asyncio
     async def test_a_rename_inside_an_ignored_folder_drops_the_old_path(self, tmp_path: Path) -> None:
         """The checked index starts from HEAD, so a rename needs its source staged as a deletion too."""
-        from sova.core.steps.address_review import _checked_tree
-        from tests.process_fakes import git, init_git_project
-
         root = init_git_project(tmp_path / "project")
         specs = root / "ignored"
         specs.mkdir()
@@ -811,9 +803,6 @@ class TestCheckedTreeOnARealRepository:
     @pytest.mark.asyncio
     async def test_a_failed_status_leaves_the_tree_unknown(self, tmp_path: Path) -> None:
         """An unreadable `git status` is not an empty change list: it would bind decisions to bare HEAD."""
-        from sova.core.steps import address_review
-        from tests.process_fakes import init_git_project
-
         root = init_git_project(tmp_path / "project")
         with patch.object(address_review, "_status_or_none", AsyncMock(return_value=None)) as mock_status:
             assert await address_review._checked_tree(root) == ""
@@ -822,9 +811,6 @@ class TestCheckedTreeOnARealRepository:
     @pytest.mark.asyncio
     async def test_a_directory_over_a_tracked_file_stages_only_the_deletion(self, tmp_path: Path) -> None:
         """A forced add of the replaced file's path would stage the directory's ignored files too."""
-        from sova.core.steps.address_review import _checked_tree
-        from tests.process_fakes import git, init_git_project
-
         root = init_git_project(tmp_path / "project")
         (root / ".gitignore").write_text("*.pyc\n", encoding="utf-8")
         (root / "pkg").write_text("a file\n", encoding="utf-8")
@@ -842,8 +828,6 @@ class TestCheckedTreeOnARealRepository:
 
     @pytest.mark.asyncio
     async def test_an_unexpected_error_leaves_the_tree_unknown(self, tmp_path: Path) -> None:
-        from sova.core.steps.address_review import _checked_tree
-
         with patch("sova.core.steps.address_review.run", new=AsyncMock(side_effect=RuntimeError("boom"))):
             assert await _checked_tree(tmp_path) == ""
 
@@ -873,10 +857,6 @@ class TestStampAfterARender:
 
 class TestFindingsPromptQuotesReviewText:
     def test_description_and_suggestion_are_quoted_as_untrusted(self) -> None:
-        import re
-
-        from sova.llm.guard import scan_prompt
-
         finding = {
             "file": "a.py",
             "line": 3,

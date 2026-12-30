@@ -8,12 +8,15 @@ models they used before role config existed.
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from sova.adapters.base import TaskState
+from sova.config.db_loader import save_setting
+from sova.config.loader import invalidate_config_cache, load_config
 from sova.config.models import (
     LLMConfig,
     ProjectConfig,
@@ -22,9 +25,17 @@ from sova.config.models import (
 )
 from sova.core.context import ExecutionContext
 from sova.core.review.run import resolve_review_model
+from sova.core.workflow import WorkflowEngine
+from sova.dashboard.routers.settings import router
+from sova.dashboard.services import model_map_service
+from sova.dashboard.services.model_map_service import build_model_map, develop_model_for
+from sova.db.session import get_session
 from sova.llm.backends import TIER_NAMES, Backend, tier_candidates_for
-from sova.llm.client import _ROLE_MODEL_FIELDS, resolve_model
+from sova.llm.client import _ROLE_MODEL_FIELDS, current_role, resolve_model, running_role
 from sova.llm.complexity import ComplexityTier
+from sova.settings import store
+from sova.settings.short_names import short_name_settings
+from sova.settings.store import clear_step_model, pin_short_names, set_step_model, update_config_many
 from sova.supervisor.planner import _DEFAULT_MODEL, SupervisorPlanner
 
 pytestmark = pytest.mark.usefixtures("migrated_db_from_template")
@@ -177,8 +188,6 @@ class TestCandidateChainUsesTheRunningRole:
     """_build_candidate_chain() walks the running role's fallbacks; outside every role's run, the default."""
 
     def test_the_scope_ends_with_the_block(self) -> None:
-        from sova.llm.client import current_role, running_role
-
         with running_role("triage"):
             with running_role("reviewer"):
                 assert current_role() == "reviewer"
@@ -193,8 +202,6 @@ class TestEngineFallbackWalkUsesTheRole:
         return ExecutionContext(project_dir=tmp_path, config=cfg, adapter=AsyncMock(), issue_number="42", role=role)
 
     def test_has_fallback_models_reads_the_role_list(self, tmp_path: Path) -> None:
-        from sova.core.workflow import WorkflowEngine
-
         cfg = _fallback_config(developer_fallback_models=[])
         cfg.llm.engine_owned_fallback = True
         assert WorkflowEngine(steps=[], ctx=self._ctx(tmp_path, cfg))._has_fallback_models() is False
@@ -224,8 +231,6 @@ class TestModelMap:
     """A config with a step setting (develop), a role model (researcher) and the default for everything else."""
 
     def _payload(self, **overrides: object) -> dict:
-        from sova.dashboard.services.model_map_service import build_model_map
-
         cfg = ProjectConfig(
             agent={"model": "claude-sonnet-5-5", "fallback_models": list(_DEFAULT_CHAIN)},
             llm={"routing": {"develop": "claude-opus-5-5", **overrides.pop("routing", {})}},
@@ -259,15 +264,10 @@ class TestModelMap:
         assert steps["rebase"]["source"] == "default"
 
     def test_a_runtime_with_no_model_set_reports_its_name(self) -> None:
-        from sova.dashboard.services.model_map_service import build_model_map
-
         cfg = ProjectConfig(agent={"runtime": "codex"})
         assert _steps(build_model_map(cfg, runtime_honours_model=False))["develop"]["runs_as"] == "codex"
 
     def _develop_model(self, tier: str, *, honours: bool = True, **sections: object) -> dict:
-        from sova.dashboard.services.model_map_service import develop_model_for
-        from sova.llm.complexity import ComplexityTier
-
         cfg = ProjectConfig(agent={"model": "claude-sonnet-5-5"}, **sections)
         return develop_model_for(cfg, ComplexityTier(tier), runtime_honours_model=honours)
 
@@ -282,14 +282,10 @@ class TestModelMap:
     }
 
     def test_every_issue_size_has_an_expected_develop_model(self) -> None:
-        from sova.llm.complexity import ComplexityTier
-
         assert set(self._SIZE_MODELS) == {tier.value for tier in ComplexityTier}, "a new size needs its model here"
 
     def test_the_develop_step_exists_and_its_absence_names_itself(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Looked up on use: a renamed step fails the one call with its name, never the module's import."""
-        from sova.dashboard.services import model_map_service
-
         assert model_map_service._develop_step().step == "develop"
         monkeypatch.setattr(model_map_service, "_ROLE_BLOCKS", ())
         with pytest.raises(RuntimeError, match='no "develop" step'):
@@ -297,9 +293,6 @@ class TestModelMap:
 
     def test_with_no_default_model_the_develop_model_still_follows_the_size(self) -> None:
         """No agent.model leaves the built-in size routing: the develop step never falls to a provider default."""
-        from sova.dashboard.services.model_map_service import develop_model_for
-        from sova.llm.complexity import ComplexityTier
-
         cfg = ProjectConfig(agent={"model": ""})
         for tier in ComplexityTier:
             answer = develop_model_for(cfg, tier)
@@ -351,10 +344,6 @@ class TestModelMap:
 
 
 async def _store_rows(project_dir: Path, rows: dict[str, object]) -> None:
-    from sova.config.db_loader import save_setting
-    from sova.config.loader import invalidate_config_cache
-    from sova.db.session import get_session
-
     async with await get_session(project_dir=project_dir) as session, session.begin():
         for key, value in rows.items():
             await save_setting(session, key, value)
@@ -364,22 +353,16 @@ async def _store_rows(project_dir: Path, rows: dict[str, object]) -> None:
 @pytest.mark.usefixtures("_dispose_project_engines")
 class TestStepModelRows:
     async def test_a_model_id_with_whitespace_is_refused(self, tmp_path: Path) -> None:
-        from sova.settings.store import set_step_model
-
         assert "error" in await set_step_model(tmp_path, step="develop", model="claude opus")
 
     async def test_a_routing_table_set_by_the_environment_is_refused(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from sova.settings.store import clear_step_model, set_step_model
-
         monkeypatch.setenv("SOVA_LLM_ROUTING", '{"develop": "x"}')
         assert (await set_step_model(tmp_path, step="develop", model="y"))["env_var"] == "SOVA_LLM_ROUTING"
         assert (await clear_step_model(tmp_path, step="develop"))["env_var"] == "SOVA_LLM_ROUTING"
 
     async def test_a_failed_read_back_is_reported_not_taken_for_an_empty_table(self, tmp_path: Path) -> None:
-        from sova.settings import store
-
         await _store_rows(tmp_path, {"llm.routing.rearrange_commits": "claude-haiku-5-5"})
         with patch.object(store, "_current_routing", return_value=None):
             result = await store.clear_step_model(tmp_path, step="rearrange_commits")
@@ -388,10 +371,6 @@ class TestStepModelRows:
         assert "could not be read back" in result["warning"]
 
     async def test_a_cancelled_clear_still_removes_the_toml_setting(self, tmp_path: Path) -> None:
-        import asyncio
-
-        from sova.settings import store
-
         started = asyncio.Event()
         release = asyncio.Event()
         order: list[str] = []
@@ -422,10 +401,6 @@ class TestStepModelRows:
         assert not store._get_update_lock(tmp_path).locked()
 
     async def test_a_cancelled_bulk_write_finishes_before_the_lock_is_released(self, tmp_path: Path) -> None:
-        import asyncio
-
-        from sova.settings import store
-
         started = asyncio.Event()
         release = asyncio.Event()
         finished: list[bool] = []
@@ -452,8 +427,6 @@ class TestStepModelRows:
 @pytest.mark.usefixtures("_dispose_project_engines", "_firstparty")
 class TestPinEndpointContract:
     def test_the_conflict_response_is_declared(self) -> None:
-        from sova.dashboard.routers.settings import router
-
         route = next(r for r in router.routes if getattr(r, "path", "").endswith("/settings/models/pin"))
         assert 409 in route.responses
 
@@ -461,10 +434,6 @@ class TestPinEndpointContract:
 @pytest.mark.usefixtures("_dispose_project_engines")
 class TestPinAll:
     async def test_pin_all_replaces_every_short_name(self, tmp_path: Path) -> None:
-        from sova.config.loader import load_config
-        from sova.settings.short_names import short_name_settings
-        from sova.settings.store import pin_short_names
-
         await _store_rows(
             tmp_path,
             {
@@ -494,9 +463,6 @@ class TestPinAll:
         assert cfg.llm.routing == {"extraction": "claude-haiku-5-5"}
 
     async def test_pin_one_changes_only_that_setting(self, tmp_path: Path) -> None:
-        from sova.config.loader import load_config
-        from sova.settings.store import pin_short_names
-
         await _store_rows(tmp_path, {"roles.planner_model": "sonnet", "roles.triage_model": "sonnet"})
         result = await pin_short_names(tmp_path, keys=["roles.planner_model"])
 
@@ -505,9 +471,6 @@ class TestPinAll:
         assert (cfg.roles.planner_model, cfg.roles.triage_model) == ("claude-sonnet-5-6", "sonnet")
 
     async def test_an_unresolved_name_takes_the_single_model_of_its_family(self, tmp_path: Path) -> None:
-        from sova.config.loader import load_config
-        from sova.settings.store import pin_short_names
-
         await _store_rows(tmp_path, {"llm.resolve_tier_aliases": False, "roles.triage_model": "sonnet"})
         catalog = ["claude-sonnet-5-5", "claude-haiku-5-5"]
         result = await pin_short_names(tmp_path, keys=["roles.triage_model"], catalog=catalog)
@@ -516,9 +479,6 @@ class TestPinAll:
         assert load_config(tmp_path).roles.triage_model == "claude-sonnet-5-5"
 
     async def test_a_setting_changed_after_it_was_read_is_not_overwritten(self, tmp_path: Path) -> None:
-        from sova.config.loader import load_config
-        from sova.settings.store import update_config_many
-
         await _store_rows(tmp_path, {"roles.triage_model": "haiku"})
         result = await update_config_many(
             tmp_path, {"roles.triage_model": "claude-sonnet-5-5"}, expected={"roles.triage_model": "sonnet"}
@@ -528,9 +488,6 @@ class TestPinAll:
         assert load_config(tmp_path).roles.triage_model == "haiku"
 
     async def test_a_failed_routing_write_reports_the_pins_already_stored(self, tmp_path: Path) -> None:
-        from sova.config.loader import load_config
-        from sova.settings import store
-
         await _store_rows(tmp_path, {"llm.routing.rearrange_commits": "haiku", "roles.reviewer_model": "sonnet"})
         with patch.object(store, "_write_routing_rows_to_completion", side_effect=OSError("down")):
             result = await store.pin_short_names(tmp_path)
@@ -541,9 +498,6 @@ class TestPinAll:
         assert load_config(tmp_path).roles.reviewer_model == "claude-sonnet-5-6"
 
     async def test_an_ambiguous_name_is_left_alone(self, tmp_path: Path) -> None:
-        from sova.config.loader import load_config
-        from sova.settings.store import pin_short_names
-
         await _store_rows(tmp_path, {"llm.resolve_tier_aliases": False, "roles.triage_model": "sonnet"})
         catalog = ["claude-sonnet-5-5", "claude-sonnet-5-2"]
         result = await pin_short_names(tmp_path, keys=["roles.triage_model"], catalog=catalog)
@@ -555,8 +509,6 @@ class TestPinAll:
     async def test_a_value_set_by_the_environment_is_not_pinned(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from sova.settings.store import pin_short_names
-
         monkeypatch.setenv("SOVA_ROLES_TRIAGE_MODEL", "haiku")
         result = await pin_short_names(tmp_path, keys=["roles.triage_model"])
         assert result["pinned"] == {}

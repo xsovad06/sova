@@ -5,9 +5,13 @@ Split from tests/test_dashboard.py; see docs/testing-guidelines.md, "Test File L
 
 from __future__ import annotations
 
+from unittest.mock import AsyncMock, MagicMock
+
 import pytest
 from httpx import AsyncClient
 
+from sova.commands.distribution import install_commands
+from sova.config.models import ProjectConfig
 from tests.conftest import csrf_request_headers as _csrf_request_headers
 
 # Uses the shared per-worker in-memory DB, emptied before each test
@@ -69,8 +73,6 @@ class TestLLMSettingsAPI:
     """Tests for the LLM provider test-connection and cost-projection endpoints."""
 
     async def test_test_connection_provider_create_error_not_500(self, client: AsyncClient, monkeypatch) -> None:
-        from sova.config.models import ProjectConfig
-
         monkeypatch.setattr("sova.dashboard.routers.settings.load_config", lambda *_a, **_kw: ProjectConfig())
 
         def boom(*_a, **_kw):
@@ -84,8 +86,6 @@ class TestLLMSettingsAPI:
         assert resp.json()["detail"] == "Unknown LLM provider 'x'"
 
     async def test_test_connection_check_available_raises_not_500(self, client: AsyncClient, monkeypatch) -> None:
-        from sova.config.models import ProjectConfig
-
         monkeypatch.setattr("sova.dashboard.routers.settings.load_config", lambda *_a, **_kw: ProjectConfig())
 
         class _FakeProvider:
@@ -115,9 +115,6 @@ class TestLLMSettingsAPI:
         entire project. The endpoint must still return 200 with the other
         (unrelated, unaffected) files intact.
         """
-        from sova.commands.distribution import install_commands
-        from sova.config.models import ProjectConfig
-
         canonical_dir = tmp_path / "canonical"
         canonical_dir.mkdir()
         (canonical_dir / "standup.md").write_text(
@@ -167,9 +164,6 @@ class TestLLMSettingsAPI:
         "removed" (indistinguishable from a file deleted upstream) rather than
         raising or vanishing silently.
         """
-        from sova.commands.distribution import install_commands
-        from sova.config.models import ProjectConfig
-
         canonical_dir = tmp_path / "canonical"
         canonical_dir.mkdir()
         (canonical_dir / "standup.md").write_text(
@@ -229,8 +223,6 @@ class TestAgentRuntimeSettingsAPI:
 
 class TestSettingsMaxParallelSync:
     async def test_update_config_unreadable_database_is_a_422(self, client: AsyncClient, monkeypatch):
-        from unittest.mock import AsyncMock, MagicMock
-
         error = {"error": "Setting not saved: unsupported dialect", "unreadable_database": True}
         monkeypatch.setattr(
             "sova.dashboard.routers.settings.store",

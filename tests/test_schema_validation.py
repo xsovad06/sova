@@ -6,6 +6,7 @@ from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import jsonschema as js
 import pytest
 
 from sova.core.schema_validation import (
@@ -15,6 +16,7 @@ from sova.core.schema_validation import (
     _try_parse_and_validate,
     validate_step_output,
 )
+from sova.roles.triage import TriageRole
 
 # Sample schemas
 REVIEW_SCHEMA = {
@@ -84,8 +86,6 @@ def test_try_parse_and_validate_success():
 
 def test_format_validation_error_at_root():
     """Formats error with 'root' for top-level violations."""
-    import jsonschema as js
-
     try:
         js.validate(instance="not an object", schema={"type": "object"})
     except js.ValidationError as e:
@@ -156,8 +156,6 @@ async def test_max_retries_zero_valid_json():
 @pytest.mark.asyncio
 async def test_triage_validation_fallback_uses_defaults(tmp_path: Path):
     """When validate_step_output raises, triage uses strict fallback (rejects incomplete)."""
-    from sova.roles.triage import TriageRole
-
     role = TriageRole()
 
     llm_text = '{"confidence": 0.9, "reasoning": "looks good"}'

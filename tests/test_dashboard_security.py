@@ -3,15 +3,24 @@
 from __future__ import annotations
 
 import time
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import Depends, FastAPI, Request, Response
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
+from starlette.websockets import WebSocketDisconnect
+from structlog.testing import capture_logs
 
+import sova.config.registry as reg_mod
+from sova.config.models import DashboardConfig
+from sova.dashboard.app import create_app
+from sova.dashboard.routers import agents as agents_router
 from sova.dashboard.security import (
     CSRF_TOKEN_MAX_AGE_SECONDS,
     build_allowed_hosts,
     build_allowed_origins,
+    is_fail_closed_exempt,
     is_wildcard_host,
     issue_csrf_cookie,
     require_same_origin_csrf,
@@ -157,18 +166,10 @@ class TestProxyOriginsConfig:
         ],
     )
     def test_invalid_entry_is_rejected(self, raw: str) -> None:
-        from pydantic import ValidationError
-
-        from sova.config.models import DashboardConfig
-
         with pytest.raises(ValidationError):
             DashboardConfig(proxy_origins=[raw])
 
     def test_empty_login_is_rejected(self) -> None:
-        from pydantic import ValidationError
-
-        from sova.config.models import DashboardConfig
-
         with pytest.raises(ValidationError):
             DashboardConfig(proxy_allowed_logins=["  "])
 
@@ -187,10 +188,6 @@ def _stub_work_items_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
     A connection opened there outlives the loop, and its worker thread then fails inside whichever later test
     triggers its garbage collection (a PytestUnhandledThreadExceptionWarning), so these tests need none of it.
     """
-    from unittest.mock import AsyncMock
-
-    from sova.dashboard.routers import agents as agents_router
-
     monkeypatch.setattr(agents_router, "_refresh_work_items_snapshot", AsyncMock())
     monkeypatch.setattr(agents_router, "_build_activity_message", AsyncMock(return_value={"type": "activity"}))
     monkeypatch.setattr(agents_router, "_build_handoff_message", AsyncMock(return_value={"type": "handoff"}))
@@ -215,8 +212,6 @@ def _stub_db_probe(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture
 def proxied_app(tmp_path, monkeypatch: pytest.MonkeyPatch, _stub_db_probe: None) -> FastAPI:
     """A real dashboard app with one proxy origin and one allowed login."""
-    from sova.dashboard.app import create_app
-
     monkeypatch.setenv("SOVA_DASHBOARD_PROXY_ORIGINS", f'["{_PROXY_ORIGIN}"]')
     monkeypatch.setenv("SOVA_DASHBOARD_PROXY_ALLOWED_LOGINS", f'["{_LOGIN}"]')
     monkeypatch.setattr("sova.runs.pool._default_project_dir", None)
@@ -265,8 +260,6 @@ class TestProxyIdentityAccess:
         assert response.json()["detail"] == "Proxied request without an allowed Tailscale login"
 
     def test_websocket_with_loopback_host_and_proxy_headers_is_refused(self, proxied_app: FastAPI) -> None:
-        from starlette.websockets import WebSocketDisconnect
-
         client = TestClient(proxied_app, base_url="http://127.0.0.1:8111")
         headers = {"origin": "http://127.0.0.1:8111", "x-forwarded-for": "100.64.0.9"}
         with (
@@ -300,10 +293,6 @@ class TestProxyWithoutAllowedLogins:
     def test_every_proxied_request_is_refused_and_startup_warns(
         self, tmp_path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from structlog.testing import capture_logs
-
-        from sova.dashboard.app import create_app
-
         monkeypatch.setenv("SOVA_DASHBOARD_PROXY_ORIGINS", f'["{_PROXY_ORIGIN}"]')
         monkeypatch.setattr("sova.runs.pool._default_project_dir", None)
         with capture_logs() as logs:
@@ -378,8 +367,6 @@ class TestSignedCsrfToken:
 @pytest.fixture
 def lan_app(tmp_path, monkeypatch: pytest.MonkeyPatch) -> FastAPI:
     """A real dashboard app bound to a LAN address with a CSRF secret configured."""
-    from sova.dashboard.app import create_app
-
     monkeypatch.setenv("SOVA_DASHBOARD_CSRF_SECRET", _SECRET)
     monkeypatch.setattr("sova.runs.pool._default_project_dir", None)
     return create_app(project_dir=tmp_path, host=_LAN_HOST, port=8111)
@@ -407,9 +394,6 @@ class TestNonLoopbackBind:
     @pytest.mark.usefixtures("reset_db_rows")
     def test_a_fail_closed_healthz_names_no_project(self, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
         """The probe needs no token on a fail-closed bind, so it reports one aggregate db result."""
-        import sova.config.registry as reg_mod
-        from sova.dashboard.app import create_app
-
         monkeypatch.setattr(reg_mod, "_REGISTRY_FILE", tmp_path / "registry" / "projects.json")
         monkeypatch.setattr(reg_mod, "_REGISTRY_DIR", tmp_path / "registry")
         project = tmp_path / "proj"
@@ -430,9 +414,6 @@ class TestNonLoopbackBind:
 
     @pytest.mark.usefixtures("reset_db_rows")
     def test_hub_project_list_needs_the_signed_cookie(self, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
-        import sova.config.registry as reg_mod
-        from sova.dashboard.app import create_app
-
         monkeypatch.setattr(reg_mod, "_REGISTRY_FILE", tmp_path / "registry" / "projects.json")
         monkeypatch.setattr(reg_mod, "_REGISTRY_DIR", tmp_path / "registry")
         monkeypatch.setenv("SOVA_DASHBOARD_CSRF_SECRET", _SECRET)
@@ -476,8 +457,6 @@ class TestFailClosedExemptions:
         ],
     )
     def test_exempt_paths(self, path: str, exempt: bool) -> None:
-        from sova.dashboard.security import is_fail_closed_exempt
-
         assert is_fail_closed_exempt(path) is exempt
 
 
@@ -494,10 +473,6 @@ class TestStartupLogs:
     def test_fail_closed_event_names_the_fix(
         self, tmp_path, monkeypatch: pytest.MonkeyPatch, host: str, secret: str, events: list[str]
     ) -> None:
-        from structlog.testing import capture_logs
-
-        from sova.dashboard.app import create_app
-
         monkeypatch.setenv("SOVA_DASHBOARD_CSRF_SECRET", secret)
         with capture_logs() as logs:
             create_app(project_dir=tmp_path, host=host, port=8111)
@@ -505,10 +480,6 @@ class TestStartupLogs:
         assert [e["event"] for e in logs if e["event"] in names] == events
 
     def test_logins_without_origins_are_reported(self, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
-        from structlog.testing import capture_logs
-
-        from sova.dashboard.app import create_app
-
         monkeypatch.setenv("SOVA_DASHBOARD_PROXY_ALLOWED_LOGINS", '["owner@github"]')
         with capture_logs() as logs:
             create_app(project_dir=tmp_path)

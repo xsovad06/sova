@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import os
+import stat
+import time
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
-from sova.utils.files import read_text_or_none
+from sova.utils import files
+from sova.utils.files import read_text_or_none, remove_stale_temp_files, write_text_atomic
 
 
 class TestReadTextOrNone:
@@ -20,9 +23,6 @@ class TestReadTextOrNone:
 
 class TestWriteTextAtomic:
     def test_the_descriptor_is_closed_and_the_temp_file_removed_when_fdopen_fails(self, tmp_path: Path) -> None:
-        from sova.utils import files
-        from sova.utils.files import write_text_atomic
-
         opened: list[int] = []
         closed: list[int] = []
         real_open, real_close = os.open, os.close
@@ -48,9 +48,6 @@ class TestWriteTextAtomic:
         assert list(tmp_path.iterdir()) == []
 
     def test_the_content_is_synced_before_the_rename(self, tmp_path: Path) -> None:
-        from sova.utils import files
-        from sova.utils.files import write_text_atomic
-
         order: list[str] = []
         real_fsync, real_replace = os.fsync, os.replace
 
@@ -69,11 +66,6 @@ class TestWriteTextAtomic:
 
     def test_a_new_file_follows_the_umask_like_write_text(self, tmp_path: Path) -> None:
         """mkstemp's fixed 0600 would hide a new handoff from another local reader of agent-control/."""
-        import os
-        import stat
-
-        from sova.utils.files import write_text_atomic
-
         old_umask = os.umask(0o022)
         try:
             write_text_atomic(tmp_path / "open.json", "x")
@@ -88,11 +80,6 @@ class TestWriteTextAtomic:
 
 class TestRemoveStaleTempFiles:
     def test_removes_old_temp_files_and_keeps_fresh_ones(self, tmp_path: Path) -> None:
-        import os
-        import time
-
-        from sova.utils.files import remove_stale_temp_files
-
         stale = tmp_path / ".handoff-1.json.aaaa.tmp"
         fresh = tmp_path / ".handoff-2.json.bbbb.tmp"
         stale.write_text("x", encoding="utf-8")
@@ -106,6 +93,4 @@ class TestRemoveStaleTempFiles:
         assert fresh.exists()
 
     def test_a_missing_directory_removes_nothing(self, tmp_path: Path) -> None:
-        from sova.utils.files import remove_stale_temp_files
-
         assert remove_stale_temp_files(tmp_path / "absent", ".handoff*.tmp") == 0

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -10,8 +11,18 @@ import pytest
 from structlog.testing import capture_logs
 
 from sova.adapters.base import Task, TaskState
-from sova.config.models import DEFAULT_COMMIT_SCOPES, ProjectConfig, TaskSourceConfig
+from sova.adapters.ldap_client import Person
+from sova.config.models import (
+    DEFAULT_COMMIT_SCOPES,
+    DEFAULT_COMMIT_TYPES,
+    CommitConfig,
+    LdapConfig,
+    ProjectConfig,
+    TaskSourceConfig,
+)
 from sova.core.context import ExecutionContext
+from sova.core.steps._pr_body import TITLE_MARKER, classify_sections
+from sova.core.steps.create_pr import CreatePRStep, _build_pr_title, _infer_scope
 from sova.llm.models import LLMResult
 
 _SOVA_GUARD = (Path(__file__).resolve().parents[1] / "invariants" / "silent-revert-guard.sh").read_text(
@@ -55,8 +66,6 @@ class TestCreatePRStepLLMFailureFallback:
         self, mock_create_pr, mock_run, mock_invoke, _find, tmp_path: Path
     ) -> None:
         """When LLM fails, should use structured fallback body."""
-        from sova.core.steps.create_pr import CreatePRStep
-
         mock_run.side_effect = [
             MagicMock(success=True, stdout="sova/core/x.py\n"),  # git diff --name-only (scope inference)
             MagicMock(success=True, stdout="abc123 feat: add widget\n"),
@@ -96,9 +105,6 @@ class TestCreatePRStepGitCommandFailures:
         self, mock_create_pr, mock_run, mock_invoke, _find, tmp_path: Path
     ) -> None:
         """When git diff --stat fails, should show (unavailable) in prompt."""
-        from sova.core.steps.create_pr import CreatePRStep
-        from sova.llm.models import LLMResult
-
         mock_run.side_effect = [
             MagicMock(success=True, stdout="sova/core/x.py\n"),  # git diff --name-only (scope inference)
             MagicMock(success=True, stdout="abc123 feat\n"),
@@ -128,9 +134,6 @@ class TestCreatePRStepSideEffectFailures:
         self, mock_create_pr, mock_run, mock_invoke, _find, tmp_path: Path
     ) -> None:
         """When PR assignment fails, should log but not fail the step."""
-        from sova.core.steps.create_pr import CreatePRStep
-        from sova.llm.models import LLMResult
-
         mock_run.side_effect = [
             MagicMock(success=True, stdout="sova/core/x.py\n"),  # git diff --name-only (scope inference)
             MagicMock(success=True, stdout="abc123 feat\n"),
@@ -160,9 +163,6 @@ class TestCreatePRStepSideEffectFailures:
         self, mock_create_pr, mock_run, mock_invoke, _find, tmp_path: Path
     ) -> None:
         """When tracker state transition fails, should log but not fail the step."""
-        from sova.core.steps.create_pr import CreatePRStep
-        from sova.llm.models import LLMResult
-
         mock_run.side_effect = [
             MagicMock(success=True, stdout="sova/core/x.py\n"),  # git diff --name-only (scope inference)
             MagicMock(success=True, stdout="abc123 feat\n"),
@@ -189,8 +189,6 @@ class TestCreatePRStepCanSkip:
 
     async def test_can_skip_when_pr_number_exists(self, tmp_path: Path) -> None:
         """Should skip when PR number is already set."""
-        from sova.core.steps.create_pr import CreatePRStep
-
         ctx = _make_ctx(tmp_path, pr_number=123)
         step = CreatePRStep()
         assert await step.can_skip(ctx)
@@ -207,9 +205,6 @@ class TestCreatePRStepJiraBodyCleaning:
         self, mock_create_pr, mock_run, mock_invoke, _find, tmp_path: Path
     ) -> None:
         """JIRA PRs should strip 'Closes #N' from LLM output and add JIRA link instead."""
-        from sova.core.steps.create_pr import CreatePRStep
-        from sova.llm.models import LLMResult
-
         mock_run.side_effect = [
             MagicMock(success=True, stdout="abc123 feat\n"),
             MagicMock(success=True, stdout=" src/app.py | 1 +\n"),
@@ -250,8 +245,6 @@ class TestCreatePRStepAdoptedPRTrackerUpdate:
     @patch("sova.core.steps.create_pr.git_ops.find_pr_for_issue", new_callable=AsyncMock)
     async def test_adopted_pr_tracker_failure_is_non_fatal(self, mock_find, tmp_path: Path) -> None:
         """When adopting existing PR, tracker update failure should be non-fatal."""
-        from sova.core.steps.create_pr import CreatePRStep
-
         mock_find.return_value = MagicMock(number=55, url="https://github.com/x/y/pull/55")
 
         adapter = _mock_adapter()
@@ -271,8 +264,6 @@ class TestCreatePRStepJiraTitleBuilding:
 
     def test_jira_title_with_conventional_prefix(self) -> None:
         """JIRA PR titles should prepend [KEY-N] and preserve existing type."""
-        from sova.core.steps.create_pr import _build_pr_title
-
         ts = TaskSourceConfig(
             type="jira",
             jira_project_key="PROJ",
@@ -363,10 +354,6 @@ class TestCreatePRStepTitleCandidate:
         """commit.pr_title_format == "freeform" must not force a type(scope)
         prefix onto the title, and must not request or validate an LLM
         candidate against commit.types/.scopes."""
-        from sova.config.models import CommitConfig
-        from sova.core.steps._pr_body import TITLE_MARKER
-        from sova.core.steps.create_pr import CreatePRStep
-
         mock_run.side_effect = [
             MagicMock(success=True, stdout="sova/core/x.py\n"),  # scope inference (unused for freeform)
             MagicMock(success=True, stdout="abc123 feat: add widget\n"),
@@ -395,22 +382,16 @@ class TestInferScope:
     """Test scope inference from changed paths for GitHub PR titles."""
 
     def test_dominant_scope_wins(self) -> None:
-        from sova.core.steps.create_pr import _infer_scope
-
         files = ["sova/core/a.py", "sova/core/b.py", "sova/cli/c.py"]
         assert _infer_scope(files, DEFAULT_COMMIT_SCOPES) == "core"
 
     def test_top_level_sova_file_falls_back_to_core(self) -> None:
-        from sova.core.steps.create_pr import _infer_scope
-
         # sova/__init__.py has only 2 parts: no scope segment
         assert _infer_scope(["sova/__init__.py"], DEFAULT_COMMIT_SCOPES) == "core"
 
     def test_configured_scopes_override_sovas_own_list(self) -> None:
         """A project's own commit.scopes, not SOVA's own DEFAULT_COMMIT_SCOPES,
         decides which top-level sova/<dir> paths carry a real scope."""
-        from sova.core.steps.create_pr import _infer_scope
-
         assert _infer_scope(["sova/widgets/app.py"], scopes=["widgets"]) == "widgets"
         # "dashboard" is a real SOVA scope but not in this project's list, so
         # the mixed/unmatched fallback must be a scope the project actually
@@ -420,8 +401,6 @@ class TestInferScope:
 
     def test_empty_configured_scopes_infers_no_scope(self) -> None:
         """An empty commit.scopes (a project with no scope convention) never emits a scope."""
-        from sova.core.steps.create_pr import _infer_scope
-
         assert _infer_scope(["sova/dashboard/app.py"], scopes=[]) == ""
 
 
@@ -429,15 +408,11 @@ class TestGithubTitleScope:
     """Test GitHub PR title building uses an inferred scope, not the issue number."""
 
     def test_github_title_no_issue_number_in_title(self) -> None:
-        from sova.core.steps.create_pr import _build_pr_title
-
         title = _build_pr_title("Fix the thing", "99", changed_files=["sova/cli/app.py"], scopes=DEFAULT_COMMIT_SCOPES)
         assert "#99" not in title
         assert title == "feat(cli): fix the thing"
 
     def test_github_title_defaults_to_core_without_files(self) -> None:
-        from sova.core.steps.create_pr import _build_pr_title
-
         title = _build_pr_title("Do a thing", "42", scopes=DEFAULT_COMMIT_SCOPES)
         assert title == "feat(core): do a thing"
 
@@ -448,8 +423,6 @@ class TestResolveChangedFiles:
     @patch("sova.core.steps.create_pr.run", new_callable=AsyncMock)
     async def test_jira_skips_the_git_call(self, mock_run, tmp_path: Path) -> None:
         """JIRA titles don't infer a scope, so no git diff should be run."""
-        from sova.core.steps.create_pr import CreatePRStep
-
         ts = TaskSourceConfig(type="jira", jira_project_key="PROJ", jira_base_url="https://jira.example.com")
         ctx = _make_ctx(tmp_path, config=ProjectConfig(task_source=ts))
         result = await CreatePRStep._resolve_changed_files(ctx)
@@ -459,8 +432,6 @@ class TestResolveChangedFiles:
 
     @patch("sova.core.steps.create_pr.run", new_callable=AsyncMock)
     async def test_github_returns_changed_paths(self, mock_run, tmp_path: Path) -> None:
-        from sova.core.steps.create_pr import CreatePRStep
-
         mock_run.return_value = MagicMock(success=True, stdout="sova/cli/a.py\nsova/db/b.py\n")
         ctx = _make_ctx(tmp_path, config=ProjectConfig(task_source=TaskSourceConfig(type="github")))
         result = await CreatePRStep._resolve_changed_files(ctx)
@@ -470,8 +441,6 @@ class TestResolveChangedFiles:
     @patch("sova.core.steps.create_pr.run", new_callable=AsyncMock)
     async def test_git_failure_returns_none_not_an_empty_diff(self, mock_run, tmp_path: Path) -> None:
         """A failed git diff is unknown, not "the branch changed nothing": the caller still falls back to core."""
-        from sova.core.steps.create_pr import CreatePRStep
-
         mock_run.return_value = MagicMock(success=False, returncode=128, stdout="", stderr="fatal: bad revision")
         ctx = _make_ctx(tmp_path, config=ProjectConfig(task_source=TaskSourceConfig(type="github")))
         result = await CreatePRStep._resolve_changed_files(ctx)
@@ -482,8 +451,6 @@ class TestResolveChangedFiles:
     async def test_missing_git_binary_returns_none(self, mock_run, tmp_path: Path) -> None:
         """A missing `git` binary raises FileNotFoundError from the subprocess call, not a
         failed ShellResult; this must also report the diff as unknown rather than aborting PR creation."""
-        from sova.core.steps.create_pr import CreatePRStep
-
         mock_run.side_effect = FileNotFoundError("git")
         ctx = _make_ctx(tmp_path, config=ProjectConfig(task_source=TaskSourceConfig(type="github")))
         result = await CreatePRStep._resolve_changed_files(ctx)
@@ -501,10 +468,6 @@ class TestValidScopesNoDrift:
         one and not the other either rejects a commit SOVA generated or
         generates one the pre-push hook rejects.
         """
-        import re
-
-        from sova.config.models import DEFAULT_COMMIT_TYPES
-
         root = Path(__file__).resolve().parent.parent
         shell = (root / "invariants" / "commit-format.sh").read_text(encoding="utf-8")
         match = re.search(r'VALID_TYPES="([^"]+)"', shell)
@@ -517,8 +480,6 @@ class TestValidScopesNoDrift:
         )
 
     def test_valid_scopes_match_invariant(self) -> None:
-        import re
-
         root = Path(__file__).resolve().parent.parent
         shell = (root / "invariants" / "commit-format.sh").read_text(encoding="utf-8")
         match = re.search(r'VALID_SCOPES="([^"]+)"', shell)
@@ -538,8 +499,6 @@ class TestCreatePRStepSectionMarker:
 
     @staticmethod
     async def _body(tmp_path: Path, llm: object, issue_body: str = "") -> str:
-        from sova.core.steps.create_pr import CreatePRStep
-
         ctx = _make_ctx(tmp_path, task=Task(id="42", title="Fix the bug", body=issue_body), issue_number="42")
         git = MagicMock(success=True, stdout="x")
         with (
@@ -550,8 +509,6 @@ class TestCreatePRStepSectionMarker:
         return body
 
     async def test_the_fallback_summary_is_refreshable(self, tmp_path: Path) -> None:
-        from sova.core.steps._pr_body import classify_sections
-
         body = await self._body(tmp_path, RuntimeError("provider down"), issue_body=f"Quoted: {self._FORGED}")
 
         assert classify_sections(body) == (("Summary",), ())
@@ -563,8 +520,6 @@ class TestCreatePRStepJiraFallbackBody:
 
     def test_jira_fallback_body_includes_jira_link(self, tmp_path: Path) -> None:
         """JIRA fallback body should include JIRA link instead of Closes."""
-        from sova.core.steps.create_pr import CreatePRStep
-
         ctx = _make_ctx(
             tmp_path,
             task=Task(id="48928", title="Fix parity", body=""),
@@ -588,8 +543,6 @@ class TestCreatePRStepLdapReviewerSuggestion:
     """Test LDAP-based reviewer suggestion after PR creation."""
 
     async def test_disabled_by_default_skips_lookup(self, tmp_path: Path) -> None:
-        from sova.core.steps.create_pr import CreatePRStep
-
         adapter = _mock_adapter()
         ctx = _make_ctx(tmp_path, adapter=adapter, pr_number=None)
 
@@ -598,9 +551,6 @@ class TestCreatePRStepLdapReviewerSuggestion:
         adapter.add_reviewer.assert_not_called()
 
     async def test_no_github_user_configured_skips_lookup(self, tmp_path: Path) -> None:
-        from sova.config.models import LdapConfig
-        from sova.core.steps.create_pr import CreatePRStep
-
         adapter = _mock_adapter()
         ctx = _make_ctx(tmp_path, adapter=adapter, pr_number=None)
         ctx.config = ProjectConfig(
@@ -616,9 +566,6 @@ class TestCreatePRStepLdapReviewerSuggestion:
         adapter.add_reviewer.assert_not_called()
 
     async def test_vpn_unavailable_skips_lookup(self, tmp_path: Path) -> None:
-        from sova.config.models import LdapConfig
-        from sova.core.steps.create_pr import CreatePRStep
-
         adapter = _mock_adapter()
         ctx = _make_ctx(tmp_path, adapter=adapter, pr_number=None)
         ctx.config = ProjectConfig(
@@ -635,10 +582,6 @@ class TestCreatePRStepLdapReviewerSuggestion:
         adapter.add_reviewer.assert_not_called()
 
     async def test_adds_up_to_two_teammates_excluding_author(self, tmp_path: Path) -> None:
-        from sova.adapters.ldap_client import Person
-        from sova.config.models import LdapConfig
-        from sova.core.steps.create_pr import CreatePRStep
-
         adapter = _mock_adapter()
         ctx = _make_ctx(tmp_path, adapter=adapter, pr_number=None, issue_number="42")
         ctx.config = ProjectConfig(
@@ -667,10 +610,6 @@ class TestCreatePRStepLdapReviewerSuggestion:
         ]
 
     async def test_add_reviewer_failure_is_non_fatal(self, tmp_path: Path) -> None:
-        from sova.adapters.ldap_client import Person
-        from sova.config.models import LdapConfig
-        from sova.core.steps.create_pr import CreatePRStep
-
         adapter = _mock_adapter()
         adapter.add_reviewer.side_effect = RuntimeError("API error")
         ctx = _make_ctx(tmp_path, adapter=adapter, pr_number=None, issue_number="42")
@@ -696,9 +635,6 @@ class TestCreatePRStepLdapReviewerSuggestion:
 
     async def test_unmapped_identity_miss_is_logged_distinguishably(self, tmp_path: Path) -> None:
         """An unmapped github_user assumed as the LDAP uid logs a distinguishable reason on miss."""
-        from sova.config.models import LdapConfig
-        from sova.core.steps.create_pr import CreatePRStep
-
         adapter = _mock_adapter()
         ctx = _make_ctx(tmp_path, adapter=adapter, pr_number=None)
         ctx.config = ProjectConfig(
@@ -734,8 +670,6 @@ class TestCoveringTitle:
 
     @pytest.mark.parametrize("failure", [OSError("boom"), TimeoutError()])
     async def test_a_numstat_that_raises_leaves_the_title_alone(self, tmp_path: Path, failure: Exception) -> None:
-        from sova.core.steps.create_pr import CreatePRStep
-
         ctx = self._guarded_ctx(tmp_path)
         with patch("sova.core.steps.create_pr.run", AsyncMock(side_effect=failure)):
             title = await CreatePRStep._covering_title(ctx, "refactor(cli): trim models", enabled=True)

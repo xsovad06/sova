@@ -26,6 +26,7 @@ from sova.git.untracked_collisions import (
     stage_all_except,
 )
 from sova.git.worktree import preserve_partial_work
+from sova.runs.context import _locate_issue_worktree, _resolve_issue_worktree
 from sova.utils.shell import subprocess_error
 from tests.conftest import InvariantRepo
 
@@ -159,11 +160,6 @@ class TestLeakedRuntimeFile:
 class TestDashboardBranchFreeing:
     async def test_ignored_database_the_default_branch_tracks_is_never_overwritten(self, repo: InvariantRepo) -> None:
         """`sova install` ignores the database, so `git status` looks clean and git would overwrite it silently."""
-        from types import SimpleNamespace
-        from unittest.mock import AsyncMock, patch
-
-        from sova.runs.context import _resolve_issue_worktree
-
         work = repo.dir
         repo.write("base.txt", "base\n")
         repo.land_on_main("chore(docs): base")
@@ -338,11 +334,6 @@ class TestIgnoredRuntimePaths:
             await runtime_stash_pathspecs(STASH_EXCLUDED_PATHS, work)
 
     async def test_dashboard_branch_freeing_restores_operator_work(self, repo: InvariantRepo) -> None:
-        from types import SimpleNamespace
-        from unittest.mock import AsyncMock, patch
-
-        from sova.runs.context import _locate_issue_worktree
-
         work = repo.dir
         repo.write("base.txt", "base\n")
         repo.land_on_main("chore(docs): base")

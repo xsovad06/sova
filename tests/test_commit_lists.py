@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import subprocess
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from sqlalchemy import create_engine
+from typer.testing import CliRunner
 
+from sova.cli.app import app
 from sova.config import commit_lists
 from sova.config.commit_lists import (
     FALLBACK_TYPES,
@@ -27,8 +31,13 @@ from sova.config.loader import (
     persist_commit_lists,
     unset_commit_kinds,
 )
-from sova.config.models import DEFAULT_COMMIT_SCOPES, DEFAULT_COMMIT_TYPES
+from sova.config.models import DEFAULT_COMMIT_SCOPES, DEFAULT_COMMIT_TYPES, CommitConfig, ProjectConfig
+from sova.core.context import ExecutionContext
+from sova.core.steps import commit as commit_mod
+from sova.core.steps._pr_body import build_prompt
+from sova.core.steps.commit_convention import describe_line_form, describe_scope_choice
 from sova.db.models import Base, ProjectSetting
+from sova.utils import diagnostics as mod
 
 
 def _git(path: Path, *args: str) -> None:
@@ -182,8 +191,6 @@ class TestDoctorFindings:
 
 
 def json_list(values: tuple[str, ...]) -> str:
-    import json
-
     return json.dumps(list(values))
 
 
@@ -210,10 +217,6 @@ class TestResolutionCache:
 
 class TestCommandsUpdateWiring:
     def _invoke(self, repo: Path) -> object:
-        from typer.testing import CliRunner
-
-        from sova.cli.app import app
-
         done = MagicMock(updated=0, skipped=0, conflicts=[])
         with (
             patch("sova.cli.commands.commands.update_commands", return_value=done) as sync,
@@ -246,10 +249,6 @@ class TestCommandsUpdateWiring:
 class TestDoctorWiring:
     @pytest.mark.usefixtures("stub_agent_clis")
     def test_run_all_checks_includes_the_commit_convention_rows(self, tmp_path: Path) -> None:
-        import asyncio
-
-        from sova.utils import diagnostics as mod
-
         row = mod.DiagnosticCheck("commit.scopes", False, "x", False)
         with (
             patch.object(mod, "_check_gh_cli", new_callable=AsyncMock, return_value=[]),
@@ -261,12 +260,6 @@ class TestDoctorWiring:
 
 class TestEmptyScopePrompts:
     def test_commit_subject_prompt_offers_a_free_choice_of_scope(self, tmp_path: Path) -> None:
-        import asyncio
-
-        from sova.config.models import CommitConfig, ProjectConfig
-        from sova.core.context import ExecutionContext
-        from sova.core.steps import commit as commit_mod
-
         ctx = ExecutionContext(
             project_dir=tmp_path,
             config=ProjectConfig(commit=CommitConfig(types=["feat", "fix"], scopes=[])),
@@ -290,10 +283,6 @@ class TestEmptyScopePrompts:
         assert "scope must be a short lowercase name" in prompt
 
     def test_pr_title_prompt_offers_a_free_choice_of_scope(self, tmp_path: Path) -> None:
-        from sova.config.models import CommitConfig, ProjectConfig
-        from sova.core.context import ExecutionContext
-        from sova.core.steps._pr_body import build_prompt
-
         ctx = ExecutionContext(
             project_dir=tmp_path,
             config=ProjectConfig(commit=CommitConfig(types=["feat", "fix"], scopes=[])),
@@ -309,8 +298,6 @@ class TestEmptyScopePrompts:
         assert "scope is a short lowercase name" in prompt
 
     def test_configured_scopes_keep_the_strict_form(self) -> None:
-        from sova.core.steps.commit_convention import describe_line_form, describe_scope_choice
-
         assert "only when type is" in describe_line_form(["api"])
         assert describe_scope_choice(["api", "web"]) == "one of: api, web"
 

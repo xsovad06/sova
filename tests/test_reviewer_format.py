@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from sova.adapters.base import AdapterError
 from sova.roles.reviewer import (
+    ReviewerRole,
     ReviewFinding,
     ReviewResult,
     _format_review_body,
@@ -52,9 +54,6 @@ class TestPostReviewReturnsBool:
         _post_review must never raise, or _write_handoff never runs and the null
         handoff is misread as a "revise" verdict (see architecture.md, PR #502).
         """
-        from sova.adapters.base import AdapterError
-        from sova.roles.reviewer import ReviewerRole
-
         role = ReviewerRole()
         mock_ctx = MagicMock()
         mock_ctx.adapter.post_pr_review = AsyncMock(side_effect=AdapterError("rate limited"))
@@ -70,10 +69,6 @@ class TestPostReviewReturnsBool:
     @pytest.mark.asyncio
     async def test_inline_failure_retries_body_only_and_succeeds(self) -> None:
         """When inline post_pr_review fails, the retry without inline comments succeeds."""
-        from unittest.mock import patch
-
-        from sova.roles.reviewer import ReviewerRole
-
         role = ReviewerRole()
         mock_ctx = MagicMock()
         mock_ctx.config.review.revise_severity = 3
@@ -96,10 +91,6 @@ class TestPostReviewReturnsBool:
     @pytest.mark.asyncio
     async def test_inline_and_body_only_both_fail_falls_back_to_comment(self) -> None:
         """When both post_pr_review attempts fail, the comment fallback is used."""
-        from unittest.mock import patch
-
-        from sova.roles.reviewer import ReviewerRole
-
         role = ReviewerRole()
         mock_ctx = MagicMock()
         mock_ctx.config.review.revise_severity = 3

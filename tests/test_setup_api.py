@@ -7,16 +7,24 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
+import sova.config.registry as reg_mod
+from sova.adapters.base import Milestone
+from sova.adapters.starter_milestones import create_starter_milestones
+from sova.commands.distribution import UpdateResult
+from sova.commands.manifest import ManifestEntry, create_manifest, file_hash, read_manifest, write_manifest
 from sova.dashboard.app import create_app
+from sova.dashboard.routers.setup import _is_safe_sync_filename
+from sova.dashboard.services.setup_service import TomlConfig, _read_existing_toml, _validate_jira_base_url
 from sova.db.models import ProjectSetting
 from sova.db.session import get_session
+from sova.git.artifact_refresh import WorktreeRefresh
 from sova.settings import model_profile
 from tests.conftest import csrf_request_headers as _csrf_request_headers
 
@@ -53,10 +61,6 @@ class TestSetupAPI:
     async def test_configure_invalidates_config_cache_only_after_a_write(
         self, client: AsyncClient, tmp_path, monkeypatch
     ) -> None:
-        from unittest.mock import patch
-
-        import sova.config.registry as reg_mod
-
         monkeypatch.setattr(reg_mod, "_REGISTRY_FILE", tmp_path / "reg" / "projects.json")
         monkeypatch.setattr(reg_mod, "_REGISTRY_DIR", tmp_path / "reg")
         project = tmp_path / "proj"
@@ -77,10 +81,6 @@ class TestSetupAPI:
         invalidate.assert_not_called()
 
     async def test_sync_commands_success(self, client: AsyncClient, tmp_path, monkeypatch) -> None:
-        from unittest.mock import patch
-
-        from sova.commands.distribution import UpdateResult
-
         monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
         fake_result = UpdateResult(updated=3, skipped=1, conflicts=["foo.md"])
         with patch("sova.dashboard.routers.setup.asyncio.to_thread", return_value=fake_result):
@@ -96,11 +96,6 @@ class TestSetupAPI:
         self, client: AsyncClient, tmp_path, monkeypatch
     ) -> None:
         """The sync writes the primary checkout only; idle worktrees are refreshed after it (#1516)."""
-        from unittest.mock import AsyncMock
-
-        from sova.commands.distribution import UpdateResult
-        from sova.git.artifact_refresh import WorktreeRefresh
-
         monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
         monkeypatch.setattr("sova.commands.distribution.update_commands", lambda *a, **kw: UpdateResult(updated=1))
         refresh = AsyncMock(return_value=WorktreeRefresh(refreshed=["feat/a"], busy=["feat/b"], committed_copy=["a"]))
@@ -120,8 +115,6 @@ class TestSetupAPI:
         refresh.assert_awaited_once_with(tmp_path)
 
     async def test_guideline_only_sync_leaves_worktrees_alone(self, client: AsyncClient, tmp_path, monkeypatch) -> None:
-        from unittest.mock import AsyncMock
-
         monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
         refresh = AsyncMock()
         monkeypatch.setattr("sova.git.artifact_refresh.refresh_worktree_artifacts", refresh)
@@ -165,9 +158,6 @@ class TestSetupAPI:
         self, client: AsyncClient, tmp_path, monkeypatch
     ) -> None:
         """A present body that omits guideline_filenames must not sync guidelines, even if installed."""
-        from sova.commands.distribution import UpdateResult
-        from sova.commands.manifest import create_manifest
-
         rules_dir = tmp_path / ".claude" / "rules"
         rules_dir.mkdir(parents=True)
         create_manifest(rules_dir, {})
@@ -310,8 +300,6 @@ class TestSyncFilenameValidation:
         ],
     )
     def test_is_safe_sync_filename(self, filename: str, expected: bool) -> None:
-        from sova.dashboard.routers.setup import _is_safe_sync_filename
-
         assert _is_safe_sync_filename(filename) is expected
 
 
@@ -319,8 +307,6 @@ class TestTomlConfigGeneration:
     """Tests for TomlConfig dataclass defaults."""
 
     def test_default_toml_config(self) -> None:
-        from sova.dashboard.services.setup_service import TomlConfig
-
         cfg = TomlConfig()
         assert cfg.base_branch == "main"
         assert cfg.task_source == "github"
@@ -329,8 +315,6 @@ class TestTomlConfigGeneration:
         assert cfg.ai_coauthor is True
 
     def test_toml_config_jira_defaults(self) -> None:
-        from sova.dashboard.services.setup_service import TomlConfig
-
         cfg = TomlConfig()
         assert cfg.jira_base_url == ""
         assert cfg.jira_email == ""
@@ -342,8 +326,6 @@ class TestTomlConfigGeneration:
 
 class TestJiraSetupAPI:
     async def test_jira_test_connection_success(self, client) -> None:
-        from unittest.mock import AsyncMock, MagicMock, patch
-
         with patch("sova.dashboard.services.setup_service._jira_api_get", new_callable=AsyncMock) as mock_get:
             mock_get.return_value = MagicMock(
                 status_code=200, json=lambda: {"displayName": "Test User", "emailAddress": "e@x.com"}
@@ -358,8 +340,6 @@ class TestJiraSetupAPI:
         assert data["display_name"] == "Test User"
 
     async def test_jira_projects_success(self, client) -> None:
-        from unittest.mock import AsyncMock, MagicMock, patch
-
         with patch("sova.dashboard.services.setup_service._jira_api_get", new_callable=AsyncMock) as mock_get:
             mock_get.return_value = MagicMock(
                 status_code=200, json=lambda: [{"key": "PROJ", "name": "My Project", "lead": {"displayName": "Lead"}}]
@@ -375,8 +355,6 @@ class TestJiraSetupAPI:
         assert data["projects"][0]["key"] == "PROJ"
 
     async def test_jira_statuses_success(self, client) -> None:
-        from unittest.mock import AsyncMock, MagicMock, patch
-
         with patch("sova.dashboard.services.setup_service._jira_api_get", new_callable=AsyncMock) as mock_get:
             mock_get.return_value = MagicMock(
                 status_code=200,
@@ -422,16 +400,10 @@ class TestJiraSSRFPrevention:
         ],
     )
     def test_rejects_unsafe_url(self, url: str, match: str) -> None:
-        from sova.dashboard.services.setup_service import _validate_jira_base_url
-
         with pytest.raises(ValueError, match=match):
             _validate_jira_base_url(url)
 
     def test_accepts_valid_atlassian_url(self) -> None:
-        from unittest.mock import patch
-
-        from sova.dashboard.services.setup_service import _validate_jira_base_url
-
         # Mock DNS resolution to return a public IP
         with patch(
             "socket.getaddrinfo",
@@ -450,11 +422,6 @@ class TestJiraSSRFPrevention:
 
 class TestCreateStarterMilestones:
     async def test_creates_milestones_skips_existing(self, tmp_path: Path) -> None:
-        from unittest.mock import AsyncMock, patch
-
-        from sova.adapters.base import Milestone
-        from sova.adapters.starter_milestones import create_starter_milestones
-
         mock_adapter = AsyncMock()
         mock_adapter.list_milestones.return_value = [
             Milestone(title="Phase 1: Now", state="open"),
@@ -476,10 +443,6 @@ class TestCreateStarterMilestones:
             assert call.kwargs["description"]  # non-empty
 
     async def test_returns_error_when_no_config(self, tmp_path: Path) -> None:
-        from unittest.mock import patch
-
-        from sova.adapters.starter_milestones import create_starter_milestones
-
         with patch(
             "sova.adapters.starter_milestones.load_config",
             side_effect=FileNotFoundError("sova.toml not found"),
@@ -490,10 +453,6 @@ class TestCreateStarterMilestones:
         assert "config" in result["detail"].lower()
 
     async def test_permission_error_captured(self, tmp_path: Path) -> None:
-        from unittest.mock import AsyncMock, patch
-
-        from sova.adapters.starter_milestones import create_starter_milestones
-
         mock_adapter = AsyncMock()
         mock_adapter.list_milestones.return_value = []
         mock_adapter.create_milestone.side_effect = PermissionError("Insufficient permissions")
@@ -516,21 +475,15 @@ class TestCreateStarterMilestones:
 
 class TestReadExistingToml:
     def test_returns_empty_when_no_file(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.setup_service import _read_existing_toml
-
         assert _read_existing_toml(tmp_path) == {}
 
     def test_reads_flat_and_nested_keys(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.setup_service import _read_existing_toml
-
         (tmp_path / "sova.toml").write_text('github_repo = "owner/repo"\n\n[task_source]\ntype = "github"\n')
         result = _read_existing_toml(tmp_path)
         assert result["github_repo"] == "owner/repo"
         assert result["task_source.type"] == "github"
 
     def test_returns_empty_on_invalid_toml(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.setup_service import _read_existing_toml
-
         (tmp_path / "sova.toml").write_text("invalid toml {{{{")
         assert _read_existing_toml(tmp_path) == {}
 
@@ -542,10 +495,6 @@ class TestReadExistingToml:
 
 class TestCreateStarterMilestonesAdapterError:
     async def test_returns_error_when_adapter_fails(self, tmp_path: Path) -> None:
-        from unittest.mock import patch
-
-        from sova.adapters.starter_milestones import create_starter_milestones
-
         with (
             patch("sova.adapters.starter_milestones.load_config"),
             patch("sova.adapters.create_adapter", side_effect=ValueError("missing repo")),
@@ -555,10 +504,6 @@ class TestCreateStarterMilestonesAdapterError:
         assert result["status"] == "error"
 
     async def test_returns_error_when_list_milestones_fails(self, tmp_path: Path) -> None:
-        from unittest.mock import AsyncMock, patch
-
-        from sova.adapters.starter_milestones import create_starter_milestones
-
         mock_adapter = AsyncMock()
         mock_adapter.list_milestones.side_effect = RuntimeError("network error")
 
@@ -580,8 +525,6 @@ class TestCreateStarterMilestonesAdapterError:
 @pytest.mark.usefixtures("setup_root_tmp")
 class TestMilestonesEndpoint:
     async def test_create_milestones_success(self, client, tmp_path: Path) -> None:
-        from unittest.mock import AsyncMock, patch
-
         with patch(
             "sova.adapters.starter_milestones.create_starter_milestones",
             new_callable=AsyncMock,
@@ -605,8 +548,6 @@ class TestInstallationAPI:
     @pytest.fixture
     async def install_client(self, tmp_path, monkeypatch):
         """Dashboard client with a project that has commands and guidelines installed."""
-        from sova.commands.manifest import create_manifest
-
         project_dir = tmp_path / "myproject"
         project_dir.mkdir()
         (project_dir / ".claude").mkdir()
@@ -655,8 +596,6 @@ class TestInstallationAPI:
         self, install_client: AsyncClient, tmp_path: Path
     ) -> None:
         """A retired entry whose file is gone leaves the diff after a sync of any other file (issue #1350)."""
-        from sova.commands.manifest import ManifestEntry, read_manifest, write_manifest
-
         for subdir in ("commands", "rules"):
             target = tmp_path / "myproject" / ".claude" / subdir
             manifest = read_manifest(target)
@@ -682,8 +621,6 @@ class TestInstallationAPI:
         self, install_client: AsyncClient, tmp_path: Path
     ) -> None:
         """A no-body sync drops a file-less retired entry and deletes an unedited retired file (issue #1350)."""
-        from sova.commands.manifest import ManifestEntry, file_hash, read_manifest, write_manifest
-
         claude_dir = tmp_path / "myproject" / ".claude"
         commands = read_manifest(claude_dir / "commands")
         assert commands is not None
@@ -713,8 +650,6 @@ class TestInstallationAPI:
         self, install_client: AsyncClient, tmp_path: Path
     ) -> None:
         """The bulk dashboard sync keeps an edited retired file on disk and reports it as a conflict (issue #1350)."""
-        from sova.commands.manifest import ManifestEntry, file_hash, read_manifest, write_manifest
-
         claude_dir = tmp_path / "myproject" / ".claude"
         manifest = read_manifest(claude_dir / "commands")
         assert manifest is not None
@@ -734,8 +669,6 @@ class TestInstallationAPI:
         self, install_client: AsyncClient, tmp_path: Path
     ) -> None:
         """A sync with a selection only drops file-less entries; a tracked retired file survives (issue #1350)."""
-        from sova.commands.manifest import ManifestEntry, file_hash, read_manifest, write_manifest
-
         claude_dir = tmp_path / "myproject" / ".claude"
         for subdir in ("commands", "rules"):
             target = claude_dir / subdir

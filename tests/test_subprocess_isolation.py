@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from sova.ipc.runtime import spawn_direct
+
 
 def _mock_proc(pid: int = 100, *, with_streams: bool = False) -> AsyncMock:
     """Create a mock subprocess with optional stdout/stderr streams."""
@@ -27,8 +29,6 @@ class TestSubprocessIsolation:
     """Verify that agent subprocesses use start_new_session=True for process group isolation."""
 
     async def test_spawn_direct_pipe_path_uses_start_new_session(self, tmp_path: Path) -> None:
-        from sova.ipc.runtime import spawn_direct
-
         proc = _mock_proc(with_streams=True)
         with patch("sova.ipc.runtime.asyncio.create_subprocess_exec", return_value=proc) as mock_exec:
             await spawn_direct(["sova", "run", "42"], cwd=tmp_path, env=None)

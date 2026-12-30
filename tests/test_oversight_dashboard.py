@@ -11,8 +11,21 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from sova.adapters.base import TaskState
+from sova.config.models import OversightConfig
+from sova.dashboard.routers.oversight import _background_tasks, cancel_run_now_tasks
+from sova.dashboard.services.daemon_registry import set_oversight_agent
+from sova.dashboard.services.oversight_service import (
+    dismiss_finding,
+    get_finding_by_id,
+    get_findings,
+    get_runs,
+    get_status,
+    update_finding_issue_number,
+)
 from sova.db.models import OversightFinding, OversightRun, OversightRunStatus
 from sova.db.session import get_session
+from sova.oversight.agent import OversightAgent
 from tests.conftest import csrf_request_headers as _csrf_request_headers
 
 # Uses the shared per-worker in-memory DB, emptied before each test
@@ -113,8 +126,6 @@ class TestOversightServiceDirect:
     """Direct service function tests to ensure coverage regardless of ASGI transport."""
 
     async def test_get_status_empty(self) -> None:
-        from sova.dashboard.services.oversight_service import get_status
-
         async with await get_session() as session:
             result = await get_status(session, enabled=True, agent_running=False, wake_interval_minutes=30)
         assert result["last_run"] is None
@@ -123,8 +134,6 @@ class TestOversightServiceDirect:
         assert result["next_wake_approx"] is None
 
     async def test_get_status_with_run_and_agent_running(self, session: AsyncSession, seed_runs: dict) -> None:
-        from sova.dashboard.services.oversight_service import get_status
-
         async with await get_session() as session:
             result = await get_status(session, enabled=True, agent_running=True, wake_interval_minutes=60)
         assert result["last_run"] is not None
@@ -133,8 +142,6 @@ class TestOversightServiceDirect:
         assert result["pending_findings_count"] == 2
 
     async def test_get_runs_direct(self, session: AsyncSession, seed_runs: dict) -> None:
-        from sova.dashboard.services.oversight_service import get_runs
-
         async with await get_session() as session:
             runs = await get_runs(session, limit=10)
         assert len(runs) == 2
@@ -142,8 +149,6 @@ class TestOversightServiceDirect:
         assert runs[0]["issues_created"] >= 0
 
     async def test_get_findings_all_statuses(self, session: AsyncSession, seed_runs: dict) -> None:
-        from sova.dashboard.services.oversight_service import get_findings
-
         async with await get_session() as session:
             pending = await get_findings(session, status="pending")
             created = await get_findings(session, status="created")
@@ -153,8 +158,6 @@ class TestOversightServiceDirect:
         assert len(dismissed) == 1
 
     async def test_dismiss_finding_direct(self, session: AsyncSession, seed_runs: dict) -> None:
-        from sova.dashboard.services.oversight_service import dismiss_finding
-
         finding_id = seed_runs["findings"][0].id
         async with await get_session() as session:
             async with session.begin():
@@ -163,16 +166,12 @@ class TestOversightServiceDirect:
         assert result["dismissed"] is True
 
     async def test_dismiss_finding_not_found(self) -> None:
-        from sova.dashboard.services.oversight_service import dismiss_finding
-
         async with await get_session() as session:
             async with session.begin():
                 result = await dismiss_finding(session, 99999)
         assert result is None
 
     async def test_update_finding_issue_number_not_found(self) -> None:
-        from sova.dashboard.services.oversight_service import get_finding_by_id, update_finding_issue_number
-
         async with await get_session() as session:
             async with session.begin():
                 await update_finding_issue_number(session, 99999, 42)
@@ -228,8 +227,6 @@ class TestCreateIssueFromFinding:
         assert "dismissed" in resp.json()["detail"].lower()
 
     async def test_create_issue_success(self, client: AsyncClient, seed_runs: dict) -> None:
-        from sova.adapters.base import TaskState
-
         finding = seed_runs["findings"][0]
 
         mock_task = AsyncMock()
@@ -260,9 +257,6 @@ class TestRunNow:
         assert resp.status_code == 404
 
     async def test_run_now_with_agent(self, client: AsyncClient) -> None:
-        from sova.dashboard.routers.oversight import _background_tasks
-        from sova.dashboard.services.daemon_registry import set_oversight_agent
-
         mock_agent = AsyncMock()
         mock_agent.running = True
         mock_agent.run_cycle_once = AsyncMock()
@@ -279,9 +273,6 @@ class TestRunNow:
             set_oversight_agent(None)
 
     async def test_run_now_rejects_while_pending(self, client: AsyncClient) -> None:
-        from sova.dashboard.routers.oversight import _background_tasks
-        from sova.dashboard.services.daemon_registry import set_oversight_agent
-
         pending_future: asyncio.Future[None] = asyncio.get_event_loop().create_future()
 
         async def _block() -> None:
@@ -309,8 +300,6 @@ class TestRunNow:
 
 class TestCancelRunNowTasks:
     async def test_cancel_run_now_tasks_with_pending(self) -> None:
-        from sova.dashboard.routers.oversight import _background_tasks, cancel_run_now_tasks
-
         async def _hang() -> None:
             await asyncio.sleep(3600)
 
@@ -364,9 +353,6 @@ class TestCreateIssueTrackerFailure:
 
 class TestRunCycleOnce:
     async def test_run_cycle_once_records_run(self) -> None:
-        from sova.config.models import OversightConfig
-        from sova.oversight.agent import OversightAgent
-
         cfg = OversightConfig(enabled=True, wake_interval_minutes=1)
         agent = OversightAgent(config=cfg)
 
@@ -389,9 +375,6 @@ class TestRunCycleOnce:
             assert runs[0].cycle_number == 1
 
     async def test_run_cycle_once_exception_records_error(self) -> None:
-        from sova.config.models import OversightConfig
-        from sova.oversight.agent import OversightAgent
-
         cfg = OversightConfig(enabled=True, wake_interval_minutes=1)
         agent = OversightAgent(config=cfg)
 
@@ -410,9 +393,6 @@ class TestRunCycleOnce:
             assert "boom" in runs[0].error
 
     async def test_run_cycle_once_with_findings_calls_propose(self) -> None:
-        from sova.config.models import OversightConfig
-        from sova.oversight.agent import OversightAgent
-
         cfg = OversightConfig(enabled=True, wake_interval_minutes=1)
         agent = OversightAgent(config=cfg)
         mock_finding = MagicMock()
@@ -428,9 +408,6 @@ class TestRunCycleOnce:
         mock_propose.assert_called_once_with([mock_finding])
 
     async def test_running_property(self) -> None:
-        from sova.config.models import OversightConfig
-        from sova.oversight.agent import OversightAgent
-
         agent = OversightAgent(config=OversightConfig(enabled=True))
         assert agent.running is False
 

@@ -15,9 +15,22 @@ from sova.adapters.base import Task, TaskState
 from sova.adapters.external_reviews import ExternalFinding
 from sova.config.models import CIConfig, ExternalReviewsConfig, ProjectConfig, SonarCloudConfig
 from sova.core.context import ExecutionContext
-from sova.core.steps.address_external_findings import BATCHED_SUMMARY, AddressExternalFindingsStep, ExternalWork
-from sova.core.steps.address_sonarcloud_findings import AddressSonarCloudFindingsStep, SonarAnalysis, merge_findings
+from sova.core.steps.address_external_findings import (
+    BATCHED_SUMMARY,
+    AddressExternalFindingsStep,
+    ExternalWork,
+    _DispatchFailedButPreserved,
+    collect_batch,
+    record_found,
+)
+from sova.core.steps.address_sonarcloud_findings import (
+    AddressSonarCloudFindingsStep,
+    SonarAnalysis,
+    _FixOutcome,
+    merge_findings,
+)
 from sova.core.steps.base import StepResult
+from sova.core.workflow import WorkflowEngine
 from sova.db.models import TaskRun
 from sova.db.session import get_session
 from sova.git.operations import UnknownCommitError
@@ -279,8 +292,6 @@ class TestExecute:
         mocks["watch"].assert_not_awaited()
 
     async def test_partial_fix_that_reached_the_pr_is_watched_and_reported_as_partial(self) -> None:
-        from sova.core.steps.address_external_findings import _DispatchFailedButPreserved
-
         with _patched(findings=[_finding("AZ1")]) as mocks:
             mocks["apply_fixes"].side_effect = _DispatchFailedButPreserved(RuntimeError("agent crashed"))
             result = await AddressSonarCloudFindingsStep().execute(_ctx())
@@ -342,8 +353,6 @@ class TestRetry:
 class TestPipelinePlacement:
     @pytest.mark.parametrize(("batched", "agent_calls"), [(False, 1), (True, 3)])
     def test_step_timeout_covers_wait_fix_and_ci_watch(self, tmp_path: Path, batched: bool, agent_calls: int) -> None:
-        from sova.core.workflow import WorkflowEngine
-
         ctx = _ctx(project_dir=tmp_path)
         steps = [AddressExternalFindingsStep(), AddressSonarCloudFindingsStep()] if batched else []
         engine = WorkflowEngine(steps=steps, ctx=ctx)
@@ -555,8 +564,6 @@ class TestBatchedExternalFindings:
 
 
 async def test_the_fallback_keeps_an_external_pass_that_failed_partway_marked_partial() -> None:
-    from sova.core.steps.address_sonarcloud_findings import _FixOutcome
-
     step = AddressSonarCloudFindingsStep()
     external = _FixOutcome(pushed=True, pushed_sha="e" * 40, changed=True, partial=True)
     sonar = _FixOutcome(pushed=True, pushed_sha="f" * 40, changed=True, handled=True)
@@ -619,8 +626,6 @@ class TestAddressExternalFindingsDefers:
 
 
 async def test_a_partly_failed_batch_leaves_the_coderabbit_threads_open() -> None:
-    from sova.core.steps.address_external_findings import _DispatchFailedButPreserved
-
     ctx = _ctx(pipeline_step_names=_DEVELOPER_TAIL)
     work = ExternalWork(findings=[_coderabbit(line=30)], thread_ids=["THREAD1"])
     with _patched(findings=[_finding("AZ1")]) as mocks, _batched_external(work) as ext_mocks:
@@ -635,8 +640,6 @@ async def test_a_partly_failed_batch_leaves_the_coderabbit_threads_open() -> Non
 
 class TestCollectBatch:
     async def test_drops_withheld_findings_and_their_threads_and_records_what_was_found(self) -> None:
-        from sova.core.steps.address_external_findings import collect_batch
-
         ctx = _ctx(pipeline_step_names=_DEVELOPER_TAIL)
         kept = _coderabbit(line=10)
         hidden = ExternalFinding("coderabbit", "tests/test_x.py", 20, "MAJOR", "withheld text", "THREAD2")
@@ -655,8 +658,6 @@ class TestCollectBatch:
 
 class TestRecordFound:
     def test_a_finding_already_recorded_is_not_recorded_twice(self) -> None:
-        from sova.core.steps.address_external_findings import record_found
-
         ctx = _ctx()
         work = ExternalWork(findings=[_coderabbit()], coverage_prompt="coverage gap")
         record_found(ctx, work)

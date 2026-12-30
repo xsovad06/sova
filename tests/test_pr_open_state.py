@@ -2,17 +2,26 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import HTTPException
+from sqlalchemy import func, select
 
 from sova.adapters.base import Task, TaskState
+from sova.cli.commands.run import _run_workflow
 from sova.config.models import ProjectConfig
 from sova.core.context import ExecutionContext
-from sova.dashboard.services.work_item_service import _build_task_item
+from sova.core.steps.create_worktree import start_fresh_after_closed_pr
+from sova.dashboard.routers.prs import get_open_prs
+from sova.dashboard.services import queue_service
+from sova.dashboard.services.work_item_service import _build_task_item, _task_pr_numbers, get_work_items
+from sova.db.models import TaskRun
+from sova.db.session import get_session
 from sova.git import pr as pr_module
 from sova.git.pr import (
     OPEN_PR_LIST_LIMIT,
@@ -23,8 +32,15 @@ from sova.git.pr import (
     list_open_prs,
     pr_open_state_from_list,
 )
+from sova.roles.base import RoleResult
+from sova.roles.developer import DeveloperRole
+from sova.runs import lifecycle as agent_lifecycle
+from sova.runs.lifecycle import AmbiguousPRError, _developer_pr_number, _first_open_pr, start_agent
 from sova.utils.shell import ShellResult
+from sova.work import pr_state
+from sova.work.pr_state import confirm_open_pr_numbers, known_open_pr_numbers
 from sova.work.state import WorkItemState
+from tests.process_fakes import add_issue_worktree, git
 
 pytestmark = pytest.mark.usefixtures("no_launch_gh", "migrated_db_from_template")
 
@@ -35,8 +51,6 @@ def _status(state: str) -> PRStatus:
 
 @pytest.fixture(autouse=True)
 def _clear_open_cache() -> None:
-    from sova.work import pr_state
-
     pr_module._pr_open_cache.clear()
     pr_state._pr_fetch_failed_until.clear()
     pr_state._confirm_backoff_until.clear()
@@ -112,7 +126,6 @@ class TestListOpenPrsRaiseOnError:
 class TestListOpenPrsWithStateFailureNotCached:
     async def test_failed_fetch_is_never_cached_as_no_open_prs(self, tmp_path: Path) -> None:
         """A non-raising caller's failed fetch must not serve [] to a later raise_on_error caller."""
-        from sova.work import pr_state
 
         async def _failing_list(*, raise_on_error: bool = False, **_kw: object) -> list[dict]:
             if raise_on_error:
@@ -136,8 +149,6 @@ class TestListOpenPrsWithStateDefaultProjectDir:
     """sova.work never reads the dashboard's startup default itself: each dashboard caller passes it."""
 
     async def test_without_any_project_it_falls_back_to_the_cwd(self, tmp_path: Path, monkeypatch) -> None:
-        from sova.work import pr_state
-
         monkeypatch.chdir(tmp_path)
         load = MagicMock(return_value=MagicMock(github_repo=""))
         with (
@@ -149,8 +160,6 @@ class TestListOpenPrsWithStateDefaultProjectDir:
 
     def test_callers_outside_the_dashboard_pass_their_project(self) -> None:
         """Outside the dashboard there is no startup default, so every call names its project explicitly."""
-        import ast
-
         root = Path(__file__).resolve().parent.parent / "sova"
         bare: list[str] = []
         for path in root.rglob("*.py"):
@@ -189,8 +198,6 @@ class TestListOpenPrsWithStateFailurePause:
         )
 
     async def test_pause_ends_and_a_success_clears_it(self, tmp_path: Path) -> None:
-        from sova.work import pr_state
-
         pr_state._pr_cache.clear()
         pr_state._pr_fetch_failed_until.clear()
         listing = AsyncMock(side_effect=[PRLookupError("down"), []])
@@ -206,10 +213,6 @@ class TestListOpenPrsWithStateFailurePause:
 
 class TestOpenPrsEndpoint:
     async def test_failed_listing_is_an_error_not_an_empty_list(self) -> None:
-        from fastapi import HTTPException
-
-        from sova.dashboard.routers.prs import get_open_prs
-
         with patch(
             "sova.dashboard.routers.prs.list_open_prs_with_state",
             new=AsyncMock(side_effect=PRLookupError("down")),
@@ -219,8 +222,6 @@ class TestOpenPrsEndpoint:
         assert exc_info.value.status_code == 502
 
     async def test_success_asks_for_raised_failures(self) -> None:
-        from sova.dashboard.routers.prs import get_open_prs
-
         listing = AsyncMock(return_value=[])
         with patch("sova.dashboard.routers.prs.list_open_prs_with_state", new=listing):
             assert await get_open_prs(Path("/startup")) == {"prs": []}
@@ -229,8 +230,6 @@ class TestOpenPrsEndpoint:
 
 class TestOpenPrNumbers:
     def test_list_at_the_fetch_limit_is_none(self) -> None:
-        from sova.work.pr_state import known_open_pr_numbers
-
         full = [{"number": n} for n in range(1000, 1000 + OPEN_PR_LIST_LIMIT)]
         assert known_open_pr_numbers(full, MagicMock(github_repo="o/r")) is None
         assert known_open_pr_numbers(full[:-1], MagicMock(github_repo="o/r")) == {pr["number"] for pr in full[:-1]}
@@ -308,8 +307,6 @@ class TestRecoverLastPrNumber:
 
     async def test_several_open_prs_are_ambiguous_not_the_newest(self, tmp_path: Path) -> None:
         """#1666: recovery guessed the newest of two open PRs and the run edited the wrong one."""
-        from sova.runs.lifecycle import AmbiguousPRError, _first_open_pr
-
         states = self._states({300: PROpenState.OPEN, 200: PROpenState.NOT_OPEN, 100: PROpenState.OPEN})
         with (
             patch("sova.runs.lifecycle.load_config", return_value=self._cfg()),
@@ -321,8 +318,6 @@ class TestRecoverLastPrNumber:
 
     async def test_no_repo_with_several_candidates_is_ambiguous(self, tmp_path: Path) -> None:
         """#1666: with no repo no state can be confirmed, so the newest of two is still a guess."""
-        from sova.runs.lifecycle import AmbiguousPRError, _first_open_pr
-
         lookup = AsyncMock()
         with (
             patch("sova.runs.lifecycle.load_config", return_value=self._cfg("")),
@@ -336,7 +331,6 @@ class TestRecoverLastPrNumber:
     @classmethod
     async def _first_open_pr_at_deadline(cls, tmp_path: Path, first: PROpenState, candidates: list[int]) -> int | None:
         """``_first_open_pr()`` where the newest candidate answers *first* and later lookups outlive the deadline."""
-        from sova.runs import lifecycle as agent_lifecycle
 
         async def _lookup(pr: int, **_kw: object) -> PROpenState:
             if pr == candidates[0]:
@@ -356,8 +350,6 @@ class TestRecoverLastPrNumber:
 
     async def test_an_open_pr_beside_an_unconfirmed_one_is_ambiguous(self, tmp_path: Path) -> None:
         """#1666: PR 100 may be open as well, so recovering PR 300 would still be a guess."""
-        from sova.runs.lifecycle import AmbiguousPRError, _first_open_pr
-
         states = self._states({300: PROpenState.OPEN, 200: PROpenState.NOT_OPEN, 100: PROpenState.UNKNOWN})
         with (
             patch("sova.runs.lifecycle.load_config", return_value=self._cfg()),
@@ -368,8 +360,6 @@ class TestRecoverLastPrNumber:
         assert excinfo.value.candidates == [300, 100]
 
     async def test_unreadable_config_keeps_a_lone_candidate(self, tmp_path: Path) -> None:
-        from sova.runs.lifecycle import _first_open_pr
-
         with patch("sova.runs.lifecycle.load_config", side_effect=ValueError("bad config")):
             assert await _first_open_pr([300], tmp_path) == 300
 
@@ -381,8 +371,6 @@ class TestDeveloperStartPrNumber:
     async def _pr_for_start(
         tmp_path: Path, requested: int | None, state: PROpenState, *, resuming: bool = False
     ) -> tuple[int | None, AsyncMock]:
-        from sova.runs.lifecycle import _developer_pr_number
-
         recover = AsyncMock(return_value=500)
         with (
             patch(
@@ -409,12 +397,6 @@ class TestDeveloperStartPrNumber:
         self, project_agents: Any, fake_gh: Any, monkeypatch: pytest.MonkeyPatch, role: str | None
     ) -> None:
         """Two failed developer runs on #42 name PRs 100 and 300, and GitHub reports both open."""
-        from sqlalchemy import func, select
-
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session
-        from sova.runs.lifecycle import start_agent
-
         project_dir = project_agents.project_dir
         await self._seed_two_open_prs(project_dir, fake_gh, monkeypatch)
 
@@ -430,9 +412,6 @@ class TestDeveloperStartPrNumber:
     @staticmethod
     async def _seed_two_open_prs(project_dir: Path, fake_gh: Any, monkeypatch: pytest.MonkeyPatch) -> None:
         """Failed developer runs on #42 name PRs 100 and 300, and GitHub reports both open."""
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session
-
         monkeypatch.setenv("SOVA_GITHUB_REPO", "o/r")
         monkeypatch.setattr(
             "sova.runs.validation._fetch_launch_task",
@@ -454,11 +433,6 @@ class TestDeveloperStartPrNumber:
         role: str | None,
     ) -> None:
         """#1666 AC1: the requested PR (CLI --pr, a rerun, or any caller forwarding a pr_number) wins over recovery."""
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session
-        from sova.runs.lifecycle import start_agent
-        from tests.process_fakes import add_issue_worktree
-
         project_dir = project_agents.project_dir
         await self._seed_two_open_prs(project_dir, fake_gh, monkeypatch)
         worktree = add_issue_worktree(project_dir, "42", "feat/pr-100")
@@ -478,9 +452,6 @@ class TestDeveloperStartPrNumber:
         self, project_agents: Any, fake_gh: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """#1666: ``worktrees/42`` holds PR 300's branch, so a run on PR 100 gets its own worktree."""
-        from sova.runs.lifecycle import start_agent
-        from tests.process_fakes import add_issue_worktree, git
-
         project_dir = project_agents.project_dir
         await self._seed_two_open_prs(project_dir, fake_gh, monkeypatch)
         other = add_issue_worktree(project_dir, "42", "feat/pr-300")
@@ -499,8 +470,6 @@ class TestDeveloperStartPrNumber:
         assert git(other, "rev-parse", "HEAD") == head_before
 
     async def test_start_agent_resume_with_a_merged_pr_does_not_spawn_with_another_pr(self, tmp_path: Path) -> None:
-        from sova.runs import lifecycle as agent_lifecycle
-
         class _StopLock:
             async def __aenter__(self) -> None:
                 raise RuntimeError("stop here")
@@ -542,9 +511,6 @@ class TestRunKeepsStoredPrForDispatch:
     async def _dispatched_ctx(
         tmp_path: Path, role_name: str | None, pr_number: int | None, checkpoint_role: str | None = None
     ) -> ExecutionContext:
-        from sova.cli.commands.run import _run_workflow
-        from sova.roles.base import RoleResult
-
         worktree = tmp_path / "wt"
         worktree.mkdir()
         checkpoint = {
@@ -606,16 +572,12 @@ class TestStartFreshAfterClosedPr:
         )
 
     def test_issue_run_gets_a_branch_the_closed_pr_never_used(self, tmp_path: Path) -> None:
-        from sova.core.steps.create_worktree import start_fresh_after_closed_pr
-
         ctx = self._ctx(tmp_path, issue_number="42")
         start_fresh_after_closed_pr(ctx, 88)
         assert (ctx.pr_number, ctx.worktree_dir, ctx.completed_steps) == (None, None, frozenset())
         assert ctx.branch_name == "feat/issue-42-after-pr-88"
 
     def test_issue_less_run_uses_its_label(self, tmp_path: Path) -> None:
-        from sova.core.steps.create_worktree import start_fresh_after_closed_pr
-
         ctx = self._ctx(tmp_path, run_label="developer 1")
         start_fresh_after_closed_pr(ctx, 7)
         assert ctx.branch_name == "feat/developer-1-after-pr-7"
@@ -646,8 +608,6 @@ class TestDeveloperRoutesOnPrState:
         issue #1130 was still triaged. Once the PR is closed the run starts fresh development,
         where the gate still applies.
         """
-        from sova.roles.developer import DeveloperRole
-
         role = DeveloperRole()
         ctx = self._ctx(tmp_path, 88)
         ctx.force = False
@@ -680,8 +640,6 @@ class TestDeveloperRoutesOnPrState:
         self, tmp_path: Path, state: TaskState, labels: list[str], blocked: bool
     ) -> None:
         """Gate 3 is lifted for an open PR, but a done, human-only or on-hold issue is still refused."""
-        from sova.roles.developer import DeveloperRole
-
         role = DeveloperRole()
         ctx = self._ctx(tmp_path, 88)
         ctx.force = False
@@ -698,8 +656,6 @@ class TestDeveloperRoutesOnPrState:
             assert "Gate 3" in result.error
 
     async def test_force_addresses_an_open_pr_of_a_closed_off_issue(self, tmp_path: Path) -> None:
-        from sova.roles.developer import DeveloperRole
-
         role = DeveloperRole()
         ctx = self._ctx(tmp_path, 88)
         ctx.adapter.get_task.return_value = MagicMock(state=TaskState.DONE, labels=[])
@@ -712,8 +668,6 @@ class TestDeveloperRoutesOnPrState:
         address.assert_awaited_once()
 
     async def test_closed_pr_leaves_its_branch_and_worktree(self, tmp_path: Path) -> None:
-        from sova.roles.developer import DeveloperRole
-
         role = DeveloperRole()
         ctx = self._ctx(tmp_path, 88)
         ctx.branch_name = "feat/issue-42"
@@ -737,8 +691,6 @@ class TestGetWorkItemsStalePr:
     async def _pr_number_for_issue(
         prs: list[dict] | None, repo: str = "o/r", lookup: PROpenState = PROpenState.NOT_OPEN
     ) -> int | None:
-        from sova.dashboard.services.work_item_service import get_work_items
-
         task = {
             "issue": "42",
             "title": "t",
@@ -782,8 +734,6 @@ class TestConfirmOpenPrNumbers:
 
     @staticmethod
     async def _confirm(open_numbers: set[int] | None, candidates: list[int], lookup: AsyncMock) -> set[int] | None:
-        from sova.work.pr_state import confirm_open_pr_numbers
-
         cfg = MagicMock(github_repo="o/r", github_user="u")
         with patch("sova.work.pr_state.get_pr_open_state", new=lookup):
             return await confirm_open_pr_numbers(open_numbers, candidates, cfg)
@@ -803,9 +753,6 @@ class TestQueueLastRunPrNumber:
 
     @staticmethod
     async def _seed(*runs: tuple[str, int | None]) -> None:
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session
-
         session = await get_session()
         async with session.begin():
             for role, pr in runs:
@@ -813,17 +760,12 @@ class TestQueueLastRunPrNumber:
 
     @staticmethod
     def _one_queued_issue() -> object:
-        from sova.adapters.base import Task
-        from sova.dashboard.services import queue_service
-
         task = Task(id="42", title="t", state=TaskState.IN_PROGRESS)
         return patch.object(queue_service, "_get_actionable_tasks", new=AsyncMock(return_value=[task]))
 
     async def _queue_last_run(
         self, open_prs: list[dict] | None, *, repo: str = "o/r", lookup: PROpenState = PROpenState.NOT_OPEN
     ) -> dict:
-        from sova.dashboard.services import queue_service
-
         async def _fetched() -> list[dict] | None:
             return open_prs
 
@@ -874,8 +816,6 @@ class TestTaskPrNumbers:
     def _numbers(
         pr_data: dict | None, last_run: dict | None, open_pr_numbers: set[int] | None = None
     ) -> tuple[int | None, int | None]:
-        from sova.dashboard.services.work_item_service import _task_pr_numbers
-
         return _task_pr_numbers("42", pr_data, last_run, open_pr_numbers)
 
     def test_last_run_without_pr_passes_on_the_queue_closed_pr(self) -> None:
@@ -892,8 +832,6 @@ class TestFetchOpenPrs:
     """``_fetch_open_prs()`` awaits the caller's listing, else fetches it, and reports a failure as ``None``."""
 
     async def test_fetches_when_no_listing_is_provided(self) -> None:
-        from sova.dashboard.services import queue_service
-
         listing = AsyncMock(return_value=[{"number": 2}])
         with (
             patch("sova.work.pr_state.list_open_prs_with_state", new=listing),
@@ -903,8 +841,6 @@ class TestFetchOpenPrs:
         listing.assert_awaited_once_with(Path("/p"), raise_on_error=True, default_project_dir=Path("/startup"))
 
     async def test_failed_fetch_returns_none(self) -> None:
-        from sova.dashboard.services import queue_service
-
         listing = AsyncMock(side_effect=RuntimeError("gh down"))
         with patch("sova.work.pr_state.list_open_prs_with_state", new=listing):
             assert await queue_service._fetch_open_prs(None, None) is None

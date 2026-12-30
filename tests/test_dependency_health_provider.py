@@ -8,12 +8,10 @@ from unittest.mock import AsyncMock, patch
 from sova.awareness import dependency_scan as svc
 from sova.awareness.base import ItemCategory
 from sova.awareness.providers import dependency_health as provider_mod
-from sova.config.models import AwarenessConfig
+from sova.config.models import AwarenessConfig, DependencyHealthConfig, ProjectConfig
 
 
 def _cfg(enabled: bool):
-    from sova.config.models import DependencyHealthConfig, ProjectConfig
-
     return ProjectConfig(dependency_health=DependencyHealthConfig(enabled=enabled))
 
 

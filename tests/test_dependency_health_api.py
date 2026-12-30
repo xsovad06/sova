@@ -9,7 +9,10 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from sova.awareness import dependency_scan as scan
+from sova.config.registry import register_project, unregister_project
+from sova.dashboard.app import create_app
 from sova.dashboard.services import dependency_health_service as svc
+from sova.utils.dedup_log import warn_key
 from tests.conftest import csrf_request_headers as _csrf_request_headers
 
 # Uses the shared per-worker in-memory DB, emptied before each test
@@ -19,8 +22,6 @@ pytestmark = pytest.mark.usefixtures("reset_db_rows")
 
 @pytest.fixture
 def app():
-    from sova.dashboard.app import create_app
-
     with (
         patch("sova.dashboard.app.recover_stale_runs", new_callable=AsyncMock),
         patch("sova.dashboard.app.list_projects", return_value={}),
@@ -113,8 +114,6 @@ class TestDependencyHealthRouter:
 
     async def test_a_clean_scan_forgets_the_projects_warned_manifests(self, tmp_path) -> None:
         """The table is not pruned by anything else, so it would grow by one entry per distinct path."""
-        from sova.utils.dedup_log import warn_key
-
         manifest = tmp_path / "requirements-fixed.txt"
         manifest.write_bytes(b"\xff")
         elsewhere = tmp_path.parent / f"{tmp_path.name}-elsewhere.txt"
@@ -145,9 +144,6 @@ class TestDependencyHealthRouter:
 
 class TestDependencyHealthPage:
     async def test_multi_project_page_route_renders(self, tmp_path) -> None:
-        from sova.config.registry import register_project, unregister_project
-        from sova.dashboard.app import create_app
-
         multi_app = create_app(multi_project=True)
         project_dir = tmp_path / "test-project"
         project_dir.mkdir()

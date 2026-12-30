@@ -14,7 +14,12 @@ import pytest
 from sova.config import models as config_models
 from sova.config.models import AgentConfig, DevelopConfig
 from sova.core.context import ExecutionContext
-from sova.core.steps.develop import DevelopStep
+from sova.core.steps.develop import (
+    _MIN_PARTIAL_WORK_COMMIT_WINDOW_SECONDS,
+    DevelopStep,
+    _check_timeout_for_remaining,
+    _initial_develop_timeout,
+)
 from sova.core.workflow import WorkflowEngine
 from sova.llm.errors import LLMTimeoutError
 from sova.utils.shell import ShellResult
@@ -124,8 +129,6 @@ class TestCheckTimeoutForRemaining:
     rather than the outer step_hard_timeout."""
 
     def test_never_below_one_second(self, mock_ctx) -> None:
-        from sova.core.steps.develop import _check_timeout_for_remaining
-
         mock_ctx.step_time_remaining = 2
 
         assert _check_timeout_for_remaining(mock_ctx, 300) == 1
@@ -143,8 +146,6 @@ class TestInitialDevelopTimeout:
 
     def test_keeps_step_timeout_when_fix_cycles_are_disabled(self, mock_ctx) -> None:
         """With max_fix_cycles=0 the loop runs no cycle, so nothing is reserved for one."""
-        from sova.core.steps.develop import _initial_develop_timeout
-
         mock_ctx.config.develop = DevelopConfig(max_fix_cycles=0)
         mock_ctx.step_time_remaining = 2400.0
 
@@ -152,8 +153,6 @@ class TestInitialDevelopTimeout:
 
     def test_keeps_step_timeout_without_a_check_command(self, mock_ctx) -> None:
         """With no check command (none configured, no Makefile) the inner loop runs no cycle either."""
-        from sova.core.steps.develop import _initial_develop_timeout
-
         mock_ctx.config.check_cmd = ""
         mock_ctx.config.develop = DevelopConfig()
         mock_ctx.step_time_remaining = 2400.0
@@ -210,8 +209,6 @@ class TestInitialDevelopTimeout:
     @pytest.mark.asyncio
     async def test_partial_work_commit_is_left_to_the_engine_near_the_outer_deadline(self, mock_ctx) -> None:
         """With only a sliver of step time left, the engine's outer timeout commits instead of the step."""
-        from sova.core.steps.develop import _MIN_PARTIAL_WORK_COMMIT_WINDOW_SECONDS
-
         mock_ctx.config.develop = DevelopConfig()
         # Just above the floor: the initial call is budgeted 600s and outlives what remains of the step.
         mock_ctx.step_time_remaining = float(_MIN_PARTIAL_WORK_COMMIT_WINDOW_SECONDS - 1)

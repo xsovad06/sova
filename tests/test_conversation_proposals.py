@@ -16,11 +16,18 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from httpx import AsyncClient, Response
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import OperationalError
 
+from sova.adapters.base import Task, TaskState
+from sova.config.loader import invalidate_config_cache
+from sova.config.models import ProjectConfig
+from sova.dashboard.routers import agents
 from sova.dashboard.services import conversation_proposals as svc_proposals
 from sova.dashboard.services import conversation_service as svc
-from sova.db.models import ConversationProposal
+from sova.dashboard.services.conversation_actions import ConfirmResult, Preview
+from sova.dashboard.services.conversation_proposals import MAX_PROPOSALS_PER_TURN
+from sova.db.models import Conversation, ConversationProposal
 from sova.db.session import get_session
 from tests.conversation_helpers import FakeProcess, FakeRuntime, drop_live_turns
 
@@ -48,8 +55,6 @@ async def _runtime(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[dict[str, A
 @pytest.fixture
 def sent(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
     """Every ``conversation`` socket message the routes broadcast."""
-    from sova.dashboard.routers import agents
-
     messages: list[dict] = []
 
     async def broadcast(kind: str, _project_dir: Path, payload: dict) -> None:
@@ -147,8 +152,6 @@ class TestPropose:
         assert await _stored() == 1
 
     async def test_one_turn_proposes_at_most_the_cap(self, client: AsyncClient) -> None:
-        from sova.dashboard.services.conversation_proposals import MAX_PROPOSALS_PER_TURN
-
         cid, _ = await _running_conversation(client)
         for issue in range(1, MAX_PROPOSALS_PER_TURN + 1):
             body = {**_START, "params": {"issue": issue}}
@@ -191,8 +194,6 @@ def started() -> Any:
 @pytest.fixture
 def github_user_octo(monkeypatch: pytest.MonkeyPatch) -> Any:
     """The configured github_user is octo for this test only (the cached config is dropped on both sides)."""
-    from sova.config.loader import invalidate_config_cache
-
     monkeypatch.setenv("SOVA_GITHUB_USER", "octo")
     invalidate_config_cache()
     yield
@@ -328,8 +329,6 @@ class TestConfirm:
     async def test_an_outcome_that_cannot_be_stored_is_answered_as_unsaved_not_a_500(
         self, client: AsyncClient, started: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from sqlalchemy.exc import OperationalError
-
         cid, proposal = await _proposed(client)
         monkeypatch.setattr(svc_proposals, "_FINISH_BACKOFF_SECONDS", 0)
         monkeypatch.setattr(
@@ -432,8 +431,6 @@ class TestProposalAdmission:
 
 class TestOutcomeValues:
     def _result(self, *, ran: bool) -> Any:
-        from sova.dashboard.services.conversation_actions import ConfirmResult, Preview
-
         preview = Preview("start_run", "Start", (), "", {}, "fp")  # a kind whose normal preview has no lines
         return ConfirmResult("failed", preview, reason="boom", ran=ran)
 
@@ -453,8 +450,6 @@ class TestOutcomeValues:
 
 class TestRestart:
     async def test_another_projects_executing_confirm_is_left_alone(self, client: AsyncClient) -> None:
-        from sova.db.models import Conversation
-
         async with await get_session() as session:
             other = Conversation(project_dir="/somewhere/else", title="other")
             session.add(other)
@@ -470,8 +465,6 @@ class TestRestart:
             assert (await session.get(ConversationProposal, row_id)).status == "executing"
 
     async def test_a_confirm_left_executing_by_a_restart_ends_failed(self, client: AsyncClient) -> None:
-        from sqlalchemy import update
-
         cid, proposal = await _proposed(client)
         async with await get_session() as session:
             await session.execute(
@@ -538,8 +531,6 @@ class _FakeTracker:
         self.comments: list[tuple[str, str]] = []
 
     async def create_issue(self, *, title: str, body: str, labels: list[str]) -> Any:
-        from sova.adapters.base import Task, TaskState
-
         self.created.append({"title": title, "labels": labels})
         return Task(id="77", title=title, body=body, state=TaskState.BACKLOG, url="https://github.com/a/b/issues/77")
 
@@ -557,8 +548,6 @@ _DRAFT = {
 @pytest.fixture
 def tracker() -> Any:
     """A GitHub project whose open issue #9 names the draft's file, and a fake tracker adapter."""
-    from sova.config.models import ProjectConfig
-
     fake = _FakeTracker()
 
     async def gh_json(_project_dir: Path, *args: str) -> Any:

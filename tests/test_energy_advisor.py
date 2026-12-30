@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from sova.monitoring.advisor import CapacityRecommendation, recommend_capacity
-from sova.monitoring.energy import _detect_chip_name, detect_chip_tdp, estimate_energy
+from sova.monitoring.energy import _cpu_count, _detect_chip_name, detect_chip_tdp, estimate_energy
 
 # ---------------------------------------------------------------------------
 # Energy estimation tests
@@ -236,8 +236,6 @@ class TestDetectChipName:
 
 class TestCpuCount:
     def test_psutil_returns_none_fallback(self) -> None:
-        from sova.monitoring.energy import _cpu_count
-
         _cpu_count.cache_clear()
         try:
             with patch("psutil.cpu_count", return_value=None):

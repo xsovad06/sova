@@ -8,9 +8,11 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from sova.core.steps.ensure_worktree import EnsureWorktreeStep
+from sova.core.steps.ensure_worktree import EnsureWorktreeStep, _is_project_dir
+from sova.git import pr_checkout
 from sova.git.pr_checkout import PRCheckout, check_pr_checkout, free_worktree_id
 from sova.runs.context import _resolve_issue_worktree
+from sova.utils.shell import ShellResult
 from tests.core_helpers import _make_ctx
 from tests.process_fakes import add_worktree, init_pr_repo
 
@@ -70,8 +72,6 @@ class TestCheckPrCheckout:
         assert "cannot read the branch" in check.reason
 
     async def test_merge_base_os_error_is_unknown(self, repo: Path) -> None:
-        from sova.utils.shell import ShellResult
-
         wt = _worktree(repo, "42", "feat/new")
         on_branch = ShellResult(returncode=0, stdout="feat/new\n", stderr="")
         with patch("sova.git.pr_checkout.run", new=AsyncMock(side_effect=[on_branch, OSError("no git")])):
@@ -133,8 +133,6 @@ class TestCheckPrHead:
         assert "cannot fetch" in check.reason
 
     async def test_head_comparison_failure_is_unknown(self, repo: Path) -> None:
-        from sova.utils.shell import ShellResult
-
         wt = _worktree(repo, "42", "feat/new")
         on_branch = ShellResult(returncode=0, stdout="feat/new\n", stderr="")
         fetched = ShellResult(returncode=0, stdout="", stderr="")
@@ -187,8 +185,6 @@ class TestEnsureWorktreeStepRejectsWrongCheckout:
 
     async def test_clean_checkout_behind_the_pushed_head_is_fast_forwarded(self, repo: Path) -> None:
         """GitHub's "Update branch" or a human push moved the PR: a clean checkout catches up, fetching once."""
-        from sova.git import pr_checkout
-
         wt = _worktree(repo, "42", "feat/new")
         _push_from_elsewhere(repo, "feat/new", "pushed.txt")
         ctx = _make_ctx(repo, issue_number="42", pr_number=101, branch_name="feat/new", worktree_dir=wt)
@@ -281,13 +277,9 @@ class TestEnsureWorktreeStepRejectsWrongCheckout:
 
 class TestIsProjectDir:
     def test_no_path_is_not_the_project(self, tmp_path: Path) -> None:
-        from sova.core.steps.ensure_worktree import _is_project_dir
-
         assert _is_project_dir(None, tmp_path) is False
 
     def test_unresolvable_path_is_not_the_project(self, tmp_path: Path) -> None:
-        from sova.core.steps.ensure_worktree import _is_project_dir
-
         with patch.object(Path, "resolve", side_effect=OSError("loop")):
             assert _is_project_dir(tmp_path, tmp_path) is False
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from datetime import datetime, timezone
 from decimal import Decimal
 from unittest.mock import patch
@@ -10,6 +11,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from sova.config.models import FleetConfig
+from sova.dashboard.routers import telemetry as telemetry_mod
 from sova.db.models import TelemetryEvent
 from sova.db.session import get_session
 from sova.oversight.fleet import FleetService
@@ -22,8 +24,6 @@ pytestmark = pytest.mark.usefixtures("reset_db_rows")
 @pytest.fixture(autouse=True)
 def _clear_rate_windows():
     """Clear rate limit state before and after every test to prevent leakage."""
-    from sova.dashboard.routers import telemetry as telemetry_mod
-
     telemetry_mod._rate_windows.clear()
     yield
     telemetry_mod._rate_windows.clear()
@@ -129,8 +129,6 @@ class TestTelemetryRateLimit:
         self, dashboard_app, telemetry_token: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """429 response includes Retry-After header."""
-        from sova.dashboard.routers import telemetry as telemetry_mod
-
         monkeypatch.setattr(telemetry_mod, "_RATE_LIMIT_MAX", 1)
 
         app = dashboard_app
@@ -278,10 +276,6 @@ class TestFleetServiceTelemetryMerge:
 
     async def test_stale_eviction_removes_idle_machines(self) -> None:
         """Stale machine entries with expired windows are evicted."""
-        import time
-
-        from sova.dashboard.routers import telemetry as telemetry_mod
-
         # Simulate >200 machine entries with empty deques
         for i in range(210):
             telemetry_mod._rate_windows[f"stale-{i}"] = deque()

@@ -7,6 +7,8 @@ from decimal import Decimal
 
 import pytest
 
+from sova.core.state import FAILURE_STATUSES, TASK_RUN_TERMINAL, RunOutcome, classify_run_outcome
+from sova.core.steps import STEP_REGISTRY
 from sova.dashboard.services import reliability_service
 from sova.db.models import CostRecord, StepExecution, TaskRun
 from sova.db.session import get_session
@@ -228,8 +230,6 @@ class TestStatusPartition:
         status. A new TaskRun status added to TASK_RUN_TERMINAL without a bucket
         raises here instead of landing in total_runs and in no column.
         """
-        from sova.core.state import FAILURE_STATUSES, TASK_RUN_TERMINAL, RunOutcome, classify_run_outcome
-
         # The expected partition is spelled out, so a new terminal status forces a deliberate update here, and a
         # status moved to the wrong bucket (interrupted as paused, paused as a failure) fails by name.
         expected = {
@@ -372,8 +372,6 @@ def _step(run: TaskRun, name: str) -> StepExecution:
 
 class TestStepNamesExist:
     def test_split_step_names_are_registered(self) -> None:
-        from sova.core.steps import STEP_REGISTRY
-
         assert reliability_service._DEVELOP_STEP in STEP_REGISTRY
         assert reliability_service._ADDRESS_REVIEW_STEP in STEP_REGISTRY
 

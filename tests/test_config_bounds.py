@@ -10,6 +10,7 @@ from unittest.mock import patch
 import pytest
 from structlog.testing import capture_logs
 
+from sova.config import db_loader
 from sova.config.loader import load_config, out_of_range_findings
 from sova.utils.diagnostics import _check_out_of_range_settings
 
@@ -94,8 +95,6 @@ def test_stale_stored_value_shadowed_by_an_env_override_is_not_reported(
 
 
 def test_unreadable_settings_database_is_not_a_clean_scan(tmp_path: Path, seed_config: Seed) -> None:
-    from sova.config import db_loader
-
     seed_config(tmp_path, ci={"max_fix_attempts": 3})
 
     def failing_load(project_dir: Path) -> Any:

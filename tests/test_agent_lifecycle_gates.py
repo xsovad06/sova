@@ -7,10 +7,23 @@ from __future__ import annotations
 
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+import sova.monitoring.system_metrics as rs
+from sova.adapters.base import Task, TaskState
+from sova.config.models import MemoryGuardConfig, ProjectConfig
+from sova.core.workflow import WorkflowEngine, WorkflowResult
+from sova.db.models import BudgetOverride, IssueLifecycle, TaskRun
 from sova.db.session import get_session
+from sova.db.session import get_session as real_get_session
+from sova.runs import lifecycle as agent_lifecycle
+from sova.runs.lifecycle import _record_budget_override, start_agent
+from sova.runs.pool import ProjectAgents
+from sova.runs.validation import check_issue_budget, check_memory_pressure, check_network_connectivity
+from sova.supervisor.network_health import ConnectivityStatus
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``). A test here that leaves a
@@ -22,11 +35,6 @@ pytestmark = pytest.mark.usefixtures("reset_db_rows", "no_launch_gh")
 
 @pytest.fixture
 def researched_launch_issue(monkeypatch: pytest.MonkeyPatch) -> None:
-    from unittest.mock import AsyncMock
-
-    from sova.adapters.base import Task, TaskState
-    from sova.runs import lifecycle as agent_lifecycle
-
     monkeypatch.setattr(
         agent_lifecycle,
         "fetch_launch_task",
@@ -44,13 +52,6 @@ class TestIssueBudgetCheck:
     """check_issue_budget must block spawns when cumulative cost exceeds limit."""
 
     async def test_blocks_over_budget_issue(self) -> None:
-        from pathlib import Path
-        from unittest.mock import patch
-
-        from sova.db.models import IssueLifecycle
-        from sova.db.session import get_session as real_get_session
-        from sova.runs.validation import check_issue_budget
-
         async with await get_session() as session:
             async with session.begin():
                 lifecycle = IssueLifecycle(
@@ -85,12 +86,6 @@ class TestBudgetOverride:
 
     async def test_record_budget_override_persists_to_db(self) -> None:
         """_record_budget_override creates a BudgetOverride row."""
-        from unittest.mock import patch
-
-        from sova.db.models import BudgetOverride, TaskRun
-        from sova.db.session import get_session as real_get_session
-        from sova.runs.lifecycle import _record_budget_override
-
         async with await get_session() as session:
             async with session.begin():
                 run = TaskRun(issue_number="600", role="developer", status="running")
@@ -124,10 +119,6 @@ class TestBudgetOverride:
 
     async def test_record_budget_override_db_failure_logged_not_raised(self) -> None:
         """_record_budget_override swallows DB errors and logs a warning instead of raising."""
-        from unittest.mock import patch
-
-        from sova.runs.lifecycle import _record_budget_override
-
         budget_error = {
             "total_cost_usd": "55.000000",
             "max_issue_budget": "50.000000",
@@ -144,12 +135,6 @@ class TestBudgetOverride:
 
     async def test_budget_override_start_records_override_when_over_budget(self, tmp_path: Path) -> None:
         """start_agent with budget_override=True records the override when issue is over budget."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.runs import lifecycle as agent_lifecycle
-        from sova.runs.lifecycle import start_agent
-        from sova.runs.pool import ProjectAgents
-
         pa = ProjectAgents()
 
         mock_process = MagicMock()
@@ -225,12 +210,6 @@ class TestBudgetOverride:
         silently bypass the budget guard: only an explicit budget_override
         confirmation should do that.
         """
-        from unittest.mock import AsyncMock, patch
-
-        from sova.runs import lifecycle as agent_lifecycle
-        from sova.runs.lifecycle import start_agent
-        from sova.runs.pool import ProjectAgents
-
         pa = ProjectAgents()
 
         budget_error = {
@@ -266,10 +245,6 @@ class TestWorkflowBudgetForceBypass:
     """WorkflowEngine._check_per_issue_budget skips only when ctx.budget_override is True."""
 
     async def test_budget_override_skips_per_issue_budget(self) -> None:
-        from unittest.mock import MagicMock
-
-        from sova.core.workflow import WorkflowEngine, WorkflowResult
-
         ctx = MagicMock()
         ctx.budget_override = True
         ctx.issue_number = "42"
@@ -288,11 +263,6 @@ class TestWorkflowBudgetForceBypass:
         force=True callers unrelated to budget overrides must not silently
         bypass this guard.
         """
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.core.workflow import WorkflowEngine, WorkflowResult
-        from sova.db.models import TaskRun
-
         async with await get_session() as session:
             async with session.begin():
                 session.add(
@@ -338,14 +308,10 @@ class TestNetworkConnectivityPreSpawnCheck:
 
     @staticmethod
     def _cfg(*, enabled: bool = True, block_spawns: bool = True):
-        from types import SimpleNamespace
-
         return SimpleNamespace(network_guard=SimpleNamespace(enabled=enabled, block_spawns=block_spawns))
 
     @staticmethod
     def _status(*, is_down: bool):
-        from sova.supervisor.network_health import ConnectivityStatus
-
         return ConnectivityStatus(
             is_down=is_down,
             down_for_seconds=45.0 if is_down else 0.0,
@@ -355,10 +321,6 @@ class TestNetworkConnectivityPreSpawnCheck:
         )
 
     def test_blocks_while_unreachable(self, tmp_path: Path) -> None:
-        from unittest.mock import patch
-
-        from sova.runs.validation import check_network_connectivity
-
         with (
             patch("sova.runs.validation.load_config", return_value=self._cfg()),
             patch("sova.supervisor.network_health.get_connectivity_status", return_value=self._status(is_down=True)),
@@ -372,10 +334,6 @@ class TestNetworkConnectivityPreSpawnCheck:
         assert warn is None
 
     def test_respects_disabled_config(self, tmp_path: Path) -> None:
-        from unittest.mock import patch
-
-        from sova.runs.validation import check_network_connectivity
-
         with patch("sova.supervisor.network_health.get_connectivity_status", return_value=self._status(is_down=True)):
             with patch("sova.runs.validation.load_config", return_value=self._cfg(enabled=False)):
                 assert check_network_connectivity(tmp_path) == (None, None)
@@ -388,16 +346,9 @@ class TestMemoryPressureGate:
     """check_memory_pressure blocks, warns, or clears based on available memory."""
 
     def setup_method(self) -> None:
-        import sova.monitoring.system_metrics as rs
-
         rs._metrics_cache.clear()
 
     def test_warns_when_below_warn_threshold(self, tmp_path: Path) -> None:
-        from types import SimpleNamespace
-        from unittest.mock import patch
-
-        from sova.runs.validation import check_memory_pressure
-
         guard = SimpleNamespace(enabled=True, warn_threshold_gb=4.0, block_threshold_gb=1.0)
         cfg = SimpleNamespace(memory_guard=guard)
         mem = SimpleNamespace(available=int(2.5 * 1024**3))
@@ -413,11 +364,6 @@ class TestMemoryPressureGate:
         assert "Low memory" in warn
 
     def test_disabled_skips_check(self, tmp_path: Path) -> None:
-        from types import SimpleNamespace
-        from unittest.mock import patch
-
-        from sova.runs.validation import check_memory_pressure
-
         guard = SimpleNamespace(enabled=False, warn_threshold_gb=4.0, block_threshold_gb=1.0)
         cfg = SimpleNamespace(memory_guard=guard)
 
@@ -428,11 +374,6 @@ class TestMemoryPressureGate:
         assert warn is None
 
     def test_psutil_failure_is_fail_open(self, tmp_path: Path) -> None:
-        from types import SimpleNamespace
-        from unittest.mock import patch
-
-        from sova.runs.validation import check_memory_pressure
-
         guard = SimpleNamespace(enabled=True, warn_threshold_gb=4.0, block_threshold_gb=1.0)
         cfg = SimpleNamespace(memory_guard=guard)
 
@@ -447,10 +388,6 @@ class TestMemoryPressureGate:
 
     async def test_start_command_blocked_by_memory_pressure(self) -> None:
         """start_command returns error when memory is below block threshold."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.runs import lifecycle as agent_lifecycle
-
         mem_error = {"error": "Insufficient memory: 0.5 GB available"}
 
         with (
@@ -479,10 +416,6 @@ class TestMemoryPressureGate:
 
 class TestCheckMemoryPressure:
     def test_fail_open_on_exception(self, tmp_path: Path) -> None:
-        from unittest.mock import patch
-
-        from sova.runs.validation import check_memory_pressure
-
         with patch("sova.runs.validation.load_config", side_effect=RuntimeError("boom")):
             block, warn = check_memory_pressure(tmp_path)
 
@@ -497,16 +430,9 @@ class TestCheckMemoryPressure:
 
 class TestResourceServiceMemoryPressure:
     def setup_method(self) -> None:
-        import sova.monitoring.system_metrics as rs
-
         rs._metrics_cache.clear()
 
     def test_get_memory_guard_config_returns_config(self, tmp_path: Path) -> None:
-        from unittest.mock import patch
-
-        import sova.monitoring.system_metrics as rs
-        from sova.config.models import MemoryGuardConfig, ProjectConfig
-
         cfg = ProjectConfig(memory_guard=MemoryGuardConfig(enabled=True, warn_threshold_gb=5.0, block_threshold_gb=2.0))
 
         with (
@@ -520,20 +446,12 @@ class TestResourceServiceMemoryPressure:
         assert result.block_threshold_gb == 2.0
 
     def test_get_memory_guard_config_returns_none_on_error(self) -> None:
-        from unittest.mock import patch
-
-        import sova.monitoring.system_metrics as rs
-
         with patch("sova.monitoring.system_metrics.load_config", side_effect=RuntimeError("no config")):
             result = rs._get_memory_guard_config()
 
         assert result is None
 
     def test_system_metrics_pressure_ok_when_guard_none(self) -> None:
-        from unittest.mock import MagicMock, patch
-
-        import sova.monitoring.system_metrics as rs
-
         mock_mem = MagicMock()
         mock_mem.available = int(1.0 * 1024**3)
         mock_mem.total = int(16.0 * 1024**3)

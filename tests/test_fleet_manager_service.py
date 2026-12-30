@@ -7,8 +7,11 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import create_async_engine
 
+import sova.dashboard.routers.fleet_manager as fm_mod
 from sova.config.registry import (
     ProjectEntry,
     get_project_entries,
@@ -264,10 +267,6 @@ class TestFleetManagerService:
 @pytest.fixture
 def _fleet_app():
     """Create a minimal FastAPI app with the fleet_manager router."""
-    from fastapi import FastAPI
-
-    import sova.dashboard.routers.fleet_manager as fm_mod
-
     app = FastAPI()
     app.include_router(fm_mod.router, prefix="/api")
     return app, fm_mod
@@ -276,8 +275,6 @@ def _fleet_app():
 @pytest.mark.asyncio
 async def test_fleet_manager_slots_endpoint(_fleet_app) -> None:
     """PATCH /api/fleet-manager/projects/{slug}/slots updates slots."""
-    from httpx import ASGITransport, AsyncClient
-
     app, fm_mod = _fleet_app
 
     original = fm_mod._service
@@ -300,8 +297,6 @@ async def test_fleet_manager_slots_endpoint(_fleet_app) -> None:
 @pytest.mark.asyncio
 async def test_fleet_manager_slots_not_found(_fleet_app) -> None:
     """PATCH to unknown project returns 404."""
-    from httpx import ASGITransport, AsyncClient
-
     app, fm_mod = _fleet_app
 
     original = fm_mod._service
@@ -323,8 +318,6 @@ async def test_fleet_manager_slots_not_found(_fleet_app) -> None:
 @pytest.mark.asyncio
 async def test_fleet_manager_slots_db_error(_fleet_app) -> None:
     """PATCH returns 503 when DB write fails (not 404)."""
-    from httpx import ASGITransport, AsyncClient
-
     app, fm_mod = _fleet_app
 
     original = fm_mod._service

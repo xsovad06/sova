@@ -13,6 +13,16 @@ import pytest
 
 from sova.adapters.base import Task, TaskState
 from sova.config.models import ProjectConfig, TaskSourceConfig
+from sova.core.steps.assess import AssessStep
+from sova.core.steps.create_worktree import WorktreeStep
+from sova.core.steps.ensure_worktree import EnsureWorktreeStep
+from sova.core.steps.rebase import RebaseStep
+from sova.core.steps.sync import SyncStep
+from sova.git.branch import DivergenceCheck, DivergenceStatus
+from sova.git.operations import rebase_with_conflict_resolution
+from sova.git.pr import PRInfo
+from sova.utils.gh import PushPermission, PushPermissionCheck
+from sova.utils.shell import GitIdentityResult
 from tests.core_helpers import _make_ctx, _mock_adapter
 
 # Every test in this module runs against the shared per-worker in-memory DB
@@ -27,16 +37,12 @@ pytestmark = pytest.mark.usefixtures("reset_db_rows")
 
 def _mock_git_identity_ok():
     """Return a patch context manager that mocks check_git_identity as valid."""
-    from sova.utils.shell import GitIdentityResult
-
     valid = GitIdentityResult(name="Test User", email="test@example.com")
     return patch("sova.core.steps.sync.check_git_identity", new_callable=AsyncMock, return_value=valid)
 
 
 class TestSyncStep:
     async def test_execute_syncs_branch(self, tmp_path: Path) -> None:
-        from sova.core.steps.sync import SyncStep
-
         ctx = _make_ctx(tmp_path)
         step = SyncStep()
 
@@ -51,9 +57,6 @@ class TestSyncStep:
         mock_ops.sync_branch.assert_awaited_once_with("main", cwd=tmp_path)
 
     async def test_fails_when_git_identity_missing(self, tmp_path: Path) -> None:
-        from sova.core.steps.sync import SyncStep
-        from sova.utils.shell import GitIdentityResult
-
         ctx = _make_ctx(tmp_path)
         step = SyncStep()
         missing_identity = GitIdentityResult(name="", email="")
@@ -66,9 +69,6 @@ class TestSyncStep:
         assert "user.email" in result.error
 
     async def test_fails_with_unknown_account_when_nothing_resolves(self, tmp_path: Path) -> None:
-        from sova.core.steps.sync import SyncStep
-        from sova.utils.gh import PushPermission, PushPermissionCheck
-
         ctx = _make_ctx(tmp_path, config=ProjectConfig(github_repo="owner/repo"))
         step = SyncStep()
 
@@ -95,8 +95,6 @@ class TestAssessStep:
             yield
 
     async def test_researched_issue_passes(self, tmp_path: Path) -> None:
-        from sova.core.steps.assess import AssessStep
-
         adapter = _mock_adapter()
         adapter.get_state.return_value = TaskState.RESEARCHED
         ctx = _make_ctx(tmp_path, adapter=adapter)
@@ -107,8 +105,6 @@ class TestAssessStep:
         assert result.success
 
     async def test_non_researched_issue_fails(self, tmp_path: Path) -> None:
-        from sova.core.steps.assess import AssessStep
-
         adapter = _mock_adapter()
         adapter.get_state.return_value = TaskState.BACKLOG
         ctx = _make_ctx(tmp_path, adapter=adapter)
@@ -122,9 +118,6 @@ class TestAssessStep:
         """When a fresh developer run finds an existing PR, AssessStep should
         adopt it (set ctx.pr_number + ctx.branch_name) and succeed, routing
         the pipeline into the address-review variant."""
-        from sova.core.steps.assess import AssessStep
-        from sova.git.pr import PRInfo
-
         adapter = _mock_adapter()
         adapter.get_state.return_value = TaskState.IN_PROGRESS
         ctx = _make_ctx(tmp_path, adapter=adapter, issue_number="42")
@@ -155,9 +148,6 @@ class TestAssessStepDivergence:
             yield
 
     async def test_fails_when_diverged(self, tmp_path: Path) -> None:
-        from sova.core.steps.assess import AssessStep
-        from sova.git.branch import DivergenceCheck, DivergenceStatus
-
         adapter = _mock_adapter()
         adapter.get_state.return_value = TaskState.RESEARCHED
         ctx = _make_ctx(tmp_path, adapter=adapter, branch_name="feat/issue-42", worktree_dir=tmp_path / "worktree")
@@ -175,9 +165,6 @@ class TestAssessStepDivergence:
         assert "cafe" in result.error
 
     async def test_proceeds_when_ancestor(self, tmp_path: Path) -> None:
-        from sova.core.steps.assess import AssessStep
-        from sova.git.branch import DivergenceCheck, DivergenceStatus
-
         adapter = _mock_adapter()
         adapter.get_state.return_value = TaskState.RESEARCHED
         ctx = _make_ctx(tmp_path, adapter=adapter, branch_name="feat/issue-42", worktree_dir=tmp_path / "worktree")
@@ -198,8 +185,6 @@ class TestAssessStepDivergence:
         project_dir (the main checkout). Running the check there would
         compare origin/{branch} against the wrong ref, so it must be skipped
         rather than guessed at."""
-        from sova.core.steps.assess import AssessStep
-
         adapter = _mock_adapter()
         adapter.get_state.return_value = TaskState.RESEARCHED
         ctx = _make_ctx(tmp_path, adapter=adapter, branch_name="feat/issue-42")
@@ -215,8 +200,6 @@ class TestAssessStepDivergence:
 
 class TestWorktreeStep:
     async def test_creates_worktree(self, tmp_path: Path) -> None:
-        from sova.core.steps.create_worktree import WorktreeStep
-
         ctx = _make_ctx(tmp_path, issue_number="42", branch_name="feat/test")
         step = WorktreeStep()
 
@@ -233,8 +216,6 @@ class TestWorktreeStep:
         """A worktree reused across cycles (same path, different issue/branch) must
         not inherit a check-cache marker whose hash happens to coincidentally match
         the new cycle's content."""
-        from sova.core.steps.create_worktree import WorktreeStep
-
         ctx = _make_ctx(tmp_path, issue_number="42", branch_name="feat/test")
         step = WorktreeStep()
 
@@ -254,8 +235,6 @@ class TestEnsureWorktreeStep:
     """Real git repositories (``init_pr_repo``): the PR checkout check runs unstubbed (issue #1666)."""
 
     async def test_fails_without_branch_name(self, tmp_path: Path) -> None:
-        from sova.core.steps.ensure_worktree import EnsureWorktreeStep
-
         ctx = _make_ctx(tmp_path, branch_name="")
         step = EnsureWorktreeStep()
         result = await step.execute(ctx)
@@ -263,8 +242,6 @@ class TestEnsureWorktreeStep:
         assert "branch_name" in result.error
 
     async def test_rejects_project_dir_as_worktree(self, tmp_path: Path) -> None:
-        from sova.core.steps.ensure_worktree import EnsureWorktreeStep
-
         project = tmp_path / "proj"
         ctx = _make_ctx(
             tmp_path,
@@ -281,8 +258,6 @@ class TestEnsureWorktreeStep:
             assert await step.can_skip(ctx) is False
 
     async def test_validate_output_rejects_project_dir(self, tmp_path: Path) -> None:
-        from sova.core.steps.ensure_worktree import EnsureWorktreeStep
-
         project = tmp_path / "proj"
         ctx = _make_ctx(tmp_path, worktree_dir=project, project_dir=project)
         step = EnsureWorktreeStep()
@@ -294,8 +269,6 @@ class TestEnsureWorktreeStep:
         assert "project root" in gate.reason
 
     async def test_resolve_base_branch_falls_back_to_origin(self, tmp_path: Path) -> None:
-        from sova.core.steps.ensure_worktree import EnsureWorktreeStep
-
         fail = MagicMock(success=False)
         ok = MagicMock(success=True, stdout="abc123\n")
         with patch("sova.core.steps.ensure_worktree.run", new_callable=AsyncMock, side_effect=[fail, ok]):
@@ -304,8 +277,6 @@ class TestEnsureWorktreeStep:
         assert branch == "origin/feat/test"
 
     async def test_resolve_base_branch_returns_name_when_unresolved(self, tmp_path: Path) -> None:
-        from sova.core.steps.ensure_worktree import EnsureWorktreeStep
-
         fail = MagicMock(success=False)
         with patch("sova.core.steps.ensure_worktree.run", new_callable=AsyncMock, return_value=fail):
             branch = await EnsureWorktreeStep._resolve_base_branch("feat/test", tmp_path)
@@ -320,8 +291,6 @@ class TestEnsureWorktreeStep:
 
 class TestSyncStepTaskFetch:
     async def test_preserves_existing_task(self, tmp_path: Path) -> None:
-        from sova.core.steps.sync import SyncStep
-
         existing_task = Task(id="42", title="Already set")
         adapter = _mock_adapter()
         ctx = _make_ctx(tmp_path, adapter=adapter, task=existing_task)
@@ -339,8 +308,6 @@ class TestSyncStepTaskFetch:
         adapter.get_task.assert_not_awaited()
 
     async def test_sync_succeeds_even_if_task_fetch_fails(self, tmp_path: Path) -> None:
-        from sova.core.steps.sync import SyncStep
-
         adapter = _mock_adapter()
         adapter.get_task.side_effect = RuntimeError("GitHub API down")
         ctx = _make_ctx(tmp_path, adapter=adapter)
@@ -365,8 +332,6 @@ class TestSyncStepTaskFetch:
 class TestWorktreeStepJira:
     async def test_jira_branch_name_uses_project_key(self, tmp_path: Path) -> None:
         """JIRA projects should produce feat/PROJKEY-N-slug branch names."""
-        from sova.core.steps.create_worktree import WorktreeStep
-
         ctx = _make_ctx(tmp_path, issue_number="48767")
         ctx.task = Task(id="48767", title="Add security logging")
         ctx.config = ProjectConfig(
@@ -392,8 +357,6 @@ class TestWorktreeStepJira:
 
 class TestRebaseStep:
     async def test_rebase_with_conflicts_resolved(self, tmp_path: Path) -> None:
-        from sova.core.steps.rebase import RebaseStep
-
         ctx = _make_ctx(tmp_path, branch_name="feat/test", worktree_dir=tmp_path / "worktree")
         step = RebaseStep()
 
@@ -411,8 +374,6 @@ class TestRebaseStep:
         assert "2 conflicts resolved" in result.summary
 
     async def test_rebase_failure(self, tmp_path: Path) -> None:
-        from sova.core.steps.rebase import RebaseStep
-
         ctx = _make_ctx(tmp_path, branch_name="feat/test", worktree_dir=tmp_path / "worktree")
         step = RebaseStep()
 
@@ -427,8 +388,6 @@ class TestRebaseStep:
         assert "Unresolved conflicts" in result.error
 
     async def test_gate_check_detects_rebase_in_progress(self, tmp_path: Path) -> None:
-        from sova.core.steps.rebase import RebaseStep
-
         ctx = _make_ctx(tmp_path / "project", worktree_dir=tmp_path)
         step = RebaseStep()
 
@@ -444,8 +403,6 @@ class TestRebaseStep:
         assert not gate.passed
 
     async def test_gate_check_passes_when_clean(self, tmp_path: Path) -> None:
-        from sova.core.steps.rebase import RebaseStep
-
         ctx = _make_ctx(tmp_path / "project", worktree_dir=tmp_path)
         step = RebaseStep()
 
@@ -459,8 +416,6 @@ class TestRebaseStep:
         assert gate.passed
 
     async def test_gate_check_fails_when_git_dir_unknown(self, tmp_path: Path) -> None:
-        from sova.core.steps.rebase import RebaseStep
-
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
         step = RebaseStep()
 
@@ -472,8 +427,6 @@ class TestRebaseStep:
         assert "Cannot determine git directory" in gate.reason
 
     async def test_ensure_claude_artifacts_called_on_success(self, tmp_path: Path) -> None:
-        from sova.core.steps.rebase import RebaseStep
-
         ctx = _make_ctx(
             tmp_path,
             branch_name="feat/test",
@@ -496,8 +449,6 @@ class TestRebaseStep:
         mock_artifacts.assert_called_once_with(tmp_path / "project", tmp_path / "worktree")
 
     async def test_can_skip_when_completed(self, tmp_path: Path) -> None:
-        from sova.core.steps.rebase import RebaseStep
-
         ctx = _make_ctx(tmp_path, completed_steps=frozenset({"rebase"}))
         step = RebaseStep()
         assert await step.can_skip(ctx)
@@ -512,8 +463,6 @@ class TestRebaseStep:
 class TestRebaseWithConflictResolution:
     async def test_clean_rebase_stashes_and_restores_dirty_worktree(self, tmp_path: Path) -> None:
         """Unstaged changes are stashed before rebasing and restored after."""
-        from sova.git.operations import rebase_with_conflict_resolution
-
         entries = "theirs\0On main: other\nours\0On feat: sova-rebase-1\n"
         with (
             patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run,
@@ -541,8 +490,6 @@ class TestRebaseWithConflictResolution:
 
     async def test_unstaged_changes_no_conflict_surfaces_real_error(self, tmp_path: Path) -> None:
         """When rebase fails for a non-conflict reason, the real error is reported."""
-        from sova.git.operations import rebase_with_conflict_resolution
-
         with patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run:
             mock_run.side_effect = [
                 MagicMock(success=True),  # fetch
@@ -559,8 +506,6 @@ class TestRebaseWithConflictResolution:
         assert "index mismatch" in result.error
 
     async def test_conflict_resolution_fails_aborts(self, tmp_path: Path) -> None:
-        from sova.git.operations import rebase_with_conflict_resolution
-
         with (
             patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run,
             patch("sova.core.agent_dispatch.dispatch_runtime_prompt", new_callable=AsyncMock) as mock_llm,

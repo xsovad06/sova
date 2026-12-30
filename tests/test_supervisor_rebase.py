@@ -10,10 +10,12 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from sova.core.state import TaskStatus
 from sova.db.models import Base, IssueLifecycle, TaskRun
 from sova.git.pr import PRLookupError
+from sova.git.rebase import RebaseFailure, RebaseResult
 from sova.supervisor import rebase as rebase_module
 from sova.supervisor.rebase import (
     PRE_PUSH_HOOK_TIMEOUT,
@@ -440,9 +442,6 @@ class TestAttemptAutoRebaseExecution:
 
     @pytest.mark.asyncio
     async def test_keeps_a_worktree_that_could_not_be_put_back(self, tmp_path: Path) -> None:
-        from sova.git.rebase import RebaseFailure
-        from sova.supervisor.rebase import attempt_auto_rebase
-
         factory, _session, mock_task_run, pr_info = self._setup_mocks()
         ops = _make_ops()
         self._cfg_mock(ops)
@@ -606,8 +605,6 @@ class TestAttemptAutoRebaseExecution:
 
     @pytest.mark.asyncio
     async def test_rebase_step_failure_carries_its_cause_and_files(self, tmp_path: Path) -> None:
-        from sova.git.rebase import RebaseFailure, RebaseResult
-
         factory, session, mock_task_run, pr_info = self._setup_mocks()
         ops = _make_ops()
         self._cfg_mock(ops)
@@ -707,8 +704,6 @@ class TestRunningRebaseStaleAfter:
 @pytest.fixture
 async def real_session_factory(tmp_path: Path):
     """A file-backed SQLite session factory, so two callers hold separate connections as two processes would."""
-    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'rebase.db'}")
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)

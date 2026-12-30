@@ -32,6 +32,7 @@ from sova.adapters.review_threads import (
     ReviewFinding,
     ReviewSnapshot,
     RoundContext,
+    TreeDrift,
     apply_dispositions,
     build_findings,
     claim_fingerprint,
@@ -55,6 +56,7 @@ from sova.adapters.review_threads import (
 )
 from sova.adapters.review_threads import _is_sova_reply as is_sova_reply
 from sova.cli.app import app
+from sova.cli.commands.finish_address import _unpushed
 from sova.config.models import CIConfig, ProjectConfig
 from sova.core.ownership import OPERATOR_START_ENV
 from sova.git import pr_phases, required_checks
@@ -81,6 +83,7 @@ from sova.utils.review_markers import (
     parse_handled_refs,
     parse_waiting_rows,
 )
+from sova.utils.shell import run
 from tests.process_fakes import FakeGh, git
 
 _HEAD = "892372e3512475e42638ffe7cab9a14d0734a2b5"
@@ -1814,9 +1817,6 @@ class TestFinishAddressCliReviewFixes:
 
 class TestUnpushed:
     async def test_local_commits_on_top_of_the_remote_head_are_unpushed(self, tmp_path: Path, monkeypatch) -> None:
-        from sova.cli.commands.finish_address import _unpushed
-        from sova.utils.shell import run
-
         env = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
         for key, value in env.items():
             monkeypatch.setenv(key, value)
@@ -2321,9 +2321,6 @@ class TestRepeatOfAFailedWrite:
 
 class TestUnpushedAfterARebase:
     async def test_a_rebased_branch_whose_push_failed_is_unpushed(self, tmp_path: Path, monkeypatch) -> None:
-        from sova.cli.commands.finish_address import _unpushed
-        from sova.utils.shell import run
-
         for key, value in {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}.items():
             monkeypatch.setenv(key, value)
         monkeypatch.chdir(tmp_path)
@@ -2481,8 +2478,6 @@ def _after_later_step(
 ) -> tuple[list, dict[str, str]]:
     """Verify a decision on the snapshot's one finding, checked at ``_CHECKED``, after a later step changed
     ``later`` and left ``_TREE``."""
-    from sova.adapters.review_threads import TreeDrift
-
     drift = TreeDrift(later=frozenset(later), fix=None if fix is None else frozenset(fix))
     decided = _decision(snapshot.findings[0], status, checked_tree=_CHECKED, **decision)
     return _verify([decided], snapshot, tree_changes={_TREE: "validate"}, tree_drift={_CHECKED: drift})

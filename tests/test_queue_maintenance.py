@@ -10,6 +10,8 @@ import pytest
 from sova.adapters.base import AdapterError, Task, TaskState
 from sova.adapters.priority import Priority
 from sova.config.models import NetworkGuardConfig, SupervisorConfig
+from sova.db.session import close_db, get_session_factory, init_db
+from sova.knowledge.assessments import set_assessment
 from sova.supervisor.dependency_graph import invalidate_graph_cache
 from sova.supervisor.gates import BlockReason
 from sova.supervisor.queue_maintenance import (
@@ -346,8 +348,6 @@ class TestMaintainQueueLocalAssessment:
 
     @pytest.fixture
     async def session_factory(self, tmp_path: Path):
-        from sova.db.session import close_db, get_session_factory, init_db
-
         await init_db(tmp_path, run_migrations=False)
         yield await get_session_factory(tmp_path)
         await close_db()
@@ -358,8 +358,6 @@ class TestMaintainQueueLocalAssessment:
         """`labels=[]` stands for a tracker whose RESEARCHED state is not
         itself label-derived (see `test_pipeline_state_label_does_not_exclude_...`
         for the GitHub-realistic case where a pipeline-state label is present)."""
-        from sova.knowledge.assessments import set_assessment
-
         async with session_factory() as session:
             await set_assessment(
                 session, issue_number="40", project_slug="test/repo", suitability="human_only", reasoning="test"

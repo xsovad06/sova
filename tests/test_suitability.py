@@ -4,9 +4,13 @@ from __future__ import annotations
 
 from sova.adapters.base import Task, TaskState
 from sova.adapters.priority import Priority
+from sova.knowledge.assessments import SUITABILITY_SHORTHANDS
 from sova.supervisor.dependency_graph import DependencyGraph
 from sova.supervisor.labels import labels_replaced_by
 from sova.supervisor.suitability import (
+    _LOCAL_HUMAN_ONLY,
+    _LOCAL_INTERACTIVE,
+    _LOCAL_READY,
     AGENT_ELIGIBLE_MODES,
     CROSS_REPO_BLOCKER,
     RankedTask,
@@ -139,9 +143,6 @@ class TestLocalAssessmentValuesMatchStorage:
         unmatched `local_assessment` value fails open, since it stops
         blocking the issue).
         """
-        from sova.knowledge.assessments import SUITABILITY_SHORTHANDS
-        from sova.supervisor.suitability import _LOCAL_HUMAN_ONLY, _LOCAL_INTERACTIVE, _LOCAL_READY
-
         assert set(SUITABILITY_SHORTHANDS.values()) == {_LOCAL_READY, _LOCAL_INTERACTIVE, _LOCAL_HUMAN_ONLY}
 
 

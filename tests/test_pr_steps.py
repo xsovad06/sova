@@ -13,6 +13,10 @@ import pytest
 
 from sova.adapters.base import Task, TaskState
 from sova.config.models import ProjectConfig, TaskSourceConfig
+from sova.core.steps.create_pr import CreatePRStep, _title_from_branch
+from sova.core.steps.handoff_to_reviewer import HandoffToReviewerStep
+from sova.core.steps.handoff_to_user import HandoffToUserStep
+from sova.llm.models import LLMResult
 from tests.core_helpers import _make_ctx, _mock_adapter
 
 # Every test in this module runs against the shared per-worker in-memory DB
@@ -22,8 +26,6 @@ pytestmark = pytest.mark.usefixtures("reset_db_rows")
 
 class TestCreatePRStep:
     async def test_gate_check_requires_pr_number(self, tmp_path: Path) -> None:
-        from sova.core.steps.create_pr import CreatePRStep
-
         ctx = _make_ctx(tmp_path, pr_number=None)
         step = CreatePRStep()
         gate = await step.validate_output(ctx)
@@ -41,9 +43,6 @@ class TestCreatePRStep:
         _find,
         tmp_path: Path,
     ) -> None:
-        from sova.core.steps.create_pr import CreatePRStep
-        from sova.llm.models import LLMResult
-
         mock_run.side_effect = [
             MagicMock(success=True, stdout="sova/core/x.py\n"),  # git diff --name-only (scope inference)
             MagicMock(success=True, stdout="abc123 feat\n"),
@@ -66,8 +65,6 @@ class TestCreatePRStep:
 
     @patch("sova.core.steps.create_pr.git_ops.find_pr_for_issue", new_callable=AsyncMock)
     async def test_execute_adopts_existing_pr(self, mock_find, tmp_path: Path) -> None:
-        from sova.core.steps.create_pr import CreatePRStep
-
         mock_find.return_value = MagicMock(number=55, url="https://github.com/x/y/pull/55")
 
         adapter = _mock_adapter()
@@ -83,8 +80,6 @@ class TestCreatePRStep:
     @patch("sova.core.steps.create_pr.git_ops.find_pr_for_issue", new_callable=AsyncMock)
     async def test_execute_transitions_to_in_review_on_adopt(self, mock_find, tmp_path: Path) -> None:
         """Adopting an existing PR must still transition issue to IN_REVIEW."""
-        from sova.core.steps.create_pr import CreatePRStep
-
         mock_find.return_value = MagicMock(number=55, url="https://github.com/x/y/pull/55")
 
         adapter = _mock_adapter()
@@ -106,9 +101,6 @@ class TestCreatePRStep:
         _find,
         tmp_path: Path,
     ) -> None:
-        from sova.core.steps.create_pr import CreatePRStep
-        from sova.llm.models import LLMResult
-
         mock_run.side_effect = [
             MagicMock(success=True, stdout="sova/core/x.py\n"),  # git diff --name-only (scope inference)
             MagicMock(success=True, stdout="abc123 feat\n"),
@@ -142,9 +134,6 @@ class TestCreatePRStep:
         _find,
         tmp_path: Path,
     ) -> None:
-        from sova.core.steps.create_pr import CreatePRStep
-        from sova.llm.models import LLMResult
-
         mock_run.side_effect = [
             MagicMock(success=True, stdout="sova/core/x.py\n"),  # git diff --name-only (scope inference)
             MagicMock(success=True, stdout="abc123 feat\n"),
@@ -177,9 +166,6 @@ class TestCreatePRStepJira:
         _find,
         tmp_path: Path,
     ) -> None:
-        from sova.core.steps.create_pr import CreatePRStep
-        from sova.llm.models import LLMResult
-
         mock_run.side_effect = [
             MagicMock(success=True, stdout="abc123 feat\n"),
             MagicMock(success=True, stdout=" src/app.py | 1 +\n"),
@@ -220,9 +206,6 @@ class TestCreatePRStepDiffContent:
     @patch("sova.core.steps.create_pr.git_ops.create_pr")
     async def test_large_diff_is_truncated(self, mock_create_pr, mock_run, mock_invoke, _find, tmp_path: Path) -> None:
         """Large diffs should be truncated to avoid exceeding LLM context."""
-        from sova.core.steps.create_pr import CreatePRStep
-        from sova.llm.models import LLMResult
-
         large_diff = "diff --git a/src/file.py b/src/file.py\n" + ("+" + "x" * 100 + "\n") * 200
         mock_run.side_effect = [
             MagicMock(success=True, stdout="sova/core/x.py\n"),  # git diff --name-only (scope inference)
@@ -248,8 +231,6 @@ class TestHandoffToReviewerStep:
     @pytest.mark.parametrize("warning", [None, "Diff size warning: assessed trivial, diff scores epic"])
     async def test_diff_size_warning_reaches_details_only_when_set(self, tmp_path: Path, warning: str | None) -> None:
         """The address-review pipeline never runs DevelopStep, so its handoff gains no diff_size_warning key."""
-        from sova.core.steps.handoff_to_reviewer import HandoffToReviewerStep
-
         ctx = _make_ctx(tmp_path, adapter=_mock_adapter(), pr_number=42)
         ctx.diff_size_warning = warning
 
@@ -266,8 +247,6 @@ class TestHandoffToReviewerStep:
 
     async def test_resumed_run_handoff_carries_only_its_own_spend(self, tmp_path: Path) -> None:
         """Issue #1373: stale-run recovery stores the handoff's cost_usd on the run, so it must exclude the seed."""
-        from sova.core.steps.handoff_to_reviewer import HandoffToReviewerStep
-
         ctx = _make_ctx(
             tmp_path, adapter=_mock_adapter(), pr_number=42, cost_usd=Decimal("5.50"), prior_cost_usd=Decimal("4.00")
         )
@@ -282,8 +261,6 @@ class TestHandoffToReviewerStep:
         assert mock_file.call_args[0][1].details["cost_usd"] == "1.50"
 
     async def test_can_skip_when_completed(self, tmp_path: Path) -> None:
-        from sova.core.steps.handoff_to_reviewer import HandoffToReviewerStep
-
         ctx = _make_ctx(tmp_path, completed_steps=frozenset({"handoff_to_reviewer"}))
         step = HandoffToReviewerStep()
         assert await step.can_skip(ctx)
@@ -291,8 +268,6 @@ class TestHandoffToReviewerStep:
     @staticmethod
     async def _handoff_with_score(tmp_path: Path, score: int, *, gate_enabled: bool = True):
         """Run the step with a confidence score set and return the written handoff."""
-        from sova.core.steps.handoff_to_reviewer import HandoffToReviewerStep
-
         config = ProjectConfig(confidence={"enabled": True, "gate_enabled": gate_enabled})
         ctx = _make_ctx(tmp_path, adapter=_mock_adapter(), pr_number=42, config=config)
         ctx.confidence_score = score
@@ -347,8 +322,6 @@ class TestHandoffToReviewerStep:
 
 class TestHandoffToUserStep:
     async def test_writes_handoff_with_integrate_actions(self, tmp_path: Path) -> None:
-        from sova.core.steps.handoff_to_user import HandoffToUserStep
-
         ctx = _make_ctx(tmp_path, pr_number=42)
         step = HandoffToUserStep()
 
@@ -373,8 +346,6 @@ class TestHandoffToUserStep:
 
 class TestCreatePRTitleFromBranch:
     def test_bare_issue_branch_returns_update_fallback(self) -> None:
-        from sova.core.steps.create_pr import _title_from_branch
-
         assert _title_from_branch("feat/issue-48767") == "update"
 
 
@@ -399,9 +370,6 @@ class TestCreatePRStepTitleFallback:
         _find,
         tmp_path: Path,
     ) -> None:
-        from sova.core.steps.create_pr import CreatePRStep
-        from sova.llm.models import LLMResult
-
         mock_run.return_value = MagicMock(success=True, stdout="abc feat\n")
         mock_invoke.return_value = LLMResult(text="## Summary\n- stuff", model="sonnet", cost_usd=Decimal("0.01"))
         mock_create_pr.return_value = MagicMock(number=10, url="https://github.com/x/y/pull/10")
@@ -430,9 +398,6 @@ class TestCreatePRStepTitleFallback:
         tmp_path: Path,
     ) -> None:
         """Issueless runs should use branch name, not try the adapter."""
-        from sova.core.steps.create_pr import CreatePRStep
-        from sova.llm.models import LLMResult
-
         mock_run.return_value = MagicMock(success=True, stdout="abc feat\n")
         mock_invoke.return_value = LLMResult(text="## Summary\n- stuff", model="sonnet", cost_usd=Decimal("0.01"))
         mock_create_pr.return_value = MagicMock(number=10, url="https://github.com/x/y/pull/10")
@@ -456,8 +421,6 @@ class TestCreatePRStepTitleFallback:
 class TestCreatePRStepIssueless:
     async def test_pr_body_truncates_long_issue_body(self, tmp_path: Path) -> None:
         """Issue body excerpts longer than 500 chars should be truncated."""
-        from sova.core.steps.create_pr import CreatePRStep
-
         long_body = "x" * 600
         ctx = _make_ctx(tmp_path, branch_name="feat/issue-42", task=Task(id="42", title="Big", body=long_body))
         body = CreatePRStep._build_fallback_body(ctx, "Big", "abc feat", "x.py | 3 +++")
@@ -471,8 +434,6 @@ class TestHandoffToReviewerRereview:
     an approving verdict on the new head without a human click."""
 
     async def test_address_review_variant_writes_rereview_handoff(self, tmp_path: Path) -> None:
-        from sova.core.steps.handoff_to_reviewer import HandoffToReviewerStep
-
         adapter = _mock_adapter()
         ctx = _make_ctx(tmp_path, adapter=adapter, pr_number=42)
         ctx.task_run_id = 1

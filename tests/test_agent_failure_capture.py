@@ -8,10 +8,18 @@ site) lives in tests/test_llm.py::TestExtractFailureDetail.
 from __future__ import annotations
 
 from collections import deque
+from decimal import Decimal
+from unittest.mock import MagicMock
 
 import pytest
 
-from sova.runs.db import _build_exit_failure_message
+from sova.db.models import TaskRun
+from sova.db.session import get_session
+from sova.ipc.control import TerminationRecord
+from sova.runs import db as agent_db
+from sova.runs.db import _build_exit_failure_message, _classify_exit_status, _finalize_task_run
+from sova.runs.pool import AgentState
+from sova.work.feed import FeedEventSeverity
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``).
@@ -39,11 +47,6 @@ class TestClassifyExitStatus:
     """_classify_exit_status() (issue #978): stop() record wins, else signal shape, else failed."""
 
     def test_deliberate_stop_wins_regardless_of_exit_code(self) -> None:
-        from unittest.mock import MagicMock
-
-        from sova.ipc.control import TerminationRecord
-        from sova.runs.db import _classify_exit_status
-
         agent = MagicMock()
         agent.process.termination_record = TerminationRecord(cause="manual_stop", requester="dashboard", signal=15)
 
@@ -53,10 +56,6 @@ class TestClassifyExitStatus:
         assert reason == "manual_stop"
 
     def test_ordinary_nonzero_exit_with_no_record_is_failed(self) -> None:
-        from unittest.mock import MagicMock
-
-        from sova.runs.db import _classify_exit_status
-
         agent = MagicMock()
         agent.process.termination_record = None
 
@@ -69,10 +68,6 @@ class TestMemorySnapshotText:
     """_memory_snapshot_text() (issue #978): fails open, never raises."""
 
     def test_returns_none_on_psutil_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from unittest.mock import MagicMock
-
-        from sova.runs import db as agent_db
-
         monkeypatch.setattr(agent_db, "_PSUTIL_AVAILABLE", True)
         broken_psutil = MagicMock()
         broken_psutil.virtual_memory.side_effect = RuntimeError("boom")
@@ -81,10 +76,6 @@ class TestMemorySnapshotText:
         assert agent_db._memory_snapshot_text() is None
 
     def test_returns_formatted_snapshot(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from unittest.mock import MagicMock
-
-        from sova.runs import db as agent_db
-
         monkeypatch.setattr(agent_db, "_PSUTIL_AVAILABLE", True)
         fake_psutil = MagicMock()
         fake_psutil.virtual_memory.return_value = MagicMock(available=1 * 1024**3, total=8 * 1024**3)
@@ -107,11 +98,6 @@ class TestEmitFinalizeEventSeverity:
     """
 
     def _capture_severity(self, monkeypatch: pytest.MonkeyPatch, status: str) -> object:
-        from decimal import Decimal
-        from unittest.mock import MagicMock
-
-        from sova.runs import db as agent_db
-
         captured = {}
 
         def fake_emit_safe(*args, **kwargs):
@@ -125,8 +111,6 @@ class TestEmitFinalizeEventSeverity:
         return captured["severity"]
 
     def test_stopped_is_warning_not_success(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from sova.work.feed import FeedEventSeverity
-
         assert self._capture_severity(monkeypatch, "stopped") == FeedEventSeverity.warning
 
 
@@ -134,13 +118,6 @@ class TestFinalizeTaskRunEnrichedMessage:
     """Integration: _finalize_task_run() must persist the enriched message."""
 
     async def test_finalize_with_no_output_produces_minimal_message(self) -> None:
-        from unittest.mock import MagicMock
-
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session
-        from sova.runs.db import _finalize_task_run
-        from sova.runs.pool import AgentState
-
         async with await get_session() as session:
             async with session.begin():
                 run = TaskRun(
@@ -178,9 +155,6 @@ class TestFinalizeTaskRunEnrichedMessage:
 
 async def _seed_task_run(**overrides: object) -> int:
     """Insert a TaskRun for the finalize integration tests and return its id."""
-    from sova.db.models import TaskRun
-    from sova.db.session import get_session
-
     defaults: dict = {"issue_number": "978", "role": "developer", "status": "running"}
     defaults.update(overrides)
 
@@ -193,10 +167,6 @@ async def _seed_task_run(**overrides: object) -> int:
 
 
 def _make_mock_agent(process: object = None):
-    from unittest.mock import MagicMock
-
-    from sova.runs.pool import AgentState
-
     mock_agent = MagicMock(spec=AgentState)
     mock_agent.last_result_cost = 0
     mock_agent.runtime_model = None
@@ -218,11 +188,6 @@ class TestFinalizeTaskRunTerminationReason:
     """Integration: _finalize_task_run() persists status + termination_reason (issue #978)."""
 
     async def test_external_signal_persists_interrupted_and_reason(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session
-        from sova.runs import db as agent_db
-        from sova.runs.db import _finalize_task_run
-
         monkeypatch.setattr(agent_db, "_PSUTIL_AVAILABLE", False)
 
         run_id = await _seed_task_run()

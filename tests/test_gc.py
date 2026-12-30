@@ -8,8 +8,14 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from sova.dashboard.app import _startup_gc
 from sova.git.worktree import (
     GCEntry,
+    GCResult,
+    _branch_merged,
+    _list_local_branches,
+    _list_stashes,
+    _stashes_for,
     cleanup_by_issue_state,
 )
 from sova.utils.shell import ShellResult
@@ -207,16 +213,12 @@ class TestHelperFunctions:
     """Direct tests for private helper functions to improve coverage."""
 
     async def test_list_local_branches_failure(self) -> None:
-        from sova.git.worktree import _list_local_branches
-
         with patch("sova.git.worktree.run", new_callable=AsyncMock) as mock_run:
             mock_run.return_value = _fail()
             result = await _list_local_branches(Path("/repo"))
         assert result == []
 
     async def test_list_local_branches_current_branch_fail(self) -> None:
-        from sova.git.worktree import _list_local_branches
-
         with patch("sova.git.worktree.run", new_callable=AsyncMock) as mock_run:
             mock_run.side_effect = [
                 _ok(stdout="main\nfeat/issue-42\n"),
@@ -226,16 +228,12 @@ class TestHelperFunctions:
         assert result == []
 
     async def test_list_stashes_success(self) -> None:
-        from sova.git.worktree import _list_stashes
-
         with patch("sova.git.worktree.run", new_callable=AsyncMock) as mock_run:
             mock_run.return_value = _ok(stdout="stash@{0}: On main: WIP\nstash@{1}: On feat: save\n")
             result = await _list_stashes(Path("/repo"))
         assert len(result) == 2
 
     async def test_list_stashes_failure(self) -> None:
-        from sova.git.worktree import _list_stashes
-
         with patch("sova.git.worktree.run", new_callable=AsyncMock) as mock_run:
             mock_run.return_value = _fail()
             result = await _list_stashes(Path("/repo"))
@@ -274,9 +272,6 @@ class TestStartupGC:
     """Tests for dashboard startup GC integration."""
 
     async def test_startup_gc_logs_on_cleanup(self, tmp_path: Path) -> None:
-        from sova.dashboard.app import _startup_gc
-        from sova.git.worktree import GCResult
-
         gc = GCResult(
             removed_worktrees=_worktree_entries(2), removed_branches=_branch_entries(1), stashes_found=["stash@{0}"]
         )
@@ -293,9 +288,6 @@ class TestStartupGC:
             )
 
     async def test_startup_gc_no_log_when_nothing_removed(self, tmp_path: Path) -> None:
-        from sova.dashboard.app import _startup_gc
-        from sova.git.worktree import GCResult
-
         gc = GCResult()
         with (
             patch("sova.git.worktree.cleanup_by_issue_state", new_callable=AsyncMock, return_value=gc),
@@ -305,8 +297,6 @@ class TestStartupGC:
             mock_log.info.assert_not_called()
 
     async def test_startup_gc_handles_failure(self, tmp_path: Path) -> None:
-        from sova.dashboard.app import _startup_gc
-
         with (
             patch(
                 "sova.git.worktree.cleanup_by_issue_state",
@@ -332,8 +322,6 @@ class TestStashesFor:
         ],
     )
     def test_matches_the_branch_field_only(self, line: str, kept: bool) -> None:
-        from sova.git.worktree import _stashes_for
-
         assert _stashes_for([line], {"feat/issue-42"}) == ([line] if kept else [])
 
 
@@ -349,8 +337,6 @@ class TestBranchMerged:
         ids=["merged-upstream", "unmerged-upstream", "head-merged", "head-unmerged"],
     )
     async def test_upstream_first_then_head(self, results: list[ShellResult], merged: bool) -> None:
-        from sova.git.worktree import _branch_merged
-
         with patch("sova.git.worktree.run", new_callable=AsyncMock, side_effect=results):
             assert await _branch_merged("feat/issue-42", Path("/repo")) is merged
 

@@ -10,17 +10,25 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from sova.config.models import NotificationConfig, PRMonitorConfig, ProjectConfig, SupervisorConfig
-from sova.supervisor.pr_monitor import PRMonitor, PRSnapshot, _is_coderabbit_rate_limited
+from sova.config.models import NotificationConfig as _NC
+from sova.config.models import PRMonitorConfig as _PMC
+from sova.supervisor import github_quota
+from sova.supervisor.github_quota import get_github_quota_tracker
+from sova.supervisor.pr_monitor import (
+    _NOTIFY_STATES,
+    PRMonitor,
+    PRSnapshot,
+    _is_coderabbit_rate_limited,
+    _rate_check_cache,
+    create_monitors_for_projects,
+)
 from sova.utils.shell import ShellResult
-from sova.work.pr_state import ComputedPRState
+from sova.work.pr_state import ComputedPRState, compute_pr_state
 
 
 @pytest.fixture(autouse=True)
 def _clear_rate_limit_trackers() -> None:
     """Ensure rate limit tracker state does not leak between tests."""
-    from sova.supervisor import github_quota
-    from sova.supervisor.pr_monitor import _rate_check_cache
-
     github_quota._trackers.clear()
     _rate_check_cache.clear()
 
@@ -120,8 +128,6 @@ class TestStateTransitionNotifications:
         APPROVED_CI_GREEN (see TestComputePrState.test_approved_with_no_ci_is_green in
         test_pr_state.py), which must fire notify_on_ready_to_merge, not notify_on_approval.
         """
-        from sova.work.pr_state import compute_pr_state
-
         computed_state = compute_pr_state(
             is_draft=False,
             review_decision="APPROVED",
@@ -185,8 +191,6 @@ class TestStateTransitionNotifications:
         branch protection awaiting a required review) must compute to APPROVED, not
         APPROVED_CI_GREEN, so it never fires notify_on_ready_to_merge while GitHub itself
         still blocks the merge (CodeRabbit, PR #1114)."""
-        from sova.work.pr_state import compute_pr_state
-
         computed_state = compute_pr_state(
             is_draft=False,
             review_decision="APPROVED",
@@ -318,8 +322,6 @@ def _set_respect_ownership(project_dir: Path, value: bool) -> None:
 
 async def _poll_with_gh(monitor: PRMonitor, prs: list[dict], *, limited: bool) -> list[tuple[str, str]]:
     """Run one poll cycle and return its ``gh pr`` calls as (subcommand, PR number)."""
-    from sova.supervisor.pr_monitor import _rate_check_cache
-
     _rate_check_cache.clear()
     body = "## Review limit reached" if limited else "Here is my review."
     comments = json.dumps({"comments": [{"author": {"login": "coderabbitai"}, "body": body}]})
@@ -636,11 +638,6 @@ class TestGhEnvFailure:
 class TestMultiProjectMonitor:
     def test_failing_project_config_does_not_block_others(self, tmp_path: Path) -> None:
         """One project failing config load should not prevent other monitors."""
-        from sova.config.models import NotificationConfig as _NC
-        from sova.config.models import PRMonitorConfig as _PMC
-        from sova.config.models import ProjectConfig
-        from sova.supervisor.pr_monitor import create_monitors_for_projects
-
         good_cfg = ProjectConfig(
             github_repo="owner/good",
             github_user="user1",
@@ -675,8 +672,6 @@ class TestMultiProjectMonitor:
 class TestNotifyStatesValidation:
     def test_all_notify_states_map_to_real_config_fields(self) -> None:
         """Every value in _NOTIFY_STATES must be a valid PRMonitorConfig field."""
-        from sova.supervisor.pr_monitor import _NOTIFY_STATES
-
         for state, flag in _NOTIFY_STATES.items():
             assert flag in PRMonitorConfig.model_fields, f"_NOTIFY_STATES[{state!r}] references unknown field {flag!r}"
 
@@ -690,8 +685,6 @@ class TestPRMonitorRateLimitGate:
     @pytest.mark.asyncio
     async def test_poll_cycle_skips_when_rate_limited(self, tmp_path: Path) -> None:
         """PR monitor should skip its entire poll cycle when the GitHub API is rate limited."""
-        from sova.supervisor.github_quota import get_github_quota_tracker
-
         tracker = get_github_quota_tracker("testuser")
         with patch.object(tracker, "_emit_hit_event"):
             tracker.record_rate_limit_hit()

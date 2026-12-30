@@ -13,6 +13,7 @@ import pytest
 from sova.adapters.base import Task, TaskState
 from sova.config.models import ProjectConfig, SupervisorConfig
 from sova.db.models import TaskRun
+from sova.db.session import get_session_factory
 from sova.supervisor.dependency_graph import DependencyGraph
 from sova.supervisor.gates.research_lookahead import (
     RESEARCHED,
@@ -51,8 +52,6 @@ def _config(**supervisor: object) -> ProjectConfig:
 
 @pytest.fixture
 async def session_factory(reset_db_rows: None, tmp_path: Path):
-    from sova.db.session import get_session_factory
-
     return await get_session_factory(tmp_path)
 
 

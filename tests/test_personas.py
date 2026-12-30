@@ -5,6 +5,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import sova.commands.catalog as catalog
+import sova.knowledge.personas as personas
+from sova.knowledge.personas import package_json_mention
+
 # ---------------------------------------------------------------------------
 # personas.py: detect_persona
 # ---------------------------------------------------------------------------
@@ -107,8 +111,6 @@ def test_detect_persona_odoo_requires_odoo_keys(tmp_path: Path) -> None:
 
 def test_package_json_mention_no_file(tmp_path: Path) -> None:
     """package_json_mention returns False when no package.json."""
-    from sova.knowledge.personas import package_json_mention
-
     assert package_json_mention(tmp_path, "@patternfly/react-core") is False
 
 
@@ -128,8 +130,5 @@ def test_detect_persona_patternfly(tmp_path: Path) -> None:
 
 
 def test_load_persona_and_packaged_persona_lookup_are_gone() -> None:
-    import sova.commands.catalog as catalog
-    import sova.knowledge.personas as personas
-
     assert not hasattr(personas, "load_persona")
     assert not hasattr(catalog, "get_personas_dir")

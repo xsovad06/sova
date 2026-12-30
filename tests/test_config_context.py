@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from sova.config.context import (
@@ -32,8 +33,6 @@ class TestNoHandRolledFallbackChain:
     """Every project-dir fallback goes through resolve_project_dir(), so no two callers can disagree."""
 
     def test_no_module_chains_get_project_dir_with_or(self) -> None:
-        import re
-
         pattern = re.compile(r"get_project_dir\(\)\s+or\b")
         sova_root = Path(__file__).resolve().parent.parent / "sova"
         offenders = [

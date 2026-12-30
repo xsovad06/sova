@@ -15,10 +15,12 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
+from sova.adapters.external_reviews import ExternalCheckStatus
 from sova.config.models import (
     CodeRabbitConfig,
     CodeRabbitQuotaConfig,
     ExternalReviewsConfig,
+    NotificationConfig,
     PRMonitorConfig,
     ProjectConfig,
 )
@@ -32,11 +34,18 @@ from sova.core.coderabbit_requests import (
     request_loop_alive,
     review_request_queued_at,
 )
+from sova.core.context import ExecutionContext
+from sova.core.steps.base import trigger_coderabbit_review
+from sova.core.steps.create_pr import CreatePRStep
+from sova.core.steps.wait_for_external_reviews import WaitForExternalReviewsStep
+from sova.dashboard import app as app_module
+from sova.dashboard.services import daemon_registry
 from sova.db.models import CodeRabbitEvent
 from sova.db.session import get_session
-from sova.git.pr import PROpenState
+from sova.git.pr import PRInfo, PROpenState
 from sova.supervisor import review_requests
 from sova.supervisor.coderabbit_quota import get_quota_status
+from sova.supervisor.pr_monitor import PRMonitor, PRSnapshot
 from sova.supervisor.review_requests import ReviewRequestLoop, post_next_request
 from sova.utils.shell import ShellResult
 
@@ -150,10 +159,6 @@ class TestQueueReviewRequest:
 
 class TestCreatePRNeverWaitsForASlot:
     async def test_the_pr_opens_and_the_run_goes_on_with_no_slot_free(self, served: Path) -> None:
-        from sova.core.context import ExecutionContext
-        from sova.core.steps.create_pr import CreatePRStep
-        from sova.git.pr import PRInfo
-
         await _add(3, "review", minutes_ago=1)
         ctx = ExecutionContext(
             project_dir=served, issue_number="42", config=_config(), adapter=AsyncMock(), branch_name="feat/42"
@@ -176,8 +181,6 @@ class TestCreatePRNeverWaitsForASlot:
         assert await review_request_queued_at(ctx.config, 10, project_dir=served) is not None
 
     async def test_a_direct_post_drops_the_request_a_stopped_server_left(self, tmp_path: Path) -> None:
-        from sova.core.steps.base import trigger_coderabbit_review
-
         await _add(10, REQUEST_PENDING, minutes_ago=1, review_id="request-10")
         ctx = MagicMock(config=_config(), project_dir=tmp_path, adapter=AsyncMock())
         await trigger_coderabbit_review(ctx, 10, step="create_pr")
@@ -315,9 +318,6 @@ class TestWaitForExternalReviews:
         project_dir: Path, tools: list[str], polls: list[list[bool]], *, timeout: int | None = None
     ) -> tuple[str, list[list[str]]]:
         """Run the step on *polls* (completed flags per tool), returning its summary and the tools of each poll."""
-        from sova.adapters.external_reviews import ExternalCheckStatus
-        from sova.core.steps.wait_for_external_reviews import WaitForExternalReviewsStep
-
         asked: list[list[str]] = []
 
         async def _statuses(_pr: int, *, tools: list[str], **_kwargs: object) -> list[ExternalCheckStatus]:
@@ -356,9 +356,6 @@ class TestMonitorFollowsUpARefusal:
 
     @staticmethod
     async def _transition(project_dir: Path, *, quota: bool, was: bool, now: bool, retry: bool = True) -> AsyncMock:
-        from sova.config.models import NotificationConfig
-        from sova.supervisor.pr_monitor import PRMonitor, PRSnapshot
-
         monitor = PRMonitor(
             project_dir=project_dir,
             monitor_config=PRMonitorConfig(auto_retry_coderabbit=retry),
@@ -481,9 +478,6 @@ class TestReviewRequestLoop:
 @pytest.fixture
 async def clean_registry(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[ModuleType]:
     """The app module with an empty component registry; stops any loop a test started."""
-    from sova.dashboard import app as app_module
-    from sova.dashboard.services import daemon_registry
-
     monkeypatch.setattr(review_requests, "post_next_request", AsyncMock())
     previous = daemon_registry.get_daemon_components()
     daemon_registry.set_daemon_components({})
