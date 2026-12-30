@@ -32,6 +32,7 @@ from sova.runs.db import _fetch_output_lines
 from sova.runs.pool import AgentState, _strip_command_prefix
 from sova.utils.logging import get_logger
 from sova.utils.review_markers import (
+    ANSWER_KEPT_MARKER,
     SOVA_ADDRESSED_MARKER_RE,
     SOVA_VERDICT_MARKER_RE,
     UNPUSHED_FIX_REASON,
@@ -352,6 +353,11 @@ class _RunSummary(NamedTuple):
 
     waiting: int = 0
     stopped_on_decisions: bool = False  # it leaves a finding for the operator, on the PR's head, and claims no fix
+    answer_kept: bool = False  # it declined as the operator answered, on the PR's head, and claims no fix
+
+    @property
+    def done_without_push(self) -> bool:
+        return self.stopped_on_decisions or self.answer_kept
 
 
 # How a summary row opens when the cycle claims it changed the code, pushed or not. "Already fixed at" claims no such
@@ -401,9 +407,19 @@ async def _fetch_run_summary(agent: AgentState) -> _RunSummary | None:
         return _RunSummary()
     marker = SOVA_ADDRESSED_MARKER_RE.search(newest["body"])
     claims_fix = any(action.startswith(_FIX_CLAIMS) for _, action in parse_summary_rows(newest["body"]))
-    waiting = len(parse_waiting_rows(newest["body"]))
+    rows = parse_waiting_rows(newest["body"])
+    if any(row["answer"] for row in rows):
+        # The operator's answer is written into the summary just before the run it starts. A summary that still
+        # carries one was not rewritten by this run, which then did nothing with the answer.
+        return _RunSummary()
+    waiting = len(rows)
     on_head = names_commit(marker.group(1) if marker else None, found.head_sha)
-    return _RunSummary(waiting, stopped_on_decisions=waiting > 0 and on_head and not claims_fix)
+    unchanged = on_head and not claims_fix
+    return _RunSummary(
+        waiting,
+        stopped_on_decisions=waiting > 0 and unchanged,
+        answer_kept=ANSWER_KEPT_MARKER in newest["body"] and unchanged,
+    )
 
 
 def _during_run(stamp: object, agent: AgentState) -> bool:
@@ -421,10 +437,10 @@ def _during_run(stamp: object, agent: AgentState) -> bool:
 
 
 async def _validate_unpushed_address_pr(agent: AgentState) -> OutcomeValidation:
-    """The outcome of an address-pr run on an unchanged head: done only when it stopped on the operator's decisions.
+    """The outcome of an address-pr run on an unchanged head: done only when the operator's decisions explain it.
 
-    Its own summary is the evidence (:func:`_read_run_summary`). A run that fixed or left nothing, or claims a fix it
-    never pushed, did not do its work.
+    Its own summary is the evidence (:func:`_read_run_summary`): it left findings for the operator, or declined one as
+    they answered. Any other run that fixed or left nothing, or claims a fix it never pushed, did not do its work.
     """
     summary = await _read_run_summary(agent)
     if summary is None:
@@ -433,7 +449,7 @@ async def _validate_unpushed_address_pr(agent: AgentState) -> OutcomeValidation:
             "whether it left findings for you",
             network_blocked=True,
         )
-    if not summary.stopped_on_decisions:
+    if not summary.done_without_push:
         return OutcomeValidation("address-pr completed without pushing changes")
     log.info("validate_address_pr.left_decisions", pr=agent.pr_number, findings=summary.waiting)
     return OutcomeValidation(None, decisions_left=summary.waiting)
@@ -568,7 +584,7 @@ async def _validate_address_pr_without_baseline(agent: AgentState) -> OutcomeVal
     if not _during_run(committed, agent):
         # The head is older than the run, so nothing was pushed: only a stop on the operator's decisions is an outcome.
         summary = await _read_run_summary(agent)
-        if summary is not None and summary.stopped_on_decisions:
+        if summary is not None and summary.done_without_push:
             return OutcomeValidation(None, decisions_left=summary.waiting)
         return OutcomeValidation(
             f"{prefix} and the head {head[:12]} the address summary names was not committed during this run",

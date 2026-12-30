@@ -20,7 +20,7 @@ from sova.ipc.notifications import NotificationKind
 from sova.runs.finalize import _downgrade_unproven_run, _notify_exit
 from sova.runs.outcome import OutcomeValidation, _validate_address_pr
 from sova.runs.pool import AgentState
-from sova.utils.review_markers import format_address_summary
+from sova.utils.review_markers import decide_waiting_row, format_address_summary
 
 _ME = "sova-bot"
 _HEAD = "0123456789abcdef0123456789abcdef01234567"
@@ -38,6 +38,12 @@ _DECLINED = {"description": "a bug", "action": "Declined: not reachable"}
 def _summary(*rows: dict, head: str = _HEAD, at: str = _DURING, edited: str = "", author: str = _ME) -> dict:
     body = format_address_summary(list(rows), head_sha=head)
     return {"state": "COMMENTED", "body": body, "submitted_at": at, "edited_at": edited, "author": author}
+
+
+def _answered_as_the_run_started() -> dict:
+    """The operator's answer is written into the summary just before the run starts, within its first second."""
+    summary = _summary(_ASKED, at=_BEFORE, edited="2026-12-17T21:30:00Z")
+    return {**summary, "body": decide_waiting_row(summary["body"], "thread:T1", "The first.", accept=False)}
 
 
 def _agent(tmp_path: Path) -> AgentState:
@@ -96,6 +102,7 @@ class TestARunThatPushedNothing:
             [_summary(_ALREADY, _DECLINED)],
             [_summary(_ASKED, author="outsider")],
             [_summary(_ASKED, at=_BEFORE, edited=_DURING), _summary(_DECLINED, at="2026-12-17T21:55:00Z")],
+            [_answered_as_the_run_started()],
         ],
         ids=[
             "no-summary",
@@ -106,10 +113,17 @@ class TestARunThatPushedNothing:
             "leaves-nothing-to-decide",
             "another-authors-marker",
             "a-newer-summary-leaves-nothing",
+            "still-the-operators-answer-it-was-started-on",
         ],
     )
     async def test_it_still_fails_otherwise(self, tmp_path: Path, reviews: list[dict]) -> None:
         assert await _validate(_agent(tmp_path), reviews) == OutcomeValidation(_NO_PUSH)
+
+    @pytest.mark.parametrize(("head", "done"), [(_HEAD, True), (_OTHER, False)], ids=["on-the-head", "of-another-head"])
+    async def test_declining_as_the_operator_answered_is_done(self, tmp_path: Path, head: str, done: bool) -> None:
+        body = format_address_summary([_DECLINED], head_sha=head, answer_kept=True)
+        result = await _validate(_agent(tmp_path), [{**_summary(), "body": body}])
+        assert result == (OutcomeValidation(None, decisions_left=0) if done else OutcomeValidation(_NO_PUSH))
 
     async def test_an_unreadable_history_is_unknown_not_a_failure(self, tmp_path: Path) -> None:
         result = await _validate(_agent(tmp_path), None)
