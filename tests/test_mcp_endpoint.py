@@ -67,7 +67,6 @@ async def client(dashboard_app):
         yield ac
 
 
-@pytest.mark.asyncio
 async def test_mcp_endpoint_missing_run_id(client: AsyncClient, seed_runs, test_secret, monkeypatch):
     """MCP endpoint returns error when run_id is missing from arguments."""
     run1 = seed_runs[0]
@@ -100,7 +99,6 @@ async def test_mcp_endpoint_missing_run_id(client: AsyncClient, seed_runs, test_
     assert data["error"]["code"] == -32602
 
 
-@pytest.mark.asyncio
 async def test_mcp_endpoint_ignores_client_supplied_project_dir(
     client: AsyncClient, seed_runs, test_secret, monkeypatch
 ):
@@ -149,7 +147,6 @@ async def mcp_headers(seed_runs, test_secret, monkeypatch) -> dict[str, str]:
     return {"Authorization": f"Bearer {generate_mcp_token(seed_runs[0].id, test_secret)}"}
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("body", "expected_id"),
     [
@@ -179,14 +176,12 @@ async def test_mcp_endpoint_invalid_envelope_returns_32600(client: AsyncClient, 
     assert data["id"] == expected_id
 
 
-@pytest.mark.asyncio
 async def test_mcp_endpoint_envelope_error_still_requires_auth(client: AsyncClient):
     """Auth runs before envelope validation: a bad token on a bad body is still a 401."""
     response = await client.post("/api/mcp", json=[], headers={"Authorization": "Bearer nope"})
     assert response.status_code == 401
 
 
-@pytest.mark.asyncio
 async def test_mcp_endpoint_unknown_method_with_array_params_keeps_32601(client: AsyncClient, mcp_headers):
     """Positional params are valid JSON-RPC: an unknown method with them is still -32601, not -32600."""
     response = await client.post(
@@ -196,7 +191,6 @@ async def test_mcp_endpoint_unknown_method_with_array_params_keeps_32601(client:
     assert response.json()["error"]["code"] == -32601
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "params",
     [None, {"name": ["x"]}, {"name": "get_budget", "arguments": []}],
@@ -211,7 +205,6 @@ async def test_mcp_endpoint_tools_call_with_bad_params_is_32602(client: AsyncCli
     assert data["id"] == 7
 
 
-@pytest.mark.asyncio
 async def test_mcp_endpoint_tools_call_with_array_params_is_32602(client: AsyncClient, mcp_headers):
     response = await client.post(
         "/api/mcp", json={"jsonrpc": "2.0", "method": "tools/call", "params": [1], "id": 5}, headers=mcp_headers
@@ -222,7 +215,6 @@ async def test_mcp_endpoint_tools_call_with_array_params_is_32602(client: AsyncC
     assert data["id"] == 5
 
 
-@pytest.mark.asyncio
 async def test_mcp_endpoint_client_token_run_id_cannot_grant_other_run(client: AsyncClient, mcp_headers, seed_runs):
     other = seed_runs[0].id + 1
     response = await client.post(
@@ -249,7 +241,6 @@ async def _call_tool(client: AsyncClient, headers: dict[str, str], name: str, ar
     return response.json()
 
 
-@pytest.mark.asyncio
 async def test_mcp_endpoint_malformed_json_returns_32700(client: AsyncClient, mcp_headers):
     response = await client.post(
         "/api/mcp", content=b"{not json", headers={**mcp_headers, "Content-Type": "application/json"}
@@ -261,7 +252,6 @@ async def test_mcp_endpoint_malformed_json_returns_32700(client: AsyncClient, mc
     assert data["id"] is None
 
 
-@pytest.mark.asyncio
 async def test_mcp_endpoint_unknown_tool_returns_32601(client: AsyncClient, mcp_headers, seed_runs):
     data = await _call_tool(client, mcp_headers, "drop_tables", {"run_id": seed_runs[0].id})
 
@@ -269,7 +259,6 @@ async def test_mcp_endpoint_unknown_tool_returns_32601(client: AsyncClient, mcp_
     assert data["id"] == 9
 
 
-@pytest.mark.asyncio
 async def test_mcp_endpoint_non_integer_run_id_returns_32602(client: AsyncClient, mcp_headers):
     data = await _call_tool(client, mcp_headers, "get_run_status", {"run_id": "abc"})
 
@@ -277,7 +266,6 @@ async def test_mcp_endpoint_non_integer_run_id_returns_32602(client: AsyncClient
     assert data["error"]["message"] == "Invalid run_id: expected integer, got str"
 
 
-@pytest.mark.asyncio
 async def test_mcp_endpoint_run_not_found_returns_32000(client: AsyncClient, mcp_headers, seed_runs, monkeypatch):
     monkeypatch.setattr(
         "sova.dashboard.routers.mcp.mcp_service.get_budget", AsyncMock(side_effect=RunNotFoundError(seed_runs[0].id))
@@ -288,7 +276,6 @@ async def test_mcp_endpoint_run_not_found_returns_32000(client: AsyncClient, mcp
     assert data["error"] == {"code": -32000, "message": f"Run {seed_runs[0].id} not found"}
 
 
-@pytest.mark.asyncio
 async def test_mcp_endpoint_tool_crash_returns_32603_without_detail(
     client: AsyncClient, mcp_headers, seed_runs, monkeypatch
 ):
@@ -301,7 +288,6 @@ async def test_mcp_endpoint_tool_crash_returns_32603_without_detail(
     assert data["error"] == {"code": -32603, "message": "Internal error"}
 
 
-@pytest.mark.asyncio
 async def test_a_token_minted_for_the_startup_project_validates_on_a_single_project_server(
     client: AsyncClient, seed_runs, tmp_path, monkeypatch
 ):
@@ -322,7 +308,6 @@ async def test_a_token_minted_for_the_startup_project_validates_on_a_single_proj
     assert (tmp_path / ".claude" / "mcp_secret").is_file()
 
 
-@pytest.mark.asyncio
 async def test_a_missing_token_is_a_401_even_with_no_project(client: AsyncClient, monkeypatch):
     """The header is checked before the project is resolved, so a server with no project still answers 401."""
     monkeypatch.setattr(agent_pool, "_default_project_dir", None)

@@ -80,10 +80,6 @@ def _sdk_exc(name: str, message: str, **attrs: object) -> Exception:
     return exc
 
 
-class _VendorConnectionError(ConnectionError):
-    """Stand-in for a provider exception deriving from a known base class."""
-
-
 class TestClassifyException:
     @pytest.mark.parametrize(
         ("status", "expected"),

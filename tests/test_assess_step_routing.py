@@ -53,7 +53,6 @@ def execution_context(mock_config: MagicMock, mock_adapter: AsyncMock, tmp_path:
 class TestAssessStepComplexityRouting:
     """Tests for complexity assessment and model routing in AssessStep."""
 
-    @pytest.mark.asyncio
     async def test_assess_explicit_complexity_floor_does_not_downgrade_epic(
         self, execution_context: ExecutionContext, mock_adapter: AsyncMock
     ) -> None:
@@ -84,7 +83,6 @@ class TestAssessStepComplexityRouting:
             assert execution_context.complexity == ComplexityTier.EPIC
             assert tier_timeout(execution_context.complexity, normal=2400, complex_tier=3600) == 3600
 
-    @pytest.mark.asyncio
     async def test_assess_takes_researchs_tier_over_the_keyword_vote(
         self, execution_context: ExecutionContext, mock_adapter: AsyncMock
     ) -> None:
@@ -111,7 +109,6 @@ class TestAssessStepComplexityRouting:
         )
         assert execution_context.resolved_model == "sonnet"
 
-    @pytest.mark.asyncio
     async def test_can_skip_reruns_when_routing_state_missing(self, execution_context: ExecutionContext) -> None:
         """AssessStep re-runs when routing state is missing on resume."""
         step = AssessStep()
@@ -123,7 +120,6 @@ class TestAssessStepComplexityRouting:
         can_skip = await step.can_skip(execution_context)
         assert not can_skip
 
-    @pytest.mark.asyncio
     async def test_can_skip_allows_when_routing_state_present(self, execution_context: ExecutionContext) -> None:
         """AssessStep skips when routing state exists on resume."""
         step = AssessStep()

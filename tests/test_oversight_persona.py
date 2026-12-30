@@ -143,7 +143,6 @@ class TestGetOpenCommand:
 
 
 class TestOversightAgentPersona:
-    @pytest.mark.asyncio
     async def test_persona_picks_up_file_changes(self, tmp_path: Path) -> None:
         """Verify persona is re-read each cycle (no caching)."""
         persona_path = tmp_path / "persona.md"
@@ -193,7 +192,6 @@ class TestOversightAgentPersona:
 
 
 class TestPersonaEndpoints:
-    @pytest.mark.asyncio
     async def test_get_persona_endpoint(self, tmp_path: Path) -> None:
         persona_path = tmp_path / "persona.md"
         persona_path.write_text("# Test Persona\nContent here.", encoding="utf-8")
@@ -225,7 +223,6 @@ class TestPersonaEndpoints:
                         assert data["exists"] is True
                         assert data["content"] == "# Test Persona\nContent here."
 
-    @pytest.mark.asyncio
     async def test_open_persona_no_editor(self, tmp_path: Path) -> None:
         app = create_app(project_dir=tmp_path)
 

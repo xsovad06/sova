@@ -63,7 +63,6 @@ async def _assert_wakes_early(sleep: Coroutine[Any, Any, _T], trigger: Callable[
 class TestDaemonEnabledGuard:
     """SupervisorDaemon._poll_once skips when supervisor.enabled is False."""
 
-    @pytest.mark.asyncio
     async def test_poll_skips_when_disabled(self, tmp_path: Path) -> None:
         cfg = MagicMock()
         cfg.supervisor.enabled = False
@@ -84,7 +83,6 @@ class TestDaemonEnabledGuard:
 class TestOversightLoopExit:
     """OversightAgent._run_loop exits when enabled becomes False."""
 
-    @pytest.mark.asyncio
     async def test_loop_runs_cycle_when_enabled(self, tmp_path: Path) -> None:
         call_count = 0
 
@@ -121,7 +119,6 @@ class TestOversightLoopExit:
 class TestReloadDaemonConfigLifecycle:
     """reload_daemon_config stops/starts daemon based on enabled flag."""
 
-    @pytest.mark.asyncio
     async def test_hot_reloads_when_enabled_and_running(self, tmp_path: Path) -> None:
         daemon = MagicMock()
         daemon.running = True
@@ -137,7 +134,6 @@ class TestReloadDaemonConfigLifecycle:
 
         daemon.reload_config.assert_called_once_with(cfg)
 
-    @pytest.mark.asyncio
     async def test_no_project_leaves_the_sole_daemon_running_when_disabled(self, tmp_path: Path) -> None:
         """A save that names no project (the root config) decides nothing about a project's daemon."""
         daemon = MagicMock()
@@ -243,7 +239,6 @@ class TestApplyConfigUpdate:
 class TestLifecycleErrorPropagation:
     """Lifecycle failures propagate to the caller instead of being swallowed."""
 
-    @pytest.mark.asyncio
     async def test_daemon_stop_failure_raises(self, tmp_path: Path) -> None:
         daemon = MagicMock()
         daemon.running = True
@@ -271,7 +266,6 @@ class TestLifecycleErrorPropagation:
 class TestWatchdogReloadConfig:
     """AgentWatchdog.reload_config swaps config and wakes interruptible sleep."""
 
-    @pytest.mark.asyncio
     async def test_interruptible_sleep_wakes_on_reload(self, tmp_path: Path) -> None:
         cfg = MagicMock()
         cfg.check_interval_seconds = 30
@@ -285,7 +279,6 @@ class TestWatchdogReloadConfig:
 class TestPRMonitorReloadConfig:
     """PRMonitor.reload_config swaps config and wakes interruptible sleep."""
 
-    @pytest.mark.asyncio
     async def test_interruptible_sleep_wakes_on_reload(self, tmp_path: Path) -> None:
         cfg = MagicMock()
         cfg.poll_interval = 60
@@ -306,7 +299,6 @@ class TestPRMonitorReloadConfig:
 class TestMergeQueueMonitorReloadConfig:
     """MergeQueueMonitor.reload_config swaps config and wakes sleep."""
 
-    @pytest.mark.asyncio
     async def test_interruptible_sleep_wakes_on_reload_not_stop(self, tmp_path: Path) -> None:
         cfg = MagicMock()
         cfg.merge_queue_poll_interval = 120
@@ -321,7 +313,6 @@ class TestMergeQueueMonitorReloadConfig:
         should_stop = await _assert_wakes_early(mon._interruptible_sleep(_LONG_SLEEP), lambda: mon.reload_config(cfg))
         assert not should_stop
 
-    @pytest.mark.asyncio
     async def test_interruptible_sleep_exits_on_stop(self, tmp_path: Path) -> None:
         cfg = MagicMock()
         cfg.merge_queue_poll_interval = 120
@@ -340,7 +331,6 @@ class TestMergeQueueMonitorReloadConfig:
 class TestReviewRequestLoopWake:
     """ReviewRequestLoop reads its settings every cycle, so a changed quota setting only wakes it."""
 
-    @pytest.mark.asyncio
     async def test_wake_ends_the_sleep_early(self, tmp_path: Path) -> None:
         loop_instance = ReviewRequestLoop(tmp_path)
         await _assert_wakes_early(loop_instance._interruptible_sleep(_LONG_SLEEP), loop_instance.wake)
@@ -356,7 +346,6 @@ class TestOversightAgentReloadConfig:
             agent.reload_config()
             mock_disk.assert_called_once()
 
-    @pytest.mark.asyncio
     async def test_interruptible_sleep_wakes_on_reload(self, tmp_path: Path) -> None:
         agent = OversightAgent(config=MagicMock(), project_dir=str(tmp_path))
 
@@ -369,7 +358,6 @@ class TestOversightAgentReloadConfig:
 class TestInterruptibleSleepTimeout:
     """Interruptible sleep reaches timeout when no event fires."""
 
-    @pytest.mark.asyncio
     async def test_watchdog_sleep_timeout_path(self, tmp_path: Path) -> None:
         wd = AgentWatchdog(config=MagicMock(), project_dir=tmp_path)
         import time
@@ -379,7 +367,6 @@ class TestInterruptibleSleepTimeout:
         elapsed = time.monotonic() - t0
         assert elapsed >= 0.04
 
-    @pytest.mark.asyncio
     async def test_pr_monitor_sleep_timeout_path(self, tmp_path: Path) -> None:
         mon = PRMonitor(
             project_dir=tmp_path,
@@ -416,7 +403,6 @@ class TestMergeQueueReloadWithNotification:
 class TestDispatchConfigReload:
     """dispatch_config_reload routes to the correct daemon."""
 
-    @pytest.mark.asyncio
     async def test_quota_change_starts_a_loop_when_none_is_registered(self, tmp_path: Path) -> None:
         """Enabling the quota after server start must start a loop; there is none to reload."""
         cfg = MagicMock()
@@ -424,7 +410,6 @@ class TestDispatchConfigReload:
             await dispatch_config_reload("coderabbit_quota", cfg, {}, tmp_path)
         ensure.assert_called_once_with(tmp_path, cfg)
 
-    @pytest.mark.asyncio
     async def test_quota_change_wakes_a_registered_loop(self, tmp_path: Path) -> None:
         loop = MagicMock()
         with patch("sova.dashboard.services.daemon_registry.ensure_review_request_loop") as ensure:
@@ -436,7 +421,6 @@ class TestDispatchConfigReload:
 class TestReloadAllConfigs:
     """reload_all_configs dispatches to correct daemons based on key prefix."""
 
-    @pytest.mark.asyncio
     async def test_pr_monitor_key_dispatches_to_monitors(self, tmp_path: Path) -> None:
         cfg = MagicMock()
         mon = MagicMock()
@@ -456,7 +440,6 @@ class TestReloadAllConfigs:
         assert err is None
         mon.reload_config.assert_called_once_with(cfg.pr_monitor, cfg.notification)
 
-    @pytest.mark.asyncio
     async def test_a_saved_quota_setting_is_visible_to_the_reload_that_follows(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -491,7 +474,6 @@ class TestReloadAllConfigs:
         assert started_dir == app_project
         assert started_cfg.coderabbit_quota.enabled is True
 
-    @pytest.mark.asyncio
     async def test_integration_key_dispatches_to_merge_queue(self, tmp_path: Path) -> None:
         cfg = MagicMock()
         mqm = MagicMock()
@@ -511,7 +493,6 @@ class TestReloadAllConfigs:
         assert err is None
         mqm.reload_config.assert_called_once_with(cfg.integration, cfg.notification)
 
-    @pytest.mark.asyncio
     async def test_llm_key_reloads_provider(self, tmp_path: Path) -> None:
         cfg = MagicMock()
 
@@ -527,7 +508,6 @@ class TestReloadAllConfigs:
         assert err is None
         mock_reload.assert_called_once_with(cfg, project_dir)
 
-    @pytest.mark.asyncio
     async def test_supervisor_key_dispatches_to_daemon_config(self, tmp_path: Path) -> None:
         cfg = MagicMock()
         project_dir = tmp_path
@@ -544,7 +524,6 @@ class TestReloadAllConfigs:
         assert err is None
         mock_reload.assert_called_once_with(project_dir)
 
-    @pytest.mark.asyncio
     async def test_reload_failure_returns_error_message(self, tmp_path: Path) -> None:
         cfg = MagicMock()
         wd = MagicMock()

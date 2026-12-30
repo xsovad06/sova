@@ -80,7 +80,6 @@ def _make_valid_task(title: str = "feat(core): add validation layer", **kwargs) 
 
 
 class TestScanProjectStep:
-    @pytest.mark.asyncio
     async def test_scan_populates_context(self, tmp_path: Path) -> None:
         """ScanProjectStep gathers issues, commits, structure, and tech stack."""
         # Create marker files
@@ -105,7 +104,6 @@ class TestScanProjectStep:
         assert ctx.plan_result.scan.label_summary["type: bug"] == 1
         assert "v1.0" in ctx.plan_result.scan.milestone_summary
 
-    @pytest.mark.asyncio
     async def test_scan_continues_on_adapter_error(self, tmp_path: Path) -> None:
         """ScanProjectStep succeeds with empty issues when adapter fails."""
         adapter = AsyncMock()
@@ -121,7 +119,6 @@ class TestScanProjectStep:
         assert ctx.plan_result.scan is not None
         assert len(ctx.plan_result.scan.open_issues) == 0
 
-    @pytest.mark.asyncio
     async def test_scan_gate_check(self, tmp_path: Path) -> None:
         """validate_output passes when scan is populated, fails otherwise."""
         ctx = _make_ctx(tmp_path)
@@ -139,7 +136,6 @@ class TestScanProjectStep:
         gate = await step.validate_output(ctx)
         assert gate.passed
 
-    @pytest.mark.asyncio
     async def test_scan_handles_git_exception(self, tmp_path: Path) -> None:
         """ScanProjectStep succeeds even when git log raises an exception."""
         ctx = _make_ctx(tmp_path)
@@ -153,7 +149,6 @@ class TestScanProjectStep:
         assert ctx.plan_result.scan is not None
         assert len(ctx.plan_result.scan.recent_commits) == 0
 
-    @pytest.mark.asyncio
     async def test_scan_raw_summary_contains_issues(self, tmp_path: Path) -> None:
         """raw_summary should mention open issues."""
         ctx = _make_ctx(tmp_path)
@@ -180,7 +175,6 @@ class TestScanProjectRoot:
 
 
 class TestGenerateTasksStep:
-    @pytest.mark.asyncio
     async def test_generate_returns_empty_on_prose_response(self, tmp_path: Path) -> None:
         """GenerateTasksStep returns success with 0 tasks when LLM returns prose."""
         llm_result = MagicMock(text="I cannot generate tasks.", cost_usd=Decimal("0.01"), total_tokens=50)
@@ -194,7 +188,6 @@ class TestGenerateTasksStep:
         assert result.success
         assert len(ctx.plan_result.proposed_tasks) == 0
 
-    @pytest.mark.asyncio
     async def test_generate_fails_without_scan(self, tmp_path: Path) -> None:
         """GenerateTasksStep fails when no scan result is available."""
         ctx = _make_ctx(tmp_path)
@@ -203,7 +196,6 @@ class TestGenerateTasksStep:
         assert not result.success
         assert "scan" in result.error.lower()
 
-    @pytest.mark.asyncio
     async def test_generate_gate_check(self, tmp_path: Path) -> None:
         """validate_output passes when proposed_tasks is non-empty."""
         ctx = _make_ctx(tmp_path)
@@ -218,7 +210,6 @@ class TestGenerateTasksStep:
         gate = await step.validate_output(ctx)
         assert gate.passed
 
-    @pytest.mark.asyncio
     async def test_generate_respects_budget(self, tmp_path: Path) -> None:
         """GenerateTasksStep refuses to run when budget is exceeded."""
         ctx = _make_ctx(tmp_path)
@@ -230,7 +221,6 @@ class TestGenerateTasksStep:
         assert not result.success
         assert "budget" in result.summary.lower()
 
-    @pytest.mark.asyncio
     async def test_generate_llm_exception_includes_traceback(self, tmp_path: Path) -> None:
         """GenerateTasksStep logs exc_info on LLM failure and returns failure."""
         ctx = _make_ctx(tmp_path)
@@ -304,7 +294,6 @@ class TestParseTasks:
 
 
 class TestValidateTasksStep:
-    @pytest.mark.asyncio
     async def test_validate_rejects_vague_titles(self, tmp_path: Path) -> None:
         """Tasks with vague titles are rejected."""
         tasks = [
@@ -327,7 +316,6 @@ class TestValidateTasksStep:
         assert len(ctx.plan_result.valid_tasks) == 3
         assert len(ctx.plan_result.rejected_reasons) == 2
 
-    @pytest.mark.asyncio
     async def test_validate_detects_duplicates_against_open_issues(self, tmp_path: Path) -> None:
         """Tasks that overlap with existing issues are rejected."""
         open_issues = [{"number": "10", "title": "Fix login bug in authentication module"}]
@@ -350,7 +338,6 @@ class TestValidateTasksStep:
         assert len(ctx.plan_result.valid_tasks) == 3
         assert any("duplicate" in r.lower() for r in ctx.plan_result.rejected_reasons)
 
-    @pytest.mark.asyncio
     async def test_validate_self_deduplicates(self, tmp_path: Path) -> None:
         """Duplicate proposed tasks are filtered out."""
         tasks = [
@@ -372,7 +359,6 @@ class TestValidateTasksStep:
         assert len(ctx.plan_result.valid_tasks) == 3
         assert any("self-duplicate" in r.lower() for r in ctx.plan_result.rejected_reasons)
 
-    @pytest.mark.asyncio
     async def test_validate_gate_check(self, tmp_path: Path) -> None:
         """validate_output reflects valid_tasks count."""
         ctx = _make_ctx(tmp_path)
@@ -392,7 +378,6 @@ class TestValidateTasksStep:
         gate = await step.validate_output(ctx)
         assert gate.passed
 
-    @pytest.mark.asyncio
     async def test_validate_rejects_short_body(self, tmp_path: Path) -> None:
         """Tasks with body < 50 chars are rejected."""
         task = _make_valid_task()

@@ -126,7 +126,6 @@ def test_validate_mcp_token_expired():
         validate_mcp_token(token, secret)
 
 
-@pytest.mark.asyncio
 async def test_get_run_status(session: AsyncSession, seed_runs):
     """get_run_status returns current step, status, and elapsed time."""
     run1 = seed_runs[0]
@@ -145,7 +144,6 @@ async def test_get_run_status(session: AsyncSession, seed_runs):
     assert result["issue_number"] == "100"
 
 
-@pytest.mark.asyncio
 async def test_get_run_status_not_found(session: AsyncSession):
     """get_run_status raises for nonexistent run_id."""
     project_dir = Path("/fake/project")
@@ -154,7 +152,6 @@ async def test_get_run_status_not_found(session: AsyncSession):
         await get_run_status(9999, project_dir)
 
 
-@pytest.mark.asyncio
 async def test_get_budget(session: AsyncSession, seed_runs):
     """get_budget returns spent, limit, and remaining for run and issue."""
     run1 = seed_runs[0]
@@ -170,7 +167,6 @@ async def test_get_budget(session: AsyncSession, seed_runs):
     assert Decimal(result["issue_limit_usd"]) == Decimal("50.00")
 
 
-@pytest.mark.asyncio
 async def test_get_gate_results(session: AsyncSession, seed_runs):
     """get_gate_results returns step execution history with gate checks."""
     run1 = seed_runs[0]
@@ -185,7 +181,6 @@ async def test_get_gate_results(session: AsyncSession, seed_runs):
     assert sync_step["gate_check_result"] == {"passed": True}
 
 
-@pytest.mark.asyncio
 async def test_get_pr_status(session: AsyncSession, seed_runs, monkeypatch):
     """get_pr_status returns PR state, CI checks, and review decision."""
 
@@ -236,7 +231,6 @@ async def test_get_pr_status(session: AsyncSession, seed_runs, monkeypatch):
     assert result["review_decision"] == "APPROVED"
 
 
-@pytest.mark.asyncio
 async def test_get_pr_status_no_pr(session: AsyncSession, seed_runs):
     """get_pr_status returns null PR number when not yet created."""
     run3 = seed_runs[2]
@@ -253,7 +247,6 @@ async def test_get_pr_status_no_pr(session: AsyncSession, seed_runs):
     assert result["review_decision"] is None
 
 
-@pytest.mark.asyncio
 async def test_get_issue_context(session: AsyncSession, seed_runs, monkeypatch):
     """get_issue_context returns issue body, labels, comments."""
 
@@ -296,7 +289,6 @@ async def test_get_issue_context(session: AsyncSession, seed_runs, monkeypatch):
     assert result["comments"][0]["author"] == "testuser"
 
 
-@pytest.mark.asyncio
 async def test_list_run_history_ordered_by_start(session: AsyncSession, seed_runs):
     """list_run_history returns runs ordered newest first."""
     run1 = seed_runs[0]

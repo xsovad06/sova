@@ -66,7 +66,6 @@ def _researcher_run(issue: int, status: str = "running", pid: int | None = None)
 
 
 class TestCollectLookaheadHolders:
-    @pytest.mark.asyncio
     async def test_alive_pid_counts_as_researching(self, session_factory) -> None:
         graph = DependencyGraph([_task(2, TaskState.TRIAGED)])
         await _add_runs(session_factory, _researcher_run(2, pid=4242))
@@ -74,7 +73,6 @@ class TestCollectLookaheadHolders:
             holders = await collect_lookahead_holders(graph, [2], _config(), session_factory, _adapter())
         assert holders == [LookaheadHolder(2, RESEARCHING)]
 
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("body", "labels"),
         [
@@ -90,7 +88,6 @@ class TestCollectLookaheadHolders:
         holders = await collect_lookahead_holders(graph, [1], _config(), session_factory, _adapter())
         assert holders == []
 
-    @pytest.mark.asyncio
     async def test_issue_over_developer_failure_limit_is_excluded(self, session_factory) -> None:
         graph = DependencyGraph([_task(1, TaskState.RESEARCHED)])
         await _add_runs(
@@ -103,7 +100,6 @@ class TestCollectLookaheadHolders:
         )
         assert holders == []
 
-    @pytest.mark.asyncio
     async def test_issue_owned_by_teammate_is_excluded(self, session_factory) -> None:
         graph = DependencyGraph(
             [
@@ -114,7 +110,6 @@ class TestCollectLookaheadHolders:
         holders = await collect_lookahead_holders(graph, [1, 2], _config(), session_factory, _adapter("me"))
         assert holders == [LookaheadHolder(2, RESEARCHED)]
 
-    @pytest.mark.asyncio
     async def test_duplicate_and_unknown_queue_entries(self, session_factory) -> None:
         graph = DependencyGraph([_task(1, TaskState.RESEARCHED), _task(2, TaskState.TRIAGED)])
         holders = await collect_lookahead_holders(graph, [1, 1, 2, 3], _config(), session_factory, _adapter())
@@ -161,7 +156,6 @@ def _patched_gates(stack: ExitStack, holders: list[LookaheadHolder] | None) -> A
 
 
 class TestEngineWiring:
-    @pytest.mark.asyncio
     async def test_place_goes_to_the_spawn_the_plan_keeps(self) -> None:
         tasks = [_task(1, TaskState.TRIAGED), _task(2, TaskState.TRIAGED)]
         engine = _engine(tasks, queue=[1, 2], research_lookahead=1)
@@ -176,7 +170,6 @@ class TestEngineWiring:
         assert by_issue[1].action == ProgressionAction.WAIT
         assert by_issue[2].action == ProgressionAction.SPAWN_RESEARCHER
 
-    @pytest.mark.asyncio
     async def test_lookahead_blocked_researcher_does_not_consume_a_slot(self) -> None:
         tasks = [_task(1, TaskState.TRIAGED), _task(2, TaskState.TRIAGED), _task(3, TaskState.RESEARCHED)]
         engine = _engine(tasks, queue=[1, 2, 3], research_lookahead=1)
@@ -190,7 +183,6 @@ class TestEngineWiring:
         assert by_issue[2].action == ProgressionAction.BLOCKED
         assert by_issue[3].action == ProgressionAction.SPAWN_DEVELOPER
 
-    @pytest.mark.asyncio
     async def test_limit_zero_never_blocks_and_does_no_counting(self) -> None:
         tasks = [_task(1, TaskState.TRIAGED), _task(2, TaskState.TRIAGED)]
         engine = _engine(tasks, queue=[1, 2], research_lookahead=0)

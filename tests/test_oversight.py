@@ -73,7 +73,6 @@ class TestOversightAgent:
         assert agent._cycle_number == 0
         assert agent._task is None
 
-    @pytest.mark.asyncio
     async def test_start_and_stop(self) -> None:
         cfg = OversightConfig(wake_interval_minutes=1, enabled=True)
         agent = OversightAgent(config=cfg)
@@ -84,7 +83,6 @@ class TestOversightAgent:
             await agent.stop()
             assert agent._task is None
 
-    @pytest.mark.asyncio
     async def test_stop_when_not_started(self) -> None:
         cfg = OversightConfig(wake_interval_minutes=1)
         agent = OversightAgent(config=cfg)
@@ -94,7 +92,6 @@ class TestOversightAgent:
         assert agent._task is None
         assert [e["event"] for e in logs] == []
 
-    @pytest.mark.asyncio
     async def test_cancelled_during_sleep_completes_prior_cycle(self) -> None:
         """When cancelled during sleep between cycles, the prior cycle is recorded as done."""
         cfg = OversightConfig(wake_interval_minutes=1, enabled=True)
@@ -130,7 +127,6 @@ class TestOversightAgent:
         assert len(recorded) == 1
         assert recorded[0]["status"] == OversightRunStatus.DONE
 
-    @pytest.mark.asyncio
     async def test_observe_none_records_error(self) -> None:
         """When _observe returns None the cycle is recorded as ERROR, not DONE."""
         cfg = OversightConfig(wake_interval_minutes=1, enabled=True)
@@ -162,7 +158,6 @@ class TestOversightAgent:
         assert recorded[0]["status"] == OversightRunStatus.ERROR
         assert recorded[0]["error"] == "observation_failed"
 
-    @pytest.mark.asyncio
     async def test_cycle_skips_when_disabled(self) -> None:
         """run_cycle_once returns early when config.enabled is False."""
         cfg = OversightConfig(wake_interval_minutes=1, enabled=False)
@@ -173,7 +168,6 @@ class TestOversightAgent:
 
         assert agent._cycle_number == 0
 
-    @pytest.mark.asyncio
     async def test_record_run_db_failure_does_not_raise(self) -> None:
         """If get_session raises, _record_run logs but doesn't propagate."""
         cfg = OversightConfig(wake_interval_minutes=1)
@@ -194,7 +188,6 @@ class TestOversightAgent:
 
 @pytest.mark.usefixtures("_stub_start_run")
 class TestOversightActionWiring:
-    @pytest.mark.asyncio
     async def test_propose_issues_skips_jira_task_source(self) -> None:
         """_propose_issues returns early when task_source.type is not github."""
         cfg = OversightConfig(wake_interval_minutes=1)
@@ -221,7 +214,6 @@ class TestOversightActionWiring:
         mock_create.assert_not_called()
         mock_propose.assert_not_called()
 
-    @pytest.mark.asyncio
     async def test_propose_issues_happy_path(self) -> None:
         """_propose_issues creates adapter, calls propose_issues, and triggers auto_triage."""
         cfg = OversightConfig(wake_interval_minutes=1, auto_triage=True)
@@ -260,7 +252,6 @@ class TestOversightActionWiring:
 
         assert triage_called is True
 
-    @pytest.mark.asyncio
     async def test_propose_issues_receives_the_agents_db_scope(self, tmp_path) -> None:
         """The action phase writes to the agent's own project database, not the caller's contextvar."""
         agent = OversightAgent(config=OversightConfig(wake_interval_minutes=1), project_dir=str(tmp_path))
@@ -278,7 +269,6 @@ class TestOversightActionWiring:
 
         assert mock_propose.await_args.kwargs["project_dir"] == Path(tmp_path)
 
-    @pytest.mark.asyncio
     async def test_propose_issues_skips_jira_projects(self) -> None:
         """_propose_issues only creates adapters for GitHub-backed projects."""
         cfg = OversightConfig(wake_interval_minutes=1)
@@ -343,7 +333,6 @@ class TestOversightActionWiring:
         assert "gh-proj" in project_adapters
         assert "jira-proj" not in project_adapters
 
-    @pytest.mark.asyncio
     async def test_auto_triage_skips_non_global(self) -> None:
         """_auto_triage skips local findings."""
 
@@ -363,7 +352,6 @@ class TestOversightActionWiring:
 
         mock_exec.assert_not_awaited()
 
-    @pytest.mark.asyncio
     async def test_auto_triage_timeout_kills_process(self) -> None:
         """_auto_triage kills the process on timeout."""
         cfg = OversightConfig(wake_interval_minutes=1)
@@ -388,7 +376,6 @@ class TestOversightActionWiring:
 
         mock_proc.kill.assert_called_once()
 
-    @pytest.mark.asyncio
     async def test_propose_issues_exception_is_non_fatal(self) -> None:
         """_propose_issues catches and logs exceptions without propagating."""
         cfg = OversightConfig(wake_interval_minutes=1)
@@ -525,7 +512,6 @@ class TestRunRowLifecycle:
         ):
             await agent.run_cycle_once()
 
-    @pytest.mark.asyncio
     async def test_findings_persist_under_enforced_foreign_keys(
         self, fk_session_factory: async_sessionmaker[AsyncSession]
     ) -> None:
@@ -546,7 +532,6 @@ class TestRunRowLifecycle:
         assert [f.title for f in stored] == ["CI flaky"]
         assert stored[0].run_id == runs[0].id
 
-    @pytest.mark.asyncio
     async def test_run_row_is_running_before_analysis_starts(
         self, fk_session_factory: async_sessionmaker[AsyncSession]
     ) -> None:
@@ -566,7 +551,6 @@ class TestRunRowLifecycle:
             runs = (await session.execute(select(OversightRun))).scalars().all()
         assert [r.status for r in runs] == [OversightRunStatus.DONE]
 
-    @pytest.mark.asyncio
     async def test_failed_start_insert_falls_back_to_one_row_at_the_end(
         self, fk_session_factory: async_sessionmaker[AsyncSession]
     ) -> None:
@@ -578,7 +562,6 @@ class TestRunRowLifecycle:
             runs = (await session.execute(select(OversightRun))).scalars().all()
         assert [r.status for r in runs] == [OversightRunStatus.DONE]
 
-    @pytest.mark.asyncio
     @pytest.mark.parametrize("exc", [SQLAlchemyError("boom"), OSError("disk")])
     async def test_start_run_swallows_db_failure(self, exc: Exception) -> None:
         agent = OversightAgent(config=OversightConfig(wake_interval_minutes=1))
@@ -591,7 +574,6 @@ class TestRunRowLifecycle:
 
 
 class TestCancellationCleanupShield:
-    @pytest.mark.asyncio
     async def test_second_cancellation_does_not_abandon_the_finishing_write(self) -> None:
         agent = OversightAgent(config=OversightConfig(enabled=True, wake_interval_minutes=1))
         cleanup_started = asyncio.Event()
@@ -627,7 +609,6 @@ class TestCancellationCleanupShield:
 class TestWriteShields:
     """Every run-row write on the cancellable cycle task finishes before a cancellation propagates."""
 
-    @pytest.mark.asyncio
     async def test_cancel_during_start_insert_lets_the_insert_finish(self) -> None:
         agent = OversightAgent(config=OversightConfig(enabled=True, wake_interval_minutes=1))
         start_began = asyncio.Event()

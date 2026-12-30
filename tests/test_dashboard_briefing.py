@@ -59,7 +59,6 @@ def _mock_enabled_config() -> MagicMock:
 # --- GET /api/briefing --------------------------------------------------------
 
 
-@pytest.mark.asyncio
 async def test_get_briefing_error_returns_empty_briefing(client: AsyncClient) -> None:
     """A backend failure (e.g. load_config raising) degrades to an empty briefing.
 
@@ -78,7 +77,6 @@ async def test_get_briefing_error_returns_empty_briefing(client: AsyncClient) ->
     assert data["provider_statuses"] == []
 
 
-@pytest.mark.asyncio
 async def test_briefing_status_carries_provider_display_name(client: AsyncClient) -> None:
     """provider_statuses is enriched with the human label, not just the config key."""
     provider = MagicMock()
@@ -111,7 +109,6 @@ async def test_briefing_status_carries_provider_display_name(client: AsyncClient
 # --- GET /api/briefing/providers ----------------------------------------------
 
 
-@pytest.mark.asyncio
 async def test_get_providers_empty_when_disabled(client: AsyncClient) -> None:
     with patch("sova.dashboard.services.awareness_service.load_config", return_value=_mock_disabled_config()):
         resp = await client.get("/api/briefing/providers")
@@ -119,7 +116,6 @@ async def test_get_providers_empty_when_disabled(client: AsyncClient) -> None:
     assert resp.json() == {"providers": []}
 
 
-@pytest.mark.asyncio
 async def test_get_providers_with_health_checks(client: AsyncClient) -> None:
     provider = MagicMock()
     provider.name = "gmail"
@@ -137,7 +133,6 @@ async def test_get_providers_with_health_checks(client: AsyncClient) -> None:
     assert data["providers"] == [{"name": "gmail", "display_name": "Gmail", "ok": True, "message": "Gmail: ok"}]
 
 
-@pytest.mark.asyncio
 async def test_get_providers_handles_failing_health_check(client: AsyncClient) -> None:
     provider = MagicMock()
     provider.name = "gmail"
@@ -221,7 +216,6 @@ def _days(row) -> float:
     return span.total_seconds() / 86400
 
 
-@pytest.mark.asyncio
 async def test_dismiss_persists_a_row_that_expires_after_seven_days(client: AsyncClient) -> None:
     resp = await client.post("/api/briefing/gmail:1/dismiss")
 
@@ -237,7 +231,6 @@ def test_in_memory_dismiss_store_is_gone() -> None:
     assert not hasattr(mod, "_dismissed")
 
 
-@pytest.mark.asyncio
 async def test_an_item_shows_again_once_its_dismissal_expired(client: AsyncClient) -> None:
     await _seed("gmail:1", expires_in=timedelta(seconds=-1))
     await _seed("gmail:2", expires_in=timedelta(hours=1))
@@ -245,7 +238,6 @@ async def test_an_item_shows_again_once_its_dismissal_expired(client: AsyncClien
     assert await _attention_ids(client, _item("gmail:1"), _item("gmail:2")) == ["gmail:1"]
 
 
-@pytest.mark.asyncio
 async def test_a_dismiss_deletes_expired_rows(client: AsyncClient) -> None:
     await _seed("gmail:old", expires_in=timedelta(seconds=-1))
     await _seed("gmail:live", expires_in=timedelta(hours=1))
@@ -255,7 +247,6 @@ async def test_a_dismiss_deletes_expired_rows(client: AsyncClient) -> None:
     assert [r.item_id for r in await _rows()] == ["gmail:1", "gmail:live"]
 
 
-@pytest.mark.asyncio
 async def test_dismiss_uses_the_configured_expiry(client: AsyncClient) -> None:
     cfg = _mock_enabled_config()
     cfg.awareness.dismiss_expiry_days = 2
@@ -265,7 +256,6 @@ async def test_dismiss_uses_the_configured_expiry(client: AsyncClient) -> None:
     assert _days((await _rows())[0]) == pytest.approx(2)
 
 
-@pytest.mark.asyncio
 async def test_dismiss_records_the_provider_the_briefing_showed(client: AsyncClient) -> None:
     await _attention_ids(client, _item("pr:sova:12", provider="pr_status"))
 
@@ -278,7 +268,6 @@ async def test_dismiss_records_the_provider_the_briefing_showed(client: AsyncCli
     ]
 
 
-@pytest.mark.asyncio
 async def test_unreadable_dismissals_still_serve_the_briefing(client: AsyncClient) -> None:
 
     import sova.dashboard.services.awareness_service as mod
@@ -297,7 +286,6 @@ async def test_unreadable_dismissals_still_serve_the_briefing(client: AsyncClien
     assert await mod._active_dismissals(None) == {"gmail:1"}
 
 
-@pytest.mark.asyncio
 async def test_an_unresolved_project_is_a_503_not_an_unlogged_500(client: AsyncClient) -> None:
     with patch(
         "sova.dashboard.services.awareness_service.get_session",
@@ -308,7 +296,6 @@ async def test_an_unresolved_project_is_a_503_not_an_unlogged_500(client: AsyncC
     assert resp.status_code == 503
 
 
-@pytest.mark.asyncio
 async def test_a_config_load_failure_falls_back_to_the_default_expiry(client: AsyncClient) -> None:
     with patch("sova.dashboard.services.awareness_service.load_config", side_effect=ValueError("bad stored value")):
         resp = await client.post("/api/briefing/gmail:1/dismiss")
@@ -318,7 +305,6 @@ async def test_a_config_load_failure_falls_back_to_the_default_expiry(client: As
     assert _days(rows[0]) == pytest.approx(AwarenessConfig().dismiss_expiry_days)
 
 
-@pytest.mark.asyncio
 async def test_a_losing_concurrent_insert_is_retried_as_an_update(client: AsyncClient) -> None:
 
     from sova.dashboard.services import awareness_service as mod
@@ -352,7 +338,6 @@ async def test_a_losing_concurrent_insert_is_retried_as_an_update(client: AsyncC
 # --- Page route ----------------------------------------------------------------
 
 
-@pytest.mark.asyncio
 async def test_briefing_page_renders(client: AsyncClient) -> None:
     resp = await client.get("/briefing")
     assert resp.status_code == 200
@@ -362,7 +347,6 @@ async def test_briefing_page_renders(client: AsyncClient) -> None:
 # --- Nav item visibility (gated on awareness.enabled) ---------------------------
 
 
-@pytest.mark.asyncio
 async def test_nav_shows_briefing_link_when_awareness_enabled(client: AsyncClient) -> None:
     # The page's connection check reads setup_service's binding; one config for both, as one source patch gave.
     cfg = _mock_enabled_config()

@@ -59,7 +59,6 @@ class TestListOpenPrsTracking:
     def setup_method(self) -> None:
         github_quota._trackers.clear()
 
-    @pytest.mark.asyncio
     async def test_list_open_prs_tracks_rate_limit_on_failure(self) -> None:
         rate_limited = ShellResult(returncode=1, stdout="", stderr="API rate limit exceeded")
         with patch("sova.git.pr.run", new_callable=AsyncMock, return_value=rate_limited):
@@ -77,7 +76,6 @@ class TestFindPrForIssueTracking:
     def setup_method(self) -> None:
         github_quota._trackers.clear()
 
-    @pytest.mark.asyncio
     async def test_find_pr_tracks_rate_limit(self) -> None:
         rate_limited = ShellResult(returncode=1, stdout="", stderr="API rate limit exceeded")
         with patch("sova.git.pr.run", new_callable=AsyncMock, return_value=rate_limited):
@@ -96,7 +94,6 @@ class TestFindPrForIssueChecked:
         github_quota._trackers.clear()
         pr_module._find_pr_cache.clear()
 
-    @pytest.mark.asyncio
     async def test_find_pr_checked_raises_when_only_body_search_fails(self) -> None:
         """A PR linked only in its body is invisible to the branch search, so a failed body
         search plus an empty branch search must not be read as a confirmed negative."""
@@ -111,7 +108,6 @@ class TestFindPrForIssueChecked:
         tracker = get_github_quota_tracker("testuser")
         assert not tracker.should_skip()
 
-    @pytest.mark.asyncio
     async def test_find_pr_checked_raises_when_only_branch_search_fails(self) -> None:
         """A PR linked only by branch naming is invisible to the body search, so an empty
         body search plus a failed branch search must not be read as a confirmed negative."""
@@ -123,7 +119,6 @@ class TestFindPrForIssueChecked:
                 with pytest.raises(PRLookupError):
                     await find_pr_for_issue_checked("42", repo="owner/repo", github_user="testuser")
 
-    @pytest.mark.asyncio
     async def test_find_pr_checked_raises_on_invalid_body_search_json(self) -> None:
         """Invalid JSON from a successful body search is a failure, not a confirmed empty."""
         body_bad_json = ShellResult(returncode=0, stdout="not json", stderr="")
@@ -144,7 +139,6 @@ class TestGetPrReviewDataTracking:
     def setup_method(self) -> None:
         github_quota._trackers.clear()
 
-    @pytest.mark.asyncio
     async def test_review_threads_tracks_rate_limit(self) -> None:
         rate_limited = ShellResult(returncode=1, stdout="", stderr="API rate limit exceeded")
         with patch("sova.git.pr.run", new_callable=AsyncMock, return_value=rate_limited):
@@ -159,7 +153,6 @@ class TestGetPrReviewDataTracking:
 class TestListMergedPrsSince:
     """The Work board's merged-PR read: the search day is sent, and a failure raises rather than returning []."""
 
-    @pytest.mark.asyncio
     async def test_asks_for_prs_merged_since_the_day_and_returns_them(self) -> None:
         mock_run = AsyncMock(return_value=ShellResult(returncode=0, stdout='[{"number": 7}]', stderr=""))
         with patch("sova.git.pr.run", mock_run), patch("sova.git.pr.resolve_gh_env", AsyncMock(return_value={})):
@@ -171,7 +164,6 @@ class TestListMergedPrsSince:
         assert args[args.index("--search") + 1] == "merged:>=2026-11-13"
         assert "author,assignees" in args[args.index("--json") + 1]
 
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "shell",
         [

@@ -238,7 +238,6 @@ class TestAggregateTotals:
 
 
 class TestMetricsSnapshotWriter:
-    @pytest.mark.asyncio
     async def test_start_writes_initial_snapshot(self, tmp_path: Path) -> None:
         metrics_dir = tmp_path / "metrics"
         writer = MetricsSnapshotWriter(
@@ -268,7 +267,6 @@ class TestMetricsSnapshotWriter:
         writer._write_snapshot()
         assert not writer._snapshot_path.exists()
 
-    @pytest.mark.asyncio
     async def test_permission_error_disables_writer(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         original_mkdir = Path.mkdir
 
@@ -338,7 +336,6 @@ class TestMetricsSnapshotWriter:
         tmp_files = list(metrics_dir.glob("*.tmp"))
         assert len(tmp_files) == 0
 
-    @pytest.mark.asyncio
     async def test_stop_unlink_oserror_suppressed(self, tmp_path: Path) -> None:
         metrics_dir = tmp_path / "metrics"
         metrics_dir.mkdir()
@@ -359,7 +356,6 @@ class TestMetricsSnapshotWriter:
         # The OSError is swallowed: stop() carries on to its final log line.
         assert [e["event"] for e in logs if e["log_level"] == "info"] == ["cross_project.writer_stopped"]
 
-    @pytest.mark.asyncio
     async def test_write_loop_catches_exception(self, tmp_path: Path) -> None:
         """Verify _write_loop catches exceptions from _write_snapshot and continues."""
         metrics_dir = tmp_path / "metrics"

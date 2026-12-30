@@ -7,7 +7,6 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import jsonschema as js
-import pytest
 
 from sova.core.schema_validation import (
     ValidationError,
@@ -107,7 +106,6 @@ def test_build_retry_prompt_truncates_long_output():
 # --- validate_step_output: no-JSON on retry (line 86) ---
 
 
-@pytest.mark.asyncio
 async def test_json_parse_error_triggers_retry():
     """Malformed JSON triggers retry via _try_parse_and_validate."""
     malformed = '{"findings": [, "summary": "bad"}'
@@ -128,7 +126,6 @@ async def test_json_parse_error_triggers_retry():
     assert cost == Decimal("0.01")
 
 
-@pytest.mark.asyncio
 async def test_max_retries_zero_valid_json():
     """With max_retries=0, valid JSON still succeeds."""
     valid_json = '{"findings": [], "summary": "Clean"}'
@@ -153,7 +150,6 @@ async def test_max_retries_zero_valid_json():
 # --- Integration: triage fallback on ValidationError ---
 
 
-@pytest.mark.asyncio
 async def test_triage_validation_fallback_uses_defaults(tmp_path: Path):
     """When validate_step_output raises, triage uses strict fallback (rejects incomplete)."""
     role = TriageRole()

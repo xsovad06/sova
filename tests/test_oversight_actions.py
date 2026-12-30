@@ -5,8 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-import pytest
-
 from sova.adapters.base import Task, TaskState
 from sova.config.models import OversightConfig
 from sova.db.models import OversightFinding
@@ -108,14 +106,12 @@ class TestSelectAdapter:
 
 
 class TestProposeIssues:
-    @pytest.mark.asyncio
     async def test_disabled_returns_empty(self) -> None:
         cfg = OversightConfig(auto_create_issues=False)
         finding = _make_finding(confidence=0.9)
         result = await propose_issues([finding], cfg, _mock_adapter(), {})
         assert result == []
 
-    @pytest.mark.asyncio
     async def test_skips_existing_open_issue(self) -> None:
         cfg = OversightConfig(auto_create_issues=True)
         sova = _mock_adapter()
@@ -127,7 +123,6 @@ class TestProposeIssues:
         assert result == []
         sova.create_issue.assert_not_awaited()
 
-    @pytest.mark.asyncio
     async def test_skips_local_without_adapter(self) -> None:
         cfg = OversightConfig(auto_create_issues=True)
         sova = _mock_adapter()
@@ -137,7 +132,6 @@ class TestProposeIssues:
 
         assert result == []
 
-    @pytest.mark.asyncio
     async def test_create_failure_is_non_fatal(self) -> None:
         cfg = OversightConfig(auto_create_issues=True)
         sova = _mock_adapter()
@@ -148,7 +142,6 @@ class TestProposeIssues:
 
         assert result == []
 
-    @pytest.mark.asyncio
     async def test_multiple_findings_mixed(self) -> None:
         cfg = OversightConfig(auto_create_issues=True)
         sova = _mock_adapter()
@@ -163,7 +156,6 @@ class TestProposeIssues:
         assert len(result) == 1
         assert result[0].title == "High"
 
-    @pytest.mark.asyncio
     async def test_exact_threshold_included(self) -> None:
         cfg = OversightConfig(auto_create_issues=True)
         sova = _mock_adapter()
@@ -181,7 +173,6 @@ class TestProposeIssues:
 
 
 class TestIsIssueOpen:
-    @pytest.mark.asyncio
     async def test_exception_returns_true(self) -> None:
         """Tracker errors are treated as 'still open' to suppress duplicate creation."""
         adapter = _mock_adapter()
@@ -196,7 +187,6 @@ class TestIsIssueOpen:
 
 
 class TestPersistIssueNumbers:
-    @pytest.mark.asyncio
     async def test_persist_writes_to_db(self) -> None:
         finding = _make_finding(confidence=0.9)
         finding.github_issue_number = 42
@@ -230,7 +220,6 @@ class TestPersistIssueNumbers:
 
 
 class TestProjectDirScope:
-    @pytest.mark.asyncio
     async def test_propose_issues_scopes_dedup_and_persist_to_project_dir(self, tmp_path: Path) -> None:
         cfg = OversightConfig(auto_create_issues=True)
         sova = _mock_adapter()
@@ -249,7 +238,6 @@ class TestProjectDirScope:
         assert find.await_args.args[1] == tmp_path
         assert persist.await_args.args[1] == tmp_path
 
-    @pytest.mark.asyncio
     async def test_fingerprint_lookup_opens_the_named_project_session(self, tmp_path: Path) -> None:
         calls: list[dict] = []
 
@@ -262,7 +250,6 @@ class TestProjectDirScope:
 
         assert calls == [{"project_dir": tmp_path}]
 
-    @pytest.mark.asyncio
     async def test_persist_opens_the_named_project_session(self, tmp_path: Path) -> None:
         calls: list[dict] = []
 

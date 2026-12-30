@@ -50,7 +50,6 @@ async def mock_db():
     await db.close()
 
 
-@pytest.mark.asyncio
 async def test_get_sova_db_path_success():
     """Test get_sova_db_path resolves path from git worktree."""
     mock_result = MagicMock()
@@ -63,7 +62,6 @@ async def test_get_sova_db_path_success():
         assert path == Path.cwd() / ".claude" / "sova.db"
 
 
-@pytest.mark.asyncio
 async def test_get_sova_db_path_worktree():
     """Test get_sova_db_path resolves absolute git-common-dir (worktree case)."""
     mock_result = MagicMock()
@@ -75,7 +73,6 @@ async def test_get_sova_db_path_worktree():
         assert path == Path("/abs/path/to/project") / ".claude" / "sova.db"
 
 
-@pytest.mark.asyncio
 async def test_get_sova_db_path_git_failure():
     """Test get_sova_db_path falls back to cwd on git failure."""
     with patch("subprocess.run", side_effect=subprocess.CalledProcessError(1, "git")):
@@ -84,7 +81,6 @@ async def test_get_sova_db_path_git_failure():
         assert path == Path.cwd() / ".claude" / "sova.db"
 
 
-@pytest.mark.asyncio
 async def test_query_overall_stats(mock_db):
     """Test query_overall_stats aggregates TaskRun statistics."""
     # Insert test data
@@ -118,7 +114,6 @@ async def test_query_overall_stats(mock_db):
     assert result["total_cost"] == Decimal("2.5")
 
 
-@pytest.mark.asyncio
 async def test_query_overall_stats_empty_db(mock_db):
     """Test query_overall_stats handles empty database."""
     result = await audit_sova_failures.query_overall_stats(mock_db)
@@ -129,7 +124,6 @@ async def test_query_overall_stats_empty_db(mock_db):
     assert result["total_cost"] == Decimal("0")
 
 
-@pytest.mark.asyncio
 async def test_query_failures_by_step(mock_db):
     """Test query_failures_by_step groups failures by step name."""
     # Insert test data
@@ -160,7 +154,6 @@ async def test_query_failures_by_step(mock_db):
     assert result[1]["rate"] == 50.0
 
 
-@pytest.mark.asyncio
 async def test_query_failures_by_step_no_failures(mock_db):
     """Test query_failures_by_step filters out steps with zero failures."""
     await mock_db.execute(
@@ -174,7 +167,6 @@ async def test_query_failures_by_step_no_failures(mock_db):
     assert len(result) == 0
 
 
-@pytest.mark.asyncio
 async def test_query_error_clusters(mock_db):
     """Test query_error_clusters aggregates error messages."""
     await mock_db.executemany(
@@ -198,7 +190,6 @@ async def test_query_error_clusters(mock_db):
     assert result[1]["count"] == 1
 
 
-@pytest.mark.asyncio
 async def test_query_timeout_failures(mock_db):
     """Test query_timeout_failures analyzes timeout failures and before/after rates."""
     # Before fix (< 2026-08-19)
@@ -232,7 +223,6 @@ async def test_query_timeout_failures(mock_db):
     assert result["after_fix"]["rate"] == pytest.approx(33.3, abs=0.1)
 
 
-@pytest.mark.asyncio
 async def test_query_timeout_failures_no_data(mock_db):
     """Test query_timeout_failures handles empty results."""
     result = await audit_sova_failures.query_timeout_failures(mock_db)
@@ -242,7 +232,6 @@ async def test_query_timeout_failures_no_data(mock_db):
     assert result["after_fix"]["rate"] == 0
 
 
-@pytest.mark.asyncio
 async def test_query_budget_failures(mock_db):
     """Test query_budget_failures counts budget-exceeded errors."""
     await mock_db.executemany(
@@ -260,7 +249,6 @@ async def test_query_budget_failures(mock_db):
     assert result == 2
 
 
-@pytest.mark.asyncio
 async def test_query_gate_failures(mock_db):
     """Test query_gate_failures counts gate check errors."""
     await mock_db.executemany(
@@ -279,7 +267,6 @@ async def test_query_gate_failures(mock_db):
     assert result == 3
 
 
-@pytest.mark.asyncio
 async def test_main_db_not_found():
     """Test main returns 1 when database file does not exist."""
     with patch("audit_sova_failures.get_sova_db_path") as mock_path:
@@ -291,7 +278,6 @@ async def test_main_db_not_found():
     assert exit_code == 1
 
 
-@pytest.mark.asyncio
 async def test_main_json_output(tmp_path):
     """Test main produces valid JSON output in --json mode."""
     db_path = tmp_path / "sova.db"
@@ -341,7 +327,6 @@ async def test_main_json_output(tmp_path):
     assert data["overall"]["total_cost"] == "1.5"
 
 
-@pytest.mark.asyncio
 async def test_main_human_readable_output(tmp_path):
     """Test main produces human-readable report by default."""
     db_path = tmp_path / "sova.db"
@@ -386,7 +371,6 @@ async def test_main_human_readable_output(tmp_path):
     assert any("SOVA PROJECT FAILURE AUDIT" in call for call in calls)
 
 
-@pytest.mark.asyncio
 async def test_main_detailed_output(tmp_path):
     """Test main shows detailed error clusters with --detailed flag."""
     db_path = tmp_path / "sova.db"
@@ -434,7 +418,6 @@ async def test_main_detailed_output(tmp_path):
     assert any("ERROR MESSAGE CLUSTERS" in call for call in calls)
 
 
-@pytest.mark.asyncio
 async def test_main_exception_handling(tmp_path):
     """Test main handles exceptions and returns 1."""
     db_path = tmp_path / "sova.db"
@@ -451,7 +434,6 @@ async def test_main_exception_handling(tmp_path):
     assert exit_code == 1
 
 
-@pytest.mark.asyncio
 async def test_main_exception_json_mode(tmp_path):
     """Test main outputs JSON error in --json mode on exception."""
     db_path = tmp_path / "sova.db"

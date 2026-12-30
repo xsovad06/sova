@@ -121,7 +121,6 @@ class TestDataclasses:
 
 
 class TestCollectDbData:
-    @pytest.mark.asyncio
     async def test_generic_exception_sets_timed_out(self, tmp_path: Path) -> None:
         """A failure other than OperationalError, on a connection that opened, is reported as "error"."""
         import aiosqlite
@@ -137,7 +136,6 @@ class TestCollectDbData:
         assert project.timed_out is True
         assert project.failure_reason == "error"
 
-    @pytest.mark.asyncio
     async def test_missing_db_file(self, tmp_path: Path) -> None:
         db_path = tmp_path / "nonexistent" / "sova.db"
         project = ProjectSnapshot(slug="test", path=str(tmp_path))
@@ -145,7 +143,6 @@ class TestCollectDbData:
         assert project.timed_out is True
         assert project.failure_reason == "db_error"
 
-    @pytest.mark.asyncio
     async def test_no_task_runs_table(self, tmp_path: Path) -> None:
         """Pre-migration DB without task_runs table."""
         import aiosqlite
@@ -167,7 +164,6 @@ class TestCollectDbData:
 
 
 class TestFetchOpenPrs:
-    @pytest.mark.asyncio
     async def test_empty_stdout(self) -> None:
         mock_result = AsyncMock()
         mock_result.success = True
@@ -178,7 +174,6 @@ class TestFetchOpenPrs:
 
         assert prs == []
 
-    @pytest.mark.asyncio
     async def test_invalid_json(self) -> None:
         mock_result = AsyncMock()
         mock_result.success = True
@@ -191,7 +186,6 @@ class TestFetchOpenPrs:
 
 
 class TestFetchOpenIssues:
-    @pytest.mark.asyncio
     async def test_parses_issue_list(self) -> None:
         mock_result = AsyncMock()
         mock_result.success = True
@@ -209,7 +203,6 @@ class TestFetchOpenIssues:
         assert issues[0].labels == ["bug"]
         assert issues[1].labels == []
 
-    @pytest.mark.asyncio
     async def test_gh_failure(self) -> None:
         mock_result = AsyncMock()
         mock_result.success = False
@@ -222,7 +215,6 @@ class TestFetchOpenIssues:
 
 
 class TestCollectGithubData:
-    @pytest.mark.asyncio
     async def test_issue_fetch_fails_prs_succeed(self, tmp_path: Path) -> None:
         """Cover the issues exception path in _collect_github_data (line 252)."""
         project = ProjectSnapshot(slug="test", path=str(tmp_path))
@@ -239,7 +231,6 @@ class TestCollectGithubData:
         assert len(project.open_prs) == 1
         assert project.open_issues == []
 
-    @pytest.mark.asyncio
     async def test_pr_fetch_fails_issues_succeed(self, tmp_path: Path) -> None:
         project = ProjectSnapshot(slug="test", path=str(tmp_path))
 
@@ -262,7 +253,6 @@ class TestCollectGithubData:
 
 
 class TestCollectProject:
-    @pytest.mark.asyncio
     async def test_config_load_failure_returns_early(self, tmp_path: Path) -> None:
         """Cover the load_config exception path in _collect_project (lines 180-182)."""
         project_dir = tmp_path / "proj"
@@ -281,7 +271,6 @@ class TestCollectProject:
 
 
 class TestCollectAllProjects:
-    @pytest.mark.asyncio
     async def test_per_project_timeout_sets_timed_out(self, tmp_path: Path) -> None:
         """Cover per-project timeout handler in _guarded (lines 161-162)."""
         snapshot = OversightSnapshot()
@@ -298,7 +287,6 @@ class TestCollectAllProjects:
 
 
 class TestCollectFleetSlots:
-    @pytest.mark.asyncio
     async def test_import_error_returns_default(self) -> None:
         # Block the sova.oversight.fleet module so the import inside _collect_fleet_slots raises ImportError
         import sys
@@ -314,7 +302,6 @@ class TestCollectFleetSlots:
             else:
                 sys.modules.pop("sova.oversight.fleet", None)
 
-    @pytest.mark.asyncio
     async def test_happy_path_with_projects(self, tmp_path: Path) -> None:
         """Cover the fleet slots iteration and config load (lines 328-337)."""
         from dataclasses import dataclass
@@ -342,7 +329,6 @@ class TestCollectFleetSlots:
         # it from per-project running counts after project collection completes.
         assert result.active_agents == 0
 
-    @pytest.mark.asyncio
     async def test_fleet_slot_config_error_skips_project(self, tmp_path: Path) -> None:
         """Cover the per-project config error handler (lines 335-336)."""
         from dataclasses import dataclass
@@ -372,7 +358,6 @@ class TestCollectFleetSlots:
         assert result.total_max_slots == 2  # only "good" counted
         assert result.active_agents == 0  # derived from per-project runs in build_snapshot
 
-    @pytest.mark.asyncio
     async def test_exception_returns_default(self) -> None:
         from sova.oversight.fleet import FleetService
 
@@ -387,7 +372,6 @@ class TestCollectFleetSlots:
 
 
 class TestBuildSnapshot:
-    @pytest.mark.asyncio
     async def test_single_project_with_db(self, tmp_path: Path) -> None:
         project_dir = tmp_path / "myproject"
         project_dir.mkdir()
@@ -412,7 +396,6 @@ class TestBuildSnapshot:
         assert snap.projects[0].runs.done == 2
         assert snap.partial is False
 
-    @pytest.mark.asyncio
     async def test_project_timeout_sets_timed_out(self, tmp_path: Path) -> None:
         async def _slow_collect(project, path):
             import asyncio
@@ -428,7 +411,6 @@ class TestBuildSnapshot:
 
         assert len(snap.projects) == 0 or snap.projects[0].timed_out or snap.partial
 
-    @pytest.mark.asyncio
     async def test_project_error_sets_timed_out(self, tmp_path: Path) -> None:
         with (
             patch("sova.oversight.observation.list_projects", return_value={"bad": str(tmp_path / "bad")}),
@@ -441,7 +423,6 @@ class TestBuildSnapshot:
         assert snap.projects[0].timed_out is True
         assert snap.projects[0].failure_reason == "error"
 
-    @pytest.mark.asyncio
     async def test_missing_github_repo_skips_github(self, tmp_path: Path) -> None:
         project_dir = tmp_path / "norepo"
         project_dir.mkdir()
@@ -466,7 +447,6 @@ class TestBuildSnapshot:
 
 
 class TestAgentObservation:
-    @pytest.mark.asyncio
     async def test_observe_returns_dict(self) -> None:
         from sova.config.models import OversightConfig
         from sova.oversight.agent import OversightAgent
@@ -479,7 +459,6 @@ class TestAgentObservation:
         assert isinstance(result, dict)
         assert result["projects"] == []
 
-    @pytest.mark.asyncio
     async def test_observe_returns_none_on_error(self) -> None:
         from sova.config.models import OversightConfig
         from sova.oversight.agent import OversightAgent

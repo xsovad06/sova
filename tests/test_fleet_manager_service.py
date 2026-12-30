@@ -106,7 +106,6 @@ async def _create_project_db(db_path: Path) -> None:
 
 
 class TestFleetManagerService:
-    @pytest.mark.asyncio
     async def test_empty_registry(self) -> None:
         """Empty registry returns empty fleet status."""
         service = FleetManagerService()
@@ -116,7 +115,6 @@ class TestFleetManagerService:
         assert status.projects == []
         assert status.total_active_agents == 0
 
-    @pytest.mark.asyncio
     async def test_project_without_pool(self, tmp_path: Path) -> None:
         """Project in registry but not in pool uses TOML max_concurrent."""
         project_dir = tmp_path / "proj"
@@ -139,7 +137,6 @@ class TestFleetManagerService:
         assert status.projects[0].max_concurrent == 5
         assert status.projects[0].active_agents == 0
 
-    @pytest.mark.asyncio
     async def test_db_missing(self) -> None:
         """Project with no DB returns zero counts and error flag."""
         entries = {"proj": ProjectEntry(path="/nonexistent/path")}
@@ -156,7 +153,6 @@ class TestFleetManagerService:
         assert status.projects[0].queued_tasks == 0
         assert status.projects[0].error == "DB not found"
 
-    @pytest.mark.asyncio
     async def test_set_max_concurrent_unknown_project(self) -> None:
         """set_max_concurrent returns 'not_found' for unknown project."""
         service = FleetManagerService()
@@ -164,7 +160,6 @@ class TestFleetManagerService:
             result = await service.set_max_concurrent("nope", 5)
         assert result == "not_found"
 
-    @pytest.mark.asyncio
     async def test_set_max_concurrent_updates_pool(self, tmp_path: Path) -> None:
         """set_max_concurrent updates in-memory pool after successful DB write."""
         pa = ProjectAgents(max_concurrent=2)
@@ -180,7 +175,6 @@ class TestFleetManagerService:
         assert result is None
         assert pa.max_concurrent == 5
 
-    @pytest.mark.asyncio
     async def test_set_max_concurrent_db_failure_no_memory_update(self, tmp_path: Path) -> None:
         """set_max_concurrent does NOT update in-memory pool when DB write fails."""
         pa = ProjectAgents(max_concurrent=2)
@@ -196,7 +190,6 @@ class TestFleetManagerService:
         assert result == "db_error"
         assert pa.max_concurrent == 2
 
-    @pytest.mark.asyncio
     async def test_coderabbit_dedup_across_projects(self, tmp_path: Path) -> None:
         """Global CodeRabbit count deduplicates by review_id across projects."""
         # Create two project DBs with overlapping CodeRabbit events
@@ -238,7 +231,6 @@ class TestFleetManagerService:
         assert per_project["proj-a"] == 2
         assert per_project["proj-b"] == 2
 
-    @pytest.mark.asyncio
     async def test_sorted_by_priority(self) -> None:
         """Projects are sorted by fleet_priority then slug."""
         entries = {
@@ -272,7 +264,6 @@ def _fleet_app():
     return app, fm_mod
 
 
-@pytest.mark.asyncio
 async def test_fleet_manager_slots_endpoint(_fleet_app) -> None:
     """PATCH /api/fleet-manager/projects/{slug}/slots updates slots."""
     app, fm_mod = _fleet_app
@@ -294,7 +285,6 @@ async def test_fleet_manager_slots_endpoint(_fleet_app) -> None:
     assert resp.json() == {"slug": "myapp", "max_concurrent": 5}
 
 
-@pytest.mark.asyncio
 async def test_fleet_manager_slots_not_found(_fleet_app) -> None:
     """PATCH to unknown project returns 404."""
     app, fm_mod = _fleet_app
@@ -315,7 +305,6 @@ async def test_fleet_manager_slots_not_found(_fleet_app) -> None:
     assert resp.status_code == 404
 
 
-@pytest.mark.asyncio
 async def test_fleet_manager_slots_db_error(_fleet_app) -> None:
     """PATCH returns 503 when DB write fails (not 404)."""
     app, fm_mod = _fleet_app
@@ -344,7 +333,6 @@ async def test_fleet_manager_slots_db_error(_fleet_app) -> None:
 class TestFleetManagerServiceCoverage:
     """Additional tests for uncovered error paths and edge cases."""
 
-    @pytest.mark.asyncio
     async def test_get_project_status_exception_logged(self) -> None:
         """When _get_project_status raises, it is logged and skipped."""
         entries = {"bad": ProjectEntry(path="/nonexistent")}
@@ -360,7 +348,6 @@ class TestFleetManagerServiceCoverage:
         assert status.projects == []
         assert status.total_active_agents == 0
 
-    @pytest.mark.asyncio
     async def test_query_project_db_batch_fallback(self, tmp_path: Path) -> None:
         """When batch query fails (no coderabbit_events table), falls back to queue-only."""
         db_path = tmp_path / "test.db"
@@ -378,7 +365,6 @@ class TestFleetManagerServiceCoverage:
         assert result["queued"] == 1  # only 'running' is non-terminal
         assert result["cr_reviews"] == 0
 
-    @pytest.mark.asyncio
     async def test_query_project_db_total_failure(self, tmp_path: Path) -> None:
         """When both batch and fallback queries fail, returns zeros."""
         db_path = tmp_path / "empty.db"
@@ -401,7 +387,6 @@ class TestFleetManagerServiceCoverage:
             result = FleetManagerService._read_coderabbit_limit(Path("/nonexistent"))
         assert result is None
 
-    @pytest.mark.asyncio
     async def test_failed_config_reads_do_not_make_the_fleet_unlimited(self, tmp_path: Path) -> None:
         """A fleet whose configs all failed to read totals 0, but must not be flagged unlimited."""
         service = FleetManagerService()
@@ -421,7 +406,6 @@ class TestFleetManagerServiceCoverage:
             fleet = await service.get_fleet_status()
         assert fleet.global_coderabbit_unlimited is False
 
-    @pytest.mark.asyncio
     async def test_a_read_unlimited_limit_flags_the_fleet_unlimited(self, tmp_path: Path) -> None:
         service = FleetManagerService()
         with (
@@ -434,7 +418,6 @@ class TestFleetManagerServiceCoverage:
             fleet = await service.get_fleet_status()
         assert fleet.global_coderabbit_unlimited is True
 
-    @pytest.mark.asyncio
     async def test_write_max_concurrent_to_db_writes(self, tmp_path: Path) -> None:
         """_write_max_concurrent_to_db calls save_setting with correct key/value and returns True."""
         mock_save = AsyncMock()
@@ -456,7 +439,6 @@ class TestFleetManagerServiceCoverage:
         mock_save.assert_awaited_once_with(mock_session, "max_parallel_agents", 8)
         mock_commit.assert_awaited_once()
 
-    @pytest.mark.asyncio
     async def test_write_max_concurrent_to_db_invalidates_only_a_successful_write(self, tmp_path: Path) -> None:
         """On PostgreSQL the invalidation is the only way an in-process write shows before the TTL."""
         mock_session = AsyncMock()
@@ -479,7 +461,6 @@ class TestFleetManagerServiceCoverage:
             assert await service._write_max_concurrent_to_db(tmp_path, 8) is False
         invalidate.assert_not_called()
 
-    @pytest.mark.asyncio
     async def test_write_max_concurrent_to_db_refusal_does_not_invalidate(self, tmp_path: Path, monkeypatch) -> None:
         monkeypatch.setenv("SOVA_DATABASE_URL", "mysql+aiomysql://user:pw@host/db")
         with patch("sova.config.loader.invalidate_config_cache") as invalidate:

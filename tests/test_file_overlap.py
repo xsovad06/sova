@@ -146,7 +146,6 @@ class TestCheckFileOverlapThreshold:
 
 
 class TestGetActiveBranchFileSets:
-    @pytest.mark.asyncio
     async def test_excludes_current_issue(self) -> None:
         run = MagicMock(spec=TaskRun)
         run.issue_number = "42"
@@ -171,7 +170,6 @@ class TestGetActiveBranchFileSets:
         result = await get_active_branch_file_sets(mock_factory, cfg, exclude_issue="42")
         assert result == []
 
-    @pytest.mark.asyncio
     async def test_returns_file_sets_for_active_runs(self) -> None:
         run = MagicMock(spec=TaskRun)
         run.issue_number = "10"
@@ -202,7 +200,6 @@ class TestGetActiveBranchFileSets:
             assert len(result) == 1
             assert result[0].issue_number == "10"
 
-    @pytest.mark.asyncio
     async def test_empty_when_no_active_runs(self) -> None:
         mock_session = AsyncMock()
         mock_result = MagicMock()
@@ -222,7 +219,6 @@ class TestGetActiveBranchFileSets:
         result = await get_active_branch_file_sets(mock_factory, cfg)
         assert result == []
 
-    @pytest.mark.asyncio
     async def test_fetch_exception_skipped(self) -> None:
         run = MagicMock(spec=TaskRun)
         run.issue_number = "10"
@@ -255,7 +251,6 @@ class TestGetActiveBranchFileSets:
 
 
 class TestFetchBranchFiles:
-    @pytest.mark.asyncio
     async def test_git_diff_fallback(self) -> None:
         run = MagicMock(spec=TaskRun)
         run.issue_number = "10"
@@ -273,7 +268,6 @@ class TestFetchBranchFiles:
             assert result.files == frozenset(["sova/core/foo.py", "sova/core/bar.py"])
             mock_run.assert_called_once_with("git", "diff", "--name-only", "origin/develop...feat/issue-10")
 
-    @pytest.mark.asyncio
     async def test_returns_none_when_no_files(self) -> None:
         run = MagicMock(spec=TaskRun)
         run.issue_number = "10"
@@ -289,7 +283,6 @@ class TestFetchBranchFiles:
             result = await _fetch_branch_files(run, "", "", "main")
             assert result is None
 
-    @pytest.mark.asyncio
     async def test_pr_api_failure_falls_back_to_git(self) -> None:
         run = MagicMock(spec=TaskRun)
         run.issue_number = "10"

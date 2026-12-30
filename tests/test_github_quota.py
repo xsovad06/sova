@@ -96,7 +96,6 @@ class TestTrackerRegistry:
 # (see ``tests/conftest.py:reset_db_rows``).
 @pytest.mark.usefixtures("reset_db_rows")
 class TestEmitEvents:
-    @pytest.mark.asyncio
     async def test_emit_hit_event_static_method_catches_import_error(self) -> None:
         with (
             patch("sova.work.feed.emit_safe", side_effect=ImportError("boom")),
@@ -106,7 +105,6 @@ class TestEmitEvents:
 
         assert [e["event"] for e in logs if e["log_level"] == "debug"] == ["emit_hit_event.failed"]
 
-    @pytest.mark.asyncio
     async def test_emit_recovery_event_static_method_catches_import_error(self) -> None:
         with (
             patch("sova.work.feed.emit_safe", side_effect=ImportError("boom")),

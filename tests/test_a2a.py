@@ -116,7 +116,6 @@ class TestTaskMapping:
 
 
 class TestA2ARouter:
-    @pytest.mark.asyncio
     async def test_well_known_agent_card(self, app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             resp = await client.get("/.well-known/agent.json")
@@ -126,19 +125,16 @@ class TestA2ARouter:
             assert "skills" in data
             assert "url" in data
 
-    @pytest.mark.asyncio
     async def test_well_known_returns_404_when_disabled(self, disabled_app):
         async with AsyncClient(transport=ASGITransport(app=disabled_app), base_url="http://test") as client:
             resp = await client.get("/.well-known/agent.json")
             assert resp.status_code == 404
 
-    @pytest.mark.asyncio
     async def test_get_task_not_found(self, app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             resp = await client.get("/a2a/tasks/sova-run-999")
             assert resp.status_code == 404
 
-    @pytest.mark.asyncio
     async def test_get_task_found(self, app):
         async with await get_session() as session:
             run = TaskRun(
@@ -162,32 +158,27 @@ class TestA2ARouter:
             assert data["id"] == f"sova-run-{run_id}"
             assert data["status"]["state"] == "working"
 
-    @pytest.mark.asyncio
     async def test_cancel_task_not_found(self, app, project_dir):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             resp = await client.post("/a2a/tasks/sova-run-999/cancel", headers=_cancel_auth_headers(project_dir, 999))
             assert resp.status_code == 404
 
-    @pytest.mark.asyncio
     async def test_cancel_missing_auth_returns_401(self, app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             resp = await client.post("/a2a/tasks/sova-run-999/cancel")
             assert resp.status_code == 401
 
-    @pytest.mark.asyncio
     async def test_cancel_wrong_run_token_returns_403(self, app, project_dir):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             # Token minted for a different run_id than the one in the path.
             resp = await client.post("/a2a/tasks/sova-run-999/cancel", headers=_cancel_auth_headers(project_dir, 1))
             assert resp.status_code == 403
 
-    @pytest.mark.asyncio
     async def test_tasks_return_404_when_disabled(self, disabled_app):
         async with AsyncClient(transport=ASGITransport(app=disabled_app), base_url="http://test") as client:
             resp = await client.get("/a2a/tasks")
             assert resp.status_code == 404
 
-    @pytest.mark.asyncio
     async def test_cancel_running_task(self, app, project_dir):
         async with await get_session() as session:
             run = TaskRun(
@@ -221,7 +212,6 @@ class TestA2ARouter:
             updated = await session.get(TaskRun, run_id)
             assert updated.status == "rejected"
 
-    @pytest.mark.asyncio
     async def test_role_agent_card_unknown_role(self, app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             resp = await client.get("/a2a/nonexistent/agent.json")
@@ -234,7 +224,6 @@ class TestA2ARouter:
 
 
 class TestA2AMultiProject:
-    @pytest.mark.asyncio
     async def test_well_known_returns_card_without_project_context(self):
         """In multi-project mode with no project context, returns a generic card."""
         app = create_app(multi_project=True)

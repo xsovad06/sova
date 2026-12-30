@@ -185,7 +185,6 @@ class TestFormatFindingsPromptWithoutFindings:
 class TestAddressReviewStepPendingDocsQueue:
     """The step must not exit before checking the pending-docs queue."""
 
-    @pytest.mark.asyncio
     async def test_zero_findings_but_pending_docs_still_invokes_the_llm(
         self, execution_context: ExecutionContext
     ) -> None:
@@ -232,7 +231,6 @@ class TestAddressReviewStepPendingDocsQueue:
 class TestAddressReviewStepClearsStaleVerdictLabel:
     """Findings-addressed success clears sova:revise/sova:block; other paths leave labels alone."""
 
-    @pytest.mark.asyncio
     async def test_findings_addressed_success_removes_stale_labels(
         self, execution_context: ExecutionContext, mock_adapter: AsyncMock
     ) -> None:
@@ -265,7 +263,6 @@ class TestAddressReviewStepClearsStaleVerdictLabel:
         mock_adapter.remove_label.assert_any_call(execution_context.issue_number, "sova:block")
         assert mock_adapter.remove_label.call_count == 2
 
-    @pytest.mark.asyncio
     async def test_failed_llm_invocation_does_not_touch_labels(
         self, execution_context: ExecutionContext, mock_adapter: AsyncMock
     ) -> None:
@@ -288,7 +285,6 @@ class TestAddressReviewStepClearsStaleVerdictLabel:
         assert result.success is False
         mock_adapter.remove_label.assert_not_called()
 
-    @pytest.mark.asyncio
     async def test_llm_reports_success_but_no_changes_does_not_clear_labels(
         self, execution_context: ExecutionContext, mock_adapter: AsyncMock
     ) -> None:
@@ -336,7 +332,6 @@ class TestAddressReviewStepClearsStaleVerdictLabel:
         assert gate.passed is False
         mock_adapter.remove_label.assert_not_called()
 
-    @pytest.mark.asyncio
     async def test_clear_stale_verdict_label_no_issue_number_skips_removal(
         self, execution_context: ExecutionContext, mock_adapter: AsyncMock
     ) -> None:
@@ -348,7 +343,6 @@ class TestAddressReviewStepClearsStaleVerdictLabel:
 
         mock_adapter.remove_label.assert_not_called()
 
-    @pytest.mark.asyncio
     async def test_first_label_failure_does_not_block_second_removal_attempt(
         self, execution_context: ExecutionContext, mock_adapter: AsyncMock
     ) -> None:
@@ -366,7 +360,6 @@ class TestAddressReviewStepClearsStaleVerdictLabel:
 class TestAddressReviewStepRecordsAddressedFindings:
     """The step carries the findings it addressed to the post-push summary and the handoff."""
 
-    @pytest.mark.asyncio
     async def test_findings_stored_on_context(self, execution_context: ExecutionContext) -> None:
         step = AddressReviewStep()
         findings = [{"file": "a.py", "line": 1, "description": "bug", "severity": 8, "category": "correctness"}]
@@ -562,7 +555,6 @@ class TestAgentDecisions:
         assert "sova-handled" not in note
         assert "[this](" not in note
 
-    @pytest.mark.asyncio
     async def test_the_step_records_the_decisions_from_the_agents_reply(
         self, execution_context: ExecutionContext
     ) -> None:
@@ -593,7 +585,6 @@ class TestAgentDecisions:
         assert len(execution_context.address_decision_errors) == 1
         assert step_result.summary == "Addressed 1 review findings (1 decided, 1 decision entries rejected)"
 
-    @pytest.mark.asyncio
     async def test_the_step_reads_the_whole_answer_when_text_is_a_capped_preview(
         self, execution_context: ExecutionContext
     ) -> None:
@@ -671,7 +662,6 @@ class TestDecisionsAcrossMessages:
             pytest.param([_decided("a.py:1", "b.py:2"), _decided("a.py:9")], ["a.py:9"], 0, id="newest-wins"),
         ],
     )
-    @pytest.mark.asyncio
     async def test_the_newest_message_with_a_block_decides(
         self, execution_context: ExecutionContext, messages: list[str], evidence: list[str], newer: int
     ) -> None:
@@ -719,7 +709,6 @@ class TestDecisionsAcrossMessages:
             pytest.param([_decided("a.py:1", nonce="feedface"), "Done."], "Done.", "returned no", id="only-foreign"),
         ],
     )
-    @pytest.mark.asyncio
     async def test_no_decision_is_taken_from_an_unusable_reply(
         self, execution_context: ExecutionContext, messages: list[str], text: str, error: str
     ) -> None:
@@ -752,7 +741,6 @@ class TestDecisionBlockEdges:
 class TestCheckedTreeOnARealRepository:
     """The tree a decision is bound to is exactly what the fold commits, and computing it disturbs nothing."""
 
-    @pytest.mark.asyncio
     async def test_a_tracked_file_in_an_ignored_folder_is_checked(self, tmp_path: Path) -> None:
         """Issue #1721: a force-added spec under the ignored `.claude/specs/` is part of the checked tree, and an
         untracked file beside it never is."""
@@ -782,7 +770,6 @@ class TestCheckedTreeOnARealRepository:
         assert git(root, "cat-file", "-p", f"{tree}:.claude/specs/1-spec.md") == "spec fixed"
         assert git(root, "cat-file", "-p", f"{tree}:code.py") == "code fixed"
 
-    @pytest.mark.asyncio
     async def test_a_rename_inside_an_ignored_folder_drops_the_old_path(self, tmp_path: Path) -> None:
         """The checked index starts from HEAD, so a rename needs its source staged as a deletion too."""
         root = init_git_project(tmp_path / "project")
@@ -800,7 +787,6 @@ class TestCheckedTreeOnARealRepository:
         assert tree
         assert git(root, "ls-tree", "-r", "--name-only", tree, "--", "ignored").split() == ["ignored/new.py"]
 
-    @pytest.mark.asyncio
     async def test_a_failed_status_leaves_the_tree_unknown(self, tmp_path: Path) -> None:
         """An unreadable `git status` is not an empty change list: it would bind decisions to bare HEAD."""
         root = init_git_project(tmp_path / "project")
@@ -808,7 +794,6 @@ class TestCheckedTreeOnARealRepository:
             assert await address_review._checked_tree(root) == ""
         mock_status.assert_awaited_once_with(root)
 
-    @pytest.mark.asyncio
     async def test_a_directory_over_a_tracked_file_stages_only_the_deletion(self, tmp_path: Path) -> None:
         """A forced add of the replaced file's path would stage the directory's ignored files too."""
         root = init_git_project(tmp_path / "project")
@@ -826,7 +811,6 @@ class TestCheckedTreeOnARealRepository:
         assert tree
         assert git(root, "ls-tree", "-r", "--name-only", tree, "--", "pkg").split() == ["pkg/a.py"]
 
-    @pytest.mark.asyncio
     async def test_an_unexpected_error_leaves_the_tree_unknown(self, tmp_path: Path) -> None:
         with patch("sova.core.steps.address_review.run", new=AsyncMock(side_effect=RuntimeError("boom"))):
             assert await _checked_tree(tmp_path) == ""

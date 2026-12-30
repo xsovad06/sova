@@ -939,7 +939,6 @@ class TestGetWorkItems:
             }
             yield mock_fetch, mock_pa, mock_verdicts
 
-    @pytest.mark.asyncio()
     async def test_task_with_linked_pr_deduplication(self, _mock_sources) -> None:
         mock_fetch, _, mock_verdicts = _mock_sources
         queue = [{"issue": "42", "title": "Bug", "state": "in_review", "labels": [], "priority": -1}]
@@ -1089,7 +1088,6 @@ class TestGetWorkItems:
 
         assert [pr["number"] for pr in _jira_project_prs(prs, "ARVAC")] == [301]
 
-    @pytest.mark.asyncio()
     async def test_standalone_pr_appears(self, _mock_sources) -> None:
         mock_fetch, *_ = _mock_sources
         prs = [
@@ -1111,7 +1109,6 @@ class TestGetWorkItems:
         assert result["items"][0]["issue_number"] is None
         assert result["items"][0]["state"] == "pr_ci_running"
 
-    @pytest.mark.asyncio()
     async def test_running_agent_counted(self, _mock_sources) -> None:
         mock_fetch, mock_pa, _ = _mock_sources
         mock_pa.return_value = MagicMock(max_concurrent=3, agents={5: object()})
@@ -1125,7 +1122,6 @@ class TestGetWorkItems:
         assert result["slots_available"] == 2
         assert result["items"][0]["state"] == "agent_running"
 
-    @pytest.mark.asyncio()
     async def test_project_dir_sets_slug(self, _mock_sources, tmp_path: Path) -> None:
         mock_fetch, mock_pa, _ = _mock_sources
         mock_fetch.return_value = ([], [], [], {"agents": [], "completed": []})
@@ -1137,7 +1133,6 @@ class TestGetWorkItems:
         assert call_kwargs["slug"] == "my-project"
         mock_pa.assert_called_once_with("my-project")
 
-    @pytest.mark.asyncio
     async def test_agents_running_counts_the_pool_like_the_limit_check(self, _mock_sources) -> None:
         """agents_running is len(pool.agents): the number start_agent() checks against the limit and the
         resource widget shows, so the Agents page's "N of M agents running" matches both (#1461)."""
@@ -1150,7 +1145,6 @@ class TestGetWorkItems:
         assert result["agents_running"] == 2
         assert result["max_concurrent"] == 4
 
-    @pytest.mark.asyncio()
     async def test_no_pool_reports_the_stored_limit_not_the_default(self, _mock_sources, monkeypatch) -> None:
         """Before any agent starts there is no pool; the stepper seeds from max_concurrent, so it must be the stored
         max_parallel_agents or one click on + would silently lower a limit of 6 to 4 (#1461)."""
@@ -1166,7 +1160,6 @@ class TestGetWorkItems:
         assert result["max_concurrent"] == 6
         assert result["slots_available"] == 6
 
-    @pytest.mark.asyncio()
     async def test_slots_available_follows_the_pool_count_shown_as_agents_running(self, _mock_sources) -> None:
         """slots_available and agents_running agree: both use the pool's count, not the items in AGENT_RUNNING
         (a CLI-spawned agent has no running item), so every view shows the same numbers (#1461)."""
@@ -1180,7 +1173,6 @@ class TestGetWorkItems:
         assert result["agents_running"] == 2
         assert result["slots_available"] == 2
 
-    @pytest.mark.asyncio()
     async def test_no_project_agents_defaults_max_3(self, _mock_sources, monkeypatch) -> None:
         """With no pool and no loadable config, the limit is 3."""
         mock_fetch, mock_pa, _ = _mock_sources
@@ -1196,7 +1188,6 @@ class TestGetWorkItems:
 
         assert result["max_concurrent"] == 3
 
-    @pytest.mark.asyncio()
     async def test_sorting_applied(self, _mock_sources) -> None:
         mock_fetch, *_ = _mock_sources
         queue = [
@@ -1345,12 +1336,10 @@ class TestParseReviewHistory:
 class TestResolveSovaVerdict:
     """resolve_sova_verdict() is a thin adapter over parse_review_history()."""
 
-    @pytest.mark.asyncio
     async def test_no_pr_number_returns_no_review(self) -> None:
         result = await resolve_sova_verdict("42", pr_number=None)
         assert result["has_sova_review"] is False
 
-    @pytest.mark.asyncio
     async def test_no_login_to_trust_fails_closed(self, monkeypatch) -> None:
         """No configured github_user and no active gh account: fail closed, not unfiltered."""
 
@@ -1368,7 +1357,6 @@ class TestResolveSovaVerdict:
         assert result["has_sova_review"] is False
         assert result[UNRESOLVED_KEY] is True
 
-    @pytest.mark.asyncio
     async def test_unconfigured_github_user_falls_back_to_active_gh_account(self, monkeypatch) -> None:
         """No configured github_user: trust the ambient gh account instead of disabling the filter."""
 
@@ -1406,7 +1394,6 @@ class TestResolveSovaVerdict:
         assert result["has_sova_review"] is True
         assert result["verdict"] == "approve"
 
-    @pytest.mark.asyncio
     async def test_fetch_failure_fails_open(self, monkeypatch) -> None:
         async def _boom(pr_numbers, *, repo, github_user=""):
             raise RuntimeError("API down")
@@ -1418,7 +1405,6 @@ class TestResolveSovaVerdict:
         assert result["has_sova_review"] is False
         assert result[UNRESOLVED_KEY] is True
 
-    @pytest.mark.asyncio
     async def test_truncated_history_fails_closed(self, monkeypatch) -> None:
         """A last-30 window that missed older reviews must not report an undercount."""
         clear_verdict_cache()
@@ -1448,7 +1434,6 @@ class TestResolveSovaVerdict:
         assert result[UNRESOLVED_KEY] is True
         assert result[TRUNCATED_KEY] is True
 
-    @pytest.mark.asyncio
     async def test_prewarm_resolves_many_prs_in_one_call(self, monkeypatch) -> None:
         clear_verdict_cache()
         seen: list[list[int]] = []
@@ -1487,7 +1472,6 @@ class TestResolveSovaVerdict:
         assert verdicts["1"]["verdict"] == "revise"
         assert verdicts["pr:13"]["verdict"] == "revise"
 
-    @pytest.mark.asyncio
     async def test_cache_hit_skips_refetch(self, monkeypatch) -> None:
         clear_verdict_cache()
         calls = 0
@@ -1507,7 +1491,6 @@ class TestResolveSovaVerdict:
         assert first == second
         assert calls == 1
 
-    @pytest.mark.asyncio
     async def test_same_pr_number_in_two_projects_does_not_share_verdict(self, monkeypatch, tmp_path: Path) -> None:
         """The verdict cache must not let one project answer for another's PR number."""
         clear_verdict_cache()
@@ -1546,7 +1529,6 @@ class TestResolveSovaVerdict:
 class TestPrewarmVerdictCache:
     """_prewarm_verdict_cache() must not seed the cache from an unfiltered parse."""
 
-    @pytest.mark.asyncio
     async def test_no_login_to_trust_skips_prewarm_entirely(self, monkeypatch) -> None:
         clear_verdict_cache()
 
@@ -1569,7 +1551,6 @@ class TestPrewarmVerdictCache:
 class TestFetchSovaVerdictsBatch:
     """fetch_sova_verdicts() batches resolve_sova_verdict() across issues and unlinked PRs."""
 
-    @pytest.mark.asyncio
     async def test_linked_and_unlinked_prs_both_resolve(self, monkeypatch) -> None:
         monkeypatch.setattr("sova.work.verdict.load_config", MagicMock(return_value=MagicMock()))
         monkeypatch.setattr(
@@ -1587,7 +1568,6 @@ class TestFetchSovaVerdictsBatch:
         assert result["42"]["has_sova_review"] is False
         assert result["pr:200"]["has_sova_review"] is False
 
-    @pytest.mark.asyncio
     async def test_resolve_sova_verdict_exception_does_not_abort_the_batch(self, monkeypatch) -> None:
         calls: list[tuple] = []
 
@@ -1605,7 +1585,6 @@ class TestFetchSovaVerdictsBatch:
 class TestFetchAllSourcesProjectDir:
     """_fetch_all_sources() must thread project_dir into every per-project data source."""
 
-    @pytest.mark.asyncio()
     async def test_safe_prs_passes_project_dir(self, tmp_path) -> None:
         """Regression: safe_prs() used to call list_open_prs_with_state() with no
         project_dir, so it fell back to the request context or Path.cwd() instead of
@@ -1744,7 +1723,6 @@ class TestAwaitingBotRereview:
 class TestApiHealth:
     """Tests for the api_health field in get_work_items response."""
 
-    @pytest.mark.asyncio
     async def test_api_health_rate_limited(self, monkeypatch, tmp_path) -> None:
         """When GitHub quota tracker reports limited, api_health reflects it."""
         monkeypatch.setattr(
@@ -1767,7 +1745,6 @@ class TestApiHealth:
         assert result["api_health"]["cooldown_seconds"] == 120
         assert result["api_health"]["hits"] == 5
 
-    @pytest.mark.asyncio
     async def test_api_health_ok_when_not_limited(self, monkeypatch, tmp_path) -> None:
         """When GitHub quota tracker reports OK, api_health is ok."""
         monkeypatch.setattr(
@@ -1788,7 +1765,6 @@ class TestApiHealth:
         result = await get_work_items(project_dir=tmp_path)
         assert result["api_health"]["status"] == "ok"
 
-    @pytest.mark.asyncio
     async def test_api_health_exception_contained(self, monkeypatch, tmp_path) -> None:
         """If quota status throws, api_health falls back to ok."""
         monkeypatch.setattr(
@@ -1873,7 +1849,6 @@ class TestWorkItemSuitability:
     def _suitability(result: dict, issue: str) -> dict | None:
         return next(i for i in result["items"] if i["issue_number"] == issue)["suitability"]
 
-    @pytest.mark.asyncio
     async def test_mode_matches_the_graph_node(self, _sources, _no_real_dependency_graph) -> None:
         tasks = [
             _graph_task(1, state=TaskState.BACKLOG, ready=False),
@@ -1900,7 +1875,6 @@ class TestWorkItemSuitability:
         assert self._suitability(result, "3")["mode"] == "autonomous"
         assert self._suitability(result, "2")["blocked_by"] == [1]
 
-    @pytest.mark.asyncio
     async def test_a_blocked_issue_also_carries_what_its_labels_alone_say(
         self, _sources, _no_real_dependency_graph
     ) -> None:
@@ -1919,7 +1893,6 @@ class TestWorkItemSuitability:
         }
         assert item["lane"] == "interactive"
 
-    @pytest.mark.asyncio
     async def test_the_queues_human_only_state_gives_an_issue_the_graph_lacks_its_lane(
         self, _sources, _no_real_dependency_graph
     ) -> None:
@@ -1931,7 +1904,6 @@ class TestWorkItemSuitability:
 
         assert (item["state"], item["lane"]) == ("human_only", "human")
 
-    @pytest.mark.asyncio
     async def test_graph_task_wins_over_stale_queue_labels(self, _sources, _no_real_dependency_graph) -> None:
         """The queue cache (120s) and graph cache (180s) can disagree; the graph's own Task decides."""
         _no_real_dependency_graph.return_value = DependencyGraph([_graph_task(3, labels=["agent:human-only"])])
@@ -1941,7 +1913,6 @@ class TestWorkItemSuitability:
 
         assert self._suitability(result, "3")["mode"] == "human"
 
-    @pytest.mark.asyncio
     async def test_issue_written_with_a_hash_and_absent_from_the_graph_is_missing(
         self, _sources, _no_real_dependency_graph
     ) -> None:
@@ -1963,7 +1934,6 @@ class TestWorkItemSuitability:
 
         assert _classify_queue_item(_queue_entry(issue, ["agent:ready"]), graph)["mode"] == mode
 
-    @pytest.mark.asyncio
     async def test_standalone_pr_item_has_a_null_suitability(self, _sources) -> None:
         pr = {"number": 7, "title": "Fix", "state": "OPEN", "computed_state": "awaiting_review", "labels": []}
         _sources.return_value = ([], [pr], [], {"agents": [], "completed": []})
@@ -1988,7 +1958,6 @@ class TestBoundedGraphLoad:
         with patch("sova.dashboard.services.work_item_service._GRAPH_WAIT_SECONDS", 0.05):
             yield
 
-    @pytest.mark.asyncio
     async def test_a_failed_build_is_not_repeated_within_the_backoff(self, _no_real_dependency_graph) -> None:
         _no_real_dependency_graph.side_effect = RuntimeError("tracker down")
 
@@ -2000,7 +1969,6 @@ class TestBoundedGraphLoad:
         assert _no_real_dependency_graph.await_count == 1
         assert [c for c in mock_log.warning.call_args_list if "graph_failed" in str(c)]
 
-    @pytest.mark.asyncio
     async def test_a_successful_build_clears_the_recorded_failure(self, _no_real_dependency_graph) -> None:
         work_item_service._graph_failures[_graph_key(None)] = (0.0, RuntimeError("old"))  # long past any backoff
         _no_real_dependency_graph.return_value = DependencyGraph([])
@@ -2009,7 +1977,6 @@ class TestBoundedGraphLoad:
 
         assert _graph_key(None) not in work_item_service._graph_failures
 
-    @pytest.mark.asyncio
     async def test_a_timeout_warns_once_per_window(self, _no_real_dependency_graph) -> None:
         release = asyncio.Event()
 
@@ -2027,7 +1994,6 @@ class TestBoundedGraphLoad:
 
         assert len([c for c in mock_log.warning.call_args_list if "graph_timeout" in str(c)]) == 1
 
-    @pytest.mark.asyncio
     async def test_a_failed_rebuild_keeps_the_previous_graph_and_says_it_is_old(
         self, _no_real_dependency_graph
     ) -> None:
@@ -2052,7 +2018,6 @@ class TestBoundedGraphLoad:
         await asyncio.gather(*work_item_service._graph_builds.values(), return_exceptions=True)
         await asyncio.gather(*work_item_service._graph_notify_tasks)
 
-    @pytest.mark.asyncio
     async def test_the_build_that_follows_a_forgotten_graph_tells_the_status_socket(
         self, _no_real_dependency_graph
     ) -> None:
@@ -2074,7 +2039,6 @@ class TestBoundedGraphLoad:
 
         assert notified == [Path(_graph_key(None))]
 
-    @pytest.mark.asyncio
     async def test_a_failed_rebuild_tells_the_status_socket_once_and_its_recovery_again(
         self, _no_real_dependency_graph
     ) -> None:
@@ -2107,7 +2071,6 @@ class TestBoundedGraphLoad:
         finally:
             work_item_service.set_graph_change_listener(None)
 
-    @pytest.mark.asyncio
     async def test_a_build_that_hits_its_own_cap_is_logged_as_a_failure_not_as_a_slow_wait(
         self, _no_real_dependency_graph
     ) -> None:
@@ -2136,7 +2099,6 @@ class TestForgetGraph:
         yield
         await cancel_graph_builds()
 
-    @pytest.mark.asyncio
     async def test_the_last_graph_and_a_recorded_failure_are_dropped(self) -> None:
         work_item_service._last_graphs[_graph_key(None)] = _known(DependencyGraph([_graph_task(1)]))
         work_item_service._graph_failures[_graph_key(None)] = (0.0, RuntimeError("old"))
@@ -2146,7 +2108,6 @@ class TestForgetGraph:
         assert _graph_key(None) not in work_item_service._last_graphs
         assert _graph_key(None) not in work_item_service._graph_failures
 
-    @pytest.mark.asyncio
     async def test_a_retired_build_is_still_cancelled_at_shutdown(self, _no_real_dependency_graph) -> None:
         async def hang(project_dir, milestone=""):
             await asyncio.Event().wait()
@@ -2163,7 +2124,6 @@ class TestForgetGraph:
         assert build.cancelled()
         assert not work_item_service._retired_graph_builds
 
-    @pytest.mark.asyncio
     async def test_a_retired_build_is_untracked_once_it_finishes(self, _no_real_dependency_graph) -> None:
         release = asyncio.Event()
 
@@ -2190,7 +2150,6 @@ class TestRankingGraphLoad:
         yield
         await cancel_graph_builds()
 
-    @pytest.mark.asyncio
     async def test_a_previous_graph_answers_at_once_while_the_rebuild_hangs(self, _no_real_dependency_graph) -> None:
         """The board and Up next must not stall on the tracker each time the 180 s graph cache expires (#1459)."""
         first = DependencyGraph([_graph_task(1)])
@@ -2222,7 +2181,6 @@ class TestRankingGraphLoad:
         assert builds == 2
         assert await load_ranking_graph(None) is second
 
-    @pytest.mark.asyncio
     async def test_a_failure_the_work_items_poll_hit_is_not_fetched_again_by_ranking(
         self, _no_real_dependency_graph
     ) -> None:
@@ -2234,7 +2192,6 @@ class TestRankingGraphLoad:
 
         assert _no_real_dependency_graph.await_count == 1
 
-    @pytest.mark.asyncio
     async def test_a_milestone_build_ignores_a_recorded_failure_of_the_unfiltered_one(
         self, _no_real_dependency_graph
     ) -> None:
@@ -2253,7 +2210,6 @@ class TestLoadDependencyGraph:
         with patch("sova.dashboard.services.work_item_service.load_dependency_graph", load_dependency_graph):
             yield
 
-    @pytest.mark.asyncio
     async def test_config_failure_is_a_graph_config_error(self, _real_loader, tmp_path: Path) -> None:
         with patch("sova.dashboard.services.work_item_service.load_config", side_effect=RuntimeError("no config")):
             with pytest.raises(GraphConfigError, match="no config"):
@@ -2284,7 +2240,6 @@ class TestNextTaskExclusions:
         ):
             yield mock_prs, mock_agents
 
-    @pytest.mark.asyncio
     async def test_open_prs_cover_every_linked_issue(self, _sources) -> None:
         mock_prs, _ = _sources
         mock_prs.return_value = [{"linked_issue": 1, "linked_issues": [1, 2]}, {"linked_issue": 5}, {"number": 8}]
@@ -2293,7 +2248,6 @@ class TestNextTaskExclusions:
 
         assert open_prs == {1, 2, 5}
 
-    @pytest.mark.asyncio
     async def test_any_source_error_fails_open_to_no_exclusions(self) -> None:
         with (
             patch(
@@ -2317,12 +2271,10 @@ async def board_exclusions_map(project_dir: Path | None) -> dict[int, set[int]] 
 
 
 class TestBoardExclusions:
-    @pytest.mark.asyncio
     async def test_a_failed_pr_fetch_is_none_not_an_empty_map(self) -> None:
         with patch("sova.dashboard.services.work_item_service._safe_prs", AsyncMock(return_value=None)):
             assert await board_exclusions_map(Path("/tmp/project")) is None
 
-    @pytest.mark.asyncio
     async def test_a_config_failure_is_none_not_an_empty_map(self) -> None:
         with (
             patch("sova.dashboard.services.work_item_service._safe_prs", AsyncMock(return_value=[])),
@@ -2330,7 +2282,6 @@ class TestBoardExclusions:
         ):
             assert await board_exclusions_map(Path("/tmp/project")) is None
 
-    @pytest.mark.asyncio
     async def test_jira_prs_map_to_this_project_key_only(self) -> None:
         cfg = ProjectConfig(task_source=TaskSourceConfig(type="jira", jira_project_key="ARVAC"))
         prs = [

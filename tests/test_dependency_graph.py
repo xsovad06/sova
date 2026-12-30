@@ -333,7 +333,6 @@ def _builds(adapter: AsyncMock) -> int:
 
 
 class TestBuildDependencyGraph:
-    @pytest.mark.asyncio
     async def test_unfiltered_build_requests_every_node(self) -> None:
         adapter = AsyncMock()
         adapter.repo = ""
@@ -345,7 +344,6 @@ class TestBuildDependencyGraph:
         assert graph.nodes == [5, 10]
         assert graph.requested_issues == [5, 10]
 
-    @pytest.mark.asyncio
     async def test_cache_returns_same_graph(self) -> None:
         """Second call within TTL should return the cached graph."""
         adapter = AsyncMock()
@@ -422,7 +420,6 @@ class TestGraphCacheInvalidationRace:
         adapter.get_task = AsyncMock()
         return adapter, entered, release
 
-    @pytest.mark.asyncio
     async def test_invalidating_every_repo_also_covers_a_build_in_flight(self) -> None:
         adapter, entered, release = self._gated_adapter("owner/repo")
 
@@ -461,7 +458,6 @@ def _native_tracker(tasks: list[Task], relationships: object) -> AsyncMock:
 
 
 class TestBuildDependencyGraphNativeRelationships:
-    @pytest.mark.asyncio
     async def test_a_native_blocker_listed_done_whose_refetch_fails_still_blocks(self) -> None:
         adapter = _native_tracker(
             [
@@ -478,7 +474,6 @@ class TestBuildDependencyGraphNativeRelationships:
         assert graph.validate().missing_refs == [5]
         assert 10 not in graph.get_ready_tasks()
 
-    @pytest.mark.asyncio
     async def test_a_blocker_that_cannot_be_fetched_blocks_as_a_missing_reference(self) -> None:
         adapter = _native_tracker([_task(10)], NativeRelationships(blockers={10: frozenset({50})}))
         adapter.get_task.side_effect = RuntimeError("not found")
@@ -488,7 +483,6 @@ class TestBuildDependencyGraphNativeRelationships:
         assert graph.validate().missing_refs == [50]
         assert graph.get_ready_tasks() == []
 
-    @pytest.mark.asyncio
     async def test_an_open_node_the_fetch_adds_is_unverified_when_its_read_fails(self) -> None:
         adapter = _native_tracker([_task(10)], None)
         adapter.get_native_relationships.side_effect = [
@@ -505,7 +499,6 @@ class TestBuildDependencyGraphNativeRelationships:
             {"source": "graph", "value": RELATIONSHIPS_UNVERIFIED}
         ]
 
-    @pytest.mark.asyncio
     async def test_an_answer_for_an_issue_not_asked_about_is_dropped(self) -> None:
         adapter = _native_tracker(
             [_task(10)],
@@ -540,7 +533,6 @@ class TestBuildDependencyGraphIssueWindow:
         """The newest ``_GRAPH_ISSUE_LIMIT`` issues, all closed: context the build then drops."""
         return [_task(1000 - n, state=TaskState.DONE) for n in range(_GRAPH_ISSUE_LIMIT)]
 
-    @pytest.mark.asyncio
     async def test_the_open_listing_is_unbounded_and_follows_the_milestone(self) -> None:
         adapter = self._tracker(self._full_window(), [])
 
@@ -550,7 +542,6 @@ class TestBuildDependencyGraphIssueWindow:
         assert (window_filters.state, window_filters.limit) == ("all", _GRAPH_ISSUE_LIMIT)
         assert (open_filters.state, open_filters.paginate, open_filters.milestone) == ("open", True, "Phase 1")
 
-    @pytest.mark.asyncio
     async def test_an_empty_open_listing_beside_open_issues_in_the_window_fails_the_build(self) -> None:
         """An adapter that swallows a failed page returns ``[]``; that must not read as "nothing is open"."""
         adapter = self._tracker([_task(7, state=TaskState.RESEARCHED), _task(8, state=TaskState.DONE)], [])
@@ -561,7 +552,6 @@ class TestBuildDependencyGraphIssueWindow:
 
         assert "owner/repo" not in _graph_cache
 
-    @pytest.mark.asyncio
     async def test_an_empty_open_listing_is_fine_when_the_window_holds_only_closed_issues(self) -> None:
         adapter = self._tracker([_task(8, state=TaskState.DONE, milestone="Phase 1")], [])
 
@@ -569,7 +559,6 @@ class TestBuildDependencyGraphIssueWindow:
 
         assert not graph.has_task(8)  # closed, and its milestone has no open issue left
 
-    @pytest.mark.asyncio
     async def test_an_open_issue_the_window_already_holds_is_kept_once(self) -> None:
         in_window = _task(900, state=TaskState.RESEARCHED, labels=["agent:ready"])
         recent = [in_window, *self._full_window()[1:]]
@@ -653,7 +642,6 @@ async def client(reset_db_rows, dashboard_app):
 
 
 class TestFetchPrMapUnknownState:
-    @pytest.mark.asyncio
     async def test_missing_computed_state_label_follows_the_awaiting_review_fallback(self) -> None:
         """pr_state falls back to awaiting_review; the label and dot must not say "Unknown" beside it."""
         mock_prs = [{"number": 1, "url": "", "linked_issues": [10]}]
@@ -667,7 +655,6 @@ class TestFetchPrMapUnknownState:
 
 
 class TestFetchPrMap:
-    @pytest.mark.asyncio
     async def test_conflicted_state_maps_through(self) -> None:
         """A merge-conflicted PR must not fall back to 'awaiting_review': that
         silently drops its red graph color and its Address PR action (issue #990)."""
@@ -692,7 +679,6 @@ class TestFetchPrMap:
         assert actions[0]["type"] == "api"
         assert actions[0]["url"] == "/work/issue/{issue}/rebase"
 
-    @pytest.mark.asyncio
     async def test_pr_fetch_failure_returns_empty(self) -> None:
         with patch(
             "sova.work.pr_state.list_open_prs_with_state",
@@ -717,20 +703,17 @@ class TestParseIssueInt:
 
 
 class TestFetchAgentMap:
-    @pytest.mark.asyncio
     async def test_agent_fetch_failure_returns_empty(self) -> None:
         with patch("sova.runs.lifecycle.get_unified_agents", side_effect=RuntimeError("fail")):
             result = await _fetch_agent_map()
         assert result == {}
 
-    @pytest.mark.asyncio
     async def test_skips_agents_without_issue(self) -> None:
         mock_data = {"agents": [{"issue": None, "run_id": 1, "role": "dev", "status": "running"}]}
         with patch("sova.runs.lifecycle.get_unified_agents", return_value=mock_data):
             result = await _fetch_agent_map()
         assert result == {}
 
-    @pytest.mark.asyncio
     async def test_handles_hash_prefix(self) -> None:
         mock_data = {"agents": [{"issue": "#42", "run_id": 1, "role": "dev", "status": "running"}]}
         with patch("sova.runs.lifecycle.get_unified_agents", return_value=mock_data):
@@ -788,13 +771,11 @@ class TestFetchHandoffMap:
 
 
 class TestFetchLastRunMap:
-    @pytest.mark.asyncio
     async def test_last_run_fetch_failure_returns_empty(self, tmp_path: Path) -> None:
         with patch("sova.dashboard.routers.dependencies.get_session", side_effect=RuntimeError("no project")):
             result = await _fetch_last_run_map(tmp_path)
         assert result == {}
 
-    @pytest.mark.asyncio
     async def test_returns_newest_terminal_run_per_issue(self, reset_db_rows, tmp_path: Path) -> None:
         project_dir = str(tmp_path)
 
@@ -816,7 +797,6 @@ class TestFetchLastRunMap:
 
 
 class TestDependencyAPI:
-    @pytest.mark.asyncio
     async def test_graph_endpoint_pr_fetch_failure(self, client: AsyncClient) -> None:
         """PR fetch failure should not break the graph endpoint (fail-open)."""
         tasks = [_task(1, title="Feature")]
@@ -828,7 +808,6 @@ class TestDependencyAPI:
         node = resp.json()["nodes"][0]
         assert "pr_number" not in node
 
-    @pytest.mark.asyncio
     async def test_ready_endpoint_excludes_running_and_open_pr_issues(self, client: AsyncClient) -> None:
         tasks = [_task(n, state=TaskState.RESEARCHED, labels=["agent:ready"]) for n in (1, 2, 3, 4)]
         p1, p2, p3 = _mock_graph_context(tasks)
@@ -840,7 +819,6 @@ class TestDependencyAPI:
             resp = await client.get("/api/dependencies/ready")
         assert resp.json()["ready"] == []
 
-    @pytest.mark.asyncio
     async def test_ready_and_next_tasks_return_the_same_entries(self, client: AsyncClient) -> None:
         """Both endpoints read one exclusion helper and one ranker, so they cannot drift apart."""
         tasks = [
@@ -859,7 +837,6 @@ class TestDependencyAPI:
         assert [r["id"] for r in ready] == [2, 1]
         assert ready == next_tasks
 
-    @pytest.mark.asyncio
     async def test_chain_endpoint(self, client: AsyncClient) -> None:
         tasks = [
             _task(1, title="Base"),
@@ -874,14 +851,12 @@ class TestDependencyAPI:
         assert data["issue"] == 3
         assert len(data["chain"]) == 3
 
-    @pytest.mark.asyncio
     async def test_chain_unknown_issue(self, client: AsyncClient) -> None:
         p1, p2, p3 = _mock_graph_context([])
         with p1, p2, p3:
             resp = await client.get("/api/dependencies/chain/999")
         assert resp.status_code == 404
 
-    @pytest.mark.asyncio
     async def test_graph_endpoint_config_error(self, client: AsyncClient) -> None:
         f1, f2, f3, f4 = _mock_fetch_context()
         with (
@@ -897,7 +872,6 @@ class TestDependencyAPI:
             resp = await client.get("/api/dependencies/graph")
         assert resp.status_code == 503
 
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("target", "url"),
         [
@@ -920,7 +894,6 @@ class TestDependencyAPI:
             resp = await client.get(url)
         assert resp.status_code == status
 
-    @pytest.mark.asyncio
     async def test_graph_endpoint_queue_position_enrichment(self, client: AsyncClient) -> None:
         """Nodes in the task queue get queue_position; others do not."""
         tasks = [

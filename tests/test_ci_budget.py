@@ -124,7 +124,6 @@ class TestParseUsageResponse:
 
 
 class TestGetPublicRepos:
-    @pytest.mark.asyncio
     async def test_api_failure_excludes_repo(self) -> None:
         with patch("sova.utils.shell.run", new_callable=AsyncMock, side_effect=OSError("fail")):
             public = await CIBudgetTracker._get_public_repos("owner", {"repo"}, None)
@@ -133,7 +132,6 @@ class TestGetPublicRepos:
 
 
 class TestCIBudgetTracker:
-    @pytest.mark.asyncio
     async def test_cached_within_ttl(self) -> None:
         tracker = CIBudgetTracker(ttl_seconds=600.0)
 
@@ -169,7 +167,6 @@ class TestCIBudgetTracker:
         assert budget2.used == 100
         assert mock_run_fn.call_count == calls_after_first
 
-    @pytest.mark.asyncio
     async def test_bad_json_returns_zero(self) -> None:
         tracker = CIBudgetTracker()
 
@@ -183,13 +180,11 @@ class TestCIBudgetTracker:
 
         assert budget == _zero_budget()
 
-    @pytest.mark.asyncio
     async def test_empty_repo_returns_zero(self) -> None:
         tracker = CIBudgetTracker()
         budget = await tracker.get_budget("", "user")
         assert budget == _zero_budget()
 
-    @pytest.mark.asyncio
     async def test_run_exception_returns_zero(self) -> None:
         tracker = CIBudgetTracker()
 
@@ -199,7 +194,6 @@ class TestCIBudgetTracker:
 
         assert budget == _zero_budget()
 
-    @pytest.mark.asyncio
     async def test_legacy_user_404_fallback_to_org(self) -> None:
         """When new API fails and legacy user endpoint 404s, try org endpoint."""
         tracker = CIBudgetTracker()
@@ -234,7 +228,6 @@ class TestCIBudgetTracker:
         assert budget.total == 2000
         assert budget.used == 100
 
-    @pytest.mark.asyncio
     async def test_pro_plan_gets_3000_minutes(self) -> None:
         tracker = CIBudgetTracker(ttl_seconds=600.0)
 
@@ -270,14 +263,12 @@ class TestCIBudgetTracker:
 
 
 class TestGetPlanIncludedMinutes:
-    @pytest.mark.asyncio
     async def test_api_failure_defaults_to_free(self) -> None:
         with patch("sova.utils.shell.run", new_callable=AsyncMock, side_effect=OSError("fail")):
             minutes = await CIBudgetTracker._get_plan_included_minutes(None)
 
         assert minutes == 2000
 
-    @pytest.mark.asyncio
     async def test_unsuccessful_result_defaults_to_free(self) -> None:
         result = MagicMock()
         result.success = False
@@ -286,7 +277,6 @@ class TestGetPlanIncludedMinutes:
 
         assert minutes == 2000
 
-    @pytest.mark.asyncio
     async def test_malformed_json_defaults_to_free(self) -> None:
         result = MagicMock()
         result.success = True
@@ -296,7 +286,6 @@ class TestGetPlanIncludedMinutes:
 
         assert minutes == 2000
 
-    @pytest.mark.asyncio
     async def test_no_plan_object_defaults_to_free(self) -> None:
         result = MagicMock()
         result.success = True
@@ -306,7 +295,6 @@ class TestGetPlanIncludedMinutes:
 
         assert minutes == 2000
 
-    @pytest.mark.asyncio
     async def test_resolve_gh_env_exception_continues(self) -> None:
         tracker = CIBudgetTracker()
         mock_result = MagicMock()

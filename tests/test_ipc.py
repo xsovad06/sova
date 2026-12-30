@@ -1945,7 +1945,6 @@ class TestMockAgentProcess:
     from sova.ipc.control import ExitClassification
     from sova.ipc.testing import MockAgentProcess
 
-    @pytest.mark.asyncio
     async def test_immediate_success(self) -> None:
         proc = self.MockAgentProcess(exit_code=0)
         assert proc.is_running
@@ -1957,26 +1956,22 @@ class TestMockAgentProcess:
         assert not proc.is_running
         assert proc.returncode == 0
 
-    @pytest.mark.asyncio
     async def test_error_exit(self) -> None:
         proc = self.MockAgentProcess(exit_code=1, stderr_lines_data=["error: boom"])
         code, classification = await proc.wait_classified()
         assert code == 1
         assert classification == self.ExitClassification.ERROR
 
-    @pytest.mark.asyncio
     async def test_stdout_lines(self) -> None:
         proc = self.MockAgentProcess(stdout_lines_data=["line1", "line2", "line3"])
         lines = [line async for line in proc.stdout_lines()]
         assert lines == ["line1", "line2", "line3"]
 
-    @pytest.mark.asyncio
     async def test_stderr_lines(self) -> None:
         proc = self.MockAgentProcess(stderr_lines_data=["err1"])
         lines = [line async for line in proc.stderr_lines()]
         assert lines == ["err1"]
 
-    @pytest.mark.asyncio
     async def test_hang_and_stop(self) -> None:
         proc = self.MockAgentProcess(should_hang=True, exit_code=42)
         assert proc.is_running
@@ -1994,7 +1989,6 @@ class TestMockAgentProcess:
         assert code == 42
         assert not proc.is_running
 
-    @pytest.mark.asyncio
     async def test_wait_after_stop(self) -> None:
         proc = self.MockAgentProcess(exit_code=0)
         await proc.stop()
@@ -2002,7 +1996,6 @@ class TestMockAgentProcess:
         code = await proc.wait()
         assert code == 0
 
-    @pytest.mark.asyncio
     async def test_stop_interrupts_delayed_wait(self) -> None:
         proc = self.MockAgentProcess(duration_seconds=10.0, exit_code=7)
 
@@ -2018,7 +2011,6 @@ class TestMockAgentProcess:
         assert code == 7
         assert not proc.is_running
 
-    @pytest.mark.asyncio
     async def test_delayed_completion(self) -> None:
         proc = self.MockAgentProcess(duration_seconds=0.01, exit_code=0)
         code = await proc.wait()
@@ -2041,7 +2033,6 @@ class TestMockRuntime:
     from sova.ipc.runtime import create_runtime
     from sova.ipc.testing import MockRuntime
 
-    @pytest.mark.asyncio
     async def test_multiple_spawns(self, tmp_path: Path) -> None:
         rt = self.MockRuntime()
         await rt.spawn("first", str(tmp_path))
@@ -2049,7 +2040,6 @@ class TestMockRuntime:
         assert len(rt.spawned_processes) == 2
         assert rt.last_prompt == "second"
 
-    @pytest.mark.asyncio
     async def test_records_read_only_flag(self, tmp_path: Path) -> None:
         """MockRuntime exposes the read_only kwarg so a caller's sandbox
         decision (e.g. start_agent's reviewer rule) is assertable."""
@@ -2074,20 +2064,17 @@ class TestMockRuntime:
         assert rt.parse_output("") is None
         assert rt.parse_output("   ") is None
 
-    @pytest.mark.asyncio
     async def test_check_available(self) -> None:
         rt = self.MockRuntime()
         available, detail = await rt.check_available()
         assert available is True
         assert "mock-runtime" in detail
 
-    @pytest.mark.asyncio
     async def test_factory_create(self) -> None:
         rt = TestMockRuntime.create_runtime("mock")
         assert isinstance(rt, self.MockRuntime)
         assert rt.name == "mock"
 
-    @pytest.mark.asyncio
     async def test_spawn_copies_stdout_lines(self, tmp_path: Path) -> None:
         """Each spawn gets its own copy of stdout lines."""
         rt = self.MockRuntime(stdout_lines=["a", "b"])

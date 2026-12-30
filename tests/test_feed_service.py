@@ -113,7 +113,6 @@ class TestEmitSafe:
         assert [e["event"] for e in logs if e["log_level"] == "debug"] == ["feed.emit_safe_failed"]
 
 
-@pytest.mark.asyncio
 async def test_feed_stream_returns_sse_content_type(feed_service: FeedService) -> None:
     """SSE stream endpoint returns event-stream content type."""
     # Call the endpoint function directly to avoid httpx stream hang
@@ -134,7 +133,6 @@ async def test_feed_stream_returns_sse_content_type(feed_service: FeedService) -
 
 
 class TestFeedPersistence:
-    @pytest.mark.asyncio
     async def test_init_counter_seeds_from_db_max(self, feed_service: FeedService) -> None:
         from sova.db.models import FeedEventRecord
         from sova.db.session import get_session
@@ -154,7 +152,6 @@ class TestFeedPersistence:
         titles = [e["title"] for e in events]
         assert titles == ["old", "after restart"]
 
-    @pytest.mark.asyncio
     async def test_prune_old_events(self, feed_service: FeedService) -> None:
         from datetime import datetime, timedelta, timezone
 
@@ -356,7 +353,6 @@ class TestFeedIdsAcrossProcesses:
         ]
 
 
-@pytest.mark.asyncio
 async def test_feed_history_before_id_endpoint(client: AsyncClient, feed_service: FeedService) -> None:
     for i in range(4):
         feed_service.emit(f"Event {i}")
@@ -369,7 +365,6 @@ async def test_feed_history_before_id_endpoint(client: AsyncClient, feed_service
     assert [e["title"] for e in data["events"]] == ["Event 2", "Event 3"]
 
 
-@pytest.mark.asyncio
 async def test_feed_briefing_empty_when_disabled(client: AsyncClient) -> None:
     """Briefing endpoint returns an empty briefing (200) when awareness is off."""
     resp = await client.get("/api/feed/briefing")
@@ -380,7 +375,6 @@ async def test_feed_briefing_empty_when_disabled(client: AsyncClient) -> None:
     assert data["schedule"] == []
 
 
-@pytest.mark.asyncio
 async def test_feed_history_gap_multi_page_backfill(client: AsyncClient, feed_service: FeedService) -> None:
     """Gap-fill paginates through multiple DB pages to recover all events."""
     import sova.work.feed as mod
@@ -404,7 +398,6 @@ async def test_feed_history_gap_multi_page_backfill(client: AsyncClient, feed_se
     mod._BUFFER_SIZE = old_size
 
 
-@pytest.mark.asyncio
 async def test_feed_drain_persist(feed_service: FeedService) -> None:
     """drain_persist awaits all in-flight persistence tasks."""
     feed_service.emit("Drain test")
@@ -414,7 +407,6 @@ async def test_feed_drain_persist(feed_service: FeedService) -> None:
     assert events[0]["title"] == "Drain test"
 
 
-@pytest.mark.asyncio
 async def test_feed_briefing_exception_returns_empty(client: AsyncClient) -> None:
     """Briefing endpoint catches exceptions and returns empty briefing."""
     with patch("sova.dashboard.services.awareness_service.load_config", side_effect=RuntimeError("boom")):
@@ -425,7 +417,6 @@ async def test_feed_briefing_exception_returns_empty(client: AsyncClient) -> Non
         assert data["attention_items"] == []
 
 
-@pytest.mark.asyncio
 async def test_feed_briefing_with_providers(client: AsyncClient) -> None:
     """Briefing endpoint returns serialized briefing when awareness is configured."""
     from datetime import datetime, timezone

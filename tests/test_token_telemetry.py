@@ -242,19 +242,7 @@ class _SpendingStep(BaseStep):
         return GateCheckResult(passed=True)
 
 
-class _RaisingStep(BaseStep):
-    name = "develop"
-
-    async def execute(self, ctx: ExecutionContext) -> StepResult:
-        ctx.add_usage(_llm_result())
-        raise RuntimeError("boom")
-
-    async def validate_output(self, ctx: ExecutionContext) -> GateCheckResult:
-        return GateCheckResult(passed=True)
-
-
 class TestEngineAttribution:
-    @pytest.mark.asyncio
     async def test_step_that_returns_no_cost_takes_the_context_delta(self, ctx: ExecutionContext) -> None:
         """CommitStep's shape: ctx.add_usage() for its call, then a StepResult with no cost (issue #1396)."""
 
@@ -268,7 +256,6 @@ class TestEngineAttribution:
 
         assert result.cost_usd == Decimal("0.0014")
 
-    @pytest.mark.asyncio
     async def test_delta_excludes_spend_from_earlier_steps(self, ctx: ExecutionContext) -> None:
         """Per-step attribution must not re-count what earlier steps already spent."""
         ctx.add_usage(_llm_result())

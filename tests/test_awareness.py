@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-import pytest
-
 from sova.awareness import _PROVIDER_REGISTRY, create_providers, register_provider
 from sova.awareness.base import AwarenessItem, AwarenessProvider, ItemCategory
 from sova.awareness.briefing import BriefingService
@@ -109,7 +107,6 @@ class FailingProvider(AwarenessProvider):
         return True
 
 
-@pytest.mark.asyncio
 async def test_provider_health_check_ok() -> None:
     provider = StubProvider(configured=True)
     ok, msg = await provider.health_check()
@@ -117,7 +114,6 @@ async def test_provider_health_check_ok() -> None:
     assert "ok" in msg
 
 
-@pytest.mark.asyncio
 async def test_provider_health_check_not_configured() -> None:
     provider = StubProvider(configured=False)
     ok, msg = await provider.health_check()
@@ -125,7 +121,6 @@ async def test_provider_health_check_not_configured() -> None:
     assert "not configured" in msg
 
 
-@pytest.mark.asyncio
 async def test_provider_health_check_exception() -> None:
     class BadProvider(StubProvider):
         async def is_configured(self) -> bool:
@@ -137,7 +132,6 @@ async def test_provider_health_check_exception() -> None:
     assert "credential error" in msg
 
 
-@pytest.mark.asyncio
 async def test_provider_fetch_with_since() -> None:
     now = datetime.now()
     old_item = AwarenessItem(
@@ -231,7 +225,6 @@ def _make_items() -> list[AwarenessItem]:
     ]
 
 
-@pytest.mark.asyncio
 async def test_briefing_attention_sorted_by_urgency() -> None:
     items = _make_items()
     provider = StubProvider(items=items)
@@ -243,7 +236,6 @@ async def test_briefing_attention_sorted_by_urgency() -> None:
     assert briefing.attention_items[1].urgency == 1
 
 
-@pytest.mark.asyncio
 async def test_briefing_same_urgency_sorted_by_timestamp() -> None:
     now = datetime.now()
     provider = StubProvider(
@@ -273,7 +265,6 @@ async def test_briefing_same_urgency_sorted_by_timestamp() -> None:
     assert briefing.attention_items[1].id == "old:1"
 
 
-@pytest.mark.asyncio
 async def test_briefing_schedule_extracted_from_gcal() -> None:
     items = _make_items()
     provider = StubProvider(items=items)
@@ -285,7 +276,6 @@ async def test_briefing_schedule_extracted_from_gcal() -> None:
     assert briefing.schedule[0].provider == "gcal"
 
 
-@pytest.mark.asyncio
 async def test_briefing_tolerates_provider_failure() -> None:
     good_provider = StubProvider(
         items=[

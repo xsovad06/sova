@@ -94,12 +94,6 @@ async def _task_run(run_id: int) -> TaskRun:
     return run
 
 
-async def _issues_run() -> list[str]:
-    """The issue of every TaskRun row, oldest first: a follow-up start the auto-handoff made shows up here."""
-    async with await get_session() as session:
-        return list((await session.execute(select(TaskRun.issue_number).order_by(TaskRun.id))).scalars().all())
-
-
 async def _exited_agent(
     pa: ProjectAgents,
     *,

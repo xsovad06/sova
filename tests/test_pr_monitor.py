@@ -84,7 +84,6 @@ class TestPRMonitorConfig:
 
 
 class TestFirstCycleSuppression:
-    @pytest.mark.asyncio
     async def test_second_cycle_fires_notification(self, tmp_path: Path) -> None:
         monitor = _make_monitor(tmp_path)
 
@@ -122,7 +121,6 @@ class TestFirstCycleSuppression:
 
 
 class TestStateTransitionNotifications:
-    @pytest.mark.asyncio
     async def test_ci_less_approved_pr_fires_ready_to_merge_not_approval(self, tmp_path: Path) -> None:
         """An approved, mergeable PR with no CI configured (ci_status="none") computes to
         APPROVED_CI_GREEN (see TestComputePrState.test_approved_with_no_ci_is_green in
@@ -185,7 +183,6 @@ class TestStateTransitionNotifications:
         assert mock_notify.call_args.kwargs["subtitle"] == "PR #1 Ready to Merge"
         assert monitor._last_state[1].computed_state == ComputedPRState.APPROVED_CI_GREEN
 
-    @pytest.mark.asyncio
     async def test_blocked_ci_less_approved_pr_does_not_fire_ready_to_merge(self, tmp_path: Path) -> None:
         """An approved, CI-less, mergeable PR whose GitHub mergeStateStatus is BLOCKED (e.g.
         branch protection awaiting a required review) must compute to APPROVED, not
@@ -223,7 +220,6 @@ class TestStateTransitionNotifications:
             await monitor._poll_cycle()
         mock_notify.assert_not_called()
 
-    @pytest.mark.asyncio
     async def test_no_notification_for_same_state(self, tmp_path: Path) -> None:
         monitor = _make_monitor(tmp_path)
         monitor._initialized = True
@@ -249,7 +245,6 @@ class TestStateTransitionNotifications:
 
         mock_notify.assert_not_called()
 
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "new_state",
         [
@@ -293,7 +288,6 @@ class TestStateTransitionNotifications:
 
 
 class TestCodeRabbitAutoRetry:
-    @pytest.mark.asyncio
     async def test_retry_logs_warning_on_failure(self, tmp_path: Path) -> None:
         monitor = _make_monitor(tmp_path)
         failure = ShellResult(returncode=1, stdout="", stderr="gh: command failed")
@@ -341,7 +335,6 @@ async def _poll_with_gh(monitor: PRMonitor, prs: list[dict], *, limited: bool) -
 
 
 class TestAnotherLoginsPR:
-    @pytest.mark.asyncio
     async def test_a_setting_change_applies_on_the_next_cycle(self, tmp_path: Path) -> None:
         """A PR tracked as limited before the setting went on must not read as cleared."""
         monitor = _make_monitor(tmp_path, github_user="alice")
@@ -359,7 +352,6 @@ class TestAnotherLoginsPR:
         assert await _poll_with_gh(monitor, prs, limited=False) == [("view", "1"), ("comment", "1")]
 
     @pytest.mark.parametrize("fallback", [True, False])
-    @pytest.mark.asyncio
     async def test_missing_stored_settings_hold_only_another_logins_retry(self, tmp_path: Path, fallback: bool) -> None:
         """Without the database, the setting is a fallback, not the operator's value: PR 1 waits, PR 2 does not."""
         _set_respect_ownership(tmp_path, False)
@@ -376,7 +368,6 @@ class TestAnotherLoginsPR:
         calls = await _poll_with_gh(monitor, prs, limited=False)
         assert calls == [("view", "1"), ("view", "2"), ("comment", "1")]
 
-    @pytest.mark.asyncio
     async def test_a_failed_listing_keeps_the_last_state(self, tmp_path: Path) -> None:
         """Read as "no open PRs", a failed listing would notify every PR again and drop its tracked limit."""
         monitor = _make_monitor(tmp_path)
@@ -399,7 +390,6 @@ class TestAnotherLoginsPR:
 
 
 class TestRunLoop:
-    @pytest.mark.asyncio
     async def test_run_loop_calls_poll_cycle_and_sleeps(self, tmp_path: Path) -> None:
         monitor = _make_monitor(tmp_path)
         call_count = 0
@@ -426,7 +416,6 @@ class TestRunLoop:
 
 
 class TestRateLimitDetection:
-    @pytest.mark.asyncio
     async def test_ignores_non_coderabbit_rate_limit_comment(self) -> None:
         gh_output = json.dumps(
             {
@@ -446,7 +435,6 @@ class TestRateLimitDetection:
         ):
             assert await _is_coderabbit_rate_limited(1, repo="o/r") is False
 
-    @pytest.mark.asyncio
     async def test_no_comments(self) -> None:
         result = ShellResult(returncode=0, stdout=json.dumps({"comments": []}), stderr="")
 
@@ -464,7 +452,6 @@ class TestRateLimitDetection:
             pytest.param({"side_effect": OSError("no gh")}, id="raised"),
         ],
     )
-    @pytest.mark.asyncio
     async def test_a_failed_lookup_is_not_a_cleared_limit(self, tmp_path: Path, failure: dict) -> None:
         """The flag survives the failure, so the retry goes out once a lookup confirms the limit cleared."""
         monitor = _make_monitor(tmp_path)
@@ -484,7 +471,6 @@ class TestRateLimitDetection:
         assert {number: pr.rate_limited for number, pr in monitor._last_state.items()} == {1: True, 2: False}
         assert await _poll_with_gh(monitor, prs, limited=False) == [("view", "1"), ("view", "2"), ("comment", "1")]
 
-    @pytest.mark.asyncio
     async def test_a_quota_hit_during_the_lookups_ends_the_cycle(self, tmp_path: Path) -> None:
         """The cycle stops before any transition, so the next one still sees the state change and the limit."""
         monitor = _make_monitor(tmp_path)
@@ -514,7 +500,6 @@ class TestRateLimitDetection:
 
 
 class TestExceptionIsolation:
-    @pytest.mark.asyncio
     async def test_failing_pr_does_not_block_others(self, tmp_path: Path) -> None:
         monitor = _make_monitor(tmp_path)
         monitor._initialized = True
@@ -552,7 +537,6 @@ class TestExceptionIsolation:
         # PR 2 should still be processed despite PR 1 failing
         assert 2 in monitor._last_state
 
-    @pytest.mark.asyncio
     async def test_transition_error_does_not_block_state_update(self, tmp_path: Path) -> None:
         """If _handle_transition raises for one PR, others still get processed."""
         monitor = _make_monitor(tmp_path)
@@ -612,7 +596,6 @@ class TestExceptionIsolation:
 
 
 class TestGhEnvFailure:
-    @pytest.mark.asyncio
     async def test_retry_handles_gh_env_failure(self, tmp_path: Path) -> None:
         """_retry_coderabbit_review should not crash if resolve_gh_env raises."""
         monitor = _make_monitor(tmp_path)
@@ -682,7 +665,6 @@ class TestNotifyStatesValidation:
 
 
 class TestPRMonitorRateLimitGate:
-    @pytest.mark.asyncio
     async def test_poll_cycle_skips_when_rate_limited(self, tmp_path: Path) -> None:
         """PR monitor should skip its entire poll cycle when the GitHub API is rate limited."""
         tracker = get_github_quota_tracker("testuser")
@@ -699,7 +681,6 @@ class TestPRMonitorRateLimitGate:
 
         mock_list.assert_not_called()
 
-    @pytest.mark.asyncio
     async def test_poll_cycle_runs_when_not_rate_limited(self, tmp_path: Path) -> None:
         """PR monitor should run normally when the GitHub API is not rate limited."""
         monitor = _make_monitor(tmp_path)
@@ -720,7 +701,6 @@ class TestPRMonitorRateLimitGate:
 class TestRateCheckCache:
     """Tests for the per-PR CodeRabbit rate-limit check cache."""
 
-    @pytest.mark.asyncio
     async def test_cached_result_skips_api(self) -> None:
         """Second call within TTL should return cached result without API call."""
         rate_limited_comment = {

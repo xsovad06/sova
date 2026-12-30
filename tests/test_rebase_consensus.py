@@ -69,7 +69,6 @@ class TestBuildFileResolutionPrompt:
 
 
 class TestConfigureDiff3:
-    @pytest.mark.asyncio
     @patch("sova.git.rebase.run", new_callable=AsyncMock)
     async def test_failure_logged_not_raised(self, mock_run: AsyncMock) -> None:
         mock_run.return_value = MagicMock(success=False, stderr="error")
@@ -81,7 +80,6 @@ class TestConfigureDiff3:
 
 
 class TestResolveFileWithConsensus:
-    @pytest.mark.asyncio
     async def test_zero_models_returns_none(self) -> None:
         result, cost = await _resolve_file_with_consensus(
             "test.py",
@@ -95,7 +93,6 @@ class TestResolveFileWithConsensus:
         assert result is None
         assert cost == Decimal("0")
 
-    @pytest.mark.asyncio
     async def test_all_models_fail(self) -> None:
         mock_provider = AsyncMock()
         mock_provider.invoke = AsyncMock(side_effect=RuntimeError("api down"))
@@ -111,7 +108,6 @@ class TestResolveFileWithConsensus:
         assert result is None
         assert cost == Decimal("0")
 
-    @pytest.mark.asyncio
     async def test_conflict_markers_in_output_filtered(self) -> None:
         bad_text = "code\n<<<<<<< HEAD\nstuff\n>>>>>>> branch"
         good_text = "\n".join(f"line{i}" for i in range(10))
@@ -264,7 +260,6 @@ class TestCreateProviders:
 
 
 class TestTryConsensusResolution:
-    @pytest.mark.asyncio
     async def test_returns_false_on_file_read_error(self, tmp_path: Path) -> None:
         success, cost = await _try_consensus_resolution(
             ["nonexistent.py"],
@@ -278,7 +273,6 @@ class TestTryConsensusResolution:
         assert success is False
         assert cost == Decimal("0")
 
-    @pytest.mark.asyncio
     async def test_returns_false_on_stage_failure(self, tmp_path: Path) -> None:
         file1 = tmp_path / "c.py"
         file1.write_text("<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> branch\nextra\n")
@@ -343,7 +337,6 @@ class TestConflictResolutionLoaderIntegration:
 class TestRebaseWithConsensusIntegration:
     """Tests for consensus paths inside rebase_with_conflict_resolution()."""
 
-    @pytest.mark.asyncio
     @patch("sova.git.rebase._create_providers")
     @patch("sova.git.rebase._load_consensus_config")
     @patch("sova.git.rebase._configure_diff3", new_callable=AsyncMock)
@@ -363,7 +356,6 @@ class TestRebaseWithConsensusIntegration:
         mock_providers.assert_not_called()
         mock_diff3.assert_not_awaited()
 
-    @pytest.mark.asyncio
     @patch("sova.git.rebase._try_consensus_resolution", new_callable=AsyncMock)
     @patch("sova.git.rebase._create_providers")
     @patch("sova.git.rebase._load_consensus_config")
@@ -413,7 +405,6 @@ class TestRebaseWithConsensusIntegration:
         assert kwargs["consensus_threshold"] == 0.67
         assert kwargs["prompt_templates"] == {}
 
-    @pytest.mark.asyncio
     @patch("sova.git.rebase._create_providers")
     @patch("sova.git.rebase._configure_diff3", new_callable=AsyncMock)
     @patch("sova.git.rebase._load_consensus_config")
@@ -433,7 +424,6 @@ class TestRebaseWithConsensusIntegration:
         mock_providers.assert_not_called()
         mock_diff3.assert_not_awaited()
 
-    @pytest.mark.asyncio
     @patch("sova.git.rebase._load_consensus_config")
     @patch("sova.git.rebase.run", new_callable=AsyncMock)
     async def test_stash_and_restore_on_clean_rebase(
@@ -469,7 +459,6 @@ class TestRebaseWithConsensusIntegration:
             "git stash drop stash@{1}",
         ]
 
-    @pytest.mark.asyncio
     @patch("sova.git.rebase._resolve_conflicts_with_llm", new_callable=AsyncMock)
     @patch("sova.git.rebase._try_consensus_resolution", new_callable=AsyncMock)
     @patch("sova.git.rebase._create_providers")
@@ -522,7 +511,6 @@ class TestRebaseWithConsensusIntegration:
         mock_consensus.assert_awaited_once()
         mock_llm.assert_awaited_once()
 
-    @pytest.mark.asyncio
     @patch("sova.git.rebase._resolve_conflicts_with_llm", new_callable=AsyncMock)
     @patch("sova.git.rebase._load_consensus_config")
     @patch("sova.git.rebase.run", new_callable=AsyncMock)
@@ -567,7 +555,6 @@ class TestRebaseWithConsensusIntegration:
 
 
 class TestTryConsensusResolutionMultiFile:
-    @pytest.mark.asyncio
     async def test_budget_split_across_files(self, tmp_path: Path) -> None:
         f1 = tmp_path / "a.py"
         f2 = tmp_path / "b.py"
@@ -597,7 +584,6 @@ class TestTryConsensusResolutionMultiFile:
         for call in mock_provider.invoke.call_args_list:
             assert call.kwargs.get("max_budget_usd") == Decimal("0.50")
 
-    @pytest.mark.asyncio
     async def test_second_file_no_consensus_returns_false(self, tmp_path: Path) -> None:
         f1 = tmp_path / "a.py"
         f2 = tmp_path / "b.py"

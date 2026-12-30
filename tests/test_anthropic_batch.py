@@ -65,19 +65,16 @@ def _anthropic_success_result(custom_id: str, text: str = "Result text") -> dict
 
 
 class TestBatchProviderShared:
-    @pytest.mark.asyncio
     async def test_empty_batch_returns_empty(self) -> None:
         provider = BatchProvider("anthropic", api_key="test-key")
         results = await provider.invoke_batch([])
         assert results == []
 
-    @pytest.mark.asyncio
     async def test_invoke_raises_not_implemented(self) -> None:
         provider = BatchProvider("anthropic", api_key="test-key")
         with pytest.raises(NotImplementedError, match="batch-only"):
             await provider.invoke("test")
 
-    @pytest.mark.asyncio
     async def test_invoke_streaming_raises_not_implemented(self) -> None:
         provider = BatchProvider("anthropic", api_key="test-key")
         with pytest.raises(NotImplementedError, match="batch-only"):
@@ -177,7 +174,6 @@ class TestBatchProviderShared:
 
 
 class TestAnthropicBackend:
-    @pytest.mark.asyncio
     @respx.mock
     async def test_result_reordering(self) -> None:
         provider = BatchProvider("anthropic", api_key="test-key")
@@ -205,7 +201,6 @@ class TestAnthropicBackend:
         assert results[1].result.text == "Second"
         assert results[2].result.text == "Third"
 
-    @pytest.mark.asyncio
     @respx.mock
     async def test_timeout(self) -> None:
         provider = BatchProvider("anthropic", api_key="test-key")
@@ -225,7 +220,6 @@ class TestAnthropicBackend:
 
         assert cancel_route.called
 
-    @pytest.mark.asyncio
     @respx.mock
     async def test_429_retry_on_submit(self) -> None:
         provider = BatchProvider("anthropic", api_key="test-key")
@@ -246,7 +240,6 @@ class TestAnthropicBackend:
         assert len(results) == 1
         assert results[0].succeeded
 
-    @pytest.mark.asyncio
     @respx.mock
     async def test_batch_canceled(self) -> None:
         provider = BatchProvider("anthropic", api_key="test-key")
@@ -264,7 +257,6 @@ class TestAnthropicBackend:
         with pytest.raises(BatchTimeoutError, match="canceled"):
             await provider.invoke_batch([_make_request("r1")], poll_interval=0, timeout=10)
 
-    @pytest.mark.asyncio
     @respx.mock
     async def test_check_available_success(self) -> None:
         provider = BatchProvider("anthropic", api_key="test-key")
@@ -275,7 +267,6 @@ class TestAnthropicBackend:
         assert available
         assert "available" in msg.lower()
 
-    @pytest.mark.asyncio
     @respx.mock
     async def test_check_available_failure(self) -> None:
         provider = BatchProvider("anthropic", api_key="bad-key")
@@ -301,7 +292,6 @@ class TestVertexBackend:
             gcs_prefix="sova-batch",
         )
 
-    @pytest.mark.asyncio
     @respx.mock
     async def test_vertex_job_failed(self) -> None:
         provider = self._make_vertex_provider()
@@ -337,7 +327,6 @@ class TestVertexBackend:
             with pytest.raises(BatchTimeoutError, match="JOB_STATE_FAILED"):
                 await provider.invoke_batch([_make_request("r1")], poll_interval=0, timeout=10)
 
-    @pytest.mark.asyncio
     @respx.mock
     async def test_vertex_timeout(self) -> None:
         provider = self._make_vertex_provider()
@@ -367,7 +356,6 @@ class TestVertexBackend:
             with pytest.raises(BatchTimeoutError, match="timed out"):
                 await provider.invoke_batch([_make_request("r1")], poll_interval=0, timeout=0)
 
-    @pytest.mark.asyncio
     @respx.mock
     async def test_vertex_partial_failure(self) -> None:
         provider = self._make_vertex_provider()
@@ -441,7 +429,6 @@ class TestVertexBackend:
         parsed_2 = json.loads(lines[1])
         assert "system" not in parsed_2["request"]
 
-    @pytest.mark.asyncio
     async def test_gcs_upload_failure(self) -> None:
         provider = self._make_vertex_provider()
 
@@ -493,7 +480,6 @@ class TestCreateBatchProvider:
 
 
 class TestABCFallback:
-    @pytest.mark.asyncio
     async def test_sequential_fallback_timeout(self) -> None:
         """Sequential fallback respects deadline-based timeout."""
 
@@ -517,7 +503,6 @@ class TestABCFallback:
 
 
 class TestCancelAndCleanup:
-    @pytest.mark.asyncio
     @respx.mock
     async def test_cancel_anthropic_batch_failure(self) -> None:
         provider = BatchProvider("anthropic", api_key="test-key")
@@ -531,7 +516,6 @@ class TestCancelAndCleanup:
 
         assert [e["event"] for e in logs if e["log_level"] == "warning"] == ["batch.anthropic.cancel_failed"]
 
-    @pytest.mark.asyncio
     async def test_gcs_cleanup_prefix(self) -> None:
         provider = BatchProvider("vertex", project_id="p", region="us-east5", gcs_bucket="test-bucket")
         with (
@@ -550,7 +534,6 @@ class TestCancelAndCleanup:
             assert delete_input.called
             assert delete_output.called
 
-    @pytest.mark.asyncio
     async def test_gcs_cleanup_prefix_token_failure(self) -> None:
         provider = BatchProvider("vertex", project_id="p", region="us-east5", gcs_bucket="test-bucket")
         with patch.object(provider, "_get_vertex_token", side_effect=RuntimeError("no creds")):
@@ -560,7 +543,6 @@ class TestCancelAndCleanup:
 
         assert [e["event"] for e in logs if e["log_level"] == "warning"] == ["batch.gcs.cleanup_token_failed"]
 
-    @pytest.mark.asyncio
     async def test_gcs_delete_rejected(self) -> None:
         provider = BatchProvider("vertex", project_id="p", region="us-east5", gcs_bucket="test-bucket")
         with respx.mock:

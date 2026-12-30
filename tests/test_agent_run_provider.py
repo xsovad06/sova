@@ -78,7 +78,6 @@ def _handoff(needs_human: bool = False, next_action: str = "") -> str:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
 async def test_is_configured_false_when_no_projects(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("sova.awareness.providers.agent_runs.list_projects", lambda: {})
     provider = AgentRunProvider(AwarenessConfig())
@@ -90,7 +89,6 @@ async def test_is_configured_false_when_no_projects(monkeypatch: pytest.MonkeyPa
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
 async def test_fetch_items_empty_when_no_projects(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("sova.awareness.providers.agent_runs.list_projects", lambda: {})
     provider = AgentRunProvider(AwarenessConfig())
@@ -98,7 +96,6 @@ async def test_fetch_items_empty_when_no_projects(monkeypatch: pytest.MonkeyPatc
     assert items == []
 
 
-@pytest.mark.asyncio
 async def test_fetch_items_skips_missing_db(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     no_db_path = tmp_path / "no-db-project"
     no_db_path.mkdir()
@@ -111,7 +108,6 @@ async def test_fetch_items_skips_missing_db(monkeypatch: pytest.MonkeyPatch, tmp
     assert items == []
 
 
-@pytest.mark.asyncio
 async def test_fetch_items_skips_db_without_task_runs_table(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     db_path = tmp_path / ".claude" / "sova.db"
     db_path.parent.mkdir(parents=True)
@@ -133,7 +129,6 @@ async def test_fetch_items_skips_db_without_task_runs_table(tmp_path: Path, monk
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
 async def test_failed_run_is_needs_attention(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     db_path = tmp_path / ".claude" / "sova.db"
     db_path.parent.mkdir(parents=True)
@@ -156,7 +151,6 @@ async def test_failed_run_is_needs_attention(tmp_path: Path, monkeypatch: pytest
     assert items[0].urgency == 2
 
 
-@pytest.mark.asyncio
 async def test_done_run_with_needs_human_is_needs_attention(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     db_path = tmp_path / ".claude" / "sova.db"
     db_path.parent.mkdir(parents=True)
@@ -188,7 +182,6 @@ async def test_done_run_with_needs_human_is_needs_attention(tmp_path: Path, monk
     assert items[0].urgency == 1
 
 
-@pytest.mark.asyncio
 async def test_awaiting_approval_run_is_needs_attention(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     db_path = tmp_path / ".claude" / "sova.db"
     db_path.parent.mkdir(parents=True)
@@ -211,7 +204,6 @@ async def test_awaiting_approval_run_is_needs_attention(tmp_path: Path, monkeypa
     assert items[0].urgency == 1
 
 
-@pytest.mark.asyncio
 async def test_awaiting_approval_outcome_is_descriptive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     db_path = tmp_path / ".claude" / "sova.db"
     db_path.parent.mkdir(parents=True)
@@ -239,7 +231,6 @@ async def test_awaiting_approval_outcome_is_descriptive(tmp_path: Path, monkeypa
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
 async def test_running_run_is_informational(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     db_path = tmp_path / ".claude" / "sova.db"
     db_path.parent.mkdir(parents=True)
@@ -267,7 +258,6 @@ async def test_running_run_is_informational(tmp_path: Path, monkeypatch: pytest.
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
 async def test_outcome_pr_number_priority(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     db_path = tmp_path / ".claude" / "sova.db"
     db_path.parent.mkdir(parents=True)
@@ -298,7 +288,6 @@ async def test_outcome_pr_number_priority(tmp_path: Path, monkeypatch: pytest.Mo
     assert "PR #77" in items[0].body
 
 
-@pytest.mark.asyncio
 async def test_running_run_outcome_is_in_progress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     db_path = tmp_path / ".claude" / "sova.db"
     db_path.parent.mkdir(parents=True)
@@ -319,7 +308,6 @@ async def test_running_run_outcome_is_in_progress(tmp_path: Path, monkeypatch: p
     assert "In progress" in items[0].body
 
 
-@pytest.mark.asyncio
 async def test_outcome_generic_completed_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     db_path = tmp_path / ".claude" / "sova.db"
     db_path.parent.mkdir(parents=True)
@@ -340,7 +328,6 @@ async def test_outcome_generic_completed_fallback(tmp_path: Path, monkeypatch: p
     assert "Completed" in items[0].body
 
 
-@pytest.mark.asyncio
 async def test_failed_run_includes_error_message(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     db_path = tmp_path / ".claude" / "sova.db"
     db_path.parent.mkdir(parents=True)
@@ -375,7 +362,6 @@ async def test_failed_run_includes_error_message(tmp_path: Path, monkeypatch: py
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
 async def test_malformed_handoff_json_no_crash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     db_path = tmp_path / ".claude" / "sova.db"
     db_path.parent.mkdir(parents=True)
@@ -420,7 +406,6 @@ async def test_malformed_handoff_json_no_crash(tmp_path: Path, monkeypatch: pyte
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
 async def test_null_issue_number_no_crash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     db_path = tmp_path / ".claude" / "sova.db"
     db_path.parent.mkdir(parents=True)
@@ -457,7 +442,6 @@ async def _fetch_for(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rows: list
     return {item.metadata["run_id"]: item.category for item in items}
 
 
-@pytest.mark.asyncio
 async def test_two_failures_on_one_issue_leave_only_the_newest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     categories = await _fetch_for(
         tmp_path,
@@ -471,7 +455,6 @@ async def test_two_failures_on_one_issue_leave_only_the_newest(tmp_path: Path, m
     assert categories == {1: ItemCategory.DISMISSED, 2: ItemCategory.NEEDS_ATTENTION}
 
 
-@pytest.mark.asyncio
 async def test_a_newer_run_of_another_role_does_not_dismiss(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     categories = await _fetch_for(
         tmp_path,
@@ -485,7 +468,6 @@ async def test_a_newer_run_of_another_role_does_not_dismiss(tmp_path: Path, monk
     assert categories[1] == ItemCategory.NEEDS_ATTENTION
 
 
-@pytest.mark.asyncio
 async def test_an_older_informational_run_keeps_its_category(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Only a needs-attention run is dismissed: an older finished run stays visible history."""
     categories = await _fetch_for(

@@ -247,7 +247,6 @@ class TestDependencyGate:
 
 
 class TestAlreadyRunning:
-    @pytest.mark.asyncio
     async def test_alive_process_blocks(self) -> None:
         mock_run = MagicMock(id=1, pid=12345)
         with patch("sova.supervisor.gates.already_running.is_process_alive", return_value=True):
@@ -255,14 +254,12 @@ class TestAlreadyRunning:
         assert result is not None
         assert result.gate == "already_running"
 
-    @pytest.mark.asyncio
     async def test_dead_process_passes(self) -> None:
         mock_run = MagicMock(id=1, pid=12345)
         with patch("sova.supervisor.gates.already_running.is_process_alive", return_value=False):
             result = await check_already_running(42, _mock_db_session(rows=[mock_run]))
         assert result is None
 
-    @pytest.mark.asyncio
     async def test_pending_run_blocks(self) -> None:
         """PID-less nonterminal runs (agent starting up) block as active reservations."""
         mock_run = MagicMock(id=7, pid=None)
@@ -271,7 +268,6 @@ class TestAlreadyRunning:
         assert result.gate == "already_running"
         assert "PID not yet assigned" in result.detail
 
-    @pytest.mark.asyncio
     async def test_awaiting_approval_blocks_unconditionally(self) -> None:
         """awaiting_approval runs block even though the agent process has exited."""
         mock_run = MagicMock(id=9, pid=None, status="awaiting_approval")
@@ -292,7 +288,6 @@ class TestAlreadyRunning:
 
 
 class TestSlotGate:
-    @pytest.mark.asyncio
     async def test_pending_run_counts_as_reservation(self) -> None:
         """PID-less nonterminal runs count as active reservations for slot capacity."""
         result = await check_slot_gate(_mock_db_session(rows=[MagicMock(pid=None)]), 1)
@@ -306,7 +301,6 @@ class TestSlotGate:
 
 
 class TestBudgetGate:
-    @pytest.mark.asyncio
     @patch("sova.supervisor.gates.budget.check_issue_budget", new_callable=AsyncMock)
     async def test_over_budget_blocks(self, mock_budget: AsyncMock) -> None:
         mock_budget.return_value = {"error": "Issue #42 exceeded budget ($5.00 / $3.00)"}
@@ -322,7 +316,6 @@ class TestBudgetGate:
 
 
 class TestRepeatedFailuresGate:
-    @pytest.mark.asyncio
     async def test_at_threshold_blocks(self) -> None:
         result = await check_repeated_failures_gate(42, 3, _mock_db_session(scalar=3))
         assert result is not None
@@ -330,7 +323,6 @@ class TestRepeatedFailuresGate:
         assert "42" in result.detail
         assert "3" in result.detail
 
-    @pytest.mark.asyncio
     async def test_zero_disables_gate(self) -> None:
         """max_researcher_failures=0 disables the gate entirely."""
         result = await check_repeated_failures_gate(42, 0, _mock_db_session(scalar=999))
@@ -343,7 +335,6 @@ class TestRepeatedFailuresGate:
 
 
 class TestDeveloperRepeatedFailuresGate:
-    @pytest.mark.asyncio
     async def test_gate_integrated_in_evaluate_task(self) -> None:
         """Test that developer repeated failures gate is called when evaluating RESEARCHED tasks."""
         adapter = AsyncMock()
@@ -388,7 +379,6 @@ class TestDeveloperRepeatedFailuresGateIntegration:
             started_at=datetime.now(timezone.utc) - timedelta(hours=hours_ago),
         )
 
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "runs",
         [
@@ -420,7 +410,6 @@ class TestDeveloperRepeatedFailuresGateIntegration:
 
 
 class TestEvaluateTask:
-    @pytest.mark.asyncio
     async def test_backlog_auto_triage_disabled_returns_checkpoint(self) -> None:
         adapter = AsyncMock()
         adapter.get_state = AsyncMock(return_value=TaskState.BACKLOG)
@@ -430,7 +419,6 @@ class TestEvaluateTask:
         assert decision.action == ProgressionAction.CHECKPOINT_NEEDED
         assert decision.issue_number == 1
 
-    @pytest.mark.asyncio
     async def test_triaged_with_auto_research_spawns(self) -> None:
         adapter = AsyncMock()
         adapter.get_state = AsyncMock(return_value=TaskState.TRIAGED)
@@ -457,7 +445,6 @@ class TestEvaluateTask:
         assert decision.action == ProgressionAction.SPAWN_RESEARCHER
         assert decision.role == "researcher"
 
-    @pytest.mark.asyncio
     async def test_triaged_blocked_by_dependency(self) -> None:
         adapter = AsyncMock()
         adapter.get_state = AsyncMock(return_value=TaskState.TRIAGED)
@@ -487,7 +474,6 @@ class TestEvaluateTask:
         assert decision.action == ProgressionAction.BLOCKED
         assert any(b.gate == "dependency" for b in decision.blocked_by)
 
-    @pytest.mark.asyncio
     async def test_adapter_failure_returns_blocked(self) -> None:
         adapter = AsyncMock()
         adapter.get_state = AsyncMock(side_effect=Exception("API error"))
@@ -496,7 +482,6 @@ class TestEvaluateTask:
         assert decision.action == ProgressionAction.BLOCKED
         assert "Failed to fetch" in decision.reason
 
-    @pytest.mark.asyncio
     async def test_interactive_recommended_label_blocks_autonomous(self) -> None:
         adapter = AsyncMock()
         adapter.get_state = AsyncMock(return_value=TaskState.RESEARCHED)
@@ -521,7 +506,6 @@ class TestEvaluateTask:
         assert decision.action == ProgressionAction.BLOCKED
         assert any(b.gate == "human_involvement" for b in decision.blocked_by)
 
-    @pytest.mark.asyncio
     async def test_human_only_gate_extracts_labels_from_graph_when_none(self) -> None:
         """When task_labels=None, _collect_gate_blockers extracts labels from the graph."""
         tasks = [_task(1, state=TaskState.TRIAGED, labels=["agent:human-only"])]
@@ -553,7 +537,6 @@ class TestEvaluateTask:
 
 
 class TestEvaluateAll:
-    @pytest.mark.asyncio
     async def test_active_milestone_filter_branches(self) -> None:
         """Active-milestone filter: DONE issues in active milestones stay; DONE in done-only milestones are excluded."""
         tasks = [
@@ -596,7 +579,6 @@ class TestEvaluateAll:
         assert by_issue[11].action == ProgressionAction.WAIT
         assert 12 not in by_issue
 
-    @pytest.mark.asyncio
     async def test_graph_build_failure_returns_empty(self) -> None:
         adapter = AsyncMock()
         adapter.list_tasks = AsyncMock(side_effect=Exception("Network error"))
@@ -611,7 +593,6 @@ class TestEvaluateAll:
 
 
 class TestExecuteDecision:
-    @pytest.mark.asyncio
     async def test_wait_skipped(self) -> None:
         engine = _make_engine()
         decision = ProgressionDecision(
@@ -622,7 +603,6 @@ class TestExecuteDecision:
         result = await engine.execute_decision(decision)
         assert result["skipped"] is True
 
-    @pytest.mark.asyncio
     @patch("sova.config.registry.find_slug_for_path", return_value="test-project")
     @patch("sova.runs.lifecycle.start_agent", new_callable=AsyncMock)
     async def test_spawn_researcher_calls_start_agent(self, mock_start: AsyncMock, _slug: MagicMock) -> None:
@@ -638,7 +618,6 @@ class TestExecuteDecision:
         mock_start.assert_called_once_with(issue="42", role="researcher", slug="test-project", autonomous=True)
         assert result["run_id"] == 1
 
-    @pytest.mark.asyncio
     @patch("sova.config.registry.find_slug_for_path", return_value=None)
     @patch("sova.runs.lifecycle.start_agent", new_callable=AsyncMock)
     async def test_unregistered_other_project_is_refused(
@@ -767,7 +746,6 @@ class TestConnectivityGate:
 class TestStaleCommandCopyDoesNotBlockProgression:
     """Issue #1516: a stale installed recipe no longer stops the supervisor; start_command() runs the current one."""
 
-    @pytest.mark.asyncio
     @pytest.mark.parametrize("candidate", [ProgressionAction.SPAWN_ADDRESS_PR, ProgressionAction.SPAWN_INTEGRATE])
     async def test_command_actions_are_not_blocked_by_a_stale_copy(self, candidate: ProgressionAction) -> None:
         engine = _make_engine(SupervisorConfig(respect_ownership=False))
@@ -793,7 +771,6 @@ class TestStaleCommandCopyDoesNotBlockProgression:
 
 
 class TestExceptionPaths:
-    @pytest.mark.asyncio
     async def test_slot_gate_exception_fails_open(self) -> None:
         with (
             patch(
@@ -805,7 +782,6 @@ class TestExceptionPaths:
             result = await check_slot_gate(MagicMock(), 3)
         assert result is None
 
-    @pytest.mark.asyncio
     async def test_budget_gate_exception_fails_open(self) -> None:
         with patch(
             "sova.supervisor.gates.budget.check_issue_budget",
@@ -822,7 +798,6 @@ class TestExceptionPaths:
 
 
 class TestGetAliveCount:
-    @pytest.mark.asyncio
     async def test_counts_pending_run_without_pid(self) -> None:
         result = await get_alive_count(_mock_db_session(rows=[MagicMock(pid=None)]))
         assert result == 1
@@ -847,7 +822,6 @@ class TestGetAliveCountIntegration:
         sf = await get_session_factory(project_dir)
         return sf
 
-    @pytest.mark.asyncio
     async def test_dead_pid_awaiting_approval_run_not_counted(self, session_factory) -> None:
         """Regression test for #935: a dead-PID awaiting_approval run must not
         consume an agent slot. awaiting_approval is a deliberate paused state
@@ -879,7 +853,6 @@ class TestGetAliveCountIntegration:
 
 
 class TestFindPRForIssue:
-    @pytest.mark.asyncio
     @patch("sova.git.pr.find_pr_for_issue", new_callable=AsyncMock)
     async def test_finds_pr(self, mock_find: AsyncMock) -> None:
         mock_pr = PRInfo(number=55, url="")
@@ -889,7 +862,6 @@ class TestFindPRForIssue:
         assert result is not None
         assert result.number == 55
 
-    @pytest.mark.asyncio
     async def test_no_github_repo(self) -> None:
         adapter = AsyncMock()
         adapter.repo = ""
@@ -897,7 +869,6 @@ class TestFindPRForIssue:
         result = await engine._find_pr_for_issue(42)
         assert result is None
 
-    @pytest.mark.asyncio
     @patch("sova.git.pr.find_pr_for_issue", new_callable=AsyncMock, side_effect=RuntimeError("config error"))
     async def test_exception_returns_none(self, mock_find: AsyncMock) -> None:
         engine = _make_engine()
@@ -911,7 +882,6 @@ class TestFindPRForIssue:
 
 
 class TestEvaluateAllCheckpoint:
-    @pytest.mark.asyncio
     async def test_checkpoint_needed_via_evaluate_all(self) -> None:
         """CHECKPOINT_NEEDED state is returned when automation is disabled, via evaluate_all."""
         tasks = [_task(1, state=TaskState.RESEARCHED)]
@@ -933,7 +903,6 @@ class TestEvaluateAllCheckpoint:
 
 
 class TestEvaluateAllEdgeCases:
-    @pytest.mark.asyncio
     async def test_slots_full_from_alive_count(self) -> None:
         """When alive_count >= max_parallel_agents, global_slots blocks."""
         tasks = [_task(1, state=TaskState.TRIAGED)]
@@ -965,7 +934,6 @@ class TestEvaluateAllEdgeCases:
         assert decisions[0].action == ProgressionAction.BLOCKED
         assert any(b.gate == "slots" for b in decisions[0].blocked_by)
 
-    @pytest.mark.asyncio
     async def test_a_used_up_coderabbit_limit_does_not_hold_back_developers(self) -> None:
         """Only the review request waits for CodeRabbit (issue #1811), so both developers start in one cycle."""
         used_up = QuotaStatus(
@@ -1024,7 +992,6 @@ class TestEvaluateAllEdgeCases:
 
 
 class TestExecuteDecisionNoRole:
-    @pytest.mark.asyncio
     async def test_no_role_mapping_returns_error(self) -> None:
         engine = _make_engine()
         # Use a valid action but override role mapping to return None
@@ -1045,7 +1012,6 @@ class TestExecuteDecisionNoRole:
 
 
 class TestEvaluateTaskGraphFailure:
-    @pytest.mark.asyncio
     async def test_graph_build_exception_returns_blocked(self) -> None:
         adapter = AsyncMock()
         adapter.get_state = AsyncMock(return_value=TaskState.TRIAGED)
@@ -1065,7 +1031,6 @@ class TestEvaluateTaskGraphFailure:
 
 
 class TestResolveGlobalGates:
-    @pytest.mark.asyncio
     async def test_all_precomputed_blocks_collected(self) -> None:
         """Several global gates can block simultaneously."""
         engine = _make_engine()
@@ -1078,7 +1043,6 @@ class TestResolveGlobalGates:
         gates = {b.gate for b in blocks}
         assert gates == {"slots", "memory"}
 
-    @pytest.mark.asyncio
     async def test_precomputed_ci_budget_blocks_developer(self) -> None:
         """Precomputed CI budget blocker is used when candidate is SPAWN_DEVELOPER."""
         engine = _make_engine()
@@ -1153,7 +1117,6 @@ class TestAutoRebase:
     TestRefineInReviewAction.
     """
 
-    @pytest.mark.asyncio
     async def test_refined_rebase_candidate_returns_spawn_rebase(self) -> None:
         engine = _make_engine(SupervisorConfig(auto_integrate=True, auto_rebase=True))
         with (
@@ -1174,7 +1137,6 @@ class TestAutoRebase:
         assert decision.issue_number == 42
         assert decision.pr_number == 55
 
-    @pytest.mark.asyncio
     async def test_stale_already_running_wait_self_heals_to_spawn_rebase(self) -> None:
         """A stale already_running false-positive on one poll must not prevent a
         later poll for the same issue (once the gate correctly reports the agent
@@ -1254,7 +1216,6 @@ class TestDecisionStalenessWatchdog:
                     )
                 )
 
-    @pytest.mark.asyncio
     async def test_dropped_non_done_issue_flagged_and_emits_feed_event(self, db_engine: TaskProgressionEngine) -> None:
         await self._add_decision(db_engine, "467", hours_ago=2)
         from sova.supervisor.dependency_graph import DependencyGraph
@@ -1266,7 +1227,6 @@ class TestDecisionStalenessWatchdog:
         mock_emit.assert_called_once()
         assert mock_emit.call_args.kwargs["metadata"]["issue"] == 467
 
-    @pytest.mark.asyncio
     async def test_recent_decision_not_flagged(self, db_engine: TaskProgressionEngine) -> None:
         await self._add_decision(db_engine, "467", hours_ago=0.001)
         from sova.supervisor.dependency_graph import DependencyGraph
@@ -1275,7 +1235,6 @@ class TestDecisionStalenessWatchdog:
         stale = await db_engine._check_decision_staleness([467], graph, evaluated_issues=set())
         assert stale == []
 
-    @pytest.mark.asyncio
     async def test_done_issue_never_flagged(self, db_engine: TaskProgressionEngine) -> None:
         """A completed issue naturally stops receiving decisions; that's not a stall."""
         await self._add_decision(db_engine, "467", hours_ago=5)
@@ -1285,13 +1244,11 @@ class TestDecisionStalenessWatchdog:
         stale = await db_engine._check_decision_staleness([467], graph, evaluated_issues=set())
         assert stale == []
 
-    @pytest.mark.asyncio
     async def test_issue_with_no_prior_decision_not_flagged(self, db_engine: TaskProgressionEngine) -> None:
         graph = DependencyGraph([_task(999, state=TaskState.IN_PROGRESS)])
         stale = await db_engine._check_decision_staleness([999], graph, evaluated_issues=set())
         assert stale == []
 
-    @pytest.mark.asyncio
     async def test_db_failure_fails_open(self) -> None:
         engine = _make_engine(SupervisorConfig(decision_staleness_threshold_seconds=60))
         engine._session_factory = MagicMock(side_effect=RuntimeError("db down"))
@@ -1306,7 +1263,6 @@ class TestDecisionStalenessWatchdog:
 
 
 class TestExecuteDecisionRebase:
-    @pytest.mark.asyncio
     @patch("sova.supervisor.rebase.attempt_auto_rebase", new_callable=AsyncMock)
     async def test_spawn_rebase_calls_attempt(self, mock_rebase: AsyncMock) -> None:
         mock_rebase.return_value = {"status": "success", "pr_number": 55, "conflicts_resolved": 2}
@@ -1333,7 +1289,6 @@ class TestExecuteDecisionRebase:
 
 
 class TestOwnershipGate:
-    @pytest.mark.asyncio
     @patch("sova.core.ownership.find_pr_for_issue", new_callable=AsyncMock)
     async def test_review_phase_checks_pr_author(self, mock_find_pr: AsyncMock) -> None:
         """For review/integrate actions, gate on PR author instead of issue assignee."""
@@ -1359,7 +1314,6 @@ class TestOwnershipGate:
         assert pr_num == 55  # PR number cached for execute_decision
         mock_find_pr.assert_awaited_once_with("42", repo="owner/repo", github_user="alice")
 
-    @pytest.mark.asyncio
     async def test_review_phase_no_github_repo_uses_issue_assignee(self) -> None:
         """If repo is not configured, _check_pr_ownership falls back to issue assignee."""
         task = _task(42, state=TaskState.IN_REVIEW)
@@ -1379,7 +1333,6 @@ class TestOwnershipGate:
         )
         assert block is None  # Falls back to issue assignee (alice)
 
-    @pytest.mark.asyncio
     @patch("sova.runs.lifecycle.start_agent", new_callable=AsyncMock)
     @patch("sova.config.registry.find_slug_for_path")
     async def test_execute_decision_assignment_failure_proceeds(
@@ -1404,7 +1357,6 @@ class TestOwnershipGate:
         assert result == {"run_id": 123}
         mock_start.assert_awaited_once()
 
-    @pytest.mark.asyncio
     @patch("sova.core.ownership.find_pr_for_issue", new_callable=AsyncMock)
     async def test_known_pr_info_skips_find_pr_api_call(self, mock_find_pr: AsyncMock) -> None:
         """When known_pr_info is passed with author matching github_user, find_pr_for_issue is not called."""
@@ -1452,7 +1404,6 @@ def _green_enriched_pr(**overrides: object) -> dict:
 
 
 class TestRefineInReviewAction:
-    @pytest.mark.asyncio
     async def test_another_logins_pr_waits_using_the_config_login(self) -> None:
         """The resolver reads github_user from the config, like the gate and dashboard (#1594).
 
@@ -1477,7 +1428,6 @@ class TestRefineInReviewAction:
         assert pr is not None
         assert pr.number == 55
 
-    @pytest.mark.asyncio
     async def test_exhausted_address_budget_never_spawns_another_address_cycle(self) -> None:
         """The cap must bound the supervisor, not just the dashboard (#1110).
 
@@ -1511,7 +1461,6 @@ class TestRefineInReviewAction:
         assert action != ProgressionAction.SPAWN_ADDRESS_REVIEW
         assert action == ProgressionAction.CHECKPOINT_NEEDED
 
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("computed_state", "expected"),
         [
@@ -1540,7 +1489,6 @@ class TestRefineInReviewAction:
         assert pr is not None
         assert pr.number == 55
 
-    @pytest.mark.asyncio
     async def test_verdict_approve_with_conflicting_pr_does_not_integrate(self) -> None:
         """A conflicting PR never resolves to integrate, even with an approve verdict (#990/#991 rule 3)."""
         engine = _make_engine(SupervisorConfig(auto_integrate=True, auto_rebase=False))
@@ -1562,7 +1510,6 @@ class TestRefineInReviewAction:
         assert pr is not None
         assert pr.number == 55
 
-    @pytest.mark.asyncio
     async def test_no_pr_found_returns_wait(self) -> None:
         engine = _make_engine(SupervisorConfig(auto_address_review=True, auto_integrate=True))
         engine._find_pr_for_issue = AsyncMock(return_value=None)
@@ -1570,7 +1517,6 @@ class TestRefineInReviewAction:
         assert action == ProgressionAction.WAIT
         assert pr is None
 
-    @pytest.mark.asyncio
     async def test_enrichment_unavailable_returns_checkpoint(self) -> None:
         """When PR enrichment cannot be fetched, facts cannot be built safely: hold for a human."""
         engine = _make_engine(SupervisorConfig(auto_integrate=True))
@@ -1592,7 +1538,6 @@ class TestRefineInReviewAction:
         assert pr is not None
         assert pr.number == 55
 
-    @pytest.mark.asyncio
     @pytest.mark.parametrize("auto_integrate", [True, False], ids=["auto-integrate", "auto-integrate-disabled"])
     async def test_verdict_check_failure_returns_checkpoint(self, auto_integrate: bool) -> None:
         engine = _make_engine(SupervisorConfig(auto_integrate=auto_integrate, auto_address_review=True))
@@ -1614,7 +1559,6 @@ class TestRefineInReviewAction:
 
 
 class TestExecuteDecisionAddressReview:
-    @pytest.mark.asyncio
     @patch("sova.config.registry.find_slug_for_path", return_value="test-project")
     @patch("sova.runs.lifecycle.start_agent", new_callable=AsyncMock)
     async def test_spawn_address_review_does_not_assign(self, mock_start: AsyncMock, _slug: MagicMock) -> None:
@@ -1639,7 +1583,6 @@ class TestExecuteDecisionAddressReview:
 
 
 class TestEvaluateTaskAddressReview:
-    @pytest.mark.asyncio
     async def test_in_review_refine_returns_wait_produces_wait(self) -> None:
         adapter = AsyncMock()
         adapter.get_state = AsyncMock(return_value=TaskState.IN_REVIEW)
@@ -1682,7 +1625,6 @@ class TestRateLimitGate:
         finally:
             github_quota._trackers.clear()
 
-    @pytest.mark.asyncio
     async def test_evaluate_all_returns_empty_when_rate_limited(self) -> None:
         engine = _make_engine(SupervisorConfig(auto_research=True))
         rate_block = BlockReason(gate="rate_limit", detail="limited")
@@ -1690,7 +1632,6 @@ class TestRateLimitGate:
             decisions = await engine.evaluate_all()
         assert decisions == []
 
-    @pytest.mark.asyncio
     async def test_evaluate_all_mid_loop_rate_limit_breaks(self) -> None:
         """If rate limit triggers mid-loop, processing stops."""
         tasks = [_task(1, state=TaskState.TRIAGED), _task(2, state=TaskState.TRIAGED)]
@@ -1720,7 +1661,6 @@ class TestRateLimitGate:
 
         assert len(decisions) == 0
 
-    @pytest.mark.asyncio
     async def test_evaluate_task_returns_blocked_when_rate_limited(self) -> None:
         engine = _make_engine(SupervisorConfig(auto_research=True))
         rate_block = BlockReason(gate="rate_limit", detail="limited")
@@ -1729,7 +1669,6 @@ class TestRateLimitGate:
         assert decision.action == ProgressionAction.BLOCKED
         assert "rate limit" in decision.reason.lower()
 
-    @pytest.mark.asyncio
     async def test_collect_gate_blockers_short_circuits_on_rate_limit(self) -> None:
         engine = _make_engine(SupervisorConfig(auto_research=True))
         graph = MagicMock()
@@ -1746,7 +1685,6 @@ class TestRateLimitGate:
         assert blockers[0].gate == "rate_limit"
         assert pr is None
 
-    @pytest.mark.asyncio
     async def test_auto_close_epics_skips_when_rate_limited(self) -> None:
         engine = _make_engine(SupervisorConfig())
         rate_block = BlockReason(gate="rate_limit", detail="limited")
@@ -1761,7 +1699,6 @@ class TestRateLimitGate:
 
 
 class TestCIBudgetGate:
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("is_developer", "github_repo", "ci_block_minutes"),
         [
@@ -1779,7 +1716,6 @@ class TestCIBudgetGate:
         )
         assert result is None
 
-    @pytest.mark.asyncio
     @patch("sova.supervisor.ci_budget.get_ci_budget_tracker")
     async def test_remaining_above_threshold_passes(self, mock_factory: MagicMock) -> None:
         mock_tracker = AsyncMock()
@@ -1790,7 +1726,6 @@ class TestCIBudgetGate:
         )
         assert result is None
 
-    @pytest.mark.asyncio
     @patch("sova.supervisor.ci_budget.get_ci_budget_tracker")
     async def test_remaining_below_threshold_blocks(self, mock_factory: MagicMock) -> None:
         mock_tracker = AsyncMock()
@@ -1803,7 +1738,6 @@ class TestCIBudgetGate:
         assert result.gate == "ci_budget"
         assert "30 remaining" in result.detail
 
-    @pytest.mark.asyncio
     @patch("sova.supervisor.ci_budget.get_ci_budget_tracker")
     async def test_unlimited_plan_passes(self, mock_factory: MagicMock) -> None:
         mock_tracker = AsyncMock()
@@ -1816,7 +1750,6 @@ class TestCIBudgetGate:
         )
         assert result is None
 
-    @pytest.mark.asyncio
     @patch("sova.supervisor.ci_budget.get_ci_budget_tracker", side_effect=Exception("import fail"))
     async def test_exception_fails_open(self, mock_factory: MagicMock) -> None:
         result = await check_ci_budget_gate(
@@ -1824,7 +1757,6 @@ class TestCIBudgetGate:
         )
         assert result is None
 
-    @pytest.mark.asyncio
     @patch("sova.supervisor.ci_budget.get_ci_budget_tracker")
     async def test_api_error_zero_budget_fails_open(self, mock_factory: MagicMock) -> None:
         mock_tracker = AsyncMock()
@@ -1938,7 +1870,6 @@ class TestHumanInvolvementGateLocalRecord:
 
 
 class TestExecuteDecisionsCap:
-    @pytest.mark.asyncio
     async def test_cap_limits_spawns(self) -> None:
         engine = _make_engine(SupervisorConfig(max_spawns_per_cycle=1))
         d1 = ProgressionDecision(issue_number=1, action=ProgressionAction.SPAWN_RESEARCHER, role="researcher")
@@ -1955,7 +1886,6 @@ class TestExecuteDecisionsCap:
 
 
 class TestStaleInProgressReset:
-    @pytest.mark.asyncio
     async def test_no_agent_returns_reset(self) -> None:
         """IN_PROGRESS with no alive agent and no open PR should return RESET_STALE_STATE."""
         engine = _make_engine()
@@ -1977,7 +1907,6 @@ class TestStaleInProgressReset:
         assert decision.action == ProgressionAction.RESET_STALE_STATE
         assert "Stale IN_PROGRESS" in decision.reason
 
-    @pytest.mark.asyncio
     async def test_open_pr_returns_repair_instead_of_reset(self) -> None:
         """IN_PROGRESS with no alive agent but an open PR should repair forward, not reset."""
         engine = _make_engine()
@@ -2001,7 +1930,6 @@ class TestStaleInProgressReset:
         assert decision.pr_number == 77
         assert "#77" in decision.reason
 
-    @pytest.mark.asyncio
     async def test_pr_lookup_failure_returns_wait_not_reset(self) -> None:
         """A PR lookup failure (PRLookupError) must not be treated as 'confirmed no PR'."""
         engine = _make_engine()
@@ -2023,7 +1951,6 @@ class TestStaleInProgressReset:
         assert decision.action == ProgressionAction.WAIT
         assert "Could not confirm PR status" in decision.reason
 
-    @pytest.mark.asyncio
     async def test_execute_repair_to_in_review_transitions_and_emits_feed_event(self) -> None:
         """execute_decision for REPAIR_TO_IN_REVIEW transitions the issue and emits a feed event."""
         engine = _make_engine()
@@ -2048,7 +1975,6 @@ class TestStaleInProgressReset:
         engine._adapter.transition_state.assert_awaited_once_with("10", TaskState.IN_REVIEW)
         mock_emit.assert_called_once()
 
-    @pytest.mark.asyncio
     async def test_execute_repair_to_in_review_skips_when_state_changed(self) -> None:
         """A decision revalidation must not transition an issue that already moved on."""
         engine = _make_engine()
@@ -2064,7 +1990,6 @@ class TestStaleInProgressReset:
         assert result["skipped"] is True
         engine._adapter.transition_state.assert_not_awaited()
 
-    @pytest.mark.asyncio
     async def test_execute_repair_to_in_review_skips_when_agent_alive(self) -> None:
         """A decision revalidation must not transition an issue a live agent now owns."""
         engine = _make_engine()
@@ -2082,7 +2007,6 @@ class TestStaleInProgressReset:
         assert result["skipped"] is True
         engine._adapter.transition_state.assert_not_awaited()
 
-    @pytest.mark.asyncio
     async def test_execute_repair_to_in_review_handles_failure(self) -> None:
         """execute_decision for REPAIR_TO_IN_REVIEW should return error dict on failure, not raise.
 
@@ -2103,7 +2027,6 @@ class TestStaleInProgressReset:
             result = await engine.execute_decision(decision)
         assert "error" in result
 
-    @pytest.mark.asyncio
     async def test_rate_limited_skips_pr_lookup(self) -> None:
         """When already rate limited, the PR lookup must not be attempted at all."""
         engine = _make_engine()
@@ -2147,7 +2070,6 @@ class TestStaleInProgressReset:
         filtered = engine.apply_plan([decision], plan)
         assert filtered == [decision]
 
-    @pytest.mark.asyncio
     async def test_execute_stale_reset_no_task_run_falls_back_to_triaged(self) -> None:
         """Without a TaskRun, reset should transition directly to TRIAGED."""
         engine = _make_engine()
@@ -2172,7 +2094,6 @@ class TestStaleInProgressReset:
         assert result["reset"] is True
         engine._adapter.transition_state.assert_awaited_once_with("10", TaskState.TRIAGED)
 
-    @pytest.mark.asyncio
     async def test_execute_stale_reset_handles_failure(self) -> None:
         """execute_decision should return error dict on failure, not raise."""
         engine = _make_engine()
@@ -2194,7 +2115,6 @@ _FILE_OVERLAP_PATH = "sova.supervisor.progression.get_active_branch_file_sets"
 
 
 class TestFetchFileOverlapSets:
-    @pytest.mark.asyncio
     async def test_returns_sets_when_gate_enabled(self) -> None:
         engine = _make_engine(config=SupervisorConfig(file_overlap_gate=True))
         sentinel = [MagicMock()]
@@ -2233,7 +2153,6 @@ class TestUpdateRemainingCapacity:
 
 
 class TestFetchEnrichedPr:
-    @pytest.mark.asyncio
     async def test_returns_matching_pr(self) -> None:
         engine = _make_engine(SupervisorConfig())
         prs = [
@@ -2250,7 +2169,6 @@ class TestFetchEnrichedPr:
         # The supervisor names its own project: it has no dashboard startup default to fall back on.
         listing.assert_awaited_once_with(engine._project_dir)
 
-    @pytest.mark.asyncio
     async def test_returns_none_when_not_found(self) -> None:
         engine = _make_engine(SupervisorConfig())
         prs = [{"number": 200, "state": "OPEN"}]
@@ -2262,7 +2180,6 @@ class TestFetchEnrichedPr:
             result = await engine._fetch_enriched_pr(999)
         assert result is None
 
-    @pytest.mark.asyncio
     async def test_returns_none_on_error(self) -> None:
         engine = _make_engine(SupervisorConfig())
         with patch(
@@ -2275,7 +2192,6 @@ class TestFetchEnrichedPr:
 
 
 class TestReviewGatePassesPrData:
-    @pytest.mark.asyncio
     async def test_gate_receives_enriched_pr_data(self) -> None:
         """SPAWN_INTEGRATE gate should pass enriched PR data for human approval check."""
         engine = _make_engine(SupervisorConfig(auto_integrate=True))
@@ -2362,7 +2278,6 @@ class TestReviewLoopActionMapping:
         assert _ACTION_TO_ROLE[ProgressionAction.SPAWN_REVIEWER] == "reviewer"
         assert _ACTION_TO_ROLE[ProgressionAction.SPAWN_ADDRESS_PR] == "command:address-pr"
 
-    @pytest.mark.asyncio
     async def test_approve_anchored_before_address_pr_push_spawns_rereview(self) -> None:
         """After address-pr pushes past an approve, the new head is re-reviewed, never integrated.
 
@@ -2391,7 +2306,6 @@ class TestReviewLoopActionMapping:
         assert pr is not None
         assert pr.number == 10
 
-    @pytest.mark.asyncio
     async def test_addressed_but_external_changes_spawns_address_pr(self) -> None:
         """PR #1070: CodeRabbit posted CHANGES_REQUESTED after the address round. The
         external rule must win over the addressed route and land on /address-pr."""
@@ -2410,7 +2324,6 @@ class TestReviewLoopActionMapping:
 
 
 class TestExecuteDecisionReviewLoop:
-    @pytest.mark.asyncio
     @patch("sova.config.registry.find_slug_for_path", return_value="test-project")
     @patch("sova.runs.lifecycle.start_command", new_callable=AsyncMock)
     async def test_spawn_address_pr_runs_the_command(self, mock_command: AsyncMock, _slug: MagicMock) -> None:
@@ -2428,7 +2341,6 @@ class TestExecuteDecisionReviewLoop:
         )
         assert result["run_id"] == 8
 
-    @pytest.mark.asyncio
     @patch("sova.config.registry.find_slug_for_path", return_value="test-project")
     @patch("sova.runs.lifecycle.start_agent", new_callable=AsyncMock)
     async def test_command_actions_never_reach_start_agent(self, mock_start: AsyncMock, _slug: MagicMock) -> None:
@@ -2446,7 +2358,6 @@ class TestExecuteDecisionReviewLoop:
                 )
         mock_start.assert_not_awaited()
 
-    @pytest.mark.asyncio
     async def test_spawn_reviewer_without_pr_errors(self) -> None:
         engine = _make_engine()
         engine._find_pr_for_issue = AsyncMock(return_value=None)

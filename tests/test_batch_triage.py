@@ -7,8 +7,6 @@ from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import pytest
-
 from sova.adapters.base import Task, TaskState
 from sova.core.context import ExecutionContext
 from sova.llm.models import BatchRequest, BatchResult, LLMResult
@@ -69,7 +67,6 @@ def _assessment_json(**overrides: object) -> str:
 
 
 class TestAssessTasksBatch:
-    @pytest.mark.asyncio
     async def test_batch_passes_triage_task_type_and_project_dir(self, tmp_path: Path) -> None:
         """The batch call opts into task_type routing, scoped to the project's own config."""
         role = TriageRole()
@@ -90,7 +87,6 @@ class TestAssessTasksBatch:
         # server process CWD (which in multi-project mode is a different project).
         assert kwargs["cwd"] == ctx.project_dir
 
-    @pytest.mark.asyncio
     async def test_heuristic_fallback_for_empty_body(self, tmp_path: Path) -> None:
         role = TriageRole()
         ctx = _make_ctx(tmp_path)
@@ -114,7 +110,6 @@ class TestAssessTasksBatch:
         assert results[0][1].suitability == "needs_spec"
         assert results[1][1].suitability == "ready"
 
-    @pytest.mark.asyncio
     async def test_partial_failure_falls_back_to_heuristic(self, tmp_path: Path) -> None:
         role = TriageRole()
         ctx = _make_ctx(tmp_path)
@@ -147,7 +142,6 @@ class TestAssessTasksBatch:
         assert results[1][1].confidence == 0.85
         assert results[2][1].suitability == "needs_research"
 
-    @pytest.mark.asyncio
     async def test_batch_failure_falls_back_to_sequential(self, tmp_path: Path) -> None:
         role = TriageRole()
         ctx = _make_ctx(tmp_path)
@@ -218,7 +212,6 @@ class TestAssessTasksBatch:
         # Only the normal task should ever have reached the LLM fallback.
         mock_assess.assert_called_once_with(normal_task, ctx)
 
-    @pytest.mark.asyncio
     async def test_missing_result_gets_heuristic_fallback(self, tmp_path: Path) -> None:
         role = TriageRole()
         ctx = _make_ctx(tmp_path)

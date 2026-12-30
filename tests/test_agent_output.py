@@ -104,7 +104,6 @@ class TestOutputService:
         async with session.begin():
             session.add(TaskRun(id=run_id, role="developer", status="running"))
 
-    @pytest.mark.asyncio
     async def test_flush_threshold(self, session, tmp_path: Path) -> None:
         from sova.core.output import OutputWriter
 
@@ -117,7 +116,6 @@ class TestOutputService:
         assert writer.should_flush()
         await writer.close()
 
-    @pytest.mark.asyncio
     async def test_closed_writer_ignores_writes(self, session, tmp_path: Path) -> None:
         from sova.core.output import OutputWriter, read_lines
 
@@ -131,7 +129,6 @@ class TestOutputService:
         assert total == 1
         assert lines == ["Before close"]
 
-    @pytest.mark.asyncio
     async def test_new_writer_continues_after_the_stored_maximum(self, session, tmp_path: Path) -> None:
         from sova.core.output import OutputWriter, read_lines
 
@@ -147,7 +144,6 @@ class TestOutputService:
         lines, _times, total = await read_lines(tmp_path / "fake", run_id=8, since=2)
         assert (lines, total) == (["three"], 3)
 
-    @pytest.mark.asyncio
     async def test_cleanup_old_output(self, session, tmp_path: Path) -> None:
         from sova.core.output import OutputWriter, cleanup_old_output, read_lines
 
@@ -171,7 +167,6 @@ class TestOutputService:
         lines, _times, total = await read_lines(tmp_path / "fake", run_id=100)
         assert total == 0
 
-    @pytest.mark.asyncio
     async def test_cleanup_preserves_recent_output(self, session, tmp_path: Path) -> None:
         from sova.core.output import OutputWriter, cleanup_old_output, read_lines
 
@@ -195,7 +190,6 @@ class TestOutputService:
         lines, _times, total = await read_lines(tmp_path / "fake", run_id=101)
         assert total == 1
 
-    @pytest.mark.asyncio
     async def test_step_cleanup_prunes_only_old_finished_runs_in_batches(self, session, tmp_path: Path) -> None:
         from sqlalchemy import select
 
@@ -224,7 +218,6 @@ class TestOutputService:
         kept = (await session.execute(select(StepExecution.task_run_id))).scalars().all()
         assert sorted(set(kept)) == [202, 203, 204, 205]
 
-    @pytest.mark.asyncio
     async def test_step_cleanup_pages_runs_and_records_their_completed_steps(self, session, tmp_path: Path) -> None:
         """One run per batch still reaches every run, and a resume of a pruned run skips the steps it finished."""
         from sova.cli.commands.run import _load_checkpoint
@@ -266,7 +259,6 @@ class TestOutputService:
         assert (await _load_checkpoint(213, ""))["completed_steps"] == {"sync", "develop"}
         assert await cleanup_old_step_executions(tmp_path / "fake", retention_days=30, batch_size=1) == 0
 
-    @pytest.mark.asyncio
     async def test_step_cleanup_failure_is_not_a_zero_count(self, tmp_path: Path) -> None:
         from unittest.mock import patch
 
@@ -275,7 +267,6 @@ class TestOutputService:
         with patch("sova.core.output.get_session", side_effect=RuntimeError("db down")):
             assert await cleanup_old_step_executions(tmp_path, retention_days=30) is None
 
-    @pytest.mark.asyncio
     async def test_legacy_file_read(self, tmp_path) -> None:
         from sova.core.output import read_lines_from_file
 
@@ -291,7 +282,6 @@ class TestOutputService:
         assert total == 3
         assert lines == ["line two", "line three"]
 
-    @pytest.mark.asyncio
     async def test_double_close_is_noop(self, session, tmp_path: Path) -> None:
         from sova.core.output import OutputWriter, read_lines
 
@@ -305,7 +295,6 @@ class TestOutputService:
         assert total == 1
         assert lines == ["data"]
 
-    @pytest.mark.asyncio
     async def test_cleanup_old_output_exception(self, tmp_path: Path) -> None:
         from unittest.mock import patch
 
@@ -315,7 +304,6 @@ class TestOutputService:
             deleted = await cleanup_old_output(tmp_path / "fake", retention_days=30)
         assert deleted is None
 
-    @pytest.mark.asyncio
     async def test_read_lines_exception(self, tmp_path: Path) -> None:
         from unittest.mock import patch
 
@@ -347,7 +335,6 @@ class TestOutputService:
 class TestBufferLine:
     """_buffer_line() keeps the live buffer, the stream and the stored rows numbered alike."""
 
-    @pytest.mark.asyncio
     async def test_ansi_only_line_changes_nothing_and_publishes_nothing(self) -> None:
         from collections import deque
         from unittest.mock import MagicMock, patch

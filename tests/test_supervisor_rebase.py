@@ -134,7 +134,6 @@ def _mock_session_factory():
 
 
 class TestAlreadyAttempted:
-    @pytest.mark.asyncio
     async def test_no_runs_returns_false(self) -> None:
         factory, session = _mock_session_factory()
         mock_result = MagicMock()
@@ -142,7 +141,6 @@ class TestAlreadyAttempted:
         session.execute = AsyncMock(return_value=mock_result)
         assert await _already_attempted(55, "abc123", factory) is False
 
-    @pytest.mark.asyncio
     async def test_matching_sha_returns_true(self) -> None:
         factory, session = _mock_session_factory()
         mock_run = MagicMock()
@@ -154,7 +152,6 @@ class TestAlreadyAttempted:
 
 
 class TestGetPrInfo:
-    @pytest.mark.asyncio
     @patch("sova.supervisor.rebase.find_pr_for_issue_checked", new_callable=AsyncMock)
     async def test_no_pr_returns_none(self, mock_find: AsyncMock) -> None:
         mock_find.return_value = None
@@ -170,7 +167,6 @@ def _view(state: str, branch: str = "feat/recorded") -> MagicMock:
 @patch("sova.supervisor.rebase.run", new_callable=AsyncMock)
 @patch("sova.supervisor.rebase.find_pr_for_issue_checked", new_callable=AsyncMock)
 class TestGetPrInfoFromLifecycle:
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "view",
         [
@@ -190,7 +186,6 @@ class TestGetPrInfoFromLifecycle:
             await _get_pr_info(42, "owner/repo", "user", MagicMock())
         mock_find.assert_not_awaited()
 
-    @pytest.mark.asyncio
     @pytest.mark.parametrize("state", ["CLOSED", "MERGED"])
     async def test_recorded_pr_no_longer_open_and_empty_search_returns_none(
         self, mock_find, mock_run, lifecycle_pr, state: str
@@ -202,7 +197,6 @@ class TestGetPrInfoFromLifecycle:
         assert await _get_pr_info(42, "owner/repo", "user", MagicMock()) is None
         mock_find.assert_awaited_once()
 
-    @pytest.mark.asyncio
     async def test_unreadable_lifecycle_warns_and_uses_the_searched_pr(self, mock_find, mock_run, lifecycle_pr) -> None:
         lifecycle_pr.side_effect = OSError("database is locked")
         mock_find.return_value = MagicMock(number=88)
@@ -216,7 +210,6 @@ class TestGetPrInfoFromLifecycle:
         assert mock_log.warning.call_args.kwargs["issue"] == 42
         assert mock_log.warning.call_args.kwargs["error"] == "database is locked"
 
-    @pytest.mark.asyncio
     async def test_unreadable_lifecycle_and_empty_search_raises(self, mock_find, mock_run, lifecycle_pr) -> None:
         lifecycle_pr.side_effect = OSError("database is locked")
         mock_find.return_value = None
@@ -228,12 +221,10 @@ class TestGetPrInfoFromLifecycle:
 
 
 class TestRunPrePushHook:
-    @pytest.mark.asyncio
     async def test_no_hook_returns_passed(self, tmp_path: Path) -> None:
         result = await _run_pre_push_hook(tmp_path, "feat/x")
         assert result["passed"] is True
 
-    @pytest.mark.asyncio
     async def test_hook_failure(self, tmp_path: Path) -> None:
         await _init_repo(tmp_path)
         _write_hook(tmp_path, "#!/usr/bin/env bash\necho 'lint errors'\nexit 1\n")
@@ -241,7 +232,6 @@ class TestRunPrePushHook:
         assert result["passed"] is False
         assert "lint errors" in result["output"]
 
-    @pytest.mark.asyncio
     async def test_hook_gets_the_ref_line_git_sends(self, tmp_path: Path) -> None:
         await _init_repo(tmp_path)
         _write_hook(tmp_path, _NEEDS_REF_HOOK)
@@ -262,7 +252,6 @@ class TestWriteManualHandoff:
 
 
 class TestAttemptAutoRebase:
-    @pytest.mark.asyncio
     async def test_running_rival_skips_with_in_progress_reason(self) -> None:
         ops = _make_ops()
         ops.load_config.return_value.github_repo = "owner/repo"
@@ -282,7 +271,6 @@ class TestAttemptAutoRebase:
         ops.create_worktree.assert_not_called()
         ops.rebase_with_conflict_resolution.assert_not_called()
 
-    @pytest.mark.asyncio
     async def test_attempt_finalized_between_check_and_claim_skips(self) -> None:
         """A rival that finishes after the first check but before the claim is caught by the re-check."""
         ops = _make_ops()
@@ -301,7 +289,6 @@ class TestAttemptAutoRebase:
         ops.create_worktree.assert_not_called()
         ops.rebase_with_conflict_resolution.assert_not_called()
 
-    @pytest.mark.asyncio
     async def test_setup_exception_returns_dict(self) -> None:
         """Setup exceptions (before task_run created) return failed dict, not propagate."""
         ops = _make_ops()
@@ -316,7 +303,6 @@ class TestAttemptAutoRebase:
         assert "db crash" in result["error"]
         assert result["cause"] == "unexpected"
 
-    @pytest.mark.asyncio
     async def test_no_ops_uses_module_collaborators_at_call_time(self) -> None:
         """Callers (dashboard, progression daemon) pass no `ops`; the defaults must
         resolve when called, so patching a module-level name still takes effect."""
@@ -334,7 +320,6 @@ class TestRoleSupervisorRebaseConstant:
 
 
 class TestAttemptAutoRebasePrLookup:
-    @pytest.mark.asyncio
     async def test_lookup_error_returns_failed_and_warns(self) -> None:
         factory, _ = _mock_session_factory()
         ops = _make_ops(get_pr_info=AsyncMock(side_effect=PRLookupError("gh pr view failed: boom")))
@@ -348,7 +333,6 @@ class TestAttemptAutoRebasePrLookup:
         mock_log.exception.assert_not_called()
         ops.create_rebase_run.assert_not_called()
 
-    @pytest.mark.asyncio
     async def test_confirmed_empty_search_is_skipped_without_warning(self) -> None:
         factory, _ = _mock_session_factory()
         ops = _make_ops(get_pr_info=AsyncMock(return_value=None))
@@ -357,7 +341,6 @@ class TestAttemptAutoRebasePrLookup:
         assert result == {"status": "skipped", "reason": "No open PR found for issue #42"}
         mock_log.warning.assert_not_called()
 
-    @pytest.mark.asyncio
     async def test_non_lookup_setup_error_returns_failed_and_logs_exception(self) -> None:
         """A non-PRLookupError raised during setup takes the generic branch, not the lookup one."""
         factory, _ = _mock_session_factory()
@@ -371,7 +354,6 @@ class TestAttemptAutoRebasePrLookup:
 
 
 class TestUpdateRunCost:
-    @pytest.mark.asyncio
     async def test_updates_cost(self) -> None:
         factory, session = _mock_session_factory()
         mock_run = MagicMock()
@@ -383,7 +365,6 @@ class TestUpdateRunCost:
 
 
 class TestFinalizeRun:
-    @pytest.mark.asyncio
     async def test_no_run_found(self) -> None:
         factory, session = _mock_session_factory()
         session.get = AsyncMock(return_value=None)
@@ -405,7 +386,6 @@ class TestAttemptAutoRebaseExecution:
         ops.load_config.return_value.base_branch = "main"
         ops.load_config.return_value.worktree.copy_files = []
 
-    @pytest.mark.asyncio
     async def test_empty_pr_base_branch_falls_back_to_config(self, tmp_path: Path) -> None:
         factory, session, mock_task_run, pr_info = self._setup_mocks()
         ops = _make_ops()
@@ -423,7 +403,6 @@ class TestAttemptAutoRebaseExecution:
         await attempt_auto_rebase(42, Path("/fake"), factory, ops=ops)
         assert ops.rebase_with_conflict_resolution.call_args.args[0] == "develop"
 
-    @pytest.mark.asyncio
     async def test_rebase_failure_writes_handoff(self, tmp_path: Path) -> None:
         factory, session, mock_task_run, pr_info = self._setup_mocks()
         ops = _make_ops()
@@ -440,7 +419,6 @@ class TestAttemptAutoRebaseExecution:
         ops.cleanup_worktree.assert_awaited_once()
         ops.write_manual_handoff.assert_called_once()
 
-    @pytest.mark.asyncio
     async def test_keeps_a_worktree_that_could_not_be_put_back(self, tmp_path: Path) -> None:
         factory, _session, mock_task_run, pr_info = self._setup_mocks()
         ops = _make_ops()
@@ -457,7 +435,6 @@ class TestAttemptAutoRebaseExecution:
         assert result["cause"] == RebaseFailure.UNRESTORED
         ops.cleanup_worktree.assert_not_awaited()
 
-    @pytest.mark.asyncio
     async def test_reuses_existing_worktree_for_branch(self) -> None:
         """When the branch is already checked out in another worktree (e.g. the
         developer's persistent worktree), reuse it instead of trying to create
@@ -480,7 +457,6 @@ class TestAttemptAutoRebaseExecution:
         ops.create_worktree.assert_not_awaited()
         ops.cleanup_worktree.assert_not_awaited()
 
-    @pytest.mark.asyncio
     async def test_skips_when_existing_worktree_busy(self) -> None:
         """A worktree with a live agent PID must never be touched by auto-rebase."""
         factory, session, mock_task_run, pr_info = self._setup_mocks()
@@ -495,7 +471,6 @@ class TestAttemptAutoRebaseExecution:
         assert result["status"] == "skipped"
         assert "actively in use" in result["reason"]
 
-    @pytest.mark.asyncio
     async def test_fails_when_worktree_safety_check_errors(self) -> None:
         """A DB failure while checking worktree safety fails closed rather than reusing blindly."""
         factory, session, mock_task_run, pr_info = self._setup_mocks()
@@ -511,7 +486,6 @@ class TestAttemptAutoRebaseExecution:
         assert "DB query failed" in result["error"]
         assert result["cause"] == "worktree_check"
 
-    @pytest.mark.asyncio
     async def test_skips_when_branch_checked_out_in_main_worktree(self) -> None:
         """A branch checked out in the main project checkout (no dedicated worktree)
         must never be reused or collided into a second create_worktree() call."""
@@ -527,7 +501,6 @@ class TestAttemptAutoRebaseExecution:
         assert "main project checkout" in result["reason"]
         ops.create_worktree.assert_not_awaited()
 
-    @pytest.mark.asyncio
     async def test_fails_closed_when_worktree_status_check_errors(self) -> None:
         """An unreadable git status must fail closed (skip reuse), not assume clean."""
         factory, session, mock_task_run, pr_info = self._setup_mocks()
@@ -543,7 +516,6 @@ class TestAttemptAutoRebaseExecution:
         assert result["status"] == "skipped"
         assert "uncommitted changes" in result["reason"]
 
-    @pytest.mark.asyncio
     async def test_branch_worktree_lookup_failure_falls_back_to_create(self, tmp_path: Path) -> None:
         """A failed find_worktree_by_branch lookup (e.g. git error) falls back to creating a dedicated worktree."""
         factory, session, mock_task_run, pr_info = self._setup_mocks()
@@ -565,7 +537,6 @@ class TestAttemptAutoRebaseExecution:
         ops.create_worktree.assert_awaited_once()
         ops.cleanup_worktree.assert_awaited_once()
 
-    @pytest.mark.asyncio
     async def test_hook_that_reads_refs_blocks_the_push_of_a_bad_rebase(self, tmp_path: Path) -> None:
         """A real rebase and hook. core.hooksPath is unset, so git's own push does not run the hook a second time."""
         origin, project = tmp_path / "origin.git", tmp_path / "project"
@@ -603,7 +574,6 @@ class TestAttemptAutoRebaseExecution:
         assert "lint failed" in ops.write_manual_handoff.call_args.kwargs["validation_error"]
         assert await _git(origin, "rev-parse", "feat/x") == pushed_head
 
-    @pytest.mark.asyncio
     async def test_rebase_step_failure_carries_its_cause_and_files(self, tmp_path: Path) -> None:
         factory, session, mock_task_run, pr_info = self._setup_mocks()
         ops = _make_ops()
@@ -629,7 +599,6 @@ class TestAttemptAutoRebaseExecution:
         assert result["recovery_ref"] == "refs/sova/snapshot/0123"
         ops.run_pre_push_hook.assert_not_called()
 
-    @pytest.mark.asyncio
     async def test_push_stale_info_skipped(self, tmp_path: Path) -> None:
         factory, session, mock_task_run, pr_info = self._setup_mocks()
         ops = _make_ops()
@@ -648,7 +617,6 @@ class TestAttemptAutoRebaseExecution:
         result = await attempt_auto_rebase(42, Path("/fake"), factory, ops=ops)
         assert result["status"] == "skipped"
 
-    @pytest.mark.asyncio
     async def test_cancelled_rebase_finalizes_run_and_reraises(self, tmp_path: Path) -> None:
         factory, session, mock_task_run, pr_info = self._setup_mocks()
         ops = _make_ops()
@@ -664,7 +632,6 @@ class TestAttemptAutoRebaseExecution:
         ops.finalize_run.assert_awaited_once_with(1, "failed", "Rebase cancelled", "abc123def", factory)
         ops.cleanup_worktree.assert_awaited_once()
 
-    @pytest.mark.asyncio
     async def test_worktree_cleanup_failure_non_fatal(self, tmp_path: Path) -> None:
         factory, session, mock_task_run, pr_info = self._setup_mocks()
         ops = _make_ops()
@@ -739,7 +706,6 @@ class TestRebaseWithRealDatabase:
         info.path = tmp_path / "wt"
         return info
 
-    @pytest.mark.asyncio
     async def test_failed_rebase_blocks_scheduler_but_not_manual_retry(
         self, real_session_factory, worktree: MagicMock
     ) -> None:
@@ -766,7 +732,6 @@ class TestRebaseWithRealDatabase:
         assert manual["status"] == "failed"
         assert ops.rebase_with_conflict_resolution.await_count == 2
 
-    @pytest.mark.asyncio
     async def test_jira_keyed_pr_the_search_cannot_match_is_rebased(
         self, real_session_factory, worktree: MagicMock
     ) -> None:
@@ -793,7 +758,6 @@ class TestRebaseWithRealDatabase:
         assert ops.run.await_args.args == ("git", "push", "origin", branch, "--force-with-lease")
         mock_find.assert_not_awaited()
 
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "failure",
         [
@@ -835,7 +799,6 @@ class TestRebaseWithRealDatabase:
         retried = await attempt_auto_rebase(42, Path("/fake"), real_session_factory, retry_failed=True, ops=ops)
         assert "Already attempted" not in retried.get("reason", "")
 
-    @pytest.mark.asyncio
     async def test_two_concurrent_callers_with_separate_locks_run_one_rebase(
         self, real_session_factory, worktree: MagicMock
     ) -> None:
@@ -886,7 +849,6 @@ class TestRebaseWithRealDatabase:
             ops_a.rebase_with_conflict_resolution.await_count + ops_b.rebase_with_conflict_resolution.await_count == 1
         )
 
-    @pytest.mark.asyncio
     async def test_stale_running_row_does_not_block(self, real_session_factory) -> None:
         old = datetime.now(timezone.utc) - running_rebase_stale_after(MagicMock()) - timedelta(minutes=1)
         async with real_session_factory() as session:
@@ -900,7 +862,6 @@ class TestRebaseWithRealDatabase:
             is None
         )
 
-    @pytest.mark.asyncio
     async def test_fresh_running_row_blocks_a_later_claim_only(self, real_session_factory) -> None:
         stale_after = running_rebase_stale_after(MagicMock())
         first = await _create_rebase_run(42, 55, "feat/x", real_session_factory)

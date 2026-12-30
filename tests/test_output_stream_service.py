@@ -8,8 +8,6 @@ from collections import deque
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import pytest
-
 import sova.runs.output_stream as mod
 from sova.dashboard.routers.agents import _check_run_terminal, get_agent_output, stream_agent_output
 from sova.runs.output import _buffer_line
@@ -71,7 +69,6 @@ class TestOutputStreamService:
 # Integration tests for SSE output endpoint
 
 
-@pytest.mark.asyncio
 async def test_output_stream_sends_connected_event(reset_db_rows) -> None:
     """SSE stream should emit 'connected' as the first event."""
     mock_request = AsyncMock()
@@ -100,7 +97,6 @@ async def test_output_stream_sends_connected_event(reset_db_rows) -> None:
     assert any("event: connected" in c for c in chunks)
 
 
-@pytest.mark.asyncio
 async def test_output_stream_reports_a_dropped_line_as_a_gap_event(reset_db_rows) -> None:
     """A slow reader's full queue drops a line; the stream says so, since the client cannot find the hole."""
     svc = OutputStreamService()
@@ -131,7 +127,6 @@ async def test_output_stream_reports_a_dropped_line_as_a_gap_event(reset_db_rows
     assert combined.index("event: gap") < combined.index("event: output")
 
 
-@pytest.mark.asyncio
 async def test_output_stream_sends_no_gap_when_nothing_was_dropped(reset_db_rows) -> None:
     svc = OutputStreamService()
     mod._output_stream_service = svc
@@ -160,7 +155,6 @@ async def test_output_stream_sends_no_gap_when_nothing_was_dropped(reset_db_rows
     assert "event: gap" not in combined
 
 
-@pytest.mark.asyncio
 async def test_output_stream_sends_done_on_terminal_run(reset_db_rows) -> None:
     """When the run reaches terminal status, stream sends 'done' event."""
     svc = OutputStreamService()
@@ -196,7 +190,6 @@ async def test_output_stream_sends_done_on_terminal_run(reset_db_rows) -> None:
     mod._output_stream_service = None
 
 
-@pytest.mark.asyncio
 async def test_check_run_terminal_exception_returns_false(reset_db_rows) -> None:
     """_check_run_terminal returns False and logs on DB errors."""
     with patch("sova.dashboard.routers.agents.get_session", side_effect=RuntimeError("db down")):
@@ -217,7 +210,6 @@ def _fake_agent(run_id: int, existing: list[str] | None = None):
     return agent
 
 
-@pytest.mark.asyncio
 async def test_buffer_line_counts_every_line_and_keeps_counting_past_the_deque_cap(reset_db_rows) -> None:
     """output_seq is the run's lifetime line count, so it is not capped like the deque is."""
     agent = _fake_agent(11)
@@ -231,7 +223,6 @@ async def test_buffer_line_counts_every_line_and_keeps_counting_past_the_deque_c
     assert agent.output_seq == 3
 
 
-@pytest.mark.asyncio
 async def test_output_endpoint_returns_the_sequence_read_with_the_lines(reset_db_rows) -> None:
     pa = MagicMock()
     pa.agents = {42: _fake_agent(42, ["x", "y", "z"])}
@@ -244,7 +235,6 @@ async def test_output_endpoint_returns_the_sequence_read_with_the_lines(reset_db
     assert absent["times"] == []
 
 
-@pytest.mark.asyncio
 async def test_connected_event_has_no_sequence_for_an_agent_not_in_memory(reset_db_rows) -> None:
     pa = MagicMock()
     pa.agents = {}

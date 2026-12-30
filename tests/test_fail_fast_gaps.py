@@ -159,7 +159,6 @@ class TestInitialDevelopTimeout:
 
         assert _initial_develop_timeout(mock_ctx) == 2400
 
-    @pytest.mark.asyncio
     async def test_long_initial_call_fails_as_attributable_develop_error(self, mock_ctx) -> None:
         mock_ctx.config.develop = DevelopConfig()
         mock_ctx.step_time_remaining = 2400.0
@@ -184,7 +183,6 @@ class TestInitialDevelopTimeout:
         mock_preserve.assert_awaited_once_with(mock_ctx, "develop")
         assert result.partial_work is True
 
-    @pytest.mark.asyncio
     async def test_failed_partial_work_commit_keeps_the_timeout_marker(self, mock_ctx) -> None:
         """A raising preserve call must not replace the attributable develop_llm_timeout error."""
         mock_ctx.config.develop = DevelopConfig()
@@ -206,7 +204,6 @@ class TestInitialDevelopTimeout:
         assert result.error == "develop_llm_timeout (budget 1135s): Command timed out after 1135s"
         assert result.partial_work is False
 
-    @pytest.mark.asyncio
     async def test_partial_work_commit_is_left_to_the_engine_near_the_outer_deadline(self, mock_ctx) -> None:
         """With only a sliver of step time left, the engine's outer timeout commits instead of the step."""
         mock_ctx.config.develop = DevelopConfig()
@@ -225,7 +222,6 @@ class TestInitialDevelopTimeout:
         assert not result.success
         assert result.error.startswith("develop_llm_timeout (budget")
 
-    @pytest.mark.asyncio
     async def test_other_initial_call_failure_does_not_commit_partial_work(self, mock_ctx) -> None:
         """Only a timeout preserves partial work: any other LLM failure keeps the plain failed result."""
         mock_ctx.config.develop = DevelopConfig()
@@ -251,7 +247,6 @@ class TestDevelopStepTimeout:
     no longer read by this method).
     """
 
-    @pytest.mark.asyncio
     async def test_develop_uses_custom_timeout(self, mock_ctx, mock_config):
         """Develop step should use develop.step_timeout_normal at normal tier."""
         mock_config.develop.step_timeout_normal = 1200
@@ -272,7 +267,6 @@ class TestInnerCheckLoopTimeControl:
         with patch.object(DevelopStep, "_uncommitted_tests", new=AsyncMock(return_value=frozenset())):
             yield
 
-    @pytest.mark.asyncio
     async def test_duplicate_failure_detection(self, mock_ctx, tmp_path):
         """Inner check loop should abort when duplicate failures are detected."""
         step = DevelopStep()
@@ -330,7 +324,6 @@ class TestInnerCheckLoopTimeControl:
             assert not result.success
             assert "duplicate failure" in result.error
 
-    @pytest.mark.asyncio
     async def test_fix_timeout_applied(self, mock_ctx, tmp_path):
         """Fix LLM invocations should use fix_timeout."""
         step = DevelopStep()
@@ -387,7 +380,6 @@ class TestInnerCheckLoopTimeControl:
             assert mock_invoke.call_count == 1
             assert mock_invoke.call_args.kwargs["timeout"] == 180
 
-    @pytest.mark.asyncio
     async def test_fix_llm_timeout_produces_distinct_marker(self, mock_ctx, tmp_path):
         """A fix-loop LLM timeout must be tagged distinctly from a generic fix-LLM
         failure and from the unrelated step_hard_timeout string (issue #977)."""
@@ -485,7 +477,6 @@ class TestInnerCheckLoopTimeControl:
 class TestEarlyNoChangeDetection:
     """Tests for early no-change detection."""
 
-    @pytest.mark.asyncio
     async def test_low_cost_no_change_aborts(self, mock_ctx, tmp_path):
         """Develop step should abort when cost is low and no changes were produced."""
         step = DevelopStep()

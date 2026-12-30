@@ -138,24 +138,6 @@ class _ScriptedCodex(CodexRuntime):
         return _Process(_codex_turn(self._reply))
 
 
-class _HangingProcess(_Process):
-    """An agent turn that never finishes on its own, so cancellation is the only way out."""
-
-    def __init__(self) -> None:
-        super().__init__([])
-        self.started = asyncio.Event()
-        self.stop_causes: list[str] = []
-
-    async def stdout_lines(self) -> AsyncIterator[str]:
-        self.started.set()
-        await asyncio.Event().wait()
-        yield ""  # pragma: no cover (never reached)
-
-    async def stop(self, timeout: float = 10.0, *, cause: str = "", requester: str = "") -> None:
-        self.stop_causes.append(cause)
-        self.returncode = -15
-
-
 class _FakeLiteLLM:
     """Stands in for the ``litellm`` module under the real OpenAI provider: records each call, replies in order."""
 
