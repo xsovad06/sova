@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import quote
 
-from sova.adapters.base import IN_REVIEW_FROM, TaskState
+from sova.adapters.base import IN_REVIEW_FROM, REVIEW_RETURN_LABELS, ReviewReturn, TaskState
 from sova.config.models import IntegrationConfig
 from sova.git.pr import list_open_prs
 from sova.utils.gh import BRANCH_ISSUE_RE, IssueLinks, parse_issue_links, resolve_gh_env
@@ -17,7 +17,7 @@ from sova.utils.logging import get_logger
 from sova.utils.shell import run
 
 if TYPE_CHECKING:
-    from sova.adapters.base import TaskAdapter
+    from sova.adapters.base import Task, TaskAdapter
 
 log = get_logger(component="git.merge")
 
@@ -602,20 +602,24 @@ _VERDICT_LABELS = ("sova:approved", "sova:revise", "sova:block")
 class MergedIssues:
     """What :func:`handle_merged_pr_issues` did to each issue a merged PR body closes or is part of.
 
-    ``returned`` holds the "Part of" issues taken out of review, ``part_of`` those left in their state.
+    Of the "Part of" issues, ``returned`` went from review to TRIAGED, ``restored`` went back to the states a
+    person had set before the review, and ``part_of`` were left in their state.
     ``labels_left`` maps a moved issue whose workflow labels were not all removed to the labels still on it,
-    or to None when its labels could not be read. Either is a failure (:attr:`has_failures`).
+    or to None when its labels could not be read. ``labels_missing`` maps a restored issue to the labels it did
+    not get back. Each is a failure (:attr:`has_failures`).
     """
 
     transitioned: list[str] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
     part_of: list[str] = field(default_factory=list)
     returned: list[str] = field(default_factory=list)
+    restored: dict[str, tuple[TaskState, ...]] = field(default_factory=dict)
     labels_left: dict[str, tuple[str, ...] | None] = field(default_factory=dict)
+    labels_missing: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     @property
     def has_failures(self) -> bool:
-        return bool(self.failed or self.labels_left)
+        return bool(self.failed or self.labels_left or self.labels_missing)
 
     def describe(self, post_merge_state: str) -> list[str]:
         # A "Part of" issue is a deliberate skip, not a failure: it is listed so the operator can tell
@@ -624,9 +628,19 @@ class MergedIssues:
             [f"issue #{n} moved to {post_merge_state}" for n in self.transitioned]
             + [f"issue #{n} not updated (see log)" for n in self.failed]
             + [_describe_labels_left(n, left) for n, left in self.labels_left.items()]
+            + [f"issue #{n} lost {', '.join(labels)}: add by hand" for n, labels in self.labels_missing.items()]
             + [f"issue #{n} left open (Part of): back to {TaskState.TRIAGED.value}" for n in self.returned]
+            + [
+                f"issue #{n} left open (Part of): back to {' and '.join(map(_label_name, states))}"
+                for n, states in self.restored.items()
+            ]
             + [f"issue #{n} left open (Part of): state unchanged" for n in self.part_of]
         )
+
+
+def _label_name(state: TaskState) -> str:
+    """*state* as its ``agent:`` label spells it, without that prefix."""
+    return state.value.replace("_", "-")
 
 
 def _describe_labels_left(issue: str, left: tuple[str, ...] | None) -> str:
@@ -737,6 +751,30 @@ async def _issues_of_other_open_prs(pr_number: int, *, repo: str, github_user: s
     return issues
 
 
+def _return_labels_on(task: Task) -> frozenset[str]:
+    """The ``REVIEW_RETURN_LABELS`` that *task* carries."""
+    return REVIEW_RETURN_LABELS & {label.casefold() for label in task.labels}
+
+
+async def _restore_other_states(
+    outcome: MergedIssues, issue: str, taken: tuple[TaskState, ...], adapter: TaskAdapter
+) -> None:
+    """Label *issue*, already moved to the first of *taken*, with the others too, and record what it got back.
+
+    A state move leaves one state label, so an issue that carried two needs a second write. A second ``--apply``
+    does not repeat one that fails, since the issue is out of review by then: it is listed in ``labels_missing``.
+    """
+    outcome.restored[issue] = taken[:1]
+    for state in taken[1:]:
+        label = f"agent:{_label_name(state)}"
+        try:
+            await adapter.add_label(issue, label)
+            outcome.restored[issue] += (state,)
+        except Exception:  # noqa: BLE001 (the issue is already moved; the other issues must still be handled)
+            log.warning("git.merge.part_of_label_not_restored", issue=issue, label=label, exc_info=True)
+            outcome.labels_missing[issue] = (*outcome.labels_missing.get(issue, ()), label)
+
+
 async def _return_part_of_issues(
     outcome: MergedIssues,
     *,
@@ -746,9 +784,10 @@ async def _return_part_of_issues(
     env: dict[str, str] | None,
     adapter: TaskAdapter,
 ) -> None:
-    """Move each "Part of" issue still in review back to TRIAGED: its PR is merged and work remains.
+    """Move each "Part of" issue still in review out of it: its PR is merged and work remains.
 
-    An issue another open PR links stays in review, and any other state is not this merge's to change. An issue in
+    It goes back to the human-only or needs-spec state a person's start on the PR took from it, else to TRIAGED. An
+    issue another open PR links stays in review, and any other state is not this merge's to change. An issue in
     review loses the merged PR's verdict labels either way. The labels that decide who may work on the issue
     (``agent:ready``, ``agent:interactive-recommended``) are not touched, so only an issue SOVA was allowed to start
     becomes startable again.
@@ -756,12 +795,16 @@ async def _return_part_of_issues(
     in_open_prs = await _issues_of_other_open_prs(pr_number, repo=repo, github_user=github_user)
     linked, outcome.part_of = outcome.part_of, []
     for issue in linked:
+        may_leave = in_open_prs is not None and issue not in in_open_prs
         try:
+            history = await adapter.states_taken_by_review(issue) if may_leave else ReviewReturn()
+            may_leave = may_leave and history is not None
+            taken, carried = history if history is not None else ReviewReturn()
             task, moved = await adapter.transition_state_if(
                 issue,
-                TaskState.TRIAGED,
-                lambda task, issue=issue: (
-                    task.state is TaskState.IN_REVIEW and in_open_prs is not None and issue not in in_open_prs
+                taken[0] if taken else TaskState.TRIAGED,
+                lambda task, may_leave=may_leave, carried=carried: (
+                    may_leave and task.state is TaskState.IN_REVIEW and _return_labels_on(task) == carried
                 ),
             )
         except Exception:  # noqa: BLE001 (one issue's failure must not abort the other issues)
@@ -769,11 +812,20 @@ async def _return_part_of_issues(
             outcome.failed.append(issue)
             continue
         stays_in_review = not moved and task.state is TaskState.IN_REVIEW
-        if stays_in_review and in_open_prs is None:
-            log.warning("git.merge.part_of_open_prs_unknown", issue=issue, pr=pr_number)
+        # Refused although it might leave: a label the decision used changed after the history read.
+        if stays_in_review and (may_leave or in_open_prs is None or history is None):
+            unknown = "labels_changed"
+            if in_open_prs is None:
+                unknown = "open_prs"
+            elif history is None:
+                unknown = "label_history"
+            log.warning("git.merge.part_of_return_unknown", issue=issue, pr=pr_number, unknown=unknown)
             outcome.failed.append(issue)
             continue
-        (outcome.returned if moved else outcome.part_of).append(issue)
+        if moved and taken:
+            await _restore_other_states(outcome, issue, taken, adapter)
+        else:
+            (outcome.returned if moved else outcome.part_of).append(issue)
         if moved or stays_in_review:
             left = await _strip_moved_issue_labels(issue, _VERDICT_LABELS, pr_number=pr_number, repo=repo, env=env)
             if left is None or left:
@@ -794,8 +846,8 @@ async def handle_merged_pr_issues(
     The merged PR's body decides, through :func:`parse_issue_links`: an issue a closing keyword
     names moves to *post_merge_state*. A ``Part of #N`` issue (a hand-written or older PR body) stays open;
     with an *adapter*, one still in review goes back (:func:`_return_part_of_issues`), since
-    :func:`mark_pr_issues_in_review` moved it there. A bare ``#N`` is left untouched. Which issue the caller
-    associates with the PR plays no part (#1340). Returns None when the PR body cannot be read, so
+    :func:`mark_pr_issues_in_review` or a person's start moved it there. A bare ``#N`` is left untouched. Which
+    issue the caller associates with the PR plays no part (#1340). Returns None when the PR body cannot be read, so
     "could not tell" never reads as "nothing linked".
 
     A closing issue moved to ``done`` or ``on_qa`` also loses the :data:`_MERGED_STRIP_LABELS` it carries,
@@ -838,8 +890,10 @@ async def handle_merged_pr_issues(
         transitioned=outcome.transitioned,
         part_of_ignored=outcome.part_of,
         part_of_returned=outcome.returned,
+        part_of_restored=outcome.restored,
         failed=outcome.failed,
         labels_left=outcome.labels_left,
+        labels_missing=outcome.labels_missing,
     )
     return outcome
 

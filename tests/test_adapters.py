@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Iterator
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -1554,7 +1556,8 @@ def _repository_answer(data: dict) -> str:
 
 def _labeled_by(*events: tuple[str, str]) -> str:
     nodes = [{"label": {"name": label}, "actor": {"login": login}} for label, login in events]
-    return _repository_answer({"issue": {"timelineItems": {"nodes": nodes}}})
+    timeline = {"pageInfo": {"hasPreviousPage": False}, "nodes": nodes}
+    return _repository_answer({"issue": {"timelineItems": timeline}})
 
 
 def _permission(role_name: str) -> str:
@@ -1563,6 +1566,164 @@ def _permission(role_name: str) -> str:
 
 def _origin_task(association: str, labels: list[str] | None = None, author: str = "stranger") -> Task:
     return Task(id="42", title="t", labels=labels or [], author=author, author_association=association)
+
+
+_HUMAN, _SPEC, _REVIEW = "agent:human-only", "agent:needs-spec", "agent:in-review"
+
+
+def _label_history(*events: tuple[int, str, str], previous: str = "") -> str:
+    """A label history page of (second, "+" or "-", label) events; *previous* is the cursor of an older page."""
+    start = datetime(2026, 12, 30, 20, 0, tzinfo=timezone.utc)
+    nodes = [
+        {
+            "__typename": "LabeledEvent" if change == "+" else "UnlabeledEvent",
+            "createdAt": (start + timedelta(seconds=second)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "label": {"name": label},
+        }
+        for second, change, label in events
+    ]
+    page_info = {"hasPreviousPage": bool(previous), "startCursor": previous}
+    return _repository_answer({"issue": {"timelineItems": {"pageInfo": page_info, "nodes": nodes}}})
+
+
+class TestStatesTakenByReview:
+    """Which person's call (human-only, needs-spec) an issue's move to in review took from it (#1863)."""
+
+    @pytest.fixture
+    def mock_run(self) -> Iterator[AsyncMock]:
+        with (
+            patch("sova.adapters.github.run", new_callable=AsyncMock) as mock,
+            patch("sova.adapters.github.resolve_gh_env", new_callable=AsyncMock, return_value=None),
+        ):
+            yield mock
+
+    @staticmethod
+    async def _taken() -> tuple[TaskState, ...] | None:
+        history = await GitHubAdapter(repo="user/repo").states_taken_by_review("42")
+        return None if history is None else history.owed
+
+    @pytest.mark.parametrize(
+        ("events", "expected"),
+        [
+            pytest.param([(0, "+", _HUMAN), (900, "-", _HUMAN), (900, "+", _REVIEW)], ["human_only"], id="one-write"),
+            pytest.param([(900, "-", _SPEC), (901, "+", _REVIEW)], ["needs_spec"], id="one-write-over-two-seconds"),
+            pytest.param([(900, "+", _REVIEW), (900, "-", _HUMAN)], ["human_only"], id="listed-the-other-way-round"),
+            pytest.param(
+                [(900, "-", _SPEC), (900, "-", _HUMAN), (900, "+", _REVIEW)], ["human_only", "needs_spec"], id="both"
+            ),
+            pytest.param(
+                [
+                    (900, "-", _HUMAN),
+                    (900, "+", _REVIEW),
+                    (950, "-", _REVIEW),
+                    (950, "+", "agent:in-progress"),
+                    (1900, "-", "agent:in-progress"),
+                    (1900, "+", _REVIEW),
+                ],
+                ["human_only"],
+                id="an-address-run-in-between",
+            ),
+            pytest.param([(900, "+", _REVIEW), (950, "+", _SPEC)], ["needs_spec"], id="set-during-the-review"),
+            pytest.param([(900, "-", _SPEC), (900, "+", _SPEC)], ["needs_spec"], id="put-back-in-the-same-second"),
+            pytest.param([(900, "+", _SPEC), (900, "-", _SPEC)], [], id="taken-back-in-the-same-second"),
+            pytest.param([(0, "+", "bug"), (900, "+", _REVIEW)], [], id="never-a-persons-call"),
+            pytest.param([], [], id="no-label-events"),
+            pytest.param([(900, "-", _HUMAN), (960, "+", _REVIEW)], [], id="removed-by-hand-before-the-pr"),
+            pytest.param(
+                [(900, "-", _HUMAN), (900, "+", "agent:in-progress"), (1900, "+", _REVIEW)], [], id="launched-anyway"
+            ),
+            pytest.param(
+                [(900, "-", _HUMAN), (900, "+", _REVIEW), (950, "+", "agent:triaged"), (1900, "+", _REVIEW)],
+                [],
+                id="handed-to-sova-after-that-review",
+            ),
+            pytest.param(
+                [(900, "-", _HUMAN), (900, "+", _REVIEW), (950, "+", "agent:researched"), (1900, "+", _REVIEW)],
+                [],
+                id="researched-after-that-review",
+            ),
+            pytest.param(
+                [(900, "-", _HUMAN), (900, "+", "agent:in-progress"), (904, "+", _REVIEW)],
+                [],
+                id="launched-anyway-then-quickly-in-review",
+            ),
+            pytest.param(
+                [(900, "-", _HUMAN), (900, "+", _REVIEW), (1900, "+", _HUMAN), (2000, "-", _HUMAN)],
+                [],
+                id="put-back-then-removed-by-hand",
+            ),
+            pytest.param(
+                [(900, "-", _HUMAN), (900, "-", _SPEC), (900, "+", _REVIEW), (950, "+", "agent:ready")],
+                ["needs_spec"],
+                id="a-person-then-chose-ready",
+            ),
+            pytest.param(
+                [(900, "-", _HUMAN), (900, "+", _REVIEW), (950, "+", "agent:ready"), (960, "-", "agent:ready")],
+                ["human_only"],
+                id="chose-ready-and-took-it-back",
+            ),
+            pytest.param(
+                [(0, "+", "agent:interactive-recommended"), (900, "-", _HUMAN), (900, "+", _REVIEW)],
+                ["human_only"],
+                id="carried-another-choice-all-along",
+            ),
+        ],
+    )
+    async def test_the_label_history_decides(
+        self, mock_run: AsyncMock, events: list[tuple[int, str, str]], expected: list[str]
+    ) -> None:
+        mock_run.return_value = _shell_result(stdout=_label_history(*events))
+
+        assert await self._taken() == tuple(TaskState(state) for state in expected)
+
+    async def test_it_says_which_persons_call_labels_the_issue_still_carries(self, mock_run: AsyncMock) -> None:
+        mock_run.return_value = _shell_result(
+            stdout=_label_history((900, "-", _HUMAN), (900, "+", _REVIEW), (950, "+", _SPEC))
+        )
+
+        history = await GitHubAdapter(repo="user/repo").states_taken_by_review("42")
+
+        assert history is not None
+        assert history.carried == frozenset({_SPEC})
+
+    async def test_an_older_page_of_events_counts(self, mock_run: AsyncMock) -> None:
+        """The two events of one write can land on either side of a page break."""
+        mock_run.side_effect = [
+            _shell_result(stdout=_label_history((900, "+", _REVIEW), (950, "+", "bug"), previous="CUR1")),
+            _shell_result(stdout=_label_history((0, "+", _HUMAN), (900, "-", _HUMAN))),
+        ]
+
+        assert await self._taken() == (TaskState.HUMAN_ONLY,)
+        assert "before=CUR1" in mock_run.call_args_list[1][0]
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            pytest.param(_shell_result(returncode=1, stderr="boom"), id="gh-failed"),
+            pytest.param(_shell_result(stdout=_repository_answer({"issue": None})), id="no-issue"),
+            pytest.param(
+                _shell_result(stdout=_label_history((900, "-", _HUMAN)).replace("2026-12-30T", "?")), id="no-date"
+            ),
+            pytest.param(_shell_result(stdout=_label_history((900, "+", "bug"), previous="CUR")), id="endless-history"),
+            pytest.param(
+                _shell_result(stdout=_repository_answer({"issue": {"timelineItems": {"nodes": []}}})), id="no-page-info"
+            ),
+            pytest.param(
+                _shell_result(
+                    stdout=_repository_answer(
+                        {"issue": {"timelineItems": {"pageInfo": {"hasPreviousPage": True}, "nodes": []}}}
+                    )
+                ),
+                id="older-page-without-a-cursor",
+            ),
+        ],
+    )
+    async def test_a_history_it_cannot_read_is_unknown_not_empty(
+        self, mock_run: AsyncMock, answer: ShellResult
+    ) -> None:
+        mock_run.return_value = answer
+
+        assert await self._taken() is None
 
 
 class TestGitHubIssueOrigin:

@@ -50,7 +50,7 @@ gh pr view <PR_NUMBER> --json number,title,state,baseRefName,headRefName,reviewD
 
 Resolve the linked issue, if any. On a GitHub project run `sova linked-issues <PR_NUMBER>`: it prints `{"closes": [...], "part_of": [...]}`, the issues a closing keyword names, then the `Part of #N` ones. `<ISSUE_NUMBER>` is the first `closes` entry, else the first `part_of` entry; a bare `#N` is a mention, not a link. On a Jira project it is the ticket key the PR title starts with (`[PROJ-123]`). It never decides what gets closed: Phase 6 does, from the merged body.
 
-**If `closes` is empty and `part_of` is not, say so before merging**: print the PR's `## Issue` section and warn that merging leaves issue `#N` open and, unless another open PR links it, back in triaged, where an `agent:ready` one can start again. Merge anyway only when the operator meant it; otherwise edit the section to `Closes #N` and re-run.
+**If `closes` is empty and `part_of` is not, say so first**: print the PR's `## Issue` section and warn that merging leaves `#N` open and, unless another open PR links it, triaged (an `agent:ready` one can restart) or the human-only/needs-spec a review took. Merge only if the operator meant it; else edit the section to `Closes #N` and re-run.
 
 Log the review decision but do NOT require approval: invoking this command is the approval, except against a SOVA REVISE or BLOCK verdict (Phase 1b).
 
@@ -260,7 +260,7 @@ sova pr revert-audit <PR_NUMBER>
 sova pr post-merge <PR_NUMBER>
 ```
 
-It syncs the primary checkout to `<BASE_BRANCH>`, removes this PR's worktrees without `--force` (a dirty one is kept and named), deletes the local branch and, unless the PR is from a fork or `delete_branch` is false, the remote branch, applies the linked issues through the code behind `sova linked-issues <PR_NUMBER> --apply` (a closing-keyword issue moves to `post_merge_state` and loses `agent:in-review`, `agent:in-progress`, `sova:revise` and `sova:block`; a `Part of #N` issue stays open, back to triaged as in Phase 1), lists stashes naming the branch (never drop one without confirmation), and runs the issue-aware `sova cleanup --all`. It prints one `OK`, `KEPT`, `SKIPPED` or `FAILED` line per action; a `FAILED` line exits non-zero but never stops the other actions. Report every line in Phase 7; never close or relabel an issue by hand instead.
+It syncs the primary checkout to `<BASE_BRANCH>`, removes this PR's worktrees without `--force` (a dirty one is kept and named), deletes the local branch and, unless the PR is from a fork or `delete_branch` is false, the remote branch, applies the linked issues through the code behind `sova linked-issues <PR_NUMBER> --apply` (a closing-keyword issue moves to `post_merge_state` and loses `agent:in-review`, `agent:in-progress`, `sova:revise` and `sova:block`; a `Part of #N` issue stays open, back to triaged or a Phase 1 hold), lists stashes naming the branch (never drop one without confirmation), and runs the issue-aware `sova cleanup --all`. It prints one `OK`, `KEPT`, `SKIPPED` or `FAILED` line per action; a `FAILED` line exits non-zero but never stops the other actions. Report every line in Phase 7; never close or relabel an issue by hand instead.
 
 On a Jira project, transition the ticket through the Jira REST API (settings from the config loader's `cfg.task_source`; never print `jira_api_token`): "done" to Done, Closed, Resolved or Close; "on_qa" to On QA, QA, Verification or Ready for QA plus the `agent:on-qa` label; `jira_state_transitions` overrides the names; with no match, warn and skip.
 

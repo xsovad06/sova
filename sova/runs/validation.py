@@ -501,12 +501,12 @@ async def _pr_open_and_links(cfg: ProjectConfig, issue: str, pr_number: int | No
 
 def _may_move_to_review(task: Task, role: str) -> bool:
     """Whether a person's start as *role* may move *task* to in_review, as far as its state and labels say."""
-    from sova.adapters.base import TaskState
+    from sova.adapters.base import PERSONS_CALL_STATES
     from sova.supervisor.labels import is_epic, is_on_hold
 
     # The developer gate refuses an issue on hold, so moving it would lose the label for nothing.
     held = role != "reviewer" and is_on_hold(task.labels)
-    return task.state in (TaskState.HUMAN_ONLY, TaskState.NEEDS_SPEC) and not is_epic(task.labels) and not held
+    return task.state in PERSONS_CALL_STATES and not is_epic(task.labels) and not held
 
 
 async def move_to_review_for_launch(

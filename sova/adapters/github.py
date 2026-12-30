@@ -8,9 +8,13 @@ import re
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import NamedTuple
 from urllib.parse import quote
 
 from sova.adapters.base import (
+    PERSONS_CALL_STATES,
+    REVIEW_RETURN_LABELS,
     AdapterError,
     AssigneeUnavailableError,
     LabelUnavailableError,
@@ -18,6 +22,7 @@ from sova.adapters.base import (
     NativeRelationships,
     OriginCheck,
     PRReview,
+    ReviewReturn,
     Task,
     TaskAdapter,
     TaskFilters,
@@ -25,6 +30,7 @@ from sova.adapters.base import (
 )
 from sova.adapters.label_catalog import LABEL_CATALOG, REQUIRED_LABELS
 from sova.adapters.priority import Priority
+from sova.config.models import EXCLUSIVE_LABELS_BY_KEY
 from sova.utils.gh import TRUSTED_AUTHOR_ASSOCIATIONS, is_bot_author, resolve_gh_env, same_login
 from sova.utils.logging import get_logger
 from sova.utils.shell import ShellResult, run
@@ -86,10 +92,13 @@ _ISSUE_FIELDS = "number,title,body,state,labels,assignees,author,milestone,url,c
 _PAGINATE_LIMIT = 5000
 # Issues per author association query (one GraphQL alias each, one scalar field per alias).
 _ORIGIN_CHUNK = 100
-# Labelled events read per issue when checking who applied the accept label (the latest one decides).
+# Label events read per page of an issue's history, newest page first.
 _LABEL_EVENT_PAGE = 100
-# Pages of labeled events read before the applier is reported unreadable (held, retried), never guessed.
+# Pages of label events read before the answer is reported unreadable (held, retried), never guessed.
 _LABEL_EVENT_MAX_PAGES = 10
+# GitHub stamps the two events of one label write with the same second or the next one (353 of 353 state moves on
+# this repository). A person who removes a label and then opens a PR takes longer than this.
+_ONE_LABEL_WRITE = timedelta(seconds=5)
 # Repository roles that may label an existing issue, so a label one of them applied is a maintainer's decision.
 _LABELING_ROLES = frozenset({"admin", "maintain", "write", "triage"})
 
@@ -111,6 +120,14 @@ _EPIC_LABEL = "type: epic"
 _NATIVE_LABEL_PAGE = 100
 # One issue's open native blockers: those in this repository by number, those elsewhere as `owner/repo#N`.
 _NativeBlockers = tuple[frozenset[int], frozenset[str]]
+
+
+class _LabelEvent(NamedTuple):
+    """One change of an issue's labels: *label* was added, or removed."""
+
+    at: datetime
+    added: bool
+    label: str
 
 
 @dataclass
@@ -316,38 +333,89 @@ class GitHubAdapter(TaskAdapter):
         Reads the labeled events newest page first and stops at the first page that names the label, so an issue
         with more labeled events than one page still finds the acceptance event.
         """
+        wanted = label.casefold()
+        cursor = ""
+        for _ in range(_LABEL_EVENT_MAX_PAGES):
+            page = await self._label_event_page(task_id, "LABELED_EVENT", cursor)
+            if page is None:
+                return None
+            nodes, cursor = page
+            for node in reversed(nodes):
+                if _event_label(node) == wanted:
+                    return str((node.get("actor") or {}).get("login") or "")
+            if not cursor:
+                return ""
+        log.warning("label_actor.too_many_events", issue=task_id)
+        return None
+
+    async def _label_event_page(self, task_id: str, item_types: str, before: str) -> tuple[list, str] | None:
+        """One page of an issue's label events, oldest first, and the cursor of the page before it.
+
+        *before* is that cursor (``""`` for the newest page), and an empty one says there is no older page. None
+        when the page cannot be read.
+        """
         owner, name = self._owner_and_name()
         query = (
             "query($owner: String!, $name: String!, $number: Int!, $before: String) {"
             " repository(owner: $owner, name: $name) { issue(number: $number) {"
-            f" timelineItems(itemTypes: [LABELED_EVENT], last: {_LABEL_EVENT_PAGE}, before: $before) {{"
-            " pageInfo { hasPreviousPage startCursor }"
-            " nodes { ... on LabeledEvent { label { name } actor { login } } } } } } }"
+            f" timelineItems(itemTypes: [{item_types}], last: {_LABEL_EVENT_PAGE}, before: $before) {{"
+            " pageInfo { hasPreviousPage startCursor } nodes { __typename"
+            " ... on LabeledEvent { createdAt label { name } actor { login } }"
+            " ... on UnlabeledEvent { createdAt label { name } } } } } } }"
         )
-        wanted = label.casefold()
+        args = ["api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"name={name}"]
+        args += ["-F", f"number={task_id}"]
+        if before:
+            args += ["-f", f"before={before}"]
+        result = await self._gh(*args)
+        repository = _graphql_repository(result)
+        issue = repository.get("issue") if repository else None
+        timeline = issue.get("timelineItems") if isinstance(issue, dict) else None
+        nodes = timeline.get("nodes") if isinstance(timeline, dict) else None
+        if not isinstance(nodes, list):
+            log.warning("label_events.failed", issue=task_id, stderr=(result.stderr or "")[:200])
+            return None
+        page_info = timeline.get("pageInfo")
+        older = page_info.get("hasPreviousPage") if isinstance(page_info, dict) else None
+        cursor = str(page_info.get("startCursor") or "") if older else ""
+        if not isinstance(older, bool) or (older and not cursor):
+            log.warning("label_events.bad_page_info", issue=task_id)
+            return None
+        return nodes, cursor
+
+    async def _label_events(self, task_id: str) -> list[_LabelEvent] | None:
+        """Every label added to or removed from the issue, oldest first. None when any part is unreadable."""
+        events: list[_LabelEvent] = []
         cursor = ""
         for _ in range(_LABEL_EVENT_MAX_PAGES):
-            args = ["api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"name={name}"]
-            args += ["-F", f"number={task_id}"]
-            if cursor:
-                args += ["-f", f"before={cursor}"]
-            result = await self._gh(*args)
-            repository = _graphql_repository(result)
-            issue = repository.get("issue") if repository else None
-            timeline = issue.get("timelineItems") if isinstance(issue, dict) else None
-            nodes = timeline.get("nodes") if isinstance(timeline, dict) else None
-            if not isinstance(nodes, list):
-                log.warning("label_actor.failed", issue=task_id, stderr=(result.stderr or "")[:200])
+            page = await self._label_event_page(task_id, "LABELED_EVENT, UNLABELED_EVENT", cursor)
+            if page is None:
                 return None
-            for node in reversed(nodes):
-                if isinstance(node, dict) and str((node.get("label") or {}).get("name") or "").casefold() == wanted:
-                    return str((node.get("actor") or {}).get("login") or "")
-            page_info = timeline.get("pageInfo")
-            cursor = str(page_info.get("startCursor") or "") if isinstance(page_info, dict) else ""
-            if not cursor or not page_info.get("hasPreviousPage"):
-                return ""
-        log.warning("label_actor.too_many_events", issue=task_id)
+            nodes, cursor = page
+            try:
+                events[:0] = [
+                    _LabelEvent(datetime.fromisoformat(node["createdAt"]), node["__typename"] == "LabeledEvent", label)
+                    for node in nodes
+                    if (label := _event_label(node))
+                ]
+            except (KeyError, TypeError, ValueError):
+                log.warning("label_events.bad_event", issue=task_id, exc_info=True)
+                return None
+            if not cursor:
+                return events
+        log.warning("label_events.too_many", issue=task_id)
         return None
+
+    async def states_taken_by_review(self, task_id: str) -> ReviewReturn | None:
+        """See the base method. The issue's label history is the record, so nothing is stored when a start moves it."""
+        events = await self._label_events(task_id)
+        if events is None:
+            return None
+        last = {label: _last_change(label, events) for label in REVIEW_RETURN_LABELS}
+        return ReviewReturn(
+            owed=tuple(state for state in PERSONS_CALL_STATES if _owed_after_review(_STATE_LABELS[state], events)),
+            carried=frozenset(label for label, change in last.items() if change and change.added),
+        )
 
     async def _can_label(self, login: str) -> bool | None:
         """Whether *login* holds a repository role that may label an issue; None when it cannot be read."""
@@ -1496,6 +1564,43 @@ def _is_epic_node(issue: int, labels: object) -> bool | None:
 def _is_epic_label(name: str) -> bool:
     """Whether one label name is the epic label, by the rule `is_epic()` in sova/supervisor/labels.py uses."""
     return name.lower().strip() == _EPIC_LABEL
+
+
+def _event_label(node: object) -> str:
+    """The label a timeline event names, casefolded; ``""`` for none (the label was deleted from the repository)."""
+    return str((node.get("label") or {}).get("name") or "").casefold() if isinstance(node, dict) else ""
+
+
+def _last_change(label: str, events: list[_LabelEvent]) -> _LabelEvent | None:
+    """The newest change of *label* in *events*, listed oldest first: of two in one second, the later listed."""
+    return max((event for event in reversed(events) if event.label == label), key=lambda event: event.at, default=None)
+
+
+def _owed_after_review(label: str, events: list[_LabelEvent]) -> bool:
+    """Whether an issue in review is owed *label*: it still carries it, or the move to in review took it.
+
+    A label removed any other way was given up: by hand, by "Launch anyway" (which writes in progress), because the
+    issue went back to work SOVA picks up (triaged, researched) after the review that took it, or because it now
+    carries a newer one of the exclusive labels *label* belongs to.
+    """
+    last = _last_change(label, events)
+    if last is None or last.added:
+        return last is not None
+    added = [event for event in events if event.added]
+    # The state label added closest to the removal is the write that took it; in review wins a tie.
+    in_review = _STATE_LABELS[TaskState.IN_REVIEW]
+    took = min(
+        (e for e in added if e.label in _STATE_LABELS.values() and abs(e.at - last.at) <= _ONE_LABEL_WRITE),
+        key=lambda e: (abs(e.at - last.at), e.label != in_review),
+        default=None,
+    )
+    by_review = took is not None and took.label == in_review
+    handed_over = (_STATE_LABELS[TaskState.TRIAGED], _STATE_LABELS[TaskState.RESEARCHED])
+    if not by_review or any(event.label in handed_over and event.at > last.at for event in added):
+        return False
+    exclusive = EXCLUSIVE_LABELS_BY_KEY.values()
+    rivals = [_last_change(rival, events) for rival in exclusive] if label in exclusive else []
+    return not any(rival and rival.added and rival.at > last.at for rival in rivals)
 
 
 def _graphql_repository(result: ShellResult) -> dict | None:

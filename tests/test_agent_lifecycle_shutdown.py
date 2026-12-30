@@ -372,6 +372,7 @@ class TestCrashRecoveryCleanup:
             pr=100,
             failed=[],
             labels_left={"42": ("agent:in-review",)},
+            labels_missing={},
         )
 
     async def test_skips_deletion_when_branch_lookup_fails(self) -> None:

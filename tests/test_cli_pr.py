@@ -235,6 +235,10 @@ class TestLinkedIssues:
         fake_gh.respond("api", "--method DELETE", "/labels/")
         fake_gh.respond_json("issue", "view", "30", payload={"number": 30, "state": "OPEN", "labels": labels})
         fake_gh.respond("api", "issues/30", "--method PATCH")
+        ready = {"__typename": "LabeledEvent", "createdAt": "2026-12-30T20:00:00Z", "label": {"name": "agent:ready"}}
+        timeline = {"pageInfo": {"hasPreviousPage": False}, "nodes": [ready]}
+        history = {"data": {"repository": {"issue": {"timelineItems": timeline}}}}
+        fake_gh.respond_json("api", "graphql", "timelineItems", payload=history)
 
         result = _invoke("linked-issues", "10", "--apply", project=pr_project)
 

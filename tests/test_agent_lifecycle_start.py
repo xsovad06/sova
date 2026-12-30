@@ -22,7 +22,7 @@ from sqlalchemy.exc import OperationalError
 from structlog.testing import capture_logs
 
 from sova.adapters.base import Task
-from sova.adapters.github import _ISSUE_FIELDS
+from sova.adapters.github import _ISSUE_FIELDS, GitHubAdapter
 from sova.config.loader import load_config
 from sova.config.models import ProjectConfig
 from sova.dashboard.services.work_service import get_work_detail, get_work_history
@@ -32,6 +32,7 @@ from sova.db.session import get_session as real_get_session
 from sova.git import pr
 from sova.git.artifact_exclusions import STASH_EXCLUDED_PATHS, exclude_pathspecs, unstage_command
 from sova.git.branch import sync_branch
+from sova.git.merge import handle_merged_pr_issues
 from sova.git.pr import find_pr_for_issue_checked
 from sova.ipc.codex_runtime import CodexRuntime
 from sova.llm import keyring_store
@@ -45,6 +46,7 @@ from sova.runs.pool import ProjectAgents
 from sova.runs.resource import cancel_background_tasks
 from sova.runs.validation import UNKNOWN_ROLE, _check_issue_conflict
 from sova.supervisor import github_quota
+from sova.supervisor.gates.human_involvement import check_human_involvement_gate
 from sova.utils import agent_leases
 from tests.process_fakes import FakeAgentProcess, FakeAgentRuntime, FakeGh, add_issue_worktree, git
 
@@ -834,6 +836,50 @@ class TestAPersonsStartMovesABlockedIssueToReview:
 
         assert "notice" not in await self._start("reviewer-finds-pr")
         assert not _moved_80(fake_gh)
+
+    @pytest.mark.parametrize("kind", _PR_STARTS)
+    @pytest.mark.parametrize(
+        ("before", "after", "gate_blocks"),
+        [
+            pytest.param("agent:human-only", "agent:human-only", True, id="human-only"),
+            pytest.param("agent:needs-spec", "agent:needs-spec", False, id="needs-spec"),
+            pytest.param("agent:in-review", "agent:triaged", False, id="never-a-persons-call"),
+        ],
+    )
+    async def test_the_merge_of_a_part_of_pr_gives_the_label_back(
+        self, fake_gh: FakeGh, kind: str, before: str, after: str, gate_blocks: bool
+    ) -> None:
+        """#1587: the start took human-only, the merge left the issue triaged, and SOVA could start on it (#1863)."""
+        self._script(fake_gh, before)
+        assert (await self._start(kind))["status"] == "started"
+        writes = fake_gh.inputs("repos/owner/repo/issues/80", "--method PATCH")
+        in_review = json.loads(writes[-1])["labels"] if writes else [before]
+        assert in_review == ["agent:in-review"]
+
+        # The start's one write is two events on GitHub; the PR then merges and no other PR links the issue.
+        events = [("LabeledEvent", "20:40:00", before)]
+        if writes:
+            events += [("UnlabeledEvent", "20:42:58", before), ("LabeledEvent", "20:42:58", "agent:in-review")]
+        nodes = [
+            {"__typename": change, "createdAt": f"2026-12-30T{at}Z", "label": {"name": label}}
+            for change, at, label in events
+        ]
+        fake_gh.reset()
+        fake_gh.respond_json("pr", "view", "88", "--json body", payload={"body": "Part of #80"})
+        fake_gh.respond_json("pr", "list", payload=[])
+        fake_gh.respond_json("issue", "view", "80", payload=_issue_read("80", *in_review))
+        timeline = {"pageInfo": {"hasPreviousPage": False}, "nodes": nodes}
+        history = {"data": {"repository": {"issue": {"timelineItems": timeline}}}}
+        fake_gh.respond_json("api", "graphql", "timelineItems", payload=history)
+        fake_gh.respond("api", "repos/owner/repo/issues/80", "--method PATCH", stdout="{}")
+        await handle_merged_pr_issues(
+            88, post_merge_state="done", repo="owner/repo", adapter=GitHubAdapter(repo="owner/repo")
+        )
+
+        left = json.loads(fake_gh.inputs("repos/owner/repo/issues/80", "--method PATCH")[-1])["labels"]
+        assert left == [after]
+        blocked = await check_human_involvement_gate("80", left, candidate="spawn_researcher")
+        assert (blocked is not None) is gate_blocks
 
 
 def _moved_80(fake_gh: FakeGh) -> bool:
