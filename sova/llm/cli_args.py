@@ -32,6 +32,9 @@ _ATTRIBUTION_OVERRIDE_SETTINGS = '{"attribution":{"commit":"","pr":""}}'
 # operator's user, project and local settings (a SessionStart hook runs on start and resume, whatever the tool list)
 # out of a read-only turn. Hooks from managed policy cannot be disabled this way; the runtime refuses those.
 CONVERSATION_SETTINGS = '{"attribution":{"commit":"","pr":""},"disableAllHooks":true}'
+# The child environment of a conversation turn: no CLAUDE.md, AGENTS.md or rules file and no auto memory. Those files
+# are written for agents that edit code, and with them every turn started at about 40,000 tokens (issue #1828).
+CONVERSATION_ENV: dict[str, str] = {"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
 
 # Fixed constant, no user text: the system prompt of a tool-free turn (see build_claude_cli_args()).
 ISOLATED_SYSTEM_PROMPT = (
@@ -200,6 +203,7 @@ def build_claude_conversation_args(
     model: str | None = None,
     max_budget_usd: Decimal | None = None,
     resume_session: str | None = None,
+    sign_in_settings: dict[str, Any] | None = None,
 ) -> list[str]:
     """Build the ``claude -p`` argv of a read-only conversation turn (the feed panel's conversation tabs).
 
@@ -210,7 +214,16 @@ def build_claude_conversation_args(
     in *mcp_config* (a read-only ``sova mcp serve`` registration), ``--allowedTools`` pre-approves exactly
     *allowed_tools*, and ``--settings`` (``CONVERSATION_SETTINGS``) disables every hook. *mcp_config* is a fixed JSON
     document holding no user text, and the prompt stays on stdin.
+
+    ``--setting-sources ""`` (no user, project or local settings, commands, skills or instruction files) and
+    ``--disable-slash-commands`` keep the turn's context small; the caller applies ``CONVERSATION_ENV`` for the rest.
+    The restrictions above are all on this argv, so none of them depends on a source that is skipped.
+    *sign_in_settings* (``claude_sign_in()``) is what the skipped user settings said about signing in; it can add
+    keys but never replace one of ``CONVERSATION_SETTINGS``.
     """
+    settings = CONVERSATION_SETTINGS
+    if sign_in_settings:
+        settings = json.dumps({**sign_in_settings, **json.loads(CONVERSATION_SETTINGS)})
     args = [
         "claude",
         "-p",
@@ -218,7 +231,10 @@ def build_claude_conversation_args(
         "stream-json",
         "--verbose",
         "--settings",
-        CONVERSATION_SETTINGS,
+        settings,
+        "--setting-sources",
+        "",
+        "--disable-slash-commands",
         # Pinned, so a defaultMode in the operator's own settings (bypassPermissions, acceptEdits) cannot widen it.
         "--permission-mode",
         "default",

@@ -132,6 +132,31 @@ class TestShellStyle:
         )
         assert fields, "every text field uses 16px text so iOS does not zoom on focus"
 
+    def test_the_feeds_small_controls_have_44px_tap_areas_on_a_phone_only(self) -> None:
+        block = _phone_block()
+        # The tab strip clips what reaches past it, so a tab and its close control are 44px boxes themselves.
+        for selector in (".feed-tab-btn", ".feed-tab-close"):
+            rule = _rule(block, selector)
+            assert "min-width: 44px" in rule
+            assert "min-height: 44px" in rule
+        assert "flex-shrink: 0" in _rule(block, ".feed-tab-close"), "a long title must not squeeze the close control"
+        # Send stays 28px to the eye: 28 + 2 x 8 = 44, and 8px is the bar's gap, so the field keeps its own taps.
+        send = _rule(_STYLE_CSS, ".feed-input-bar .feed-send-btn")
+        assert "width: 28px" in send
+        assert "height: 28px" in send
+        assert "gap: 0.5rem" in _rule(_STYLE_CSS, ".feed-input-bar")
+        assert "inset: -8px" in _rule(block, ".feed-input-bar .feed-send-btn::before")
+        # "Ask about this" grows up and down only: a link or button beside it keeps its own taps.
+        ask = _rule(block, ".feed-line-ask::before")
+        assert "height: 44px" in ask
+        assert "left: 0; right: 0" in ask
+        assert "min-width: 44px" in _rule(block, ".feed-line-ask")
+        for selector in (".feed-input-bar .feed-send-btn", ".feed-line-ask"):
+            assert "position: relative" in _rule(block, selector), "the tap area is placed from the control itself"
+        wide = _STYLE_CSS.replace(block, "")
+        assert ".feed-line-ask::before" not in wide
+        assert ".feed-send-btn::before" not in wide
+
     def test_a_wrapped_segment_rows_tap_areas_never_overlap(self) -> None:
         """The date range wraps; each row's tap area reaches 6px up and down, so the rows sit at least 12px apart."""
         block = _phone_block()

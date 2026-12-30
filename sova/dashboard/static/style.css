@@ -1590,6 +1590,26 @@ a.feed-period:hover { color: rgb(var(--ctp-text-rgb)); text-decoration: underlin
 .feed-msg-user { align-self: flex-end; background: rgb(var(--ctp-surface1-rgb) / 0.7); color: rgb(var(--ctp-text-rgb)); }
 .feed-msg-agent { align-self: flex-start; background: rgb(var(--ctp-surface0-rgb)); color: rgb(var(--ctp-text-rgb)); }
 .feed-msg-text { white-space: pre-wrap; }
+/* An assistant answer, rendered markdown (renderMarkdown() in js/core/markdown.js). Code and tables scroll inside it. */
+.feed-msg-md p,
+.feed-msg-md blockquote { margin: 0 0 0.5rem; }
+.feed-msg-md ul,
+.feed-msg-md ol { margin: 0 0 0.5rem; padding-left: 1.25rem; list-style: revert; }
+.feed-msg-md li { margin: 0.125rem 0; }
+.feed-msg-md li > :is(ul, ol) { margin-bottom: 0; }
+.feed-msg-md :is(h1, h2, h3, h4, h5, h6) { margin: 0.5rem 0 0.25rem; padding: 0; border: 0; font-size: 0.875rem; font-weight: 600; color: rgb(var(--ctp-text-rgb)); }
+.feed-msg-md code { padding: 0.05em 0.3em; border-radius: 0.25rem; background: rgb(var(--ctp-mantle-rgb)); font-size: 0.75rem; }
+.feed-msg-md pre { margin: 0 0 0.5rem; padding: 0.5rem 0.625rem; overflow-x: auto; border-radius: 0.5rem; background: rgb(var(--ctp-mantle-rgb)); }
+.feed-msg-md pre code { padding: 0; background: none; }
+.feed-msg-md a { color: var(--ctp-lavender); }
+.feed-msg-md a:hover { text-decoration: underline; }
+.feed-msg-md blockquote { padding-left: 0.625rem; border-left: 2px solid rgb(var(--ctp-surface2-rgb)); color: rgb(var(--ctp-subtext1-rgb)); }
+.feed-msg-md table { display: block; max-width: 100%; margin: 0 0 0.5rem; overflow-x: auto; border-collapse: collapse; }
+.feed-msg-md :is(th, td) { padding: 0.25rem 0.5rem; border: 1px solid rgb(var(--ctp-surface2-rgb) / 0.6); text-align: left; overflow-wrap: normal; }
+.feed-msg-md > :first-child { margin-top: 0; }
+.feed-msg-md > :last-child { margin-bottom: 0; }
+/* No element inside means a markdown library failed to load and the answer is escaped text: keep its line breaks. */
+.feed-msg-md:not(:has(*)) { white-space: pre-wrap; }
 .feed-msg-tool {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 0.6875rem;
@@ -2562,6 +2582,16 @@ span.out-text { border-left: 2px solid transparent; padding-left: 0.6rem; }
   /* The card's draft toggle and issue link are touch targets too. */
   .feed-proposal-draft > summary,
   .feed-proposal-link { display: flex; align-items: center; min-height: 44px; }
+  /* The strip clips what reaches past it, so a tab and its close control are 44px boxes themselves. */
+  .feed-tabs { padding-block: 0.125rem; }
+  .feed-tab-btn { min-width: 44px; min-height: 44px; }
+  .feed-tab-close { min-width: 44px; min-height: 44px; padding: 0; flex-shrink: 0; }
+  /* Send and "Ask about this" keep their look; ::before carries the 44px tap area. Send's reaches 8px, the bar's gap
+     to the field. "Ask about this" grows up and down only, over its own line's text, never over the link beside it. */
+  .feed-input-bar .feed-send-btn { position: relative; }
+  .feed-input-bar .feed-send-btn::before { content: ""; position: absolute; inset: -8px; }
+  .feed-line-ask { position: relative; min-width: 44px; }
+  .feed-line-ask::before { content: ""; position: absolute; left: 0; right: 0; top: 50%; height: 44px; transform: translateY(-50%); }
   /* The ticket detail's actions stay pinned under its scrolling body. */
   .sova-work-drawer-actions {
     order: 1;

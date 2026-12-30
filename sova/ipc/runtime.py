@@ -26,7 +26,13 @@ from sova.config.models import RUNTIME_MODEL_PIN_ROLES, CodexConfig, ProjectConf
 from sova.ipc.claude_stream import claude_agent_message, claude_event_blocks
 from sova.ipc.control import AgentProcess, FileAgentProcess
 from sova.llm.agent_sandbox import MIN_SANDBOX_CLI_VERSION, sandbox_applies
-from sova.llm.cli_args import build_claude_cli_args, build_claude_conversation_args, tool_turn_start
+from sova.llm.claude_sign_in import ClaudeSignInError, claude_sign_in
+from sova.llm.cli_args import (
+    CONVERSATION_ENV,
+    build_claude_cli_args,
+    build_claude_conversation_args,
+    tool_turn_start,
+)
 from sova.llm.errors import (
     SANDBOX_START_FAILURE,
     ComponentMisconfiguredError,
@@ -259,7 +265,7 @@ def conversation_mcp_command(project_dir: Path, conversation_id: int) -> list[st
 
 
 class ConversationTurnUnsupportedError(RuntimeError):
-    """The runtime has no enforced read-only mode for a conversation turn, so none is spawned on it."""
+    """The runtime cannot run a conversation turn read-only, or with the operator's own sign-in, so none is spawned."""
 
 
 # Where Claude Code reads managed policy settings (macOS, then Linux). Hooks defined there run whatever a turn's own
@@ -856,7 +862,7 @@ class ClaudeCodeRuntime(AgentRuntime):
         resume_session: str | None = None,
     ) -> AgentProcess | FileAgentProcess:
         # Read-only by allowlist: no built-in tool, only this MCP server, only its read tools and the proposal tool
-        # approved, no hook.
+        # approved, no hook. It starts without the operator's and the project's settings and instruction files.
         managed = await asyncio.to_thread(claude_managed_hook_files)
         if managed:
             raise ConversationTurnUnsupportedError(
@@ -866,15 +872,24 @@ class ClaudeCodeRuntime(AgentRuntime):
         mcp_config = json.dumps(
             {"mcpServers": {CONVERSATION_MCP_SERVER: {"command": mcp_command[0], "args": mcp_command[1:]}}}
         )
+        try:
+            sign_in_settings, sign_in_env = await asyncio.to_thread(claude_sign_in, env)
+        except ClaudeSignInError as e:
+            raise ConversationTurnUnsupportedError(
+                f"The operator's Claude Code sign-in is unknown: {e}. Fix that file, then ask again"
+            ) from e
         args = build_claude_conversation_args(
             allowed_tools=tuple(f"mcp__{CONVERSATION_MCP_SERVER}__{tool}" for tool in CONVERSATION_MCP_TOOLS),
             mcp_config=mcp_config,
             model=model,
             max_budget_usd=max_budget_usd,
             resume_session=resume_session,
+            sign_in_settings=sign_in_settings,
         )
         log.info("process.spawn_conversation", cwd=str(cwd), model=model, resume=bool(resume_session))
-        return await _spawn_agent_process(args, cwd, env, None, None, stdin_payload=prompt)
+        return await _spawn_agent_process(
+            args, cwd, env, None, None, extra_env={**sign_in_env, **CONVERSATION_ENV}, stdin_payload=prompt
+        )
 
     def parse_output(self, line: str) -> StreamEvent | None:
         stripped = line.strip()
