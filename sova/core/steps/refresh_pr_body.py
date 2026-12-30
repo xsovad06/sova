@@ -165,7 +165,7 @@ class RefreshPrBodyStep(BaseStep):
         sections = {h: content for h, content in sections.items() if h in replaced or h not in GENERATED_SECTIONS}
 
         # A body that links the run's issue only as "Part of" (hand-written, or opened before every PR closed its
-        # issue) is left as it stands: SOVA cannot tell the two apart, and "Part of" is inert at merge, so
+        # issue) is left as it stands: SOVA cannot tell the two apart, and "Part of" closes nothing at merge, so
         # refreshing must not flip it to "Closes".
         if ctx.has_issue and self._links_issue_only_as_part_of(current_body, ctx.issue_number):
             sections.pop(_ISSUE_SECTION_HEADING, None)

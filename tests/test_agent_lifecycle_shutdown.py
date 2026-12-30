@@ -338,7 +338,7 @@ class TestCrashRecoveryCleanup:
         mock_post_merge.assert_not_awaited()
         mock_resolve.assert_not_awaited()
         handled = [c for c in mock_log.info.call_args_list if c.args == ("finalize.crash_recovery_issues_handled",)]
-        assert [c.kwargs["actions"] for c in handled] == [["issue #42 left open (Part of): unchanged"]]
+        assert [c.kwargs["actions"] for c in handled] == [["issue #42 left open (Part of): state unchanged"]]
 
     async def test_github_warns_when_a_workflow_label_is_left_on_a_closed_issue(self) -> None:
         """A failed label removal is more than the info line: crash recovery logs it as needing attention (#1425)."""

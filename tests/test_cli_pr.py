@@ -223,28 +223,39 @@ class TestLinkedIssues:
         assert result.exit_code == 2
         assert "--apply reads GitHub closing keywords" in result.stderr
 
-    def test_apply_closes_the_issue_a_merged_pr_closes_and_leaves_a_part_of_issue(
+    def test_apply_closes_the_issue_a_merged_pr_closes_and_takes_a_part_of_issue_out_of_review(
         self, pr_project: Path, fake_gh: FakeGh
     ) -> None:
+        fake_gh.respond("pr list", stdout="[]")
         _pr_body(fake_gh, "Closes #12\n\nPart of #30")
         fake_gh.respond("pr", "view", "--jq", ".state", stdout="MERGED\n")
         fake_gh.respond("issue", "close", "12")
         labels = [{"name": n} for n in ("agent:in-review", "sova:revise", "agent:ready", "sova:approved")]
         fake_gh.respond("issue", "view", "12", "--json labels", stdout=json.dumps({"labels": labels}))
-        fake_gh.respond("api", "--method DELETE", "issues/12/labels/")
+        fake_gh.respond("api", "--method DELETE", "/labels/")
+        fake_gh.respond_json("issue", "view", "30", payload={"number": 30, "state": "OPEN", "labels": labels})
+        fake_gh.respond("api", "issues/30", "--method PATCH")
 
         result = _invoke("linked-issues", "10", "--apply", project=pr_project)
 
         assert result.exit_code == 0
-        assert result.stdout.splitlines() == ["issue #12 moved to done", "issue #30 left open (Part of): unchanged"]
+        assert result.stdout.splitlines() == [
+            "issue #12 moved to done",
+            "issue #30 left open (Part of): back to triaged",
+        ]
         assert fake_gh.called_with("issue", "close", "12")
         assert not fake_gh.called_with("issue", "close", "30")
         # #1425: the closed issue loses its workflow labels and keeps its suitability ones
         assert fake_gh.called_with("issues/12/labels/agent%3Ain-review")
         assert fake_gh.called_with("issues/12/labels/sova%3Arevise")
         assert not fake_gh.called_with("agent%3Aready")
-        assert not fake_gh.called_with("sova%3Aapproved")
-        assert not fake_gh.called_with("issue", "view", "30")
+        assert not fake_gh.called_with("issues/12/labels/sova%3Aapproved")
+        # The open issue swaps only its state label, then loses the merged PR's verdict
+        assert [json.loads(sent)["labels"] for sent in fake_gh.inputs("issues/30")] == [
+            ["sova:revise", "agent:ready", "sova:approved", "agent:triaged"]
+        ]
+        assert fake_gh.called_with("issues/30/labels/sova%3Aapproved")
+        assert fake_gh.called_with("issues/30/labels/sova%3Arevise")
 
     def test_apply_exits_1_when_an_issue_could_not_be_moved(self, pr_project: Path, fake_gh: FakeGh) -> None:
         _pr_body(fake_gh, "Closes #12")

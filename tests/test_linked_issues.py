@@ -91,7 +91,7 @@ class TestLinkedIssuesCli:
         result = _run_with(_patched(handle_merged_pr_issues=handle), "884", "--apply")
 
         assert result.exit_code == 0
-        assert result.stdout.splitlines() == ["issue #7 left open (Part of): unchanged"]
+        assert result.stdout.splitlines() == ["issue #7 left open (Part of): state unchanged"]
 
 
 @pytest.mark.usefixtures("no_cli_provider_init")
@@ -236,12 +236,12 @@ class TestCommandsCloseOnlyOnClosingKeywords:
             ".claude/commands/after-merge.md",
         ],
     )
-    def test_a_part_of_issue_is_left_unchanged(self, path: str) -> None:
-        """#1418: a `Part of #N` issue gets no comment and no label change, so no command may say otherwise."""
+    def test_a_part_of_issue_is_left_to_the_cli(self, path: str) -> None:
+        """A `Part of #N` issue gets no comment (#1418), and only the CLI takes it out of review (#1816)."""
         text = _read(path)
         part_of_lines = [line for line in text.splitlines() if "Part of #N" in line]
         assert part_of_lines
-        assert any("no comment and no label change" in line for line in part_of_lines)
+        assert any("back to triaged" in line for line in part_of_lines)
         for line in part_of_lines:
             assert "--remove-label" not in line
             assert "gh issue comment" not in line
