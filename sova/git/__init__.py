@@ -1,7 +1,8 @@
 """Git operations and worktree management for SOVA.
 
 Allowed imports: sova.config, sova.db, sova.utils, and the sibling layers sova.llm, sova.ipc, sova.adapters.
-Outside the layers contract (import-linter does not check these): sova.agents.
+Outside the layers contract (import-linter does not check these): sova.agents,
+sova.commands.
 """
 
 from sova.git.branch import (

@@ -249,6 +249,12 @@ def build_installation_diff(project_dir: Path, cfg: ProjectConfig) -> Installati
         reverse_diff_guidelines,
     )
     from sova.commands.manifest import read_manifest
+    from sova.commands.tech_guidance import (
+        GUIDANCE_SUBDIR,
+        get_tech_guidelines_dir,
+        guidance_managed,
+        review_tech_guidance,
+    )
     from sova.commands.templates import build_variables
 
     canonical_dir = get_canonical_dir()
@@ -284,6 +290,18 @@ def build_installation_diff(project_dir: Path, cfg: ProjectConfig) -> Installati
                 rules_dir,
                 diff_guidelines(guidelines_dir, rules_dir, cfg),
                 reverse_diff_guidelines(guidelines_dir, rules_dir, cfg),
+                variables,
+            )
+        )
+
+    tech = review_tech_guidance(project_dir, cfg) if guidance_managed(project_dir) else None
+    if tech is not None:
+        files.extend(
+            _build_category_diffs(
+                "guideline",
+                get_tech_guidelines_dir(),
+                project_dir / GUIDANCE_SUBDIR,
+                *tech,
                 variables,
             )
         )

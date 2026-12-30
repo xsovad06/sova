@@ -175,6 +175,7 @@ async def _install(*, path: Path | None, no_dashboard: bool, update: bool) -> No
             current_guides = canonical_guideline_names(guidelines_dir)
             for name in guide_result.conflicts:
                 console.print(f"  [yellow]! {name}: {_conflict_reason(name, current_guides)}[/yellow]")
+            _sync_tech_guidance(project_dir, cfg)
             sk_result = update_sk(skills_src_dir, skills_target, cfg)
             console.print(f"[green]Skills updated: {sk_result.updated}, unchanged: {sk_result.skipped}[/green]")
             if sk_result.conflicts:
@@ -185,6 +186,7 @@ async def _install(*, path: Path | None, no_dashboard: bool, update: bool) -> No
             console.print(f"[green]Commands installed: {cmd_result.installed}[/green]")
             guide_result = install_guides(guidelines_dir, rules_dir, cfg)
             console.print(f"[green]Guidelines installed: {guide_result.installed}[/green]")
+            _sync_tech_guidance(project_dir, cfg)
             sk_result = install_sk(skills_src_dir, skills_target, cfg)
             console.print(f"[green]Skills installed: {sk_result.installed}[/green]")
 
@@ -298,6 +300,25 @@ def _conflict_reason(name: str, current: set[str]) -> str:
     if name in current:
         return "locally modified, skipped"
     return "locally modified, retired upstream (delete it, or run 'sova commands update --force')"
+
+
+def _sync_tech_guidance(project_dir: Path, cfg: ProjectConfig) -> None:
+    """Install or update the technology guidance file and print what changed; nothing for a project that has none."""
+    from sova.commands.tech_guidance import UNDETERMINED_NOTE, guidance_files, sync_tech_guidance
+
+    result = sync_tech_guidance(project_dir, cfg)
+    if result is None:
+        console.print(f"  [yellow]! {UNDETERMINED_NOTE}[/yellow]")
+        return
+    if result.updated_files:
+        console.print(f"[green]Technology guidance installed: {', '.join(result.updated_files)}[/green]")
+    if result.removed:
+        console.print(f"[dim]Technology guidance removed: {', '.join(result.removed)}[/dim]")
+    # Detection can walk the whole tree, so it runs a second time only to word a conflict.
+    current = {name for name, _ in guidance_files(project_dir, cfg)} if result.conflicts else set()
+    for name in result.conflicts:
+        reason = "locally modified, skipped" if name in current else "locally modified, no longer used (delete it)"
+        console.print(f"  [yellow]! {name}: {reason}[/yellow]")
 
 
 def _escape_gitignore(text: str) -> str:
@@ -557,20 +578,21 @@ def _uninstall_commands_step(claude_dir: Path) -> tuple[list[str], list[str]]:
 
 
 def _uninstall_rules_step(claude_dir: Path) -> tuple[list[str], list[str]]:
-    """Step 2: managed rules/guidelines (opt-in removal)."""
+    """Step 2: managed rules/guidelines, the technology guidance file included (opt-in removal)."""
     removed: list[str] = []
     failed: list[str] = []
-    try:
-        rules_dir = claude_dir / "rules"
-        if rules_dir.is_dir():
-            managed_count = _remove_managed_commands(rules_dir)
-            if managed_count > 0:
-                removed.append(f"{managed_count} managed rules")
-            if not any(rules_dir.iterdir()):
-                rules_dir.rmdir()
-                removed.append(".claude/rules/ (empty)")
-    except OSError as exc:
-        failed.append(f"rules: {exc}")
+    for name, label in (("rules", "managed rules"), ("guidance", "technology guidance file")):
+        target = claude_dir / name
+        try:
+            if target.is_dir():
+                managed_count = _remove_managed_commands(target)
+                if managed_count > 0:
+                    removed.append(f"{managed_count} {label}")
+                if not any(target.iterdir()):
+                    target.rmdir()
+                    removed.append(f".claude/{name}/ (empty)")
+        except OSError as exc:
+            failed.append(f"{name}: {exc}")
     return removed, failed
 
 

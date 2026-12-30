@@ -27,6 +27,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from sova.commands.tech_guidance import with_guidance_line
 from sova.core.agent_dispatch import dispatch_command, dispatch_prompt
 from sova.core.check_cache import clear_marker, record_result, recorded_report_stamp, snapshot_untracked
 from sova.core.context import BUDGET_STOP_RETRY_THRESHOLD, ExecutionContext
@@ -1066,6 +1067,7 @@ class DevelopStep(BaseStep):
         await _ensure_task(ctx)
 
         args, spec_note = await _build_develop_args(ctx)
+        args = await asyncio.to_thread(with_guidance_line, args, ctx.project_dir, ctx.working_dir, ctx.config)
 
         initial_timeout = _initial_develop_timeout(ctx)
         log.info(

@@ -425,6 +425,7 @@ async def installation_status(project_dir: ActiveProject) -> dict[str, object]:
 
     from sova.commands.distribution import DiffResult
     from sova.commands.manifest import read_manifest
+    from sova.commands.tech_guidance import UNDETERMINED_NOTE, diff_tech_guidance, guidance_managed
 
     claude_adapter = ClaudeCodeAdapter()
     canonical_dir = get_canonical_dir()
@@ -443,6 +444,18 @@ async def installation_status(project_dir: ActiveProject) -> dict[str, object]:
     else:
         guide_diff = DiffResult()
 
+    guidance_warning = ""
+    if await asyncio.to_thread(guidance_managed, project_dir):
+        found = await asyncio.to_thread(diff_tech_guidance, project_dir, cfg)
+        if found is None:
+            guidance_warning = UNDETERMINED_NOTE
+        else:
+            guide_diff.changed += found.changed
+            guide_diff.new += found.new
+            guide_diff.removed += found.removed
+            guide_diff.unchanged += found.unchanged
+            guide_diff.rendered |= found.rendered
+
     total = (
         len(cmd_diff.changed)
         + len(cmd_diff.new)
@@ -457,6 +470,7 @@ async def installation_status(project_dir: ActiveProject) -> dict[str, object]:
         "guidelines": asdict(guide_diff),
         "total_updates": total,
         "has_updates": total > 0,
+        "guidance_warning": guidance_warning,
     }
 
 

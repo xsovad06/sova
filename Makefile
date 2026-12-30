@@ -180,7 +180,7 @@ css-watch: ## Watch and rebuild Tailwind CSS on template changes
 marketplace: ## Regenerate plugins/sova/ from sova/commands/data/commands/ (run after editing a published command)
 	python3 -m sova.commands.marketplace_export
 
-commands-render: ## Regenerate .claude/commands/ from sova/commands/data/commands/ (run after editing a managed command)
+commands-render: ## Regenerate .claude/commands/ and .claude/guidance/ from sova/commands/data/ (run after editing a managed command or a guidelines/tech/ file)
 	python3 -m sova.commands.self_render
 
 skills-render: ## Regenerate .agents/skills/ from sova/commands/data/commands/ and sova/commands/data/skills/ (run after editing a managed command or skill)

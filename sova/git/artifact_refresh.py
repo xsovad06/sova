@@ -1,11 +1,11 @@
-"""Bring the rendered commands and skills in every idle worktree up to the primary checkout's after a sync.
+"""Bring every idle worktree's rendered commands, skills and technology guidance up to the primary's after a sync.
 
 ``sova commands update`` and the Settings sync write only the primary
 checkout's ``.claude/``. A worktree got a copy when it was created and a
 refresh when a run reused it, so between those an interactive session there
 kept following recipes the sync had already replaced. :func:`refresh_worktree_artifacts`
-runs right after a sync and copies the SOVA-rendered subset (commands and
-skills) into every worktree under ``.claude/worktrees/`` through
+runs right after a sync and copies the SOVA-rendered subset (commands,
+skills and the technology guidance file) into every worktree under ``.claude/worktrees/`` through
 ``ensure_claude_artifacts()``, which never overwrites a file the branch
 tracks. A worktree with a live agent is left alone (its next reuse refreshes
 it), and a branch that tracks its own copies is named, since only a rebase
@@ -42,7 +42,7 @@ class WorktreeRefresh:
 
     ``refreshed``: the rendered copies were brought up to date. ``busy``: a
     live agent runs there, so it was left alone. ``committed_copy``: the branch
-    tracks a command or skill file that differs from the primary checkout's,
+    tracks a rendered file that differs from the primary checkout's,
     which stays until the branch is rebased. ``failed``: a copy, or the git
     lookup behind ``committed_copy``, failed (logged). ``error``: no worktree
     was touched because the running agents could not be read.
@@ -84,7 +84,7 @@ class WorktreeRefresh:
 
 
 async def refresh_worktree_artifacts(project_dir: Path) -> WorktreeRefresh:
-    """Refresh the rendered commands and skills in every idle worktree of ``project_dir``."""
+    """Refresh the rendered commands, skills and technology guidance in every idle worktree of ``project_dir``."""
     result = WorktreeRefresh()
     worktrees = [entry for entry in _scoped_worktrees(project_dir, None) if (entry / ".git").exists()]
     if not worktrees:
@@ -139,8 +139,8 @@ def _refresh_one(project_dir: Path, worktree: Path) -> bool:
 def _has_committed_copy(project_dir: Path, worktree: Path) -> bool | None:
     """Whether the branch tracks a rendered file that differs from the primary's; ``None`` when git cannot say.
 
-    Covers ``.claude/commands`` and ``.claude/skills``, and the configured runtime's own skills directory
-    (``.agents/skills`` under Codex), which ``ensure_claude_artifacts()`` mirrors under the same rule.
+    Covers ``.claude/commands``, ``.claude/guidance`` and ``.claude/skills``, and the configured runtime's own
+    skills directory (``.agents/skills`` under Codex), which ``ensure_claude_artifacts()`` mirrors under the same rule.
     """
     tracked = git_tracked_paths(worktree, pathspec=".claude")
     if tracked is None:

@@ -15,6 +15,8 @@ type = "github"
 Key optional sections:
 
 ```toml
+project_type = "auto"       # Top level: keep it above the first [section]. Guidance file: "auto" (detected), "none", "django", "fastapi"
+
 [agent]
 model = "claude-opus-5-6"   # LLM model for agent steps (pin an explicit ID)
 max_budget = 10.0           # Max USD per run ($10 default)

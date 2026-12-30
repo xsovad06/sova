@@ -6,17 +6,22 @@ it as an MCP tool that any compliant agent runtime can invoke.
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Annotated
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
+from sova.commands.tech_guidance import with_guidance_line
 from sova.config.loader import load_config
 from sova.llm.client import invoke_command
 from sova.utils.logging import get_logger
 
 log = get_logger(component="mcp.tools")
+
+# The commands that change code, so their prompt names the project's technology guidance file.
+_GUIDED_COMMANDS = ("/develop", "/address-pr")
 
 
 def _validate_project_dir(project_dir: str, allowed_root: Path | None) -> Path:
@@ -187,6 +192,9 @@ async def _run_command(command: str, args: str, project_dir: str, *, allowed_roo
     except Exception as e:  # noqa: BLE001 (config boundary, any failure is logged and re-raised opaque to the client)
         log.warning("mcp.config_load_failed", project_dir=str(resolved), error=str(e), exc_info=True)
         raise RuntimeError(f"Failed to load SOVA config from {resolved}: {e}") from e
+
+    if command in _GUIDED_COMMANDS:
+        args = await asyncio.to_thread(with_guidance_line, args, resolved, resolved, config)
 
     log.info("mcp.run_command", command=command, args=args, project_dir=str(resolved))
 

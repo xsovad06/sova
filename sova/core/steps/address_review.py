@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -14,6 +15,7 @@ from typing import TYPE_CHECKING, TypeGuard
 
 from sqlalchemy.exc import SQLAlchemyError
 
+from sova.commands.tech_guidance import guidance_line
 from sova.core.agent_dispatch import dispatch_prompt
 from sova.core.context import ExecutionContext
 from sova.core.ownership import operator_started
@@ -1476,6 +1478,8 @@ class AddressReviewStep(BaseStep):
             security=ctx.config.security,
             decisions_nonce=nonce,
         )
+        if line := await asyncio.to_thread(guidance_line, ctx.project_dir, ctx.working_dir, ctx.config):
+            prompt = f"{line}\n\n{prompt}"
         result = await dispatch_prompt(
             self,
             prompt,

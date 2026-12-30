@@ -24,6 +24,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from sova.commands.recipes import RecipeUnavailable
 from sova.commands.staleness import StaleCopy, StaleReason
+from sova.commands.tech_guidance import with_guidance_line
 from sova.config.loader import load_config
 from sova.config.models import RUNTIME_MODEL_PIN_ROLES, ProjectConfig
 from sova.core.output import OutputWriter
@@ -1593,6 +1594,9 @@ async def start_command(
             unused = " The older copy in this project was not run." if stale is not None else ""
             return {"code": "stale_command", "error": f"Could not load the current /{command} recipe. {exc}{unused}"}
         prompt = command_prompt.text
+        if command == "address-pr":
+            cfg = await asyncio.to_thread(load_config, project_dir)
+            prompt = await asyncio.to_thread(with_guidance_line, prompt, project_dir, cwd, cfg)
         notice = ""
         if stale is not None:
             notice = _current_recipe_notice(command, stale, stale_where)

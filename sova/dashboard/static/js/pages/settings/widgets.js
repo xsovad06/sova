@@ -67,16 +67,19 @@ async function loadInstallationStatus(el) {
   try {
     const data = await fetchAPI(apiUrl('/settings/installation/status'));
     if (run !== installationRun) return;
+    const guidanceNote = data.guidance_warning
+      ? '<p class="sova-settings-note sova-settings-note-warn">' + escapeHtml(data.guidance_warning) + '</p>' : '';
     if (data.has_updates) {
       el.innerHTML = '<div class="sova-settings-sync sova-settings-sync-warn" data-state="warn">' +
         escapeHtml(data.total_updates) + ' update' + (data.total_updates !== 1 ? 's' : '') + ' available</div>' +
         '<p class="sova-settings-note">Commands or guidelines in this project differ from the installed SOVA version.</p>' +
+        guidanceNote +
         '<div class="sova-settings-actions"><button type="button" class="sova-btn sova-btn-primary" data-act="install-review">Review changes</button>' +
         '<button type="button" class="sova-btn sova-btn-success" data-act="install-sync">Sync all</button>' +
         '<span class="sova-settings-status-muted" data-part="sync-status"></span></div>';
     } else {
       el.innerHTML = '<div class="sova-settings-sync sova-settings-sync-ok" data-state="ok">Commands in sync</div>' +
-        '<p class="sova-settings-note">Commands and guidelines match the installed SOVA version.</p>' +
+        '<p class="sova-settings-note">Commands and guidelines match the installed SOVA version.</p>' + guidanceNote +
         '<div class="sova-settings-actions"><button type="button" class="sova-btn sova-btn-primary" data-act="install-recheck">Check again</button></div>';
     }
   } catch (e) {
@@ -119,6 +122,7 @@ async function syncInstallation(btn) {
     el.innerHTML = '<div class="sova-settings-sync sova-settings-sync-ok" data-state="ok">Sync complete</div>' +
       '<p class="sova-settings-note">' + escapeHtml(parts.length ? parts.join(', ') : 'Already up to date') + '</p>' +
       (wt.summary ? '<p class="sova-settings-note' + (wtWarn ? ' sova-settings-note-warn' : '') + '">' + escapeHtml(wt.summary) + '</p>' : '') +
+      (data.guidance_warning ? '<p class="sova-settings-note sova-settings-note-warn">' + escapeHtml(data.guidance_warning) + '</p>' : '') +
       conflicts.map((f) => `<p class="sova-settings-note sova-settings-note-warn">${escapeHtml(f)}: changed in this project, skipped</p>`).join('') +
       '<div class="sova-settings-actions">' + (wtRetry ? '<button type="button" class="sova-btn sova-btn-success" data-act="install-sync">Sync all</button>' : '') +
       '<button type="button" class="sova-btn sova-btn-primary" data-act="install-recheck">Check again</button>' +

@@ -19,6 +19,7 @@ from sova.adapters.base import Milestone
 from sova.adapters.starter_milestones import create_starter_milestones
 from sova.commands.distribution import UpdateResult
 from sova.commands.manifest import ManifestEntry, create_manifest, file_hash, read_manifest, write_manifest
+from sova.commands.tech_guidance import get_tech_guidelines_dir
 from sova.dashboard.app import create_app
 from sova.dashboard.routers.setup import _is_safe_sync_filename
 from sova.dashboard.services.setup_service import TomlConfig, _read_existing_toml, _validate_jira_base_url
@@ -91,6 +92,26 @@ class TestSetupAPI:
         assert resp.status_code == 404
         data = resp.json()
         assert "Directory not found" in data["detail"]
+
+    async def test_install_adds_the_technology_guidance(
+        self, client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(reg_mod, "_REGISTRY_FILE", tmp_path / "reg" / "projects.json")
+        monkeypatch.setattr(reg_mod, "_REGISTRY_DIR", tmp_path / "reg")
+        monkeypatch.setattr("sova.db.session.init_db", AsyncMock())
+        monkeypatch.setattr("sova.cli.commands.project.get_session", AsyncMock(side_effect=RuntimeError("no database")))
+        project = tmp_path / "proj"
+        project.mkdir()
+        (project / "Pipfile").write_text('fastapi = "*"\n', encoding="utf-8")
+        (project / "sova.toml").write_text('github_repo = "owner/myapp"\ngithub_user = "owner"\n', encoding="utf-8")
+
+        resp = await client.post("/api/setup/install", json={"project_path": str(project)})
+
+        assert resp.status_code == 200
+        assert [path.name for path in (project / ".claude" / "guidance").glob("*.md")] == ["fastapi.md"]
+        manifest = read_manifest(project / ".claude" / "guidance")
+        assert manifest is not None
+        assert manifest.commands["fastapi.md"].managed
 
     async def test_configure_invalidates_config_cache_only_after_a_write(
         self, client: AsyncClient, tmp_path, monkeypatch
@@ -625,6 +646,62 @@ class TestInstallationAPI:
         assert isinstance(data["commands"]["new"], list)
         assert isinstance(data["commands"]["removed"], list)
         assert isinstance(data["guidelines"]["changed"], list)
+
+    async def test_technology_guidance_is_synced_and_reviewed_as_a_guideline(
+        self, install_client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        project = tmp_path / "myproject"
+        (project / "Pipfile").write_text('fastapi = "*"\n', encoding="utf-8")
+        installed = project / ".claude" / "guidance" / "fastapi.md"
+        refresh = AsyncMock(return_value=WorktreeRefresh())
+        monkeypatch.setattr("sova.git.artifact_refresh.refresh_worktree_artifacts", refresh)
+
+        async def rows() -> list[tuple[str, str]]:
+            files = (await install_client.get("/api/settings/installation/diff")).json()["files"]
+            return [(f["category"], f["status"]) for f in files if f["filename"] == "fastapi.md"]
+
+        async def pending() -> list[str]:
+            return (await install_client.get("/api/settings/installation/status")).json()["guidelines"]["new"]
+
+        assert "fastapi.md" in await pending()
+        assert await rows() == [("guideline", "new")]
+
+        # The review dialog sends the ticked names; an idle worktree gets the new file as well.
+        resp = await install_client.post("/api/setup/commands/sync", json={"guideline_filenames": ["fastapi.md"]})
+        assert resp.json()["guidelines"]["updated"] == 1
+        assert installed.is_file()
+        assert "fastapi.md" not in await pending()
+        assert await rows() == []
+        refresh.assert_awaited_once()
+
+        installed.write_text("Edited here.\n", encoding="utf-8")
+        assert await rows() == [("guideline", "local_modified")]
+
+        # A selective sync after a type change still leaves one file.
+        installed.write_bytes((get_tech_guidelines_dir() / "fastapi.md").read_bytes())
+        (project / "backend").mkdir()
+        (project / "backend" / "manage.py").write_text("", encoding="utf-8")
+        (project / "Pipfile").write_text('django = "*"\n', encoding="utf-8")
+        await install_client.post("/api/setup/commands/sync", json={"guideline_filenames": ["django.md"]})
+        assert [path.name for path in installed.parent.glob("*.md")] == ["django.md"]
+
+        with patch("sova.commands.tech_guidance.detect_persona", side_effect=PermissionError("no access")):
+            status = (await install_client.get("/api/settings/installation/status")).json()
+            full = (await install_client.post("/api/setup/commands/sync")).json()
+        assert "could not be determined" in status["guidance_warning"]
+        assert "could not be determined" in full["guidance_warning"]
+        assert [path.name for path in installed.parent.glob("*.md")] == ["django.md"]
+
+    async def test_a_project_without_managed_guidelines_gets_no_technology_guidance(
+        self, client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (tmp_path / "Pipfile").write_text('fastapi = "*"\n', encoding="utf-8")
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
+
+        await client.post("/api/setup/commands/sync")
+
+        assert (tmp_path / ".claude" / "commands").is_dir()
+        assert not (tmp_path / ".claude" / "guidance").exists()
 
     async def test_selective_sync_drops_retired_file_less_entries(
         self, install_client: AsyncClient, tmp_path: Path

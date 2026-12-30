@@ -219,6 +219,16 @@ REGISTRY: list[SettingMeta] = [
     ),
     SettingMeta("persona_map", "Persona map", "Path to a custom persona mapping file", "project"),
     SettingMeta(
+        "project_type",
+        "Technology guidance",
+        "Which technology guidance file agents are told to read before they change code. auto uses the detected "
+        "stack, none turns it off, and a named type overrides detection. The file itself is installed or replaced "
+        "by Sync all on this page or by sova install --update",
+        "project",
+        "select",
+        options=("auto", "none", "django", "fastapi"),
+    ),
+    SettingMeta(
         "max_parallel_agents",
         "Max parallel agents",
         "Maximum number of agents that can run concurrently",

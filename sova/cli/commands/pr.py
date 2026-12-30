@@ -34,6 +34,7 @@ def address_pr(
 
 
 async def _address_pr(*, pr: int, project_dir: Path | None) -> None:
+    from sova.commands.tech_guidance import with_guidance_line
     from sova.llm.client import invoke_command
 
     resolved_dir = resolve_cli_project(project_dir)
@@ -54,7 +55,7 @@ async def _address_pr(*, pr: int, project_dir: Path | None) -> None:
     # client-level fallback only.
     result = await invoke_command(
         "/address-pr",
-        str(pr),
+        with_guidance_line(str(pr), resolved_dir, resolved_dir, config),
         cwd=resolved_dir,
         model=config.agent.model,
         max_budget_usd=config.agent.max_budget,
