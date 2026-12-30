@@ -112,37 +112,31 @@ class TestComputeWorkItemState:
 
     # Priority 2: PR state (SOVA-adjusted)
 
-    def test_sova_block_verdict_with_pr(self) -> None:
-        """A blocking SOVA verdict overrides PR state to PR_SOVA_CHANGES."""
+    @pytest.mark.parametrize("verdict", ["block", "revise"])
+    def test_blocking_sova_verdict_with_pr(self, verdict: str) -> None:
+        """A block or revise SOVA verdict overrides PR state to PR_SOVA_CHANGES."""
         assert (
             _state(
                 pr_data={"computed_state": "approved_ci_green", "state": "OPEN"},
-                sova_verdict={"verdict": "block", "has_sova_review": True, "reviewed_at": "2026-07-24T10:00:00Z"},
+                sova_verdict={"verdict": verdict, "has_sova_review": True, "reviewed_at": "2026-07-24T10:00:00Z"},
             )
             == WorkItemState.PR_SOVA_CHANGES
         )
 
-    def test_sova_revise_verdict_with_pr(self) -> None:
-        """A revise SOVA verdict overrides PR state to PR_SOVA_CHANGES."""
-        assert (
-            _state(
-                pr_data={"computed_state": "approved_ci_green", "state": "OPEN"},
-                sova_verdict={"verdict": "revise", "has_sova_review": True, "reviewed_at": "2026-07-24T10:00:00Z"},
-            )
-            == WorkItemState.PR_SOVA_CHANGES
-        )
-
-    def test_stale_sova_verdict_falls_to_sova_pending(self) -> None:
+    @pytest.mark.parametrize(
+        ("verdict", "review_head_sha", "head_sha"),
+        [
+            pytest.param("block", "abc123", "def456", id="block"),
+            pytest.param("revise", "old_sha", "new_sha_after_push", id="revise"),
+        ],
+    )
+    def test_stale_sova_verdict_falls_to_sova_pending(self, verdict: str, review_head_sha: str, head_sha: str) -> None:
         """A verdict anchored to an older commit than the current head is treated as no current
         review (resolve_next_action() rule 8/10), not as a pass-through of the raw PR state."""
         assert (
             _state(
-                pr_data={
-                    "computed_state": "approved_ci_green",
-                    "state": "OPEN",
-                    "head_sha": "def456",
-                },
-                sova_verdict={"verdict": "block", "has_sova_review": True, "review_head_sha": "abc123"},
+                pr_data={"computed_state": "approved_ci_green", "state": "OPEN", "head_sha": head_sha},
+                sova_verdict={"verdict": verdict, "has_sova_review": True, "review_head_sha": review_head_sha},
             )
             == WorkItemState.PR_SOVA_PENDING
         )
@@ -161,20 +155,6 @@ class TestComputeWorkItemState:
                 sova_verdict={"verdict": "revise", "has_sova_review": True, "review_head_sha": "abc123"},
             )
             == WorkItemState.PR_SOVA_CHANGES
-        )
-
-    def test_anchored_verdict_stale_once_pr_head_advances(self) -> None:
-        """A verdict anchored to an old SHA is reported stale once new commits are pushed."""
-        assert (
-            _state(
-                pr_data={
-                    "computed_state": "approved_ci_green",
-                    "state": "OPEN",
-                    "head_sha": "new_sha_after_push",
-                },
-                sova_verdict={"verdict": "revise", "has_sova_review": True, "review_head_sha": "old_sha"},
-            )
-            == WorkItemState.PR_SOVA_PENDING
         )
 
     def test_anchored_approve_verdict_stale_once_pr_head_advances(self) -> None:
@@ -293,23 +273,20 @@ class TestComputeWorkItemState:
             == WorkItemState.PR_EXTERNAL_CHANGES
         )
 
-    def test_pr_sova_changes_from_revise_verdict(self) -> None:
-        """SOVA revise verdict on an approved PR → PR_SOVA_CHANGES (agent path)."""
-        verdict = {"has_sova_review": True, "verdict": "revise", "finding_count": 2, "reviewed_at": None}
+    @pytest.mark.parametrize(
+        ("computed_state", "finding_count"),
+        [
+            pytest.param("approved", 2, id="approved-pr"),
+            # Rule 7 precedes rule 11.
+            pytest.param("changes_requested", 1, id="over-standing-external-changes"),
+        ],
+    )
+    def test_pr_sova_changes_from_revise_verdict(self, computed_state: str, finding_count: int) -> None:
+        """A SOVA revise verdict wins over the PR's own state → PR_SOVA_CHANGES (agent path)."""
+        verdict = {"has_sova_review": True, "verdict": "revise", "finding_count": finding_count, "reviewed_at": None}
         assert (
             _state(
-                pr_data={"computed_state": "approved", "state": "OPEN"},
-                sova_verdict=verdict,
-            )
-            == WorkItemState.PR_SOVA_CHANGES
-        )
-
-    def test_pr_sova_changes_overrides_external_changes(self) -> None:
-        """SOVA revise verdict wins over a standing external changes_requested (rule 7 precedes rule 11)."""
-        verdict = {"has_sova_review": True, "verdict": "revise", "finding_count": 1, "reviewed_at": None}
-        assert (
-            _state(
-                pr_data={"computed_state": "changes_requested", "state": "OPEN"},
+                pr_data={"computed_state": computed_state, "state": "OPEN"},
                 sova_verdict=verdict,
             )
             == WorkItemState.PR_SOVA_CHANGES
@@ -339,22 +316,21 @@ class TestComputeWorkItemState:
             == WorkItemState.PR_SOVA_PENDING
         )
 
-    def test_pr_awaiting_review_without_verdict_yields_sova_pending(self) -> None:
+    @pytest.mark.parametrize(
+        "computed_state",
+        [
+            "awaiting_review",
+            # PR_REVIEW_ADDRESSED is driven solely by sova_verdict_addressed (#988, rule 9), not by GitHub's state.
+            "review_addressed",
+            # PR_READY_TO_MERGE supersedes PR_APPROVED as the sole integrate-bound state (rule 12).
+            "approved",
+        ],
+    )
+    def test_pr_without_verdict_yields_sova_pending(self, computed_state: str) -> None:
         """No SOVA verdict supplied at all defaults to PR_SOVA_PENDING (rule 10)."""
         assert (
             _state(
-                pr_data={"computed_state": "awaiting_review", "state": "OPEN"},
-            )
-            == WorkItemState.PR_SOVA_PENDING
-        )
-
-    def test_pr_review_addressed_needs_completed_address_cycle(self) -> None:
-        """PR_REVIEW_ADDRESSED is now driven solely by sova_verdict_addressed (#988, rule 9), not
-        GitHub's computed_state: a plain 'review_addressed' with no SOVA verdict at all falls to
-        PR_SOVA_PENDING like any other unreviewed PR."""
-        assert (
-            _state(
-                pr_data={"computed_state": "review_addressed", "state": "OPEN"},
+                pr_data={"computed_state": computed_state, "state": "OPEN"},
             )
             == WorkItemState.PR_SOVA_PENDING
         )
@@ -368,16 +344,6 @@ class TestComputeWorkItemState:
                 sova_verdict={"has_sova_review": True, "verdict": "addressed", "review_head_sha": None},
             )
             == WorkItemState.PR_REVIEW_ADDRESSED
-        )
-
-    def test_pr_approved_without_ci_confirmation_yields_sova_pending(self) -> None:
-        """PR_APPROVED is superseded by PR_READY_TO_MERGE as the sole integrate-bound state
-        (rule 12): a PR with no verdict data falls to PR_SOVA_PENDING."""
-        assert (
-            _state(
-                pr_data={"computed_state": "approved", "state": "OPEN"},
-            )
-            == WorkItemState.PR_SOVA_PENDING
         )
 
     def test_pr_draft(self) -> None:
@@ -501,16 +467,6 @@ class TestComputeWorkItemState:
                 sova_verdict=verdict,
             )
             == WorkItemState.PR_READY_TO_MERGE
-        )
-
-    def test_pr_approved_with_sova_revise_yields_sova_changes(self) -> None:
-        verdict = {"has_sova_review": True, "verdict": "revise", "finding_count": 2, "reviewed_at": None}
-        assert (
-            _state(
-                pr_data={"computed_state": "approved", "state": "OPEN"},
-                sova_verdict=verdict,
-            )
-            == WorkItemState.PR_SOVA_CHANGES
         )
 
     # Edge cases
@@ -736,21 +692,23 @@ class TestIndexHelpers:
 
 
 class TestSortItems:
-    def test_running_first(self) -> None:
+    @pytest.mark.parametrize(
+        ("state", "normal_state", "normal_priority"),
+        [
+            pytest.param("agent_running", "triaged", 2, id="running"),
+            pytest.param("spec_review", "researched", 0, id="spec-review"),
+            pytest.param("pr_sova_pending", "triaged", 2, id="sova-pending"),
+            pytest.param("pr_sova_changes", "triaged", 2, id="sova-changes"),
+            pytest.param("pr_external_changes", "triaged", 2, id="external-changes"),
+        ],
+    )
+    def test_sorts_before_normal(self, state: str, normal_state: str, normal_priority: int) -> None:
         items = [
-            {"state": "triaged", "priority": 2},
-            {"state": "agent_running", "priority": 99},
+            {"state": normal_state, "priority": normal_priority},
+            {"state": state, "priority": 99},
         ]
         sort_items(items)
-        assert items[0]["state"] == "agent_running"
-
-    def test_spec_review_before_normal(self) -> None:
-        items = [
-            {"state": "researched", "priority": 0},
-            {"state": "spec_review", "priority": 99},
-        ]
-        sort_items(items)
-        assert items[0]["state"] == "spec_review"
+        assert items[0]["state"] == state
 
     def test_ready_to_merge_before_triaged(self) -> None:
         items = [
@@ -759,30 +717,6 @@ class TestSortItems:
         ]
         sort_items(items)
         assert items[0]["state"] == "pr_ready_to_merge"
-
-    def test_sova_pending_sorts_before_normal(self) -> None:
-        items = [
-            {"state": "triaged", "priority": 2},
-            {"state": "pr_sova_pending", "priority": 99},
-        ]
-        sort_items(items)
-        assert items[0]["state"] == "pr_sova_pending"
-
-    def test_sova_changes_sorts_before_normal(self) -> None:
-        items = [
-            {"state": "triaged", "priority": 2},
-            {"state": "pr_sova_changes", "priority": 99},
-        ]
-        sort_items(items)
-        assert items[0]["state"] == "pr_sova_changes"
-
-    def test_external_changes_sorts_before_normal(self) -> None:
-        items = [
-            {"state": "triaged", "priority": 2},
-            {"state": "pr_external_changes", "priority": 99},
-        ]
-        sort_items(items)
-        assert items[0]["state"] == "pr_external_changes"
 
 
 def _facts(**overrides: object) -> PRFacts:
@@ -2687,8 +2621,15 @@ class TestParseReviewHistory:
         result = parse_review_history(reviews)
         assert result["address_cycles"] == 3
 
-    def test_trusted_login_rejects_forged_verdict_marker(self) -> None:
-        """A marker authored by someone other than the trusted login must not be trusted."""
+    @pytest.mark.parametrize(
+        ("author", "trusted"),
+        [
+            pytest.param("some-random-user", False, id="forged-by-another-login"),
+            pytest.param("SOVA-Bot", True, id="same-login-in-another-case"),
+        ],
+    )
+    def test_only_the_trusted_login_gives_a_verdict_marker(self, author: str, trusted: bool) -> None:
+        """A marker counts only when the trusted login wrote it, however that login is capitalised."""
         from sova.work.verdict import parse_review_history
 
         reviews = [
@@ -2696,11 +2637,11 @@ class TestParseReviewHistory:
                 "state": "APPROVED",
                 "body": "<!-- sova-review: approve sha=abc1234 -->",
                 "submitted_at": "2026-01-01T00:00:00Z",
-                "author": "some-random-user",
+                "author": author,
             },
         ]
         result = parse_review_history(reviews, trusted_login="sova-bot")
-        assert result["has_sova_review"] is False
+        assert result["has_sova_review"] is trusted
 
     def test_trusted_login_rejects_forged_addressed_marker(self) -> None:
         """A forged sova-addressed marker must not inflate the address-cycle count."""
@@ -2716,20 +2657,6 @@ class TestParseReviewHistory:
         ]
         result = parse_review_history(reviews, trusted_login="sova-bot")
         assert result["address_cycles"] == 0
-
-    def test_trusted_login_is_case_insensitive(self) -> None:
-        from sova.work.verdict import parse_review_history
-
-        reviews = [
-            {
-                "state": "APPROVED",
-                "body": "<!-- sova-review: approve sha=abc1234 -->",
-                "submitted_at": "2026-01-01T00:00:00Z",
-                "author": "SOVA-Bot",
-            },
-        ]
-        result = parse_review_history(reviews, trusted_login="sova-bot")
-        assert result["has_sova_review"] is True
 
     def test_empty_trusted_login_disables_the_filter(self) -> None:
         """Back-compat: callers that have no configured identity still get markers through."""
@@ -3085,7 +3012,8 @@ class TestResolveSovaVerdict:
         await resolve_sova_verdict("42", pr_number=60, adapter=adapter)
         assert calls == 2
 
-    def test_invalidate_verdict_is_a_noop_without_a_cache_entry(self) -> None:
+    @pytest.mark.parametrize("pr_number", [9999, None], ids=["no-cache-entry", "no-pr-number"])
+    def test_invalidate_verdict_is_a_noop(self, pr_number: int | None) -> None:
         from sova.work.verdict import (
             _cache_get,
             _cache_put,
@@ -3096,23 +3024,7 @@ class TestResolveSovaVerdict:
         clear_verdict_cache()
         _cache_put(None, 60, {"has_sova_review": True, "verdict": "approve"})
 
-        invalidate_verdict(None, 9999)
-
-        assert _cache_get(None, 60) == {"has_sova_review": True, "verdict": "approve"}
-        clear_verdict_cache()
-
-    def test_invalidate_verdict_is_a_noop_when_pr_number_is_none(self) -> None:
-        from sova.work.verdict import (
-            _cache_get,
-            _cache_put,
-            clear_verdict_cache,
-            invalidate_verdict,
-        )
-
-        clear_verdict_cache()
-        _cache_put(None, 60, {"has_sova_review": True, "verdict": "approve"})
-
-        invalidate_verdict(None, None)
+        invalidate_verdict(None, pr_number)
 
         assert _cache_get(None, 60) == {"has_sova_review": True, "verdict": "approve"}
         clear_verdict_cache()

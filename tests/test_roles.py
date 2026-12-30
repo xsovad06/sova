@@ -20,6 +20,7 @@ from sova.core.workflow import WorkflowEngine
 from sova.db.models import TaskRun
 from sova.db.session import get_session
 from sova.roles.base import RoleResult, TaskAssessment
+from sova.utils.shell import ShellResult
 
 # Every test in this module runs against the shared per-worker in-memory DB
 # (see ``tests/conftest.py:reset_db_rows``).
@@ -562,7 +563,10 @@ class TestTriageRoleLdapAssigneeSuggestion:
         mock_client.check_connectivity.assert_not_called()
         adapter.assign_to_user.assert_not_called()
 
-    async def test_vpn_unavailable_skips_assignment(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        "connected", [pytest.param(False, id="vpn-unavailable"), pytest.param(True, id="no-match")]
+    )
+    async def test_no_directory_result_skips_assignment(self, tmp_path: Path, connected: bool) -> None:
         from sova.roles.triage import TriageRole
 
         adapter = _mock_adapter(TaskState.BACKLOG)
@@ -572,32 +576,14 @@ class TestTriageRoleLdapAssigneeSuggestion:
         role = TriageRole()
 
         mock_client = AsyncMock()
-        mock_client.check_connectivity.return_value = False
-
-        with patch("sova.adapters.ldap_client.create_ldap_client", return_value=mock_client):
-            result = await role.execute(ctx)
-
-        assert result.success
-        mock_client.search_people.assert_not_called()
-        adapter.assign_to_user.assert_not_called()
-
-    async def test_no_match_skips_assignment(self, tmp_path: Path) -> None:
-        from sova.roles.triage import TriageRole
-
-        adapter = _mock_adapter(TaskState.BACKLOG)
-        adapter.get_task.return_value = self._ready_task()
-        config = ProjectConfig(ldap=LdapConfig(enabled=True))
-        ctx = _make_ctx(tmp_path, role="triage", state=TaskState.BACKLOG, adapter=adapter, config=config)
-        role = TriageRole()
-
-        mock_client = AsyncMock()
-        mock_client.check_connectivity.return_value = True
+        mock_client.check_connectivity.return_value = connected
         mock_client.search_people.return_value = []
 
         with patch("sova.adapters.ldap_client.create_ldap_client", return_value=mock_client):
             result = await role.execute(ctx)
 
         assert result.success
+        assert mock_client.search_people.called is connected
         adapter.assign_to_user.assert_not_called()
 
     async def test_ldap_unavailable_falls_back_gracefully(self, tmp_path: Path) -> None:
@@ -767,11 +753,18 @@ class TestResearcherRole:
 
 
 class TestFetchTaskStep:
-    async def test_execute_populates_context(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        "ctx_kwargs",
+        [
+            pytest.param({}, id="no-state-restriction"),
+            pytest.param({"allowed_input_states": frozenset({TaskState.TRIAGED})}, id="state-allowed"),
+        ],
+    )
+    async def test_execute_populates_context(self, tmp_path: Path, ctx_kwargs: dict[str, object]) -> None:
         from sova.core.steps.fetch_task import FetchTaskStep
 
         adapter = _mock_adapter(TaskState.TRIAGED)
-        ctx = _make_ctx(tmp_path, role="researcher", state=TaskState.TRIAGED, adapter=adapter)
+        ctx = _make_ctx(tmp_path, role="researcher", state=TaskState.TRIAGED, adapter=adapter, **ctx_kwargs)
         step = FetchTaskStep()
 
         result = await step.execute(ctx)
@@ -813,19 +806,6 @@ class TestFetchTaskStep:
         assert not result.success
         assert "Precondition failed" in result.error
         assert "BACKLOG" in result.error or "backlog" in result.error
-
-    async def test_accepts_correct_state_when_allowed_states_set(self, tmp_path: Path) -> None:
-        from sova.core.steps.fetch_task import FetchTaskStep
-
-        adapter = _mock_adapter(TaskState.TRIAGED)
-        ctx = _make_ctx(tmp_path, role="researcher", state=TaskState.TRIAGED, adapter=adapter)
-        ctx.allowed_input_states = frozenset({TaskState.TRIAGED})
-        step = FetchTaskStep()
-
-        result = await step.execute(ctx)
-
-        assert result.success
-        assert ctx.task is not None
 
     async def test_force_bypasses_state_check_in_step(self, tmp_path: Path) -> None:
         from sova.core.steps.fetch_task import FetchTaskStep
@@ -1600,53 +1580,43 @@ class TestResearchStep:
             r"^### (.+)$", template, re.MULTILINE
         )
 
-    async def test_validate_output_passes_with_research_section(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        ("body", "comments"),
+        [
+            pytest.param("Some text\n\n## Research\n\nFindings here", [], id="in-body"),
+            pytest.param("No research here", ["Some comment", "## Research\n\nFindings here"], id="in-comments"),
+        ],
+    )
+    async def test_validate_output_passes_with_research(self, tmp_path: Path, body: str, comments: list[str]) -> None:
         from sova.core.steps.research import ResearchStep
 
         adapter = _mock_adapter(TaskState.TRIAGED)
-        adapter.get_task.return_value = Task(
-            id="42", title="Test", body="Some text\n\n## Research\n\nFindings here", state=TaskState.TRIAGED
-        )
+        adapter.get_task.return_value = Task(id="42", title="Test", body=body, state=TaskState.TRIAGED)
+        adapter.get_comments.return_value = comments
         ctx = _make_ctx(tmp_path, role="researcher", state=TaskState.TRIAGED, adapter=adapter)
         step = ResearchStep()
 
         gate = await step.validate_output(ctx)
         assert gate.passed
 
-    async def test_validate_output_passes_with_research_in_comments(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        "get_comments",
+        [
+            pytest.param({"return_value": ["Some unrelated comment"]}, id="not-in-comments"),
+            # The comments lookup is best-effort: an adapter/transport failure must
+            # fall through to the "not found" verdict rather than propagate, since
+            # the body already proved the section is absent.
+            pytest.param({"side_effect": RuntimeError("tracker unreachable")}, id="comments-fetch-raises"),
+        ],
+    )
+    async def test_validate_output_fails_without_research_anywhere(
+        self, tmp_path: Path, get_comments: dict[str, object]
+    ) -> None:
         from sova.core.steps.research import ResearchStep
 
         adapter = _mock_adapter(TaskState.TRIAGED)
         adapter.get_task.return_value = Task(id="42", title="Test", body="No research here", state=TaskState.TRIAGED)
-        adapter.get_comments.return_value = ["Some comment", "## Research\n\nFindings here"]
-        ctx = _make_ctx(tmp_path, role="researcher", state=TaskState.TRIAGED, adapter=adapter)
-        step = ResearchStep()
-
-        gate = await step.validate_output(ctx)
-        assert gate.passed
-
-    async def test_validate_output_fails_without_research_anywhere(self, tmp_path: Path) -> None:
-        from sova.core.steps.research import ResearchStep
-
-        adapter = _mock_adapter(TaskState.TRIAGED)
-        adapter.get_task.return_value = Task(id="42", title="Test", body="No research here", state=TaskState.TRIAGED)
-        adapter.get_comments.return_value = ["Some unrelated comment"]
-        ctx = _make_ctx(tmp_path, role="researcher", state=TaskState.TRIAGED, adapter=adapter)
-        step = ResearchStep()
-
-        gate = await step.validate_output(ctx)
-        assert not gate.passed
-        assert "comments" in gate.reason
-
-    async def test_validate_output_fails_closed_when_comments_fetch_raises(self, tmp_path: Path) -> None:
-        # The comments lookup is best-effort: an adapter/transport failure must
-        # fall through to the "not found" verdict rather than propagate, since
-        # the body already proved the section is absent.
-        from sova.core.steps.research import ResearchStep
-
-        adapter = _mock_adapter(TaskState.TRIAGED)
-        adapter.get_task.return_value = Task(id="42", title="Test", body="No research here", state=TaskState.TRIAGED)
-        adapter.get_comments.side_effect = RuntimeError("tracker unreachable")
+        adapter.get_comments = AsyncMock(**get_comments)
         ctx = _make_ctx(tmp_path, role="researcher", state=TaskState.TRIAGED, adapter=adapter)
         step = ResearchStep()
 
@@ -1772,7 +1742,10 @@ class TestDeveloperRole:
         assert result.success
 
     async def test_execute_transitions_to_in_progress(self, tmp_path: Path) -> None:
-        """Developer must move issue to IN_PROGRESS on the tracker before running steps."""
+        """Developer must move issue to IN_PROGRESS on the tracker before running steps.
+
+        Without pr_number, those steps are the full development pipeline.
+        """
         from unittest.mock import patch
 
         from sova.core.workflow import WorkflowResult
@@ -1914,24 +1887,6 @@ class TestDeveloperRole:
 
         assert result.success
         assert ctx.worktree_dir == worktree_path
-
-    async def test_execute_routes_to_development_without_pr_number(self, tmp_path: Path) -> None:
-        """Without pr_number, developer should run the full development pipeline."""
-        from unittest.mock import patch
-
-        from sova.core.workflow import WorkflowResult
-        from sova.roles.developer import DeveloperRole
-
-        adapter = _mock_adapter(TaskState.RESEARCHED)
-        ctx = _make_ctx(tmp_path, role="developer", state=TaskState.RESEARCHED, adapter=adapter)
-        role = DeveloperRole()
-
-        mock_result = WorkflowResult(success=True, final_status=TaskStatus.DONE, task_run_id=1)
-        with patch.object(WorkflowEngine, "run", new=AsyncMock(return_value=mock_result)):
-            result = await role.execute(ctx)
-
-        assert result.success
-        adapter.transition_state.assert_called_once_with("42", TaskState.IN_PROGRESS)
 
     async def test_invalid_pipeline_config_fails_cleanly(self, tmp_path: Path) -> None:
         """An unknown step name in [pipelines] fails the run instead of crashing the agent."""
@@ -2411,8 +2366,18 @@ class TestReviewerRole:
         assert not result.success
         assert "no linked pr" in result.error.lower()
 
-    async def test_execute_branch_discovery_failure_non_fatal(self, tmp_path: Path) -> None:
-        """Branch discovery failure should not prevent the review from proceeding."""
+    @pytest.mark.parametrize(
+        ("failing", "error", "task_run_id"),
+        [
+            pytest.param("get_pr_branch_and_head_sha", RuntimeError("gh failed"), None, id="branch-discovery"),
+            pytest.param("write_handoff", SQLAlchemyError("DB write failed"), 1, id="handoff-db"),
+            pytest.param("write_handoff_file", OSError("disk full"), None, id="handoff-file"),
+        ],
+    )
+    async def test_execute_side_step_failure_non_fatal(
+        self, tmp_path: Path, failing: str, error: Exception, task_run_id: int | None
+    ) -> None:
+        """A failed branch discovery or handoff write should not prevent the review from succeeding."""
         import json
         from decimal import Decimal
         from unittest.mock import patch
@@ -2423,75 +2388,7 @@ class TestReviewerRole:
         adapter = _mock_adapter(TaskState.IN_REVIEW)
         ctx = _make_ctx(tmp_path, role="reviewer", state=TaskState.IN_REVIEW, adapter=adapter, pr_number=99)
         ctx.branch_name = ""
-        role = ReviewerRole()
-        llm_resp = json.dumps({"findings": [], "summary": "OK"})
-        llm_result = LLMResult(text=llm_resp, model="sonnet", cost_usd=Decimal("0"))
-
-        with (
-            patch(
-                "sova.roles.reviewer.get_pr_branch_and_head_sha",
-                new_callable=AsyncMock,
-                side_effect=RuntimeError("gh failed"),
-            ),
-            patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
-            patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["a.py"]),
-            patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result),
-            patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
-            patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock),
-        ):
-            result = await role.execute(ctx)
-
-        assert result.success
-
-    async def test_execute_handoff_db_failure_non_fatal(self, tmp_path: Path) -> None:
-        """DB handoff write failure should not prevent reviewer from returning success."""
-        import json
-        from decimal import Decimal
-        from unittest.mock import patch
-
-        from sova.llm.models import LLMResult
-        from sova.roles.reviewer import ReviewerRole
-
-        adapter = _mock_adapter(TaskState.IN_REVIEW)
-        ctx = _make_ctx(tmp_path, role="reviewer", state=TaskState.IN_REVIEW, adapter=adapter, pr_number=99)
-        ctx.task_run_id = 1
-        role = ReviewerRole()
-        llm_resp = json.dumps({"findings": [], "summary": "OK"})
-        llm_result = LLMResult(text=llm_resp, model="sonnet", cost_usd=Decimal("0"))
-
-        with (
-            patch(
-                "sova.roles.reviewer.get_pr_branch_and_head_sha",
-                new_callable=AsyncMock,
-                return_value=("feat/x", "abc123"),
-            ),
-            patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
-            patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["a.py"]),
-            patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result),
-            patch(
-                "sova.roles.reviewer.write_handoff",
-                new_callable=AsyncMock,
-                side_effect=SQLAlchemyError("DB write failed"),
-            ),
-            patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock),
-        ):
-            result = await role.execute(ctx)
-
-        assert result.success
-
-    async def test_execute_handoff_file_failure_non_fatal(self, tmp_path: Path) -> None:
-        """File handoff write failure should not prevent reviewer from returning success."""
-        import json
-        from decimal import Decimal
-        from unittest.mock import patch
-
-        from sova.llm.models import LLMResult
-        from sova.roles.reviewer import ReviewerRole
-
-        adapter = _mock_adapter(TaskState.IN_REVIEW)
-        ctx = _make_ctx(tmp_path, role="reviewer", state=TaskState.IN_REVIEW, adapter=adapter, pr_number=99)
+        ctx.task_run_id = task_run_id
         role = ReviewerRole()
         llm_resp = json.dumps({"findings": [], "summary": "OK"})
         llm_result = LLMResult(text=llm_resp, model="sonnet", cost_usd=Decimal("0"))
@@ -2507,10 +2404,9 @@ class TestReviewerRole:
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
             patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result),
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
-            patch(
-                "sova.roles.reviewer.write_handoff_file",
-                side_effect=OSError("disk full"),
-            ),
+            patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock),
+            # Last, so it replaces the working double above; patch() picks AsyncMock for an async target.
+            patch(f"sova.roles.reviewer.{failing}", side_effect=error),
         ):
             result = await role.execute(ctx)
 
@@ -2825,40 +2721,35 @@ class TestReviewerRole:
         assert not result.success
         adapter.transition_state.assert_not_awaited()
 
-    async def test_does_not_move_issue_when_pr_is_not_open(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        ("state", "pr_lookup"),
+        [
+            pytest.param(TaskState.IN_PROGRESS, {"return_value": ("t", "b", "MERGED")}, id="pr-not-open"),
+            pytest.param(TaskState.IN_PROGRESS, {"side_effect": RuntimeError("gh")}, id="pr-state-unreadable"),
+            # A mistyped or unrelated ``--pr`` must not relabel the issue: the body has to close or be part of it.
+            pytest.param(
+                TaskState.BACKLOG,
+                {"return_value": ("t", "Closes #7, mentions #42", "OPEN")},
+                id="open-pr-does-not-link-issue",
+            ),
+            # A ``None`` body (nothing links the issue) refuses the run instead of crashing it.
+            pytest.param(TaskState.BACKLOG, {"return_value": ("t", None, "OPEN")}, id="open-pr-has-no-body"),
+        ],
+    )
+    async def test_does_not_move_issue_without_an_open_pr_that_links_it(
+        self, tmp_path: Path, state: TaskState, pr_lookup: dict[str, object]
+    ) -> None:
         from sova.roles.reviewer import ReviewerRole
 
-        adapter = _mock_adapter(TaskState.IN_PROGRESS)
-        ctx = _make_ctx(
-            tmp_path, role="reviewer", state=TaskState.IN_PROGRESS, adapter=adapter, pr_number=99, branch_name="b"
-        )
+        adapter = _mock_adapter(state)
+        ctx = _make_ctx(tmp_path, role="reviewer", state=state, adapter=adapter, pr_number=99, branch_name="b")
 
-        with patch(
-            "sova.roles.reviewer.get_pr_title_body_state",
-            new_callable=AsyncMock,
-            return_value=("t", "b", "MERGED"),
-        ):
+        with patch("sova.roles.reviewer.get_pr_title_body_state", new_callable=AsyncMock, **pr_lookup):
             result = await ReviewerRole()._resolve_task(ctx)
 
         assert isinstance(result, RoleResult)
         assert not result.success
-        adapter.transition_state.assert_not_awaited()
-
-    async def test_does_not_move_issue_when_pr_state_is_unreadable(self, tmp_path: Path) -> None:
-        from sova.roles.reviewer import ReviewerRole
-
-        adapter = _mock_adapter(TaskState.IN_PROGRESS)
-        ctx = _make_ctx(
-            tmp_path, role="reviewer", state=TaskState.IN_PROGRESS, adapter=adapter, pr_number=99, branch_name="b"
-        )
-
-        with patch(
-            "sova.roles.reviewer.get_pr_title_body_state", new_callable=AsyncMock, side_effect=RuntimeError("gh")
-        ):
-            result = await ReviewerRole()._resolve_task(ctx)
-
-        assert isinstance(result, RoleResult)
-        assert not result.success
+        assert "not in valid state for review" in result.summary
         adapter.transition_state.assert_not_awaited()
 
     async def test_refuses_the_run_when_the_move_fails(self, tmp_path: Path) -> None:
@@ -2908,47 +2799,6 @@ class TestReviewerRole:
         assert ctx.pr_number == 82
         assert mock_state.await_args.args[0] == 82
         adapter.transition_state.assert_awaited_once_with("42", TaskState.IN_REVIEW)
-
-    async def test_does_not_move_issue_when_open_pr_does_not_link_it(self, tmp_path: Path) -> None:
-        """A mistyped or unrelated ``--pr`` must not relabel the issue: the body has to close or be part of it."""
-        from sova.roles.reviewer import ReviewerRole
-
-        adapter = _mock_adapter(TaskState.BACKLOG)
-        ctx = _make_ctx(
-            tmp_path, role="reviewer", state=TaskState.BACKLOG, adapter=adapter, pr_number=99, branch_name="b"
-        )
-
-        with patch(
-            "sova.roles.reviewer.get_pr_title_body_state",
-            new_callable=AsyncMock,
-            return_value=("t", "Closes #7, mentions #42", "OPEN"),
-        ):
-            result = await ReviewerRole()._resolve_task(ctx)
-
-        assert isinstance(result, RoleResult)
-        assert not result.success
-        assert "not in valid state for review" in result.summary
-        adapter.transition_state.assert_not_awaited()
-
-    async def test_refuses_the_run_when_the_open_pr_has_no_body(self, tmp_path: Path) -> None:
-        """A ``None`` body (nothing links the issue) refuses the run instead of crashing it."""
-        from sova.roles.reviewer import ReviewerRole
-
-        adapter = _mock_adapter(TaskState.BACKLOG)
-        ctx = _make_ctx(
-            tmp_path, role="reviewer", state=TaskState.BACKLOG, adapter=adapter, pr_number=99, branch_name="b"
-        )
-
-        with patch(
-            "sova.roles.reviewer.get_pr_title_body_state",
-            new_callable=AsyncMock,
-            return_value=("t", None, "OPEN"),
-        ):
-            result = await ReviewerRole()._resolve_task(ctx)
-
-        assert isinstance(result, RoleResult)
-        assert not result.success
-        adapter.transition_state.assert_not_awaited()
 
     @pytest.mark.parametrize(
         ("target", "exc"),
@@ -3497,12 +3347,30 @@ class TestReviewerGatherRepoContext:
         args = mock_run.call_args.args
         assert args[5:7] == ("--model", "gpt-5-codex")
 
-    async def test_returns_empty_on_failed_turn(self, tmp_path: Path) -> None:
-        """A turn.failed/error terminal event must never be folded into the review
-        prompt as if it were repository context."""
+    @pytest.mark.parametrize(
+        "shell",
+        [
+            # A turn.failed/error terminal event must never be folded into the review
+            # prompt as if it were repository context.
+            pytest.param(
+                {
+                    "return_value": ShellResult(
+                        returncode=1,
+                        stdout='{"type": "turn.failed", "error": {"message": "stream error: 401 Unauthorized"}}\n',
+                        stderr="",
+                    )
+                },
+                id="failed-turn",
+            ),
+            pytest.param(
+                {"return_value": ShellResult(returncode=-1, stdout="", stderr="", timed_out=True)}, id="timeout"
+            ),
+            pytest.param({"side_effect": OSError("boom")}, id="spawn-failure"),
+        ],
+    )
+    async def test_returns_empty_when_sub_call_fails(self, tmp_path: Path, shell: dict[str, object]) -> None:
         from sova.config.models import CodexConfig, ProjectConfig, ReviewConfig
         from sova.roles.reviewer import ReviewerRole
-        from sova.utils.shell import ShellResult
 
         ctx = _make_ctx(
             tmp_path,
@@ -3514,15 +3382,9 @@ class TestReviewerGatherRepoContext:
         )
         role = ReviewerRole()
 
-        stdout = '{"type": "turn.failed", "error": {"message": "stream error: 401 Unauthorized"}}\n'
-
         with (
             patch("shutil.which", return_value="/usr/local/bin/codex"),
-            patch(
-                "sova.roles.reviewer.run_shell",
-                new_callable=AsyncMock,
-                return_value=ShellResult(returncode=1, stdout=stdout, stderr=""),
-            ),
+            patch("sova.roles.reviewer.run_shell", new_callable=AsyncMock, **shell),
         ):
             result = await role._gather_repo_context(ctx, ["a.py"])
 
@@ -3653,59 +3515,6 @@ class TestReviewerGatherRepoContext:
 
         assert "aaaa" not in result
         assert result.endswith("[context truncated]")
-
-    async def test_returns_empty_on_timeout(self, tmp_path: Path) -> None:
-        from sova.config.models import CodexConfig, ProjectConfig, ReviewConfig
-        from sova.roles.reviewer import ReviewerRole
-        from sova.utils.shell import ShellResult
-
-        ctx = _make_ctx(
-            tmp_path,
-            role="reviewer",
-            config=ProjectConfig(
-                review=ReviewConfig(repo_context_agent=True),
-                codex=CodexConfig(allow_unenforced_budget=True),
-            ),
-        )
-        role = ReviewerRole()
-
-        with (
-            patch("shutil.which", return_value="/usr/local/bin/codex"),
-            patch(
-                "sova.roles.reviewer.run_shell",
-                new_callable=AsyncMock,
-                return_value=ShellResult(returncode=-1, stdout="", stderr="", timed_out=True),
-            ),
-        ):
-            result = await role._gather_repo_context(ctx, ["a.py"])
-
-        assert result == ""
-
-    async def test_returns_empty_on_spawn_failure(self, tmp_path: Path) -> None:
-        from sova.config.models import CodexConfig, ProjectConfig, ReviewConfig
-        from sova.roles.reviewer import ReviewerRole
-
-        ctx = _make_ctx(
-            tmp_path,
-            role="reviewer",
-            config=ProjectConfig(
-                review=ReviewConfig(repo_context_agent=True),
-                codex=CodexConfig(allow_unenforced_budget=True),
-            ),
-        )
-        role = ReviewerRole()
-
-        with (
-            patch("shutil.which", return_value="/usr/local/bin/codex"),
-            patch(
-                "sova.roles.reviewer.run_shell",
-                new_callable=AsyncMock,
-                side_effect=OSError("boom"),
-            ),
-        ):
-            result = await role._gather_repo_context(ctx, ["a.py"])
-
-        assert result == ""
 
     async def test_env_excludes_untrusted_vars_but_includes_allowlisted_and_codex_key(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -4138,22 +3947,14 @@ class TestSpecAnchoredReview:
         assert len(result) == 1
         assert result[0]["message"] == "Found"
 
-    async def test_load_addressed_findings_empty_issue(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        "issue_number", [pytest.param("", id="empty-issue"), pytest.param("999", id="all-sources-fail")]
+    )
+    async def test_load_addressed_findings_none_found(self, tmp_path: Path, issue_number: str) -> None:
         from sova.roles.reviewer import ReviewerRole
 
         ctx = _make_ctx(tmp_path, role="reviewer", state=TaskState.IN_REVIEW)
-        ctx.issue_number = ""
-        ctx.project_dir = Path("/nonexistent")
-
-        role = ReviewerRole()
-        result = await role._load_addressed_findings(ctx)
-        assert result == []
-
-    async def test_load_addressed_findings_all_sources_fail(self, tmp_path: Path) -> None:
-        from sova.roles.reviewer import ReviewerRole
-
-        ctx = _make_ctx(tmp_path, role="reviewer", state=TaskState.IN_REVIEW)
-        ctx.issue_number = "999"
+        ctx.issue_number = issue_number
         ctx.project_dir = Path("/nonexistent")
 
         role = ReviewerRole()
@@ -4642,30 +4443,17 @@ class TestAssessTask:
         assert assessment.suitability == "needs_spec"
         assert assessment.confidence >= 0.8
 
-    async def test_triage_human_only_label(self) -> None:
+    @pytest.mark.parametrize(
+        "body", [pytest.param("Something detailed enough.", id="with-body"), pytest.param("", id="empty-body")]
+    )
+    async def test_triage_human_only_label(self, body: str) -> None:
         from sova.roles.triage import TriageRole
 
         role = TriageRole()
         task = Task(
             id="1",
             title="Manual task",
-            body="Something detailed enough.",
-            state=TaskState.BACKLOG,
-            labels=["agent:human-only"],
-        )
-        assessment = await role.assess_task(task)
-
-        assert assessment.suitability == "human_only"
-        assert assessment.confidence >= 0.95
-
-    async def test_triage_human_only_label_with_empty_body(self) -> None:
-        from sova.roles.triage import TriageRole
-
-        role = TriageRole()
-        task = Task(
-            id="1",
-            title="Manual task",
-            body="",
+            body=body,
             state=TaskState.BACKLOG,
             labels=["agent:human-only"],
         )
@@ -4955,14 +4743,22 @@ class TestTriageLabelApplication:
         adapter.add_label.assert_awaited_once_with("42", "needs-human")
         adapter.remove_label.assert_awaited_once_with("42", "ready-custom")
 
-    async def test_apply_suitability_label_ready_never_strips_human_only(self) -> None:
-        """A resolved `ready` verdict must never erase a stale `agent:human-only` block.
-
-        Round-4 finding: the conservatism guard only applied on the opted-out
-        branch, so a verdict that resolved to a real label (not opted out)
-        stripped every other exclusive label unconditionally, including one
-        strictly more conservative than itself.
-        """
+    @pytest.mark.parametrize(
+        ("suitability", "label"),
+        [
+            # Round-4 finding: the conservatism guard only applied on the opted-out
+            # branch, so a verdict that resolved to a real label (not opted out)
+            # stripped every other exclusive label unconditionally, including one
+            # strictly more conservative than itself.
+            pytest.param("ready", "agent:ready", id="ready"),
+            # `needs_spec` is not one of the three mutually exclusive keys, so it
+            # has no entry in `_CONSERVATISM_RANK`; it must default to rank 0
+            # (same as `ready`), not bypass the guard entirely.
+            pytest.param("needs_spec", "agent:needs-spec", id="needs-spec"),
+        ],
+    )
+    async def test_apply_suitability_label_never_strips_human_only(self, suitability: str, label: str) -> None:
+        """A less conservative verdict must never erase a stale `agent:human-only` block."""
         from sova.config.models import TriageConfig
         from sova.roles.triage import TriageRole
 
@@ -4972,30 +4768,9 @@ class TestTriageLabelApplication:
         )
         role = TriageRole()
 
-        await role.apply_suitability_label(adapter, "42", "ready", TriageConfig())
+        await role.apply_suitability_label(adapter, "42", suitability, TriageConfig())
 
-        adapter.add_label.assert_awaited_once_with("42", "agent:ready")
-        adapter.remove_label.assert_not_awaited()
-
-    async def test_apply_suitability_label_needs_spec_never_strips_human_only(self) -> None:
-        """A non-exclusive `needs_spec` verdict must also never erase `agent:human-only`.
-
-        `needs_spec` is not one of the three mutually exclusive keys, so it
-        has no entry in `_CONSERVATISM_RANK`; it must default to rank 0
-        (same as `ready`), not bypass the guard entirely.
-        """
-        from sova.config.models import TriageConfig
-        from sova.roles.triage import TriageRole
-
-        adapter = _mock_adapter(TaskState.BACKLOG)
-        adapter.get_task.return_value = Task(
-            id="42", title="Test", body="", state=TaskState.BACKLOG, labels=["agent:human-only"]
-        )
-        role = TriageRole()
-
-        await role.apply_suitability_label(adapter, "42", "needs_spec", TriageConfig())
-
-        adapter.add_label.assert_awaited_once_with("42", "agent:needs-spec")
+        adapter.add_label.assert_awaited_once_with("42", label)
         adapter.remove_label.assert_not_awaited()
 
     async def test_apply_suitability_label_opted_out_outcome_strips_nothing(self) -> None:
@@ -5206,24 +4981,19 @@ class TestTriageHeuristicEdgeCases:
         assert result.suitability == "human_only"
         assert "human-only" in result.reasoning.lower()
 
-    def test_human_only_label_with_whitespace_body(self) -> None:
-        """agent:human-only label takes priority over whitespace-only body."""
+    @pytest.mark.parametrize(
+        "body",
+        [
+            pytest.param("   ", id="whitespace-body"),
+            pytest.param("Detailed description with `code refs` and acceptance criteria\n- [ ] Done", id="full-body"),
+        ],
+    )
+    def test_human_only_label_with_body(self, body: str) -> None:
+        """agent:human-only label takes priority over a whitespace-only body and even over a detailed one."""
         from sova.roles.triage import TriageRole
 
         role = TriageRole()
-        task = self._make_task(body="   ", labels=["agent:human-only"])
-        result = role._heuristic_assess(task)
-        assert result.suitability == "human_only"
-
-    def test_human_only_label_with_full_body(self) -> None:
-        """agent:human-only label takes priority even with a detailed body."""
-        from sova.roles.triage import TriageRole
-
-        role = TriageRole()
-        task = self._make_task(
-            body="Detailed description with `code refs` and acceptance criteria\n- [ ] Done",
-            labels=["agent:human-only"],
-        )
+        task = self._make_task(body=body, labels=["agent:human-only"])
         result = role._heuristic_assess(task)
         assert result.suitability == "human_only"
 
@@ -5491,24 +5261,17 @@ class TestQualityScore:
         score = compute_quality_score("I'll create the issue for you.\n## Objective\nFoo\n")
         assert not score.no_llm_leaks
 
-    def test_references_via_url(self) -> None:
+    @pytest.mark.parametrize(
+        "body",
+        [
+            pytest.param("See https://example.com for details.\n", id="url"),
+            pytest.param("Related to #42.\n", id="issue-number"),
+            pytest.param("Check `sova/roles/triage.py` for context.\n", id="code-path"),
+        ],
+    )
+    def test_has_references(self, body: str) -> None:
         from sova.roles.triage import compute_quality_score
 
-        body = "See https://example.com for details.\n"
-        score = compute_quality_score(body)
-        assert score.has_references
-
-    def test_references_via_issue_number(self) -> None:
-        from sova.roles.triage import compute_quality_score
-
-        body = "Related to #42.\n"
-        score = compute_quality_score(body)
-        assert score.has_references
-
-    def test_references_via_code_path(self) -> None:
-        from sova.roles.triage import compute_quality_score
-
-        body = "Check `sova/roles/triage.py` for context.\n"
         score = compute_quality_score(body)
         assert score.has_references
 
@@ -5904,8 +5667,48 @@ class TestAssessAndEnrich:
         last_edit_body = edit_calls[-1][0][1] if edit_calls[-1][0] else edit_calls[-1][1].get("body", "")
         assert "## Objective" in last_edit_body
 
-    async def test_combined_call_uses_llm_assessment_on_enrichment_failure(self, tmp_path: Path) -> None:
-        """When enriched_body is too short, LLM assessment is used for the needs_spec downgrade."""
+    @pytest.mark.parametrize(
+        "llm_response",
+        [
+            # The LLM assessment is used for the needs_spec downgrade.
+            pytest.param(
+                json.dumps(
+                    {
+                        "enriched_body": "short",
+                        "assessment": {
+                            "suitability": "needs_research",
+                            "confidence": 0.75,
+                            "reasoning": "LLM reasoning about the issue",
+                            "missing_context": ["acceptance criteria", "file references"],
+                            "estimated_complexity": "complex",
+                        },
+                    }
+                ),
+                id="enriched-body-too-short",
+            ),
+            # Falls back to heuristic needs_spec.
+            pytest.param("not valid json {{{", id="malformed-json"),
+            # Assessment fields but no enriched_body: the LLM assessment is used for the downgrade.
+            pytest.param(
+                json.dumps(
+                    {
+                        "enriched_body": "",
+                        "assessment": {
+                            "suitability": "needs_spec",
+                            "confidence": 0.85,
+                            "reasoning": "Issue lacks acceptance criteria and clear scope.",
+                            "missing_context": ["acceptance criteria", "scope definition"],
+                            "estimated_complexity": "moderate",
+                        },
+                    }
+                ),
+                id="no-enriched-body",
+            ),
+            # A missing 'suitability' key in the assessment defaults to needs_spec.
+            pytest.param(json.dumps({"enriched_body": "text", "assessment": {}}), id="missing-suitability"),
+        ],
+    )
+    async def test_combined_call_unusable_enrichment_ends_needs_spec(self, tmp_path: Path, llm_response: str) -> None:
         from unittest.mock import AsyncMock, patch
 
         from sova.config.models import ProjectConfig, TriageConfig
@@ -5919,49 +5722,7 @@ class TestAssessAndEnrich:
         adapter.get_task.return_value = Task(id="42", title="Test", body=body, state=TaskState.BACKLOG)
         ctx = _make_ctx(tmp_path, role="triage", state=TaskState.BACKLOG, adapter=adapter, config=config)
 
-        llm_response = json.dumps(
-            {
-                "enriched_body": "short",
-                "assessment": {
-                    "suitability": "needs_research",
-                    "confidence": 0.75,
-                    "reasoning": "LLM reasoning about the issue",
-                    "missing_context": ["acceptance criteria", "file references"],
-                    "estimated_complexity": "complex",
-                },
-            }
-        )
         mock_result = LLMResult(text=llm_response, cost_usd=Decimal("0.01"), model="sonnet")
-        mock_invoke = AsyncMock(return_value=mock_result)
-        mock_record = AsyncMock()
-
-        with (
-            patch("sova.llm.client.invoke", mock_invoke),
-            patch("sova.llm.client.resolve_model", return_value=("sonnet", "role:triage")),
-            patch("sova.llm.cost.record_cost", mock_record),
-        ):
-            role = TriageRole()
-            result = await role.execute(ctx)
-
-        assert result.success
-        assert "needs_spec" in result.summary
-
-    async def test_combined_call_malformed_json_falls_back_to_heuristic(self, tmp_path: Path) -> None:
-        """Malformed JSON from LLM falls back to heuristic needs_spec."""
-        from unittest.mock import AsyncMock, patch
-
-        from sova.config.models import ProjectConfig, TriageConfig
-        from sova.llm.models import LLMResult
-        from sova.roles.triage import TriageRole
-
-        triage_cfg = TriageConfig(mode="full", min_quality_score=4, auto_enrich=True)
-        config = ProjectConfig(triage=triage_cfg)
-        body = "## Solution\nUpdate `sova/handler.py`.\nExpected behavior: works.\n"
-        adapter = _mock_adapter(TaskState.BACKLOG)
-        adapter.get_task.return_value = Task(id="42", title="Test", body=body, state=TaskState.BACKLOG)
-        ctx = _make_ctx(tmp_path, role="triage", state=TaskState.BACKLOG, adapter=adapter, config=config)
-
-        mock_result = LLMResult(text="not valid json {{{", cost_usd=Decimal("0.01"), model="sonnet")
         mock_invoke = AsyncMock(return_value=mock_result)
         mock_record = AsyncMock()
 
@@ -6027,48 +5788,6 @@ class TestAssessAndEnrich:
         edit_calls = [c for c in adapter.edit_body.call_args_list]
         assert len(edit_calls) >= 1
 
-    async def test_combined_call_no_enriched_body_uses_llm_assessment(self, tmp_path: Path) -> None:
-        """LLM returns assessment fields but no enriched_body: uses LLM assessment for downgrade."""
-        from unittest.mock import AsyncMock, patch
-
-        from sova.config.models import ProjectConfig, TriageConfig
-        from sova.llm.models import LLMResult
-        from sova.roles.triage import TriageRole
-
-        triage_cfg = TriageConfig(mode="full", min_quality_score=4, auto_enrich=True)
-        config = ProjectConfig(triage=triage_cfg)
-        body = "## Solution\nUpdate `sova/handler.py`.\nExpected behavior: works.\n"
-        adapter = _mock_adapter(TaskState.BACKLOG)
-        adapter.get_task.return_value = Task(id="42", title="Test", body=body, state=TaskState.BACKLOG)
-        ctx = _make_ctx(tmp_path, role="triage", state=TaskState.BACKLOG, adapter=adapter, config=config)
-
-        llm_response = json.dumps(
-            {
-                "enriched_body": "",
-                "assessment": {
-                    "suitability": "needs_spec",
-                    "confidence": 0.85,
-                    "reasoning": "Issue lacks acceptance criteria and clear scope.",
-                    "missing_context": ["acceptance criteria", "scope definition"],
-                    "estimated_complexity": "moderate",
-                },
-            }
-        )
-        mock_result = LLMResult(text=llm_response, cost_usd=Decimal("0.01"), model="sonnet")
-        mock_invoke = AsyncMock(return_value=mock_result)
-        mock_record = AsyncMock()
-
-        with (
-            patch("sova.llm.client.invoke", mock_invoke),
-            patch("sova.llm.client.resolve_model", return_value=("sonnet", "role:triage")),
-            patch("sova.llm.cost.record_cost", mock_record),
-        ):
-            role = TriageRole()
-            result = await role.execute(ctx)
-
-        assert result.success
-        assert "needs_spec" in result.summary
-
     async def test_auto_enrich_false_skips_llm_call(self, tmp_path: Path) -> None:
         """auto_enrich=False uses pure heuristic downgrade, no LLM call."""
         from unittest.mock import AsyncMock, patch
@@ -6108,37 +5827,6 @@ class TestAssessAndEnrich:
 
         with pytest.raises(AttributeError):
             ea.enriched_body = "changed"  # type: ignore[misc]
-
-    async def test_assess_and_enrich_missing_suitability_defaults_to_needs_spec(self, tmp_path: Path) -> None:
-        """Missing 'suitability' key in assessment defaults to needs_spec."""
-        from unittest.mock import AsyncMock, patch
-
-        from sova.config.models import ProjectConfig, TriageConfig
-        from sova.llm.models import LLMResult
-        from sova.roles.triage import TriageRole
-
-        triage_cfg = TriageConfig(mode="full", min_quality_score=4, auto_enrich=True)
-        config = ProjectConfig(triage=triage_cfg)
-        body = "## Solution\nUpdate `sova/handler.py`.\nExpected behavior: works.\n"
-        adapter = _mock_adapter(TaskState.BACKLOG)
-        adapter.get_task.return_value = Task(id="42", title="Test", body=body, state=TaskState.BACKLOG)
-        ctx = _make_ctx(tmp_path, role="triage", state=TaskState.BACKLOG, adapter=adapter, config=config)
-
-        llm_response = json.dumps({"enriched_body": "text", "assessment": {}})
-        mock_result = LLMResult(text=llm_response, cost_usd=Decimal("0.01"), model="sonnet")
-        mock_invoke = AsyncMock(return_value=mock_result)
-        mock_record = AsyncMock()
-
-        with (
-            patch("sova.llm.client.invoke", mock_invoke),
-            patch("sova.llm.client.resolve_model", return_value=("sonnet", "role:triage")),
-            patch("sova.llm.cost.record_cost", mock_record),
-        ):
-            role = TriageRole()
-            result = await role.execute(ctx)
-
-        assert result.success
-        assert "needs_spec" in result.summary
 
     async def test_assess_and_enrich_generic_exception_returns_none(self, tmp_path: Path) -> None:
         """Generic exception from LLM invoke falls back to heuristic."""
@@ -6318,23 +6006,18 @@ class TestEstimateComplexity:
 
         assert TriageRole._estimate_complexity("Short body.") == "simple"
 
-    def test_long_body_with_headings_complex(self) -> None:
+    @pytest.mark.parametrize(
+        ("body", "expected"),
+        [
+            pytest.param("A" * 1001 + "\n## Section One\nContent here.", "complex", id="long-body-with-headings"),
+            pytest.param("A" * 200 + " This requires a database migration step.", "complex", id="migration-keyword"),
+            pytest.param("A" * 200 + " regular work item.", "moderate", id="moderate-body"),
+        ],
+    )
+    def test_longer_body(self, body: str, expected: str) -> None:
         from sova.roles.triage import TriageRole
 
-        body = "A" * 1001 + "\n## Section One\nContent here."
-        assert TriageRole._estimate_complexity(body) == "complex"
-
-    def test_migration_keyword_complex(self) -> None:
-        from sova.roles.triage import TriageRole
-
-        body = "A" * 200 + " This requires a database migration step."
-        assert TriageRole._estimate_complexity(body) == "complex"
-
-    def test_moderate_body(self) -> None:
-        from sova.roles.triage import TriageRole
-
-        body = "A" * 200 + " regular work item."
-        assert TriageRole._estimate_complexity(body) == "moderate"
+        assert TriageRole._estimate_complexity(body) == expected
 
 
 # ---------------------------------------------------------------------------
@@ -6674,102 +6357,60 @@ class TestAssessTasksBatch:
         assert len(results) == 1
         assert results[0][1].suitability == "ready"
 
-    async def test_batch_human_only_heuristic_skip(self, tmp_path: Path) -> None:
-        """Tasks that heuristic marks human_only skip LLM batch."""
-        from unittest.mock import AsyncMock, patch
-
-        from sova.config.models import ProjectConfig, TriageConfig
-        from sova.roles.triage import TriageRole
-
-        triage_cfg = TriageConfig(mode="full")
-        config = ProjectConfig(triage=triage_cfg)
-        adapter = _mock_adapter(TaskState.BACKLOG)
-        ctx = _make_ctx(tmp_path, role="triage", state=TaskState.BACKLOG, adapter=adapter, config=config)
-
-        tasks = [
-            Task(
-                id="10",
-                title="Test",
-                body="Real body text.",
-                state=TaskState.BACKLOG,
-                labels=["agent:human-only"],
+    @pytest.mark.parametrize(
+        ("triage_kwargs", "task", "expected"),
+        [
+            pytest.param(
+                {},
+                Task(
+                    id="10",
+                    title="Test",
+                    body="Real body text.",
+                    state=TaskState.BACKLOG,
+                    labels=["agent:human-only"],
+                ),
+                "human_only",
+                id="human-only-label",
             ),
-        ]
-        role = TriageRole()
-
-        mock_batch = AsyncMock(return_value=[])
-        with (
-            patch("sova.llm.client.invoke_batch", mock_batch),
-            patch("sova.llm.client.resolve_model", return_value=("sonnet", "batch")),
-        ):
-            results = await role.assess_tasks_batch(tasks, ctx)
-
-        assert len(results) == 1
-        assert results[0][1].suitability == "human_only"
-        mock_batch.assert_not_called()
-
-    async def test_batch_bodyless_interactive_label_not_overridden(self, tmp_path: Path) -> None:
-        """A bodyless issue already labelled interactive must stay interactive.
-
-        Round-4 finding: the empty-body branch called the private,
-        config-blind `_heuristic_assess()` directly, bypassing the config-
-        aware `heuristic_assess()` and its sticky interactive-label check, so
-        a bodyless `agent:interactive-recommended` issue was reclassified
-        `needs_spec` and that label was then stripped by
-        `apply_suitability_label()`.
-        """
-        from unittest.mock import AsyncMock, patch
-
-        from sova.config.models import ProjectConfig, TriageConfig
-        from sova.roles.triage import TriageRole
-
-        triage_cfg = TriageConfig(mode="full")
-        config = ProjectConfig(triage=triage_cfg)
-        adapter = _mock_adapter(TaskState.BACKLOG)
-        ctx = _make_ctx(tmp_path, role="triage", state=TaskState.BACKLOG, adapter=adapter, config=config)
-
-        tasks = [
-            Task(
-                id="10",
-                title="Needs a human",
-                body="",
-                state=TaskState.BACKLOG,
-                labels=["agent:interactive-recommended"],
+            # Round-4 finding: the empty-body branch called the config-blind `_heuristic_assess()` directly, bypassing
+            # the config-aware `heuristic_assess()` and its sticky interactive-label check, so the issue was
+            # reclassified `needs_spec` and `apply_suitability_label()` then stripped its label.
+            pytest.param(
+                {},
+                Task(
+                    id="10",
+                    title="Needs a human",
+                    body="",
+                    state=TaskState.BACKLOG,
+                    labels=["agent:interactive-recommended"],
+                ),
+                "interactive",
+                id="bodyless-interactive-label",
             ),
-        ]
-        role = TriageRole()
-
-        mock_batch = AsyncMock(return_value=[])
-        with (
-            patch("sova.llm.client.invoke_batch", mock_batch),
-            patch("sova.llm.client.resolve_model", return_value=("sonnet", "batch")),
-        ):
-            results = await role.assess_tasks_batch(tasks, ctx)
-
-        assert len(results) == 1
-        assert results[0][1].suitability == "interactive"
-        mock_batch.assert_not_called()
-
-    async def test_batch_bodyless_spike_title_classified_interactive(self, tmp_path: Path) -> None:
-        """A bodyless `[Spike]` issue must resolve to `interactive`, not `needs_spec`.
-
-        Covers the other round-4 repro: `interactive_title_prefixes` is a
-        config pattern match, which the config-blind empty-body branch could
-        not see.
-        """
+            # Covers the other round-4 repro: `interactive_title_prefixes` is a
+            # config pattern match, which the config-blind empty-body branch could
+            # not see.
+            pytest.param(
+                {"interactive_title_prefixes": ["[Spike]"]},
+                Task(id="11", title="[Spike] Explore caching", body="", state=TaskState.BACKLOG),
+                "interactive",
+                id="bodyless-spike-title",
+            ),
+        ],
+    )
+    async def test_batch_heuristic_verdict_skips_llm(
+        self, tmp_path: Path, triage_kwargs: dict[str, object], task: Task, expected: str
+    ) -> None:
+        """Tasks the heuristic marks human_only or interactive keep that verdict and skip the LLM batch."""
         from unittest.mock import AsyncMock, patch
 
         from sova.config.models import ProjectConfig, TriageConfig
         from sova.roles.triage import TriageRole
 
-        triage_cfg = TriageConfig(mode="full", interactive_title_prefixes=["[Spike]"])
+        triage_cfg = TriageConfig(mode="full", **triage_kwargs)
         config = ProjectConfig(triage=triage_cfg)
         adapter = _mock_adapter(TaskState.BACKLOG)
         ctx = _make_ctx(tmp_path, role="triage", state=TaskState.BACKLOG, adapter=adapter, config=config)
-
-        tasks = [
-            Task(id="11", title="[Spike] Explore caching", body="", state=TaskState.BACKLOG),
-        ]
         role = TriageRole()
 
         mock_batch = AsyncMock(return_value=[])
@@ -6777,10 +6418,10 @@ class TestAssessTasksBatch:
             patch("sova.llm.client.invoke_batch", mock_batch),
             patch("sova.llm.client.resolve_model", return_value=("sonnet", "batch")),
         ):
-            results = await role.assess_tasks_batch(tasks, ctx)
+            results = await role.assess_tasks_batch([task], ctx)
 
         assert len(results) == 1
-        assert results[0][1].suitability == "interactive"
+        assert results[0][1].suitability == expected
         mock_batch.assert_not_called()
 
 
@@ -7416,8 +7057,23 @@ class TestReviewerLLMReview:
             task_run = await session.get(TaskRun, run_id)
             assert task_run.current_step is None
 
-    async def test_sentinel_cleared_on_pr_not_found(self, tmp_path: Path) -> None:
-        """Sentinel is cleared when no PR is found for the issue."""
+    @pytest.mark.parametrize(
+        ("pr_number", "lookup", "outcome", "summary"),
+        [
+            pytest.param(None, "find_pr_for_issue", {"return_value": None}, "no linked PR", id="pr-not-found"),
+            pytest.param(
+                10,
+                "get_pr_diff",
+                {"side_effect": RuntimeError("Network error")},
+                "Failed to fetch PR #10 diff",
+                id="diff-fetch-failure",
+            ),
+        ],
+    )
+    async def test_sentinel_cleared_on_failed_lookup(
+        self, tmp_path: Path, pr_number: int | None, lookup: str, outcome: dict[str, object], summary: str
+    ) -> None:
+        """Sentinel is cleared when no PR is found for the issue or the diff fetch raises."""
         from unittest.mock import patch
 
         from sova.db.models import TaskRun
@@ -7442,61 +7098,17 @@ class TestReviewerLLMReview:
             role="reviewer",
             state=TaskState.IN_REVIEW,
             adapter=adapter,
+            pr_number=pr_number,
             task_run_id=run_id,
         )
-        # No pr_number set, and find_pr_for_issue returns None
-        assert ctx.pr_number is None
+        assert ctx.pr_number == pr_number
 
-        with patch("sova.roles.reviewer.find_pr_for_issue", new_callable=AsyncMock, return_value=None):
+        with patch(f"sova.roles.reviewer.{lookup}", new_callable=AsyncMock, **outcome):
             role = ReviewerRole()
             result = await role.execute(ctx)
 
         assert not result.success
-        assert "no linked PR" in result.summary
-
-        async with await get_session() as session:
-            task_run = await session.get(TaskRun, run_id)
-            assert task_run.current_step is None
-
-    async def test_sentinel_cleared_on_diff_fetch_failure(self, tmp_path: Path) -> None:
-        """Sentinel is cleared when diff fetch raises an exception."""
-        from unittest.mock import patch
-
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session
-        from sova.roles.reviewer import ReviewerRole
-
-        async with await get_session() as session:
-            async with session.begin():
-                task_run = TaskRun(
-                    issue_number="42",
-                    role="reviewer",
-                    status="running",
-                    current_step="agent",
-                )
-                session.add(task_run)
-                await session.flush()
-                run_id = task_run.id
-
-        adapter = _mock_adapter(TaskState.IN_REVIEW)
-        ctx = _make_ctx(
-            tmp_path,
-            role="reviewer",
-            state=TaskState.IN_REVIEW,
-            adapter=adapter,
-            pr_number=10,
-            task_run_id=run_id,
-        )
-
-        with patch(
-            "sova.roles.reviewer.get_pr_diff",
-            new_callable=AsyncMock,
-            side_effect=RuntimeError("Network error"),
-        ):
-            role = ReviewerRole()
-            result = await role.execute(ctx)
-
-        assert not result.success
+        assert summary in result.summary
 
         async with await get_session() as session:
             task_run = await session.get(TaskRun, run_id)
@@ -7525,10 +7137,13 @@ class TestReviewerParsing:
         assert findings == []
         assert summary == "Clean"
 
-    def test_parse_findings_invalid_json(self) -> None:
+    @pytest.mark.parametrize(
+        "text", ["not json at all", "totally plain text with no json"], ids=["invalid-json", "no-braces"]
+    )
+    def test_parse_findings_invalid_json(self, text: str) -> None:
         from sova.roles.reviewer import _parse_findings
 
-        findings, summary = _parse_findings("not json at all")
+        findings, summary = _parse_findings(text)
         assert findings == []
         assert "Failed" in summary
 
@@ -7594,23 +7209,13 @@ class TestReviewerParsing:
         assert len(findings) == 1
         assert findings[0].severity == 5
 
-    def test_parse_findings_severity_float(self) -> None:
+    @pytest.mark.parametrize(("severity", "expected"), [(7.5, 7), (None, 5)], ids=["float", "null"])
+    def test_parse_findings_severity_not_an_int(self, severity: float | None, expected: int) -> None:
         from sova.roles.reviewer import _parse_findings
 
-        text = (
-            '{"findings": [{"file": "a.py", "severity": 7.5, "category": "bug", "description": "D"}], "summary": "S"}'
-        )
-        findings, _ = _parse_findings(text)
-        assert findings[0].severity == 7
-
-    def test_parse_findings_severity_none(self) -> None:
-        from sova.roles.reviewer import _parse_findings
-
-        text = (
-            '{"findings": [{"file": "a.py", "severity": null, "category": "bug", "description": "D"}], "summary": "S"}'
-        )
-        findings, _ = _parse_findings(text)
-        assert findings[0].severity == 5
+        finding = {"file": "a.py", "severity": severity, "category": "bug", "description": "D"}
+        findings, _ = _parse_findings(json.dumps({"findings": [finding], "summary": "S"}))
+        assert findings[0].severity == expected
 
     def test_safe_severity_int(self) -> None:
         from sova.roles.reviewer import _safe_severity
@@ -7761,14 +7366,6 @@ class TestReviewerParsing:
 
         text = "Here is some text {this is not valid json at all} end"
         findings, summary = _parse_findings(text)
-        assert findings == []
-        assert "Failed" in summary
-
-    def test_parse_findings_no_braces(self) -> None:
-        """When no braces exist at all, return empty findings."""
-        from sova.roles.reviewer import _parse_findings
-
-        findings, summary = _parse_findings("totally plain text with no json")
         assert findings == []
         assert "Failed" in summary
 
@@ -8323,7 +7920,8 @@ class TestPlannerRole:
 
         assert "timeout" not in mock_invoke.call_args.kwargs
 
-    async def test_execute_empty_response(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("llm_text", ["[]", "not valid json at all", ""], ids=["empty-list", "prose", "empty-text"])
+    async def test_execute_response_without_tasks_succeeds(self, tmp_path: Path, llm_text: str) -> None:
         from unittest.mock import patch
 
         from sova.llm.models import LLMResult
@@ -8333,7 +7931,7 @@ class TestPlannerRole:
         adapter.list_tasks.return_value = []
         ctx = _make_ctx(tmp_path, role="planner", adapter=adapter, issue_number="")
 
-        mock_result = LLMResult(text="[]", model="test", cost_usd=Decimal("0.005"))
+        mock_result = LLMResult(text=llm_text, model="test", cost_usd=Decimal("0.005"))
         with patch("sova.llm.client.invoke", new=AsyncMock(return_value=mock_result)):
             role = PlannerRole()
             result = await role.execute(ctx)
@@ -8357,24 +7955,6 @@ class TestPlannerRole:
 
         assert not result.success
         assert "LLM" in result.error
-
-    async def test_execute_prose_response_returns_empty(self, tmp_path: Path) -> None:
-        from unittest.mock import patch
-
-        from sova.llm.models import LLMResult
-        from sova.roles.planner import PlannerRole
-
-        adapter = _mock_adapter()
-        adapter.list_tasks.return_value = []
-        ctx = _make_ctx(tmp_path, role="planner", adapter=adapter, issue_number="")
-
-        mock_result = LLMResult(text="not valid json at all", model="test", cost_usd=Decimal("0.005"))
-        with patch("sova.llm.client.invoke", new=AsyncMock(return_value=mock_result)):
-            role = PlannerRole()
-            result = await role.execute(ctx)
-
-        assert result.success
-        assert "no tasks" in result.summary.lower()
 
     def test_dispatcher_get_role_planner(self) -> None:
         from sova.roles.dispatcher import get_role
@@ -8422,89 +8002,55 @@ class TestPlannerRole:
         assert dumped["priority"] == "medium"
         assert dumped["complexity"] == "simple"
 
-    def test_parse_response_strips_markdown_fencing(self) -> None:
+    @pytest.mark.parametrize(
+        "template",
+        [
+            pytest.param("```json\n{}\n```", id="fenced"),
+            pytest.param("```json\n{}", id="fence-not-closed"),
+            pytest.param("Here are the tasks I propose:\n\n{}", id="prose-before"),
+            pytest.param("My analysis below:\n\n```json\n{}\n```\n\nLet me know!", id="prose-around-fence"),
+        ],
+    )
+    def test_parse_response_extracts_wrapped_json(self, template: str) -> None:
         from sova.roles.planner import PlannerRole
 
         role = PlannerRole()
         json_body = (
             '[{"title":"t","description":"d","priority":"low","complexity":"trivial","component":"c","rationale":"r"}]'
         )
-        fenced = f"```json\n{json_body}\n```"
-        result = role._parse_response(fenced)
+        result = role._parse_response(template.format(json_body))
         assert result is not None
         assert len(result) == 1
         assert result[0].title == "t"
 
-    def test_parse_response_strips_markdown_fencing_no_closing(self) -> None:
+    @pytest.mark.parametrize("text", ['{"key": "value"}', '{"unknown_key": "value"}'], ids=["non-list", "unknown-key"])
+    def test_parse_response_returns_none_for_non_list(self, text: str) -> None:
         from sova.roles.planner import PlannerRole
 
         role = PlannerRole()
-        json_body = (
-            '[{"title":"t","description":"d","priority":"low","complexity":"trivial","component":"c","rationale":"r"}]'
-        )
-        fenced = f"```json\n{json_body}"
-        result = role._parse_response(fenced)
-        assert result is not None
-        assert len(result) == 1
-
-    def test_parse_response_returns_none_for_non_list(self) -> None:
-        from sova.roles.planner import PlannerRole
-
-        role = PlannerRole()
-        result = role._parse_response('{"key": "value"}')
+        result = role._parse_response(text)
         assert result is None
 
-    def test_parse_response_skips_invalid_items(self) -> None:
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # An invalid item is skipped, which leaves an empty list.
+            pytest.param('[{"title": "t"}]', id="missing-required-fields"),
+            pytest.param(json.dumps([{"title": "test", "priority": "invalid"}]), id="invalid-schema"),
+            pytest.param("", id="empty-string"),
+            pytest.param("   \n\n  ", id="whitespace"),
+        ],
+    )
+    def test_parse_response_without_valid_items_returns_empty_list(self, text: str) -> None:
         from sova.roles.planner import PlannerRole
 
         role = PlannerRole()
-        # Missing required fields: item is skipped, returns empty list
-        result = role._parse_response('[{"title": "t"}]')
-        assert result is not None
-        assert result == []
-
-    def test_parse_response_empty_string_returns_empty_list(self) -> None:
-        from sova.roles.planner import PlannerRole
-
-        role = PlannerRole()
-        result = role._parse_response("")
-        assert result is not None
-        assert result == []
-
-    def test_parse_response_whitespace_returns_empty_list(self) -> None:
-        from sova.roles.planner import PlannerRole
-
-        role = PlannerRole()
-        result = role._parse_response("   \n\n  ")
-        assert result is not None
-        assert result == []
-
-    def test_parse_response_prose_before_json(self) -> None:
-        from sova.roles.planner import PlannerRole
-
-        role = PlannerRole()
-        json_body = (
-            '[{"title":"t","description":"d","priority":"low","complexity":"trivial","component":"c","rationale":"r"}]'
-        )
-        text = f"Here are the tasks I propose:\n\n{json_body}"
         result = role._parse_response(text)
         assert result is not None
-        assert len(result) == 1
-        assert result[0].title == "t"
+        assert result == []
 
-    def test_parse_response_prose_with_fenced_json(self) -> None:
-        from sova.roles.planner import PlannerRole
-
-        role = PlannerRole()
-        json_body = (
-            '[{"title":"t","description":"d","priority":"low","complexity":"trivial","component":"c","rationale":"r"}]'
-        )
-        text = f"My analysis below:\n\n```json\n{json_body}\n```\n\nLet me know!"
-        result = role._parse_response(text)
-        assert result is not None
-        assert len(result) == 1
-
-    def test_parse_response_unwraps_object_wrapper(self) -> None:
+    @pytest.mark.parametrize("key", ["tasks", "proposed_tasks"])
+    def test_parse_response_unwraps_object_wrapper(self, key: str) -> None:
         import json
 
         from sova.roles.planner import PlannerRole
@@ -8518,56 +8064,11 @@ class TestPlannerRole:
             "component": "c",
             "rationale": "r",
         }
-        text = json.dumps({"tasks": [task]})
+        text = json.dumps({key: [task]})
         result = role._parse_response(text)
         assert result is not None
         assert len(result) == 1
         assert result[0].title == "t"
-
-    def test_parse_response_unwraps_proposed_tasks_key(self) -> None:
-        import json
-
-        from sova.roles.planner import PlannerRole
-
-        role = PlannerRole()
-        task = {
-            "title": "t",
-            "description": "d",
-            "priority": "low",
-            "complexity": "trivial",
-            "component": "c",
-            "rationale": "r",
-        }
-        text = json.dumps({"proposed_tasks": [task]})
-        result = role._parse_response(text)
-        assert result is not None
-        assert len(result) == 1
-
-    def test_parse_response_unknown_dict_returns_none(self) -> None:
-        from sova.roles.planner import PlannerRole
-
-        role = PlannerRole()
-        result = role._parse_response('{"unknown_key": "value"}')
-        assert result is None
-
-    @pytest.mark.asyncio
-    async def test_execute_empty_llm_response_succeeds_with_no_tasks(self, tmp_path: Path) -> None:
-        from unittest.mock import patch
-
-        from sova.llm.models import LLMResult
-        from sova.roles.planner import PlannerRole
-
-        adapter = _mock_adapter()
-        adapter.list_tasks.return_value = []
-        ctx = _make_ctx(tmp_path, role="planner", adapter=adapter, issue_number="")
-
-        mock_result = LLMResult(text="", model="test", cost_usd=Decimal("0.005"))
-        with patch("sova.llm.client.invoke", new=AsyncMock(return_value=mock_result)):
-            role = PlannerRole()
-            result = await role.execute(ctx)
-
-        assert result.success
-        assert "No tasks proposed" in result.summary
 
     async def test_gather_open_issues_exception_returns_empty(self, tmp_path: Path) -> None:
         from sova.roles.planner import PlannerRole
@@ -8755,15 +8256,6 @@ class TestPlannerRole:
         assert isinstance(handoff_arg, DashboardHandoff)
         assert handoff_arg.issue == "planner"
         assert "planned_tasks" in handoff_arg.details
-
-    def test_parse_response_skips_invalid_schema_items(self) -> None:
-        from sova.roles.planner import PlannerRole
-
-        role = PlannerRole()
-        # Valid JSON but invalid schema: item is skipped, returns empty list
-        result = role._parse_response(json.dumps([{"title": "test", "priority": "invalid"}]))
-        assert result is not None
-        assert result == []
 
     async def test_write_handoff_includes_create_issues_action(self, tmp_path: Path) -> None:
         from unittest.mock import MagicMock, patch

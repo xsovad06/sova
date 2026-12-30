@@ -422,7 +422,31 @@ class TestReviewPrVerdictPersistence:
             run = await session.get(TaskRun, run_id)
             assert run.handoff_json["next_action"] == "approve"
 
-    async def test_validate_review_pr_persists_verdict_from_marker(self) -> None:
+    @pytest.mark.parametrize(
+        ("lines", "head_sha"),
+        [
+            pytest.param(
+                [
+                    "<!-- sova-review: revise sha=deadbeef -->",
+                    "Review posted at: https://github.com/org/repo/pull/204#pullrequestreview-456",
+                ],
+                "deadbeef",
+                id="revise-marker",
+            ),
+            # Without a sova-review marker, there's nothing left to parse: default to revise.
+            pytest.param(
+                ["Verdict: Approve", "Review posted successfully via pullRequestReview API"],
+                None,
+                id="approve-text-without-marker",
+            ),
+            pytest.param(
+                ["Review posted at: https://github.com/org/repo/pull/204#pullrequestreview-789"],
+                None,
+                id="no-verdict",
+            ),
+        ],
+    )
+    async def test_validate_review_pr_persists_revise_verdict(self, lines: list[str], head_sha: str | None) -> None:
         from unittest.mock import MagicMock
 
         from sova.db.models import OutputLine
@@ -436,14 +460,8 @@ class TestReviewPrVerdictPersistence:
             await session.flush()
             run_id = run.id
 
-            session.add(OutputLine(task_run_id=run_id, line_number=1, text="<!-- sova-review: revise sha=deadbeef -->"))
-            session.add(
-                OutputLine(
-                    task_run_id=run_id,
-                    line_number=2,
-                    text="Review posted at: https://github.com/org/repo/pull/204#pullrequestreview-456",
-                )
-            )
+            for line_number, text in enumerate(lines, start=1):
+                session.add(OutputLine(task_run_id=run_id, line_number=line_number, text=text))
 
         agent = MagicMock(spec=AgentState)
         agent.role = "command:review-pr"
@@ -457,79 +475,7 @@ class TestReviewPrVerdictPersistence:
             run = await session.get(TaskRun, run_id)
             assert run.handoff_json is not None
             assert run.handoff_json["next_action"] == "address_review"
-            assert run.handoff_json["metadata"]["review_head_sha"] == "deadbeef"
-
-    async def test_validate_review_pr_no_marker_defaults_to_revise(self) -> None:
-        """Without a sova-review marker, there's nothing left to parse: default to revise."""
-        from unittest.mock import MagicMock
-
-        from sova.db.models import OutputLine
-        from sova.runs.outcome import _validate_review_pr
-        from sova.runs.pool import AgentState
-
-        session = await get_session()
-        async with session.begin():
-            run = TaskRun(issue_number="359", role="command:review-pr", status="done", pr_number=205)
-            session.add(run)
-            await session.flush()
-            run_id = run.id
-
-            session.add(OutputLine(task_run_id=run_id, line_number=1, text="Verdict: Approve"))
-            session.add(
-                OutputLine(
-                    task_run_id=run_id,
-                    line_number=2,
-                    text="Review posted successfully via pullRequestReview API",
-                )
-            )
-
-        agent = MagicMock(spec=AgentState)
-        agent.role = "command:review-pr"
-        agent.pr_number = 205
-        agent.project_dir = None
-
-        result = await _validate_review_pr(run_id, agent)
-        assert result.failure_reason is None
-
-        async with await get_session() as session:
-            run = await session.get(TaskRun, run_id)
-            assert run.handoff_json is not None
-            assert run.handoff_json["next_action"] == "address_review"
-
-    async def test_validate_review_pr_no_verdict_defaults_to_revise(self) -> None:
-        from unittest.mock import MagicMock
-
-        from sova.db.models import OutputLine
-        from sova.runs.outcome import _validate_review_pr
-        from sova.runs.pool import AgentState
-
-        session = await get_session()
-        async with session.begin():
-            run = TaskRun(issue_number="359", role="command:review-pr", status="done", pr_number=206)
-            session.add(run)
-            await session.flush()
-            run_id = run.id
-
-            session.add(
-                OutputLine(
-                    task_run_id=run_id,
-                    line_number=1,
-                    text="Review posted at: https://github.com/org/repo/pull/206#pullrequestreview-789",
-                )
-            )
-
-        agent = MagicMock(spec=AgentState)
-        agent.role = "command:review-pr"
-        agent.pr_number = 206
-        agent.project_dir = None
-
-        result = await _validate_review_pr(run_id, agent)
-        assert result.failure_reason is None
-
-        async with await get_session() as session:
-            run = await session.get(TaskRun, run_id)
-            assert run.handoff_json is not None
-            assert run.handoff_json["next_action"] == "address_review"
+            assert run.handoff_json["metadata"]["review_head_sha"] == head_sha
 
     async def test_validate_review_pr_fails_when_no_pr_number(self) -> None:
         from unittest.mock import MagicMock
@@ -597,14 +543,15 @@ class TestValidateMergeCommand:
         assert (await _validate_merge_command(1, agent)).failure_reason is None
 
     @pytest.mark.parametrize(
-        "state",
+        "pr_status",
         [
-            pytest.param("MERGED", id="pr-merged"),
+            pytest.param({"return_value.state": "MERGED"}, id="pr-merged"),
             # A CLOSED (not merged) PR is the command's own documented early-stop, not a failure.
-            pytest.param("CLOSED", id="pr-closed"),
+            pytest.param({"return_value.state": "CLOSED"}, id="pr-closed"),
+            pytest.param({"side_effect": RuntimeError("not found")}, id="gh-api-error-fails-open"),
         ],
     )
-    async def test_passes_when_pr_finished(self, state: str) -> None:
+    async def test_passes_when_pr_finished_or_unreadable(self, pr_status: dict[str, object]) -> None:
         from unittest.mock import AsyncMock, MagicMock, patch
 
         from sova.runs.outcome import _validate_merge_command
@@ -616,10 +563,9 @@ class TestValidateMergeCommand:
         agent.project_dir = None
 
         mock_cfg = MagicMock(github_repo="owner/repo", github_user="user")
-        mock_status = MagicMock(state=state)
         with (
             patch("sova.runs.outcome.load_config", return_value=mock_cfg),
-            patch("sova.git.pr.get_pr_status", new_callable=AsyncMock, return_value=mock_status),
+            patch("sova.git.pr.get_pr_status", new_callable=AsyncMock, **pr_status),
         ):
             assert (await _validate_merge_command(1, agent)).failure_reason is None
 
@@ -718,24 +664,6 @@ class TestValidateMergeCommand:
         ):
             result = await _validate_merge_command(1, agent)
         assert result.failure_reason == "integrate-pr exited without merging PR #957 (state=OPEN)"
-
-    async def test_fails_open_on_gh_api_error(self) -> None:
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.runs.outcome import _validate_merge_command
-        from sova.runs.pool import AgentState
-
-        agent = MagicMock(spec=AgentState)
-        agent.role = "command:integrate-pr"
-        agent.pr_number = 955
-        agent.project_dir = None
-
-        mock_cfg = MagicMock(github_repo="owner/repo", github_user="user")
-        with (
-            patch("sova.runs.outcome.load_config", return_value=mock_cfg),
-            patch("sova.git.pr.get_pr_status", new_callable=AsyncMock, side_effect=RuntimeError("not found")),
-        ):
-            assert (await _validate_merge_command(1, agent)).failure_reason is None
 
     async def test_skips_when_no_github_repo_configured(self) -> None:
         from unittest.mock import MagicMock, patch
@@ -931,7 +859,15 @@ class TestPipelineOutcomeValidation:
         result = await _validate_pipeline_outcome(1, agent)
         assert result is None
 
-    async def test_developer_pipeline_bypassed(self) -> None:
+    @pytest.mark.parametrize(
+        ("role", "reports_missing_pr"),
+        [
+            pytest.param("developer", True, id="developer"),
+            pytest.param("researcher", False, id="researcher"),
+            pytest.param("planner", False, id="planner"),
+        ],
+    )
+    async def test_pipeline_bypassed(self, role: str, reports_missing_pr: bool) -> None:
         from unittest.mock import MagicMock
 
         from sova.runs.outcome import _validate_pipeline_outcome
@@ -941,7 +877,7 @@ class TestPipelineOutcomeValidation:
             async with session.begin():
                 run = TaskRun(
                     issue_number="400",
-                    role="developer",
+                    role=role,
                     status="done",
                     current_step="agent",
                     pr_number=None,
@@ -951,78 +887,52 @@ class TestPipelineOutcomeValidation:
                 run_id = run.id
 
         agent = MagicMock(spec=AgentState)
-        agent.role = "developer"
+        agent.role = role
         agent.project_dir = None
         result = await _validate_pipeline_outcome(run_id, agent)
         assert result is not None
         assert "Pipeline bypassed" in result
-        assert "no PR was created" in result
-
-    async def test_researcher_pipeline_bypassed(self) -> None:
-        from unittest.mock import MagicMock
-
-        from sova.runs.outcome import _validate_pipeline_outcome
-        from sova.runs.pool import AgentState
-
-        async with await get_session() as session:
-            async with session.begin():
-                run = TaskRun(
-                    issue_number="401",
-                    role="researcher",
-                    status="done",
-                    current_step="agent",
-                )
-                session.add(run)
-                await session.flush()
-                run_id = run.id
-
-        agent = MagicMock(spec=AgentState)
-        agent.role = "researcher"
-        agent.project_dir = None
-        result = await _validate_pipeline_outcome(run_id, agent)
-        assert result is not None
-        assert "Pipeline bypassed" in result
-        assert "no PR was created" not in result
-
-    async def test_planner_pipeline_bypassed(self) -> None:
-        from unittest.mock import MagicMock
-
-        from sova.runs.outcome import _validate_pipeline_outcome
-        from sova.runs.pool import AgentState
-
-        async with await get_session() as session:
-            async with session.begin():
-                run = TaskRun(
-                    issue_number="402",
-                    role="planner",
-                    status="done",
-                    current_step="agent",
-                )
-                session.add(run)
-                await session.flush()
-                run_id = run.id
-
-        agent = MagicMock(spec=AgentState)
-        agent.role = "planner"
-        agent.project_dir = None
-        result = await _validate_pipeline_outcome(run_id, agent)
-        assert result is not None
-        assert "Pipeline bypassed" in result
+        assert ("no PR was created" in result) is reports_missing_pr
 
     @pytest.mark.parametrize(
-        ("current_step", "pr_number", "steps"),
+        ("role", "current_step", "pr_number", "steps"),
         [
             pytest.param(
-                "create_pr", 42, [("develop", "done"), ("create_pr", "done")], id="developer-pipeline-ran-successfully"
+                "developer",
+                "create_pr",
+                42,
+                [("develop", "done"), ("create_pr", "done")],
+                id="developer-pipeline-ran-successfully",
             ),
             # Only early steps (before commit) ran: legitimate early stop, not a failure.
-            pytest.param("assess", None, [("sync", "done"), ("assess", "done")], id="no-commit-step-no-pr-ok"),
+            pytest.param(
+                "developer", "assess", None, [("sync", "done"), ("assess", "done")], id="no-commit-step-no-pr-ok"
+            ),
+            pytest.param("developer", "develop", None, [("develop", "done")], id="develop-step-no-pr-ok"),
             # Commit step with non-done status should not trigger the check.
-            pytest.param("commit", None, [("develop", "done"), ("commit", "failed")], id="commit-failed-no-downgrade"),
+            pytest.param(
+                "developer",
+                "commit",
+                None,
+                [("develop", "done"), ("commit", "failed")],
+                id="commit-failed-no-downgrade",
+            ),
+            # Commit step ran and pr_number is set: not a mid-flight stop.
+            pytest.param(
+                "developer",
+                "create_pr",
+                99,
+                [("develop", "done"), ("commit", "done"), ("push", "done"), ("create_pr", "done")],
+                id="commit-done-with-pr",
+            ),
+            pytest.param("developer", None, None, [], id="sentinel-cleared-zero-steps"),
+            pytest.param("developer", "agent", None, [("develop", "done")], id="sentinel-active-with-steps"),
+            # Researcher role should not trigger the commit-without-push check.
+            pytest.param("researcher", "research", None, [("research", "done")], id="researcher-no-commit-check"),
         ],
     )
-    async def test_developer_outcome_valid(
-        self, current_step: str, pr_number: int | None, steps: list[tuple[str, str]]
+    async def test_pipeline_outcome_valid(
+        self, role: str, current_step: str | None, pr_number: int | None, steps: list[tuple[str, str]]
     ) -> None:
         from unittest.mock import MagicMock
 
@@ -1034,7 +944,7 @@ class TestPipelineOutcomeValidation:
             async with session.begin():
                 run = TaskRun(
                     issue_number="403",
-                    role="developer",
+                    role=role,
                     status="done",
                     current_step=current_step,
                     pr_number=pr_number,
@@ -1046,12 +956,20 @@ class TestPipelineOutcomeValidation:
                     session.add(StepExecution(task_run_id=run_id, step_name=step_name, status=step_status))
 
         agent = MagicMock(spec=AgentState)
-        agent.role = "developer"
+        agent.role = role
         agent.project_dir = None
         result = await _validate_pipeline_outcome(run_id, agent)
         assert result is None
 
-    async def test_developer_pipeline_ran_no_pr_after_create_pr(self) -> None:
+    @pytest.mark.parametrize(
+        ("current_step", "done_steps", "reason"),
+        [
+            pytest.param("push", ["develop", "create_pr"], "Pipeline incomplete", id="create-pr-done"),
+            # Commit step ran but push/create_pr did not: pipeline stopped mid-flight.
+            pytest.param("commit", ["develop", "commit"], "committed code but never pushed", id="commit-done-no-push"),
+        ],
+    )
+    async def test_developer_incomplete_without_pr(self, current_step: str, done_steps: list[str], reason: str) -> None:
         from unittest.mock import MagicMock
 
         from sova.db.models import StepExecution
@@ -1064,98 +982,21 @@ class TestPipelineOutcomeValidation:
                     issue_number="404",
                     role="developer",
                     status="done",
-                    current_step="push",
+                    current_step=current_step,
                     pr_number=None,
                 )
                 session.add(run)
                 await session.flush()
                 run_id = run.id
-                session.add(StepExecution(task_run_id=run_id, step_name="develop", status="done"))
-                session.add(StepExecution(task_run_id=run_id, step_name="create_pr", status="done"))
+                for step_name in done_steps:
+                    session.add(StepExecution(task_run_id=run_id, step_name=step_name, status="done"))
 
         agent = MagicMock(spec=AgentState)
         agent.role = "developer"
         agent.project_dir = None
         result = await _validate_pipeline_outcome(run_id, agent)
         assert result is not None
-        assert "Pipeline incomplete" in result
-
-    async def test_developer_early_step_no_pr_ok(self) -> None:
-        from unittest.mock import MagicMock
-
-        from sova.db.models import StepExecution
-        from sova.runs.outcome import _validate_pipeline_outcome
-        from sova.runs.pool import AgentState
-
-        async with await get_session() as session:
-            async with session.begin():
-                run = TaskRun(
-                    issue_number="405",
-                    role="developer",
-                    status="done",
-                    current_step="develop",
-                    pr_number=None,
-                )
-                session.add(run)
-                await session.flush()
-                run_id = run.id
-                session.add(StepExecution(task_run_id=run_id, step_name="develop", status="done"))
-
-        agent = MagicMock(spec=AgentState)
-        agent.role = "developer"
-        agent.project_dir = None
-        result = await _validate_pipeline_outcome(run_id, agent)
-        assert result is None
-
-    async def test_sentinel_cleared_zero_steps(self) -> None:
-        from unittest.mock import MagicMock
-
-        from sova.runs.outcome import _validate_pipeline_outcome
-        from sova.runs.pool import AgentState
-
-        async with await get_session() as session:
-            async with session.begin():
-                run = TaskRun(
-                    issue_number="406",
-                    role="developer",
-                    status="done",
-                    current_step=None,
-                )
-                session.add(run)
-                await session.flush()
-                run_id = run.id
-
-        agent = MagicMock(spec=AgentState)
-        agent.role = "developer"
-        agent.project_dir = None
-        result = await _validate_pipeline_outcome(run_id, agent)
-        assert result is None
-
-    async def test_sentinel_active_with_steps(self) -> None:
-        from unittest.mock import MagicMock
-
-        from sova.db.models import StepExecution
-        from sova.runs.outcome import _validate_pipeline_outcome
-        from sova.runs.pool import AgentState
-
-        async with await get_session() as session:
-            async with session.begin():
-                run = TaskRun(
-                    issue_number="407",
-                    role="developer",
-                    status="done",
-                    current_step="agent",
-                )
-                session.add(run)
-                await session.flush()
-                run_id = run.id
-                session.add(StepExecution(task_run_id=run_id, step_name="develop", status="done"))
-
-        agent = MagicMock(spec=AgentState)
-        agent.role = "developer"
-        agent.project_dir = None
-        result = await _validate_pipeline_outcome(run_id, agent)
-        assert result is None
+        assert reason in result
 
     async def test_logs_prompt_on_bypass(self) -> None:
         from unittest.mock import MagicMock, patch
@@ -1190,95 +1031,6 @@ class TestPipelineOutcomeValidation:
         call_args = mock_log.warning.call_args
         assert call_args[0][0] == "validate_pipeline.bypass_diagnostic"
         assert "Run sova run 99" in call_args[1]["prompt_sent"]
-
-    async def test_developer_commit_done_no_push_no_pr(self) -> None:
-        """Commit step ran but push/create_pr did not: pipeline stopped mid-flight."""
-        from unittest.mock import MagicMock
-
-        from sova.db.models import StepExecution
-        from sova.runs.outcome import _validate_pipeline_outcome
-        from sova.runs.pool import AgentState
-
-        async with await get_session() as session:
-            async with session.begin():
-                run = TaskRun(
-                    issue_number="450",
-                    role="developer",
-                    status="done",
-                    current_step="commit",
-                    pr_number=None,
-                )
-                session.add(run)
-                await session.flush()
-                run_id = run.id
-                session.add(StepExecution(task_run_id=run_id, step_name="develop", status="done"))
-                session.add(StepExecution(task_run_id=run_id, step_name="commit", status="done"))
-
-        agent = MagicMock(spec=AgentState)
-        agent.role = "developer"
-        agent.project_dir = None
-        result = await _validate_pipeline_outcome(run_id, agent)
-        assert result is not None
-        assert "committed code but never pushed" in result
-
-    async def test_developer_commit_done_with_pr_ok(self) -> None:
-        """Commit step ran and pr_number is set: not a mid-flight stop."""
-        from unittest.mock import MagicMock
-
-        from sova.db.models import StepExecution
-        from sova.runs.outcome import _validate_pipeline_outcome
-        from sova.runs.pool import AgentState
-
-        async with await get_session() as session:
-            async with session.begin():
-                run = TaskRun(
-                    issue_number="451",
-                    role="developer",
-                    status="done",
-                    current_step="create_pr",
-                    pr_number=99,
-                )
-                session.add(run)
-                await session.flush()
-                run_id = run.id
-                session.add(StepExecution(task_run_id=run_id, step_name="develop", status="done"))
-                session.add(StepExecution(task_run_id=run_id, step_name="commit", status="done"))
-                session.add(StepExecution(task_run_id=run_id, step_name="push", status="done"))
-                session.add(StepExecution(task_run_id=run_id, step_name="create_pr", status="done"))
-
-        agent = MagicMock(spec=AgentState)
-        agent.role = "developer"
-        agent.project_dir = None
-        result = await _validate_pipeline_outcome(run_id, agent)
-        assert result is None
-
-    async def test_researcher_commit_check_not_applied(self) -> None:
-        """Researcher role should not trigger the commit-without-push check."""
-        from unittest.mock import MagicMock
-
-        from sova.db.models import StepExecution
-        from sova.runs.outcome import _validate_pipeline_outcome
-        from sova.runs.pool import AgentState
-
-        async with await get_session() as session:
-            async with session.begin():
-                run = TaskRun(
-                    issue_number="453",
-                    role="researcher",
-                    status="done",
-                    current_step="research",
-                    pr_number=None,
-                )
-                session.add(run)
-                await session.flush()
-                run_id = run.id
-                session.add(StepExecution(task_run_id=run_id, step_name="research", status="done"))
-
-        agent = MagicMock(spec=AgentState)
-        agent.role = "researcher"
-        agent.project_dir = None
-        result = await _validate_pipeline_outcome(run_id, agent)
-        assert result is None
 
     async def test_bypass_message_includes_diagnostics(self, tmp_path: Path) -> None:
         from unittest.mock import MagicMock
@@ -1430,15 +1182,29 @@ class TestAgentContextHelpers:
         result = _resolve_command_prompt("nonexistent", {"x": "1"}, tmp_path)
         assert result.text == "/nonexistent x=1"
 
-    def test_known_command_names_includes_project_local_command(self, tmp_path: Path) -> None:
-        """A command in the project's own .claude/commands/ is in the known set."""
+    @pytest.mark.parametrize(
+        ("name", "content"),
+        [
+            pytest.param("test-cmd", "---\nname: test-cmd\n---\n# Test", id="frontmatter-name"),
+            pytest.param("no-name-field", "---\ndescription: no name field\n---\n# Body", id="no-frontmatter-name"),
+        ],
+    )
+    def test_known_command_names_includes_project_local_command(self, tmp_path: Path, name: str, content: str) -> None:
+        """A command file in the project's own .claude/commands/ is known, even with no frontmatter `name:` field.
+
+        `_resolve_command_prompt` matches by filename alone (`target_cmd.is_file()`),
+        not by parsing frontmatter, so a validator built from `sova.commands.catalog.discover()`
+        (which skips files with no `name:` field) would reject a command it would
+        actually resolve. `.claude/commands/agent-resume.md` and `request-review.md`
+        are real examples of this in SOVA's own command set.
+        """
         from sova.runs.context import known_command_names
 
         cmd_dir = tmp_path / ".claude" / "commands"
         cmd_dir.mkdir(parents=True)
-        (cmd_dir / "test-cmd.md").write_text("---\nname: test-cmd\n---\n# Test")
+        (cmd_dir / f"{name}.md").write_text(content)
 
-        assert "test-cmd" in known_command_names(tmp_path)
+        assert name in known_command_names(tmp_path)
 
     def test_known_command_names_includes_sova_fallback_command(self, tmp_path: Path) -> None:
         """A project with no local override still resolves SOVA's own catalog,
@@ -1454,23 +1220,6 @@ class TestAgentContextHelpers:
 
         assert "nonexistent" not in known_command_names(tmp_path)
         assert "../../etc/passwd" not in known_command_names(tmp_path)
-
-    def test_known_command_names_includes_file_with_no_frontmatter_name(self, tmp_path: Path) -> None:
-        """A resolvable command file with no frontmatter `name:` field is still known.
-
-        `_resolve_command_prompt` matches by filename alone (`target_cmd.is_file()`),
-        not by parsing frontmatter, so a validator built from `sova.commands.catalog.discover()`
-        (which skips files with no `name:` field) would reject a command it would
-        actually resolve. `.claude/commands/agent-resume.md` and `request-review.md`
-        are real examples of this in SOVA's own command set.
-        """
-        from sova.runs.context import known_command_names
-
-        cmd_dir = tmp_path / ".claude" / "commands"
-        cmd_dir.mkdir(parents=True)
-        (cmd_dir / "no-name-field.md").write_text("---\ndescription: no name field\n---\n# Body")
-
-        assert "no-name-field" in known_command_names(tmp_path)
 
     def test_known_command_names_excludes_directory_matching_glob(self, tmp_path: Path) -> None:
         """A directory named like a command file (`rogue.md/`) is not a known command.
@@ -1810,8 +1559,17 @@ class TestCheckPrBranchPushed:
         monkeypatch.setattr("sova.utils.shell.run", mock_run)
         assert await _check_pr_branch_pushed(agent) == (None, False)
 
-    async def test_returns_true_when_no_unpushed_commits(self, tmp_path: Path, monkeypatch) -> None:
-        """Returns True when rev-list count is 0 (branch is pushed)."""
+    @pytest.mark.parametrize(
+        ("unpushed_count", "pushed"),
+        [
+            pytest.param("0\n", True, id="no-unpushed-commits"),
+            pytest.param("3\n", False, id="unpushed-commits"),
+        ],
+    )
+    async def test_unpushed_commit_count_decides(
+        self, tmp_path: Path, monkeypatch, unpushed_count: str, pushed: bool
+    ) -> None:
+        """The branch is pushed only when the rev-list count is 0."""
         from unittest.mock import MagicMock
 
         from sova.runs.outcome import _check_pr_branch_pushed
@@ -1833,40 +1591,11 @@ class TestCheckPrBranchPushed:
             elif call_count == 2:
                 result.stdout = ""
             else:
-                result.stdout = "0\n"
+                result.stdout = unpushed_count
             return result
 
         monkeypatch.setattr("sova.utils.shell.run", mock_run)
-        assert await _check_pr_branch_pushed(agent) == (True, False)
-
-    async def test_returns_false_when_unpushed_commits(self, tmp_path: Path, monkeypatch) -> None:
-        """Returns False when rev-list count > 0 (commits not pushed)."""
-        from unittest.mock import MagicMock
-
-        from sova.runs.outcome import _check_pr_branch_pushed
-        from sova.runs.pool import AgentState
-
-        agent = MagicMock(spec=AgentState)
-        agent.pr_number = 100
-        agent.project_dir = tmp_path
-        call_count = 0
-
-        async def mock_run(*args, **kwargs):
-            nonlocal call_count
-            call_count += 1
-            result = MagicMock()
-            result.is_network_unreachable = False
-            result.success = True
-            if call_count == 1:
-                result.stdout = "feature/my-branch\n"
-            elif call_count == 2:
-                result.stdout = ""
-            else:
-                result.stdout = "3\n"
-            return result
-
-        monkeypatch.setattr("sova.utils.shell.run", mock_run)
-        assert await _check_pr_branch_pushed(agent) == (False, False)
+        assert await _check_pr_branch_pushed(agent) == (pushed, False)
 
 
 class TestCapturePrHeadSha:
@@ -2132,7 +1861,24 @@ class TestValidateAddressPrWithSha:
         sha_mock.assert_awaited_once_with(agent)
         branch_mock.assert_not_awaited()
 
-    async def test_inconclusive_sha_cannot_pass_from_synchronized_branch(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        ("output", "branch_pushed"),
+        [
+            pytest.param(["some output"], True, id="branch-in-sync"),
+            pytest.param(["addressed review comments", "fixed the bug"], None, id="all-tiers-inconclusive"),
+            # One keyword match is not sufficient (reduces false positives).
+            pytest.param(["ran git push origin branch"], None, id="one-push-keyword"),
+            # A model's text cannot prove that a remote ref moved.
+            pytest.param(
+                ["git push --force-with-lease origin branch", "pushed to remote"], None, id="two-push-keywords"
+            ),
+            pytest.param(["did some thinking"], None, id="no-push-keyword"),
+        ],
+    )
+    async def test_inconclusive_sha_fails_closed(
+        self, tmp_path: Path, output: list[str], branch_pushed: bool | None
+    ) -> None:
+        """An unknown PR head cannot prove a push: only a network-blocked check gets the benefit of the doubt."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
         from sova.runs.outcome import _VALID, _validate_address_pr
@@ -2147,7 +1893,7 @@ class TestValidateAddressPrWithSha:
             patch(
                 "sova.runs.outcome._fetch_output_lines",
                 new_callable=AsyncMock,
-                return_value=["some output"],
+                return_value=output,
             ),
             patch(
                 "sova.runs.outcome._check_pr_pushed_via_sha",
@@ -2157,7 +1903,7 @@ class TestValidateAddressPrWithSha:
             patch(
                 "sova.runs.outcome._check_pr_branch_pushed",
                 new_callable=AsyncMock,
-                return_value=(True, False),
+                return_value=(branch_pushed, False),
             ),
             patch(
                 "sova.runs.outcome._check_pr_diff_guard",
@@ -2166,111 +1912,9 @@ class TestValidateAddressPrWithSha:
             ),
         ):
             result = await _validate_address_pr(1, agent)
+        assert result.network_blocked is False
         assert result.failure_reason is not None
         assert "unverified" in result.failure_reason
-
-    async def test_all_tiers_inconclusive_returns_error(self, tmp_path: Path) -> None:
-        """An unknown PR head cannot prove that the command pushed fixes."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.runs.outcome import _validate_address_pr
-        from sova.runs.pool import AgentState
-
-        agent = MagicMock(spec=AgentState)
-        agent.pr_number = 42
-        agent.pre_run_sha = "aaa111"
-        agent.project_dir = tmp_path
-
-        with (
-            patch(
-                "sova.runs.outcome._fetch_output_lines",
-                new_callable=AsyncMock,
-                return_value=["addressed review comments", "fixed the bug"],
-            ),
-            patch(
-                "sova.runs.outcome._check_pr_pushed_via_sha",
-                new_callable=AsyncMock,
-                return_value=(None, False),
-            ),
-            patch(
-                "sova.runs.outcome._check_pr_branch_pushed",
-                new_callable=AsyncMock,
-                return_value=(None, False),
-            ),
-        ):
-            result = await _validate_address_pr(1, agent)
-        assert result.failure_reason is not None
-        assert "unverified" in result.failure_reason
-
-    async def test_text_scan_single_keyword_not_enough(self, tmp_path: Path) -> None:
-        """One keyword match is not sufficient (reduces false positives)."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.runs.outcome import _validate_address_pr
-        from sova.runs.pool import AgentState
-
-        agent = MagicMock(spec=AgentState)
-        agent.pr_number = 42
-        agent.pre_run_sha = "aaa111"
-        agent.project_dir = tmp_path
-
-        with (
-            patch(
-                "sova.runs.outcome._fetch_output_lines",
-                new_callable=AsyncMock,
-                return_value=["ran git push origin branch"],
-            ),
-            patch(
-                "sova.runs.outcome._check_pr_pushed_via_sha",
-                new_callable=AsyncMock,
-                return_value=(None, False),
-            ),
-            patch(
-                "sova.runs.outcome._check_pr_branch_pushed",
-                new_callable=AsyncMock,
-                return_value=(None, False),
-            ),
-        ):
-            result = await _validate_address_pr(1, agent)
-        assert result.failure_reason is not None
-        assert "unverified" in result.failure_reason
-
-    async def test_text_scan_two_keywords_does_not_prove_push(self, tmp_path: Path) -> None:
-        """A model's text cannot prove that a remote ref moved."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.runs.outcome import _VALID, _validate_address_pr
-        from sova.runs.pool import AgentState
-
-        agent = MagicMock(spec=AgentState)
-        agent.pr_number = 42
-        agent.pre_run_sha = "aaa111"
-        agent.project_dir = tmp_path
-
-        with (
-            patch(
-                "sova.runs.outcome._fetch_output_lines",
-                new_callable=AsyncMock,
-                return_value=["git push --force-with-lease origin branch", "pushed to remote"],
-            ),
-            patch(
-                "sova.runs.outcome._check_pr_pushed_via_sha",
-                new_callable=AsyncMock,
-                return_value=(None, False),
-            ),
-            patch(
-                "sova.runs.outcome._check_pr_branch_pushed",
-                new_callable=AsyncMock,
-                return_value=(None, False),
-            ),
-            patch(
-                "sova.runs.outcome._check_pr_diff_guard",
-                new_callable=AsyncMock,
-                return_value=_VALID,
-            ),
-        ):
-            result = await _validate_address_pr(1, agent)
-        assert result.failure_reason is not None
 
     async def test_branch_check_false_returns_error(self, tmp_path: Path) -> None:
         """Branch check returning False (unpushed commits exist) fails immediately."""
@@ -2346,40 +1990,6 @@ class TestValidateAddressPrWithSha:
         assert "unverified" in result.failure_reason
         assert "could not check" in result.failure_reason
         assert "without pushing" not in result.failure_reason
-
-    async def test_inconclusive_without_network_failure_still_fails_closed(self, tmp_path: Path) -> None:
-        """Fail-closed is preserved: only a network-blocked check gets the benefit of the doubt."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.runs.outcome import _validate_address_pr
-        from sova.runs.pool import AgentState
-
-        agent = MagicMock(spec=AgentState)
-        agent.pr_number = 42
-        agent.pre_run_sha = "aaa111"
-        agent.project_dir = tmp_path
-
-        with (
-            patch(
-                "sova.runs.outcome._fetch_output_lines",
-                new_callable=AsyncMock,
-                return_value=["did some thinking"],
-            ),
-            patch(
-                "sova.runs.outcome._check_pr_pushed_via_sha",
-                new_callable=AsyncMock,
-                return_value=(None, False),
-            ),
-            patch(
-                "sova.runs.outcome._check_pr_branch_pushed",
-                new_callable=AsyncMock,
-                return_value=(None, False),
-            ),
-        ):
-            result = await _validate_address_pr(1, agent)
-
-        assert result.network_blocked is False
-        assert "unverified" in result.failure_reason
 
 
 class TestCheckPrDiffGuard:
@@ -2617,46 +2227,16 @@ class TestCheckPrDiffGuard:
         assert result.failure_reason is None
         mock_revert.assert_awaited_once_with(tmp_path, "main", "aaa111", head_ref="HEAD")
 
-    async def test_silent_revert_detected_fails(self, tmp_path: Path) -> None:
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.core.pr_diff_guard import GuardResult
-        from sova.runs.outcome import _check_pr_diff_guard
-        from sova.runs.pool import AgentState
-
-        agent = MagicMock(spec=AgentState)
-        agent.pr_number = 42
-        agent.pre_run_sha = "aaa111"
-        agent.project_dir = tmp_path
-        agent.worktree_path = None
-        agent.issue = None
-        agent.role = "command:address-pr"
-
-        with (
-            patch("sova.runs.outcome.load_config") as mock_cfg,
-            patch(
-                "sova.runs.gh_reads._fetch_pr_fields",
-                new_callable=AsyncMock,
-                return_value=("feat/issue-42", False),
-            ),
-            patch(
-                "sova.core.pr_diff_guard.check_silent_revert",
-                new_callable=AsyncMock,
-                return_value=GuardResult(
-                    ok=False,
-                    reason="possible silent revert: shared.py",
-                    files=frozenset({"shared.py"}),
-                ),
-            ),
-        ):
-            mock_cfg.return_value.base_branch = "main"
-            result = await _check_pr_diff_guard(agent)
-
-        assert result.failure_reason is not None
-        assert "possible silent revert" in result.failure_reason
-        assert result.network_blocked is False
-
-    async def test_inconclusive_revert_check_is_network_blocked_not_failed(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        ("reason", "files", "inconclusive"),
+        [
+            pytest.param("possible silent revert: shared.py", frozenset({"shared.py"}), False, id="confirmed-revert"),
+            pytest.param("could not fetch origin/main to verify the diff", frozenset(), True, id="inconclusive"),
+        ],
+    )
+    async def test_failed_revert_check_is_network_blocked_only_when_inconclusive(
+        self, tmp_path: Path, reason: str, files: frozenset[str], inconclusive: bool
+    ) -> None:
         """An unresolvable merge-base/diff is 'could not verify', never 'verified bad' (see
 
         architecture.md "A network outage is a first-class condition"): it must not consume
@@ -2687,18 +2267,15 @@ class TestCheckPrDiffGuard:
             patch(
                 "sova.core.pr_diff_guard.check_silent_revert",
                 new_callable=AsyncMock,
-                return_value=GuardResult(
-                    ok=False,
-                    reason="could not fetch origin/main to verify the diff",
-                    inconclusive=True,
-                ),
+                return_value=GuardResult(ok=False, reason=reason, files=files, inconclusive=inconclusive),
             ),
         ):
             mock_cfg.return_value.base_branch = "main"
             result = await _check_pr_diff_guard(agent)
 
         assert result.failure_reason is not None
-        assert result.network_blocked is True
+        assert reason in result.failure_reason
+        assert result.network_blocked is inconclusive
 
     async def test_branch_name_fetch_network_blocked_is_network_blocked_not_failed(self, tmp_path: Path) -> None:
         from unittest.mock import AsyncMock, MagicMock, patch

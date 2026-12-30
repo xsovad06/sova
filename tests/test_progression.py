@@ -541,9 +541,13 @@ class TestDeveloperRepeatedFailuresGate:
         return mock_session
 
     @pytest.mark.asyncio
-    async def test_below_threshold_passes(self) -> None:
-        engine = _make_engine(config=SupervisorConfig(max_developer_failures=3))
-        engine._session_factory = MagicMock(return_value=self._make_session(2))
+    @pytest.mark.parametrize(
+        ("max_failures", "failures"),
+        [pytest.param(3, 2, id="below-threshold"), pytest.param(0, 999, id="zero-disables-gate")],
+    )
+    async def test_failures_within_the_limit_pass(self, max_failures: int, failures: int) -> None:
+        engine = _make_engine(config=SupervisorConfig(max_developer_failures=max_failures))
+        engine._session_factory = MagicMock(return_value=self._make_session(failures))
         result = await check_repeated_failures_gate(
             42, engine._config.supervisor.max_developer_failures, engine._session_factory, role="developer"
         )
@@ -560,16 +564,6 @@ class TestDeveloperRepeatedFailuresGate:
         assert result.gate == "developer_repeated_failure"
         assert "42" in result.detail
         assert "3" in result.detail
-
-    @pytest.mark.asyncio
-    async def test_zero_disables_gate(self) -> None:
-        """max_developer_failures=0 disables the gate entirely."""
-        engine = _make_engine(config=SupervisorConfig(max_developer_failures=0))
-        engine._session_factory = MagicMock(return_value=self._make_session(999))
-        result = await check_repeated_failures_gate(
-            42, engine._config.supervisor.max_developer_failures, engine._session_factory, role="developer"
-        )
-        assert result is None
 
     @pytest.mark.asyncio
     async def test_db_error_fails_open(self) -> None:
@@ -670,18 +664,24 @@ class TestDeveloperRepeatedFailuresGateIntegration:
         assert result.gate == "developer_repeated_failure"
 
     @pytest.mark.asyncio
-    async def test_recent_success_resets_count(self, db_engine: TaskProgressionEngine) -> None:
-        """fail, fail, fail, succeed -> 0 failures since last success -> passes."""
+    @pytest.mark.parametrize(
+        "runs",
+        [
+            pytest.param(
+                [("42", "failed", 4), ("42", "failed", 3), ("42", "failed", 2), ("42", "done", 1)],
+                id="recent-success-resets-count",
+            ),
+            pytest.param([("42", "failed", 2), ("42", "failed", 1)], id="below-threshold"),
+            pytest.param([("99", "failed", 3), ("99", "failed", 2), ("99", "failed", 1)], id="other-issue"),
+        ],
+    )
+    async def test_under_three_failures_since_last_success_passes(
+        self, db_engine: TaskProgressionEngine, runs: list[tuple[str, str, int]]
+    ) -> None:
+        """Only this issue's failures after its last success count towards the threshold of 3."""
         async with db_engine._session_factory() as session:
             async with session.begin():
-                session.add_all(
-                    [
-                        self._dev_run("42", "failed", 4),
-                        self._dev_run("42", "failed", 3),
-                        self._dev_run("42", "failed", 2),
-                        self._dev_run("42", "done", 1),
-                    ]
-                )
+                session.add_all([self._dev_run(*run) for run in runs])
 
         result = await check_repeated_failures_gate(
             42, db_engine._config.supervisor.max_developer_failures, db_engine._session_factory, role="developer"
@@ -691,41 +691,6 @@ class TestDeveloperRepeatedFailuresGateIntegration:
     @pytest.mark.asyncio
     async def test_no_runs_passes(self, db_engine: TaskProgressionEngine) -> None:
         """No developer runs at all -> passes."""
-        result = await check_repeated_failures_gate(
-            42, db_engine._config.supervisor.max_developer_failures, db_engine._session_factory, role="developer"
-        )
-        assert result is None
-
-    @pytest.mark.asyncio
-    async def test_below_threshold_passes(self, db_engine: TaskProgressionEngine) -> None:
-        """2 failures (below threshold of 3) -> passes."""
-        async with db_engine._session_factory() as session:
-            async with session.begin():
-                session.add_all(
-                    [
-                        self._dev_run("42", "failed", 2),
-                        self._dev_run("42", "failed", 1),
-                    ]
-                )
-
-        result = await check_repeated_failures_gate(
-            42, db_engine._config.supervisor.max_developer_failures, db_engine._session_factory, role="developer"
-        )
-        assert result is None
-
-    @pytest.mark.asyncio
-    async def test_other_issue_not_counted(self, db_engine: TaskProgressionEngine) -> None:
-        """Failures on a different issue don't affect the count."""
-        async with db_engine._session_factory() as session:
-            async with session.begin():
-                session.add_all(
-                    [
-                        self._dev_run("99", "failed", 3),
-                        self._dev_run("99", "failed", 2),
-                        self._dev_run("99", "failed", 1),
-                    ]
-                )
-
         result = await check_repeated_failures_gate(
             42, db_engine._config.supervisor.max_developer_failures, db_engine._session_factory, role="developer"
         )
@@ -1344,21 +1309,19 @@ class TestMemoryGuardConfig:
         cfg = ProjectConfig()
         assert isinstance(cfg.memory_guard, MemoryGuardConfig)
 
-    def test_toml_loading(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        "toml",
+        [
+            "[memory_guard]\nblock_threshold_gb = 0.5\nwarn_threshold_gb = 3.0\n",
+            "[resources]\nmemory_block_threshold_gb = 0.5\nmemory_warn_threshold_gb = 3.0\n",
+        ],
+        ids=["memory-guard-section", "deprecated-resources-section-migrates"],
+    )
+    def test_toml_loading(self, tmp_path: Path, toml: str) -> None:
         from sova.config.loader import load_config
 
         toml_file = tmp_path / "sova.toml"
-        toml_file.write_text("[memory_guard]\nblock_threshold_gb = 0.5\nwarn_threshold_gb = 3.0\n")
-        cfg = load_config(tmp_path)
-        assert cfg.memory_guard.block_threshold_gb == 0.5
-        assert cfg.memory_guard.warn_threshold_gb == 3.0
-
-    def test_deprecated_resources_toml_migrates(self, tmp_path: Path) -> None:
-        """[resources] section in sova.toml migrates to memory_guard."""
-        from sova.config.loader import load_config
-
-        toml_file = tmp_path / "sova.toml"
-        toml_file.write_text("[resources]\nmemory_block_threshold_gb = 0.5\nmemory_warn_threshold_gb = 3.0\n")
+        toml_file.write_text(toml)
         cfg = load_config(tmp_path)
         assert cfg.memory_guard.block_threshold_gb == 0.5
         assert cfg.memory_guard.warn_threshold_gb == 3.0
@@ -2653,41 +2616,38 @@ class TestEvaluateAllRebase:
 
 class TestOwnershipGate:
     @pytest.mark.asyncio
-    async def test_respect_ownership_disabled_passes(self) -> None:
-        """When respect_ownership=False, all ownership checks are bypassed."""
+    @pytest.mark.parametrize(
+        ("respect_ownership", "github_user"),
+        [
+            pytest.param(False, "alice", id="respect-ownership-disabled"),
+            pytest.param(True, "", id="github-user-not-configured"),  # Fail-open on misconfiguration
+        ],
+    )
+    async def test_ownership_checks_are_bypassed(self, respect_ownership: bool, github_user: str) -> None:
         mock_adapter = AsyncMock()
-        mock_adapter.github_user = "alice"
+        mock_adapter.github_user = github_user
         block, _pr = await check_ownership_gate(
             42,
             is_integrate=False,
-            respect_ownership=False,
-            github_user="alice",
+            respect_ownership=respect_ownership,
+            github_user=github_user,
             repo="",
             adapter=mock_adapter,
         )
         assert block is None
 
     @pytest.mark.asyncio
-    async def test_unassigned_issue_passes(self) -> None:
-        """Unassigned issues pass (will be claimed on spawn)."""
-        mock_adapter = AsyncMock()
-        mock_adapter.github_user = "alice"
-        mock_adapter.get_task = AsyncMock(return_value=_task(42, state=TaskState.TRIAGED))
-        block, _pr = await check_ownership_gate(
-            42,
-            is_integrate=False,
-            respect_ownership=True,
-            github_user="alice",
-            repo="",
-            adapter=mock_adapter,
-        )
-        assert block is None
-
-    @pytest.mark.asyncio
-    async def test_issue_assigned_to_self_passes(self) -> None:
-        """Issues assigned to github_user pass."""
+    @pytest.mark.parametrize(
+        "assignees",
+        [
+            pytest.param([], id="unassigned"),  # Will be claimed on spawn
+            pytest.param(["alice"], id="assigned-to-self"),
+            pytest.param(["alice", "bob", "charlie"], id="self-among-several"),
+        ],
+    )
+    async def test_issue_not_owned_by_others_passes(self, assignees: list[str]) -> None:
         task = _task(42, state=TaskState.TRIAGED)
-        task.assignees = ["alice"]
+        task.assignees = assignees
         mock_adapter = AsyncMock()
         mock_adapter.github_user = "alice"
         mock_adapter.get_task = AsyncMock(return_value=task)
@@ -2702,10 +2662,10 @@ class TestOwnershipGate:
         assert block is None
 
     @pytest.mark.asyncio
-    async def test_issue_assigned_to_other_blocks(self) -> None:
-        """Issues assigned to a different user block."""
+    @pytest.mark.parametrize("assignees", [["bob"], ["bob", "charlie"]], ids=["one-other", "several-without-self"])
+    async def test_issue_assigned_to_others_blocks(self, assignees: list[str]) -> None:
         task = _task(42, state=TaskState.TRIAGED)
-        task.assignees = ["bob"]
+        task.assignees = assignees
         mock_adapter = AsyncMock()
         mock_adapter.github_user = "alice"
         mock_adapter.get_task = AsyncMock(return_value=task)
@@ -2720,43 +2680,6 @@ class TestOwnershipGate:
         assert block is not None
         assert block.gate == "ownership"
         assert "bob" in block.detail
-
-    @pytest.mark.asyncio
-    async def test_multi_assignee_with_self_passes(self) -> None:
-        """Multi-assignee issues pass if github_user is in the list."""
-        task = _task(42, state=TaskState.TRIAGED)
-        task.assignees = ["alice", "bob", "charlie"]
-        mock_adapter = AsyncMock()
-        mock_adapter.github_user = "alice"
-        mock_adapter.get_task = AsyncMock(return_value=task)
-        block, _pr = await check_ownership_gate(
-            42,
-            is_integrate=False,
-            respect_ownership=True,
-            github_user="alice",
-            repo="",
-            adapter=mock_adapter,
-        )
-        assert block is None
-
-    @pytest.mark.asyncio
-    async def test_multi_assignee_without_self_blocks(self) -> None:
-        """Multi-assignee issues block if github_user is not in the list."""
-        task = _task(42, state=TaskState.TRIAGED)
-        task.assignees = ["bob", "charlie"]
-        mock_adapter = AsyncMock()
-        mock_adapter.github_user = "alice"
-        mock_adapter.get_task = AsyncMock(return_value=task)
-        block, _pr = await check_ownership_gate(
-            42,
-            is_integrate=False,
-            respect_ownership=True,
-            github_user="alice",
-            repo="",
-            adapter=mock_adapter,
-        )
-        assert block is not None
-        assert block.gate == "ownership"
 
     @pytest.mark.asyncio
     @patch("sova.core.ownership.find_pr_for_issue", new_callable=AsyncMock)
@@ -2812,17 +2735,24 @@ class TestOwnershipGate:
         assert "bob" in block.detail
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "pr_lookup",
+        [
+            pytest.param({"return_value": None}, id="no-pr-uses-issue-assignee"),
+            pytest.param({"side_effect": Exception("Network error")}, id="failed-lookup-fails-open"),
+        ],
+    )
     @patch("sova.core.ownership.find_pr_for_issue", new_callable=AsyncMock)
-    async def test_review_phase_no_pr_uses_issue_assignee(self, mock_find_pr: AsyncMock) -> None:
-        """If PR not found during review phase, fall back to issue assignee."""
+    async def test_review_phase_without_a_pr_passes(
+        self, mock_find_pr: AsyncMock, pr_lookup: dict[str, object]
+    ) -> None:
         task = _task(42, state=TaskState.IN_REVIEW)
         task.assignees = ["alice"]
         mock_adapter = AsyncMock()
         mock_adapter.github_user = "alice"
         mock_adapter.repo = "owner/repo"
         mock_adapter.get_task = AsyncMock(return_value=task)
-
-        mock_find_pr.return_value = None  # No PR found
+        mock_find_pr.configure_mock(**pr_lookup)
 
         block, _pr = await check_ownership_gate(
             42,
@@ -2832,7 +2762,7 @@ class TestOwnershipGate:
             repo="owner/repo",
             adapter=mock_adapter,
         )
-        assert block is None  # Falls back to issue assignee (alice)
+        assert block is None
 
     @pytest.mark.asyncio
     async def test_review_phase_no_github_repo_uses_issue_assignee(self) -> None:
@@ -2855,8 +2785,9 @@ class TestOwnershipGate:
         assert block is None  # Falls back to issue assignee (alice)
 
     @pytest.mark.asyncio
-    async def test_precomputed_assignees_skips_api_call(self) -> None:
-        """When task_assignees is passed, get_task() is not called."""
+    @pytest.mark.parametrize("task_assignees", [["alice"], []], ids=["assigned-to-self", "unassigned"])
+    async def test_precomputed_assignees_skips_api_call(self, task_assignees: list[str]) -> None:
+        """When task_assignees is passed, even empty (unassigned, will be claimed), get_task() is not called."""
         mock_adapter = AsyncMock()
         mock_adapter.github_user = "alice"
         mock_adapter.get_task = AsyncMock()
@@ -2867,7 +2798,7 @@ class TestOwnershipGate:
             github_user="alice",
             repo="",
             adapter=mock_adapter,
-            task_assignees=["alice"],
+            task_assignees=task_assignees,
         )
         assert block is None
         mock_adapter.get_task.assert_not_awaited()
@@ -2892,24 +2823,6 @@ class TestOwnershipGate:
         mock_adapter.get_task.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_precomputed_empty_assignees_passes(self) -> None:
-        """Precomputed empty assignees list passes (unassigned, will be claimed)."""
-        mock_adapter = AsyncMock()
-        mock_adapter.github_user = "alice"
-        mock_adapter.get_task = AsyncMock()
-        block, _pr = await check_ownership_gate(
-            42,
-            is_integrate=False,
-            respect_ownership=True,
-            github_user="alice",
-            repo="",
-            adapter=mock_adapter,
-            task_assignees=[],
-        )
-        assert block is None
-        mock_adapter.get_task.assert_not_awaited()
-
-    @pytest.mark.asyncio
     async def test_adapter_get_task_fails_open(self) -> None:
         """If adapter.get_task() fails, fail-open (log warning and proceed)."""
         mock_adapter = AsyncMock()
@@ -2924,43 +2837,6 @@ class TestOwnershipGate:
             adapter=mock_adapter,
         )
         assert block is None  # Fail-open
-
-    @pytest.mark.asyncio
-    @patch("sova.core.ownership.find_pr_for_issue", new_callable=AsyncMock)
-    async def test_find_pr_fails_open(self, mock_find_pr: AsyncMock) -> None:
-        """If find_pr_for_issue() fails during review phase, fall back to issue assignee."""
-        task = _task(42, state=TaskState.IN_REVIEW)
-        task.assignees = ["alice"]
-        mock_adapter = AsyncMock()
-        mock_adapter.github_user = "alice"
-        mock_adapter.repo = "owner/repo"
-        mock_adapter.get_task = AsyncMock(return_value=task)
-        mock_find_pr.side_effect = Exception("Network error")
-
-        block, _pr = await check_ownership_gate(
-            42,
-            is_integrate=True,
-            respect_ownership=True,
-            github_user="alice",
-            repo="owner/repo",
-            adapter=mock_adapter,
-        )
-        assert block is None  # Fail-open on exception
-
-    @pytest.mark.asyncio
-    async def test_github_user_not_configured_fails_open(self) -> None:
-        """When github_user is empty, ownership gate fails open."""
-        mock_adapter = AsyncMock()
-        mock_adapter.github_user = ""
-        block, _pr = await check_ownership_gate(
-            42,
-            is_integrate=False,
-            respect_ownership=True,
-            github_user="",
-            repo="",
-            adapter=mock_adapter,
-        )
-        assert block is None  # Fail-open on misconfiguration
 
     @pytest.mark.asyncio
     @patch("sova.runs.lifecycle.start_agent", new_callable=AsyncMock)
@@ -3426,23 +3302,17 @@ class TestRefineInReviewAction:
         assert pr.number == 55
 
     @pytest.mark.asyncio
-    async def test_no_sova_review_with_auto_integrate_returns_checkpoint(self) -> None:
-        engine = _make_engine(SupervisorConfig(auto_integrate=True))
-        engine._find_pr_for_issue = AsyncMock(return_value=PRInfo(number=55, url=""))
-        engine._fetch_enriched_pr = AsyncMock(return_value=_green_enriched_pr())
-        with patch(
-            "sova.supervisor.progression.resolve_sova_verdict",
-            new_callable=AsyncMock,
-            return_value={"has_sova_review": False, "verdict": None, "finding_count": 0, "reviewed_at": None},
-        ):
-            action, pr = await engine._refine_in_review_action(42)
-        assert action == ProgressionAction.CHECKPOINT_NEEDED
-        assert pr is not None
-        assert pr.number == 55
-
-    @pytest.mark.asyncio
-    async def test_no_sova_review_auto_integrate_disabled_returns_checkpoint(self) -> None:
-        engine = _make_engine(SupervisorConfig(auto_integrate=False, auto_address_review=True))
+    @pytest.mark.parametrize(
+        "config",
+        [
+            pytest.param(SupervisorConfig(auto_integrate=True), id="auto-integrate"),
+            pytest.param(
+                SupervisorConfig(auto_integrate=False, auto_address_review=True), id="auto-integrate-disabled"
+            ),
+        ],
+    )
+    async def test_no_sova_review_returns_checkpoint(self, config: SupervisorConfig) -> None:
+        engine = _make_engine(config)
         engine._find_pr_for_issue = AsyncMock(return_value=PRInfo(number=55, url=""))
         engine._fetch_enriched_pr = AsyncMock(return_value=_green_enriched_pr())
         with patch(
@@ -3486,7 +3356,8 @@ class TestRefineInReviewAction:
         assert pr.number == 55
 
     @pytest.mark.asyncio
-    async def test_verdict_post_failed_returns_checkpoint(self) -> None:
+    @pytest.mark.parametrize("verdict", ["post_failed", None], ids=["post-failed", "no-verdict"])
+    async def test_review_without_a_posted_verdict_returns_checkpoint(self, verdict: str | None) -> None:
         engine = _make_engine(SupervisorConfig(auto_integrate=True))
         engine._find_pr_for_issue = AsyncMock(return_value=PRInfo(number=55, url=""))
         engine._fetch_enriched_pr = AsyncMock(return_value=_green_enriched_pr())
@@ -3495,7 +3366,7 @@ class TestRefineInReviewAction:
             new_callable=AsyncMock,
             return_value={
                 "has_sova_review": True,
-                "verdict": "post_failed",
+                "verdict": verdict,
                 "finding_count": 0,
                 "reviewed_at": "2026-01-01",
                 "review_head_sha": None,
@@ -3507,43 +3378,9 @@ class TestRefineInReviewAction:
         assert pr.number == 55
 
     @pytest.mark.asyncio
-    async def test_verdict_none_with_review_returns_checkpoint(self) -> None:
-        engine = _make_engine(SupervisorConfig(auto_integrate=True))
-        engine._find_pr_for_issue = AsyncMock(return_value=PRInfo(number=55, url=""))
-        engine._fetch_enriched_pr = AsyncMock(return_value=_green_enriched_pr())
-        with patch(
-            "sova.supervisor.progression.resolve_sova_verdict",
-            new_callable=AsyncMock,
-            return_value={
-                "has_sova_review": True,
-                "verdict": None,
-                "finding_count": 0,
-                "reviewed_at": "2026-01-01",
-                "review_head_sha": None,
-            },
-        ):
-            action, pr = await engine._refine_in_review_action(42)
-        assert action == ProgressionAction.CHECKPOINT_NEEDED
-        assert pr is not None
-        assert pr.number == 55
-
-    @pytest.mark.asyncio
-    async def test_verdict_check_failure_returns_checkpoint(self) -> None:
-        engine = _make_engine(SupervisorConfig(auto_integrate=True, auto_address_review=True))
-        engine._find_pr_for_issue = AsyncMock(return_value=PRInfo(number=55, url=""))
-        with patch(
-            "sova.supervisor.progression.resolve_sova_verdict",
-            new_callable=AsyncMock,
-            side_effect=Exception("DB error"),
-        ):
-            action, pr = await engine._refine_in_review_action(42)
-        assert action == ProgressionAction.CHECKPOINT_NEEDED
-        assert pr is not None
-        assert pr.number == 55
-
-    @pytest.mark.asyncio
-    async def test_verdict_check_failure_with_no_auto_integrate_returns_checkpoint(self) -> None:
-        engine = _make_engine(SupervisorConfig(auto_integrate=False, auto_address_review=True))
+    @pytest.mark.parametrize("auto_integrate", [True, False], ids=["auto-integrate", "auto-integrate-disabled"])
+    async def test_verdict_check_failure_returns_checkpoint(self, auto_integrate: bool) -> None:
+        engine = _make_engine(SupervisorConfig(auto_integrate=auto_integrate, auto_address_review=True))
         engine._find_pr_for_issue = AsyncMock(return_value=PRInfo(number=55, url=""))
         with patch(
             "sova.supervisor.progression.resolve_sova_verdict",
@@ -3838,21 +3675,20 @@ class TestRateLimitGate:
 
 class TestCIBudgetGate:
     @pytest.mark.asyncio
-    async def test_non_developer_skips(self) -> None:
+    @pytest.mark.parametrize(
+        ("is_developer", "github_repo", "ci_block_minutes"),
+        [
+            pytest.param(False, "owner/repo", 50, id="non-developer"),
+            pytest.param(True, "", 50, id="no-repo"),
+            pytest.param(True, "owner/repo", 0, id="block-threshold-zero"),
+        ],
+    )
+    async def test_skips(self, is_developer: bool, github_repo: str, ci_block_minutes: int) -> None:
         result = await check_ci_budget_gate(
-            is_developer=False, github_user="user", github_repo="owner/repo", ci_block_minutes=50
-        )
-        assert result is None
-
-    @pytest.mark.asyncio
-    async def test_no_repo_skips(self) -> None:
-        result = await check_ci_budget_gate(is_developer=True, github_user="user", github_repo="", ci_block_minutes=50)
-        assert result is None
-
-    @pytest.mark.asyncio
-    async def test_block_threshold_zero_skips(self) -> None:
-        result = await check_ci_budget_gate(
-            is_developer=True, github_user="user", github_repo="owner/repo", ci_block_minutes=0
+            is_developer=is_developer,
+            github_user="user",
+            github_repo=github_repo,
+            ci_block_minutes=ci_block_minutes,
         )
         assert result is None
 
@@ -3935,11 +3771,25 @@ class TestHumanInvolvementGate:
         result = await check_human_involvement_gate(1, ["area: dashboard", "priority: high"])
         assert result is None
 
-    async def test_human_only_label_blocks(self) -> None:
-        result = await check_human_involvement_gate(1, ["agent:human-only"])
+    @pytest.mark.parametrize(
+        ("labels", "detail"),
+        [
+            pytest.param(["agent:human-only"], "human-only", id="human-only"),
+            pytest.param(["type: epic"], "type: epic", id="epic"),
+            pytest.param(["agent:on-hold"], "agent:on-hold", id="on-hold"),
+            pytest.param(
+                ["agent:human-only", "agent:interactive-recommended"], "human-only", id="human-only-over-interactive"
+            ),
+            # A held ticket keeps `agent:ready`; the hold must still stop the spawn.
+            pytest.param(["agent:ready", "agent:on-hold"], "agent:on-hold", id="on-hold-ready-ticket"),
+            pytest.param(["agent:on-hold", "agent:human-only"], "human-only", id="human-only-over-on-hold"),
+        ],
+    )
+    async def test_label_blocks(self, labels: list[str], detail: str) -> None:
+        result = await check_human_involvement_gate(1, labels)
         assert result is not None
         assert result.gate == "human_involvement"
-        assert "human-only" in result.detail
+        assert detail in result.detail
 
     async def test_interactive_recommended_label_blocks(self) -> None:
         result = await check_human_involvement_gate(1, ["agent:interactive-recommended"])
@@ -3948,21 +3798,10 @@ class TestHumanInvolvementGate:
         assert "interactive-recommended" in result.detail
         assert "manual start only" in result.detail
 
-    async def test_both_labels_blocks_human_only(self) -> None:
-        result = await check_human_involvement_gate(1, ["agent:human-only", "agent:interactive-recommended"])
-        assert result is not None
-        assert "human-only" in result.detail
-
     async def test_case_insensitive(self) -> None:
         result = await check_human_involvement_gate(1, ["Agent:Human-Only"])
         assert result is not None
         assert result.gate == "human_involvement"
-
-    async def test_epic_label_blocks(self) -> None:
-        result = await check_human_involvement_gate(1, ["type: epic"])
-        assert result is not None
-        assert result.gate == "human_involvement"
-        assert "type: epic" in result.detail
 
     async def test_epic_label_blocks_post_development_candidate_too(self) -> None:
         """Unlike the local-record fallback, the `type: epic` label block is
@@ -3981,27 +3820,10 @@ class TestHumanInvolvementGate:
         result = await check_human_involvement_gate(1, ["agent:ready"])
         assert result is None
 
-    async def test_on_hold_label_blocks(self) -> None:
-        result = await check_human_involvement_gate(1, ["agent:on-hold"])
-        assert result is not None
-        assert result.gate == "human_involvement"
-        assert "agent:on-hold" in result.detail
-
-    async def test_on_hold_label_blocks_a_ready_ticket(self) -> None:
-        """A held ticket keeps `agent:ready`; the hold must still stop the spawn."""
-        result = await check_human_involvement_gate(1, ["agent:ready", "agent:on-hold"])
-        assert result is not None
-        assert "agent:on-hold" in result.detail
-
     async def test_on_hold_label_blocks_post_development_candidate_too(self) -> None:
         result = await check_human_involvement_gate(1, ["agent:on-hold"], candidate="spawn_integrate")
         assert result is not None
         assert result.gate == "human_involvement"
-
-    async def test_human_only_wins_over_on_hold(self) -> None:
-        result = await check_human_involvement_gate(1, ["agent:on-hold", "agent:human-only"])
-        assert result is not None
-        assert "human-only" in result.detail
 
     async def test_gate_takes_no_dependency_graph(self) -> None:
         """The gate must classify on labels alone, never against a real graph.
