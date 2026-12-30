@@ -200,3 +200,16 @@ class TestModelAliasesConfig:
         """select_model sits alongside its sibling resolvers in the public surface."""
         assert llm_pkg.select_model is client.select_model
         assert "select_model" in llm_pkg.__all__
+
+
+class TestResolveAliasPinnedIdDrift:
+    """Issue #1029: a pinned ID reached directly (not via a tier alias) whose backend drifted."""
+
+    def test_vertex_pinned_id_used_directly_corrects_on_firstparty(self) -> None:
+        """agent.model pinned to a Vertex snapshot ID, deployment since moved off Vertex."""
+        pinned = tier_candidates_for(Backend.VERTEX, "sonnet")[0]
+        cfg = LLMConfig(provider="claude-code")
+        with patch.dict("os.environ", {}, clear=True):
+            resolved = client.resolve_alias(pinned, cfg)
+        assert resolved == resolve_model_alias("sonnet")
+        assert resolved != pinned

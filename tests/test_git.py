@@ -2163,3 +2163,43 @@ class TestFindPRCachedMiss:
             result = await pr.find_pr_for_issue_checked("42", repo="acme/widgets", trust_cached_miss=False)
         assert result == found
         impl.assert_not_awaited()
+
+
+class TestRebaseStashRealRepo:
+    """The address-review rebase stash against a real repository (review of #1402)."""
+
+    @staticmethod
+    def _env(invariant_repo: InvariantRepo, monkeypatch: pytest.MonkeyPatch) -> None:
+        for key, value in invariant_repo.env.items():
+            if key.startswith("GIT_"):
+                monkeypatch.setenv(key, value)
+
+    async def test_dirty_tracked_spec_is_stashed_and_restored(
+        self, invariant_repo: InvariantRepo, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`.claude/specs/` is not excluded here: an unstashed tracked edit would make `git rebase` refuse."""
+        self._env(invariant_repo, monkeypatch)
+        work = invariant_repo.dir
+        invariant_repo.write(".claude/specs/7-thing.md", "v1\n")
+        invariant_repo.land_on_main("chore(docs): add spec")
+        invariant_repo.start_branch("feat/work")
+        invariant_repo.write("feature.txt", "feature\n")
+        invariant_repo.commit("feat(core): feature")
+        invariant_repo.git("checkout", "-q", "main")
+        invariant_repo.write("upstream.txt", "upstream\n")
+        invariant_repo.land_on_main("chore(docs): upstream")
+        invariant_repo.git("checkout", "-q", "feat/work")
+
+        spec = work / ".claude" / "specs" / "7-thing.md"
+        spec.write_text("edited\n", encoding="utf-8")
+        invariant_repo.write(".claude/sova.db", "live")
+        invariant_repo.write(".sova/test-baseline.json", "{}\n")
+        invariant_repo.git("add", "-f", ".sova/test-baseline.json", ".claude/sova.db")
+
+        result, _cost = await rebase_with_conflict_resolution("main", cwd=work)
+
+        assert result.success, result.error
+        assert spec.read_text(encoding="utf-8") == "edited\n"
+        assert (work / "upstream.txt").exists()
+        assert (work / ".claude" / "sova.db").read_text(encoding="utf-8") == "live"
+        assert invariant_repo.git("stash", "list") == ""
