@@ -28,13 +28,16 @@ import hashlib
 import json
 import re
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
+from sova.adapters import operator_decision
 from sova.config.loader import load_config
 from sova.dashboard.services import feed_narration as narrate
+from sova.dashboard.services import finding_decisions
 from sova.utils.logging import get_logger
+from sova.utils.review_markers import QUESTION_MAX_CHARS
 from sova.utils.shell import run
 from sova.work.feed import FeedEventSeverity, emit_safe
 
@@ -56,7 +59,7 @@ _DEFAULT_START_ROLE = "developer"
 _MAX_ID_DIGITS = 18
 _MAX_ID = 2**63 - 1
 # Params that may be long or hold pasted text, left out of logs and feed metadata.
-_UNLOGGED_PARAMS = frozenset({"body"})
+_UNLOGGED_PARAMS = frozenset({"body", "text"})
 
 
 class ProposalRejected(ValueError):
@@ -789,6 +792,105 @@ async def _execute_file_issue(proposal: Proposal, ctx: ActionContext, draft: _Dr
     return result
 
 
+# Decide a finding an address cycle left for the operator.
+
+
+def _validate_answer_finding(params: dict[str, Any]) -> dict[str, Any]:
+    _only(params, {"pr_number", "finding", "decision", "text", "rerun"})
+    decision = _text(params, "decision", 20)
+    if decision not in ("accept", "answer"):
+        raise ProposalRejected(f"decision must be accept or answer, got {decision!r}")
+    rerun = params.get("rerun", decision == "answer")
+    if not isinstance(rerun, bool):
+        raise ProposalRejected("rerun must be true or false")
+    if rerun and decision == "accept":
+        raise ProposalRejected(
+            "rerun applies to an answer only: leave it out for accept "
+            "(accepting the last undecided finding starts the run earlier answers wait for)"
+        )
+    return {
+        "pr_number": _positive_int(params, "pr_number"),
+        "finding": _text(params, "finding", 200),
+        "decision": decision,
+        "text": _text(params, "text", QUESTION_MAX_CHARS),
+        "rerun": rerun,
+    }
+
+
+def _finding_decision(proposal: Proposal) -> finding_decisions.Decision:
+    p = proposal.params
+    return finding_decisions.Decision(
+        pr_number=p["pr_number"], ref=p["finding"], accept=p["decision"] == "accept", text=p["text"], rerun=p["rerun"]
+    )
+
+
+async def _preview_answer_finding(proposal: Proposal, ctx: ActionContext) -> _Draft:
+    decision = _finding_decision(proposal)
+    pr = decision.pr_number
+    what = "Accept" if decision.accept else "Answer"
+    summary = f"{what} a finding on PR #{pr}" + (" and start Address PR" if decision.rerun else "")
+    try:
+        target = await finding_decisions.load_target(ctx.project_dir, decision)
+    except finding_decisions.DecisionError as exc:
+        # Blocked rather than rejected: a card whose finding was settled meanwhile then says so.
+        return _Draft(summary, (), exc.user_message, {"refused": exc.user_message})
+    found = target.finding
+    where = "on its review thread and in the address summary" if found.thread_ids else "in the address summary"
+    lines = [
+        f"Finding: {found.finding}",
+        f"Question: {found.question or 'the agent gave none'}",
+        f"Post {where}: {operator_decision.shown_text(target.text)}",
+    ]
+    owes_rerun = decision.accept and finding_decisions.owes_rerun(target)
+    if decision.accept:
+        if owes_rerun:
+            lines.append("Close the finding as it is, then start one Address PR run for your earlier answers")
+            lines += filter(None, [await _rerun_cost(pr, target.cfg, ctx)])
+        else:
+            lines.append("Close the finding as it is: no agent starts and no address cycle is counted")
+    elif decision.rerun:
+        lines.append("Start one Address PR run that carries out this answer, through the start guards")
+        lines += filter(None, [await _rerun_cost(pr, target.cfg, ctx)])
+    else:
+        lines.append("Leave the finding open: no run is started")
+    # A reply since the preview changes what the operator is deciding.
+    threads = {t: _last_thread_comment(target.snapshot.threads[t]) for t in found.thread_ids}
+    facts = {
+        "head": target.head_sha,
+        "version": found.version,
+        "answer": found.answer,
+        "threads": threads,
+        "owes_rerun": owes_rerun,
+    }
+    blocked = await finding_decisions.running_refusal(decision, ctx.project_dir)
+    return _Draft(summary, tuple(lines), blocked, {**facts, "running": blocked})
+
+
+def _last_thread_comment(thread: dict) -> Any:
+    nodes = (thread.get("lastComment") or {}).get("nodes") or [{}]
+    return (nodes[-1] or {}).get("databaseId")
+
+
+async def _rerun_cost(pr_number: int, cfg: Any, ctx: ActionContext) -> str:
+    from sova.dashboard.services.work_item_service import verdict_rerun_note
+    from sova.work.verdict import resolve_verdict_for_pr
+
+    verdict = await resolve_verdict_for_pr(None, pr_number=pr_number, project_dir=ctx.project_dir, config=cfg)
+    return verdict_rerun_note(verdict, cfg)
+
+
+async def _execute_answer_finding(proposal: Proposal, ctx: ActionContext, draft: _Draft) -> dict[str, Any]:
+    _require_request_project(ctx)
+    decision = replace(
+        _finding_decision(proposal), version=draft.facts["version"], owes_rerun=draft.facts["owes_rerun"]
+    )
+    try:
+        result = await finding_decisions.decide(ctx.project_dir, decision)
+    except finding_decisions.DecisionError as exc:
+        raise ActionFailed(exc.user_message) from exc
+    return {"outcome": result.message, "run_id": result.run_id}
+
+
 # Registry --------------------------------------------------------------------
 
 
@@ -846,6 +948,10 @@ KINDS: dict[str, ActionKind] = {
             _execute_handoff_dismiss,
         ),
         ActionKind("file_issue", "File", _validate_file_issue, _preview_file_issue, _execute_file_issue),
+        ActionKind(
+            "answer_finding", "Post decision", _validate_answer_finding, _preview_answer_finding,
+            _execute_answer_finding,
+        ),
     )
 }  # fmt: skip
 

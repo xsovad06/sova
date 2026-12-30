@@ -62,6 +62,7 @@ from sova.utils.logging import get_logger
 from sova.work.state import (
     WorkItemState,
     WorkStage,
+    answered_count,
     stage_color,
     stage_label,
     start_action,
@@ -1401,7 +1402,8 @@ def _needs_details(item: dict) -> dict:
     if kind == "decision":
         waiting = item.get("waiting_findings") or []
         details["waiting_findings"] = waiting
-        details["reason"] = waiting_clause(len(waiting))
+        details["rerun_note"] = item.get("rerun_note") or ""
+        details["reason"] = waiting_clause(len(waiting), answered_count(waiting))
     if kind == "failed_run":
         details["retry_allowed"] = item.get("lane") != "interactive" and _retry_allowed(
             item, last_run.get("role") or "developer"

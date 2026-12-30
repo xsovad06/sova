@@ -1,10 +1,11 @@
 // Phone page, "Waiting on you": the handoffs an agent left for a human (GET /handoff) and the supervisor's pending
 // plan (GET /supervisor/plan), each named by its issue's title (phone/summary.js, from the Work board) and with the
-// buttons that answer it.
+// buttons that answer it, and the PRs whose last address cycle left findings for the user. Those come from the board
+// summary.js already read, and only link to their card on the Work page, where the decision is taken.
 //
-// Every load replaces the whole section, its empty state included. The two sources load independently: one that
+// Every load replaces the whole section, its empty state included. The sources load independently: one that
 // fails shows an error line in its place, never its previous rows (an old list must not pass for the current one),
-// while the other still shows, and the failure retries on a timer. A sequence counter drops a slow response that a
+// while the others still show, and the failure retries on a timer. A sequence counter drops a slow response that a
 // newer load has already overtaken. Handoff files the server could not read, or that the pipeline
 // ignores, are reported above the list so "nothing waiting" is never shown while one may be hiding.
 //
@@ -15,7 +16,7 @@
 import { registerActions } from '../../components/actions.js';
 import { postJson, setSectionError, setSectionHtml } from './api.js';
 import { loadRunning } from './running.js';
-import { onTitles, titleOf } from './summary.js';
+import { onTitles, titleOf, waitingPrs } from './summary.js';
 
 var _SECTION = 'phone-waiting';
 // A failed read retries on this timer: an open socket with no change to push would otherwise never reload it.
@@ -113,6 +114,27 @@ function _planRow(d) {
   '</li>';
 }
 
+// A PR that waits for the user's decision on findings: the whole row opens its card, on the Work page.
+function _decisionRow(entry) {
+  var key = entry.number != null ? String(entry.number) : 'pr:' + entry.pr_number;
+  return '<li class="min-w-0"><a class="sova-card sova-phone-row sova-phone-needs flex flex-col gap-1.5 min-w-0" href="' +
+      escapeHtml(pageUrl('/work?card=' + encodeURIComponent(key))) + '">' +
+    '<span class="flex flex-wrap items-center gap-2 min-w-0">' +
+      '<span class="text-sm font-semibold text-accent tabular-nums">PR #' + escapeHtml(entry.pr_number) + '</span>' +
+      badgeHtml('Decision', { color: 'peach' }) + '</span>' +
+    (entry.title ? '<span class="text-sm font-semibold text-gray-100 truncate">' + escapeHtml(entry.title) + '</span>' : '') +
+    '<span class="text-sm text-gray-400 break-words">' + escapeHtml(entry.reason || '') + '</span></a></li>';
+}
+
+// The PRs waiting for a decision that no listed handoff already stands for (by its issue or its PR).
+function _undecidedPrs(handoffs) {
+  return (waitingPrs() || []).filter(function(e) {
+    return !handoffs.some(function(h) {
+      return Number(h.pr_number) === e.pr_number || (e.number != null && _ref(h) === String(e.number));
+    });
+  });
+}
+
 function _healthNote(handoff) {
   var unreadable = handoff.unreadable_handoffs || [];
   var invalid = handoff.schema_invalid_handoffs || [];
@@ -162,19 +184,29 @@ function _render() {
   var handoffs = _last.handoff
     ? (_last.handoff.handoffs || []).filter(function(h) { return h.status === 'awaiting_action'; }) : [];
   var pending = _last.plan ? _last.plan.pending || [] : [];
+  var prs = _undecidedPrs(handoffs);
+  if (!_last.handoff && !_last.plan && !prs.length) {
+    setText('phone-waiting-count', '');
+    setSectionError(_SECTION, 'Could not load what is waiting on you. It retries on its own.');
+    return;
+  }
   var health = _last.handoff ? _healthNote(_last.handoff) : '';
   var listedKeys = handoffs.map(function(h) { return 'phone-h:' + _ref(h); })
     .concat(pending.map(function(d) { return 'phone-p:' + d.issue_number; }));
   var html = _noticeHtml() + _outcomeHtml(listedKeys) + health;
   if (!_last.handoff) html += _sourceError('Could not load the handoffs. It retries on its own.');
   if (!_last.plan) html += _sourceError('Could not load the supervisor plan. It retries on its own.');
-  // A count is shown only when both sources loaded: one that failed leaves it unknown, never the other's number.
-  setText('phone-waiting-count', _last.handoff && _last.plan ? String(handoffs.length + pending.length) : '');
-  if (handoffs.length || pending.length) {
+  if (waitingPrs() === null) html += _sourceError('Could not load the PRs waiting for your decision. It retries on its own.');
+  // A count is shown only when every source loaded: one that failed leaves it unknown, never the others' number.
+  var complete = !!(_last.handoff && _last.plan && waitingPrs());
+  setText('phone-waiting-count', complete ? String(handoffs.length + prs.length + pending.length) : '');
+  if (handoffs.length || prs.length || pending.length) {
     html += '<ul class="flex flex-col gap-2 min-w-0">' +
-      handoffs.map(_handoffRow).join('') + pending.map(_planRow).join('') + '</ul>';
-  } else if (!health && _last.handoff && _last.plan) {
+      prs.map(_decisionRow).join('') + handoffs.map(_handoffRow).join('') + pending.map(_planRow).join('') + '</ul>';
+  } else if (!health && complete) {
     html += emptyStateHtml('Nothing is waiting on you');
+  } else if (waitingPrs() === undefined) {
+    html += '<p class="text-sm text-gray-500">Checking the pull requests...</p>';
   }
   setSectionHtml(_SECTION, html);
 }
@@ -185,14 +217,8 @@ export async function loadWaiting() {
   if (seq !== _seq) return;
   var handoff = settled[0].status === 'fulfilled' ? settled[0].value : null;
   var plan = settled[1].status === 'fulfilled' ? settled[1].value : null;
-  if (!handoff && !plan) {
-    _last = null;
-    setText('phone-waiting-count', '');
-    setSectionError(_SECTION, 'Could not load what is waiting on you. It retries on its own.');
-  } else {
-    _last = { handoff: handoff, plan: plan };
-    _render();
-  }
+  _last = { handoff: handoff, plan: plan };
+  _render();
   if ((!handoff || !plan) && !_retry) _retry = setTimeout(function() { _retry = 0; loadWaiting(); }, _RETRY_MS);
 }
 

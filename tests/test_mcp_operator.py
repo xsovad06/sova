@@ -41,7 +41,7 @@ from sova.runs.pool import get_project_agents
 from sova.runs.validation import unknown_role_message
 from sova.supervisor.decisions import resolve_project_slug, set_pending_plan
 from sova.supervisor.progression import ProgressionAction, ProgressionDecision
-from sova.utils.review_markers import format_address_summary
+from sova.utils.review_markers import decide_waiting_row, format_address_summary
 from sova.work import pr_state
 from sova.work.verdict import parse_review_history
 from tests.conftest import InvariantRepo
@@ -1229,7 +1229,7 @@ class TestExplainIssue:
         assert result["failed_step"]["status"] == "not_applicable"
 
     @staticmethod
-    def _open_pr(monkeypatch: pytest.MonkeyPatch, *open_threads: str) -> None:
+    def _open_pr(monkeypatch: pytest.MonkeyPatch, *open_threads: str, answer: str = "") -> None:
         """PR 7 is open, and its newest address summary left thread T1 for the operator."""
         row = {
             "file": "a.py",
@@ -1239,6 +1239,8 @@ class TestExplainIssue:
             "waiting": [("thread:T1", 991)],
         }
         body = format_address_summary([row], head_sha="a" * 40)
+        if answer:
+            body = decide_waiting_row(body, "thread:T1", answer, accept=False)
         review = {"state": "COMMENTED", "body": body, "submitted_at": "2026-12-18T10:00:00Z", "author": "me"}
         verdict = parse_review_history([review], trusted_login="me")
         pr = {
@@ -1265,6 +1267,16 @@ class TestExplainIssue:
         monkeypatch.setattr(mcp_service, "_git_get_pr_status", status)
         monkeypatch.setattr(pr_state, "list_open_prs_with_state", open_prs)
         monkeypatch.setattr(work_item_service, "resolve_verdict_for_pr", resolved)
+
+    @pytest.mark.parametrize("answer", ["", "Use 16%."])
+    async def test_a_waiting_finding_names_itself_for_a_proposal(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: str
+    ) -> None:
+        """The ref is what ``answer_finding`` takes, and an answer already given is not asked for again."""
+        self._open_pr(monkeypatch, "T1", answer=answer)
+        await self._add(TaskRun(issue_number="8", role="command:address-pr", status="done", pr_number=7))
+        (found,) = (await explain_issue("8", None, tmp_path))["pr"]["work_state"]["waiting_findings"]
+        assert (found["ref"], found["answer"]) == ("thread:T1", answer)
 
     async def test_a_running_agent_and_a_thread_raised_since_change_the_state(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

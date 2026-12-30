@@ -159,8 +159,8 @@ class TestNarration:
             feed_narration.did("rebase", None),
             feed_narration.needs_approval(),
             feed_narration.review_exhausted(),
-            feed_narration.needs_decision(1),
-            feed_narration.needs_decision(2),
+            feed_narration.needs_decision(1, 0),
+            feed_narration.needs_decision(2, 2),
             feed_narration.watchdog_kill("no_output"),
             feed_narration.running("develop", 4),
             feed_narration.nothing_today(),
@@ -322,6 +322,22 @@ class TestAttention:
         assert (item["kind"], item["key"], item["pr_number"]) == ("review_exhausted", "issue:31", 310)
         assert item["identity"] == "review_exhausted:issue:31:pr:310"
         assert item["text"] == "I need you: the review budget ran out."
+
+    @pytest.mark.parametrize(
+        ("answers", "text"),
+        [
+            (["Lower it.", ""], "I need you: 1 finding waits for your decision."),
+            (["Lower it."], "I need you: your answer waits for a rerun."),
+        ],
+    )
+    async def test_findings_left_for_the_user_say_what_is_still_owed(
+        self, monkeypatch: pytest.MonkeyPatch, answers: list[str], text: str
+    ) -> None:
+        rows = [{"answer": answer} for answer in answers]
+        item = {"issue_number": 33, "pr_number": 330, "state": "pr_needs_decision", "waiting_findings": rows}
+        self.work_items(monkeypatch, [item])
+        [need] = (await build_activity(None, "UTC", now=NOW))["attention"]
+        assert (need["kind"], need["text"]) == ("needs_decision", text)
 
     @staticmethod
     def work_items(monkeypatch: pytest.MonkeyPatch, items: list[dict] | None) -> None:

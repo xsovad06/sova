@@ -1655,6 +1655,8 @@ a.feed-period:hover { color: rgb(var(--ctp-text-rgb)); text-decoration: underlin
 .feed-proposal-title { font-size: 0.875rem; font-weight: 600; }
 .feed-proposal-reason { color: rgb(var(--ctp-subtext1-rgb)); white-space: pre-wrap; }
 .feed-proposal-lines { margin: 0; padding-left: 1.125rem; list-style: disc; display: flex; flex-direction: column; gap: 0.125rem; }
+/* A text to be posted keeps its own line breaks. */
+.feed-proposal-lines li { white-space: pre-line; }
 .feed-proposal-lines li::marker { color: rgb(var(--ctp-overlay1-rgb)); }
 .feed-proposal-note { font-size: 0.75rem; }
 .feed-proposal-note.is-notice { color: var(--ctp-yellow); }

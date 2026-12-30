@@ -88,7 +88,11 @@ _PROPOSE_DESCRIPTION = (
     "handoff that has no issue; never give both); file_issue {title, body, labels, "
     "comment_on?} drafts an issue in the project's issue template (Objective, Detailed Description, Acceptance "
     "Criteria, Files / Modules to Change, Out of Scope / Constraints, References) or, with comment_on, adds the body "
-    "to that open issue as a comment. Each proposal names its own targets; there is no force, bulk or all option."
+    "to that open issue as a comment; answer_finding {pr_number, finding, decision, text, rerun?} decides a finding an "
+    "address cycle left for the operator, finding being its ref in sova_explain_issue's waiting_findings and text the "
+    "operator's own words, posted on the PR: decision accept closes it as it is with text as the reason, decision "
+    "answer posts text and starts one Address PR run that carries it out (rerun false only posts it, for when another "
+    "finding still needs an answer). Each proposal names its own targets; there is no force, bulk or all option."
 )
 
 

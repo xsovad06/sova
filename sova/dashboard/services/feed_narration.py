@@ -119,9 +119,10 @@ def review_exhausted() -> str:
     return f"{NEED_YOU} the review budget ran out."
 
 
-def needs_decision(count: int) -> str:
-    """The attention line of a PR whose address cycle left ``count`` findings only the user can decide."""
-    return f"{NEED_YOU} {waiting_clause(count)}."
+def needs_decision(count: int, answered: int) -> str:
+    """The attention line of a PR whose address cycle left ``count`` findings for the user, ``answered`` of them so."""
+    clause = waiting_clause(count, answered)
+    return f"{NEED_YOU} {clause[:1].lower()}{clause[1:]}."
 
 
 def watchdog_kill(signal: object) -> str:

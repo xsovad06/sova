@@ -6,7 +6,7 @@ dashboard state from GitHub labels, PR status, running agents, and SOVA verdicts
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING
@@ -527,6 +527,7 @@ class PRFacts:
     # How many findings the last address cycle left for the operator that still wait on this head, 0 while any other
     # thread is open (waiting_on_operator()).
     waiting_findings: int | None = 0  # None: unread threads or history, so unknown
+    answered_findings: int = 0  # how many of them the operator answered, so they wait for a run, not for a person
 
 
 @dataclass(frozen=True)
@@ -729,16 +730,27 @@ _MERGEABLE_BLOCKERS = {
 }
 
 
-def waiting_clause(count: int) -> str:
-    """How many findings wait for the operator, the one wording every card, reason, feed line and notice uses."""
-    return f"{count} finding waits for your decision" if count == 1 else f"{count} findings wait for your decision"
+def answered_count(rows: Iterable[dict]) -> int:
+    """How many of :func:`waiting_on_operator`'s rows the operator answered, for a run that has not acted on them."""
+    return sum(1 for row in rows if row.get("answer"))
 
 
-def _waiting_blockers(waiting: int | None) -> list[str]:
+def waiting_clause(count: int, answered: int = 0) -> str:
+    """What ``count`` waiting findings wait for, the one wording every card, reason, feed line and notice uses.
+
+    The operator's decision while one of them is not ``answered``, and only a rerun once all are.
+    """
+    undecided = count - answered
+    if answered and undecided <= 0:
+        return "Your answer waits for a rerun" if answered == 1 else "Your answers wait for a rerun"
+    return "1 finding waits for your decision" if undecided == 1 else f"{undecided} findings wait for your decision"
+
+
+def _waiting_blockers(facts: PRFacts) -> list[str]:
     """The merge blocker for findings left for the operator, or for not knowing whether there are any."""
-    if waiting is None:
+    if facts.waiting_findings is None:
         return ["Could not check whether findings wait for your decision."]
-    return [f"{waiting_clause(waiting)}."] if waiting else []
+    return [f"{waiting_clause(facts.waiting_findings, facts.answered_findings)}."] if facts.waiting_findings else []
 
 
 def _unmet_merge_conditions(facts: PRFacts) -> list[str]:
@@ -768,7 +780,7 @@ def _unmet_merge_conditions(facts: PRFacts) -> list[str]:
     threads = facts.thread_signal or "unknown"
     if threads != "clear":
         unmet.append(_THREAD_BLOCKERS.get(threads, f"The review threads are {threads}."))
-    unmet.extend(_waiting_blockers(facts.waiting_findings))
+    unmet.extend(_waiting_blockers(facts))
     ci_status = facts.ci_status or ""
     if ci_status not in ("passed", "none"):
         unmet.append(_CI_BLOCKERS.get(ci_status, f"CI checks have not passed (status: {ci_status})."))
@@ -996,8 +1008,9 @@ def _fact_operator_decision_pending(facts: PRFacts) -> str:
         return unknown if _operator_decision_pending(facts) else f"{unknown}, but a change request comes first"
     if not facts.waiting_findings:
         return "no finding waits on your decision alone"
-    clause = f"{waiting_clause(facts.waiting_findings)}: the address cycle left"
-    clause += " it on purpose" if facts.waiting_findings == 1 else " them on purpose"
+    clause = waiting_clause(facts.waiting_findings, facts.answered_findings)
+    if undecided := facts.waiting_findings - facts.answered_findings:
+        clause += f": the address cycle left {'it' if undecided == 1 else 'them'} on purpose"
     if _operator_decision_pending(facts):
         return f"{clause} (head {_short_sha(facts.head_sha)})"
     return f"{clause}, but a change request comes first"
@@ -1225,6 +1238,7 @@ def build_pr_facts(
         ),
         full_suite_owed=bool(pr_data.get("full_suite_owed", False)),
         waiting_findings=None if waiting_unknown else len(waiting),
+        answered_findings=0 if waiting_unknown else answered_count(waiting),
     )
 
 

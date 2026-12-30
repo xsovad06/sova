@@ -43,7 +43,13 @@ class TestCodexAddressPrDispatch:
 
         assert result == {"status": "started"}
         start.assert_awaited_once_with(
-            "1418", role="developer", pr_number=1496, slug=None, autonomous=False, _skip_handoff_clear=False
+            "1418",
+            role="developer",
+            pr_number=1496,
+            slug=None,
+            autonomous=False,
+            before_launch=None,
+            _skip_handoff_clear=False,
         )
 
     async def test_pr_command_requires_pr_number(self, tmp_path: Path) -> None:

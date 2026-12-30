@@ -493,8 +493,9 @@ function _copyPromptBtns(entry, off) {
 }
 
 // The findings the PR's last address cycle left for the user (`waiting_findings`), for the drawer: each question whole,
-// then the finding it is about and where to read it. All of it is an agent's and a reviewer's text, so it is escaped.
-export function waitingHtml(entry) {
+// then the finding it is about and where to read it, then what `controls(finding)` adds. All of it is an agent's and a
+// reviewer's text, so it is escaped.
+export function waitingHtml(entry, controls) {
   var waiting = entry.waiting_findings || [];
   return waiting.map(function(w, i) {
     var link = /^https:\/\//.test(w.url || '')
@@ -503,14 +504,18 @@ export function waitingHtml(entry) {
     return '<div class="min-w-0 break-words" data-waiting>' +
       '<p class="text-sm text-gray-200">' + (waiting.length > 1 ? (i + 1) + '. ' : '') +
         escapeHtml(w.question || 'The agent gave no question for this finding.') + '</p>' +
-      '<p class="mt-1 text-xs text-gray-500">' + escapeHtml(w.finding) + link + '</p></div>';
+      '<p class="mt-1 text-xs text-gray-500">' + escapeHtml(w.finding) + link + '</p>' + (controls ? controls(w) : '') + '</div>';
   }).join('');
 }
 
 // The first question of the conversation Ask SOVA opens. The server gives the agent the PR's state, why it is there
 // and the waiting findings themselves, so this only says what the user wants to know.
 function _askMessage(entry) {
-  var n = (entry.waiting_findings || []).length;
+  var waiting = entry.waiting_findings || [];
+  var n = waiting.filter(function(w) { return !w.answer; }).length;
+  if (waiting.length && !n) {
+    return 'PR #' + entry.pr_number + ': I answered every finding, but no run has carried it out yet. What happens next?';
+  }
   return 'PR #' + entry.pr_number + ' waits for my decision on ' + (n === 1 ? '1 finding' : n + ' findings') +
     '. What happened, what are my options' + (n === 1 ? '' : ' for each') + ', and what do you recommend?';
 }

@@ -1434,3 +1434,62 @@ class TestStartAgentRefusesAnUnknownRole:
         assert repr(role) in result["error"]
         assert (direct_spawn, fake_runtime.spawn_calls) == ([], [])
         assert (await _only_task_run()).id == run_id
+
+
+class TestBeforeLaunch:
+    """The caller's write runs after every check of a start and before its run exists (#1718)."""
+
+    @pytest.fixture
+    def before(self) -> AsyncMock:
+        return AsyncMock(return_value="")
+
+    @pytest.fixture(autouse=True)
+    def _pr_branch(self, fake_gh: FakeGh, git_project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("SOVA_GITHUB_REPO", "owner/repo")
+        fake_gh.respond("pr", "view", "10", "--json headRefName", stdout='{"headRefName": "feat/issue-42"}\n')
+        fake_gh.respond("headRefOid", stdout="abc123\n")
+        add_issue_worktree(git_project, "42", "feat/issue-42")
+
+    @staticmethod
+    async def _runs() -> int:
+        async with await get_session() as session:
+            return (await session.execute(select(func.count()).select_from(TaskRun))).scalar_one()
+
+    async def _start(self, before: AsyncMock) -> dict:
+        return await start_command("address-pr", {"issue": "42", "pr": 10}, autonomous=False, before_launch=before)
+
+    async def test_it_runs_once_and_before_the_run_is_recorded(
+        self, project_agents: ProjectAgents, before: AsyncMock
+    ) -> None:
+        seen: list[int] = []
+
+        async def write() -> str:
+            seen.append(await self._runs())
+            return ""
+
+        before.side_effect = write
+        result = await self._start(before)
+
+        assert result["status"] == "started"
+        assert seen == [0]
+
+    async def test_its_refusal_starts_nothing(self, project_agents: ProjectAgents, before: AsyncMock) -> None:
+        before.return_value = "GitHub did not take the reply"
+        assert await self._start(before) == {"error": "GitHub did not take the reply", "code": "before_launch_failed"}
+        assert (project_agents.agents, await self._runs()) == ({}, 0)
+
+    async def test_a_start_a_check_refuses_never_reaches_it(
+        self, project_agents: ProjectAgents, before: AsyncMock
+    ) -> None:
+        project_agents.max_concurrent = 0
+        assert (await self._start(before))["code"] == "no_free_slot"
+        before.assert_not_awaited()
+
+    async def test_a_codex_project_runs_it_in_the_pipeline_start(
+        self, project_agents: ProjectAgents, before: AsyncMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """There ``/address-pr`` is SOVA's own pipeline, started through ``start_agent()``."""
+        monkeypatch.setenv("SOVA_AGENT_RUNTIME", "codex")
+        before.return_value = "GitHub did not take the reply"
+        assert (await self._start(before))["error"] == "GitHub did not take the reply"
+        assert (project_agents.agents, await self._runs()) == ({}, 0)

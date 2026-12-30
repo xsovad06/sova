@@ -32,6 +32,7 @@ from sova.dashboard.services import action_registry, queue_service, work_board_s
 from sova.dashboard.services.queue_service import _TaskRead
 from sova.dashboard.services.work_board_service import _pr_summary
 from sova.supervisor.dependency_graph import DependencyGraph
+from sova.utils.review_markers import QUESTION_MAX_CHARS
 from sova.work.display import LANE_LABELS
 from sova.work.pr_state import ComputedPRState
 from sova.work.state import WorkItemState, WorkStage, get_actions
@@ -521,6 +522,10 @@ function real(name, prefix = 'function ') {
 }
 real('escapeHtml');
 real('getErrorDetail', 'async function ');
+for (const name of ['SOVA_BTN_VARIANTS', 'SOVA_BTN_SIZES']) {
+  new Function(new RegExp('var ' + name + ' = [^;]*;').exec(appSrc)[0] + 'globalThis.' + name + ' = ' + name + ';')();
+}
+['_attrsHtml', '_extraClass', '_sovaBtnClass', 'sovaBtn'].forEach((name) => real(name));
 real('pageUrl');
 real('githubAvatarUrl');
 globalThis.apiUrl = (p) => '/api' + p;
@@ -1278,6 +1283,8 @@ if (scenario === 'start-no-slot') {
     'work-drawer': drawerEl, 'feed-panel': feedEl,
     'work-board-error': { textContent: '', classList: { toggle() {} } },
   };
+  const drawerListeners = {};
+  drawerEl.addEventListener = (type, fn) => { drawerListeners[type] = fn; };
   document.getElementById = (id) => els[id] || null;
   real('actionKey');
   routes = { 'GET /api/work/board': [200, JSON.parse(process.env.BOARD_JSON)] };
@@ -1318,6 +1325,39 @@ if (scenario === 'start-no-slot') {
     for (let i = 0; i < 20; i++) await tick();
   };
   const posted = () => requests.filter((r) => r.key.startsWith('POST'));
+  // Deciding a finding: what is typed turns its buttons on, outlives a redraw and a refusal, and is what is posted.
+  out.controls = [...html.matchAll(/<button[^>]*data-decide[^>]*>/g)].map((m) => m[0]);
+  const textOf = () => [...html.matchAll(/<textarea[^>]*>([^<]*)</g)].map((m) => m[1]);
+  const buttons = [{ disabled: true }, { disabled: true }];
+  const field = {
+    blur() { document.activeElement = null; out.left = true; },
+    value: 'Lower it.', matches: (s) => s.split(',').some((part) => part.trim() === '[data-decision-text]'),
+    getAttribute: (k) => ({ 'data-decision-text': 'thread:T1', 'data-decision-version': 'v1' })[k],
+    closest: () => ({ querySelectorAll: () => buttons }),
+  };
+  document.activeElement = field;
+  drawerListeners.input({ target: field });
+  out.enabled = buttons.map((b) => b.disabled);
+  const whileTyping = html;
+  await board.loadBoard();
+  out.redrawnWhileTyping = html !== whileTyping;
+  document.activeElement = null;
+  await board.loadBoard();
+  out.typed = textOf();
+  const decide = async () => {
+    const args = JSON.parse(/data-args="([^"]*)"/.exec(html.split('data-decide')[1])[1].replace(/&quot;/g, '"'));
+    const attrs = { 'data-action': 'work-decide', 'data-args': JSON.stringify(args) };
+    listeners.forEach((fn) => fn({ target: { closest: () => ({ getAttribute: (k) => attrs[k] }) } }));
+    for (let i = 0; i < 20; i++) await tick();
+    return { run: runs.pop(), body: posted().pop().body };
+  };
+  const answers = 'POST /api/work/pr/7/decision';
+  routes[answers] = [409, { detail: 'An agent is working on it. Nothing was posted.' }];
+  document.activeElement = field;
+  out.decisionRefused = { ...(await decide()), kept: textOf()[0] };
+  routes[answers] = [200, { message: 'Answer posted; no run was started' }];
+  out.decided = { ...(await decide()), left: textOf()[0] };
+  requests.length = 0;
   await click('work-run-action');
   out.cancelled = { confirms: confirms.slice(), posts: posted().length, runs: runs.length };
   answer = true;
@@ -1507,7 +1547,7 @@ if (scenario === 'start-no-slot') {
   // The search's entry stands in for a card only while it is current: another selection, a column of the board
   // showing the issue, or a re-read from the search replaces it, so its `start` never outlives its state.
   let html = '';
-  const drawerEl = { hidden: true, querySelector: () => null,
+  const drawerEl = { hidden: true, querySelector: () => null, addEventListener() {},
     get innerHTML() { return html; }, set innerHTML(v) { html = v; } };
   const els = {
     'work-board': { innerHTML: '', scrollLeft: 0, contains: () => false, querySelectorAll: () => [] },
@@ -2755,16 +2795,38 @@ class TestWaitingForADecision:
 
     _URL = "https://github.com/o/r/pull/7#discussion_r991"
     _WAITING = [
-        {"finding": "docs/x.md:201: the <b>target</b>", "question": "Widen the scope, or lower it?", "url": _URL},
-        {"finding": "a.py:3: the port", "question": "", "url": "javascript:alert(1)"},
+        {
+            "ref": "thread:T1",
+            "version": "v1",
+            "finding": "docs/x.md:201: the <b>target</b>",
+            "question": "Widen the scope, or lower it?",
+            "answer": "",
+            "url": _URL,
+        },
+        {
+            "ref": "review:9@abcdef12",
+            "version": "v2",
+            "finding": "a.py:3: the port",
+            "question": "",
+            "answer": "",
+            "url": "javascript:alert(1)",
+        },
     ]
+    _NOTE = "A run that pushes a change is address cycle 2 of 2 of this PR."
 
-    async def _render(self, tmp_path: Path) -> dict:
+    async def _render(self, tmp_path: Path, **first: str) -> dict:
         _, secondary = get_actions(WorkItemState.PR_NEEDS_DECISION, issue_number="3", pr_number=7)
         confirm = {"title": "Address this PR again?", "message": "Cycle 3 of 3.", "confirm_text": "Address PR anyway"}
         actions = [{**a, "confirm": confirm} if a["id"] == "address_pr" else a for a in secondary]
         pr = {"number": 7, "url": "https://github.com/o/r/pull/7", "thread_total": 5, "thread_resolved": 3}
-        waiting = {"waiting_findings": self._WAITING, "secondary_actions": actions, "pr_number": 7, "pr_details": pr}
+        found = [{**self._WAITING[0], **first}, self._WAITING[1]]
+        waiting = {
+            "waiting_findings": found,
+            "rerun_note": self._NOTE,
+            "secondary_actions": actions,
+            "pr_number": 7,
+            "pr_details": pr,
+        }
         items = [
             {**_item(3, "pr_needs_decision"), **waiting},
             {**_item(4, "pr_needs_decision", mode="interactive"), **waiting},
@@ -2809,6 +2871,53 @@ class TestWaitingForADecision:
 
         assert self._actions(out["4"]) == ["Ask SOVA", "Address PR", "Review PR", "Integrate PR"]
         assert self._actions(out["pr:7"]) == ["Address PR", "Review PR", "Integrate PR"]
+
+    async def test_each_finding_has_a_field_and_three_buttons_that_wait_for_a_text(self, tmp_path: Path) -> None:
+        out = await self._render(tmp_path)
+        body = out["3"].partition("sova-work-drawer-body")[2]
+
+        assert out["controls"]
+        assert all(" disabled" in button for button in out["controls"])
+        assert body.count("<textarea") == body.count(f'maxlength="{QUESTION_MAX_CHARS}"') == 2
+        labels = [label for label in _button_labels(body) if label in ("Answer", "Answer and rerun", "Accept as is")]
+        assert labels == ["Answer and rerun", "Answer", "Accept as is"] * 2
+        assert "Answer alone leaves the run to your last decision." in body
+        assert self._NOTE in body
+
+    async def test_the_last_undecided_finding_starts_the_run_and_says_which_cycle_it_is(self, tmp_path: Path) -> None:
+        out = await self._render(tmp_path, answer="Lower <it>")
+        body = out["3"].partition("sova-work-drawer-body")[2]
+
+        labels = [label for label in _button_labels(body) if label.startswith("Answer")]
+        assert labels == ["Answer and rerun", "Answer", "Answer and rerun"]
+        assert ">Lower &lt;it&gt;</textarea>" in body
+        assert "You answered this. No run has carried it out yet." in body
+        assert self._NOTE in body
+        assert "1 finding waits for your decision" in out["board"]
+        # The answered finding's own buttons are on: posting the same answer again only starts what is still owed.
+        assert [" disabled" in button for button in out["controls"]] == [False, False, False, True, True]
+
+    async def test_what_is_typed_survives_a_redraw_and_a_refusal_and_is_what_is_posted(self, tmp_path: Path) -> None:
+        out = await self._render(tmp_path)
+
+        assert out["enabled"] == [False, False]
+        assert out["redrawnWhileTyping"] is False
+        assert out["left"] is True, "Safari on a phone keeps the focus in the field, which would hold every redraw"
+        assert out["typed"] == ["Lower it.", ""]
+        body = {
+            "ref": "thread:T1",
+            "version": "v1",
+            "decision": "answer",
+            "text": "Lower it.",
+            "rerun": True,
+            "issue": 3,
+        }
+        refused = out["decisionRefused"]
+        assert (refused["body"], refused["kept"]) == (body, "Lower it.")
+        assert refused["run"]["error"] == "An agent is working on it. Nothing was posted."
+        assert refused["run"]["key"] == "issue:3"
+        assert out["decided"]["run"]["message"] == "Answer posted; no run was started"
+        assert out["decided"]["left"] == "", "a decision that was taken leaves nothing typed"
 
     async def test_address_pr_runs_only_after_its_confirmation(self, tmp_path: Path) -> None:
         out = await self._render(tmp_path)

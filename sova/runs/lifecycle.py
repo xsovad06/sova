@@ -14,6 +14,7 @@ import asyncio
 import os
 import shlex
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -131,6 +132,11 @@ GOAL_NEEDS_PLANNER = "goal_needs_planner"
 RUN_RECORD_FAILED = "run_record_failed"
 SPAWN_FAILED = "spawn_failed"
 CREDENTIAL_UNAVAILABLE = "credential_unavailable"
+# The caller's own write ahead of the launch did not go through, so nothing was started.
+BEFORE_LAUNCH_FAILED = "before_launch_failed"
+
+# What a caller must have done before its run exists: returns why it could not be, "" once it is.
+BeforeLaunch = Callable[[], Awaitable[str]]
 
 
 class ActiveAgentEntry(TypedDict):
@@ -746,6 +752,7 @@ class _LaunchPlan:
     llm_model_override: str | None
     planner_goal: str
     skip_handoff_clear: bool
+    before_launch: BeforeLaunch | None = None
 
     effective_role: str | None = None
     # The tracker read shared between dispatch, the launch gates and the prior-state record.
@@ -772,6 +779,12 @@ class _LaunchPlan:
         A role-less start routed to triage, research or review must not label the issue in progress.
         """
         return self.task is not None and not self.pr_number and self.effective_role == "developer"
+
+
+async def _run_before_launch(before_launch: BeforeLaunch | None) -> dict | None:
+    """Do what the caller must have done before the run exists; the refusal when it could not."""
+    reason = await before_launch() if before_launch is not None else ""
+    return {"error": reason, "code": BEFORE_LAUNCH_FAILED} if reason else None
 
 
 async def _refuse_for_credentials(plan: _LaunchPlan, error: str) -> dict:
@@ -1037,6 +1050,8 @@ async def _claim_slot_and_worktree(plan: _LaunchPlan) -> dict | None:
         return plan.review_move.refusal
     if suitability_error and not plan.review_move.notice:
         return suitability_error
+    if refusal := await _run_before_launch(plan.before_launch):
+        return refusal
     if issue:
         _evict_completed_for_issue(pa, issue)
     return None
@@ -1220,6 +1235,7 @@ async def start_agent(
     llm_model_override: str | None = None,
     planner_goal: str = "",
     autonomous: bool = True,
+    before_launch: BeforeLaunch | None = None,
     _skip_handoff_clear: bool = False,
 ) -> dict:
     """Start an agent process for the given issue.
@@ -1245,6 +1261,8 @@ async def start_agent(
     implies it. Autonomous and continuation callers leave it off. An override with no
     *role* on a human-only issue launches as the configured default role, since the dispatcher has no role for
     that state and the run would otherwise fail after being reported as started.
+
+    *before_launch* is ``start_command()``'s argument of the same name.
     """
     if llm_model_override:
         role_error = llm_model_override_role_error(role)
@@ -1284,6 +1302,7 @@ async def start_agent(
         llm_model_override=llm_model_override,
         planner_goal=planner_goal,
         skip_handoff_clear=_skip_handoff_clear,
+        before_launch=before_launch,
     )
     if refusal := await _resolve_launch_plan(plan):
         return refusal
@@ -1440,6 +1459,7 @@ async def start_command(
     slug: str | None = None,
     *,
     autonomous: bool = True,
+    before_launch: BeforeLaunch | None = None,
     _skip_handoff_clear: bool = False,
 ) -> dict:
     """Start a Claude Code command (e.g. /agent-resume, /integrate-pr).
@@ -1454,6 +1474,10 @@ async def start_command(
 
     *_skip_handoff_clear* leaves the issue's handoff in place for a caller that clears it itself once the start
     succeeded, like ``start_agent()``'s flag of the same name.
+
+    *before_launch* is a write the run depends on (the operator's answer it is to act on). It runs once every check has
+    passed and before the run exists, under the project lock, so a refused start writes nothing; the reason it returns
+    refuses the start (``BEFORE_LAUNCH_FAILED``).
     """
     from sova.runs.gh_reads import _capture_pr_head_sha, _capture_worktree_head_sha
     from sova.runs.output import _buffer_line, _read_output, _read_stderr
@@ -1491,6 +1515,7 @@ async def start_command(
                 pr_number=pr_number,
                 slug=slug,
                 autonomous=autonomous,
+                before_launch=before_launch,
                 _skip_handoff_clear=_skip_handoff_clear,
             )
 
@@ -1579,6 +1604,8 @@ async def start_command(
         )
         if review_move.refusal:
             return review_move.refusal
+        if refusal := await _run_before_launch(before_launch):
+            return refusal
 
         pre_run_head_sha = None
         if pre_run_sha is None:
