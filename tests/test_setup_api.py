@@ -49,6 +49,40 @@ class TestSetupAPI:
         assert "python" in data["tech_stack"]
         assert data["already_installed"] is False
 
+        # A detection that could not read the project is not reported as "no type".
+        with patch("sova.dashboard.services.setup_service.detect_persona", side_effect=PermissionError("no access")):
+            unreadable = await client.post("/api/setup/scan", json={"project_path": str(tmp_path)})
+        assert unreadable.status_code == 200
+        assert unreadable.json()["persona"] is None
+
+    @pytest.mark.parametrize(
+        ("files", "persona"),
+        [
+            ({"backend/manage.py": "", "Pipfile": 'django = "*"\n'}, "django"),
+            ({"backend/manage.py": "", "backend/Pipfile": 'django = "*"\n'}, "django"),
+            ({"Pipfile": 'fastapi = "*"\n'}, "fastapi"),
+            ({"app/requirements.txt": "fastapi\n"}, "fastapi"),
+            ({"package.json": '{"dependencies": {"react": "^18.0.0"}}'}, "node"),
+            ({"go.mod": "module x\n"}, "go"),
+            ({}, None),
+        ],
+    )
+    async def test_wizard_and_settings_page_name_the_same_type(
+        self, client: AsyncClient, tmp_path: Path, monkeypatch, files: dict[str, str], persona: str | None
+    ) -> None:
+        for name, text in files.items():
+            (tmp_path / name).parent.mkdir(exist_ok=True)
+            (tmp_path / name).write_text(text, encoding="utf-8")
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
+
+        scan = await client.post("/api/setup/scan", json={"project_path": str(tmp_path)})
+        settings = await client.get("/api/settings/detected-stack")
+
+        assert scan.json()["persona"] == (persona or "")
+        if persona in ("django", "fastapi"):
+            assert scan.json()["tech_stack"] == ["python", persona]
+        assert settings.json()["detected"] == persona
+
     async def test_install_nonexistent_directory(self, client: AsyncClient, tmp_path: Path) -> None:
         resp = await client.post(
             "/api/setup/install",

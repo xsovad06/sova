@@ -32,7 +32,7 @@ async function scanProject() {
     document.getElementById('scan-name').textContent = scanData.project_name;
     document.getElementById('scan-repo').textContent = scanData.github_repo || '-';
     document.getElementById('scan-stack').textContent = scanData.tech_stack.join(', ') || 'none';
-    document.getElementById('scan-persona').textContent = scanData.persona || 'none';
+    document.getElementById('scan-persona').textContent = scanData.persona === null ? 'could not be determined' : scanData.persona || 'none';
     document.getElementById('scan-branch').textContent = scanData.base_branch;
     document.getElementById('scan-test').textContent = scanData.test_cmd || '-';
 

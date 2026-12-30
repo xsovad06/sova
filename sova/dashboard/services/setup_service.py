@@ -25,6 +25,7 @@ import httpx
 
 from sova.config.loader import load_config
 from sova.dashboard.services.health_service import invalidate_health_checks_cache
+from sova.knowledge.personas import detect_persona, is_django_project, requirements_mention
 from sova.settings.store import shared_key_usage
 from sova.utils.env import configured_passthrough, scrub_agent_env
 from sova.utils.formatting import decimal_to_json
@@ -210,8 +211,13 @@ async def scan_project(project_path: str) -> dict:
     if not project.is_dir():
         return {"error": f"Directory not found: {project}"}
 
-    stack = _detect_tech_stack(project)
-    persona = _detect_persona(stack)
+    stack = await asyncio.to_thread(_detect_tech_stack, project)
+    persona: str | None
+    try:
+        persona = await asyncio.to_thread(detect_persona, project) or ""
+    except OSError:
+        log.warning("setup.scan.persona_undetermined", project=str(project), exc_info=True)
+        persona = None
     github_repo = await _detect_github_repo(project)
     base_branch = await _detect_base_branch(project)
     test_cmd = _detect_cmd(project, "test", "test", "")
@@ -327,17 +333,20 @@ def generate_config_dict(config: TomlConfig) -> dict:
 
 def _detect_tech_stack(project: Path) -> list[str]:
     stack: list[str] = []
-    if (project / _REQUIREMENTS_TXT).exists() or (project / _PYPROJECT_TOML).exists():
-        stack.append("python")
-        reqs = ""
-        for f in [_REQUIREMENTS_TXT, _PYPROJECT_TOML, "setup.py", "setup.cfg"]:
-            p = project / f
-            if p.exists():
-                reqs += p.read_text(encoding="utf-8", errors="ignore")
-        if (project / "manage.py").exists() and "django" in reqs.lower():
-            stack.append("django")
-        if "fastapi" in reqs.lower():
-            stack.append("fastapi")
+    frameworks = []
+    # A file the scan cannot read leaves its framework unnamed; the wizard still answers.
+    try:
+        if is_django_project(project):
+            frameworks.append("django")
+    except OSError:
+        log.warning("setup.scan.django_undetermined", project=str(project), exc_info=True)
+    try:
+        if requirements_mention(project, "fastapi"):
+            frameworks.append("fastapi")
+    except OSError:
+        log.warning("setup.scan.fastapi_undetermined", project=str(project), exc_info=True)
+    if frameworks or any((project / f).exists() for f in (_REQUIREMENTS_TXT, _PYPROJECT_TOML, "setup.py", "Pipfile")):
+        stack += ["python", *frameworks]
     if (project / _PACKAGE_JSON).exists():
         stack.append("javascript")
         try:
@@ -365,21 +374,6 @@ def _detect_tech_stack(project: Path) -> list[str]:
     except OSError:
         pass
     return stack
-
-
-def _detect_persona(stack: list[str]) -> str:
-    for tech, persona in [
-        ("django", "django"),
-        ("fastapi", "fastapi"),
-        ("odoo", "odoo"),
-        ("patternfly", "patternfly"),
-        ("react", "react"),
-        ("go", "go-service"),
-        ("rust", "rust"),
-    ]:
-        if tech in stack:
-            return persona
-    return ""
 
 
 async def _detect_github_repo(project: Path) -> str:
