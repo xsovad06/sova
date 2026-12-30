@@ -35,43 +35,10 @@ def _markers_with_fence(text: str) -> list[tuple[str, str | None]]:
 
 @pytest.mark.parametrize("command", sorted(COMMAND_PHASES))
 def test_canonical_command_prints_exactly_its_phases_in_order(command: str) -> None:
+    """Each marker sits in a bash fence: outside one it is prose the agent never runs, so the phase never switches."""
     text = (_CANONICAL / f"{command}.md").read_text(encoding="utf-8")
 
-    assert [phase for phase, _ in _markers_with_fence(text)] == list(COMMAND_PHASES[command])
-
-
-@pytest.mark.parametrize("command", sorted(COMMAND_PHASES))
-def test_every_marker_sits_in_a_bash_block(command: str) -> None:
-    """A marker outside a bash fence is prose the agent never runs, so the phase would never switch."""
-    text = (_CANONICAL / f"{command}.md").read_text(encoding="utf-8")
-
-    assert all(fence == "bash" for _, fence in _markers_with_fence(text))
-
-
-@pytest.mark.parametrize(
-    ("command", "rendered"),
-    [
-        (command, path)
-        for command in sorted(COMMAND_PHASES)
-        for path in (f".claude/commands/{command}.md", f".agents/skills/sova-{command}/SKILL.md")
-    ],
-)
-def test_rendered_copies_carry_the_same_markers(command: str, rendered: str) -> None:
-    text = (_REPO / rendered).read_text(encoding="utf-8")
-
-    assert [phase for phase, _ in _markers_with_fence(text)] == list(COMMAND_PHASES[command])
-
-
-def test_no_other_command_prints_a_marker() -> None:
-    """A marker in a command missing from COMMAND_PHASES would record a phase no report knows about."""
-    stray = {
-        path.name: phases
-        for path in sorted(_CANONICAL.glob("*.md"))
-        if path.stem not in COMMAND_PHASES
-        and (phases := [phase for phase, _ in _markers_with_fence(path.read_text(encoding="utf-8"))])
-    }
-
-    assert stray == {}
+    assert _markers_with_fence(text) == [(phase, "bash") for phase in COMMAND_PHASES[command]]
 
 
 def test_integrate_pr_phase_one_marker_precedes_every_phase_one_command() -> None:

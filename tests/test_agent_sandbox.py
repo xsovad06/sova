@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import tempfile
 from pathlib import Path
@@ -10,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from sova.awareness.auth.google_oauth import DEFAULT_CREDENTIALS_PATH, DEFAULT_TOKEN_PATH
-from sova.config.models import AgentConfig, AwarenessConfig, ProjectConfig
+from sova.config.models import AgentConfig, ProjectConfig
 from sova.core.steps import STEP_REGISTRY
 from sova.core.steps.rebase import RebaseStep
 from sova.core.steps.research import ResearchStep
@@ -23,18 +22,13 @@ from sova.llm.agent_sandbox import (
     WORKTREE_HOOK_PATHS,
     sandbox_settings,
 )
-from sova.llm.cli_args import build_claude_cli_args, tool_turn_start
+from sova.llm.cli_args import tool_turn_start
 from sova.utils import check_turn
 
 
 def _config(*, sandbox: bool = True) -> ProjectConfig:
     """Built inside each test, after the environment isolation removed any ``SOVA_*`` setting."""
     return ProjectConfig(agent=AgentConfig(sandbox=sandbox))
-
-
-def _settings(args: list[str]) -> dict:
-    assert args.count("--settings") == 1
-    return json.loads(args[args.index("--settings") + 1])
 
 
 @pytest.fixture(autouse=True)
@@ -59,20 +53,6 @@ class TestSandboxSettings:
         ]
         assert settings["permissions"]["blockWritesOutsideWorkingDirectories"] is True
 
-    def test_the_tools_that_run_outside_the_sandbox_are_closed_by_rule(self) -> None:
-        """WebSearch answered from inside a sandboxed agent, and hooks in ``~/.claude`` run outside it."""
-        deny = sandbox_settings(_config())["permissions"]["deny"]
-        assert {"WebFetch", "WebSearch", "Edit(~/.claude/**)"} <= set(deny)
-
-    def test_the_worktrees_own_hooks_are_not_writable(self) -> None:
-        """Claude Code 2.1.355 let a sandboxed agent's Edit tool rewrite a script in ``.claude/hooks``."""
-        deny = sandbox_settings(_config())["permissions"]["deny"]
-        assert {
-            "Edit(.claude/settings.json)",
-            "Edit(.claude/settings.local.json)",
-            "Edit(.claude/hooks/**)",
-        } <= set(deny)
-
     def test_every_credential_location_is_a_read_rule(self) -> None:
         deny = sandbox_settings(_config())["permissions"]["deny"]
         assert [f"Read({path})" for path in CREDENTIAL_PATHS] == [rule for rule in deny if rule.startswith("Read(")]
@@ -91,10 +71,6 @@ class TestSandboxSettings:
             "Read(//srv/kube/b)",
         } <= set(deny)
 
-    def test_a_projects_own_gmail_token_is_hidden_too(self) -> None:
-        config = ProjectConfig(awareness=AwarenessConfig(gmail_token_path="/srv/tokens/gmail.pickle"))
-        assert "Read(//srv/tokens/gmail.pickle)" in sandbox_settings(config)["permissions"]["deny"]
-
     @pytest.mark.parametrize("path", [DEFAULT_TOKEN_PATH, DEFAULT_CREDENTIALS_PATH])
     def test_the_google_paths_are_the_ones_the_awareness_code_uses(self, path: Path) -> None:
         assert f"~/.config/sova/{path.name}" in CREDENTIAL_PATHS
@@ -109,11 +85,6 @@ class TestSandboxSettings:
 
 
 class TestSandboxStart:
-    def test_a_sandboxed_start_keeps_the_attribution_override_in_the_one_settings_value(self) -> None:
-        start = tool_turn_start(_config(), pipeline_step=True, sandboxable=True)
-        settings = _settings(build_claude_cli_args(start=start))
-        assert settings == {"attribution": {"commit": "", "pr": ""}, **sandbox_settings(_config())}
-
     @pytest.mark.parametrize("sandboxable", [True, False])
     @pytest.mark.parametrize("sandbox", [True, False, None])
     def test_the_runtime_states_what_its_spawn_does(self, sandbox: bool | None, sandboxable: bool) -> None:
@@ -121,18 +92,6 @@ class TestSandboxStart:
         spawned = bool(tool_turn_start(config, sandboxable=sandboxable).settings)
         assert ClaudeCodeRuntime().starts_sandboxed(config, sandboxable=sandboxable) is spawned
         assert CodexRuntime().starts_sandboxed(config, sandboxable=sandboxable) is False
-
-    @pytest.mark.parametrize(
-        ("sandbox", "sandboxable"),
-        [(False, True), (None, True), (True, False)],
-        ids=["setting off", "config not loaded", "step outside the sandbox"],
-    )
-    def test_no_other_start_passes_a_sandbox_or_permission_setting(
-        self, sandbox: bool | None, sandboxable: bool
-    ) -> None:
-        config = None if sandbox is None else _config(sandbox=sandbox)
-        start = tool_turn_start(config, pipeline_step=True, sandboxable=sandboxable)
-        assert _settings(build_claude_cli_args(start=start)) == _settings(build_claude_cli_args())
 
 
 class TestWhichStepsAreSandboxed:

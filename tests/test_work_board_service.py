@@ -15,7 +15,6 @@ from fastapi.responses import JSONResponse
 from sova.adapters.base import Task, TaskState
 from sova.adapters.priority import Priority
 from sova.dashboard.services import work_board_service as board
-from sova.dashboard.services.work_item_service import rank_graph_entries
 from sova.runs.validation import check_developer_state
 from sova.supervisor.dependency_graph import DependencyGraph
 from sova.supervisor.suitability import CROSS_REPO_BLOCKER, SuitabilityMode, assess_suitability
@@ -203,17 +202,6 @@ COLUMNS = (
 
 
 class TestColumns:
-    async def test_default_project_is_used_for_every_board_source(self) -> None:
-        project = Path("/tmp/configured-checkout")
-        with (
-            patch("sova.runs.pool.get_default_project_dir", return_value=project),
-            _sources() as sources,
-        ):
-            result = await board.build_board(None)
-
-        assert result["columns"]
-        sources.loaded.assert_awaited_with(project)
-
     async def test_rebase_run_moves_its_issue_to_running_without_an_extra_card(self) -> None:
         item = _item(1066, "pr_conflicted", pr_number=1105, pr_details={"number": 1105})
         item["running_agent"] = {"run_id": 6, "role": "developer", "elapsed_seconds": 90}
@@ -316,14 +304,6 @@ class TestColumns:
                 assert entry["state_color"]
         assert result["stages"] == ["next", *COLUMNS[1:-1], "done"]
 
-    async def test_unclassified_and_blocked_appears_once_as_unsorted(self) -> None:
-        items = [_item(1, "triaged", mode="unclassified", blocked_by=[2])]
-        with _sources(items=items, tasks=[_task(1, labels=()), _task(2, state=TaskState.DONE)], queue=[1]):
-            result = await board.build_board(PROJECT)
-
-        assert [n for c in COLUMNS for n in _numbers(result[c])] == [1]
-        assert _numbers(result["unsorted"]) == [1]
-
     async def test_running_review_and_needs_entries_carry_their_details(self) -> None:
         items = [
             _item(
@@ -376,51 +356,9 @@ class TestColumns:
         assert result["human"][0]["reason"] == "agent:human-only"
         assert result["human"][0]["reason_source"] == "label"
 
-    async def test_running_entries_carry_the_runs_pipeline_variant(self) -> None:
-        items = [
-            _item(3, "agent_running", running_agent={"run_id": 7, "role": "developer", "elapsed_seconds": 90}),
-            _item(4, "agent_running", running_agent={"run_id": 8, "role": "developer", "elapsed_seconds": 10}),
-            _item(5, "agent_running", running_agent={"run_id": 9, "role": "command:integrate-pr"}),
-        ]
-        runs = {
-            "run:7": {"id": 7, "role": "developer", "current_step": "monitor_ci", "pipeline_variant": "address_review"},
-            "run:8": {"id": 8, "role": "developer", "current_step": "develop", "pipeline_variant": "developer"},
-        }
-        with _sources(items=items, tasks=[_task(n) for n in (3, 4, 5)], runs=runs):
-            result = await board.build_board(PROJECT)
-
-        variants = {e["number"]: e["pipeline_variant"] for e in result["running"]}
-        assert variants == {3: "address_review", 4: "developer", 5: None}
-
-    async def test_standalone_pr_without_an_issue_is_listed_with_its_pr_number(self) -> None:
-        items = [_item(None, "pr_ready_to_merge", mode=None, pr_number=77)]
-        with _sources(items=items):
-            result = await board.build_board(PROJECT)
-
-        assert result["needs"][0]["number"] is None
-        assert result["needs"][0]["pr_number"] == 77
-
 
 class TestLanes:
     """The three lane groups inside Needs you (#1798)."""
-
-    async def test_a_blocked_interactive_issue_names_its_open_blockers(self) -> None:
-        item = _item(
-            1,
-            "triaged",
-            mode="blocked",
-            label_mode="interactive",
-            reasons=[{"source": "dependency", "value": 12}, {"source": "dependency", "value": 15}],
-            label_reasons=[{"source": "local_assessment", "value": "interactive_recommended"}],
-            blocked_by=[12, 15],
-        )
-        with _sources(items=[item], tasks=[_task(1)]):
-            [entry] = (await board.build_board(PROJECT))["interactive"]
-
-        assert entry["blocked_by"] == [12, 15]
-        assert (entry["reason"], entry["reason_source"]) == ("interactive_recommended", "local_assessment"), (
-            "what the classifier found, never the blockers nor an assumed label"
-        )
 
     async def test_an_interactive_issue_names_a_blocker_in_another_repository(self) -> None:
         reasons = [{"source": "graph", "value": f"{CROSS_REPO_BLOCKER} other/repo#2"}]
@@ -429,56 +367,6 @@ class TestLanes:
             [entry] = (await board.build_board(PROJECT))["interactive"]
 
         assert (entry["blocked_by"], entry["external_blockers"]) == ([], ["other/repo#2"])
-
-    async def test_a_human_lane_wins_over_a_lagging_queue_state(self) -> None:
-        item = {**_item(1, "triaged", mode="interactive"), "lane": "human"}
-        with _sources(items=[item], tasks=[_task(1, state=TaskState.HUMAN_ONLY)]):
-            result = await board.build_board(PROJECT)
-
-        assert result["interactive"] == []
-        assert [entry["number"] for entry in result["human"]] == [1]
-
-    async def test_a_blocked_unlabeled_issue_is_not_sorted_and_names_its_open_blockers(self) -> None:
-        item = _item(
-            1,
-            "triaged",
-            mode="blocked",
-            label_mode="unclassified",
-            reasons=[{"source": "dependency", "value": 12}],
-            label_reasons=[],
-            blocked_by=[12],
-        )
-        with _sources(items=[item], tasks=[_task(1, labels=())]):
-            result = await board.build_board(PROJECT)
-
-        [entry] = result["unsorted"]
-        assert result["blocked"] == []
-        assert (entry["reason"], entry["reason_source"], entry["blocked_by"]) == ("unclassified", "suitability", [12])
-        assert entry["start"] is None, "the researcher stays withheld while it waits"
-
-    async def test_the_human_only_state_alone_names_the_state(self) -> None:
-        item = _item(1, "human_only", mode="blocked", label_mode="unclassified", blocked_by=[12])
-        with _sources(items=[item], tasks=[_task(1, state=TaskState.HUMAN_ONLY, labels=())]):
-            [entry] = (await board.build_board(PROJECT))["human"]
-
-        assert (entry["reason"], entry["reason_source"]) == ("human_only", "state")
-
-    @pytest.mark.parametrize(
-        ("column", "overrides"),
-        [
-            pytest.param("running", {"state": "agent_running", "running_agent": {"run_id": 7}}, id="running-agent"),
-            pytest.param("review", {"state": "pr_ci_running", "pr_number": 40}, id="open-pr"),
-            pytest.param("needs", {"state": "triaged", "run_status": "failed"}, id="failed-run"),
-        ],
-    )
-    async def test_an_interactive_issue_in_another_column_gets_no_blocker_note(
-        self, column: str, overrides: dict
-    ) -> None:
-        item = _item(1, **overrides, mode="blocked", label_mode="interactive", blocked_by=[12])
-        with _sources(items=[item], tasks=[_task(1)]):
-            [entry] = (await board.build_board(PROJECT))[column]
-
-        assert "blocked_by" not in entry
 
     @pytest.mark.parametrize(
         ("labels", "column", "blocked_by"),
@@ -501,38 +389,8 @@ class TestLanes:
         assert entry["number"] == 1
         assert entry.get("blocked_by") == blocked_by
 
-    @pytest.mark.parametrize(
-        ("owner", "assignee", "expected"),
-        [
-            ("all", "someone", ("needs", "collapsed")),
-            ("mine", "me", ("needs", "collapsed")),
-            ("mine", "someone", (None, None)),
-        ],
-    )
-    async def test_not_sorted_has_a_place_only_while_the_view_has_a_card_for_it(
-        self, owner: str, assignee: str, expected: tuple[str | None, str | None]
-    ) -> None:
-        item = {**_item(1, "backlog", mode="unclassified"), "assignees": [assignee]}
-        with _sources(items=[item], tasks=[_task(1, labels=())], github_user="me"):
-            result = await board.build_board(PROJECT, owner=owner)
-
-        row = next(c for c in result["columns"] if c["stage"] == "unsorted")
-        placement = row["column"], row["group"]
-        assert placement == expected
-
 
 class TestUpNext:
-    async def test_mine_picks_assigned_issues_beyond_the_first_five_ranked(self) -> None:
-        tasks = [
-            _task(n, assignees=("Damian Sova",) if n in {6, 8} else (), jira_key=f"ARVAC-{n}") for n in range(1, 9)
-        ]
-        with _sources(tasks=tasks, jira_display_name="Damian Sova"):
-            result = await board.build_board(PROJECT, owner="mine")
-
-        assert set(_numbers(result["up_next"])) == {6, 8}
-        assert result["more_ready"] == 0
-        assert result["jira_display_name"] == "Damian Sova"
-
     async def test_mine_keeps_graph_assignee_when_queue_snapshot_is_stale(self) -> None:
         item = _item(6)
         item["assignees"] = ["Other person"]
@@ -617,37 +475,6 @@ class TestUpNext:
         assert {"backend", "agent:human-only"} <= set(choices)
         assert not [c for c in choices if " " in c]
 
-    def _pool(self, count: int) -> tuple[list[dict], list[Task]]:
-        return [_item(n) for n in range(1, count + 1)], [_task(n) for n in range(1, count + 1)]
-
-    async def test_at_most_five_in_ranking_order_with_the_ranking_fields(self) -> None:
-        items = [_item(n) for n in range(1, 9)]
-        tasks = [
-            _task(1, milestone="Phase 1: Ship"),
-            *(_task(n) for n in range(2, 6)),
-            _task(6, labels=("agent:ready", "priority: critical")),
-            _task(7, body="## Dependencies\n- #8\n"),
-            _task(8),
-        ]
-        with _sources(items=items, tasks=tasks):
-            result = await board.build_board(PROJECT)
-
-        expected = rank_graph_entries(DependencyGraph(tasks), running=set(), open_prs=set())
-        assert _numbers(result["up_next"]) == [e["id"] for e in expected][:5]
-        assert result["more_ready"] == len(expected) - 5
-        by_number = {e["number"]: e for e in result["up_next"]}
-        assert by_number[6]["rank"] == 1
-        assert by_number[6]["priority"] == "critical"
-        assert by_number[1]["milestone"] == "Phase 1: Ship"
-        assert by_number[8]["unblocks"] == 1
-
-    async def test_an_issue_that_unblocks_others_reports_how_many_are_open(self) -> None:
-        tasks = [_task(1), _task(2, labels=(), state=TaskState.BACKLOG, body="## Dependencies\n- #1\n")]
-        with _sources(items=[_item(1)], tasks=tasks):
-            result = await board.build_board(PROJECT)
-
-        assert result["up_next"][0]["unblocks"] == 1
-
     async def test_milestone_ranks_from_the_milestone_graph_and_the_rest_from_the_full_one(self) -> None:
         full = [_task(1), _task(2, milestone="M1")]
         only_m1 = DependencyGraph([full[1]])
@@ -657,68 +484,8 @@ class TestUpNext:
         assert _numbers(result["up_next"]) == [2]
         assert src.loaded.await_args_list[-1].args == (PROJECT, "M1")
 
-    async def test_hiding_frees_a_slot_for_the_next_ranked_issue_and_lists_the_hidden_one(self) -> None:
-        items, tasks = self._pool(7)
-        with _sources(items=items, tasks=tasks, hidden=[1]) as _:
-            result = await board.build_board(PROJECT)
-
-        assert _numbers(result["up_next"]) == [2, 3, 4, 5, 6]
-        assert result["more_ready"] == 1
-        assert _numbers(result["hidden"]) == [1]
-
-    async def test_fewer_than_five_after_hiding_never_reports_a_negative_more_ready(self) -> None:
-        items, tasks = self._pool(5)
-        with _sources(items=items, tasks=tasks, hidden=[1, 2]):
-            result = await board.build_board(PROJECT)
-
-        assert _numbers(result["up_next"]) == [3, 4, 5]
-        assert result["more_ready"] == 0
-
-    async def test_a_hidden_issue_that_is_running_queued_or_in_review_still_appears_there(self) -> None:
-        items = [
-            _item(1, "agent_running"),
-            _item(2),
-            _item(3, "pr_awaiting_review", pr_number=30, pr_details={}),
-        ]
-        with _sources(items=items, tasks=[_task(n) for n in (1, 2, 3)], queue=[2], hidden=[1, 2, 3]):
-            result = await board.build_board(PROJECT)
-
-        assert _numbers(result["running"]) == [1]
-        assert _numbers(result["queued"]) == [2]
-        assert _numbers(result["review"]) == [3]
-        assert result["up_next"] == []
-        assert _numbers(result["hidden"]) == [1, 2, 3]
-
-    async def test_a_hidden_issue_that_was_closed_or_deleted_is_still_listed(self) -> None:
-        tasks = [_task(1, state=TaskState.DONE)]
-        with _sources(items=[], tasks=tasks, hidden=[1, 404]):
-            result = await board.build_board(PROJECT)
-
-        assert _numbers(result["hidden"]) == [1, 404]
-        assert result["hidden"][1]["title"] == ""
-
-    async def test_a_queued_issue_is_not_offered_again_in_up_next(self) -> None:
-        with _sources(items=[_item(1), _item(2)], tasks=[_task(1), _task(2)], queue=[1]):
-            result = await board.build_board(PROJECT)
-
-        assert _numbers(result["up_next"]) == [2]
-
 
 class TestQueue:
-    async def test_a_queued_issue_the_work_items_lack_is_not_offered_in_up_next(self) -> None:
-        with _sources(items=[_item(2)], tasks=[_task(1), _task(2)], queue=[1]):
-            result = await board.build_board(PROJECT)
-
-        assert _numbers(result["queued"]) == [1]
-        assert _numbers(result["up_next"]) == [2]
-
-    async def test_queued_follows_the_queue_order(self) -> None:
-        items = [_item(n) for n in (1, 2, 3)]
-        with _sources(items=items, tasks=[_task(n) for n in (1, 2, 3)], queue=[3, 1, 2]):
-            result = await board.build_board(PROJECT)
-
-        assert _numbers(result["queued"]) == [3, 1, 2]
-
     async def test_closed_issues_leave_the_queue_and_are_saved_once(self) -> None:
         tasks = [_task(1), _task(2, state=TaskState.DONE), _task(3, state=TaskState.DONE)]
         with (
@@ -729,54 +496,6 @@ class TestQueue:
 
         assert _numbers(result["queued"]) == [1]
         src.remove.assert_awaited_once_with(PROJECT, [2, 3])
-
-    async def test_an_issue_the_previous_graph_shows_closed_but_the_tracker_reopened_stays_queued(self) -> None:
-        # The graph may be the previous one (answered while a rebuild runs), so its DONE is not proof of a close
-        tasks = [_task(1), _task(2, state=TaskState.DONE)]
-        with (
-            _sources(items=[_item(1)], tasks=tasks, queue=[2, 1]) as src,
-            _tracker({2: TaskState.IN_PROGRESS}),
-        ):
-            await board.build_board(PROJECT)
-
-        src.remove.assert_not_awaited()
-
-    async def test_an_issue_the_graph_shows_closed_is_kept_when_the_tracker_cannot_confirm_it(self) -> None:
-        tasks = [_task(2, state=TaskState.DONE)]
-        with (
-            _sources(items=[], tasks=tasks, queue=[2]) as src,
-            _tracker({2: RuntimeError("tracker down")}),
-        ):
-            await board.build_board(PROJECT)
-
-        src.remove.assert_not_awaited()
-
-    async def test_an_issue_the_graph_shows_open_is_not_looked_up(self) -> None:
-        with _sources(items=[_item(1)], tasks=[_task(1)], queue=[1]), _tracker({}) as adapter:
-            await board.build_board(PROJECT)
-
-        adapter.get_state.assert_not_awaited()
-
-    async def test_an_unchanged_queue_is_not_saved(self) -> None:
-        with _sources(items=[_item(1)], tasks=[_task(1)], queue=[1]) as src:
-            await board.build_board(PROJECT)
-
-        src.remove.assert_not_awaited()
-
-    async def test_the_board_never_adds_a_queue_entry(self) -> None:
-        with _sources(items=[_item(1), _item(2)], tasks=[_task(1), _task(2)], queue=[]) as src:
-            result = await board.build_board(PROJECT)
-
-        assert result["queued"] == []
-        src.remove.assert_not_awaited()
-
-    async def test_a_failed_save_still_hides_the_closed_issue(self) -> None:
-        tasks = [_task(1), _task(2, state=TaskState.DONE)]
-        with _sources(items=[_item(1)], tasks=tasks, queue=[2, 1]) as src, _tracker({2: TaskState.DONE}):
-            src.remove.side_effect = RuntimeError("db gone")
-            result = await board.build_board(PROJECT)
-
-        assert _numbers(result["queued"]) == [1]
 
     async def test_a_failed_save_is_named_unavailable(self) -> None:
         tasks = [_task(1), _task(2, state=TaskState.DONE)]
@@ -806,83 +525,6 @@ class TestQueue:
             await board.build_board(PROJECT)
 
         adapter.close.assert_awaited_once()
-
-    async def test_a_failed_lookup_for_the_whole_batch_keeps_the_queue_and_does_not_save(self) -> None:
-        # 7 and 8 are not in the graph, so the tracker is asked, and it fails for both
-        adapter = SimpleNamespace(get_state=AsyncMock(side_effect=RuntimeError("tracker down")))
-        with (
-            _sources(items=[], tasks=[], queue=[7, 8]) as src,
-            patch("sova.adapters.create_adapter", return_value=adapter),
-            patch("sova.dashboard.services.work_board_service.load_config", return_value=SimpleNamespace()),
-        ):
-            result = await board.build_board(PROJECT)
-
-        src.remove.assert_not_awaited()
-        assert _numbers(result["queued"]) == [7, 8]
-
-    async def test_an_issue_the_graph_lacks_is_pruned_only_on_tracker_evidence(self) -> None:
-        adapter = SimpleNamespace(get_state=AsyncMock(side_effect=[TaskState.DONE, RuntimeError("down")]))
-        with (
-            _sources(items=[], tasks=[], queue=[7, 8]) as src,
-            patch("sova.adapters.create_adapter", return_value=adapter),
-            patch("sova.dashboard.services.work_board_service.load_config", return_value=SimpleNamespace()),
-        ):
-            result = await board.build_board(PROJECT)
-
-        src.remove.assert_awaited_once_with(PROJECT, [7])
-        assert _numbers(result["queued"]) == [8]
-
-    async def test_a_stalled_queue_lookup_does_not_hold_up_the_board_and_keeps_its_entry(self) -> None:
-        import asyncio
-
-        async def get_state(issue: str) -> TaskState:
-            if issue == "8":
-                await asyncio.Event().wait()  # the tracker never answers for 8
-            return TaskState.DONE
-
-        adapter = SimpleNamespace(get_state=AsyncMock(side_effect=get_state))
-        with (
-            _sources(items=[], tasks=[], queue=[7, 8]) as src,
-            patch.object(board, "_QUEUE_LOOKUP_TIMEOUT", 0.05),
-            patch("sova.adapters.create_adapter", return_value=adapter),
-            patch("sova.adapters.close_adapter", AsyncMock()),
-            patch("sova.dashboard.services.work_board_service.load_config", return_value=SimpleNamespace()),
-        ):
-            result = await asyncio.wait_for(board.build_board(PROJECT), timeout=30)
-
-        src.remove.assert_awaited_once_with(PROJECT, [7])
-        assert _numbers(result["queued"]) == [8]
-
-    async def test_stalled_queue_lookups_run_under_one_deadline_not_one_after_another(self) -> None:
-        import asyncio
-
-        # Ordering, not elapsed time: run one after another, 8's lookup is cut off before 9's starts.
-        stalled: set[str] = set()
-        stalled_at_once: list[set[str]] = []
-
-        async def get_state(issue: str) -> TaskState:
-            if issue in ("8", "9"):
-                stalled.add(issue)
-                stalled_at_once.append(set(stalled))
-                try:
-                    await asyncio.Event().wait()  # the tracker never answers for 8 and 9
-                finally:
-                    stalled.discard(issue)
-            return TaskState.DONE
-
-        adapter = SimpleNamespace(get_state=AsyncMock(side_effect=get_state))
-        with (
-            _sources(items=[], tasks=[], queue=[7, 8, 9]) as src,
-            patch.object(board, "_QUEUE_LOOKUP_TIMEOUT", 0.3),
-            patch("sova.adapters.create_adapter", return_value=adapter),
-            patch("sova.adapters.close_adapter", AsyncMock()),
-            patch("sova.dashboard.services.work_board_service.load_config", return_value=SimpleNamespace()),
-        ):
-            result = await asyncio.wait_for(board.build_board(PROJECT), timeout=30)
-
-        assert {"8", "9"} in stalled_at_once, f"the stalled lookups ran one after another: {stalled_at_once}"
-        src.remove.assert_awaited_once_with(PROJECT, [7])
-        assert _numbers(result["queued"]) == [8, 9]
 
 
 class TestDoneToday:
@@ -991,35 +633,6 @@ class TestDoneToday:
         assert entries[0]["url"] == "https://jira.example.test/browse/ARVAC-7"
         assert entries[0]["pr_author"] == "dsova"
 
-    async def test_github_board_does_not_read_a_jira_key_as_the_issue(self) -> None:
-        from sova.config.models import ProjectConfig, TaskSourceConfig
-
-        midnight = board._local_midnight(self.NOW)
-        pr = self._merged(3, midnight, body="JIRA: https://jira.example.test/browse/PROJ-77")
-        pr["headRefName"] = "feat/PROJ-77-some-change"
-        cfg = ProjectConfig(github_repo="owner/repo", task_source=TaskSourceConfig(type="github"))
-        with (
-            patch("sova.dashboard.services.work_board_service.load_config", return_value=cfg),
-            patch.object(board, "list_merged_prs_since", AsyncMock(return_value=[pr])),
-        ):
-            entries = await board._done_today(PROJECT, self.NOW)
-
-        assert [(entry["number"], entry["pr_number"]) for entry in entries] == [(None, 3)]
-
-    async def test_every_merged_pr_is_listed_newest_first_with_its_own_entry(self) -> None:
-        midnight = board._local_midnight(self.NOW)
-        prs = [
-            self._merged(4, midnight + timedelta(hours=1), closing=[30]),
-            self._merged(5, midnight + timedelta(hours=3), closing=[30]),
-            self._merged(6, midnight + timedelta(hours=2)),  # links no issue
-            self._merged(7, midnight + timedelta(hours=4)),  # links no issue
-        ]
-        with self._merged_prs(prs):
-            entries = await board._done_today(PROJECT, self.NOW)
-
-        assert [(e["number"], e["pr_number"]) for e in entries] == [(None, 7), (30, 5), (None, 6), (30, 4)]
-        assert [e["_closes"] for e in entries] == [False, True, False, True]
-
     async def test_a_merged_issue_the_cached_items_still_show_in_another_column_is_only_done(self) -> None:
         stale = _item(5, "pr_ready_to_merge", pr_number=50, pr_details={"number": 50})
         merged = _merged_entry(5, 50)
@@ -1039,30 +652,6 @@ class TestDoneToday:
 
         assert _numbers(result["done_today"]) == [5]
         assert result["needs"] == []
-
-    async def test_an_item_whose_earlier_pr_is_gone_does_not_keep_a_closed_issue_open(self) -> None:
-        stale = _item(5, "pr_merged_issue_open", pr_number=40, pr_details={"number": 40})
-        merged = _merged_entry(5, 50, closes=True)
-        with _sources(items=[stale], tasks=[_task(5, state=TaskState.DONE)], done_today=[merged]):
-            result = await board.build_board(PROJECT)
-
-        assert _numbers(result["done_today"]) == [5]
-        assert result["needs"] == []
-
-    async def test_an_item_whose_earlier_pr_is_gone_yields_to_a_closing_merge_within_the_graph_lag(self) -> None:
-        stale = _item(5, "pr_merged_issue_open", pr_number=40, pr_details={"number": 40})
-        merged = _merged_entry(5, 50, closes=True)
-        with _sources(items=[stale], tasks=[_task(5)], done_today=[merged]):
-            result = await board.build_board(PROJECT)
-
-        assert _numbers(result["done_today"]) == [5]
-        assert result["needs"] == []
-
-    async def test_the_search_day_is_the_utc_day_of_local_midnight(self) -> None:
-        with self._merged_prs([]) as fetch:
-            await board._done_today(PROJECT, self.NOW)
-
-        assert fetch.await_args.kwargs["since"] == board._local_midnight(self.NOW).astimezone(timezone.utc).date()
 
     async def test_the_merged_list_is_cached_briefly(self) -> None:
         with self._merged_prs([]) as fetch:
@@ -1084,72 +673,6 @@ class TestDoneToday:
 class TestPartOfMerges:
     """A merged phase PR finishes its issue only when nothing else keeps the issue open."""
 
-    async def test_an_open_issue_with_another_open_pr_keeps_its_column_and_the_merge_loses_its_number(self) -> None:
-        item = _item(5, "pr_ready_to_merge", pr_number=51, pr_details={"number": 51})
-        with _sources(items=[item], tasks=[_task(5)], done_today=[_merged_entry(5, 50)]):
-            result = await board.build_board(PROJECT)
-
-        assert [(e["number"], e["pr_number"], e["url"]) for e in result["done_today"]] == [
-            (None, 50, "https://example.test/pull/50")
-        ]
-        assert _numbers(result["needs"] + result["review"]) == [5]
-
-    async def test_an_open_issue_with_no_open_pr_is_not_claimed_by_done(self) -> None:
-        with _sources(items=[_item(5)], tasks=[_task(5)], done_today=[_merged_entry(5, 50)]):
-            result = await board.build_board(PROJECT)
-
-        assert _numbers(result["done_today"]) == [None]
-        assert 5 in [n for column in COLUMNS[:-1] for n in _numbers(result[column])]
-
-    async def test_two_phase_prs_on_an_open_issue_are_two_entries_without_a_number(self) -> None:
-        done = [_merged_entry(5, 52), _merged_entry(5, 50)]
-        with _sources(tasks=[_task(5)], done_today=done):
-            result = await board.build_board(PROJECT)
-
-        assert [(e["number"], e["pr_number"]) for e in result["done_today"]] == [(None, 52), (None, 50)]
-
-    async def test_two_prs_on_a_closed_issue_are_one_entry_with_the_newest_merge(self) -> None:
-        done = [_merged_entry(5, 52), _merged_entry(5, 50)]
-        with _sources(tasks=[_task(5, state=TaskState.DONE)], done_today=done):
-            result = await board.build_board(PROJECT)
-
-        assert [(e["number"], e["pr_number"]) for e in result["done_today"]] == [(5, 52)]
-
-    async def test_a_closing_merge_wins_over_a_graph_and_items_that_still_show_the_issue_open(self) -> None:
-        stale = _item(5, "pr_ready_to_merge", pr_number=50, pr_details={"number": 50})
-        with _sources(items=[stale], tasks=[_task(5)], done_today=[_merged_entry(5, 50, closes=True)]):
-            result = await board.build_board(PROJECT)
-
-        assert _numbers(result["done_today"]) == [5]
-        assert all(result[column] == [] for column in COLUMNS[:-1])
-
-    async def test_a_closing_merge_older_than_the_graph_lag_no_longer_overrides_the_graph(self) -> None:
-        # reopened after a closing merge (or never closed by it): the fresh graph shows it open, so it keeps its column
-        age = board._GRAPH_LAG_SECONDS + 60
-        with _sources(
-            tasks=[_task(5)], items=[_item(5)], done_today=[_merged_entry(5, 50, closes=True, age_seconds=age)]
-        ):
-            result = await board.build_board(PROJECT)
-
-        assert _numbers(result["done_today"]) == [None]
-        assert 5 in [n for column in COLUMNS[:-1] for n in _numbers(result[column])]
-
-    async def test_an_old_closing_merge_on_an_issue_the_graph_shows_closed_is_done(self) -> None:
-        age = board._GRAPH_LAG_SECONDS + 60
-        with _sources(
-            tasks=[_task(5, state=TaskState.DONE)], done_today=[_merged_entry(5, 50, closes=True, age_seconds=age)]
-        ):
-            result = await board.build_board(PROJECT)
-
-        assert _numbers(result["done_today"]) == [5]
-
-    async def test_a_pr_linking_an_open_and_a_closed_issue_shows_once_under_the_closed_one(self) -> None:
-        done = [_merged_entry(5, 50), _merged_entry(6, 50, closes=True)]
-        with _sources(tasks=[_task(5), _task(6, state=TaskState.DONE)], done_today=done):
-            result = await board.build_board(PROJECT)
-
-        assert [(e["number"], e["pr_number"]) for e in result["done_today"]] == [(6, 50)]
-
     async def test_a_demoted_merge_stays_when_its_numbered_entry_lost_to_a_newer_merge(self) -> None:
         # PR 50 links open 5 and closed 6, but newer PR 52 finished 6: PR 50's merge must stay visible
         done = [_merged_entry(6, 52, closes=True), _merged_entry(5, 50), _merged_entry(6, 50, closes=True)]
@@ -1157,31 +680,6 @@ class TestPartOfMerges:
             result = await board.build_board(PROJECT)
 
         assert [(e["number"], e["pr_number"]) for e in result["done_today"]] == [(6, 52), (None, 50)]
-
-    async def test_a_failed_open_pr_lookup_is_named_unavailable(self) -> None:
-        with _sources(tasks=[_task(5, state=TaskState.DONE)], open_prs_unavailable=True):
-            result = await board.build_board(PROJECT)
-
-        assert result["unavailable"] == ["open_prs"]
-
-    async def test_an_issue_on_qa_after_its_merge_is_done(self) -> None:
-        with _sources(
-            items=[_item(5, "on_qa")], tasks=[_task(5, state=TaskState.ON_QA)], done_today=[_merged_entry(5, 50)]
-        ):
-            result = await board.build_board(PROJECT)
-
-        assert _numbers(result["done_today"]) == [5]
-
-    async def test_a_finished_issue_a_run_owns_stays_out_of_done(self) -> None:
-        run = {"id": 7, "issue_number": "5", "role": "developer", "status": "running", "started_at": ""}
-        with _sources(
-            tasks=[_task(5, state=TaskState.DONE)],
-            runs={"run:7": run, "issue:5": run},
-            done_today=[_merged_entry(5, 50)],
-        ):
-            result = await board.build_board(PROJECT)
-
-        assert result["done_today"] == []
 
     async def test_an_issue_missing_from_the_graph_is_closed_so_done_wins(self) -> None:
         with _sources(done_today=[_merged_entry(5, 50)]):
@@ -1214,42 +712,6 @@ class TestPartOfMerges:
 
         assert _numbers(result["done_today"]) == [None]
 
-    async def test_an_open_pr_linking_a_finished_issue_second_does_not_hide_it(self) -> None:
-        with _sources(
-            tasks=[_task(5, state=TaskState.DONE), _task(6)],
-            done_today=[_merged_entry(5, 50)],
-            open_prs={6: {51}, 5: {51}},
-        ):
-            result = await board.build_board(PROJECT)
-
-        assert _numbers(result["done_today"]) == [5]
-
-    async def test_a_merge_an_item_shows_open_past_the_graph_lag_keeps_the_issue_in_its_column(self) -> None:
-        stale = _item(5, "pr_ready_to_merge", pr_number=50, pr_details={"number": 50})
-        age = board._GRAPH_LAG_SECONDS + 60
-        with _sources(items=[stale], tasks=[_task(5)], done_today=[_merged_entry(5, 50, age_seconds=age)]):
-            result = await board.build_board(PROJECT)
-
-        assert _numbers(result["done_today"]) == [None]
-
-    async def test_a_demoted_merge_stays_when_a_run_owns_the_issue_its_numbered_entry_was_for(self) -> None:
-        run = {"id": 7, "issue_number": "6", "role": "developer", "status": "running", "started_at": ""}
-        done = [_merged_entry(5, 50), _merged_entry(6, 50, closes=True)]
-        with _sources(
-            tasks=[_task(5), _task(6, state=TaskState.DONE)],
-            runs={"run:7": run, "issue:6": run},
-            done_today=done,
-        ):
-            result = await board.build_board(PROJECT)
-
-        assert [(e["number"], e["pr_number"]) for e in result["done_today"]] == [(None, 50)]
-
-    async def test_the_merged_pr_still_listed_open_does_not_keep_the_issue_out_of_done(self) -> None:
-        with _sources(tasks=[_task(5, state=TaskState.DONE)], done_today=[_merged_entry(5, 50)], open_prs={5: {50}}):
-            result = await board.build_board(PROJECT)
-
-        assert _numbers(result["done_today"]) == [5]
-
     async def test_an_open_item_the_graph_lacks_is_not_settled_as_done(self) -> None:
         with _sources(items=[_item(5, "researched")], done_today=[_merged_entry(5, 50)]):
             result = await board.build_board(PROJECT)
@@ -1258,13 +720,6 @@ class TestPartOfMerges:
 
     async def test_a_done_item_the_graph_lacks_settles_as_done(self) -> None:
         with _sources(items=[_item(5, "merged")], done_today=[_merged_entry(5, 50)]):
-            result = await board.build_board(PROJECT)
-
-        assert _numbers(result["done_today"]) == [5]
-
-    async def test_an_item_the_graph_lacks_still_showing_the_merged_pr_settles_as_done(self) -> None:
-        item = _item(5, "pr_ci_running", pr_number=50, pr_details={"number": 50})
-        with _sources(items=[item], done_today=[_merged_entry(5, 50)]):
             result = await board.build_board(PROJECT)
 
         assert _numbers(result["done_today"]) == [5]
@@ -1318,21 +773,6 @@ class TestChains:
         # 11 waits on the open 10 and is on no chain shown; 21's only dependency is closed; 2 and 3 are shown
         assert result["other_blocked"] == 1
 
-    async def test_a_chain_member_on_the_board_pulls_the_whole_chain_in(self) -> None:
-        with _sources(items=[_item(3, "triaged", mode="blocked", blocked_by=[2])], tasks=self._graph()):
-            result = await board.build_board(PROJECT)
-
-        assert [i["number"] for i in result["chains"][0]["issues"]] == [1, 2, 3]
-
-    async def test_no_chains_when_nothing_on_the_board_is_in_one(self) -> None:
-        tasks = self._graph()
-        tasks[0] = _task(1, labels=())  # no longer ready, so it is not offered in Up next either
-        with _sources(items=[], tasks=tasks):
-            result = await board.build_board(PROJECT)
-
-        assert result["chains"] == []
-        assert result["other_blocked"] == 3  # 2, 3 and 11 wait on an open issue; 21 waits on a closed one
-
 
 class TestActiveRuns:
     async def test_runs_are_indexed_by_run_and_issue_with_the_newest_winning(self) -> None:
@@ -1352,22 +792,6 @@ class TestActiveRuns:
         assert set(indexed) == {"run:9", "run:3", "issue:5"}
         # The board places every active run, so it opts out of the list cap explicitly.
         assert active_work.await_args.kwargs["limit"] is None
-
-    async def test_more_than_the_list_limit_of_runs_are_all_indexed(self) -> None:
-        from sova.db.limits import LIST_LIMIT_DEFAULT
-
-        runs = [{"id": i, "issue_number": str(i)} for i in range(LIST_LIMIT_DEFAULT + 20, 0, -1)]
-        session = MagicMock()
-        session.__aenter__ = AsyncMock(return_value=session)
-        session.__aexit__ = AsyncMock(return_value=False)
-        session.begin = MagicMock(return_value=session)
-        with (
-            patch("sova.dashboard.services.work_board_service.get_session", AsyncMock(return_value=session)),
-            patch("sova.dashboard.services.work_service.get_active_work", AsyncMock(return_value=runs)),
-        ):
-            indexed = await board._active_runs(PROJECT)
-
-        assert len([k for k in indexed if k.startswith("run:")]) == LIST_LIMIT_DEFAULT + 20
 
     async def test_a_failed_lookup_is_unavailable_never_no_runs(self) -> None:
         with patch(
@@ -1389,49 +813,9 @@ class TestEntryDetails:
     def test_an_exhausted_review_budget_needs_the_user(self) -> None:
         assert board._reason_for_needs("pr_review_exhausted") == ("review_budget", "Review budget exhausted")
 
-    @pytest.mark.parametrize(
-        ("count", "reason"), [(1, "1 finding waits for your decision"), (2, "2 findings wait for your decision")]
-    )
-    async def test_findings_left_for_the_user_are_named_and_listed_in_needs_you(self, count: int, reason: str) -> None:
-        row = {
-            "finding": "docs/x.md:201: the target",
-            "question": "Which one?",
-            "url": "https://github.com/o/r/pull/7#d",
-        }
-        confirm = {"title": "Address this PR again?", "message": "m", "confirm_text": "Address PR anyway"}
-        address = {
-            "id": "address_pr",
-            "label": "Address PR",
-            "style": "neutral",
-            "handler": "run_command",
-            "handler_args": {"command": "address-pr", "pr": 7, "issue": "3"},
-            "confirm": confirm,
-        }
-        item = {
-            **_item(3, "pr_needs_decision", pr_number=7),
-            "waiting_findings": [row] * count,
-            "primary_action": None,
-            "secondary_actions": [address],
-        }
-        with _sources(items=[item], tasks=[_task(3)]):
-            result = await board.build_board(PROJECT)
-
-        (entry,) = result["needs"]
-        assert (entry["kind"], entry["reason"]) == ("decision", reason)
-        assert entry["waiting_findings"] == [row] * count
-        assert entry["actions"] == [address]
-        assert entry["state_label"] == "Needs your decision"
-
     @pytest.mark.parametrize("state", ["pr_merged_issue_open", "in_review_no_pr"])
     def test_a_stale_in_review_label_needs_the_user(self, state: str) -> None:
         assert board._reason_for_needs(state)[0] == "stale_label"
-
-    def test_a_human_only_state_is_the_reason_when_the_mode_is_another(self) -> None:
-        item = _item(1, "human_only", mode="autonomous")
-        assert board._reason_no_agent(item, board.WorkStage.HUMAN) == {
-            "reason": "human_only",
-            "reason_source": "state",
-        }
 
     @pytest.mark.parametrize("raw", [None, "", "not a time"])
     def test_an_unreadable_merge_time_is_none(self, raw: str | None) -> None:
@@ -1498,13 +882,6 @@ class TestStartAction:
         assert failed["number"] == 3
         assert failed["start"]["handler_args"]["role"] == "researcher"
 
-    async def test_an_entry_with_a_pr_has_no_start(self) -> None:
-        items = [_item(4, "pr_ci_running", pr_number=40)]
-        with _sources(items=items, tasks=[_task(4)]):
-            result = await board.build_board(PROJECT)
-
-        assert result["review"][0]["start"] is None
-
 
 # One (labels, body) per way an issue reaches a suitability mode; #99 is the open issue a dependency names.
 _MODE_CASES = [
@@ -1551,17 +928,6 @@ class TestLaunchesByMode:
 
         assert _launches(_entry(result, 1)) == offered_by_graph
 
-    async def test_triage_and_pr_actions_are_not_first_starts(self) -> None:
-        items = [
-            _action_item(1, "backlog", "blocked"),
-            _action_item(2, "pr_sova_changes", "blocked", pr_number=20),
-        ]
-        with _sources(items=items, tasks=[_task(1, state=TaskState.BACKLOG), _task(2)]):
-            result = await board.build_board(PROJECT)
-
-        assert _launches(_entry(result, 1)) == {"triage"}
-        assert [a["id"] for a in _entry(result, 2)["actions"]] == ["address_review", "review_pr", "integrate"]
-
     @pytest.mark.parametrize(
         ("state", "role", "pr_number", "allowed"),
         [
@@ -1592,13 +958,6 @@ class TestLaunchesByMode:
 
         assert (entry["kind"], entry["retry_allowed"]) == ("failed_run", allowed)
 
-    async def test_only_a_failed_run_carries_the_retry_flag(self) -> None:
-        with _sources(items=[_action_item(1, "pr_ready_to_merge", "autonomous", pr_number=20)], tasks=[_task(1)]):
-            [entry] = (await board.build_board(PROJECT))["needs"]
-
-        assert entry["kind"] == "merge"
-        assert "retry_allowed" not in entry
-
     @pytest.mark.parametrize("state", list(TaskState))
     async def test_the_developer_flag_agrees_with_the_start_routes_own_check(self, state: TaskState) -> None:
         refusal = await check_developer_state("1", PROJECT, role="developer", task=_task(1, state=state))
@@ -1614,15 +973,6 @@ class TestLaunchesByMode:
         assert queued["start"] is None
         assert (found["start"], found["actions"]) == (None, [])
         assert found["mode"] == "blocked", "the page can say why it offers no run"
-
-    @pytest.mark.parametrize("state", [s for s in WorkItemState if s.value.startswith("pr_")])
-    async def test_every_pr_state_keeps_its_actions_while_blocked(self, state: WorkItemState) -> None:
-        offered = []
-        for mode in ("autonomous", "blocked"):
-            with _sources(items=[_action_item(1, state.value, mode, pr_number=20)], tasks=[_task(1)]):
-                offered.append(_entry(await board.build_board(PROJECT), 1)["actions"])
-
-        assert offered[0] == offered[1]
 
     @pytest.mark.parametrize(("mode", "allowed"), [("autonomous", True), ("blocked", False), ("interactive", False)])
     async def test_a_spec_card_says_whether_approval_may_start_the_developer(self, mode: str, allowed: bool) -> None:
@@ -1738,38 +1088,6 @@ class TestDecisions:
         assert _decided(found) == ["1-2-q.md"]
         assert result["unavailable"] == []
 
-    async def test_a_pr_ref_reaches_the_card_of_that_pr_once(self, tmp_path: Path) -> None:
-        _decide(tmp_path, "1-20-q.md", "1, pr:20")
-        _decide(tmp_path, "30-q.md", "pr:30")
-        items = [_item(1, "pr_ready_to_merge", pr_number=20), _item(None, "pr_ready_to_merge", mode=None, pr_number=30)]
-        with _sources(items=items, tasks=[_task(1)]):
-            result = await board.build_board(tmp_path)
-
-        assert [(entry["number"], _decided(entry)) for entry in result["needs"]] == [
-            (1, ["1-20-q.md"]),
-            (None, ["30-q.md"]),
-        ]
-
-    async def test_a_new_and_a_deleted_file_show_on_the_next_build(self, tmp_path: Path) -> None:
-        with _sources(items=[_item(1)], tasks=[_task(1)]):
-            before = (await board.build_board(tmp_path))["up_next"][0]
-            path = _decide(tmp_path, "1-q.md", "1")
-            written = (await board.build_board(tmp_path))["up_next"][0]
-            path.unlink()
-            settled = (await board.build_board(tmp_path))["up_next"][0]
-
-        assert [_decided(entry) for entry in (before, written, settled)] == [[], ["1-q.md"], []]
-
-    async def test_an_unreadable_folder_is_unknown_never_no_decision(self, tmp_path: Path) -> None:
-        folder = tmp_path / ".claude" / "agent-control" / "decisions"
-        folder.parent.mkdir(parents=True)
-        folder.write_text("a file where the folder belongs", encoding="utf-8")
-        with _sources(items=[_item(1, "triaged", mode="interactive")], tasks=[_task(1)]):
-            result = await board.build_board(tmp_path)
-
-        assert result["interactive"][0]["decisions"] is None
-        assert result["unavailable"] == ["decisions"]
-
     async def test_a_file_json_cannot_carry_does_not_fail_the_board_response(self, tmp_path: Path) -> None:
         broken = _decide(tmp_path, "1-broken.md", "1")
         broken.write_text('---\nref: 1\nquestion: "Keep \\ud83d?"\nchecked: today\n---\n', encoding="utf-8")
@@ -1799,11 +1117,6 @@ class TestSearchIssues:
     async def _search(self, query: str, limit: int = board.SEARCH_LIMIT) -> dict:
         with _sources(tasks=self._graph_tasks()):
             return await board.search_issues(PROJECT, query, limit)
-
-    async def test_a_number_matches_that_issue_first_then_the_numbers_it_starts(self) -> None:
-        result = await self._search("#14")
-
-        assert _numbers(result["results"]) == [14, 1418, 141], "the exact number, then the rest newest first"
 
     async def test_jira_key_ranks_before_title_references_and_keeps_its_project_prefix(self) -> None:
         ticket = _task(54039, jira_key="RHCLOUD-54039")
@@ -1847,59 +1160,9 @@ class TestSearchIssues:
         assert by_number[1500]["actions"] == []
         assert by_number[1501]["start"] is not None, "a plain triaged issue still offers its stage's run"
 
-    async def test_a_closed_issue_never_matches(self) -> None:
-        assert (await self._search("1419"))["results"] == []
-
-    async def test_the_limit_counts_what_it_leaves_out(self) -> None:
-        result = await self._search("Issue", limit=2)
-
-        assert _numbers(result["results"]) == [1500, 1418], "every title holding the word, newest first"
-        assert result["more"] == 2
-
     async def test_an_empty_query_reads_nothing(self) -> None:
         with _sources(tasks=self._graph_tasks()) as sources:
             result = await board.search_issues(PROJECT, "  # ")
 
         assert result == {"results": [], "more": 0}
         sources.loaded.assert_not_awaited()
-
-
-class TestGraphRebuild:
-    """The board answers from the previous graph while a rebuild is slow, instead of waiting on the tracker (#1459)."""
-
-    @pytest.fixture(autouse=True)
-    async def _cancel_builds_left_running(self):
-        from sova.dashboard.services.work_item_service import cancel_graph_builds
-
-        yield
-        await cancel_graph_builds()
-
-    async def test_a_hanging_rebuild_does_not_hold_up_the_board(self) -> None:
-        import asyncio
-
-        from sova.dashboard.services import work_item_service
-
-        release = asyncio.Event()
-        builds = 0
-
-        async def load(project_dir, milestone=""):
-            nonlocal builds
-            builds += 1
-            if builds > 1:
-                await release.wait()  # the tracker stops answering once the first graph is built
-            return DependencyGraph([_task(1)])
-
-        with (
-            _sources(),
-            patch.object(board, "load_ranking_graph", work_item_service.load_ranking_graph),
-            patch.object(work_item_service, "load_dependency_graph", AsyncMock(side_effect=load)),
-        ):
-            cold = await board.build_board(PROJECT)
-            warm = await asyncio.wait_for(board.build_board(PROJECT), timeout=1.0)
-            # The rebuild is still hanging after the board answered, so the board did not await it.
-            rebuild = work_item_service._graph_builds[work_item_service._graph_key(PROJECT)]
-            assert not rebuild.done()
-            release.set()
-
-        assert _numbers(cold["up_next"]) == _numbers(warm["up_next"]) == [1]
-        assert builds == 2

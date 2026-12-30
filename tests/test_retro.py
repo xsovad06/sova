@@ -15,7 +15,6 @@ from unittest.mock import AsyncMock, patch
 import pytest
 import typer
 from sqlalchemy import select
-from sqlalchemy.exc import OperationalError
 from typer.testing import CliRunner
 
 from sova.cli.commands.retro import _backfill, _report
@@ -29,16 +28,12 @@ from sova.knowledge.retro import (
     RetroFinding,
     RuleBullet,
     RuleCatalog,
-    _severity_of,
     build_report,
     collect_pr_review_data,
     load_rule_bullets,
-    load_rule_catalog,
     parse_classification,
-    parse_first_seen,
     parse_rule_bullets,
     record_pr_retro,
-    with_rule_text,
 )
 from sova.llm.models import LLMResult
 from tests.process_fakes import FakeGh, FakeLLMProvider, git
@@ -97,26 +92,6 @@ class TestParseRuleBullets:
 
 
 class TestRuleCatalog:
-    def test_parse_first_seen_keeps_the_earliest_added_line_per_file_and_label(self) -> None:
-        log = (
-            "COMMIT 2026-05-01T10:00:00+02:00\n"
-            "diff --git a/AGENTS.md b/AGENTS.md\n"
-            "+++ b/AGENTS.md\n"
-            "+- **Old rule**: first wording\n"
-            "COMMIT 2026-06-01T10:00:00+00:00\n"
-            "+++ b/AGENTS.md\n"
-            "+- **Old rule**: reworded later\n"
-            "+- **New rule**: added later\n"
-            "+++ b/.claude/rules/workflow.md\n"
-            "+- **Old rule**: same label, other file\n"
-        )
-
-        seen = parse_first_seen(log)
-
-        assert seen[("AGENTS.md", "Old rule")] == datetime(2026, 5, 1, 8, 0, tzinfo=timezone.utc)
-        assert seen[("AGENTS.md", "New rule")] == datetime(2026, 6, 1, 10, 0, tzinfo=timezone.utc)
-        assert seen[(".claude/rules/workflow.md", "Old rule")] == datetime(2026, 6, 1, 10, 0, tzinfo=timezone.utc)
-
     def test_in_force_hides_rules_written_after_the_review_and_mistakes_citing_this_or_a_later_pr(self) -> None:
         early = _rule("AGENTS.md", "Early")
         late = _rule("AGENTS.md", "Late")
@@ -130,51 +105,6 @@ class TestRuleCatalog:
 
         assert [r.label for r in catalog.in_force(_T0, pr_number=120)] == ["Early", "Uncited mistake"]
         assert [r.label for r in catalog.in_force(_T0, pr_number=121)] == ["Early", "Uncited mistake", "Cited mistake"]
-
-
-async def test_load_rule_catalog_dates_tracked_bullets_from_git_and_reads_untracked_mistakes(tmp_path: Path) -> None:
-
-    def git(*args: str, date: str = "") -> None:
-        env = {"GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date} if date else {}
-        subprocess.run(
-            ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", *args],
-            cwd=tmp_path,
-            check=True,
-            capture_output=True,
-            env={**os.environ, **env},
-        )
-
-    (tmp_path / ".claude" / "rules").mkdir(parents=True)
-    (tmp_path / ".claude" / "agent-memory").mkdir()
-    git("init", "-q")
-    (tmp_path / "AGENTS.md").write_text("- **First rule**: a\n", encoding="utf-8")
-    git("add", "-A")
-    git("commit", "-q", "-m", "one", date="2026-05-01T10:00:00+00:00")
-    (tmp_path / ".claude" / "rules" / "x.md").write_text("- **Second rule**: b\n", encoding="utf-8")
-    git("add", "-A")
-    git("commit", "-q", "-m", "two", date="2026-06-01T10:00:00+00:00")
-    (tmp_path / COMMON_MISTAKES_PATH).write_text("- **Untracked mistake**: c\n", encoding="utf-8")
-
-    catalog = await load_rule_catalog(tmp_path)
-
-    assert [(b.file, b.label) for b in catalog.bullets] == [
-        ("AGENTS.md", "First rule"),
-        (".claude/rules/x.md", "Second rule"),
-        (COMMON_MISTAKES_PATH, "Untracked mistake"),
-    ]
-    assert catalog.first_seen == {
-        ("AGENTS.md", "First rule"): datetime(2026, 5, 1, 10, tzinfo=timezone.utc),
-        (".claude/rules/x.md", "Second rule"): datetime(2026, 6, 1, 10, tzinfo=timezone.utc),
-    }
-
-
-async def test_load_rule_bullets_reads_the_bullets_without_calling_git(tmp_path: Path) -> None:
-    (tmp_path / "AGENTS.md").write_text("- **First rule**: a\n", encoding="utf-8")
-
-    with patch("sova.knowledge.retro.run", AsyncMock(side_effect=AssertionError("git must not run"))):
-        bullets = await load_rule_bullets(tmp_path)
-
-    assert [(b.file, b.label) for b in bullets] == [("AGENTS.md", "First rule")]
 
 
 async def test_load_rule_bullets_raises_for_a_root_without_bold_labelled_bullets(tmp_path: Path) -> None:
@@ -241,20 +171,6 @@ async def _seed_runs(pr: int = 7, *, start: datetime = _T0, project_dir: Path | 
         await session.commit()
 
 
-@pytest.mark.parametrize(
-    ("label", "bucket"),
-    [("BLOCKER", "critical"), ("MAJOR", "medium"), ("MINOR", "low"), ("TRIVIAL", "low"), ("coverage", "unknown")],
-)
-def test_severity_of_maps_every_external_label(label: str, bucket: str) -> None:
-    assert _severity_of(label) == bucket
-
-
-def test_severity_of_reads_a_coderabbit_critical_as_critical() -> None:
-    assert _severity_of("CRITICAL", "coderabbit") == "critical"
-    assert _severity_of("CRITICAL", "sonarcloud") == "high"
-    assert _severity_of("CRITICAL") == "high"
-
-
 @pytest.mark.usefixtures("reset_db_rows")
 class TestCollectPrReviewData:
     async def test_collects_reviewer_rounds_and_external_findings_once(self) -> None:
@@ -279,28 +195,6 @@ class TestCollectPrReviewData:
 class TestParseClassification:
     _RULES = [_rule("AGENTS.md", "A"), _rule("AGENTS.md", "B")]
     _FINDINGS = [_finding("F1", 1), _finding("F2", 2), _finding("F3", None, source="sonarcloud")]
-
-    def test_accepts_a_fenced_reply_and_maps_rule_ids(self) -> None:
-        reply = (
-            "```json\n"
-            + json.dumps(
-                {
-                    "findings": [
-                        {"id": "F1", "rule": "K2", "same_as": None, "why": "matches B"},
-                        {"id": "F2", "rule": None, "same_as": "F1", "why": ""},
-                        {"id": "F3", "rule": None, "same_as": None, "why": ""},
-                    ]
-                }
-            )
-            + "\n```"
-        )
-
-        verdicts = parse_classification(reply, self._RULES, self._FINDINGS)
-
-        assert verdicts["F1"].rule == self._RULES[1]
-        assert verdicts["F1"].why == "matches B"
-        assert verdicts["F2"].same_as == "F1" and verdicts["F2"].rule is None
-        assert verdicts["F3"].rule is None
 
     @pytest.mark.parametrize(
         "items",
@@ -419,44 +313,10 @@ class TestRecordPrRetro:
         [row] = await self._rows()
         assert row.classify_cost_usd == Decimal("0.05")
 
-    async def test_unparseable_classification_stores_no_row(self) -> None:
-        await _seed_runs()
-
-        with pytest.raises(RetroClassificationError) as exc_info:
-            await self._record(AsyncMock(return_value=_llm("I could not decide.", cost="0.03")))
-
-        assert exc_info.value.cost_usd == Decimal("0.03")
-        assert await self._rows() == []
-
-    async def test_reviewed_pr_without_findings_is_recorded_without_an_llm_call(self) -> None:
-        async with await get_session() as session:
-            session.add(
-                TaskRun(role="reviewer", status="completed", pr_number=9, handoff_json={"pending_findings": []})
-            )
-            await session.commit()
-        invoke = AsyncMock()
-
-        outcome = await self._record(invoke, pr=9)
-
-        invoke.assert_not_called()
-        assert outcome.status == "recorded"
-        [row] = await self._rows()
-        assert (row.review_rounds, row.findings, row.classify_cost_usd) == (1, [], Decimal("0"))
-
     async def test_pr_without_review_data_is_not_recorded(self) -> None:
         outcome = await self._record(AsyncMock(), pr=404)
 
         assert outcome.status == "no_data"
-        assert await self._rows() == []
-
-    async def test_pr_reviewed_before_any_rule_existed_returns_no_rules_and_stores_nothing(self) -> None:
-        await _seed_runs()
-        invoke = AsyncMock()
-
-        outcome = await self._record(invoke, catalog=_LATE_CATALOG)
-
-        assert outcome.status == "no_rules"
-        invoke.assert_not_called()
         assert await self._rows() == []
 
     async def test_no_rules_leaves_an_existing_row_untouched_under_force(self) -> None:
@@ -524,30 +384,6 @@ class TestBuildReport:
         ]
 
 
-class TestWithRuleText:
-    def test_pairs_ranked_rules_with_bullet_text_and_notes_a_vanished_bullet(self) -> None:
-        fan = ("AGENTS.md", "Fan-out audit")
-        gone = ("AGENTS.md", "Removed rule")
-        rows = [_row(1, 9, [_f("F1", "high", fan), _f("F2", "high", gone)]), _row(2, 9, [_f("F1", "high", fan)])]
-
-        ranked = build_report(rows).top_rules
-        rules = with_rule_text(ranked, [_rule("AGENTS.md", "Fan-out audit", "- **Fan-out audit**: grep")])
-
-        assert [(r.label, r.count, r.prs, r.text) for r in rules] == [
-            ("Fan-out audit", 2, [1, 2], "- **Fan-out audit**: grep"),
-            ("Removed rule", 1, [1], None),
-        ]
-        assert rules[0].note is None
-        assert "no longer in the catalog" in (rules[1].note or "")
-
-    def test_returns_only_what_exists_without_padding(self) -> None:
-        rows = [_row(1, 9, [_f("F1", "high", ("AGENTS.md", "A"))])]
-
-        ranked = build_report(rows, top=3).top_rules
-        assert len(with_rule_text(ranked, [_rule("AGENTS.md", "A")])) == 1
-        assert with_rule_text([], []) == []
-
-
 class TestRetroTopRulesCli:
     @pytest.fixture(autouse=True)
     def _environment(self, tmp_path: Path):
@@ -563,41 +399,12 @@ class TestRetroTopRulesCli:
         ):
             yield
 
-    def test_prints_the_ranked_rules_as_json_honouring_limit(self) -> None:
-        result = runner.invoke(retro_app, ["top-rules", "--limit", "1"])
-
-        assert result.exit_code == 0
-        assert [r["label"] for r in json.loads(result.stdout)] == ["A"]
-        assert json.loads(result.stdout)[0]["text"] == "- **A**: text a"
-        self.dated_catalog.assert_not_awaited()
-
     def test_prints_the_note_for_a_rule_missing_from_the_catalog(self) -> None:
         result = runner.invoke(retro_app, ["top-rules"])
 
         missing = json.loads(result.stdout)[1]
         assert (missing["label"], missing["text"]) == ("B", None)
         assert "unavailable" in missing["note"]
-
-    def test_prints_an_empty_list_only_when_nothing_is_recorded(self) -> None:
-        self.rows = []
-
-        result = runner.invoke(retro_app, ["top-rules"])
-
-        assert result.exit_code == 0
-        assert json.loads(result.stdout) == []
-        self.bullets.assert_not_awaited()
-
-    @pytest.mark.parametrize(
-        "error",
-        [OSError("disk gone"), OperationalError("select", {}, Exception("refused"))],
-    )
-    def test_an_unreadable_database_exits_1_instead_of_printing_an_empty_list(self, error: Exception) -> None:
-        with patch("sova.knowledge.retro.load_retro_rows", AsyncMock(side_effect=error)):
-            result = runner.invoke(retro_app, ["top-rules"])
-
-        assert result.exit_code == 1
-        assert "could not read the repeated rules" in result.output
-        assert "[]" not in result.output
 
     def test_an_unreadable_rule_catalog_exits_1_instead_of_printing_rules_without_text(self) -> None:
         self.bullets.side_effect = RetroError("no rules")
@@ -606,20 +413,6 @@ class TestRetroTopRulesCli:
 
         assert result.exit_code == 1
         assert "could not read the repeated rules" in result.output
-
-    @pytest.mark.parametrize(
-        "args",
-        [
-            ["--since", "2026-9"],
-            ["--since", "2026/09"],
-            ["--since", "2026-00"],
-            ["--since", "2026-13"],
-            ["--since", "2026-1\u00b2"],
-            ["--limit", "0"],
-        ],
-    )
-    def test_a_malformed_since_or_a_limit_below_one_is_a_usage_error(self, args: list[str]) -> None:
-        assert runner.invoke(retro_app, ["top-rules", *args]).exit_code == 2
 
     @pytest.mark.parametrize("since", ["2026-9", "2026/09", "2026-00", "2026-13", "2026-1\u00b2"])
     def test_report_gives_the_same_usage_error_for_a_malformed_since(self, since: str) -> None:

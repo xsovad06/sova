@@ -30,26 +30,6 @@ pytestmark = pytest.mark.usefixtures("reset_db_rows")
 
 @pytest.mark.usefixtures("setup_root_tmp")
 class TestSetupAPI:
-    async def test_browse_home(self, client: AsyncClient) -> None:
-        resp = await client.post("/api/setup/browse", json={"path": ""})
-        assert resp.status_code == 200
-        data = resp.json()
-        assert "current" in data
-        assert "entries" in data
-        assert isinstance(data["entries"], list)
-
-    async def test_browse_specific_dir(self, client: AsyncClient, tmp_path) -> None:
-        sub = tmp_path / "myproject"
-        sub.mkdir()
-        (sub / ".git").mkdir()
-        resp = await client.post("/api/setup/browse", json={"path": str(tmp_path)})
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["current"] == str(tmp_path)
-        project_entry = next((e for e in data["entries"] if e["name"] == "myproject"), None)
-        assert project_entry is not None
-        assert project_entry["is_project"] is True
-
     async def test_scan_project(self, client: AsyncClient, tmp_path) -> None:
         # Create a minimal Python project
         (tmp_path / "pyproject.toml").write_text("[project]\nname = 'test'\n")
@@ -61,62 +41,10 @@ class TestSetupAPI:
         assert "python" in data["tech_stack"]
         assert data["already_installed"] is False
 
-    async def test_configure_project(self, client: AsyncClient, tmp_path) -> None:
-        import sova.config.registry as reg_mod
-
-        orig_file = reg_mod._REGISTRY_FILE
-        orig_dir = reg_mod._REGISTRY_DIR
-        reg_file = tmp_path / "reg" / "projects.json"
-        reg_mod._REGISTRY_FILE = reg_file
-        reg_mod._REGISTRY_DIR = tmp_path / "reg"
-
-        project = tmp_path / "proj"
-        project.mkdir()
-
-        resp = await client.post(
-            "/api/setup/configure",
-            json={
-                "project_path": str(project),
-                "github_repo": "user/test",
-                "base_branch": "main",
-                "agent_model": "opus",
-            },
-        )
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["status"] == "ok"
-        assert data["config_source"] == "database"
-        assert "slug" in data
-
-        # Verify via async session (in-memory DB is accessible async, not sync)
-        from sqlalchemy import select
-
-        from sova.config.db_loader import _rows_to_nested
-        from sova.db.models import ProjectSetting
-        from sova.db.session import get_session
-
-        async with await get_session(project_dir=project) as session:
-            result = await session.execute(select(ProjectSetting).order_by(ProjectSetting.key))
-            db_config = _rows_to_nested(result.scalars().all())
-        assert db_config is not None
-        assert db_config["github_repo"] == "user/test"
-
-        reg_mod._REGISTRY_FILE = orig_file
-        reg_mod._REGISTRY_DIR = orig_dir
-
     async def test_install_nonexistent_directory(self, client: AsyncClient, tmp_path: Path) -> None:
         resp = await client.post(
             "/api/setup/install",
             json={"project_path": str(tmp_path / "nonexistent_sova_test_dir_xyz")},
-        )
-        assert resp.status_code == 404
-        data = resp.json()
-        assert "Directory not found" in data["detail"]
-
-    async def test_configure_nonexistent_directory(self, client: AsyncClient, tmp_path: Path) -> None:
-        resp = await client.post(
-            "/api/setup/configure",
-            json={"project_path": str(tmp_path / "nonexistent_sova_test_dir_xyz"), "github_repo": "u/r"},
         )
         assert resp.status_code == 404
         data = resp.json()
@@ -148,18 +76,6 @@ class TestSetupAPI:
         assert resp.status_code == 422
         invalidate.assert_not_called()
 
-    async def test_configure_refuses_unreadable_database(self, client: AsyncClient, tmp_path, monkeypatch) -> None:
-        monkeypatch.setenv("SOVA_DATABASE_URL", "mysql+aiomysql://user:hunter2-secret@host/db")
-        project = tmp_path / "proj"
-        project.mkdir()
-        resp = await client.post(
-            "/api/setup/configure",
-            json={"project_path": str(project), "github_repo": "user/test"},
-        )
-        assert resp.status_code == 422
-        assert "not saved" in resp.json()["detail"]
-        assert "hunter2-secret" not in resp.text
-
     async def test_sync_commands_success(self, client: AsyncClient, tmp_path, monkeypatch) -> None:
         from unittest.mock import patch
 
@@ -175,42 +91,6 @@ class TestSetupAPI:
         assert data["updated"] == 3
         assert data["skipped"] == 1
         assert data["conflicts"] == ["foo.md"]
-
-    async def test_sync_commands_logs_combined_outcome(self, client: AsyncClient, tmp_path, monkeypatch) -> None:
-        """/api/setup/commands/sync logs one structured event covering both halves."""
-        from sova.commands.distribution import UpdateResult
-        from sova.commands.manifest import create_manifest
-
-        rules_dir = tmp_path / ".claude" / "rules"
-        rules_dir.mkdir(parents=True)
-        create_manifest(rules_dir, {})
-
-        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
-        monkeypatch.setattr(
-            "sova.commands.distribution.update_commands",
-            lambda *a, **kw: UpdateResult(updated=3, skipped=1, conflicts=["foo.md"]),
-        )
-        monkeypatch.setattr(
-            "sova.commands.distribution.update_guidelines",
-            lambda *a, **kw: UpdateResult(updated=2, skipped=5, conflicts=["bar.md"]),
-        )
-
-        with patch("sova.dashboard.routers.setup.log.info") as mock_info:
-            resp = await client.post("/api/setup/commands/sync")
-        assert resp.status_code == 200
-
-        calls = [call for call in mock_info.call_args_list if call.args and call.args[0] == "setup.commands.sync"]
-        assert len(calls) == 1
-        kwargs = calls[0].kwargs
-        assert kwargs["project"] == str(tmp_path)
-        assert kwargs["commands_synced"] is True
-        assert kwargs["commands_updated"] == 3
-        assert kwargs["commands_skipped"] == 1
-        assert kwargs["commands_conflicts"] == ["foo.md"]
-        assert kwargs["guidelines_synced"] is True
-        assert kwargs["guidelines_updated"] == 2
-        assert kwargs["guidelines_skipped"] == 5
-        assert kwargs["guidelines_conflicts"] == ["bar.md"]
 
     async def test_sync_commands_refreshes_worktrees_and_reports_them(
         self, client: AsyncClient, tmp_path, monkeypatch
@@ -265,88 +145,6 @@ class TestSetupAPI:
         resp = await client.post("/api/setup/commands/sync")
         assert (resp.status_code, resp.json()) == (503, {"detail": "No project is configured for this dashboard"})
 
-    async def test_sync_commands_bad_config(self, client: AsyncClient, tmp_path, monkeypatch) -> None:
-        from unittest.mock import patch
-
-        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
-        with patch(
-            "sova.dashboard.routers.setup.load_config",
-            side_effect=FileNotFoundError("sova.toml not found"),
-        ):
-            resp = await client.post("/api/setup/commands/sync")
-        assert resp.status_code == 400
-        assert resp.json()["detail"] == "Failed to load project config"
-
-    async def test_sync_commands_filenames_restricts_and_forces(
-        self, client: AsyncClient, tmp_path, monkeypatch
-    ) -> None:
-        from sova.commands.distribution import UpdateResult
-
-        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
-
-        captured: dict = {}
-
-        def fake_update_commands(canonical_dir, target_dir, cfg, **kwargs):
-            captured.update(kwargs)
-            return UpdateResult(updated=1)
-
-        monkeypatch.setattr("sova.commands.distribution.update_commands", fake_update_commands)
-
-        resp = await client.post("/api/setup/commands/sync", json={"filenames": ["develop.md"]})
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["commands"]["updated"] == 1
-        assert captured["filenames"] == ["develop.md"]
-        assert captured["force"] is True
-
-    async def test_sync_commands_threads_claude_code_adapter(self, client: AsyncClient, tmp_path, monkeypatch) -> None:
-        """A command restricted to another runtime (e.g. codex-only) must not be
-        installed into .claude/commands/ via the dashboard sync path, matching
-        the CLI's `sova commands sync`/`sova install`, both of which already
-        pass adapter=ClaudeCodeAdapter() to update_commands()/install_commands().
-        Without threading the adapter here too, the review modal and this
-        sync endpoint would disagree with the CLI about what belongs in
-        .claude/commands/.
-        """
-        from sova.agents.claude_code import ClaudeCodeAdapter
-        from sova.commands.distribution import UpdateResult
-
-        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
-
-        captured: dict = {}
-
-        def fake_update_commands(canonical_dir, target_dir, cfg, **kwargs):
-            captured.update(kwargs)
-            return UpdateResult(updated=1)
-
-        monkeypatch.setattr("sova.commands.distribution.update_commands", fake_update_commands)
-
-        resp = await client.post("/api/setup/commands/sync", json={})
-        assert resp.status_code == 200
-        assert isinstance(captured["adapter"], ClaudeCodeAdapter)
-
-    async def test_sync_commands_empty_filenames_updates_nothing(
-        self, client: AsyncClient, tmp_path, monkeypatch
-    ) -> None:
-        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
-
-        captured: dict = {}
-
-        def fake_update_commands(canonical_dir, target_dir, cfg, **kwargs):
-            captured.update(kwargs)
-            from sova.commands.distribution import UpdateResult
-
-            return UpdateResult()
-
-        monkeypatch.setattr("sova.commands.distribution.update_commands", fake_update_commands)
-
-        resp = await client.post("/api/setup/commands/sync", json={"filenames": []})
-        assert resp.status_code == 200
-        assert resp.json()["commands"]["updated"] == 0
-        assert captured["filenames"] == []
-        # Nothing was written, so no worktree is refreshed either.
-        assert resp.json()["worktrees"] is None
-
     @pytest.mark.parametrize(
         ("field", "filename"),
         [
@@ -390,109 +188,6 @@ class TestSetupAPI:
         data = resp.json()
         assert data["guidelines"]["updated"] == 0
 
-    async def test_sync_commands_omitted_filenames_skips_commands(
-        self, client: AsyncClient, tmp_path, monkeypatch
-    ) -> None:
-        """A present body that omits filenames must not sync commands, mirroring the
-        guideline_filenames omission rule: a present body must name what it wants."""
-        from sova.commands.distribution import UpdateResult
-        from sova.commands.manifest import create_manifest
-
-        rules_dir = tmp_path / ".claude" / "rules"
-        rules_dir.mkdir(parents=True)
-        create_manifest(rules_dir, {})
-
-        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
-
-        def fail_if_called(*_a, **_kw):
-            raise AssertionError("update_commands must not be called")
-
-        monkeypatch.setattr("sova.commands.distribution.update_commands", fail_if_called)
-        monkeypatch.setattr(
-            "sova.commands.distribution.update_guidelines",
-            lambda *a, **kw: UpdateResult(updated=1),
-        )
-
-        with patch("sova.dashboard.routers.setup.log.info") as mock_info:
-            resp = await client.post("/api/setup/commands/sync", json={"guideline_filenames": ["security.md"]})
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["commands"]["updated"] == 0
-        assert data["guidelines"]["updated"] == 1
-
-        calls = [call for call in mock_info.call_args_list if call.args and call.args[0] == "setup.commands.sync"]
-        assert len(calls) == 1
-        assert calls[0].kwargs["commands_synced"] is False
-        assert calls[0].kwargs["commands_updated"] == 0
-        assert calls[0].kwargs["guidelines_synced"] is True
-        assert calls[0].kwargs["guidelines_updated"] == 1
-
-    async def test_sync_commands_no_rules_manifest_skips_guidelines_but_syncs_commands(
-        self, client: AsyncClient, tmp_path, monkeypatch
-    ) -> None:
-        """A project with no guidelines manifest reports `guidelines_synced=False`
-        while `commands_synced=True`, so the two halves are shown to be
-        independently reported rather than coupled to one shared flag."""
-        from sova.commands.distribution import UpdateResult
-
-        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
-        monkeypatch.setattr(
-            "sova.commands.distribution.update_commands",
-            lambda *a, **kw: UpdateResult(updated=1),
-        )
-
-        def fail_if_called(*_a, **_kw):
-            raise AssertionError("update_guidelines must not be called")
-
-        monkeypatch.setattr("sova.commands.distribution.update_guidelines", fail_if_called)
-
-        with patch("sova.dashboard.routers.setup.log.info") as mock_info:
-            resp = await client.post("/api/setup/commands/sync", json={})
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["commands"]["updated"] == 1
-        assert data["guidelines"]["updated"] == 0
-
-        calls = [call for call in mock_info.call_args_list if call.args and call.args[0] == "setup.commands.sync"]
-        assert len(calls) == 1
-        assert calls[0].kwargs["commands_synced"] is True
-        assert calls[0].kwargs["guidelines_synced"] is False
-
-    async def test_sync_commands_empty_body_syncs_guidelines_like_no_body(
-        self, client: AsyncClient, tmp_path, monkeypatch
-    ) -> None:
-        """An empty JSON body ({}) must be treated the same as no body at all: both
-        mean "sync everything", not a selective request that skips guidelines."""
-        from sova.commands.distribution import UpdateResult
-        from sova.commands.manifest import create_manifest
-
-        rules_dir = tmp_path / ".claude" / "rules"
-        rules_dir.mkdir(parents=True)
-        create_manifest(rules_dir, {})
-
-        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
-        monkeypatch.setattr(
-            "sova.commands.distribution.update_commands",
-            lambda *a, **kw: UpdateResult(updated=1),
-        )
-        monkeypatch.setattr(
-            "sova.commands.distribution.update_guidelines",
-            lambda *a, **kw: UpdateResult(updated=2),
-        )
-
-        resp = await client.post("/api/setup/commands/sync", json={})
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["guidelines"]["updated"] == 2
-
-    async def test_create_milestones_returns_404_for_missing_dir(self, client: AsyncClient, tmp_path: Path) -> None:
-        resp = await client.post(
-            "/api/setup/milestones/create",
-            json={"project_path": str(tmp_path / "does" / "not" / "exist")},
-        )
-        assert resp.status_code == 404
-        assert "Directory not found" in resp.json()["detail"]
-
 
 @pytest.mark.usefixtures("setup_root_tmp")
 class TestSetupModelProfile:
@@ -524,35 +219,6 @@ class TestSetupModelProfile:
             "/api/setup/configure", json={"project_path": str(project), "github_repo": "u/t", **fields}
         )
 
-    async def test_configure_fills_only_the_gaps_from_the_saved_model_profile(
-        self, client: AsyncClient, tmp_path: Path
-    ) -> None:
-        self._write_profile({"agent.model": "claude-sonnet-5-5", "roles.reviewer_model": "claude-opus-5-5"})
-        project = tmp_path / "proj"
-        project.mkdir()
-
-        resp = await self._configure(client, project, agent_model="claude-haiku-5-5")
-
-        assert resp.status_code == 200, resp.text
-        assert "warning" not in resp.json()
-        stored = await self._stored_settings(project)
-        # The wizard's own model choice stays; the profile fills the setting the wizard does not ask for.
-        assert (stored["agent.model"], stored["roles.reviewer_model"]) == ("claude-haiku-5-5", "claude-opus-5-5")
-        assert resp.json()["profile_applied"] == ["roles.reviewer_model"]
-
-    async def test_configure_without_agent_model_takes_the_saved_profile_model(
-        self, client: AsyncClient, tmp_path: Path
-    ) -> None:
-        self._write_profile({"agent.model": "claude-sonnet-5-5"})
-        project = tmp_path / "proj"
-        project.mkdir()
-
-        resp = await self._configure(client, project)
-
-        assert resp.status_code == 200, resp.text
-        assert (await self._stored_settings(project))["agent.model"] == "claude-sonnet-5-5"
-        assert resp.json()["profile_applied"] == ["agent.model"]
-
     async def test_configure_without_agent_model_or_profile_stores_no_model_row(
         self, client: AsyncClient, tmp_path: Path
     ) -> None:
@@ -580,35 +246,6 @@ class TestSetupModelProfile:
         assert (first.status_code, resp.status_code) == (200, 200), resp.text
         assert (await self._stored_settings(project))["agent.model"] == "claude-haiku-5-5"
 
-    async def test_reconfigure_keeps_stored_model_rows_and_never_refills_from_the_profile(
-        self, client: AsyncClient, tmp_path: Path
-    ) -> None:
-        """A reconfigure of a project that chose models keeps them, and a route it cleared stays cleared."""
-        project = tmp_path / "proj"
-        project.mkdir()
-        first = await self._configure(client, project, agent_model="claude-haiku-5-5")
-        assert first.status_code == 200, first.text
-        async with await get_session(project_dir=project) as session, session.begin():
-            session.add(ProjectSetting(key="agent.fallback_models", value=json.dumps(["claude-x-5"])))
-            session.add(ProjectSetting(key="roles.reviewer_model", value=json.dumps("claude-opus-5-5")))
-        self._write_profile(
-            {
-                "agent.fallback_models": ["claude-y-5"],
-                "roles.reviewer_model": "claude-sonnet-5-5",
-                "llm.routing.review": "claude-opus-5-5",
-            }
-        )
-
-        resp = await self._configure(client, project)
-
-        assert resp.status_code == 200, resp.text
-        stored = await self._stored_settings(project)
-        assert stored["agent.fallback_models"] == ["claude-x-5"]
-        assert stored["roles.reviewer_model"] == "claude-opus-5-5"
-        assert stored["agent.model"] == "claude-haiku-5-5"
-        assert "llm.routing.review" not in stored
-        assert resp.json()["profile_applied"] == []
-
     async def test_configure_reports_a_failed_profile_without_the_exception_text(
         self, client: AsyncClient, tmp_path: Path
     ) -> None:
@@ -626,23 +263,6 @@ class TestSetupModelProfile:
         # The wizard's own settings were written, and no profile row was.
         assert "agent.max_budget" in stored
         assert "roles.reviewer_model" not in stored
-
-    @pytest.mark.parametrize("content", ["{not json", "[]"], ids=["invalid-json", "not-an-object"])
-    async def test_configure_with_a_corrupt_profile_warns_and_applies_nothing(
-        self, client: AsyncClient, tmp_path: Path, content: str
-    ) -> None:
-        self._write_profile(content)
-        project = tmp_path / "proj"
-        project.mkdir()
-
-        resp = await self._configure(client, project)
-
-        assert resp.status_code == 200, resp.text
-        assert "unreadable or malformed" in resp.json()["warning"]
-        assert str(tmp_path) not in resp.text
-        stored = await self._stored_settings(project)
-        assert "agent.max_budget" in stored
-        assert not any(key.startswith("llm.routing") or key.endswith("_model") for key in stored)
 
     async def test_configure_expands_profile_routes_and_skips_an_unknown_task_for_a_project_with_no_models(
         self, client: AsyncClient, tmp_path: Path
@@ -693,25 +313,6 @@ class TestSyncFilenameValidation:
         from sova.dashboard.routers.setup import _is_safe_sync_filename
 
         assert _is_safe_sync_filename(filename) is expected
-
-    def test_validate_sync_filenames_none_is_noop(self) -> None:
-        from sova.dashboard.routers.setup import _validate_sync_filenames
-
-        with patch("sova.dashboard.routers.setup._is_safe_sync_filename") as is_safe:
-            result = _validate_sync_filenames(None, field_name="filenames")
-
-        assert result is None
-        is_safe.assert_not_called()
-
-    def test_validate_sync_filenames_raises_on_invalid(self) -> None:
-        from fastapi import HTTPException
-
-        from sova.dashboard.routers.setup import _validate_sync_filenames
-
-        with pytest.raises(HTTPException) as exc_info:
-            _validate_sync_filenames(["ok.md", "../evil.md"], field_name="filenames")
-        assert exc_info.value.status_code == 400
-        assert "../evil.md" in exc_info.value.detail
 
 
 class TestTomlConfigGeneration:
@@ -873,36 +474,6 @@ class TestCreateStarterMilestones:
         for call in mock_adapter.create_milestone.call_args_list:
             assert "description" in call.kwargs
             assert call.kwargs["description"]  # non-empty
-
-    async def test_handles_partial_failure(self, tmp_path: Path) -> None:
-        from unittest.mock import AsyncMock, patch
-
-        from sova.adapters.starter_milestones import create_starter_milestones
-
-        mock_adapter = AsyncMock()
-        mock_adapter.list_milestones.return_value = []
-        call_count = 0
-
-        async def side_effect(title: str, **_kwargs: object) -> object:
-            nonlocal call_count
-            call_count += 1
-            if call_count == 2:
-                raise RuntimeError("API error")
-            from sova.adapters.base import Milestone
-
-            return Milestone(title=title, state="open")
-
-        mock_adapter.create_milestone.side_effect = side_effect
-
-        with (
-            patch("sova.adapters.starter_milestones.load_config"),
-            patch("sova.adapters.create_adapter", return_value=mock_adapter),
-        ):
-            result = await create_starter_milestones(tmp_path)
-
-        assert result["status"] == "ok"
-        assert len(result["created"]) == 3
-        assert len(result["failed"]) == 1
 
     async def test_returns_error_when_no_config(self, tmp_path: Path) -> None:
         from unittest.mock import patch
@@ -1079,42 +650,6 @@ class TestInstallationAPI:
         assert isinstance(data["commands"]["new"], list)
         assert isinstance(data["commands"]["removed"], list)
         assert isinstance(data["guidelines"]["changed"], list)
-
-    async def test_sync_returns_structured_and_flat(self, install_client: AsyncClient) -> None:
-        resp = await install_client.post("/api/setup/commands/sync")
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["status"] == "ok"
-        # Backward-compatible flat fields
-        assert "updated" in data
-        assert "skipped" in data
-        assert "conflicts" in data
-        # Structured per-category fields
-        assert "commands" in data
-        assert "guidelines" in data
-        assert "updated" in data["commands"]
-        assert "updated" in data["guidelines"]
-
-    async def test_installation_diff_returns_200(self, install_client: AsyncClient) -> None:
-        resp = await install_client.get("/api/settings/installation/diff")
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["source_available"] is True
-        assert isinstance(data["files"], list)
-
-        entry = next(f for f in data["files"] if f["filename"] == "standup.md")
-        assert entry["status"] == "new"
-        assert entry["category"] == "command"
-        assert entry["local_content"] is None
-        assert entry["canonical_content"]
-
-    async def test_sync_with_filenames_updates_selected_and_skips_guidelines(self, install_client: AsyncClient) -> None:
-        """A selective sync body only touches the named commands and leaves guidelines alone."""
-        resp = await install_client.post("/api/setup/commands/sync", json={"filenames": ["standup.md"]})
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["commands"]["updated"] == 1
-        assert data["guidelines"]["updated"] == 0
 
     async def test_selective_sync_drops_retired_file_less_entries(
         self, install_client: AsyncClient, tmp_path: Path

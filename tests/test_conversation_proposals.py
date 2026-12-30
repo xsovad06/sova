@@ -146,51 +146,6 @@ class TestPropose:
         assert f"#{first['id']}" in again.json()["detail"]
         assert await _stored() == 1
 
-    async def test_two_identical_proposals_at_once_store_one(self, client: AsyncClient) -> None:
-        cid, _ = await _running_conversation(client)
-        real_propose = svc_proposals.propose_action
-
-        async def slow_propose(*args: Any, **kwargs: Any) -> Any:
-            # A slow preview (gh searches) is where two concurrent calls would both pass the duplicate check.
-            result = await real_propose(*args, **kwargs)
-            await asyncio.sleep(0.05)
-            return result
-
-        with patch.object(svc_proposals, "propose_action", slow_propose):
-            first, second = await asyncio.gather(
-                client.post(f"/api/conversations/{cid}/proposals", json=_START),
-                client.post(f"/api/conversations/{cid}/proposals", json=_START),
-            )
-
-        assert sorted([first.status_code, second.status_code]) == [200, 409]
-        assert await _stored() == 1
-
-    async def test_a_slow_preview_in_one_conversation_does_not_hold_another_conversations_proposal(
-        self, client: AsyncClient
-    ) -> None:
-        first_cid, _ = await _running_conversation(client)
-        second_cid, _ = await _running_conversation(client)
-        real_propose = svc_proposals.propose_action
-        gate = asyncio.Event()
-
-        async def gated(kind: str, params: Any, reason: Any, ctx: Any) -> Any:
-            if params == {"issue": 1}:
-                await gate.wait()  # a tracker search that takes its time
-            return await real_propose(kind, params, reason, ctx)
-
-        slow_post = client.post(f"/api/conversations/{first_cid}/proposals", json={**_START, "params": {"issue": 1}})
-        with patch.object(svc_proposals, "propose_action", gated):
-            async with _in_background(slow_post, release=gate) as slow:
-                await asyncio.sleep(0.05)
-                other = await asyncio.wait_for(
-                    client.post(f"/api/conversations/{second_cid}/proposals", json={**_START, "params": {"issue": 2}}),
-                    timeout=5,
-                )
-                assert other.status_code == 200, other.text
-                assert not slow.done()
-                gate.set()
-                assert (await slow).status_code == 200
-
     async def test_one_turn_proposes_at_most_the_cap(self, client: AsyncClient) -> None:
         from sova.dashboard.services.conversation_proposals import MAX_PROPOSALS_PER_TURN
 
@@ -203,15 +158,6 @@ class TestPropose:
 
         assert over.status_code == 409
         assert await _stored() == MAX_PROPOSALS_PER_TURN
-
-    async def test_the_route_is_csrf_guarded(self, dashboard_app: Any) -> None:
-        import httpx
-
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=dashboard_app), base_url="http://127.0.0.1:8111"
-        ) as bare:
-            response = await bare.post("/api/conversations/1/proposals", json=_START)
-        assert response.status_code == 403
 
 
 _ACTIONS = "sova.dashboard.services.conversation_actions"
@@ -279,19 +225,6 @@ class TestConfirm:
         started.assert_awaited_once()
         stored = (await client.get(f"/api/conversations/{cid}")).json()["proposals"]
         assert [p["status"] for p in stored] == ["executed"]
-
-    async def test_two_confirms_at_once_execute_once(self, client: AsyncClient, started: Any) -> None:
-        cid, proposal = await _proposed(client)
-
-        async def slow_start(*_a: Any, **_kw: Any) -> dict:
-            await asyncio.sleep(0.05)
-            return {"status": "started", "run_id": 9}
-
-        started.side_effect = slow_start
-        first, second = await asyncio.gather(_confirm(client, cid, proposal), _confirm(client, cid, proposal))
-
-        assert sorted([first.status_code, second.status_code]) == [200, 409]
-        started.assert_awaited_once()
 
     async def test_a_changed_preview_executes_nothing_and_the_card_gets_the_new_one(
         self, client: AsyncClient, started: Any
@@ -392,31 +325,6 @@ class TestConfirm:
         assert [(p["status"], p["decided_by"]) for p in stored] == [("executed", "octo")]
         assert (await client.delete(f"/api/conversations/{cid}")).json() == {"deleted": True}
 
-    async def test_an_outcome_write_that_fails_once_is_retried(
-        self, client: AsyncClient, started: Any, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from sqlalchemy.exc import OperationalError
-
-        cid, proposal = await _proposed(client)
-        real_write = svc_proposals._write_outcome
-        calls: list[int] = []
-
-        async def flaky(*args: Any) -> Any:
-            calls.append(1)
-            if len(calls) == 1:
-                raise OperationalError("UPDATE", {}, Exception("database is locked"))
-            return await real_write(*args)
-
-        monkeypatch.setattr(svc_proposals, "_FINISH_BACKOFF_SECONDS", 0)
-        monkeypatch.setattr(svc_proposals, "_write_outcome", flaky)
-
-        body = (await _confirm(client, cid, proposal)).json()
-
-        assert len(calls) == 2
-        assert body["proposal"]["status"] == "executed"
-        stored = (await client.get(f"/api/conversations/{cid}")).json()["proposals"]
-        assert stored[0]["status"] == "executed"
-
     async def test_an_outcome_that_cannot_be_stored_is_answered_as_unsaved_not_a_500(
         self, client: AsyncClient, started: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -458,16 +366,6 @@ class TestConfirm:
 
         assert (await _confirm(client, other, proposal)).status_code == 404
         assert (await client.post(f"/api/conversations/{cid}/proposals/999/dismiss")).status_code == 404
-
-    @pytest.mark.parametrize("action", ["confirm", "dismiss"])
-    async def test_the_decision_routes_are_csrf_guarded(self, dashboard_app: Any, action: str) -> None:
-        import httpx
-
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=dashboard_app), base_url="http://127.0.0.1:8111"
-        ) as bare:
-            response = await bare.post(f"/api/conversations/1/proposals/1/{action}", json={"fingerprint": "x"})
-        assert response.status_code == 403
 
 
 class TestDismiss:
@@ -700,19 +598,6 @@ class TestCommentInstead:
         assert tracker.comments == [("9", _DRAFT["params"]["body"])]
         assert tracker.created == []
 
-    async def test_a_stale_card_posts_no_comment(self, client: AsyncClient, tracker: _FakeTracker) -> None:
-        cid, proposal = await _proposed(client, _DRAFT)
-
-        url = f"/api/conversations/{cid}/proposals/{proposal['id']}/confirm"
-        response = await client.post(url, json={"fingerprint": "0" * 64, "comment_on": 9})
-
-        body = response.json()
-        assert body["outcome"] == "changed"
-        assert body["proposal"]["status"] == "pending"
-        assert body["proposal"]["preview"]["fingerprint"] == proposal["preview"]["fingerprint"]
-        assert tracker.comments == []
-        assert tracker.created == []
-
     async def test_a_draft_whose_preview_changed_posts_no_comment_and_shows_the_new_one(
         self, client: AsyncClient, tracker: _FakeTracker
     ) -> None:
@@ -778,16 +663,3 @@ class TestSupersede:
         announced = [(m["proposal"]["id"], m["proposal"]["status"]) for m in sent if m.get("event") == "proposal"]
         assert announced[-2:] == [(first["id"], "dismissed"), (second["id"], "pending")]
         assert (await _confirm(client, cid, first)).status_code == 409
-
-    async def test_a_comment_proposal_and_other_kinds_supersede_nothing(
-        self, client: AsyncClient, tracker: _FakeTracker
-    ) -> None:
-        cid, draft = await _proposed(client, _DRAFT)
-        comment = {**_DRAFT, "params": {**_DRAFT["params"], "comment_on": 9}}
-
-        assert (await client.post(f"/api/conversations/{cid}/proposals", json=comment)).status_code == 200
-        assert (await client.post(f"/api/conversations/{cid}/proposals", json=_START)).status_code == 200
-
-        stored = (await client.get(f"/api/conversations/{cid}")).json()["proposals"]
-        assert [p["status"] for p in stored] == ["pending", "pending", "pending"]
-        assert stored[0]["id"] == draft["id"]

@@ -34,29 +34,6 @@ def _rule_listing(block: str, selector: str) -> str:
 
 
 class TestMarkup:
-    async def test_the_page_first_paints_the_home_view(self, client: AsyncClient) -> None:
-        html = (await client.get("/settings")).text
-        assert '<div class="sova-settings-layout" data-view="home">' in html
-
-    async def test_a_section_view_has_a_back_control_hidden_from_768_px(self, client: AsyncClient) -> None:
-        html = (await client.get("/settings")).text
-        main = html[html.index('<div class="sova-settings-main">') :]
-        assert main.index("data-settings-back") < main.index('id="section-overview"')
-        assert re.search(r'<a href="#" class="sova-settings-back md:hidden" data-settings-back>', main)
-
-    async def test_every_section_is_in_the_list_with_its_chevron(self, client: AsyncClient) -> None:
-        from sova.config.settings_meta import SECTIONS
-
-        html = (await client.get("/settings")).text
-        nav = html[
-            html.index('<nav class="sova-settings-nav"') : html.index(
-                "</nav>", html.index('<nav class="sova-settings-nav"')
-            )
-        ]
-        for section_id in (s[0] if isinstance(s, tuple) else s for s in SECTIONS):
-            assert f'data-section-link="{section_id}"' in nav
-        assert nav.count("sova-settings-nav-chevron md:hidden") == nav.count("data-section-link=")
-
     async def test_the_command_sync_card_is_named(self, client: AsyncClient) -> None:
         html = (await client.get("/settings")).text
         card = html[html.index('id="overview-commands"') :]

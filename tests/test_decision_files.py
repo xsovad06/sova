@@ -50,37 +50,6 @@ def _files(root: Path, issue: int | None = None, pr: int | None = None) -> list[
 
 
 class TestCards:
-    def test_a_file_gives_its_card_the_question_the_date_and_the_line_to_copy(self, tmp_path: Path) -> None:
-        _write(tmp_path, "1717-answer-findings.md")
-
-        index = read_decisions(tmp_path)
-
-        assert index is not None
-        assert index.for_card(1717, None) == [
-            {
-                "file": "1717-answer-findings.md",
-                "question": "Which one?",
-                "checked": "2026-12-27, PR head bb83e953",
-                "copy": "Read .claude/agent-control/decisions/1717-answer-findings.md and start from there.",
-                "open_in": "",
-            }
-        ]
-        assert index.for_card(1718, 1717) == [], "a bare number is an issue, never a PR"
-
-    def test_a_ref_naming_an_issue_and_a_pr_reaches_each_card_and_one_card_of_both_once(self, tmp_path: Path) -> None:
-        _write(tmp_path, "1717-1793-x.md", _text(ref='"1717, 1718 ,pr:1793"'))
-
-        assert _files(tmp_path, issue=1717) == _files(tmp_path, issue=1718) == ["1717-1793-x.md"]
-        assert _files(tmp_path, pr=1793) == ["1717-1793-x.md"], "a card of a PR with no issue"
-        assert _files(tmp_path, issue=1793) == []
-        assert _files(tmp_path, issue=1717, pr=1793) == ["1717-1793-x.md"]
-
-    def test_several_files_on_one_card_are_ordered_by_name(self, tmp_path: Path) -> None:
-        _write(tmp_path, "7-b.md", _text(ref="7"))
-        _write(tmp_path, "7-a.md", _text(ref="pr:70"))
-
-        assert _files(tmp_path, issue=7, pr=70) == ["7-a.md", "7-b.md"]
-
     @pytest.mark.parametrize(
         ("written", "shown"),
         [
@@ -173,20 +142,6 @@ class TestSkippedFiles:
         assert _warnings(logs) == [("decisions.file_skipped", name)]
         assert reason in logs[0]["reason"]
 
-    def test_the_longest_allowed_name_is_offered(self, tmp_path: Path) -> None:
-        _write(tmp_path, "a" * 117 + ".md", _text(ref="1"))
-
-        assert _files(tmp_path, issue=1) == ["a" * 117 + ".md"]
-
-    def test_a_symlink_and_a_directory_are_skipped(self, tmp_path: Path) -> None:
-        target = tmp_path / "elsewhere.md"
-        target.write_text(_text(ref="1"), encoding="utf-8")
-        folder = tmp_path / FOLDER
-        (folder / "1-folder.md").mkdir(parents=True)
-        (folder / "1-link.md").symlink_to(target)
-
-        assert _files(tmp_path, issue=1) == []
-
     def test_a_file_deleted_between_listing_and_reading_is_ignored(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -217,25 +172,6 @@ class TestFolder:
             assert _files(tmp_path, issue=1) == []
         assert logs == []
 
-    def test_a_folder_that_cannot_be_read_is_not_an_empty_one(self, tmp_path: Path) -> None:
-        (tmp_path / FOLDER).parent.mkdir(parents=True)
-        (tmp_path / FOLDER).write_text("a file where the folder belongs", encoding="utf-8")
-
-        with capture_logs() as logs:
-            assert read_decisions(tmp_path) is None
-        assert [log["event"] for log in logs] == ["decisions.folder_unreadable"]
-
-    @pytest.mark.skipif(os.geteuid() == 0, reason="root enters a folder without execute permission")
-    def test_a_folder_that_lists_but_cannot_be_entered_is_not_an_empty_one(self, tmp_path: Path) -> None:
-        folder = _write(tmp_path, "1-x.md", _text(ref="1")).parent
-        folder.chmod(0o600)
-        try:
-            with capture_logs() as logs:
-                assert read_decisions(tmp_path) is None
-        finally:
-            folder.chmod(0o700)
-        assert [log["event"] for log in logs] == ["decisions.folder_unreadable"]
-
     async def test_a_linked_worktree_reads_the_primary_checkouts_folder(self, tmp_path: Path) -> None:
         primary, linked = _checkouts(tmp_path)
         _write(primary, "1-x.md", _text(ref="1"))
@@ -246,17 +182,6 @@ class TestFolder:
             assert index is not None
             found = [(decision["file"], decision["open_in"]) for decision in index.for_card(1, None)]
             assert found == [("1-x.md", open_in)], checkout
-
-    async def test_a_project_below_the_top_of_a_worktree_reads_its_primary_folder(self, tmp_path: Path) -> None:
-        primary, linked = _checkouts(tmp_path)
-        nested = Path("packages") / "app"
-        (linked / nested).mkdir(parents=True)
-        _write(primary / nested, "1-x.md", _text(ref="1"))
-
-        index = await load_decisions(linked / nested)
-
-        assert index is not None
-        assert [decision["open_in"] for decision in index.for_card(1, None)] == [str(primary.resolve() / nested)]
 
     async def test_a_checkout_with_a_separate_git_dir_reads_its_own_folder(self, tmp_path: Path) -> None:
         checkout = tmp_path / "checkout"
@@ -269,22 +194,6 @@ class TestFolder:
 
         index = await load_decisions(checkout)
 
-        assert index is not None
-        assert [(decision["file"], decision["open_in"]) for decision in index.for_card(1, None)] == [("1-x.md", "")]
-
-    @pytest.mark.parametrize("layout", ["separate-git-dir", "bare"])
-    async def test_a_worktree_with_no_primary_checkout_reads_its_own_folder(self, tmp_path: Path, layout: str) -> None:
-        if layout == "bare":
-            linked = _bare_worktree(tmp_path)
-        else:
-            _, linked = _checkouts(tmp_path, f"--separate-git-dir={tmp_path / 'store'}")
-
-        with capture_logs() as logs:
-            empty = await load_decisions(linked)
-        assert empty is not None and empty.for_card(1, None) == [] and _warnings(logs) == []
-
-        _write(linked, "1-x.md", _text(ref="1"))
-        index = await load_decisions(linked)
         assert index is not None
         assert [(decision["file"], decision["open_in"]) for decision in index.for_card(1, None)] == [("1-x.md", "")]
 

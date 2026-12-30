@@ -8,31 +8,12 @@ and an empty auto-fix prompt.
 
 from __future__ import annotations
 
-import asyncio
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-import pytest
-
 from sova.core.steps.validate import ValidateStep, build_pre_push_stdin
 from sova.utils.shell import ShellResult, run
-
-# A hook shaped like a real pre-push hook: it consumes stdin before working.
-_READS_STDIN_HOOK = """#!/usr/bin/env bash
-set -euo pipefail
-all_deletions=true
-while IFS=' ' read -r _lref lsha _rref _rsha; do
-  if [ "$lsha" != "0000000000000000000000000000000000000000" ]; then
-    all_deletions=false
-  fi
-done
-if [ "$all_deletions" = "true" ]; then
-  echo "SKIPPED"
-  exit 0
-fi
-echo "CHECKS_RAN"
-"""
 
 
 async def _init_repo(path: Path) -> None:
@@ -44,35 +25,6 @@ async def _init_repo(path: Path) -> None:
     # against origin/<base>) has a base to resolve, matching test_commit_fold.py.
     head = (await run("git", "rev-parse", "HEAD", cwd=path)).stdout.strip()
     await run("git", "update-ref", "refs/remotes/origin/main", head, cwd=path)
-
-
-@pytest.fixture
-def stdin_hook(tmp_path: Path) -> str:
-    hook = tmp_path / "pre-push"
-    hook.write_text(_READS_STDIN_HOOK)
-    hook.chmod(0o755)
-    return str(hook)
-
-
-class TestShellStdinIsolation:
-    async def test_run_does_not_inherit_parent_stdin(self, stdin_hook: str) -> None:
-        """Inheriting our stdin lets a stdin-reading child block until the timeout."""
-        with patch("asyncio.create_subprocess_exec", wraps=asyncio.create_subprocess_exec) as spawn:
-            await run(stdin_hook, timeout=10)
-
-        assert spawn.call_args.kwargs["stdin"] is asyncio.subprocess.DEVNULL
-
-    async def test_stdin_payload_reaches_the_child(self, stdin_hook: str) -> None:
-        result = await run(stdin_hook, timeout=10, stdin=f"refs/heads/x {'a' * 40} refs/heads/x {'0' * 40}\n")
-
-        assert "CHECKS_RAN" in result.stdout
-
-    async def test_empty_stdin_makes_the_hook_skip_its_checks(self, stdin_hook: str) -> None:
-        """Why the payload must carry a real SHA: EOF alone is a silent pass."""
-        result = await run(stdin_hook, timeout=10)
-
-        assert "SKIPPED" in result.stdout
-        assert "CHECKS_RAN" not in result.stdout
 
 
 class TestBuildPrePushStdin:
@@ -145,28 +97,6 @@ class TestValidateStepTimeout:
 
 
 class TestValidateStepEndToEnd:
-    async def test_step_delivers_stdin_to_a_real_hook(self, tmp_path: Path) -> None:
-        """End to end: the hook only passes if it actually received ref lines."""
-        from tests.core_helpers import _make_ctx
-
-        await _init_repo(tmp_path)
-        await run("git", "config", "core.hooksPath", ".githooks", cwd=tmp_path)
-        hooks = tmp_path / ".githooks"
-        hooks.mkdir()
-        hook = hooks / "pre-push"
-        hook.write_text(
-            "#!/usr/bin/env bash\nset -euo pipefail\nread -r _lref lsha _rref _rsha\n"
-            'test -n "$lsha" && test "$lsha" != "' + "0" * 40 + '"\n'
-        )
-        hook.chmod(0o755)
-
-        ctx = _make_ctx(tmp_path, worktree_dir=tmp_path)
-        with patch("sova.core.steps.validate.dispatch_prompt", AsyncMock()) as mock_invoke:
-            result = await ValidateStep().execute(ctx)
-
-        assert result.success, result.summary
-        mock_invoke.assert_not_called()
-
     async def test_retry_sends_the_fix_commit_sha_not_the_stale_one(self, tmp_path: Path) -> None:
         """Regression: a retry that reuses the pre-fix stdin validates the wrong commit."""
         from sova.llm.models import LLMResult

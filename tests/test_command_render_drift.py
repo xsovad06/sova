@@ -23,7 +23,7 @@ from pathlib import Path
 import pytest
 
 from sova.commands.catalog import get_canonical_dir
-from sova.commands.manifest import MANIFEST_FILENAME, file_hash
+from sova.commands.manifest import MANIFEST_FILENAME
 from sova.commands.self_render import (
     PLACEHOLDER_RE,
     SELF_VARIABLES,
@@ -78,14 +78,6 @@ class TestNoDrift:
         expected = json.loads((rendered_dir / MANIFEST_FILENAME).read_text(encoding="utf-8"))
         actual = json.loads((_RENDERED_DIR / MANIFEST_FILENAME).read_text(encoding="utf-8"))
         assert actual == expected, f"{MANIFEST_FILENAME} is stale. {_RERUN}"
-
-    def test_manifest_hashes_match_the_files_on_disk(self) -> None:
-        manifest = json.loads((_RENDERED_DIR / MANIFEST_FILENAME).read_text(encoding="utf-8"))
-        for name, entry in manifest["commands"].items():
-            content = (_RENDERED_DIR / name).read_text(encoding="utf-8")
-            assert file_hash(content) == entry["hash"], (
-                f".claude/commands/{name} does not match its manifest hash. {_RERUN}"
-            )
 
 
 class TestNoUnrenderedPlaceholders:

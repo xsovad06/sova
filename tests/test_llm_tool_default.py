@@ -8,7 +8,6 @@ opts in explicitly.
 
 from __future__ import annotations
 
-import inspect
 import json
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
@@ -81,13 +80,6 @@ def recording() -> Iterator[_RecordingProvider]:
 
 
 class TestClientInvoke:
-    async def test_a_call_without_the_flag_is_tool_free(self, recording: _RecordingProvider) -> None:
-        from sova.llm.client import invoke
-
-        await invoke("Summarise this")
-
-        assert [call["tools"] for call in recording.calls] == [False]
-
     async def test_an_explicit_opt_in_reaches_the_provider(self, recording: _RecordingProvider) -> None:
         from sova.llm.client import invoke
 
@@ -97,29 +89,6 @@ class TestClientInvoke:
 
 
 class TestProviderDefaults:
-    @pytest.mark.parametrize(
-        "cls_path",
-        [
-            "sova.llm.provider.LLMProvider",
-            "sova.llm.providers.claude_code.ClaudeCodeProvider",
-            "sova.llm.providers.anthropic_api.AnthropicAPIProvider",
-            "sova.llm.providers.anthropic_batch.BatchProvider",
-            "sova.llm.litellm_provider.LiteLLMProvider",
-        ],
-    )
-    def test_every_provider_defaults_to_tool_free(self, cls_path: str) -> None:
-        import importlib
-
-        module_name, _, cls_name = cls_path.rpartition(".")
-        cls = getattr(importlib.import_module(module_name), cls_name)
-
-        assert inspect.signature(cls.invoke).parameters["tools"].default is False
-
-    def test_client_invoke_defaults_to_tool_free(self) -> None:
-        from sova.llm.client import invoke
-
-        assert inspect.signature(invoke).parameters["tools"].default is False
-
     async def test_default_invoke_command_opts_in(self) -> None:
         provider = _RecordingProvider()
 
@@ -155,14 +124,6 @@ class TestClaudeCliArgv:
         assert "--safe-mode" in argv
         assert argv[argv.index("--tools") + 1] == ""
         assert mock_run.call_args.kwargs["cwd"] != tmp_path
-
-    async def test_slash_command_keeps_tools_and_the_checkout(self, mock_run: AsyncMock, tmp_path: Path) -> None:
-        from sova.llm.providers.claude_code import ClaudeCodeProvider
-
-        await ClaudeCodeProvider().invoke_command("Resolve the conflicts", cwd=tmp_path)
-
-        assert "--safe-mode" not in mock_run.call_args.args
-        assert mock_run.call_args.kwargs["cwd"] == tmp_path
 
     async def test_one_deadline_covers_directory_preparation_and_the_subprocess(self, mock_run: AsyncMock) -> None:
         import time

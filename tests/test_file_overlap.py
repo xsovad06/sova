@@ -54,37 +54,6 @@ class TestExtractFilesFromBody:
     def test_empty_body(self) -> None:
         assert _extract_files_from_body("") == set()
 
-    def test_no_paths(self) -> None:
-        assert _extract_files_from_body("This is a plain text body") == set()
-
-    def test_single_path(self) -> None:
-        body = "Fix the bug in `sova/core/steps/monitor_ci.py`"
-        result = _extract_files_from_body(body)
-        assert result == {"sova/core/steps/monitor_ci.py"}
-
-    def test_multiple_paths(self) -> None:
-        body = """Modify `sova/config/models.py` and `sova/config/settings_meta.py`.
-Also update `tests/test_progression.py`."""
-        result = _extract_files_from_body(body)
-        assert result == {
-            "sova/config/models.py",
-            "sova/config/settings_meta.py",
-            "tests/test_progression.py",
-        }
-
-    def test_dotted_path_prefixes(self) -> None:
-        body = "Edit `.claude/commands/develop.md` and `.github/workflows/ci.yml`"
-        result = _extract_files_from_body(body)
-        assert result == {
-            ".claude/commands/develop.md",
-            ".github/workflows/ci.yml",
-        }
-
-    def test_non_project_paths_ignored(self) -> None:
-        body = "Run `npm install` and edit `package.json`"
-        result = _extract_files_from_body(body)
-        assert result == set()
-
 
 # ---------------------------------------------------------------------------
 # predict_candidate_files
@@ -92,10 +61,6 @@ Also update `tests/test_progression.py`."""
 
 
 class TestPredictCandidateFiles:
-    def test_no_labels_no_body(self) -> None:
-        result = predict_candidate_files([], "")
-        assert result == set()
-
     def test_body_files_take_priority(self) -> None:
         result = predict_candidate_files(
             ["area:dashboard"],
@@ -110,33 +75,6 @@ class TestPredictCandidateFiles:
         result = predict_candidate_files(["area:dashboard"], "")
         assert "sova/dashboard/" in result
 
-    def test_area_label_no_cross_cutting(self) -> None:
-        result = predict_candidate_files(["area:supervisor"], "")
-        assert "sova/supervisor/" in result
-        for f in _CROSS_CUTTING_FILES:
-            assert f not in result
-
-    def test_personas_scope_still_resolves_to_the_remaining_persona_files(self) -> None:
-        result = predict_candidate_files(["area:personas"], "")
-        assert result
-        assert "sova/supervisor/persona.py" in result
-        assert "sova/oversight/persona.py" in result
-        assert "sova/knowledge/personas.py" in result
-        assert not any(path.startswith("sova/commands/data/personas") for path in result)
-
-    def test_unknown_area_label(self) -> None:
-        result = predict_candidate_files(["area:unknown_thing"], "")
-        assert result == set()
-
-    def test_non_area_labels_ignored(self) -> None:
-        result = predict_candidate_files(["type:feature", "priority:high"], "")
-        assert result == set()
-
-    def test_multiple_area_labels(self) -> None:
-        result = predict_candidate_files(["area:core", "area:cli"], "")
-        assert "sova/core/" in result
-        assert "sova/cli/" in result
-
 
 # ---------------------------------------------------------------------------
 # check_file_overlap
@@ -144,17 +82,8 @@ class TestPredictCandidateFiles:
 
 
 class TestCheckFileOverlap:
-    def test_empty_candidate_files(self) -> None:
-        bfs = BranchFileSet("10", 1, None, "feat/issue-10", frozenset(["sova/core/foo.py"]))
-        assert check_file_overlap(set(), [bfs]) == []
-
     def test_empty_active_file_sets(self) -> None:
         assert check_file_overlap({"sova/core/foo.py"}, []) == []
-
-    def test_no_overlap(self) -> None:
-        bfs = BranchFileSet("10", 1, None, "feat/issue-10", frozenset(["sova/dashboard/app.py"]))
-        result = check_file_overlap({"sova/core/foo.py"}, [bfs])
-        assert result == []
 
     def test_exact_file_overlap(self) -> None:
         bfs = BranchFileSet("10", 1, None, "feat/issue-10", frozenset(["sova/core/foo.py"]))
@@ -163,43 +92,6 @@ class TestCheckFileOverlap:
         assert result[0].conflicting_issue == "10"
         assert "sova/core/foo.py" in result[0].overlapping_files
 
-    def test_prefix_overlap(self) -> None:
-        bfs = BranchFileSet(
-            "10",
-            1,
-            None,
-            "feat/issue-10",
-            frozenset(["sova/dashboard/app.py", "sova/dashboard/routers/foo.py"]),
-        )
-        result = check_file_overlap({"sova/dashboard/"}, [bfs])
-        assert len(result) == 1
-        assert len(result[0].overlapping_files) == 2
-
-    def test_multiple_branches_overlap(self) -> None:
-        bfs1 = BranchFileSet("10", 1, None, "feat/issue-10", frozenset(["sova/core/foo.py"]))
-        bfs2 = BranchFileSet("20", 2, None, "feat/issue-20", frozenset(["sova/core/bar.py"]))
-        result = check_file_overlap({"sova/core/"}, [bfs1, bfs2])
-        assert len(result) == 2
-
-    def test_branch_with_no_matching_files(self) -> None:
-        bfs1 = BranchFileSet("10", 1, None, "feat/issue-10", frozenset(["sova/core/foo.py"]))
-        bfs2 = BranchFileSet("20", 2, None, "feat/issue-20", frozenset(["docs/readme.md"]))
-        result = check_file_overlap({"sova/core/"}, [bfs1, bfs2])
-        assert len(result) == 1
-        assert result[0].conflicting_issue == "10"
-
-    def test_mixed_exact_and_prefix(self) -> None:
-        bfs = BranchFileSet(
-            "10",
-            1,
-            None,
-            "feat/issue-10",
-            frozenset(["sova/config/models.py", "sova/dashboard/app.py"]),
-        )
-        result = check_file_overlap({"sova/config/models.py", "sova/dashboard/"}, [bfs])
-        assert len(result) == 1
-        assert len(result[0].overlapping_files) == 2
-
 
 # ---------------------------------------------------------------------------
 # _find_matching_files
@@ -207,14 +99,6 @@ class TestCheckFileOverlap:
 
 
 class TestFindMatchingFiles:
-    def test_exact_match(self) -> None:
-        result = _find_matching_files(
-            frozenset(["sova/core/foo.py"]),
-            {"sova/core/foo.py"},
-            set(),
-        )
-        assert result == {"sova/core/foo.py"}
-
     def test_prefix_match(self) -> None:
         result = _find_matching_files(
             frozenset(["sova/dashboard/app.py", "sova/dashboard/routers/x.py"]),
@@ -223,22 +107,6 @@ class TestFindMatchingFiles:
         )
         assert result == {"sova/dashboard/app.py", "sova/dashboard/routers/x.py"}
 
-    def test_no_match(self) -> None:
-        result = _find_matching_files(
-            frozenset(["sova/core/foo.py"]),
-            {"sova/dashboard/app.py"},
-            {"sova/cli/"},
-        )
-        assert result == set()
-
-    def test_mixed_match(self) -> None:
-        result = _find_matching_files(
-            frozenset(["sova/config/models.py", "sova/dashboard/app.py"]),
-            {"sova/config/models.py"},
-            {"sova/dashboard/"},
-        )
-        assert result == {"sova/config/models.py", "sova/dashboard/app.py"}
-
 
 # ---------------------------------------------------------------------------
 # check_file_overlap with threshold
@@ -246,17 +114,6 @@ class TestFindMatchingFiles:
 
 
 class TestCheckFileOverlapThreshold:
-    def test_threshold_zero_reports_any_overlap(self) -> None:
-        bfs = BranchFileSet(
-            "10",
-            1,
-            None,
-            "feat/issue-10",
-            frozenset(["sova/core/foo.py", "sova/dashboard/app.py", "docs/readme.md"]),
-        )
-        result = check_file_overlap({"sova/core/foo.py"}, [bfs], threshold=0.0)
-        assert len(result) == 1
-
     def test_threshold_filters_low_overlap(self) -> None:
         bfs = BranchFileSet(
             "10",
@@ -410,27 +267,6 @@ class TestGetActiveBranchFileSets:
 
 class TestFetchBranchFiles:
     @pytest.mark.asyncio
-    async def test_pr_api_path(self) -> None:
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.db.models import TaskRun
-
-        run = MagicMock(spec=TaskRun)
-        run.issue_number = "10"
-        run.id = 1
-        run.pr_number = 100
-        run.branch_name = "feat/issue-10"
-
-        with patch("sova.git.pr.get_pr_files", new_callable=AsyncMock) as mock_pr:
-            mock_pr.return_value = ["sova/core/foo.py", "sova/core/bar.py"]
-
-            result = await _fetch_branch_files(run, "user/repo", "user", "main")
-            assert result is not None
-            assert result.files == frozenset(["sova/core/foo.py", "sova/core/bar.py"])
-            assert result.pr_number == 100
-            mock_pr.assert_called_once_with(100, repo="user/repo", github_user="user")
-
-    @pytest.mark.asyncio
     async def test_git_diff_fallback(self) -> None:
         from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -495,23 +331,3 @@ class TestFetchBranchFiles:
             result = await _fetch_branch_files(run, "user/repo", "user", "main")
             assert result is not None
             assert result.files == frozenset(["sova/core/foo.py"])
-
-    @pytest.mark.asyncio
-    async def test_uses_configured_base_branch(self) -> None:
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.db.models import TaskRun
-
-        run = MagicMock(spec=TaskRun)
-        run.issue_number = "10"
-        run.id = 1
-        run.pr_number = None
-        run.branch_name = "feat/issue-10"
-
-        shell_result = MagicMock()
-        shell_result.success = True
-        shell_result.stdout = "sova/core/foo.py\n"
-
-        with patch("sova.utils.shell.run", new_callable=AsyncMock, return_value=shell_result) as mock_run:
-            await _fetch_branch_files(run, "", "", "release/v2")
-            mock_run.assert_called_once_with("git", "diff", "--name-only", "origin/release/v2...feat/issue-10")

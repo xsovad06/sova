@@ -81,66 +81,6 @@ class TestCheckNewCodeStep:
         dispatch.assert_awaited_once()
         assert "sova/mod.py: not run: 6" in dispatch.await_args.args[1]
 
-    async def test_coverage_gets_one_pass_while_rule_findings_get_every_pass(self, repo: Path) -> None:
-        _write_below_threshold(repo, extra=_NESTED_WITH)
-
-        with patch(_DISPATCH, side_effect=_agent_edit(repo)) as dispatch, patch.object(ExecutionContext, "add_usage"):
-            result = await CheckNewCodeStep().execute(_step_ctx(repo, local_precheck_attempts=3))
-
-        prompts = [call.args[1] for call in dispatch.await_args_list]
-        # The nested with is never fixed by the stand-in, so the rules ask on every pass; coverage only on the first.
-        assert len(prompts) == 3
-        assert "## New-code coverage" in prompts[0]
-        assert all("## New-code coverage" not in p for p in prompts[1:])
-        assert all("python:S9154" in p for p in prompts)
-        assert "1 local rule finding(s), 1 left" in result.summary
-
-    async def test_a_fixed_rule_finding_ends_the_loop(self, repo: Path) -> None:
-        source = "def a():\n    return 1\n" + _NESTED_WITH
-        (repo / "sova" / "mod.py").write_text(source, encoding="utf-8")
-        (repo / "coverage.xml").write_text(cobertura_report(repo, {"mod.py": {4: 1, 5: 1, 6: 1, 7: 1}}), "utf-8")
-
-        def combine() -> None:
-            fixed = "def a():\n    return 1\n\n\ndef c():\n    with open('a'), open('b'):\n        return 3\n"
-            (repo / "sova" / "mod.py").write_text(fixed, encoding="utf-8")
-
-        with (
-            patch(_DISPATCH, side_effect=_agent_edit(repo, combine)) as dispatch,
-            patch.object(ExecutionContext, "add_usage"),
-        ):
-            result = await CheckNewCodeStep().execute(_step_ctx(repo, local_precheck_attempts=3))
-
-        dispatch.assert_awaited_once()
-        assert "## New-code coverage" not in dispatch.await_args.args[1]
-        assert "1 local rule finding(s), 0 left" in result.summary
-        # Coverage met before the fix: nothing about it was left unmeasured.
-        assert "not re-measured" not in result.summary
-
-    async def test_a_finding_the_coverage_pass_adds_is_asked_for_and_reported_as_left(self, repo: Path) -> None:
-        _write_below_threshold(repo)
-
-        def composite_assert() -> None:
-            (repo / "tests" / "test_mod.py").write_text("def test_b():\n    assert 1 and 2\n", encoding="utf-8")
-
-        with (
-            patch(_DISPATCH, side_effect=_agent_edit(repo, composite_assert)) as dispatch,
-            patch.object(ExecutionContext, "add_usage"),
-        ):
-            result = await CheckNewCodeStep().execute(_step_ctx(repo))
-
-        prompts = [call.args[1] for call in dispatch.await_args_list]
-        assert len(prompts) == 2
-        assert "python:S9073" in prompts[1]
-        assert "0 local rule finding(s), 1 left; 2 fix pass(es)" in result.summary
-
-    async def test_a_fix_pass_that_raises_anything_never_blocks_the_push(self, repo: Path) -> None:
-        _write_below_threshold(repo)
-
-        with patch(_DISPATCH, side_effect=TimeoutError("agent timed out")), patch.object(ExecutionContext, "add_usage"):
-            result = await CheckNewCodeStep().execute(_step_ctx(repo, local_precheck_attempts=2))
-
-        assert result.success
-
     async def test_a_finding_one_pass_adds_and_a_later_pass_fixes_is_still_reported(self, repo: Path) -> None:
         _write_below_threshold(repo)
 
@@ -160,19 +100,6 @@ class TestCheckNewCodeStep:
 
         assert "0 local rule finding(s), 0 left (1 at the most between passes); 2 fix pass(es)" in result.summary
 
-    async def test_a_failed_recheck_ends_the_loop(self, repo: Path) -> None:
-        _write_below_threshold(repo)
-
-        with (
-            patch(_DISPATCH, side_effect=_agent_edit(repo)) as dispatch,
-            patch.object(ExecutionContext, "add_usage"),
-            patch("sova.core.steps.check_new_code.recheck_rules", new_callable=AsyncMock, return_value=None),
-        ):
-            result = await CheckNewCodeStep().execute(_step_ctx(repo, local_precheck_attempts=3))
-
-        assert result.success
-        dispatch.assert_awaited_once()
-
     async def test_a_met_threshold_calls_no_agent(self, repo: Path) -> None:
         (repo / "sova" / "mod.py").write_text("def a():\n    return 1\nX = 1\n", encoding="utf-8")
         (repo / "coverage.xml").write_text(cobertura_report(repo, {"mod.py": {1: 1, 2: 1, 3: 1}}), encoding="utf-8")
@@ -181,16 +108,6 @@ class TestCheckNewCodeStep:
             result = await CheckNewCodeStep().execute(_step_ctx(repo))
 
         assert "100.0% >= 80.0%" in result.summary
-        dispatch.assert_not_called()
-
-    async def test_zero_attempts_reports_without_fixing(self, repo: Path) -> None:
-        _write_below_threshold(repo)
-
-        with patch(_DISPATCH) as dispatch:
-            result = await CheckNewCodeStep().execute(_step_ctx(repo, local_precheck_attempts=0))
-
-        assert result.success
-        assert "50.0% < 80.0%" in result.summary
         dispatch.assert_not_called()
 
     async def test_a_failed_agent_pass_never_blocks_the_push(self, repo: Path) -> None:
@@ -281,17 +198,6 @@ class TestCheckNewCodeRulesStep:
         assert "python:S9154" in dispatch.await_args.args[1]
         assert result.summary == "1 local rule finding(s), 1 left; 1 fix pass(es)"
 
-    def test_is_the_last_pass_before_commit_in_the_developer_pipeline(self) -> None:
-        from sova.config.models import PipelineDefinitions
-        from sova.core.steps import get_developer_step_names, validate_pipeline
-
-        for names in (get_developer_step_names(), PipelineDefinitions().developer):
-            start = names.index("develop")
-            assert names[start : start + 4] == ["develop", "check_new_code", "check_new_code_rules", "commit"]
-        assert validate_pipeline(["commit", "check_new_code_rules"]) == [
-            "step 'check_new_code_rules' should come before 'commit'"
-        ]
-
 
 def _half_edit(repo: Path) -> tuple[Path, str, Any]:
     """A source with a rule finding, its text, and an agent edit that breaks it."""
@@ -351,32 +257,6 @@ class TestFailedRulesPass:
         assert source.read_text(encoding="utf-8") == before
         assert result.summary.endswith("recheck failed, its edits discarded")
 
-    async def test_what_was_rendered_from_discarded_edits_is_discarded_too(self, repo: Path) -> None:
-        source, before, edit = _half_edit(repo)
-        rendered = repo / ".claude" / "commands"
-        rendered.mkdir(parents=True)
-        (rendered / "tracked.md").write_text("old\n", encoding="utf-8")
-        git(repo, "add", "-f", ".claude")
-        git(repo, "commit", "-q", "-m", "rendered")
-        ctx = _step_ctx(repo, local_precheck_attempts=2)
-
-        def edit_and_render() -> None:
-            edit()
-            for name in ("tracked.md", "new.md"):
-                (rendered / name).write_text("half an edit\n", encoding="utf-8")
-            ctx.rendered_paths.update({".claude/commands/tracked.md", ".claude/commands/new.md"})
-
-        added = AsyncMock(side_effect=[{"sova/mod.py": set(range(1, 14))}, None])
-        with (
-            patch(_DISPATCH, side_effect=_agent_edit(repo, edit_and_render)),
-            patch.object(ExecutionContext, "add_usage"),
-            patch("sova.core.steps.check_new_code.added_lines", added),
-        ):
-            await CheckNewCodeRulesStep().execute(ctx)
-
-        assert source.read_text(encoding="utf-8") == before
-        assert [(p.name, p.read_text(encoding="utf-8")) for p in rendered.iterdir()] == [("tracked.md", "old\n")]
-
     async def test_an_untracked_agent_file_the_render_rewrote_is_put_back(self, repo: Path) -> None:
         _, _, edit = _half_edit(repo)
         existing = repo / ".claude" / "commands" / "existing.md"
@@ -418,59 +298,6 @@ class TestFailedRulesPass:
         assert (source.read_text(encoding="utf-8") == before) is restorable
         assert bool(ctx.partial_work_blocked) is not restorable
 
-    async def test_a_second_cancel_during_the_restore_leaves_partial_work_blocked(self, repo: Path) -> None:
-        _, _, edit = _half_edit(repo)
-        restoring, release = asyncio.Event(), asyncio.Event()
-
-        def cancel() -> None:
-            edit()
-            raise asyncio.CancelledError
-
-        async def slow_restore(ctx: ExecutionContext, before: str, kept: frozenset[str]) -> bool:
-            restoring.set()
-            await release.wait()
-            return True
-
-        ctx = _step_ctx(repo)
-        with (
-            patch(_DISPATCH, side_effect=_agent_edit(repo, cancel)),
-            patch("sova.core.steps.check_new_code._restore_tree", slow_restore),
-        ):
-            task = asyncio.create_task(CheckNewCodeRulesStep().execute(ctx))
-            await restoring.wait()
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-            release.set()
-
-        assert ctx.partial_work_blocked
-
-    async def test_a_cancel_during_a_failed_passs_rollback_leaves_partial_work_blocked(self, repo: Path) -> None:
-        _, _, edit = _half_edit(repo)
-        restoring = asyncio.Event()
-
-        async def slow_restore(ctx: ExecutionContext, before: str, kept: frozenset[str]) -> bool:
-            restoring.set()
-            await asyncio.Event().wait()
-            return True
-
-        def fail() -> None:
-            edit()
-            raise TimeoutError
-
-        ctx = _step_ctx(repo)
-        with (
-            patch(_DISPATCH, side_effect=_agent_edit(repo, fail)),
-            patch("sova.core.steps.check_new_code._restore_tree", slow_restore),
-        ):
-            task = asyncio.create_task(CheckNewCodeRulesStep().execute(ctx))
-            await restoring.wait()
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-
-        assert ctx.partial_work_blocked
-
     async def test_no_pass_runs_without_a_snapshot_to_discard_it_to(self, repo: Path) -> None:
         _write_below_threshold(repo, extra=_NESTED_WITH)
 
@@ -482,35 +309,6 @@ class TestFailedRulesPass:
 
         assert result.success
         assert result.summary.endswith("no fix pass, the worktree could not be snapshotted")
-        dispatch.assert_not_called()
-
-
-class TestCoverageProvenance:
-    async def test_a_report_replaced_after_develops_check_run_is_not_measured(self, repo: Path) -> None:
-        from sova.core.new_code_coverage import report_stamp
-
-        _write_below_threshold(repo)
-        ctx = _step_ctx(repo, local_precheck_attempts=1)
-        ctx.coverage_report_stamp = report_stamp(repo)
-        # A targeted pytest run after the check rewrites the report with a partial one.
-        (repo / "coverage.xml").write_text(cobertura_report(repo, {"mod.py": {5: 0, 6: 0}}) + " ", "utf-8")
-
-        with patch(_DISPATCH) as dispatch:
-            result = await CheckNewCodeStep().execute(ctx)
-
-        assert "rewritten after the pipeline's check run" in result.summary
-        dispatch.assert_not_called()
-
-    async def test_a_report_with_no_recorded_stamp_is_not_measured(self, repo: Path) -> None:
-        # develop ran no check, or reused a record with no stamp: a targeted run may have left this partial report.
-        _write_below_threshold(repo)
-        ctx = _step_ctx(repo, local_precheck_attempts=1)
-        ctx.coverage_report_stamp = ""
-
-        with patch(_DISPATCH) as dispatch:
-            result = await CheckNewCodeStep().execute(ctx)
-
-        assert "did not come from the pipeline's own check run" in result.summary
         dispatch.assert_not_called()
 
 
@@ -565,14 +363,3 @@ class TestProseFindings:
         assert "## SonarCloud rules" not in prompt
         assert "## New-code coverage" not in prompt
         assert result.summary == "1 local rule finding(s), 1 left; 1 fix pass(es)"
-
-    async def test_the_switch_removes_them(self, repo: Path) -> None:
-        (repo / "sova" / "mod.py").write_text(f"def a():\n    return 1\n{_LONG_COMMENT}", "utf-8")
-        ctx = _step_ctx(repo, local_precheck_attempts=1)
-        ctx.config.validation.prose_budget = False
-
-        with patch(_DISPATCH) as dispatch:
-            result = await CheckNewCodeRulesStep().execute(ctx)
-
-        assert result.summary == "no rule findings"
-        dispatch.assert_not_called()

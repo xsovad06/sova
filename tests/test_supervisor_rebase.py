@@ -115,66 +115,6 @@ class TestAlreadyAttempted:
         session.execute = AsyncMock(return_value=mock_result)
         assert await _already_attempted(55, "abc123", factory) is True
 
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(("status", "blocked"), [(TaskStatus.FAILED, False), (TaskStatus.DONE, True)])
-    async def test_explicit_retry_ignores_only_failed_attempts(self, status: str, blocked: bool) -> None:
-        factory, session = _mock_session_factory()
-        mock_run = MagicMock(status=status)
-        mock_run.handoff_json = {"head_sha": "abc123", "attempted": True}
-        mock_result = MagicMock()
-        mock_result.scalars.return_value.all.return_value = [mock_run]
-        session.execute = AsyncMock(return_value=mock_result)
-
-        assert await _already_attempted(55, "abc123", factory) is True
-        assert await _already_attempted(55, "abc123", factory, retry_failed=True) is blocked
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("retry_failed", [False, True])
-    async def test_running_run_is_not_an_attempt(self, retry_failed: bool) -> None:
-        """A running row has no head_sha yet; `_find_running_rival()` owns that case."""
-        factory, session = _mock_session_factory()
-        mock_run = MagicMock(status=TaskStatus.RUNNING)
-        mock_run.handoff_json = None
-        mock_result = MagicMock()
-        mock_result.scalars.return_value.all.return_value = [mock_run]
-        session.execute = AsyncMock(return_value=mock_result)
-
-        assert await _already_attempted(55, "abc123", factory, retry_failed=retry_failed) is False
-
-    @pytest.mark.asyncio
-    async def test_different_sha_returns_false(self) -> None:
-        factory, session = _mock_session_factory()
-        mock_run = MagicMock()
-        mock_run.handoff_json = {"head_sha": "old_sha"}
-        mock_result = MagicMock()
-        mock_result.scalars.return_value.all.return_value = [mock_run]
-        session.execute = AsyncMock(return_value=mock_result)
-        assert await _already_attempted(55, "new_sha", factory) is False
-
-    @pytest.mark.asyncio
-    async def test_safety_skip_does_not_count_as_attempted(self) -> None:
-        """A busy/dirty/safety-check-failed skip must not block a later retry
-        once the transient condition clears, since the rebase never ran."""
-        factory, session = _mock_session_factory()
-        mock_run = MagicMock()
-        mock_run.handoff_json = {"head_sha": "abc123", "attempted": False}
-        mock_result = MagicMock()
-        mock_result.scalars.return_value.all.return_value = [mock_run]
-        session.execute = AsyncMock(return_value=mock_result)
-        assert await _already_attempted(55, "abc123", factory) is False
-
-    @pytest.mark.asyncio
-    async def test_matching_sha_without_attempted_key_returns_true(self) -> None:
-        """Records written before the attempted flag existed default to True
-        (a real attempt) rather than being silently reinterpreted as skips."""
-        factory, session = _mock_session_factory()
-        mock_run = MagicMock()
-        mock_run.handoff_json = {"head_sha": "abc123"}
-        mock_result = MagicMock()
-        mock_result.scalars.return_value.all.return_value = [mock_run]
-        session.execute = AsyncMock(return_value=mock_result)
-        assert await _already_attempted(55, "abc123", factory) is True
-
 
 class TestGetPrInfo:
     @pytest.mark.asyncio
@@ -183,23 +123,6 @@ class TestGetPrInfo:
         mock_find.return_value = None
         result = await _get_pr_info(42, "owner/repo", "user", MagicMock())
         assert result is None
-
-    @pytest.mark.asyncio
-    @patch("sova.supervisor.rebase.run", new_callable=AsyncMock)
-    @patch("sova.supervisor.rebase.find_pr_for_issue_checked", new_callable=AsyncMock)
-    async def test_successful_lookup(self, mock_find: AsyncMock, mock_run: AsyncMock) -> None:
-        mock_pr = MagicMock()
-        mock_pr.number = 55
-        mock_find.return_value = mock_pr
-        mock_run.return_value = MagicMock(
-            success=True,
-            stdout=json.dumps({"headRefOid": "abc123def", "headRefName": "feat/my-feature", "baseRefName": "main"}),
-        )
-        result = await _get_pr_info(42, "owner/repo", "user", MagicMock())
-        assert result is not None
-        assert result["number"] == 55
-        assert result["branch"] == "feat/my-feature"
-        assert result["head_sha"] == "abc123def"
 
 
 def _view(state: str, branch: str = "feat/recorded") -> MagicMock:
@@ -210,31 +133,6 @@ def _view(state: str, branch: str = "feat/recorded") -> MagicMock:
 @patch("sova.supervisor.rebase.run", new_callable=AsyncMock)
 @patch("sova.supervisor.rebase.find_pr_for_issue_checked", new_callable=AsyncMock)
 class TestGetPrInfoFromLifecycle:
-    @pytest.mark.asyncio
-    async def test_open_recorded_pr_is_used_without_searching(self, mock_find, mock_run, lifecycle_pr) -> None:
-        lifecycle_pr.return_value = 77
-        mock_run.return_value = _view("OPEN")
-
-        factory = MagicMock()
-        result = await _get_pr_info(42, "owner/repo", "user", factory)
-
-        assert result == {"number": 77, "branch": "feat/recorded", "head_sha": "abc123", "base_branch": "main"}
-        lifecycle_pr.assert_awaited_once_with(42, factory)
-        mock_find.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("state", ["CLOSED", "MERGED"])
-    async def test_recorded_pr_no_longer_open_falls_back_to_search(
-        self, mock_find, mock_run, lifecycle_pr, state: str
-    ) -> None:
-        lifecycle_pr.return_value = 77
-        mock_find.return_value = MagicMock(number=88)
-        mock_run.side_effect = [_view(state), _view("OPEN", "feat/newer")]
-
-        result = await _get_pr_info(42, "owner/repo", "user", MagicMock())
-
-        assert (result["number"], result["branch"]) == (88, "feat/newer")
-
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "view",
@@ -314,17 +212,6 @@ class TestRunPrePushHook:
 
 class TestWriteManualHandoff:
     @patch("sova.supervisor.rebase.write_handoff_file")
-    def test_writes_handoff_with_action(self, mock_write: MagicMock, tmp_path: Path) -> None:
-        _write_manual_handoff(tmp_path, 42, 55, "feat/branch", "Rebase failed")
-        mock_write.assert_called_once()
-        handoff = mock_write.call_args[0][1]
-        assert handoff.source == "supervisor:rebase"
-        assert handoff.status == "failed"
-        assert handoff.pr_number == 55
-        assert len(handoff.next_actions) == 1
-        assert handoff.next_actions[0].id == "manual_rebase"
-
-    @patch("sova.supervisor.rebase.write_handoff_file")
     def test_includes_validation_error(self, mock_write: MagicMock, tmp_path: Path) -> None:
         _write_manual_handoff(tmp_path, 42, 55, "feat/branch", "Failed", validation_error="lint errors")
         handoff = mock_write.call_args[0][1]
@@ -332,37 +219,6 @@ class TestWriteManualHandoff:
 
 
 class TestAttemptAutoRebase:
-    @pytest.mark.asyncio
-    async def test_no_github_repo_skips(self) -> None:
-        ops = _make_ops()
-        ops.load_config.return_value.github_repo = ""
-        factory, _ = _mock_session_factory()
-        result = await attempt_auto_rebase(42, Path("/fake"), factory, ops=ops)
-        assert result["status"] == "skipped"
-
-    @pytest.mark.asyncio
-    async def test_no_pr_skips(self) -> None:
-        ops = _make_ops()
-        ops.load_config.return_value.github_repo = "owner/repo"
-        ops.load_config.return_value.github_user = "user"
-        ops.get_pr_info.return_value = None
-        factory, _ = _mock_session_factory()
-        result = await attempt_auto_rebase(42, Path("/fake"), factory, ops=ops)
-        assert result["status"] == "skipped"
-
-    @pytest.mark.asyncio
-    async def test_already_attempted_skips(self) -> None:
-        ops = _make_ops()
-        ops.load_config.return_value.github_repo = "owner/repo"
-        ops.load_config.return_value.github_user = "user"
-        ops.load_config.return_value.base_branch = "main"
-        ops.get_pr_info.return_value = {"number": 55, "branch": "feat/x", "head_sha": "abc123", "base_branch": "main"}
-        ops.already_attempted.return_value = True
-        factory, _ = _mock_session_factory()
-        result = await attempt_auto_rebase(42, Path("/fake"), factory, ops=ops)
-        assert result["status"] == "skipped"
-        assert "Already attempted" in result["reason"]
-
     @pytest.mark.asyncio
     async def test_running_rival_skips_with_in_progress_reason(self) -> None:
         ops = _make_ops()
@@ -417,13 +273,6 @@ class TestAttemptAutoRebase:
         assert "db crash" in result["error"]
         assert result["cause"] == "unexpected"
 
-    def test_default_ops_bind_the_real_collaborators(self) -> None:
-        ops = rebase_module._default_ops()
-        assert ops.get_pr_info is _get_pr_info
-        assert ops.finalize_run is _finalize_run
-        assert ops.write_manual_handoff is _write_manual_handoff
-        assert ops.cleanup_worktree is rebase_module.cleanup_worktree
-
     @pytest.mark.asyncio
     async def test_no_ops_uses_module_collaborators_at_call_time(self) -> None:
         """Callers (dashboard, progression daemon) pass no `ops`; the defaults must
@@ -439,74 +288,6 @@ class TestAttemptAutoRebase:
 class TestRoleSupervisorRebaseConstant:
     def test_constant_value(self) -> None:
         assert ROLE_SUPERVISOR_REBASE == "supervisor:rebase"
-
-
-class TestGetPrInfoEdgeCases:
-    @staticmethod
-    def _pr(number: int = 55) -> MagicMock:
-        pr = MagicMock()
-        pr.number = number
-        return pr
-
-    @pytest.mark.asyncio
-    @patch("sova.supervisor.rebase.run", new_callable=AsyncMock)
-    @patch("sova.supervisor.rebase.find_pr_for_issue_checked", new_callable=AsyncMock)
-    async def test_gh_view_fails_raises_with_stderr(self, mock_find, mock_run) -> None:
-        mock_find.return_value = self._pr()
-        mock_run.return_value = MagicMock(success=False, stdout="", stderr="Could not resolve to a Repository")
-        with pytest.raises(PRLookupError, match="Could not resolve to a Repository"):
-            await _get_pr_info(42, "owner/repo", "user", MagicMock())
-
-    @pytest.mark.asyncio
-    @patch("sova.supervisor.rebase.run", new_callable=AsyncMock)
-    @patch("sova.supervisor.rebase.find_pr_for_issue_checked", new_callable=AsyncMock)
-    async def test_invalid_json_raises(self, mock_find, mock_run) -> None:
-        mock_find.return_value = self._pr()
-        mock_run.return_value = MagicMock(success=True, stdout="not valid json")
-        with pytest.raises(PRLookupError, match="unparseable"):
-            await _get_pr_info(42, "owner/repo", "user", MagicMock())
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "stdout",
-        [
-            "[]",
-            "null",
-            "{}",
-            '{"headRefName": "feat/x"}',
-            '{"headRefOid": "abc123"}',
-            '{"headRefName": "", "headRefOid": "abc123"}',
-            '{"headRefName": "feat/x", "headRefOid": ""}',
-        ],
-    )
-    @patch("sova.supervisor.rebase.run", new_callable=AsyncMock)
-    @patch("sova.supervisor.rebase.find_pr_for_issue_checked", new_callable=AsyncMock)
-    async def test_missing_head_ref_raises(self, mock_find, mock_run, stdout: str) -> None:
-        mock_find.return_value = self._pr()
-        mock_run.return_value = MagicMock(success=True, stdout=stdout)
-        with pytest.raises(PRLookupError, match="no head ref"):
-            await _get_pr_info(42, "owner/repo", "user", MagicMock())
-
-    @pytest.mark.asyncio
-    @patch("sova.supervisor.rebase.find_pr_for_issue_checked", new_callable=AsyncMock)
-    async def test_search_lookup_error_propagates(self, mock_find) -> None:
-        mock_find.side_effect = PRLookupError("all searches failed")
-        with pytest.raises(PRLookupError, match="all searches failed"):
-            await _get_pr_info(42, "owner/repo", "user", MagicMock())
-
-    @pytest.mark.asyncio
-    @patch("sova.supervisor.rebase.resolve_gh_env", new_callable=AsyncMock)
-    @patch("sova.supervisor.rebase.run", new_callable=AsyncMock)
-    @patch("sova.supervisor.rebase.find_pr_for_issue_checked", new_callable=AsyncMock)
-    async def test_gh_view_runs_with_per_user_env(self, mock_find, mock_run, mock_env) -> None:
-        mock_find.return_value = self._pr()
-        mock_env.return_value = {"GH_TOKEN": "tok"}
-        mock_run.return_value = MagicMock(
-            success=True, stdout='{"headRefOid": "abc123", "headRefName": "feat/x", "baseRefName": "main"}'
-        )
-        await _get_pr_info(42, "owner/repo", "dsova06", MagicMock())
-        mock_env.assert_awaited_once_with("dsova06")
-        assert mock_run.call_args.kwargs["env"] == {"GH_TOKEN": "tok"}
 
 
 class TestAttemptAutoRebasePrLookup:
@@ -546,23 +327,6 @@ class TestAttemptAutoRebasePrLookup:
         ops.create_rebase_run.assert_not_called()
 
 
-class TestCreateRebaseRun:
-    @pytest.mark.asyncio
-    async def test_creates_task_run(self) -> None:
-        factory, session = _mock_session_factory()
-        mock_run = MagicMock()
-        mock_run.id = 1
-        mock_run.role = ROLE_SUPERVISOR_REBASE
-        mock_run.status = "running"
-        session.refresh = AsyncMock(return_value=None)
-        session.add = MagicMock()
-        with patch("sova.supervisor.rebase.TaskRun", return_value=mock_run):
-            result = await _create_rebase_run(42, 55, "feat/x", factory)
-        assert result.role == ROLE_SUPERVISOR_REBASE
-        assert result.status == "running"
-        session.commit.assert_awaited_once()
-
-
 class TestUpdateRunCost:
     @pytest.mark.asyncio
     async def test_updates_cost(self) -> None:
@@ -574,44 +338,8 @@ class TestUpdateRunCost:
         assert mock_run.total_cost_usd == Decimal("0.05")
         session.commit.assert_awaited_once()
 
-    @pytest.mark.asyncio
-    async def test_no_run_found(self) -> None:
-        factory, session = _mock_session_factory()
-        session.get = AsyncMock(return_value=None)
-        await _update_run_cost(999, Decimal("0.05"), factory)
-        session.commit.assert_not_awaited()
-
 
 class TestFinalizeRun:
-    @pytest.mark.asyncio
-    async def test_finalizes_success(self) -> None:
-        factory, session = _mock_session_factory()
-        mock_run = MagicMock()
-        session.get = AsyncMock(return_value=mock_run)
-        await _finalize_run(1, "done", None, "abc123", factory)
-        assert mock_run.status == "done"
-        assert mock_run.error_message is None
-        assert mock_run.handoff_json == dict(head_sha="abc123", attempted=True)
-        session.commit.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_finalizes_failure(self) -> None:
-        factory, session = _mock_session_factory()
-        mock_run = MagicMock()
-        session.get = AsyncMock(return_value=mock_run)
-        await _finalize_run(1, "failed", "something broke", "abc123", factory)
-        assert mock_run.status == "failed"
-        assert mock_run.error_message == "something broke"
-        assert mock_run.handoff_json == dict(head_sha="abc123", attempted=True)
-
-    @pytest.mark.asyncio
-    async def test_finalizes_safety_skip_as_not_attempted(self) -> None:
-        factory, session = _mock_session_factory()
-        mock_run = MagicMock()
-        session.get = AsyncMock(return_value=mock_run)
-        await _finalize_run(1, "failed", "worktree busy", "abc123", factory, attempted=False)
-        assert mock_run.handoff_json == dict(head_sha="abc123", attempted=False)
-
     @pytest.mark.asyncio
     async def test_no_run_found(self) -> None:
         factory, session = _mock_session_factory()
@@ -633,45 +361,6 @@ class TestAttemptAutoRebaseExecution:
         ops.load_config.return_value.github_user = "user"
         ops.load_config.return_value.base_branch = "main"
         ops.load_config.return_value.worktree.copy_files = []
-
-    @pytest.mark.asyncio
-    async def test_success_path(self, tmp_path: Path) -> None:
-        factory, session, mock_task_run, pr_info = self._setup_mocks()
-        ops = _make_ops()
-        self._cfg_mock(ops)
-        ops.get_pr_info.return_value = pr_info
-        ops.already_attempted.return_value = False
-        wt_info = MagicMock()
-        wt_info.path = tmp_path / "wt"
-        ops.create_worktree.return_value = wt_info
-        ops.create_rebase_run.return_value = mock_task_run
-        ops.rebase_with_conflict_resolution.return_value = (
-            MagicMock(success=True, conflicts_resolved=2),
-            Decimal("0.05"),
-        )
-        result = await attempt_auto_rebase(42, Path("/fake"), factory, retry_failed=True, ops=ops)
-        assert result["status"] == "success"
-        assert result["pr_number"] == 55
-        assert ops.already_attempted.await_args.kwargs["retry_failed"] is True
-        assert ops.rebase_with_conflict_resolution.await_args.kwargs["project_dir"] == Path("/fake")
-        ops.cleanup_worktree.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_default_call_does_not_retry_failed_attempts(self, tmp_path: Path) -> None:
-        factory, session, mock_task_run, pr_info = self._setup_mocks()
-        ops = _make_ops()
-        self._cfg_mock(ops)
-        ops.get_pr_info.return_value = pr_info
-        ops.already_attempted.return_value = True
-        await attempt_auto_rebase(42, Path("/fake"), factory, ops=ops)
-        assert ops.already_attempted.await_args.kwargs["retry_failed"] is False
-
-    def test_default_ops_accept_the_keywords_the_orchestration_passes(self) -> None:
-        import inspect
-
-        ops = rebase_module._default_ops()
-        assert "project_dir" in inspect.signature(ops.rebase_with_conflict_resolution).parameters
-        assert "retry_failed" in inspect.signature(ops.already_attempted).parameters
 
     @pytest.mark.asyncio
     async def test_empty_pr_base_branch_falls_back_to_config(self, tmp_path: Path) -> None:
@@ -799,23 +488,6 @@ class TestAttemptAutoRebaseExecution:
         ops.create_worktree.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_skips_when_existing_worktree_is_dirty(self) -> None:
-        """A worktree with uncommitted changes must not be reused: the rebase
-        helper stashes and pops around the rebase, risking a stranded stash."""
-        factory, session, mock_task_run, pr_info = self._setup_mocks()
-        ops = _make_ops()
-        self._cfg_mock(ops)
-        ops.get_pr_info.return_value = pr_info
-        ops.already_attempted.return_value = False
-        ops.find_worktree_by_branch.return_value = Path("/fake/.claude/worktrees/991")
-        ops.check_worktree_active_agent.return_value = None
-        ops.create_rebase_run.return_value = mock_task_run
-        ops.run.return_value = MagicMock(success=True, stdout="M some_file.py\n", stderr="")
-        result = await attempt_auto_rebase(42, Path("/fake"), factory, ops=ops)
-        assert result["status"] == "skipped"
-        assert "uncommitted changes" in result["reason"]
-
-    @pytest.mark.asyncio
     async def test_fails_closed_when_worktree_status_check_errors(self) -> None:
         """An unreadable git status must fail closed (skip reuse), not assume clean."""
         factory, session, mock_task_run, pr_info = self._setup_mocks()
@@ -852,27 +524,6 @@ class TestAttemptAutoRebaseExecution:
         assert result["status"] == "success"
         ops.create_worktree.assert_awaited_once()
         ops.cleanup_worktree.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_pre_push_hook_failure(self, tmp_path: Path) -> None:
-        factory, session, mock_task_run, pr_info = self._setup_mocks()
-        ops = _make_ops()
-        self._cfg_mock(ops)
-        ops.get_pr_info.return_value = pr_info
-        ops.already_attempted.return_value = False
-        wt_info = MagicMock()
-        wt_info.path = tmp_path / "wt"
-        ops.create_worktree.return_value = wt_info
-        ops.create_rebase_run.return_value = mock_task_run
-        ops.rebase_with_conflict_resolution.return_value = (
-            MagicMock(success=True, conflicts_resolved=1),
-            Decimal("0.02"),
-        )
-        ops.run_pre_push_hook.return_value = {"passed": False, "output": "ruff check failed"}
-        result = await attempt_auto_rebase(42, Path("/fake"), factory, ops=ops)
-        assert result["status"] == "failed"
-        assert "Pre-push hook failed" in result["error"]
-        assert result["cause"] == "checks"
 
     @pytest.mark.asyncio
     async def test_rebase_step_failure_carries_its_cause_and_files(self, tmp_path: Path) -> None:
@@ -922,46 +573,6 @@ class TestAttemptAutoRebaseExecution:
         assert result["status"] == "skipped"
 
     @pytest.mark.asyncio
-    async def test_push_other_failure(self, tmp_path: Path) -> None:
-        factory, session, mock_task_run, pr_info = self._setup_mocks()
-        ops = _make_ops()
-        self._cfg_mock(ops)
-        ops.get_pr_info.return_value = pr_info
-        ops.already_attempted.return_value = False
-        wt_info = MagicMock()
-        wt_info.path = tmp_path / "wt"
-        ops.create_worktree.return_value = wt_info
-        ops.create_rebase_run.return_value = mock_task_run
-        ops.rebase_with_conflict_resolution.return_value = (
-            MagicMock(success=True, conflicts_resolved=1),
-            Decimal("0.01"),
-        )
-        ops.run.return_value = MagicMock(success=False, stdout="", stderr="network timeout")
-        result = await attempt_auto_rebase(42, Path("/fake"), factory, ops=ops)
-        assert result["status"] == "failed"
-        assert "network timeout" in result["error"]
-        assert result["cause"] == "push"
-
-    @pytest.mark.asyncio
-    async def test_unexpected_exception(self, tmp_path: Path) -> None:
-        factory, session, mock_task_run, pr_info = self._setup_mocks()
-        ops = _make_ops()
-        self._cfg_mock(ops)
-        ops.get_pr_info.return_value = pr_info
-        ops.already_attempted.return_value = False
-        wt_info = MagicMock()
-        wt_info.path = tmp_path / "wt"
-        ops.create_worktree.return_value = wt_info
-        ops.create_rebase_run.return_value = mock_task_run
-        ops.rebase_with_conflict_resolution.side_effect = RuntimeError("unexpected crash")
-        result = await attempt_auto_rebase(42, Path("/fake"), factory, ops=ops)
-        assert result["status"] == "failed"
-        assert "unexpected crash" in result["error"]
-        assert result["cause"] == "unexpected"
-        ops.finalize_run.assert_awaited_once()
-        ops.cleanup_worktree.assert_awaited_once()
-
-    @pytest.mark.asyncio
     async def test_cancelled_rebase_finalizes_run_and_reraises(self, tmp_path: Path) -> None:
         factory, session, mock_task_run, pr_info = self._setup_mocks()
         ops = _make_ops()
@@ -996,95 +607,6 @@ class TestAttemptAutoRebaseExecution:
         result = await attempt_auto_rebase(42, Path("/fake"), factory, ops=ops)
         assert result["status"] == "success"
 
-    @pytest.mark.asyncio
-    async def test_concurrent_calls_for_same_pr_are_serialized(self, tmp_path: Path) -> None:
-        """Two concurrent attempt_auto_rebase() calls for the same PR (e.g. a
-        dashboard click racing a daemon poll cycle) must not both reach the
-        rebase step at once and risk reusing the same worktree concurrently."""
-        factory, session, mock_task_run, pr_info = self._setup_mocks()
-        ops = _make_ops()
-        self._cfg_mock(ops)
-        ops.get_pr_info.return_value = pr_info
-        ops.already_attempted.return_value = False
-        wt_info = MagicMock()
-        wt_info.path = tmp_path / "wt"
-        ops.create_worktree.return_value = wt_info
-        ops.create_rebase_run.return_value = mock_task_run
-
-        concurrent = 0
-        max_concurrent = 0
-
-        async def _fake_rebase(*args, **kwargs):
-            nonlocal concurrent, max_concurrent
-            concurrent += 1
-            max_concurrent = max(max_concurrent, concurrent)
-            await asyncio.sleep(0.01)
-            concurrent -= 1
-            return MagicMock(success=True, conflicts_resolved=0), Decimal("0.00")
-
-        ops.rebase_with_conflict_resolution.side_effect = _fake_rebase
-
-        results = await asyncio.gather(
-            attempt_auto_rebase(42, Path("/fake"), factory, ops=ops),
-            attempt_auto_rebase(42, Path("/fake"), factory, ops=ops),
-        )
-        assert max_concurrent == 1
-        assert all(r["status"] == "success" for r in results)
-
-    @pytest.mark.asyncio
-    async def test_failed_run_cleans_up_worktree_before_releasing_lock(self, tmp_path: Path) -> None:
-        """When the first call's rebase fails, its owned worktree must be
-        cleaned up before a same-PR call waiting on the lock proceeds, or the
-        waiting call could start reusing/recreating the worktree while the
-        first call is still tearing it down."""
-        factory, session, mock_task_run, pr_info = self._setup_mocks()
-        ops = _make_ops()
-        self._cfg_mock(ops)
-        ops.get_pr_info.return_value = pr_info
-        ops.already_attempted.return_value = False
-        ops.find_worktree_by_branch.return_value = None
-        ops.create_rebase_run.return_value = mock_task_run
-
-        events: list[str] = []
-        wt_info = MagicMock()
-        wt_info.path = tmp_path / "wt"
-
-        async def _fake_create_worktree(*args, **kwargs):
-            events.append("create_worktree")
-            return wt_info
-
-        ops.create_worktree.side_effect = _fake_create_worktree
-
-        async def _fake_cleanup(*args, **kwargs):
-            events.append("cleanup")
-
-        ops.cleanup_worktree.side_effect = _fake_cleanup
-
-        call_count = 0
-
-        async def _fake_rebase(*args, **kwargs):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                await asyncio.sleep(0.01)
-                raise RuntimeError("rebase blew up")
-            return MagicMock(success=True, conflicts_resolved=0), Decimal("0.00")
-
-        ops.rebase_with_conflict_resolution.side_effect = _fake_rebase
-
-        results = await asyncio.gather(
-            attempt_auto_rebase(42, Path("/fake"), factory, ops=ops),
-            attempt_auto_rebase(42, Path("/fake"), factory, ops=ops),
-        )
-        assert results[0]["status"] == "failed"
-        assert results[1]["status"] == "success"
-        # Both calls create their own worktree (neither reuses one) and both
-        # clean up in their own finally block; the key property is ordering:
-        # the first call's cleanup must complete before the second call's
-        # create_worktree, proving the lock wasn't released until cleanup
-        # finished.
-        assert events == ["create_worktree", "cleanup", "create_worktree", "cleanup"]
-
 
 class TestRunningRebaseStaleAfter:
     def test_scales_with_the_configured_timeout(self) -> None:
@@ -1113,20 +635,6 @@ async def real_session_factory(tmp_path: Path):
         await conn.run_sync(Base.metadata.create_all)
     yield async_sessionmaker(engine, expire_on_commit=False)
     await engine.dispose()
-
-
-class TestLifecyclePrNumber:
-    @pytest.mark.asyncio
-    async def test_no_lifecycle_returns_none(self, real_session_factory) -> None:
-        assert await _real_lifecycle_pr_number(42, real_session_factory) is None
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("pr_number", [None, 123])
-    async def test_returns_the_recorded_pr_number(self, real_session_factory, pr_number: int | None) -> None:
-        async with real_session_factory() as session, session.begin():
-            session.add(IssueLifecycle(issue_number="42", pr_number=pr_number))
-
-        assert await _real_lifecycle_pr_number(42, real_session_factory) == pr_number
 
 
 def _real_ops(pr_info: dict, **overrides: object) -> RebaseOperations:

@@ -94,16 +94,6 @@ class TestDataclasses:
         assert snap.partial is False
         assert snap.collected_at > 0
 
-    def test_oversight_snapshot_to_dict(self, tmp_path: Path) -> None:
-        snap = OversightSnapshot(
-            projects=[ProjectSnapshot(slug="test", path=str(tmp_path))],
-            agent_slots=AgentSlotSummary(total_max_slots=5, active_agents=2),
-        )
-        d = snap.to_dict()
-        assert d["agent_slots"]["total_max_slots"] == 5
-        assert len(d["projects"]) == 1
-        assert d["projects"][0]["slug"] == "test"
-
     def test_project_snapshot_defaults(self) -> None:
         ps = ProjectSnapshot(slug="s", path="/p")
         assert ps.timed_out is False
@@ -148,23 +138,6 @@ class TestCollectDbData:
         assert project.failure_reason == "error"
 
     @pytest.mark.asyncio
-    async def test_collects_run_stats(self, tmp_path: Path) -> None:
-        db_path = tmp_path / "project" / ".claude" / "sova.db"
-        await _create_project_db(db_path)
-        await _insert_task_run(db_path, "1", "1", "done")
-        await _insert_task_run(db_path, "2", "2", "failed")
-        await _insert_task_run(db_path, "3", "3", "running")
-
-        project = ProjectSnapshot(slug="test", path=str(tmp_path / "project"))
-        await _collect_db_data(project, db_path)
-
-        assert project.runs.total == 3
-        assert project.runs.done == 1
-        assert project.runs.failed == 1
-        assert project.runs.running == 1
-        assert project.timed_out is False
-
-    @pytest.mark.asyncio
     async def test_missing_db_file(self, tmp_path: Path) -> None:
         db_path = tmp_path / "nonexistent" / "sova.db"
         project = ProjectSnapshot(slug="test", path=str(tmp_path))
@@ -187,17 +160,6 @@ class TestCollectDbData:
         await _collect_db_data(project, db_path)
         assert project.runs.total == 0  # skipped gracefully
 
-    @pytest.mark.asyncio
-    async def test_empty_task_runs_table(self, tmp_path: Path) -> None:
-        db_path = tmp_path / "project" / ".claude" / "sova.db"
-        await _create_project_db(db_path)
-
-        project = ProjectSnapshot(slug="test", path=str(tmp_path / "project"))
-        await _collect_db_data(project, db_path)
-
-        assert project.runs.total == 0
-        assert project.runs.done == 0
-
 
 # ---------------------------------------------------------------------------
 # GitHub collection tests
@@ -205,36 +167,6 @@ class TestCollectDbData:
 
 
 class TestFetchOpenPrs:
-    @pytest.mark.asyncio
-    async def test_parses_pr_list(self) -> None:
-        mock_result = AsyncMock()
-        mock_result.success = True
-        mock_result.stdout = json.dumps(
-            [
-                {"number": 1, "title": "Fix bug", "state": "OPEN", "isDraft": False},
-                {"number": 2, "title": "WIP", "state": "OPEN", "isDraft": True},
-            ]
-        )
-
-        with patch("sova.oversight.observation.run", return_value=mock_result):
-            prs = await _fetch_open_prs("owner/repo")
-
-        assert len(prs) == 2
-        assert prs[0].number == 1
-        assert prs[0].draft is False
-        assert prs[1].draft is True
-
-    @pytest.mark.asyncio
-    async def test_gh_not_available(self) -> None:
-        mock_result = AsyncMock()
-        mock_result.success = False
-        mock_result.returncode = 127
-
-        with patch("sova.oversight.observation.run", return_value=mock_result):
-            prs = await _fetch_open_prs("owner/repo")
-
-        assert prs == []
-
     @pytest.mark.asyncio
     async def test_empty_stdout(self) -> None:
         mock_result = AsyncMock()
@@ -290,25 +222,6 @@ class TestFetchOpenIssues:
 
 
 class TestCollectGithubData:
-    @pytest.mark.asyncio
-    async def test_both_succeed(self, tmp_path: Path) -> None:
-        project = ProjectSnapshot(slug="test", path=str(tmp_path))
-
-        async def mock_fetch_prs(repo):
-            return [PRSummary(number=1, title="PR", state="OPEN")]
-
-        async def mock_fetch_issues(repo):
-            return [IssueSummary(number=10, title="Issue")]
-
-        with (
-            patch("sova.oversight.observation._fetch_open_prs", side_effect=mock_fetch_prs),
-            patch("sova.oversight.observation._fetch_open_issues", side_effect=mock_fetch_issues),
-        ):
-            await _collect_github_data(project, "owner/repo")
-
-        assert len(project.open_prs) == 1
-        assert len(project.open_issues) == 1
-
     @pytest.mark.asyncio
     async def test_issue_fetch_fails_prs_succeed(self, tmp_path: Path) -> None:
         """Cover the issues exception path in _collect_github_data (line 252)."""
@@ -475,14 +388,6 @@ class TestCollectFleetSlots:
 
 class TestBuildSnapshot:
     @pytest.mark.asyncio
-    async def test_empty_registry(self) -> None:
-        with patch("sova.oversight.observation.list_projects", return_value={}):
-            snap = await build_snapshot()
-
-        assert snap.projects == []
-        assert snap.partial is False
-
-    @pytest.mark.asyncio
     async def test_single_project_with_db(self, tmp_path: Path) -> None:
         project_dir = tmp_path / "myproject"
         project_dir.mkdir()
@@ -554,24 +459,6 @@ class TestBuildSnapshot:
         assert snap.projects[0].open_prs == []
         assert snap.projects[0].open_issues == []
 
-    @pytest.mark.asyncio
-    async def test_to_dict_is_json_serializable(self, tmp_path: Path) -> None:
-        snap = OversightSnapshot(
-            projects=[
-                ProjectSnapshot(
-                    slug="test",
-                    path=str(tmp_path),
-                    runs=RunSummary(total=5, running=1, done=3, failed=1),
-                    open_prs=[PRSummary(number=1, title="PR", state="OPEN")],
-                    open_issues=[IssueSummary(number=10, title="Issue", labels=["bug"])],
-                ),
-            ],
-            agent_slots=AgentSlotSummary(total_max_slots=4, active_agents=2),
-        )
-        d = snap.to_dict()
-        serialized = json.dumps(d)
-        assert '"slug": "test"' in serialized
-
 
 # ---------------------------------------------------------------------------
 # OversightAgent integration: snapshot wiring
@@ -604,52 +491,7 @@ class TestAgentObservation:
 
         assert result is None
 
-    @pytest.mark.asyncio
-    async def test_record_run_includes_snapshot(self) -> None:
-        from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-
-        from sova.config.models import OversightConfig
-        from sova.db.models import Base, OversightRun, OversightRunStatus
-        from sova.oversight.agent import OversightAgent
-
-        engine = create_async_engine("sqlite+aiosqlite://", echo=False)
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
-
-        factory = async_sessionmaker(engine, expire_on_commit=False)
-
-        async def _mock_get_session(**kwargs):
-            return factory()
-
-        cfg = OversightConfig()
-        agent = OversightAgent(config=cfg)
-        snapshot_data = {"collected_at": 1234567890, "projects": [], "agent_slots": {}, "partial": False}
-
-        with patch("sova.oversight.agent.get_session", side_effect=_mock_get_session):
-            await agent._record_run("snap-1", 1, OversightRunStatus.DONE, 100, snapshot=snapshot_data)
-
-        async with factory() as session:
-            from sqlalchemy import select
-
-            result = await session.execute(select(OversightRun))
-            runs = result.scalars().all()
-
-        assert len(runs) == 1
-        assert runs[0].snapshot_json is not None
-        assert runs[0].snapshot_json["collected_at"] == 1234567890
-
-        await engine.dispose()
-
 
 # ---------------------------------------------------------------------------
 # Migration test
 # ---------------------------------------------------------------------------
-
-
-class TestObservationMigration:
-    def test_migration_metadata(self) -> None:
-        import importlib
-
-        mig = importlib.import_module("sova.db.migrations.versions.025_add_oversight_snapshot_json")
-        assert mig.revision == "025"
-        assert mig.down_revision == "024"

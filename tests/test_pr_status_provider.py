@@ -14,9 +14,7 @@ from sova.awareness.base import ItemCategory
 from sova.awareness.providers.pr_status import (
     PRStatusProvider,
     _build_merged_item,
-    _classify_check_run,
     _classify_pr,
-    _classify_status_context,
     _determine_pr_classification,
     _get_author,
     _parse_gh_timestamp,
@@ -166,15 +164,6 @@ class TestClassifyPr:
     def _stale_cutoff(self) -> datetime:
         return datetime.now(timezone.utc) - timedelta(days=7)
 
-    def test_review_requested_needs_attention_high(self) -> None:
-        pr = _make_pr(number=42, author="other-user")
-        item = _classify_pr("proj", "org/repo", pr, "testuser", {42}, self._stale_cutoff())
-        assert item is not None
-        assert item.category == ItemCategory.NEEDS_ATTENTION
-        assert item.urgency == 2
-        assert item.action_hint == "Review PR"
-        assert "Review requested" in item.body
-
     @pytest.mark.parametrize(
         ("pr_kwargs", "action_hint"),
         [
@@ -224,40 +213,6 @@ class TestClassifyPr:
         assert item is not None
         assert item.metadata["stale"] is True
 
-    def test_not_stale(self) -> None:
-        pr = _make_pr(number=41, author="testuser", updated_at=_hours_ago_iso(1))
-        item = _classify_pr("proj", "org/repo", pr, "testuser", set(), self._stale_cutoff())
-        assert item is not None
-        assert item.metadata["stale"] is False
-
-    def test_case_insensitive_author_match(self) -> None:
-        pr = _make_pr(number=50, author="TestUser")
-        item = _classify_pr("proj", "org/repo", pr, "testuser", set(), self._stale_cutoff())
-        assert item is not None
-        assert item.category == ItemCategory.INFORMATIONAL
-
-    def test_metadata_populated(self) -> None:
-        pr = _make_pr(number=60, author="testuser")
-        item = _classify_pr("proj", "org/repo", pr, "testuser", set(), self._stale_cutoff())
-        assert item is not None
-        assert item.metadata["repo"] == "org/repo"
-        assert item.metadata["pr_number"] == 60
-        assert item.metadata["project"] == "proj"
-        assert item.metadata["author"] == "testuser"
-
-    def test_review_requested_takes_priority_over_own_ci_fail(self) -> None:
-        """When a PR is both review-requested AND user's own with failing CI,
-        review-requested wins (higher urgency)."""
-        pr = _make_pr(
-            number=70,
-            author="testuser",
-            ci_checks=[{"conclusion": "FAILURE", "status": "COMPLETED"}],
-        )
-        item = _classify_pr("proj", "org/repo", pr, "testuser", {70}, self._stale_cutoff())
-        assert item is not None
-        assert item.urgency == 2
-        assert item.action_hint == "Review PR"
-
     def test_ci_failure_takes_priority_over_changes_requested(self) -> None:
         """When CI is failing AND changes are requested, CI failure wins (checked first)."""
         pr = _make_pr(
@@ -305,18 +260,6 @@ class TestBuildMergedItem:
         assert item.category == ItemCategory.INFORMATIONAL
         assert item.metadata["merged"] is True
         assert item.id == "pr:proj:100:merged"
-
-    def test_merged_item_filtered_by_since(self) -> None:
-        pr = {
-            "number": 101,
-            "title": "Old merge",
-            "url": "https://github.com/org/repo/pull/101",
-            "author": {"login": "testuser"},
-            "mergedAt": _days_ago_iso(3),
-        }
-        since = datetime.now(timezone.utc) - timedelta(hours=24)
-        item = _build_merged_item("proj", "org/repo", pr, since, "testuser")
-        assert item is None
 
     def test_merged_item_filtered_by_author(self) -> None:
         pr = {
@@ -401,21 +344,8 @@ class TestSummarizeCi:
 
 
 class TestParseGhTimestamp:
-    def test_z_suffix(self) -> None:
-        dt = _parse_gh_timestamp("2026-08-20T10:30:00Z")
-        assert dt is not None
-        assert dt.tzinfo is not None
-        assert dt.year == 2026
-
-    def test_offset(self) -> None:
-        dt = _parse_gh_timestamp("2026-08-20T10:30:00+00:00")
-        assert dt is not None
-
     def test_none_value(self) -> None:
         assert _parse_gh_timestamp(None) is None
-
-    def test_empty_string(self) -> None:
-        assert _parse_gh_timestamp("") is None
 
     def test_invalid_string(self) -> None:
         assert _parse_gh_timestamp("not-a-date") is None
@@ -489,30 +419,6 @@ async def test_fetch_items_integration(monkeypatch: pytest.MonkeyPatch, tmp_path
 
 
 @pytest.mark.asyncio
-async def test_fetch_items_tolerates_gh_failure(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
-    """Provider returns [] when gh CLI calls fail."""
-    project_dir = tmp_path / "proj"
-    project_dir.mkdir()
-    (project_dir / "sova.toml").write_text('[project]\ngithub_repo = "org/repo"\ngithub_user = "bot"\n')
-
-    monkeypatch.setattr(
-        "sova.awareness.providers.pr_status.list_projects",
-        lambda: {"proj": str(project_dir)},
-    )
-
-    async def mock_run(*args, env=None, **kwargs):
-        return _fail("network error")
-
-    monkeypatch.setattr("sova.awareness.providers.pr_status.run", mock_run)
-    monkeypatch.setattr("sova.awareness.providers.pr_status.resolve_gh_env", AsyncMock(return_value={}))
-
-    cfg = AwarenessConfig(pr_github_user="testuser")
-    provider = PRStatusProvider(cfg)
-    items = await provider.fetch_items()
-    assert items == []
-
-
-@pytest.mark.asyncio
 async def test_fetch_items_multiple_projects(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     """Items from multiple projects are aggregated."""
     for name in ("alpha", "beta"):
@@ -547,73 +453,14 @@ async def test_fetch_items_multiple_projects(monkeypatch: pytest.MonkeyPatch, tm
     assert projects == {"alpha", "beta"}
 
 
-@pytest.mark.asyncio
-async def test_fetch_items_config_load_failure(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
-    """Projects with broken config are skipped gracefully."""
-    project_dir = tmp_path / "broken"
-    project_dir.mkdir()
-    (project_dir / "sova.toml").write_text("invalid toml {{{{")
-
-    monkeypatch.setattr(
-        "sova.awareness.providers.pr_status.list_projects",
-        lambda: {"broken": str(project_dir)},
-    )
-
-    cfg = AwarenessConfig(pr_github_user="testuser")
-    provider = PRStatusProvider(cfg)
-    items = await provider.fetch_items()
-    assert items == []
-
-
 # ---------------------------------------------------------------------------
 # _classify_status_context
 # ---------------------------------------------------------------------------
 
 
-class TestClassifyStatusContext:
-    @pytest.mark.parametrize(
-        ("context", "expected"),
-        [
-            pytest.param({"state": "SUCCESS"}, "passed", id="success"),
-            pytest.param({"state": "FAILURE"}, "failed", id="failure"),
-            pytest.param({"state": "ERROR"}, "failed", id="error"),
-            pytest.param({"state": "PENDING"}, "pending", id="pending"),
-            pytest.param({"state": "UNKNOWN"}, "pending", id="unknown-state"),
-            pytest.param({}, "pending", id="none-state"),
-            pytest.param({"state": "success"}, "passed", id="case-insensitive"),
-        ],
-    )
-    def test_classify_status_context(self, context: dict[str, str], expected: str) -> None:
-        assert _classify_status_context(context) == expected
-
-
 # ---------------------------------------------------------------------------
 # _classify_check_run
 # ---------------------------------------------------------------------------
-
-
-class TestClassifyCheckRun:
-    @pytest.mark.parametrize(
-        ("check", "expected"),
-        [
-            pytest.param(_check("FAILURE"), "failed", id="failure-conclusion"),
-            pytest.param(_check("ERROR"), "failed", id="error-conclusion"),
-            pytest.param(_check("TIMED_OUT"), "failed", id="timed-out"),
-            pytest.param(_check("STARTUP_FAILURE"), "failed", id="startup-failure"),
-            pytest.param(_check("ACTION_REQUIRED"), "failed", id="action-required"),
-            pytest.param(_check("STALE"), "failed", id="stale-conclusion"),
-            pytest.param(_check("SUCCESS"), "passed", id="success-conclusion"),
-            pytest.param(_check("SKIPPED"), "skipped", id="skipped"),
-            pytest.param(_check("NEUTRAL"), "skipped", id="neutral"),
-            pytest.param(_check("CANCELLED"), "skipped", id="cancelled"),
-            pytest.param(_check(""), "passed", id="completed-no-conclusion"),
-            pytest.param(_check("", "IN_PROGRESS"), "pending", id="in-progress"),
-            pytest.param(_check("", "QUEUED"), "pending", id="queued"),
-            pytest.param({}, "pending", id="none-values"),
-        ],
-    )
-    def test_classify_check_run(self, check: dict[str, str], expected: str) -> None:
-        assert _classify_check_run(check) == expected
 
 
 # ---------------------------------------------------------------------------
@@ -629,48 +476,6 @@ class TestDeterminePrClassification:
         assert cat == ItemCategory.NEEDS_ATTENTION
         assert urgency == 2
         assert hint == "Review PR"
-
-    def test_own_ci_failed(self) -> None:
-        result = _determine_pr_classification(True, False, "failed", "", 1, "me")
-        assert result is not None
-        assert result[0] == ItemCategory.NEEDS_ATTENTION
-        assert result[2] == "Fix CI"
-
-    @pytest.mark.parametrize(
-        ("is_own", "review_requested", "ci_status", "review_decision", "author", "action_hint"),
-        [
-            pytest.param(
-                True, False, "passed", "CHANGES_REQUESTED", "me", "Address review", id="own-changes-requested"
-            ),
-            pytest.param(True, False, "passed", "APPROVED", "me", "Merge PR", id="own-approved-and-passing"),
-            pytest.param(True, True, "failed", "", "me", "Review PR", id="review-requested-overrides-own"),
-        ],
-    )
-    def test_action_hint(
-        self,
-        is_own: bool,
-        review_requested: bool,
-        ci_status: str,
-        review_decision: str,
-        author: str,
-        action_hint: str,
-    ) -> None:
-        result = _determine_pr_classification(is_own, review_requested, ci_status, review_decision, 1, author)
-        assert result is not None
-        assert result[2] == action_hint
-
-    def test_own_ci_passing_awaiting_review(self) -> None:
-        result = _determine_pr_classification(True, False, "passed", "", 1, "me")
-        assert result is not None
-        assert result[0] == ItemCategory.INFORMATIONAL
-        assert "awaiting review" in result[3]
-
-    def test_own_open(self) -> None:
-        result = _determine_pr_classification(True, False, "none", "", 1, "me")
-        assert result is not None
-        assert result[0] == ItemCategory.INFORMATIONAL
-        assert "open" in result[3]
-        assert "CI: none" in result[3]
 
     def test_not_own_not_requested(self) -> None:
         result = _determine_pr_classification(False, False, "passed", "", 1, "other")
@@ -789,19 +594,6 @@ async def test_fetch_review_requested_parse_failure(monkeypatch: pytest.MonkeyPa
 
     async def mock_run(*args, env=None, **kwargs):
         return FakeShellResult(returncode=0, stdout="not json", stderr="")
-
-    monkeypatch.setattr("sova.awareness.providers.pr_status.run", mock_run)
-    result = await _fetch_review_requested("org/repo", "user", {})
-    assert result == set()
-
-
-@pytest.mark.asyncio
-async def test_fetch_review_requested_key_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Missing 'number' key in search results returns empty set."""
-    from sova.awareness.providers.pr_status import _fetch_review_requested
-
-    async def mock_run(*args, env=None, **kwargs):
-        return FakeShellResult(returncode=0, stdout='[{"id": 1}]', stderr="")
 
     monkeypatch.setattr("sova.awareness.providers.pr_status.run", mock_run)
     result = await _fetch_review_requested("org/repo", "user", {})

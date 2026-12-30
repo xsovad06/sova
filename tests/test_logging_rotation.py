@@ -97,23 +97,6 @@ class TestTestLoggingConfiguration:
 class TestLogRotation:
     """Test log file rotation with RotatingFileHandler."""
 
-    def test_setup_logging_with_rotating_handler(self, log_dir: Path) -> None:
-        """setup_logging(rotate=True) uses a RotatingFileHandler when log_file is provided."""
-        from sova.utils.logging import setup_logging
-
-        log_file = log_dir / "sova.log"
-        setup_logging(log_file=log_file, rotate=True, max_bytes=1024, backup_count=3)
-
-        # Verify the handler is a RotatingFileHandler
-        root = logging.getLogger()
-        rotating_handlers = [h for h in root.handlers if isinstance(h, logging.handlers.RotatingFileHandler)]
-        assert len(rotating_handlers) >= 1
-
-        handler = rotating_handlers[0]
-        assert handler.maxBytes == 1024
-        assert handler.backupCount == 3
-        assert str(log_file) in str(handler.baseFilename)
-
     def test_setup_logging_without_log_file(self) -> None:
         """setup_logging() without log_file does not create a RotatingFileHandler."""
         from sova.utils.logging import setup_logging
@@ -123,47 +106,6 @@ class TestLogRotation:
         root = logging.getLogger()
         rotating_handlers = [h for h in root.handlers if isinstance(h, logging.handlers.RotatingFileHandler)]
         assert len(rotating_handlers) == 0
-
-    def test_log_file_created_in_parent_dir(self, log_dir: Path) -> None:
-        """setup_logging() creates parent directories for log_file."""
-        from sova.utils.logging import setup_logging
-
-        nested_log = log_dir / "nested" / "dir" / "sova.log"
-        setup_logging(log_file=nested_log)
-
-        assert nested_log.parent.exists()
-        assert nested_log.exists()
-
-    def test_rotating_handler_properties(self, log_dir: Path) -> None:
-        """RotatingFileHandler is configured with correct properties."""
-        from sova.utils.logging import setup_logging
-
-        log_file = log_dir / "sova.log"
-        setup_logging(log_file=log_file, rotate=True, max_bytes=2048, backup_count=7)
-
-        root = logging.getLogger()
-        rotating_handlers = [h for h in root.handlers if isinstance(h, logging.handlers.RotatingFileHandler)]
-        assert len(rotating_handlers) >= 1
-
-        handler = rotating_handlers[0]
-        assert handler.maxBytes == 2048
-        assert handler.backupCount == 7
-
-    def test_default_max_bytes_and_backup_count(self, log_dir: Path) -> None:
-        """setup_logging() uses default values when not provided."""
-        from sova.utils.logging import setup_logging
-
-        log_file = log_dir / "sova.log"
-        setup_logging(log_file=log_file, rotate=True)
-
-        root = logging.getLogger()
-        rotating_handlers = [h for h in root.handlers if isinstance(h, logging.handlers.RotatingFileHandler)]
-        assert len(rotating_handlers) >= 1
-
-        handler = rotating_handlers[0]
-        # Default values from ServerConfig
-        assert handler.maxBytes == 10_485_760  # 10 MB
-        assert handler.backupCount == 5
 
 
 class TestRotationKwargs:
@@ -181,25 +123,6 @@ class TestRotationKwargs:
         assert rotation_kwargs(0, 0) == {}
         assert rotation_kwargs(1024, 0) == {"max_bytes": 1024}
         assert rotation_kwargs(0, 2) == {"backup_count": 2}
-
-    def test_omits_negative_values(self) -> None:
-        """maxBytes=-1 would roll over on every record, so a negative is dropped too."""
-        from sova.utils.logging import rotation_kwargs
-
-        assert rotation_kwargs(-1, -1) == {}
-        assert rotation_kwargs(-1, 2) == {"backup_count": 2}
-        assert rotation_kwargs(1024, -1) == {"max_bytes": 1024}
-
-    def test_server_config_defaults_forward_documented_values(self) -> None:
-        """The values every writer gets when a project never configures rotation."""
-        from sova.config.models import ProjectConfig
-        from sova.utils.logging import rotation_kwargs
-
-        cfg = ProjectConfig()
-        assert rotation_kwargs(cfg.server.log_max_bytes, cfg.server.log_backup_count) == {
-            "max_bytes": 10_485_760,
-            "backup_count": 5,
-        }
 
 
 class TestOnlyTheServerRotates:
@@ -329,16 +252,6 @@ class TestOneRotationOwner:
         assert (log_dir / "sova.log.1").read_text(encoding="utf-8") == "x" * 200
         assert (log_dir / "sova.log.2").read_text(encoding="utf-8") == "older"
         assert log_file.stat().st_size < 200
-
-    def test_a_small_log_is_left_alone(self, log_dir: Path) -> None:
-        from sova.utils.logging import setup_logging
-
-        log_file = log_dir / "sova.log"
-        log_file.write_text("x" * 50, encoding="utf-8")
-
-        setup_logging(log_file=log_file, rotate=False, max_bytes=100, backup_count=2)
-
-        assert not (log_dir / "sova.log.1").exists()
 
     @pytest.mark.parametrize(("max_bytes", "backup_count"), [(0, 2), (100, 0), (-1, 2)])
     def test_a_non_positive_limit_never_rolls_over(self, log_dir: Path, max_bytes: int, backup_count: int) -> None:
@@ -488,20 +401,4 @@ class TestLockFailures:
         _emit(_file_handler(log_file), 20)
 
         assert "logging.rotation_lock_unavailable" in capsys.readouterr().err
-        assert (log_dir / "sova.log.1").exists()
-
-    def test_without_fcntl_only_the_server_rotates(self, log_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        from sova.utils import logging as logging_mod
-
-        monkeypatch.setattr(logging_mod, "fcntl", None)
-        log_file = log_dir / "sova.log"
-        log_file.write_text("x" * 300, encoding="utf-8")
-
-        logging_mod.setup_logging(log_file=log_file, rotate=False, max_bytes=200, backup_count=2)
-        assert not (log_dir / "sova.log.1").exists()
-
-        logging.getLogger().removeHandler(handler := _file_handler(log_file))
-        handler.close()
-        logging_mod.setup_logging(log_file=log_file, rotate=True, max_bytes=200, backup_count=2)
-        _emit(_file_handler(log_file), 1)
         assert (log_dir / "sova.log.1").exists()

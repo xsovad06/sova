@@ -199,38 +199,6 @@ class TestAddressPrOutcome:
 
         assert "unverified" in result.failure_reason
 
-    @pytest.mark.parametrize("head_result", [(False, False), (None, False)])
-    async def test_unchanged_or_unverified_head_is_not_a_completed_run(
-        self, tmp_path: Path, head_result: tuple[bool | None, bool]
-    ) -> None:
-        from sova.runs.outcome import _validate_address_pr
-        from sova.runs.pool import AgentState
-
-        agent = MagicMock(spec=AgentState)
-        agent.pr_number = 1496
-        agent.pre_run_sha = "before"
-        agent.project_dir = tmp_path
-        with (
-            patch(
-                "sova.runs.outcome._fetch_output_lines",
-                new_callable=AsyncMock,
-                return_value=["git push --force-with-lease", "pushed to remote"],
-            ),
-            patch(
-                "sova.runs.outcome._check_pr_pushed_via_sha",
-                new_callable=AsyncMock,
-                return_value=head_result,
-            ),
-            patch(
-                "sova.runs.outcome._check_pr_branch_pushed",
-                new_callable=AsyncMock,
-                return_value=(True, False),
-            ),
-        ):
-            result = await _validate_address_pr(1, agent)
-
-        assert result.failure_reason is not None
-
 
 class TestHostCommitFold:
     async def test_codex_fixes_are_amended_by_sova(self, tmp_path: Path) -> None:

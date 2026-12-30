@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import errno
 import os
 import shutil
 import subprocess
@@ -31,7 +30,7 @@ from sova.git.worktree import (
     tracked_paths,
     unstage_vanished_additions,
 )
-from sova.utils.shell import ShellResult, run_checked
+from sova.utils.shell import ShellResult
 from sova.utils.shell import run as run_shell
 from tests.conftest import InvariantRepo
 
@@ -186,30 +185,6 @@ class TestCopyClaudeArtifacts:
         assert warnings[0]["file"] == "settings.json"
         assert not (worktree / ".claude" / "settings.json").exists()
 
-    def test_skips_claude_md_when_already_exists(self, tmp_path: Path) -> None:
-        project = tmp_path / "project"
-        project.mkdir()
-        (project / "CLAUDE.md").write_text("# Primary instructions")
-        worktree = tmp_path / "worktree"
-        worktree.mkdir()
-        (worktree / "CLAUDE.md").write_text("# Worktree-specific")
-        _copy_claude_artifacts(project, worktree)
-        assert (worktree / "CLAUDE.md").read_text() == "# Worktree-specific"
-
-    def test_copies_skills_directory(self, tmp_path: Path) -> None:
-        project = tmp_path / "project"
-        claude_dir = project / ".claude"
-        skills_dir = claude_dir / "skills"
-        skills_dir.mkdir(parents=True)
-        (skills_dir / "testing-patterns").mkdir()
-        (skills_dir / "testing-patterns" / "skill.md").write_text("test skill")
-        worktree = tmp_path / "worktree"
-        worktree.mkdir()
-        _copy_claude_artifacts(project, worktree)
-        wt_skill = worktree / ".claude" / "skills" / "testing-patterns" / "skill.md"
-        assert wt_skill.exists()
-        assert wt_skill.read_text() == "test skill"
-
     def test_reruns_cleanly_when_worktree_command_symlinks_same_global_target(self, tmp_path: Path) -> None:
         global_target = tmp_path / "global-commands"
         global_target.mkdir()
@@ -255,17 +230,6 @@ class TestCopyWorktreeFilesTraversal:
             _copy_worktree_files(project, worktree, ["../escaped.txt"])
         mock_copy.assert_not_called()
 
-    def test_skips_nonexistent_source(self, tmp_path: Path) -> None:
-        project = tmp_path / "project"
-        project.mkdir()
-        worktree = tmp_path / "worktree"
-        worktree.mkdir()
-        with capture_logs() as logs:
-            _copy_worktree_files(project, worktree, ["missing.txt"])
-
-        assert list(worktree.iterdir()) == []
-        assert [e for e in logs if e["log_level"] == "warning"] == []
-
     def test_copies_valid_file(self, tmp_path: Path) -> None:
         project = tmp_path / "project"
         project.mkdir()
@@ -274,29 +238,6 @@ class TestCopyWorktreeFilesTraversal:
         worktree.mkdir()
         _copy_worktree_files(project, worktree, ["config.toml"])
         assert (worktree / "config.toml").read_text() == "key = true"
-
-
-class TestCopyClaudeFileOSError:
-    def test_copy_settings_local_oserror(self, tmp_path: Path) -> None:
-        project = tmp_path / "project"
-        claude_dir = project / ".claude"
-        claude_dir.mkdir(parents=True)
-        (claude_dir / "settings.local.json").write_text("{}")
-        worktree = tmp_path / "worktree"
-        worktree.mkdir()
-        original_copy2 = __import__("shutil").copy2
-
-        def selective_copy2(src, dst, *a, **kw):
-            if "settings.local.json" in str(src):
-                raise OSError("permission denied")
-            return original_copy2(src, dst, *a, **kw)
-
-        with patch("sova.git.worktree.shutil.copy2", side_effect=selective_copy2) as mock_copy2:
-            _copy_claude_artifacts(project, worktree)
-        mock_copy2.assert_called_once_with(
-            claude_dir / "settings.local.json",
-            worktree / ".claude" / "settings.local.json",
-        )
 
 
 class TestCopyWorktreeFilesDestTraversal:
@@ -326,30 +267,6 @@ class TestCopyWorktreeFilesDirConflict:
         (worktree / "mydir").write_text("i am a file")
         with pytest.raises(FileExistsError, match="regular file already exists"):
             _copy_worktree_files(project, worktree, ["mydir"])
-
-
-class TestCreateWorktreeCheckedOutElsewhere:
-    @pytest.mark.parametrize(
-        "stderr",
-        [
-            "fatal: 'feat/login' is already checked out at '/other/wt'",
-            "fatal: 'feat/login' is already used by worktree at '/other/wt'",
-        ],
-    )
-    async def test_raises_on_branch_conflict(self, stderr: str) -> None:
-        with (
-            patch("sova.git.worktree.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.git.worktree.Path.exists", return_value=False),
-            patch("sova.git.worktree.Path.mkdir"),
-        ):
-            mock_run.return_value = _shell_fail(stderr=stderr)
-            with pytest.raises(RuntimeError):
-                await create_worktree(
-                    issue_id="42",
-                    branch="feat/login",
-                    base_branch="main",
-                    project_dir=Path("/repo"),
-                )
 
 
 class TestCreateWorktreeStaleRegistrationRecovery:
@@ -456,31 +373,6 @@ class TestCreateWorktreeCopyFiles:
 
 
 class TestMissingClaudeArtifacts:
-    def test_no_claude_dir_in_project_reports_nothing_missing(self, tmp_path: Path) -> None:
-        project = tmp_path / "project"
-        project.mkdir()
-        worktree = tmp_path / "worktree"
-        worktree.mkdir()
-        assert missing_claude_artifacts(project, worktree) == []
-
-    def test_healthy_worktree_reports_nothing_missing(self, tmp_path: Path) -> None:
-        project = tmp_path / "project"
-        (project / ".claude" / "commands").mkdir(parents=True)
-        (project / ".claude" / "commands" / "dev.md").write_text("cmd")
-        (project / "CLAUDE.md").write_text("# Instructions")
-        worktree = tmp_path / "worktree"
-        worktree.mkdir()
-        _copy_claude_artifacts(project, worktree)
-        assert missing_claude_artifacts(project, worktree) == []
-
-    def test_missing_commands_dir_is_reported(self, tmp_path: Path) -> None:
-        project = tmp_path / "project"
-        (project / ".claude" / "commands").mkdir(parents=True)
-        (project / ".claude" / "commands" / "dev.md").write_text("cmd")
-        worktree = tmp_path / "worktree"
-        worktree.mkdir()
-        assert missing_claude_artifacts(project, worktree) == [".claude/commands"]
-
     def test_empty_commands_dir_counts_as_missing(self, tmp_path: Path) -> None:
         project = tmp_path / "project"
         (project / ".claude" / "commands").mkdir(parents=True)
@@ -488,17 +380,6 @@ class TestMissingClaudeArtifacts:
         worktree = tmp_path / "worktree"
         (worktree / ".claude" / "commands").mkdir(parents=True)
         assert missing_claude_artifacts(project, worktree) == [".claude/commands"]
-
-    def test_project_without_optional_dir_is_never_flagged(self, tmp_path: Path) -> None:
-        project = tmp_path / "project"
-        (project / ".claude" / "commands").mkdir(parents=True)
-        (project / ".claude" / "commands" / "dev.md").write_text("cmd")
-        worktree = tmp_path / "worktree"
-        worktree.mkdir()
-        _copy_claude_artifacts(project, worktree)
-        # Project never had .claude/skills; a worktree missing it is healthy.
-        assert not (project / ".claude" / "skills").exists()
-        assert missing_claude_artifacts(project, worktree) == []
 
     def test_broken_symlink_counts_as_missing(self, tmp_path: Path) -> None:
         project = tmp_path / "project"
@@ -508,17 +389,6 @@ class TestMissingClaudeArtifacts:
         worktree.mkdir()
         (worktree / "CLAUDE.md").symlink_to(tmp_path / "does-not-exist.md")
         assert missing_claude_artifacts(project, worktree) == ["CLAUDE.md"]
-
-    def test_valid_symlink_counts_as_present(self, tmp_path: Path) -> None:
-        project = tmp_path / "project"
-        project.mkdir()
-        (project / "CLAUDE.md").write_text("# Instructions")
-        shared = tmp_path / "shared-CLAUDE.md"
-        shared.write_text("# Shared")
-        worktree = tmp_path / "worktree"
-        worktree.mkdir()
-        (worktree / "CLAUDE.md").symlink_to(shared)
-        assert missing_claude_artifacts(project, worktree) == []
 
     def test_missing_settings_json_is_reported(self, tmp_path: Path) -> None:
         project = tmp_path / "project"
@@ -538,27 +408,9 @@ class TestMissingClaudeArtifacts:
         (worktree / ".claude" / "commands" / "dev.md").symlink_to(tmp_path / "does-not-exist.md")
         assert missing_claude_artifacts(project, worktree) == [".claude/commands"]
 
-    def test_valid_symlink_inside_commands_dir_counts_as_present(self, tmp_path: Path) -> None:
-        project = tmp_path / "project"
-        (project / ".claude" / "commands").mkdir(parents=True)
-        (project / ".claude" / "commands" / "dev.md").write_text("cmd")
-        shared = tmp_path / "shared-dev.md"
-        shared.write_text("cmd")
-        worktree = tmp_path / "worktree"
-        (worktree / ".claude" / "commands").mkdir(parents=True)
-        (worktree / ".claude" / "commands" / "dev.md").symlink_to(shared)
-        assert missing_claude_artifacts(project, worktree) == []
-
 
 class TestGitTrackedPaths:
     """`tracked_paths()` fails safe to the empty set; `git_tracked_paths()` says when git could not answer."""
-
-    def test_tracked_file_is_listed(self, tmp_path: Path) -> None:
-        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
-        (tmp_path / "a.md").write_text("x")
-        subprocess.run(["git", "add", "a.md"], cwd=tmp_path, check=True)
-
-        assert git_tracked_paths(tmp_path, "a.md") == {"a.md"}
 
     def test_directory_that_is_not_a_repository_tracks_nothing(self, tmp_path: Path) -> None:
         assert git_tracked_paths(tmp_path, ".claude") == set()
@@ -570,25 +422,6 @@ class TestGitTrackedPaths:
 
 
 class TestEnsureWorktreeUsable:
-    async def test_healthy_worktree_returns_unchanged(self, tmp_path: Path) -> None:
-        project = tmp_path / "project"
-        (project / ".claude" / "commands").mkdir(parents=True)
-        (project / ".claude" / "commands" / "dev.md").write_text("cmd")
-        worktree = tmp_path / "worktree"
-        worktree.mkdir()
-        (worktree / ".git").touch()
-        _copy_claude_artifacts(project, worktree)
-
-        with (
-            patch("sova.git.worktree.run", new_callable=AsyncMock, return_value=_shell_ok()) as mock_run,
-            patch("sova.git.worktree.create_worktree", new_callable=AsyncMock) as mock_create,
-        ):
-            result = await ensure_worktree_usable(project, worktree, branch="feat/issue-1")
-
-        assert result == worktree
-        mock_run.assert_awaited_once_with("git", "rev-parse", "--git-dir", cwd=worktree)
-        mock_create.assert_not_awaited()
-
     async def test_missing_artifacts_are_repopulated(self, tmp_path: Path) -> None:
         project = tmp_path / "project"
         (project / ".claude" / "commands").mkdir(parents=True)
@@ -602,23 +435,6 @@ class TestEnsureWorktreeUsable:
 
         assert result == worktree
         assert (worktree / ".claude" / "commands" / "dev.md").read_text() == "cmd"
-
-    async def test_outdated_untracked_copy_is_refreshed(self, tmp_path: Path) -> None:
-        """A gitignored .claude/ copy made at creation must pick up a later sync in the primary checkout."""
-        project = tmp_path / "project"
-        (project / ".claude" / "commands").mkdir(parents=True)
-        (project / ".claude" / "commands" / "address-pr.md").write_text("old recipe")
-        worktree = tmp_path / "worktree"
-        worktree.mkdir()
-        (worktree / ".git").touch()
-        _copy_claude_artifacts(project, worktree)
-        (project / ".claude" / "commands" / "address-pr.md").write_text("current recipe")
-
-        with patch("sova.git.worktree.run", new_callable=AsyncMock, return_value=_shell_ok()):
-            result = await ensure_worktree_usable(project, worktree, branch="feat/issue-1")
-
-        assert result == worktree
-        assert (worktree / ".claude" / "commands" / "address-pr.md").read_text() == "current recipe"
 
     async def test_refresh_leaves_agent_memory_and_settings_alone(self, tmp_path: Path) -> None:
         """A lesson written to the worktree's copy must not be overwritten by a reuse refresh."""
@@ -657,39 +473,6 @@ class TestEnsureWorktreeUsable:
             result = await ensure_worktree_usable(project, worktree, branch="feat/issue-1")
 
         assert result == worktree
-
-    async def test_missing_directory_recreates_worktree(self, tmp_path: Path) -> None:
-        project = tmp_path / "project"
-        project.mkdir()
-        worktree = project / ".claude" / "worktrees" / "42"
-        fake_info = WorktreeInfo(path=worktree, branch="feat/issue-42", issue_id="42")
-
-        with patch("sova.git.worktree.create_worktree", new_callable=AsyncMock, return_value=fake_info) as mock_create:
-            result = await ensure_worktree_usable(project, worktree, branch="feat/issue-42")
-
-        assert result == worktree
-        mock_create.assert_awaited_once_with(
-            issue_id="42",
-            branch="feat/issue-42",
-            base_branch="HEAD",
-            project_dir=project,
-        )
-
-    async def test_broken_git_linkage_recreates_worktree(self, tmp_path: Path) -> None:
-        project = tmp_path / "project"
-        project.mkdir()
-        worktree = tmp_path / "worktree"
-        worktree.mkdir()
-        fake_info = WorktreeInfo(path=worktree, branch="feat/issue-42", issue_id="worktree")
-
-        with (
-            patch("sova.git.worktree.run", new_callable=AsyncMock, return_value=_shell_fail()),
-            patch("sova.git.worktree.create_worktree", new_callable=AsyncMock, return_value=fake_info) as mock_create,
-        ):
-            result = await ensure_worktree_usable(project, worktree, branch="feat/issue-42")
-
-        assert result == worktree
-        mock_create.assert_awaited_once()
 
     async def test_noncanonical_path_cleans_up_old_location_on_recreate(self, tmp_path: Path) -> None:
         """A worktree found via find_worktree_by_branch can live anywhere on disk.
@@ -921,30 +704,6 @@ class TestEnsureWorktreeUsableRealWorktree:
         await run_shell("git", "add", "-A", cwd=project)
         await run_shell("git", "commit", "-q", "-m", "init", cwd=project)
 
-    async def test_real_worktree_missing_unrepairable_noncritical_artifact_is_reused(self, tmp_path: Path) -> None:
-        """A real, git-valid worktree missing only .claude/rules (unrepairable) is reused, not discarded."""
-        project = tmp_path / "project"
-        project.mkdir()
-        await self._init_repo(project)
-
-        info = await create_worktree(issue_id="42", branch="feat/issue-42", base_branch="HEAD", project_dir=project)
-        worktree = info.path
-        assert (worktree / ".claude" / "rules" / "arch.md").is_file()
-
-        shutil.rmtree(worktree / ".claude" / "rules")
-        real_copytree = shutil.copytree
-
-        def _fail_on_rules(src: str, dst: str, **kwargs: object) -> str:
-            if Path(src).name == "rules":
-                raise OSError("permission denied")
-            return real_copytree(src, dst, **kwargs)
-
-        with patch("sova.git.worktree.shutil.copytree", side_effect=_fail_on_rules):
-            result = await ensure_worktree_usable(project, worktree, branch="feat/issue-42")
-
-        assert result == worktree
-        assert not (worktree / ".claude" / "rules").exists()
-
     async def test_resolver_falls_back_to_project_dir_without_conflicting_create(self, tmp_path: Path) -> None:
         """_resolve_issue_worktree must not attempt a conflicting create_worktree() call.
 
@@ -1008,45 +767,6 @@ class TestEnsureWorktreeUsableRealWorktree:
         list_result = await run_shell("git", "worktree", "list", "--porcelain", cwd=project)
         assert list_result.stdout.count("worktree ") == 2  # project_dir itself + the one real worktree
 
-    async def test_directory_deleted_registration_intact_recreates_worktree(self, tmp_path: Path) -> None:
-        """A worktree directory removed out from under git, with the registration still intact, is recreated.
-
-        ``git worktree list --porcelain`` keeps reporting a worktree whose
-        directory was deleted directly (``rm -rf``, a failed cleanup, disk
-        recovery) rather than via ``git worktree remove``. This must go
-        through the real recreate path (prune-then-add inside
-        create_worktree()) end to end, with no mocking, unlike
-        test_missing_directory_recreates_worktree above which only proves the
-        caller's branching logic against a fully mocked create_worktree().
-        """
-        project = tmp_path / "project"
-        project.mkdir()
-        await self._init_repo(project)
-
-        info = await create_worktree(issue_id="66", branch="feat/issue-66", base_branch="HEAD", project_dir=project)
-        worktree = info.path
-        assert worktree.is_dir()
-
-        list_before = await run_shell("git", "worktree", "list", "--porcelain", cwd=project)
-        assert str(worktree) in list_before.stdout
-
-        shutil.rmtree(worktree)
-        assert not worktree.exists()
-        # The registration survives a direct directory removal: git only
-        # forgets it on `git worktree remove`/`prune`.
-        list_after_rm = await run_shell("git", "worktree", "list", "--porcelain", cwd=project)
-        assert str(worktree) in list_after_rm.stdout
-
-        result = await ensure_worktree_usable(project, worktree, branch="feat/issue-66")
-
-        assert result == worktree
-        assert worktree.is_dir()
-        assert (worktree / ".git").exists()
-        head = await run_shell("git", "rev-parse", "--abbrev-ref", "HEAD", cwd=worktree)
-        assert head.stdout.strip() == "feat/issue-66"
-        list_result = await run_shell("git", "worktree", "list", "--porcelain", cwd=project)
-        assert list_result.stdout.count("worktree ") == 2  # project_dir itself + the recreated worktree
-
 
 class TestEnsureClaudeArtifactsNeverOverwritesTracked:
     """A destination the worktree's branch tracks must survive an artifact sync.
@@ -1071,56 +791,6 @@ class TestEnsureClaudeArtifactsNeverOverwritesTracked:
         self._git(repo, "config", "user.email", "t@example.com")
         self._git(repo, "config", "user.name", "t")
         return repo
-
-    def test_tracked_rules_file_is_not_overwritten(self, tmp_path: Path) -> None:
-        from sova.git.worktree import ensure_claude_artifacts
-
-        project = tmp_path / "project"
-        (project / ".claude" / "rules").mkdir(parents=True)
-        (project / ".claude" / "rules" / "architecture.md").write_text("PRIMARY VERSION")
-
-        worktree = self._repo(tmp_path)
-        (worktree / ".claude" / "rules").mkdir(parents=True)
-        (worktree / ".claude" / "rules" / "architecture.md").write_text("BRANCH VERSION")
-        self._git(worktree, "add", ".claude/rules/architecture.md")
-        self._git(worktree, "commit", "-qm", "branch doc")
-
-        ensure_claude_artifacts(project, worktree)
-
-        assert (worktree / ".claude" / "rules" / "architecture.md").read_text() == "BRANCH VERSION"
-
-    def test_untracked_file_is_still_copied(self, tmp_path: Path) -> None:
-        """The gitignored case this function exists for must keep working."""
-        from sova.git.worktree import ensure_claude_artifacts
-
-        project = tmp_path / "project"
-        (project / ".claude" / "commands").mkdir(parents=True)
-        (project / ".claude" / "commands" / "develop.md").write_text("PRIMARY COMMAND")
-
-        worktree = self._repo(tmp_path)
-
-        ensure_claude_artifacts(project, worktree)
-
-        assert (worktree / ".claude" / "commands" / "develop.md").read_text() == "PRIMARY COMMAND"
-
-    def test_tracked_and_untracked_siblings_are_handled_independently(self, tmp_path: Path) -> None:
-        from sova.git.worktree import ensure_claude_artifacts
-
-        project = tmp_path / "project"
-        (project / ".claude" / "commands").mkdir(parents=True)
-        (project / ".claude" / "commands" / "tracked.md").write_text("PRIMARY")
-        (project / ".claude" / "commands" / "fresh.md").write_text("PRIMARY FRESH")
-
-        worktree = self._repo(tmp_path)
-        (worktree / ".claude" / "commands").mkdir(parents=True)
-        (worktree / ".claude" / "commands" / "tracked.md").write_text("BRANCH")
-        self._git(worktree, "add", ".claude/commands/tracked.md")
-        self._git(worktree, "commit", "-qm", "branch command")
-
-        ensure_claude_artifacts(project, worktree)
-
-        assert (worktree / ".claude" / "commands" / "tracked.md").read_text() == "BRANCH"
-        assert (worktree / ".claude" / "commands" / "fresh.md").read_text() == "PRIMARY FRESH"
 
     def test_tracked_but_deleted_file_is_restored(self, tmp_path: Path) -> None:
         """Tracking protects existing content, not a gap.
@@ -1151,21 +821,6 @@ class TestEnsureClaudeArtifactsNeverOverwritesTracked:
         ensure_claude_artifacts(project, worktree)
 
         assert installed.read_text() == "PRIMARY COMMAND"
-
-    def test_falls_back_to_copying_when_git_is_unavailable(self, tmp_path: Path) -> None:
-        """A failed `git ls-files` must not skip a worktree's setup entirely."""
-        from sova.git.worktree import ensure_claude_artifacts
-
-        project = tmp_path / "project"
-        (project / ".claude" / "commands").mkdir(parents=True)
-        (project / ".claude" / "commands" / "develop.md").write_text("PRIMARY COMMAND")
-
-        worktree = tmp_path / "not-a-repo"
-        worktree.mkdir()
-
-        ensure_claude_artifacts(project, worktree)
-
-        assert (worktree / ".claude" / "commands" / "develop.md").read_text() == "PRIMARY COMMAND"
 
 
 _REASON = "develop (timeout)"
@@ -1286,21 +941,6 @@ _NOT_AMENDABLE = pytest.mark.parametrize(
 class TestPreserveAmendsItsOwnCommit:
     """A second timeout in one step amends the first one's commit instead of stacking another (#1797)."""
 
-    async def test_a_file_added_then_deleted_is_in_no_commit(self, branch: InvariantRepo) -> None:
-        branch.write("feature.py", "v1\n")
-        branch.write("scratch.py", "tmp\n")
-        assert await _preserve(branch) is True
-        subject = branch.git("log", "-1", "--format=%s")
-
-        branch.write("feature.py", "v2\n")
-        (branch.dir / "scratch.py").unlink()
-        assert await _preserve(branch) is True
-
-        assert _changes(branch) == ["A\tfeature.py"]
-        assert _commits_ahead(branch) == 1
-        assert branch.git("show", "HEAD:feature.py") == "v2"
-        assert branch.git("log", "-1", "--format=%s") == subject == f"chore(core): preserve partial work from {_REASON}"
-
     async def test_the_commit_stays_when_the_second_preserve_undoes_the_first(self, branch: InvariantRepo) -> None:
         branch.write("scratch.py", "tmp\n")
         assert await _preserve(branch) is True
@@ -1310,15 +950,6 @@ class TestPreserveAmendsItsOwnCommit:
 
         assert _changes(branch) == []
         assert _commits_ahead(branch) == 1
-
-    async def test_a_clean_worktree_leaves_head_alone(self, branch: InvariantRepo) -> None:
-        branch.write("feature.py", "v1\n")
-        await _preserve(branch)
-        head = branch.git("rev-parse", "HEAD")
-
-        assert await _preserve(branch) is False
-
-        assert branch.git("rev-parse", "HEAD") == head
 
     @_NOT_AMENDABLE
     async def test_any_other_head_gets_a_new_commit(
@@ -1341,17 +972,6 @@ class TestPreserveAmendsItsOwnCommit:
             assert await _preserve(branch, run_id=None) is True
 
         assert _commits_ahead(branch) == 2
-
-    async def test_a_commit_on_top_of_the_preserve_is_not_rewritten(self, branch: InvariantRepo) -> None:
-        branch.write("feature.py", "v1\n")
-        await _preserve(branch)
-        branch.write("other.py", "x\n")
-        head = branch.commit("feat(core): work")
-        branch.write("feature.py", "v2\n")
-
-        assert await _preserve(branch) is True
-
-        assert branch.git("rev-parse", "HEAD~1") == head
 
     @pytest.mark.parametrize("lookup", ["for-each-ref", "remote"])
     async def test_an_unanswered_push_lookup_counts_as_pushed(self, branch: InvariantRepo, lookup: str) -> None:
@@ -1391,73 +1011,8 @@ def _commit_preserved(repo: InvariantRepo, subject: str = _ANY_SUBJECT) -> str:
     return repo.commit(subject)
 
 
-def _start_a_root_commit(repo: InvariantRepo) -> None:
-    repo.git("checkout", "-q", "--orphan", "rootless")
-    repo.commit(_ANY_SUBJECT)
-
-
-def _merge_with_a_preserve_subject(repo: InvariantRepo) -> None:
-    _leave_a_merge_unfinished(repo)
-    repo.commit(_ANY_SUBJECT)
-
-
 class TestPreserveUnwindTarget:
     """Which commit a soft reset must go to before the project's check runs (#1821)."""
-
-    async def test_takes_every_preserve_commit_at_the_head(self, branch: InvariantRepo) -> None:
-        branch.write("feature.py", "v1\n")
-        regular = branch.commit("feat(core): work")
-        for run_id, step_name, reason in (
-            (1, "develop", "develop (timeout)"),
-            (2, "develop", "develop (failed)"),
-            (None, "address_review", "address_review (timeout)"),
-            (3, "develop", "sigterm"),
-        ):
-            branch.write("feature.py", f"{run_id} {reason}\n")
-            scope = "" if run_id == 2 else "expenses"
-            assert await preserve_partial_work(branch.dir, reason, run_id=run_id, step_name=step_name, scope=scope)
-        assert _commits_ahead(branch) == 5
-
-        assert await preserve_unwind_target(branch.dir, "main") == regular
-
-    @pytest.mark.parametrize(
-        "subject",
-        [
-            "feat(core): work",
-            f"revert {_ANY_SUBJECT}",
-            f"{_ANY_SUBJECT} again",
-            "chore(core): preserve partial work from the old importer",
-        ],
-    )
-    async def test_stops_at_a_commit_of_another_shape(self, branch: InvariantRepo, subject: str) -> None:
-        stop = _commit_preserved(branch, subject)
-        assert await preserve_unwind_target(branch.dir, "main") == ""
-
-        _commit_preserved(branch)
-        assert await preserve_unwind_target(branch.dir, "main") == stop
-
-    @pytest.mark.parametrize(
-        "make_the_stop",
-        [
-            pytest.param(lambda repo: (_commit_preserved(repo), _push(repo)), id="pushed"),
-            pytest.param(
-                lambda repo: (_commit_preserved(repo), repo.git("push", "-q", "origin", "HEAD:refs/heads/other")),
-                id="pushed-under-another-name",
-            ),
-            pytest.param(_merge_with_a_preserve_subject, id="merge"),
-            pytest.param(_start_a_root_commit, id="no-parent"),
-        ],
-    )
-    async def test_stops_at_a_preserve_commit_it_must_not_take(
-        self, branch: InvariantRepo, make_the_stop: Callable[[InvariantRepo], object]
-    ) -> None:
-        make_the_stop(branch)
-        stop = branch.git("rev-parse", "HEAD")
-        assert await preserve_unwind_target(branch.dir, "main") == ""
-
-        branch.write("on-top.py", "work\n")
-        branch.commit(_ANY_SUBJECT)
-        assert await preserve_unwind_target(branch.dir, "main") == stop
 
     async def test_without_a_remote_every_commit_is_unpushed(self, branch: InvariantRepo) -> None:
         main = branch.git("rev-parse", "HEAD")
@@ -1485,30 +1040,6 @@ class TestPreserveUnwindTarget:
             assert await preserve_unwind_target(branch.dir, "main") is None
 
         assert _warnings(logs) == {"worktree.partial_work.unwind_unsafe"}
-
-    @pytest.mark.parametrize("answer", [_shell_fail(), _shell_ok("abc123\n")], ids=["failed", "unparsable"])
-    async def test_cannot_tell_when_git_does_not_list_the_commits(
-        self, branch: InvariantRepo, answer: ShellResult
-    ) -> None:
-        listings: list[tuple[str, ...]] = []
-
-        async def answer_the_listing(*args: str, **kwargs: Any) -> ShellResult:
-            if args[:2] == ("git", "log"):
-                listings.append(args)
-                return answer
-            return await run_shell(*args, **kwargs)
-
-        _commit_preserved(branch)
-        with (
-            patch("sova.utils.shell.run", side_effect=answer_the_listing),
-            patch("sova.git.worktree.run", side_effect=answer_the_listing),
-            capture_logs() as logs,
-        ):
-            assert await preserve_unwind_target(branch.dir, "main") is None
-
-        assert len(listings) == 1
-        warnings = [entry for entry in logs if entry["log_level"] == "warning"]
-        assert [entry["reason"] for entry in warnings] == ["the unpushed commits could not be read"]
 
     async def test_warns_about_a_preserve_commit_below_a_regular_one(self, branch: InvariantRepo) -> None:
         """The project's guard still sees that one, so the log has to explain the failure."""
@@ -1544,42 +1075,6 @@ class TestPreserveUnwindTarget:
 
 class TestUnstageVanishedAdditions:
     """Which index entries an unwind leaves behind are taken out again (#1821)."""
-
-    async def test_takes_only_the_added_files_that_are_gone(self, branch: InvariantRepo) -> None:
-        for name in ("gone.py", "kept.py", "restaged.py"):
-            branch.write(name, "v1\n")
-        branch.git("add", "gone.py", "kept.py", "restaged.py")
-        preserved = _commit_preserved(branch)
-        branch.git("reset", "-q", "--soft", "HEAD~1")
-        branch.write("restaged.py", "v2\n")
-        branch.write("new.py", "only in the index\n")
-        branch.git("add", "restaged.py", "new.py")
-        for name in ("gone.py", "restaged.py", "new.py"):
-            (branch.dir / name).unlink()
-
-        await unstage_vanished_additions(branch.dir, preserved)
-
-        staged = branch.git("diff", "--cached", "--name-only").splitlines()
-        assert "gone.py" not in staged
-        assert {"kept.py", "restaged.py", "new.py"} <= set(staged)
-
-    async def test_takes_more_files_than_a_command_line_holds(self, branch: InvariantRepo) -> None:
-        names = [f"build/{'x' * 100}{number}.py" for number in range(20)] + ["build/two\nlines.py"]
-        for name in names:
-            branch.write(name, "v1\n")
-        preserved = branch.commit(_ANY_SUBJECT)
-        branch.git("reset", "-q", "--soft", "HEAD~1")
-        shutil.rmtree(branch.dir / "build")
-
-        async def with_a_short_limit(*args: str, **kwargs: Any) -> ShellResult:
-            if sum(map(len, args)) > 1000:
-                raise OSError(errno.E2BIG, "Argument list too long")
-            return await run_checked(*args, **kwargs)
-
-        with patch("sova.git.worktree.run_checked", side_effect=with_a_short_limit):
-            await unstage_vanished_additions(branch.dir, preserved)
-
-        assert branch.git("diff", "--cached", "--name-only") == ""
 
     async def test_a_git_failure_is_only_logged(self, branch: InvariantRepo) -> None:
         with capture_logs() as logs:

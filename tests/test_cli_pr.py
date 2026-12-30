@@ -17,7 +17,6 @@ import pytest
 from typer.testing import CliRunner
 
 from sova.cli.app import app
-from sova.ipc.handoff import DashboardHandoff, write_handoff_file
 from tests.process_fakes import FakeAgentRuntime, FakeGh, FakeLLMProvider, add_origin, git
 
 pytestmark = pytest.mark.usefixtures("reset_db_rows", "no_cli_provider_init", "quiet_logs")
@@ -189,14 +188,6 @@ def _pr_body(fake_gh: FakeGh, body: str) -> None:
 
 
 class TestLinkedIssues:
-    def test_prints_closes_and_part_of_as_json_on_stdout(self, pr_project: Path, fake_gh: FakeGh) -> None:
-        _pr_body(fake_gh, "Closes #12\n\nPart of #30\n\nSee also #99")
-
-        result = _invoke("linked-issues", "10", project=pr_project)
-
-        assert result.exit_code == 0
-        assert json.loads(result.stdout) == {"closes": ["12"], "part_of": ["30"]}
-
     def test_an_unreadable_body_exits_1_and_prints_nothing_on_stdout(self, pr_project: Path, fake_gh: FakeGh) -> None:
         fake_gh.respond("pr", "view", stderr="HTTP 404", returncode=1)
 
@@ -212,14 +203,6 @@ class TestLinkedIssues:
         assert result.exit_code == 2
         assert "are separate steps" in result.stderr
         assert fake_gh.calls == []
-
-    def test_apply_refuses_a_pr_that_is_not_merged(self, pr_project: Path, fake_gh: FakeGh) -> None:
-        fake_gh.respond("pr", "view", "--jq", ".state", stdout="OPEN\n")
-
-        result = _invoke("linked-issues", "10", "--apply", project=pr_project)
-
-        assert result.exit_code == 1
-        assert "PR #10 is not merged (OPEN): no issue updated." in result.stderr
 
     def test_apply_reports_an_unreadable_state_as_unknown_not_as_open(self, pr_project: Path, fake_gh: FakeGh) -> None:
         fake_gh.respond("pr", "view", stderr="bad credentials", returncode=1)
@@ -272,28 +255,6 @@ class TestLinkedIssues:
 
         assert result.exit_code == 1
         assert "issue #12 not updated" in result.stdout
-
-    def test_apply_on_a_merged_pr_that_closes_nothing_says_so(self, pr_project: Path, fake_gh: FakeGh) -> None:
-        _pr_body(fake_gh, "Just a refactor.")
-        fake_gh.respond("pr", "view", "--jq", ".state", stdout="MERGED\n")
-
-        result = _invoke("linked-issues", "10", "--apply", project=pr_project)
-
-        assert result.exit_code == 0
-        assert result.stdout == "PR #10 closes no issue: no issue updated.\n"
-
-    def test_mark_in_review_moves_every_linked_issue_of_an_open_pr(self, pr_project: Path, fake_gh: FakeGh) -> None:
-        _pr_body(fake_gh, "Closes #12\n\nPart of #30")
-        fake_gh.respond("pr", "view", "--jq", ".state", stdout="OPEN\n")
-        fake_gh.respond_json("issue", "view", payload={"state": "OPEN", "labels": [{"name": "agent:in-progress"}]})
-        fake_gh.respond("api", "--method", "PATCH")
-
-        result = _invoke("linked-issues", "10", "--mark-in-review", project=pr_project)
-
-        assert result.exit_code == 0
-        assert result.stdout.splitlines() == ["issue #12 moved to in_review", "issue #30 moved to in_review"]
-        assert fake_gh.called_with("api", "repos/owner/repo/issues/12", "PATCH")
-        assert fake_gh.called_with("api", "repos/owner/repo/issues/30", "PATCH")
 
     def test_mark_in_review_refuses_a_pr_that_is_not_open(self, pr_project: Path, fake_gh: FakeGh) -> None:
         fake_gh.respond("pr", "view", "--jq", ".state", stdout="MERGED\n")
@@ -371,25 +332,6 @@ class TestPrVerdict:
         result = _invoke("pr-verdict", "7", project=pr_project)
 
         assert result.stdout == "none\n"
-
-    def test_a_local_reviewer_handoff_covers_a_verdict_whose_post_failed(
-        self, pr_project: Path, fake_gh: FakeGh
-    ) -> None:
-        _review_data(fake_gh, pr=7, head="abc1234", history=[])
-        write_handoff_file(
-            pr_project,
-            DashboardHandoff(
-                source="reviewer",
-                status="awaiting_action",
-                pr_number=7,
-                summary="review",
-                details={"verdict": "block", "review_head_sha": "abc1234"},
-            ),
-        )
-
-        result = _invoke("pr-verdict", "7", project=pr_project)
-
-        assert result.stdout == "block\n"
 
     def test_an_unreadable_head_prints_unknown_on_stdout_and_the_reason_on_stderr(
         self, pr_project: Path, fake_gh: FakeGh

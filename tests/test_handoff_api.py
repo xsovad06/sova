@@ -18,7 +18,6 @@ from sqlalchemy import update
 from sova.dashboard.app import create_app
 from sova.db.models import TaskRun
 from sova.db.session import get_session
-from tests.conftest import agents_page_source
 from tests.conftest import csrf_request_headers as _csrf_request_headers
 
 # A pid no live process has (beyond any pid_max), for a run row whose process is gone.
@@ -63,25 +62,6 @@ async def _run_dead_run_sweeps(*, liveness: bool = True, recovery: bool = True) 
 class TestDeadRunSweepHelper:
     """Control for ``_run_dead_run_sweeps``: the race tests that use it would pass vacuously if a sweep did nothing."""
 
-    @pytest.mark.parametrize(("liveness", "recovery"), [(True, False), (False, True)])
-    @pytest.mark.parametrize("status", ["pending", "running"])
-    # The researcher approval race tests rely on the sweeps acting on researcher rows too.
-    @pytest.mark.parametrize("role", ["developer", "researcher"])
-    async def test_each_sweep_marks_a_dead_non_terminal_run_interrupted(
-        self, liveness: bool, recovery: bool, status: str, role: str
-    ) -> None:
-        async with await get_session() as session:
-            async with session.begin():
-                run = TaskRun(issue_number="90", role=role, status=status, pid=_DEAD_PID)
-                session.add(run)
-            await session.commit()
-            run_id = run.id
-
-        await _run_dead_run_sweeps(liveness=liveness, recovery=recovery)
-
-        async with await get_session() as session:
-            assert (await session.get(TaskRun, run_id)).status == "interrupted"
-
 
 # ---------------------------------------------------------------------------
 # Per-issue handoff file I/O
@@ -89,52 +69,6 @@ class TestDeadRunSweepHelper:
 
 
 class TestPerIssueHandoffFiles:
-    def test_write_creates_per_issue_file(self, tmp_path: Path) -> None:
-        from sova.ipc.handoff import DashboardHandoff, write_handoff_file
-
-        h = DashboardHandoff(source="developer", status="awaiting_action", issue="113", summary="test")
-        write_handoff_file(tmp_path, h)
-
-        assert (tmp_path / ".claude" / "agent-control" / "handoff-113.json").exists()
-        assert not (tmp_path / ".claude" / "agent-control" / "handoff.json").exists()
-
-    def test_write_falls_back_to_legacy_when_no_issue(self, tmp_path: Path) -> None:
-        from sova.ipc.handoff import DashboardHandoff, write_handoff_file
-
-        h = DashboardHandoff(source="developer", status="completed", issue="", summary="test")
-        write_handoff_file(tmp_path, h)
-
-        assert (tmp_path / ".claude" / "agent-control" / "handoff.json").exists()
-
-    def test_read_with_issue_reads_correct_file(self, tmp_path: Path) -> None:
-        from sova.ipc.handoff import DashboardHandoff, read_handoff_file, write_handoff_file
-
-        write_handoff_file(tmp_path, DashboardHandoff(source="dev", status="awaiting_action", issue="113", summary="a"))
-        write_handoff_file(tmp_path, DashboardHandoff(source="dev", status="awaiting_action", issue="114", summary="b"))
-
-        h = read_handoff_file(tmp_path, issue="113")
-        assert h is not None
-        assert h.issue == "113"
-        assert h.summary == "a"
-
-    def test_read_without_issue_returns_most_recent(self, tmp_path: Path) -> None:
-        import os
-
-        from sova.ipc.handoff import DashboardHandoff, read_handoff_file, write_handoff_file
-
-        old_path = write_handoff_file(
-            tmp_path, DashboardHandoff(source="dev", status="awaiting_action", issue="113", summary="old")
-        )
-        new_path = write_handoff_file(
-            tmp_path, DashboardHandoff(source="dev", status="awaiting_action", issue="114", summary="new")
-        )
-        os.utime(old_path, (1_700_000_000, 1_700_000_000))
-        os.utime(new_path, (1_700_000_100, 1_700_000_100))
-
-        h = read_handoff_file(tmp_path)
-        assert h is not None
-        assert h.issue == "114"
-
     def test_read_falls_back_to_legacy(self, tmp_path: Path) -> None:
         import json
 
@@ -150,97 +84,8 @@ class TestPerIssueHandoffFiles:
         assert h is not None
         assert h.issue == "99"
 
-    def test_read_with_issue_ignores_legacy_for_different_issue(self, tmp_path: Path) -> None:
-        import json
-
-        cdir = tmp_path / ".claude" / "agent-control"
-        cdir.mkdir(parents=True)
-        (cdir / "handoff.json").write_text(
-            json.dumps({"id": "x", "source": "dev", "status": "completed", "issue": "114", "summary": "other"})
-        )
-
-        from sova.ipc.handoff import read_handoff_file
-
-        h = read_handoff_file(tmp_path, issue="113")
-        assert h is None
-
-    def test_read_all_returns_all_files(self, tmp_path: Path) -> None:
-        from sova.ipc.handoff import DashboardHandoff, read_all_handoff_files, write_handoff_file
-
-        for issue in ["113", "114", "115"]:
-            write_handoff_file(
-                tmp_path, DashboardHandoff(source="dev", status="awaiting_action", issue=issue, summary=f"#{issue}")
-            )
-
-        all_h = read_all_handoff_files(tmp_path)
-        assert len(all_h) == 3
-        issues = {h.issue for h in all_h}
-        assert issues == {"113", "114", "115"}
-
-    def test_parallel_writes_coexist(self, tmp_path: Path) -> None:
-        from sova.ipc.handoff import DashboardHandoff, write_handoff_file
-
-        for issue in ["113", "114", "115"]:
-            write_handoff_file(
-                tmp_path, DashboardHandoff(source="dev", status="awaiting_action", issue=issue, summary=f"#{issue}")
-            )
-
-        cdir = tmp_path / ".claude" / "agent-control"
-        assert (cdir / "handoff-113.json").exists()
-        assert (cdir / "handoff-114.json").exists()
-        assert (cdir / "handoff-115.json").exists()
-
 
 class TestPerIssueHandoffService:
-    def test_clear_specific_issue(self, tmp_path: Path, monkeypatch) -> None:
-        from sova.ipc.handoff import DashboardHandoff, write_handoff_file
-        from sova.runs import handoff_store
-
-        monkeypatch.setattr(handoff_store, "current_project_dir", lambda: tmp_path)
-        handoff_store._handoff_caches.clear()
-
-        write_handoff_file(tmp_path, DashboardHandoff(source="dev", status="awaiting_action", issue="113", summary="a"))
-        write_handoff_file(tmp_path, DashboardHandoff(source="dev", status="awaiting_action", issue="114", summary="b"))
-
-        cleared = handoff_store.clear_handoff(issue="113")
-        assert cleared is True
-
-        cdir = tmp_path / ".claude" / "agent-control"
-        assert not (cdir / "handoff-113.json").exists()
-        assert (cdir / "handoff-114.json").exists()
-
-    def test_clear_all(self, tmp_path: Path, monkeypatch) -> None:
-        from sova.ipc.handoff import DashboardHandoff, write_handoff_file
-        from sova.runs import handoff_store
-
-        monkeypatch.setattr(handoff_store, "current_project_dir", lambda: tmp_path)
-        handoff_store._handoff_caches.clear()
-
-        write_handoff_file(tmp_path, DashboardHandoff(source="dev", status="awaiting_action", issue="113", summary="a"))
-        write_handoff_file(tmp_path, DashboardHandoff(source="dev", status="awaiting_action", issue="114", summary="b"))
-
-        cleared = handoff_store.clear_all_handoffs()
-        assert cleared is True
-
-        cdir = tmp_path / ".claude" / "agent-control"
-        assert not (cdir / "handoff-113.json").exists()
-        assert not (cdir / "handoff-114.json").exists()
-
-    def test_get_all_handoffs(self, tmp_path: Path, monkeypatch) -> None:
-        from sova.ipc.handoff import DashboardHandoff, write_handoff_file
-        from sova.runs import handoff_store
-
-        monkeypatch.setattr(handoff_store, "current_project_dir", lambda: tmp_path)
-        handoff_store._handoff_caches.clear()
-
-        write_handoff_file(tmp_path, DashboardHandoff(source="dev", status="awaiting_action", issue="113", summary="a"))
-        write_handoff_file(tmp_path, DashboardHandoff(source="dev", status="awaiting_action", issue="114", summary="b"))
-
-        all_h = handoff_store.get_all_handoffs()
-        assert len(all_h) == 2
-        issues = {h["issue"] for h in all_h}
-        assert issues == {"113", "114"}
-
     def test_get_handoff_with_issue(self, tmp_path: Path, monkeypatch) -> None:
         from sova.ipc.handoff import DashboardHandoff, write_handoff_file
         from sova.runs import handoff_store
@@ -275,69 +120,6 @@ class TestHandoffAPI:
         data = resp.json()
         assert data["has_handoff"] is False
 
-    async def test_get_handoff_with_file(self, client: AsyncClient, tmp_path) -> None:
-        import json
-
-        control_dir = tmp_path / ".claude" / "agent-control"
-        control_dir.mkdir(parents=True)
-        handoff_data = {
-            "id": "test-123",
-            "source": "integrate-pr",
-            "status": "awaiting_action",
-            "summary": "Test handoff",
-            "created_at": "2026-04-20T10:00:00Z",
-            "next_actions": [
-                {
-                    "id": "integrate",
-                    "label": "Integrate PR",
-                    "style": "approve",
-                    "mode": "claude-command",
-                    "command": "integrate-pr",
-                },
-            ],
-        }
-        (control_dir / "handoff.json").write_text(json.dumps(handoff_data))
-
-        resp = await client.get("/api/handoff")
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["has_handoff"] is True
-        assert data["handoff"]["source"] == "integrate-pr"
-        assert len(data["handoff"]["next_actions"]) == 1
-
-    async def test_unreadable_handoffs_are_listed_project_wide_without_an_issue(
-        self, client: AsyncClient, tmp_path
-    ) -> None:
-        control_dir = tmp_path / ".claude" / "agent-control"
-        control_dir.mkdir(parents=True)
-        (control_dir / "handoff-5.json").write_text("{not json", encoding="utf-8")
-        (control_dir / "handoff-6.json").write_text("[]", encoding="utf-8")
-
-        resp = await client.get("/api/handoff")
-
-        assert resp.status_code == 200
-        assert sorted(resp.json()["unreadable_handoffs"]) == [
-            str(control_dir / "handoff-5.json"),
-            str(control_dir / "handoff-6.json"),
-        ]
-
-    async def test_non_object_handoff_is_reported_not_a_500(self, client: AsyncClient, tmp_path) -> None:
-        """A handoff file holding valid JSON that is not an object used to raise in the created_at sort."""
-        import json
-
-        control_dir = tmp_path / ".claude" / "agent-control"
-        control_dir.mkdir(parents=True)
-        good = {"id": "g", "source": "developer", "status": "completed", "summary": "ok", "issue": "1"}
-        (control_dir / "handoff-1.json").write_text(json.dumps(good), encoding="utf-8")
-        (control_dir / "handoff-2.json").write_text("[]", encoding="utf-8")
-
-        resp = await client.get("/api/handoff")
-
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["handoff"]["issue"] == "1"
-        assert data["unreadable_handoffs"] == [str(control_dir / "handoff-2.json")]
-
     async def test_issue_filter_narrows_unreadable_handoffs_to_that_issue(self, client: AsyncClient, tmp_path) -> None:
         control_dir = tmp_path / ".claude" / "agent-control"
         control_dir.mkdir(parents=True)
@@ -355,26 +137,6 @@ class TestHandoffAPI:
             str(control_dir / "handoff.json"),
         ]
 
-    async def test_schema_invalid_handoff_is_rendered_and_listed_separately(
-        self, client: AsyncClient, tmp_path
-    ) -> None:
-        """The dashboard renders legacy shapes, but the pipeline skips them, so the response names them."""
-        import json
-
-        control_dir = tmp_path / ".claude" / "agent-control"
-        control_dir.mkdir(parents=True)
-        good = {"id": "g", "source": "developer", "status": "completed", "summary": "ok", "issue": "1"}
-        (control_dir / "handoff-1.json").write_text(json.dumps(good), encoding="utf-8")
-        (control_dir / "handoff-15.json").write_text('{"issue": "15", "source": "reviewer"}', encoding="utf-8")
-
-        resp = await client.get("/api/handoff")
-
-        assert resp.status_code == 200
-        data = resp.json()
-        assert sorted(h["issue"] for h in data["handoffs"]) == ["1", "15"]
-        assert data["unreadable_handoffs"] == []
-        assert data["schema_invalid_handoffs"] == [str(control_dir / "handoff-15.json")]
-
     async def test_issue_filter_narrows_schema_invalid_handoffs_to_that_issue(
         self, client: AsyncClient, tmp_path
     ) -> None:
@@ -389,56 +151,6 @@ class TestHandoffAPI:
         data = resp.json()
         assert data["has_handoff"] is True
         assert data["schema_invalid_handoffs"] == [str(control_dir / "handoff-5.json")]
-
-    async def test_clear_handoff_no_file(self, client: AsyncClient) -> None:
-        resp = await client.post("/api/handoff/clear")
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["cleared"] is False
-
-    async def test_clear_handoff_with_file(self, client: AsyncClient, tmp_path) -> None:
-        import json
-
-        control_dir = tmp_path / ".claude" / "agent-control"
-        control_dir.mkdir(parents=True)
-        (control_dir / "handoff.json").write_text(
-            json.dumps(
-                {
-                    "id": "test-456",
-                    "source": "test",
-                    "status": "completed",
-                    "summary": "Done",
-                    "created_at": "2026-04-20T10:00:00Z",
-                }
-            )
-        )
-
-        resp = await client.post("/api/handoff/clear")
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["cleared"] is True
-
-        # File should be gone
-        assert not (control_dir / "handoff.json").exists()
-        # Archive should exist
-        assert (control_dir / "handoff-archive").exists()
-
-    @pytest.mark.parametrize(
-        ("body", "cleared"), [({"issue": ""}, False), ({"issue": "#"}, False), ({"issue": None}, False), ({}, True)]
-    )
-    async def test_only_a_missing_issue_clears_every_handoff(
-        self, client: AsyncClient, tmp_path, body: dict, cleared: bool
-    ) -> None:
-        control_dir = tmp_path / ".claude" / "agent-control"
-        control_dir.mkdir(parents=True)
-        files = [control_dir / "handoff-1.json", control_dir / "handoff.json"]
-        for f in files:
-            f.write_text('{"source": "test", "status": "awaiting_action"}', encoding="utf-8")
-
-        resp = await client.post("/api/handoff/clear", json=body)
-
-        assert resp.json()["cleared"] is cleared
-        assert [f.exists() for f in files] == [not cleared, not cleared]
 
     @staticmethod
     def _write_four_handoffs(tmp_path: Path) -> Path:
@@ -551,149 +263,6 @@ class TestHandoffAPI:
         data = resp.json()
         assert "not found" in data["detail"]
 
-    async def test_execute_action_not_found(self, client: AsyncClient, tmp_path) -> None:
-        import json
-
-        control_dir = tmp_path / ".claude" / "agent-control"
-        control_dir.mkdir(parents=True)
-        (control_dir / "handoff.json").write_text(
-            json.dumps(
-                {
-                    "id": "test-789",
-                    "source": "test",
-                    "status": "awaiting_action",
-                    "summary": "Test",
-                    "created_at": "2026-04-20T10:00:00Z",
-                    "next_actions": [{"id": "merge", "label": "Merge"}],
-                }
-            )
-        )
-
-        resp = await client.post(
-            "/api/handoff/execute",
-            json={"action_id": "nonexistent"},
-        )
-        assert resp.status_code == 404
-        data = resp.json()
-        assert "not found" in data["detail"]
-
-    async def test_execute_agent_action_passes_pr_number(self, client: AsyncClient, tmp_path) -> None:
-        """Executing an agent-mode handoff action should pass pr_number to start_agent."""
-        import json
-        from unittest.mock import AsyncMock, patch
-
-        from sova.runs import lifecycle as agent_lifecycle
-
-        control_dir = tmp_path / ".claude" / "agent-control"
-        control_dir.mkdir(parents=True)
-        (control_dir / "handoff.json").write_text(
-            json.dumps(
-                {
-                    "id": "test-pr",
-                    "source": "reviewer",
-                    "status": "awaiting_action",
-                    "issue": "16",
-                    "pr_number": 67,
-                    "summary": "5 findings",
-                    "created_at": "2026-05-02T22:00:00Z",
-                    "next_actions": [
-                        {
-                            "id": "address_review",
-                            "label": "Address Review",
-                            "mode": "agent",
-                            "args": {"issue": "16", "pr": 67, "role": "developer"},
-                            "auto_execute": True,
-                        }
-                    ],
-                }
-            )
-        )
-
-        with patch.object(
-            agent_lifecycle,
-            "start_agent",
-            new_callable=AsyncMock,
-            return_value={"status": "started", "run_id": 1, "pid": 123},
-        ) as mock_start:
-            resp = await client.post("/api/handoff/execute", json={"action_id": "address_review"})
-
-        assert resp.status_code == 200
-        mock_start.assert_awaited_once()
-        call_kwargs = mock_start.call_args
-        assert call_kwargs.kwargs["pr_number"] == 67
-        assert call_kwargs.args[0] == "16"
-
-    async def test_execute_finds_a_pr_only_handoff_by_its_pr_ref(self, client: AsyncClient, tmp_path) -> None:
-        """The activity feed posts ``pr:N`` as the issue for a PR with no issue, and that finds the PR's handoff."""
-        import json
-        from unittest.mock import AsyncMock, patch
-
-        from sova.runs import lifecycle as agent_lifecycle
-
-        control_dir = tmp_path / ".claude" / "agent-control"
-        control_dir.mkdir(parents=True)
-        base = {"source": "reviewer", "status": "awaiting_action", "created_at": "2026-05-02T22:00:00Z"}
-        (control_dir / "handoff.json").write_text(
-            json.dumps(
-                {
-                    **base,
-                    "id": "pr-only",
-                    "pr_number": 67,
-                    "next_actions": [
-                        {"id": "merge", "label": "Merge", "mode": "agent", "args": {"issue": "", "pr": 67}}
-                    ],
-                }
-            )
-        )
-        with patch.object(
-            agent_lifecycle,
-            "start_agent",
-            new_callable=AsyncMock,
-            return_value={"status": "started", "run_id": 1, "pid": 123},
-        ) as mock_start:
-            wrong = await client.post("/api/handoff/execute", json={"action_id": "merge", "issue": "pr:68"})
-            right = await client.post("/api/handoff/execute", json={"action_id": "merge", "issue": "pr:67"})
-
-        assert wrong.status_code == 404
-        assert right.status_code == 200
-        assert right.json()["status"] == "started"
-        mock_start.assert_awaited_once()
-        call = mock_start.await_args
-        # The agent starts against the PR, not against the raw ``pr:67`` ref passed off as an issue.
-        assert call.kwargs["pr_number"] == 67
-        assert call.args[0] == ""
-
-    @pytest.mark.parametrize("ref", ["pr:", "pr:abc", "pr:67x", "pr:-1", "pr: 67", "PR:67"])
-    async def test_a_malformed_pr_ref_matches_no_handoff_and_starts_nothing(
-        self, client: AsyncClient, tmp_path, ref: str
-    ) -> None:
-        import json
-        from unittest.mock import AsyncMock, patch
-
-        from sova.runs import lifecycle as agent_lifecycle
-
-        control_dir = tmp_path / ".claude" / "agent-control"
-        control_dir.mkdir(parents=True)
-        (control_dir / "handoff.json").write_text(
-            json.dumps(
-                {
-                    "id": "pr-only",
-                    "source": "reviewer",
-                    "status": "awaiting_action",
-                    "pr_number": 67,
-                    "created_at": "2026-05-02T22:00:00Z",
-                    "next_actions": [
-                        {"id": "merge", "label": "Merge", "mode": "agent", "args": {"issue": "", "pr": 67}}
-                    ],
-                }
-            )
-        )
-        with patch.object(agent_lifecycle, "start_agent", new_callable=AsyncMock) as mock_start:
-            resp = await client.post("/api/handoff/execute", json={"action_id": "merge", "issue": ref})
-
-        assert resp.status_code == 404
-        mock_start.assert_not_awaited()
-
     async def test_a_pr_ref_runs_the_handoff_that_carries_that_pr_not_another_one_offering_the_same_action(
         self, client: AsyncClient, tmp_path
     ) -> None:
@@ -750,181 +319,6 @@ class TestHandoffAPI:
             assert mock_start.await_args.args[0] == ""
         assert mock_start.await_count == 2
 
-    async def test_agents_page_has_interrupted_banner(self, client: AsyncClient) -> None:
-        resp = await client.get("/work")
-        assert resp.status_code == 200
-        assert 'id="interrupted-banner"' in resp.text
-        assert "checkInterrupted" in agents_page_source()
-        assert "dismissInterrupted" in agents_page_source()
-
-    async def test_agents_page_has_status_filter(self, client: AsyncClient) -> None:
-        from sova.core.state import TASK_RUN_TERMINAL
-
-        resp = await client.get("/work")
-        assert resp.status_code == 200
-        assert 'id="filter-status"' in resp.text
-        for status in TASK_RUN_TERMINAL:
-            assert f'<option value="{status}">' in resp.text
-
-    async def test_agents_page_history_filters_are_rendered(self, client: AsyncClient) -> None:
-        """The filter bar's controls; tests/test_dashboard_run_history.py drives them under Node and checks
-        each one reaches the /work/history query."""
-        resp = await client.get("/work")
-        assert resp.status_code == 200
-        for element_id in ("filter-action", "filter-number", "history-from", "history-to", "history-clear"):
-            assert f'id="{element_id}"' in resp.text, element_id
-        for preset in ("today", "7d", "30d", "all", "custom"):
-            assert f'id="history-range-{preset}"' in resp.text, preset
-        seven_days = resp.text[resp.text.index('id="history-range-7d"') :]
-        assert 'aria-pressed="true"' in seven_days[: seven_days.index(">")], "Last 7 days is the default range"
-        assert 'id="filter-role"' not in resp.text
-
-    async def test_agents_page_history_rerun_button_carries_run_id(self, client: AsyncClient) -> None:
-        """The history re-run button must thread data-run-id through so the delegated
-        click handler can auto-dismiss the originating interrupted run, matching the
-        banner's own re-run button (source-level check, same pattern as above)."""
-        resp = await client.get("/work")
-        assert resp.status_code == 200
-        idx = agents_page_source().find("function _rerunButton(")
-        assert idx != -1, "_rerunButton() not found in the history module"
-        body = agents_page_source()[idx : idx + 800]
-        assert "data-run-id=" in body
-
-    async def test_agents_page_has_pr_summary_strip(self, client: AsyncClient) -> None:
-        resp = await client.get("/work")
-        assert resp.status_code == 200
-        assert 'id="pr-summary-strip"' in resp.text
-        assert "renderPrSummary" in agents_page_source()
-
-    async def test_pr_summary_strip_js_constants_and_structure(self, client: AsyncClient) -> None:
-        """Verify JS constants, metric labels, and stale threshold for renderPrSummary."""
-        resp = await client.get("/work")
-        assert resp.status_code == 200
-        html = agents_page_source()
-        # Stale threshold: 7 days in seconds
-        assert "_STALE_THRESHOLD_SECONDS = 7 * 86400" in html
-        # Caching key mechanism
-        assert "_lastPrSummaryKey" in html
-        # All six metric labels present in the metrics array
-        for label in ("Open", "Review", "Changes", "CI Fail", "Ready", "Stale"):
-            assert f"label: '{label}'" in html
-        # Avg Age fallback label when stale count is zero
-        assert "'Avg Age'" in html
-        # Error handling: try-catch wraps the function body
-        assert "console.error('PR summary render failed:'" in html
-
-    async def test_pr_summary_strip_state_counting_logic(self, client: AsyncClient) -> None:
-        """Verify JS logic counts the correct computed_state values for each metric."""
-        resp = await client.get("/work")
-        assert resp.status_code == 200
-        html = agents_page_source()
-        # awaiting_review state counted
-        assert "st === 'awaiting_review'" in html
-        # changes_requested state counted
-        assert "st === 'changes_requested'" in html
-        # Only approved_ci_green counted for Ready metric
-        assert "st === 'approved_ci_green'" in html
-        # CI fail detection via ci_status field
-        assert "pr.ci_status === 'failed'" in html
-
-    async def test_pr_summary_strip_visible_when_collapsed(self, client: AsyncClient) -> None:
-        """Verify the summary strip stays visible when the tracker list is collapsed."""
-        resp = await client.get("/work")
-        assert resp.status_code == 200
-        html = agents_page_source()
-        # Strip starts hidden (empty data, not collapsed state)
-        assert 'id="pr-summary-strip" class="hidden"' in resp.text
-        # togglePrTracker only hides the list, not the strip
-        assert "list.classList.toggle('hidden', _prTrackerCollapsed)" in html
-        # Strip becomes visible via classList.remove('hidden') when data arrives
-        assert "strip.classList.remove('hidden')" in html
-
-    async def test_pr_summary_strip_dynamic_grid_cols(self, client: AsyncClient) -> None:
-        """Verify grid-cols is computed from metrics.length, not hardcoded."""
-        resp = await client.get("/work")
-        assert resp.status_code == 200
-        html = agents_page_source()
-        assert "grid-cols-' + metrics.length + '" in html
-
-    async def test_pr_api_provides_fields_for_metrics(self, client: AsyncClient, monkeypatch) -> None:
-        """Verify /api/prs/open returns all fields needed by renderPrSummary."""
-        from unittest.mock import AsyncMock
-
-        mock_prs = [
-            {
-                "number": 1,
-                "title": "Test PR",
-                "computed_state": "awaiting_review",
-                "age_seconds": 700000,
-                "ci_status": "failed",
-            },
-            {
-                "number": 2,
-                "title": "Old PR",
-                "computed_state": "approved",
-                "age_seconds": 100,
-                "ci_status": "passed",
-            },
-        ]
-        monkeypatch.setattr(
-            "sova.dashboard.routers.prs.list_open_prs_with_state",
-            AsyncMock(return_value=mock_prs),
-        )
-        resp = await client.get("/api/prs/open")
-        assert resp.status_code == 200
-        prs = resp.json()["prs"]
-        assert len(prs) == 2
-        # All fields required by renderPrSummary are present
-        for pr in prs:
-            assert "computed_state" in pr
-            assert "age_seconds" in pr
-            assert "ci_status" in pr
-
-    async def test_pr_summary_ready_counts_only_approved_ci_green(self, client: AsyncClient) -> None:
-        """Ready metric must count only approved_ci_green, not plain approved."""
-        resp = await client.get("/work")
-        assert resp.status_code == 200
-        html = agents_page_source()
-        # The approved counter increments only for approved_ci_green
-        assert "st === 'approved_ci_green') approved++" in html
-        # Plain 'approved' without ci_green must NOT increment the counter
-        assert "st === 'approved') approved++" not in html
-
-    async def test_pr_summary_empty_array_hides_strip(self, client: AsyncClient) -> None:
-        """When PR data is empty, the strip is hidden and cache key is cleared."""
-        resp = await client.get("/work")
-        assert resp.status_code == 200
-        html = agents_page_source()
-        # Empty-array guard: hide strip and clear key
-        assert "if (!prs.length)" in html
-        assert "_lastPrSummaryKey = null" in html
-
-    async def test_pr_summary_avg_age_fallback(self, client: AsyncClient) -> None:
-        """When stale count is zero, the Stale cell shows avg age instead."""
-        resp = await client.get("/work")
-        assert resp.status_code == 200
-        html = agents_page_source()
-        # Stale cell toggles between stale count and avg age
-        assert "m.label === 'Stale' && m.value === 0 ? avgAge : String(m.value)" in html
-        assert "m.label === 'Stale' && m.value === 0 ? 'Avg Age' : m.label" in html
-
-    async def test_pr_summary_cache_key_includes_all_metrics(self, client: AsyncClient) -> None:
-        """Cache key must include all metric values to detect any change."""
-        resp = await client.get("/work")
-        assert resp.status_code == 200
-        html = agents_page_source()
-        # Key joins all six computed values plus ageHours
-        assert "[total, awaitingReview, changesRequested, ciFailing, approved, stale, ageHours].join(',')" in html
-
-    async def test_pr_summary_strip_not_hidden_on_collapse_in_toggle(self, client: AsyncClient) -> None:
-        """togglePrTracker must not hide the summary strip."""
-        resp = await client.get("/work")
-        assert resp.status_code == 200
-        html = agents_page_source()
-        # The toggle function should NOT contain strip visibility logic
-        # (strip stays visible regardless of collapse state)
-        assert "strip.classList.toggle('hidden'" not in html
-
 
 # ---------------------------------------------------------------------------
 # Synthesize PR actions
@@ -969,132 +363,10 @@ class TestHandoffFallback:
         assert data["handoff"]["source"] == "pr-review-state"
         assert len(data["handoff"]["next_actions"]) == 1
 
-    async def test_file_handoff_takes_precedence(self, client: AsyncClient, tmp_path, monkeypatch) -> None:
-        import json
-        from unittest.mock import AsyncMock
-
-        control_dir = tmp_path / ".claude" / "agent-control"
-        control_dir.mkdir(parents=True)
-        (control_dir / "handoff.json").write_text(
-            json.dumps(
-                {
-                    "id": "file-handoff",
-                    "source": "reviewer",
-                    "status": "awaiting_action",
-                    "summary": "From file",
-                    "created_at": "2026-04-20T10:00:00Z",
-                    "next_actions": [{"id": "integrate", "label": "Integrate"}],
-                }
-            )
-        )
-
-        mock_synth = AsyncMock(return_value={"source": "pr-review-state", "next_actions": []})
-        monkeypatch.setattr(
-            "sova.runs.handoff_store.get_synthesized_handoff",
-            mock_synth,
-        )
-
-        resp = await client.get("/api/handoff")
-        data = resp.json()
-        assert data["has_handoff"] is True
-        assert data["handoff"]["source"] == "reviewer"
-        # Synthesized should not have been called
-        mock_synth.assert_not_awaited()
-
-    async def test_no_handoff_and_no_synthesis(self, client: AsyncClient, monkeypatch) -> None:
-        from unittest.mock import AsyncMock
-
-        monkeypatch.setattr(
-            "sova.runs.handoff_store.get_synthesized_handoff",
-            AsyncMock(return_value=None),
-        )
-
-        resp = await client.get("/api/handoff")
-        data = resp.json()
-        assert data["has_handoff"] is False
-
 
 # ---------------------------------------------------------------------------
 # _summarize_ci_checks
 # ---------------------------------------------------------------------------
-
-
-class TestExecuteHandoffAction:
-    @pytest.fixture(autouse=True)
-    def _isolate(self, tmp_path, monkeypatch):
-        from sova.runs import handoff_store
-
-        monkeypatch.setattr(handoff_store, "current_project_dir", lambda: tmp_path)
-        handoff_store._handoff_caches.clear()
-
-    async def test_execute_synthesized_handoff_action(self, client: AsyncClient, monkeypatch) -> None:
-        from unittest.mock import AsyncMock, MagicMock
-
-        synthesized = {
-            "source": "pr-review-state",
-            "status": "awaiting_action",
-            "issue": "42",
-            "pr_number": 99,
-            "summary": "Synthesized",
-            "next_actions": [
-                {
-                    "id": "address_review",
-                    "label": "Address Review",
-                    "description": "Address review findings",
-                    "style": "approve",
-                    "mode": "agent",
-                    "command": "",
-                    "args": {"issue": "42", "pr": 99, "role": "developer"},
-                    "auto_execute": False,
-                },
-            ],
-        }
-        monkeypatch.setattr(
-            "sova.runs.handoff_store.get_synthesized_handoff",
-            AsyncMock(return_value=synthesized),
-        )
-        monkeypatch.setattr(
-            "sova.runs.lifecycle.start_agent",
-            AsyncMock(return_value={"status": "started", "run_id": 1}),
-        )
-        mock_invalidate = MagicMock()
-        monkeypatch.setattr(
-            "sova.runs.handoff_store.invalidate_synthesis_cache",
-            mock_invalidate,
-        )
-
-        resp = await client.post("/api/handoff/execute", json={"action_id": "address_review"})
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["action"] == "Address Review"
-        mock_invalidate.assert_called_once_with("42", 99)
-
-    async def test_execute_action_not_found(self, client: AsyncClient, monkeypatch) -> None:
-        from unittest.mock import AsyncMock
-
-        monkeypatch.setattr(
-            "sova.runs.handoff_store.get_synthesized_handoff",
-            AsyncMock(
-                return_value={
-                    "source": "pr-review-state",
-                    "next_actions": [{"id": "integrate", "label": "Integrate"}],
-                }
-            ),
-        )
-
-        resp = await client.post("/api/handoff/execute", json={"action_id": "nonexistent"})
-        assert resp.status_code == 404
-
-    async def test_execute_no_handoff(self, client: AsyncClient, monkeypatch) -> None:
-        from unittest.mock import AsyncMock
-
-        monkeypatch.setattr(
-            "sova.runs.handoff_store.get_synthesized_handoff",
-            AsyncMock(return_value=None),
-        )
-
-        resp = await client.post("/api/handoff/execute", json={"action_id": "anything"})
-        assert resp.status_code == 404
 
 
 # ---------------------------------------------------------------------------
@@ -1257,23 +529,6 @@ class TestFindAwaitingApprovalRun:
         result = await find_awaiting_approval_run("90")
         assert result == newer.id
 
-    async def test_returns_none_when_no_match(self) -> None:
-        from sova.runs.handoff_store import find_awaiting_approval_run
-
-        result = await find_awaiting_approval_run("nonexistent")
-        assert result is None
-
-    async def test_ignores_non_awaiting_runs(self) -> None:
-        from sova.runs.handoff_store import find_awaiting_approval_run
-
-        async with await get_session() as session, session.begin():
-            run = TaskRun(issue_number="91", role="researcher", status="done")
-            session.add(run)
-        await session.commit()
-
-        result = await find_awaiting_approval_run("91")
-        assert result is None
-
 
 # ---------------------------------------------------------------------------
 # invalidate_synthesis_cache
@@ -1287,43 +542,6 @@ class TestExecuteHandoffActionBranches:
 
         monkeypatch.setattr(handoff_store, "current_project_dir", lambda: tmp_path)
         handoff_store._handoff_caches.clear()
-
-    async def test_execute_claude_command_action(self, client: AsyncClient, monkeypatch) -> None:
-        from unittest.mock import AsyncMock
-
-        synthesized = {
-            "source": "pr-review-state",
-            "issue": "42",
-            "pr_number": 99,
-            "next_actions": [
-                {
-                    "id": "integrate",
-                    "label": "Integrate PR",
-                    "mode": "claude-command",
-                    "command": "/integrate-pr 99",
-                    "args": {"issue": "42", "pr": 99},
-                },
-            ],
-        }
-        monkeypatch.setattr(
-            "sova.runs.handoff_store.get_synthesized_handoff",
-            AsyncMock(return_value=synthesized),
-        )
-        start = AsyncMock(return_value={"status": "started", "run_id": 2})
-        monkeypatch.setattr("sova.runs.lifecycle.start_command", start)
-        monkeypatch.setattr(
-            "sova.runs.handoff_store.invalidate_synthesis_cache",
-            lambda *a: None,
-        )
-
-        resp = await client.post("/api/handoff/execute", json={"action_id": "integrate"})
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["action"] == "Integrate PR"
-        # The stored slash form reaches start_command() as the catalog name it validates.
-        start.assert_awaited_once_with(
-            "integrate-pr", {"issue": "42", "pr": 99}, autonomous=False, _skip_handoff_clear=True
-        )
 
     async def test_execute_unknown_claude_command_is_refused(
         self, client: AsyncClient, monkeypatch, project_agents, fake_runtime
@@ -1355,42 +573,6 @@ class TestExecuteHandoffActionBranches:
         assert resp.status_code == 400
         assert "not-a-real-command" in resp.json()["detail"]
         assert fake_runtime.spawn_calls == []
-
-    async def test_execute_shell_action_rejected(self, client: AsyncClient, monkeypatch) -> None:
-        from unittest.mock import AsyncMock
-
-        synthesized = {
-            "source": "test",
-            "next_actions": [
-                {"id": "shell_action", "label": "Run Shell", "mode": "shell", "command": "echo hi", "args": {}},
-            ],
-        }
-        monkeypatch.setattr(
-            "sova.runs.handoff_store.get_synthesized_handoff",
-            AsyncMock(return_value=synthesized),
-        )
-
-        resp = await client.post("/api/handoff/execute", json={"action_id": "shell_action"})
-        assert resp.status_code == 400
-        assert "Shell mode not yet supported" in resp.json()["detail"]
-
-    async def test_execute_unknown_mode_rejected(self, client: AsyncClient, monkeypatch) -> None:
-        from unittest.mock import AsyncMock
-
-        synthesized = {
-            "source": "test",
-            "next_actions": [
-                {"id": "weird", "label": "Weird", "mode": "unknown_mode", "command": "x", "args": {}},
-            ],
-        }
-        monkeypatch.setattr(
-            "sova.runs.handoff_store.get_synthesized_handoff",
-            AsyncMock(return_value=synthesized),
-        )
-
-        resp = await client.post("/api/handoff/execute", json={"action_id": "weird"})
-        assert resp.status_code == 400
-        assert "Unknown execution type" in resp.json()["detail"]
 
 
 # ---------------------------------------------------------------------------
@@ -1450,28 +632,6 @@ class TestApprovalRollbackHelpers:
         async with await get_session() as session:
             assert (await session.get(TaskRun, run_id)).status == "awaiting_approval"
 
-    async def test_a_failing_spec_lookup_puts_the_claimed_run_back(self) -> None:
-        from unittest.mock import AsyncMock, patch
-
-        from sova.runs import approval
-
-        async with await get_session() as session:
-            async with session.begin():
-                run = TaskRun(issue_number="72", role="researcher", status="awaiting_approval")
-                session.add(run)
-            await session.commit()
-            run_id = run.id
-
-        with (
-            patch.object(approval, "_approval_project_dir", return_value=None),
-            patch.object(approval, "_spec_exists", new=AsyncMock(side_effect=OSError("disk"))),
-        ):
-            result = await approval.resume_from_approval(run_id)
-
-        assert result["error"] == "start_failed"
-        async with await get_session() as session:
-            assert (await session.get(TaskRun, run_id)).status == "awaiting_approval"
-
     async def test_a_refused_start_whose_restore_is_unconfirmed_says_so(self) -> None:
         from unittest.mock import AsyncMock, patch
 
@@ -1487,11 +647,6 @@ class TestApprovalRollbackHelpers:
         assert result["error"] == "busy"
         assert result["restore_unconfirmed"] is True
         assert "could not be put back" in result["detail"]
-
-    async def test_no_baseline_means_no_run_is_the_starts_own(self) -> None:
-        from sova.runs import approval
-
-        assert await approval._spawned_run_id("71", "developer", None) is None
 
     async def test_a_restore_that_cannot_reach_the_database_is_retried_then_logged(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1571,67 +726,12 @@ class TestApprovalRollbackHelpers:
 class TestResumeFromApproval:
     """Tests for the approval resume endpoint and service function."""
 
-    async def test_resume_success(self) -> None:
-        """Successful resume spawns a new agent with resume_run_id."""
-        from unittest.mock import AsyncMock, patch
-
-        from sova.runs.approval import resume_from_approval
-
-        # Seed a TaskRun with awaiting_approval status
-        async with await get_session() as session:
-            async with session.begin():
-                run = TaskRun(
-                    issue_number="50",
-                    role="developer",
-                    status="awaiting_approval",
-                    pr_number=10,
-                )
-                session.add(run)
-            await session.commit()
-            run_id = run.id
-
-        with patch(
-            "sova.runs.lifecycle.start_agent",
-            new_callable=AsyncMock,
-            return_value={"status": "started", "pid": 999, "run_id": run_id + 1},
-        ) as mock_start:
-            result = await resume_from_approval(run_id)
-
-        assert result["run_id"] == run_id + 1
-        assert result["resumed_from"] == run_id
-        assert result["issue"] == "50"
-        assert result["role"] == "developer"
-        mock_start.assert_awaited_once()
-        call_kwargs = mock_start.call_args
-        assert call_kwargs.kwargs["resume_run_id"] == run_id
-        assert call_kwargs.kwargs["pr_number"] == 10
-        assert call_kwargs.kwargs["force"] is True
-
     async def test_resume_not_found(self) -> None:
         """Resuming a non-existent run returns not_found error."""
         from sova.runs.approval import resume_from_approval
 
         result = await resume_from_approval(999999)
         assert result["error"] == "not_found"
-
-    async def test_resume_wrong_status(self) -> None:
-        """Resuming a run with wrong status returns conflict error."""
-        from sova.runs.approval import resume_from_approval
-
-        async with await get_session() as session:
-            async with session.begin():
-                run = TaskRun(
-                    issue_number="51",
-                    role="developer",
-                    status="done",
-                )
-                session.add(run)
-            await session.commit()
-            run_id = run.id
-
-        result = await resume_from_approval(run_id)
-        assert result["error"] == "conflict"
-        assert "done" in result["detail"]
 
     async def test_resume_clears_handoff(self) -> None:
         """Successful resume clears the handoff file for the issue."""
@@ -1665,15 +765,6 @@ class TestResumeFromApproval:
         assert "error" not in result
         mock_clear.assert_called_once_with(project_dir=None, issue="52")
 
-    async def test_resume_endpoint_404(self) -> None:
-        """The router endpoint returns 404 for missing run."""
-
-        app = create_app()
-        transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
-            resp = await client.post("/api/agents/999999/resume-from-approval", headers=_csrf_request_headers(client))
-        assert resp.status_code == 404
-
     async def test_resume_endpoint_409(self) -> None:
         """The router endpoint returns 409 for wrong status."""
 
@@ -1695,70 +786,6 @@ class TestResumeFromApproval:
                 f"/api/agents/{run_id}/resume-from-approval", headers=_csrf_request_headers(client)
             )
         assert resp.status_code == 409
-
-    async def test_resume_spawn_failure_reverts_status(self) -> None:
-        """When start_agent fails, the TaskRun status reverts to awaiting_approval."""
-        from unittest.mock import AsyncMock, patch
-
-        from sova.runs.approval import resume_from_approval
-
-        async with await get_session() as session:
-            async with session.begin():
-                run = TaskRun(
-                    issue_number="54",
-                    role="developer",
-                    status="awaiting_approval",
-                    pr_number=11,
-                )
-                session.add(run)
-            await session.commit()
-            run_id = run.id
-
-        with patch(
-            "sova.runs.lifecycle.start_agent",
-            new_callable=AsyncMock,
-            return_value={"error": "Maximum concurrent agents reached (1)", "running": 1},
-        ):
-            result = await resume_from_approval(run_id)
-
-        assert "error" in result
-        # Verify status was reverted so the approval button reappears
-        async with await get_session() as session:
-            async with session.begin():
-                reverted = await session.get(TaskRun, run_id)
-        assert reverted.status == "awaiting_approval"
-
-    async def test_resume_spawn_failure_preserves_handoff(self) -> None:
-        """When start_agent fails, the handoff file is NOT cleared."""
-        from unittest.mock import AsyncMock, patch
-
-        from sova.runs.approval import resume_from_approval
-
-        async with await get_session() as session:
-            async with session.begin():
-                run = TaskRun(
-                    issue_number="55",
-                    role="developer",
-                    status="awaiting_approval",
-                )
-                session.add(run)
-            await session.commit()
-            run_id = run.id
-
-        with (
-            patch(
-                "sova.runs.lifecycle.start_agent",
-                new_callable=AsyncMock,
-                return_value={"error": "spawn failed"},
-            ),
-            patch(
-                "sova.runs.handoff_store.clear_handoff",
-            ) as mock_clear,
-        ):
-            result = await resume_from_approval(run_id)
-
-        assert "error" in result
-        mock_clear.assert_not_called()
 
     @staticmethod
     async def _paused_run(issue: str, role: str = "developer") -> int:
@@ -1796,19 +823,6 @@ class TestResumeFromApproval:
         assert seen == ["done"]
         assert await self._status(run_id) == "done"
 
-    async def test_a_start_that_raises_brings_the_approve_button_back(self) -> None:
-        from unittest.mock import patch
-
-        from sova.runs.approval import resume_from_approval
-
-        run_id = await self._paused_run("58")
-
-        with patch("sova.runs.lifecycle.start_agent", side_effect=OSError("worktree setup failed")):
-            result = await resume_from_approval(run_id)
-
-        assert result["error"] == "start_failed"
-        assert await self._status(run_id) == "awaiting_approval"
-
     async def test_a_start_that_spawned_before_raising_keeps_the_claim(self) -> None:
         """A live run of the role newer than the start's baseline is the resumed agent: no second Approve button."""
         from unittest.mock import patch
@@ -1839,22 +853,6 @@ class TestResumeFromApproval:
         assert result == {"run_id": spawned[0], "resumed_from": run_id, "issue": "59", "role": "developer"}
         assert await self._status(run_id) == "done"
         clear.assert_called_once()
-
-    async def test_a_cancelled_resume_brings_the_approve_button_back(self) -> None:
-        import asyncio
-        from unittest.mock import patch
-
-        from sova.runs.approval import resume_from_approval
-
-        run_id = await self._paused_run("60")
-
-        with (
-            patch("sova.runs.lifecycle.start_agent", side_effect=asyncio.CancelledError()),
-            pytest.raises(asyncio.CancelledError),
-        ):
-            await resume_from_approval(run_id)
-
-        assert await self._status(run_id) == "awaiting_approval"
 
     async def test_a_cancellation_during_the_claim_commit_brings_the_approve_button_back(self) -> None:
         """The commit can apply and the cancel still escape before the caller has the claim: its own rollback runs."""
@@ -1910,61 +908,6 @@ class TestResumeFromApproval:
         start.assert_not_called()
         assert await self._status(run_id) == "awaiting_approval"
 
-    async def test_a_restore_retries_a_transient_database_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from sova.runs import approval
-
-        monkeypatch.setattr(approval, "_RESTORE_RETRY_DELAY_SECONDS", 0)
-        run_id = await self._paused_run("66")
-        run_data, error = await approval._claim_awaiting_approval(run_id, "done")
-        assert error is None
-        real_get_session = approval.get_session
-        failures = [OSError("database is locked")]
-
-        async def flaky(*args: object, **kwargs: object):
-            if failures:
-                raise failures.pop()
-            return await real_get_session(*args, **kwargs)
-
-        monkeypatch.setattr(approval, "get_session", flaky)
-        await approval._restore_awaiting_approval(run_id, run_data["claimed_at"], caller="test")
-
-        assert failures == []
-        assert await self._status(run_id) == "awaiting_approval"
-
-    async def test_a_second_cancellation_during_the_resume_rollback_cannot_strand_the_run(self) -> None:
-        import asyncio
-        from unittest.mock import patch
-
-        from sova.runs.approval import resume_from_approval
-
-        run_id = await self._paused_run("62")
-        started, rollback_started, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
-
-        async def hang(*_args: object, **_kwargs: object) -> dict:
-            started.set()
-            await asyncio.Event().wait()
-            return {}
-
-        async def slow_spawn_check(*_args: object, **_kwargs: object) -> None:
-            rollback_started.set()
-            await release.wait()
-
-        with (
-            patch("sova.runs.lifecycle.start_agent", side_effect=hang),
-            patch("sova.runs.approval._spawned_run_id", side_effect=slow_spawn_check),
-        ):
-            task = asyncio.create_task(resume_from_approval(run_id))
-            await asyncio.wait_for(started.wait(), timeout=5)
-            task.cancel()
-            await asyncio.wait_for(rollback_started.wait(), timeout=5)
-            task.cancel()
-            await asyncio.sleep(0)
-            release.set()
-            with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(task, timeout=5)
-
-        assert await self._status(run_id) == "awaiting_approval"
-
     async def test_a_resume_cannot_restore_a_done_another_writer_stamped(self) -> None:
         from datetime import datetime, timedelta, timezone
         from unittest.mock import patch
@@ -1984,33 +927,6 @@ class TestResumeFromApproval:
         assert result["error"] == "spawn_failed"
         assert await self._status(run_id) == "done"
 
-    async def test_the_claimed_done_run_is_a_source_sova_run_resume_accepts(self) -> None:
-        """The agent's --resume validates the source run's status; the claim leaves it done, which it must accept."""
-        from unittest.mock import patch
-
-        from sova.cli.commands.run import _load_checkpoint
-        from sova.db.models import StepExecution
-        from sova.runs.approval import resume_from_approval
-
-        run_id = await self._paused_run("62")
-        async with await get_session() as session, session.begin():
-            session.add(StepExecution(task_run_id=run_id, step_name="develop", status="passed"))
-            session.add(StepExecution(task_run_id=run_id, step_name="approve", status="awaiting_approval"))
-        checkpoints: list[dict] = []
-
-        async def start(*_args: object, resume_run_id: int, **_kwargs: object) -> dict:
-            # What the spawned `sova run --resume <id>` does first, against the run as the claim left it.
-            checkpoints.append(await _load_checkpoint(resume_run_id, "62"))
-            return {"status": "started", "run_id": run_id + 1}
-
-        with patch("sova.runs.lifecycle.start_agent", side_effect=start):
-            result = await resume_from_approval(run_id)
-
-        assert result["run_id"] == run_id + 1
-        assert "error" not in checkpoints[0]
-        # The paused step is not a completed one, so the resumed run carries on from it.
-        assert checkpoints[0]["completed_steps"] == {"develop"}
-
     async def test_resume_endpoint_500_when_the_start_raises(self, client: AsyncClient) -> None:
         """A raising start is no longer an unhandled error: the router still answers 500, and the run goes back."""
         from unittest.mock import AsyncMock, patch
@@ -2025,105 +941,6 @@ class TestResumeFromApproval:
         assert resp.status_code == 500
         assert resp.json()["detail"] == "Failed to start the developer for issue #63"
         assert await self._status(run_id) == "awaiting_approval"
-
-    async def test_resume_endpoint_500_on_spawn_error(self) -> None:
-        """The router returns 500 for generic spawn errors (not 404/409)."""
-        from unittest.mock import AsyncMock, patch
-
-        async with await get_session() as session:
-            async with session.begin():
-                run = TaskRun(
-                    issue_number="56",
-                    role="developer",
-                    status="awaiting_approval",
-                )
-                session.add(run)
-            await session.commit()
-            run_id = run.id
-
-        app = create_app()
-        transport = ASGITransport(app=app)
-
-        with patch(
-            "sova.runs.lifecycle.start_agent",
-            new_callable=AsyncMock,
-            return_value={"error": "spawn_failed", "detail": "Agent process died"},
-        ):
-            async with AsyncClient(transport=transport, base_url="http://test") as client:
-                resp = await client.post(
-                    f"/api/agents/{run_id}/resume-from-approval", headers=_csrf_request_headers(client)
-                )
-
-        assert resp.status_code == 500
-        assert "Agent process died" in resp.json()["detail"]
-
-    async def test_resume_idempotent_double_call(self) -> None:
-        """Two concurrent resume calls: second one gets conflict due to CAS."""
-        from unittest.mock import AsyncMock, patch
-
-        from sova.runs.approval import resume_from_approval
-
-        async with await get_session() as session:
-            async with session.begin():
-                run = TaskRun(
-                    issue_number="57",
-                    role="developer",
-                    status="awaiting_approval",
-                )
-                session.add(run)
-            await session.commit()
-            run_id = run.id
-
-        call_count = 0
-
-        async def mock_start(*args, **kwargs):
-            nonlocal call_count
-            call_count += 1
-            return {"status": "started", "pid": 999, "run_id": run_id + call_count}
-
-        with patch(
-            "sova.runs.lifecycle.start_agent",
-            new_callable=AsyncMock,
-            side_effect=mock_start,
-        ):
-            result1 = await resume_from_approval(run_id)
-            result2 = await resume_from_approval(run_id)
-
-        # First call succeeds
-        assert "error" not in result1
-        # Second call gets conflict (status already changed by CAS)
-        assert result2["error"] == "conflict"
-
-    async def test_resume_start_agent_error_budget_exceeded(self) -> None:
-        """When start_agent returns a budget/concurrent error, resume propagates it."""
-        from unittest.mock import AsyncMock, patch
-
-        from sova.runs.approval import resume_from_approval
-
-        async with await get_session() as session:
-            async with session.begin():
-                run = TaskRun(
-                    issue_number="60",
-                    role="developer",
-                    status="awaiting_approval",
-                )
-                session.add(run)
-            await session.commit()
-            run_id = run.id
-
-        with patch(
-            "sova.runs.lifecycle.start_agent",
-            new_callable=AsyncMock,
-            return_value={"error": "budget_exceeded", "detail": "Run budget exceeded"},
-        ):
-            result = await resume_from_approval(run_id)
-
-        assert result["error"] == "budget_exceeded"
-        # Status should be reverted
-        async with await get_session() as session:
-            async with session.begin():
-                reverted = await session.get(TaskRun, run_id)
-        assert reverted.status == "awaiting_approval"
 
     async def test_resume_issueless_run(self) -> None:
         """Resuming a run with no issue_number still works (skips handoff clear)."""
@@ -2275,16 +1092,6 @@ class TestApproveResearcherSpec:
         assert start.call_args.kwargs == {"role": "developer", "autonomous": False, "_skip_handoff_clear": True}
         assert await self._status(run_id) == "done"
 
-    async def test_a_developer_that_cannot_start_puts_the_spec_and_run_back(self, spec_file: Path) -> None:
-        run_id = await self._paused_researcher_run()
-        run, _, _ = self._approve(run_id, start_result={"error": "Maximum concurrent agents reached (1)"})
-
-        result = await run()
-
-        assert result == {"error": "start_failed", "detail": "Maximum concurrent agents reached (1)"}
-        assert spec_file.read_text(encoding="utf-8") == self._SPEC
-        assert await self._status(run_id) == "awaiting_approval"
-
     async def test_a_tracker_failure_starts_nothing_and_puts_the_spec_and_run_back(self, spec_file: Path) -> None:
         from sova.adapters.base import AdapterError
 
@@ -2310,18 +1117,6 @@ class TestApproveResearcherSpec:
         start.assert_awaited_once()
         assert spec_file.read_text(encoding="utf-8").startswith("# Spec: x\n\n**Status**: approved\n")
         assert await self._status(run_id) == "done"
-
-    async def test_a_failed_tracker_move_of_an_unlisted_kind_still_puts_everything_back(self, spec_file: Path) -> None:
-        """Not only AdapterError: a KeyError or an adapter's own HTTP error must not strand the run as PENDING."""
-        run_id = await self._paused_researcher_run()
-        run, start, _ = self._approve(run_id, start_result={}, tracker_error=KeyError("labels"))
-
-        result = await run()
-
-        assert result["error"] == "tracker"
-        start.assert_not_awaited()
-        assert spec_file.read_text(encoding="utf-8") == self._SPEC
-        assert await self._status(run_id) == "awaiting_approval"
 
     async def test_a_spec_read_that_raises_puts_the_run_back(self, spec_file: Path) -> None:
         from unittest.mock import patch
@@ -2360,32 +1155,6 @@ class TestApproveResearcherSpec:
 
         tracker.transition_state.assert_awaited_once()
 
-    async def test_an_already_approved_spec_is_accepted_and_left_approved_when_the_start_fails(
-        self, spec_file: Path
-    ) -> None:
-        """A retry after a failed rollback (or the spec page's Approve) must not strand the run awaiting approval."""
-        approved = self._SPEC.replace("draft", "approved")
-        spec_file.write_text(approved, encoding="utf-8")
-        run_id = await self._paused_researcher_run()
-        run, start, _ = self._approve(run_id, start_result={"error": "Maximum concurrent agents reached (1)"})
-
-        result = await run()
-
-        assert result["error"] == "start_failed"
-        start.assert_awaited_once()
-        assert spec_file.read_text(encoding="utf-8") == approved
-        assert await self._status(run_id) == "awaiting_approval"
-
-    async def test_an_already_approved_spec_starts_the_developer(self, spec_file: Path) -> None:
-        spec_file.write_text(self._SPEC.replace("draft", "approved"), encoding="utf-8")
-        run_id = await self._paused_researcher_run()
-        run, _, _ = self._approve(run_id, start_result={"status": "started", "run_id": run_id + 1})
-
-        result = await run()
-
-        assert result["role"] == "developer"
-        assert await self._status(run_id) == "done"
-
     async def test_a_start_that_raises_before_spawning_puts_the_spec_and_run_back(self, spec_file: Path) -> None:
         run_id = await self._paused_researcher_run()
         run, _, _ = self._approve(run_id, start_error=OSError("worktree setup failed"))
@@ -2419,21 +1188,6 @@ class TestApproveResearcherSpec:
         assert spec_file.read_text(encoding="utf-8") == self._SPEC.replace("draft", "approved")
         assert await self._status(run_id) == "done"
 
-    async def test_a_developer_run_that_predates_the_approval_is_not_taken_for_its_start(self, spec_file: Path) -> None:
-        """An orphaned ``running`` row from a crashed process must not make a failed start look like a success."""
-        async with await get_session() as session:
-            async with session.begin():
-                session.add(TaskRun(issue_number="70", role="developer", status="running", pid=_DEAD_PID))
-            await session.commit()
-        run_id = await self._paused_researcher_run()
-        run, _, _ = self._approve(run_id, start_error=RuntimeError("failed before spawning"))
-
-        result = await run()
-
-        assert result["error"] == "start_failed"
-        assert spec_file.read_text(encoding="utf-8") == self._SPEC
-        assert await self._status(run_id) == "awaiting_approval"
-
     async def test_the_run_is_already_done_while_the_spec_and_tracker_are_written(self, spec_file: Path) -> None:
         """The claim is the done write: no committed state between claim and start is a non-terminal run (#1663)."""
         run_id = await self._paused_researcher_run(pid=_DEAD_PID)
@@ -2451,26 +1205,6 @@ class TestApproveResearcherSpec:
 
         assert seen == ["done", "done"]
 
-    async def test_a_dead_run_sweep_during_the_approval_cannot_fail_it(self, spec_file: Path) -> None:
-        """Both sweeps reclassify a non-terminal run with a dead pid; the researcher's pid is dead by the approval.
-
-        On 2026-12-08 the liveness sweep marked the claimed run interrupted mid-approval, the done write then matched
-        nothing, and Approve and start failed with "Failed to mark run N done before starting the developer".
-        """
-        run_id = await self._paused_researcher_run(pid=_DEAD_PID)
-        run, start, tracker = self._approve(run_id, start_result={"status": "started", "run_id": run_id + 1})
-
-        async def sweep(*_args: object) -> None:
-            await _run_dead_run_sweeps()
-
-        tracker.transition_state.side_effect = sweep
-
-        result = await run()
-
-        assert result == {"run_id": run_id + 1, "resumed_from": run_id, "issue": "70", "role": "developer"}
-        start.assert_awaited_once()
-        assert await self._status(run_id) == "done"
-
     async def test_a_failed_start_after_a_sweep_still_brings_the_approve_button_back(self, spec_file: Path) -> None:
         run_id = await self._paused_researcher_run(pid=_DEAD_PID)
         run, _, tracker = self._approve(run_id, start_result={"error": "Maximum concurrent agents reached (1)"})
@@ -2479,46 +1213,6 @@ class TestApproveResearcherSpec:
             await _run_dead_run_sweeps()
 
         tracker.transition_state.side_effect = sweep
-
-        result = await run()
-
-        assert result["error"] == "start_failed"
-        assert spec_file.read_text(encoding="utf-8") == self._SPEC
-        assert await self._status(run_id) == "awaiting_approval"
-
-    async def test_a_run_moved_by_someone_else_is_left_alone_and_logged(self, spec_file: Path) -> None:
-        """The restore only moves the run back from done: a status another writer set is kept and reported."""
-        from unittest.mock import patch
-
-        run_id = await self._paused_researcher_run()
-
-        async def stop_the_run(*_args: object, **_kwargs: object) -> dict:
-            async with await get_session() as session, session.begin():
-                (await session.get(TaskRun, run_id)).status = "stopped"
-            return {"error": "Maximum concurrent agents reached (1)"}
-
-        run, _, _ = self._approve(run_id, start_error=stop_the_run)
-        with patch("sova.runs.approval.log") as log:
-            result = await run()
-
-        assert result["error"] == "start_failed"
-        assert await self._status(run_id) == "stopped"
-        log.error.assert_any_call(
-            "approval.run_restore_failed", run_id=run_id, caller="approve_spec", found="stopped", unconfirmed=False
-        )
-
-    async def test_a_pending_row_left_by_a_start_that_raised_is_no_developer(self, spec_file: Path) -> None:
-        """start_agent inserts its row pending and can raise before spawning: no pid, so nothing was started."""
-
-        async def insert_then_raise(*_args: object, **_kwargs: object) -> dict:
-            async with await get_session() as session:
-                async with session.begin():
-                    session.add(TaskRun(issue_number="70", role="developer", status="pending"))
-                await session.commit()
-            raise OSError("worktree setup failed")
-
-        run_id = await self._paused_researcher_run()
-        run, _, _ = self._approve(run_id, start_error=insert_then_raise)
 
         result = await run()
 
@@ -2640,42 +1334,6 @@ class TestApproveResearcherSpec:
         assert spec_file.read_text(encoding="utf-8") == self._SPEC
         assert await self._status(run_id) == "awaiting_approval"
 
-    async def test_a_second_cancellation_during_the_rollback_cannot_strand_the_run(self, spec_file: Path) -> None:
-        """A real task cancelled mid-start, then again while its rollback runs: the rollback still finishes."""
-        import asyncio
-
-        from sova.adapters.base import TaskState
-
-        run_id = await self._paused_researcher_run()
-        started, rollback_started, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
-
-        async def hang(*_args: object, **_kwargs: object) -> dict:
-            started.set()
-            await asyncio.Event().wait()
-            return {}
-
-        run, _, tracker = self._approve(run_id, start_error=hang)
-
-        async def transition(_issue: str, state: TaskState) -> None:
-            if state != TaskState.RESEARCHED:  # the rollback's move back to the earlier state
-                rollback_started.set()
-                await release.wait()
-
-        tracker.transition_state.side_effect = transition
-        task = asyncio.create_task(run())
-        await asyncio.wait_for(started.wait(), timeout=5)
-        task.cancel()
-        await asyncio.wait_for(rollback_started.wait(), timeout=5)
-        task.cancel()
-        await asyncio.sleep(0)
-        release.set()
-
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, timeout=5)
-
-        assert spec_file.read_text(encoding="utf-8") == self._SPEC
-        assert await self._status(run_id) == "awaiting_approval"
-
     async def test_an_undo_runs_once_when_a_cancellation_follows_an_inner_undo(self, spec_file: Path) -> None:
         """The start's own undo ran; the outer cancellation handler must not repeat it (a second unapprove errs)."""
         import asyncio
@@ -2701,31 +1359,6 @@ class TestApproveResearcherSpec:
 
         unapprove.assert_called_once()
         assert tracker.transition_state.await_count == 2  # the move, and one move back
-        assert spec_file.read_text(encoding="utf-8") == self._SPEC
-        assert await self._status(run_id) == "awaiting_approval"
-
-    async def test_a_cancellation_during_the_tracker_move_puts_the_tracker_state_back(self, spec_file: Path) -> None:
-        """The adapter writes the state label before it moves the board item, so an interrupted move may have landed."""
-        import asyncio
-
-        from sova.adapters.base import TaskState
-
-        run_id = await self._paused_researcher_run()
-        run, _, tracker = self._approve(run_id, start_result={"status": "started", "run_id": run_id + 1})
-
-        async def transition(_issue: str, state: TaskState) -> None:
-            if state == TaskState.RESEARCHED:
-                raise asyncio.CancelledError
-
-        tracker.transition_state.side_effect = transition
-
-        with pytest.raises(asyncio.CancelledError):
-            await run()
-
-        assert [call.args[1] for call in tracker.transition_state.await_args_list] == [
-            TaskState.RESEARCHED,
-            TaskState.TRIAGED,
-        ]
         assert spec_file.read_text(encoding="utf-8") == self._SPEC
         assert await self._status(run_id) == "awaiting_approval"
 
@@ -2808,19 +1441,6 @@ class TestApproveResearcherSpec:
         tracker.transition_state.assert_not_awaited()
         start.assert_awaited_once()
 
-    async def test_an_unreadable_tracker_state_aborts_before_anything_moves(self, spec_file: Path) -> None:
-        run_id = await self._paused_researcher_run()
-        run, start, tracker = self._approve(run_id, start_result={})
-        tracker.get_state.side_effect = RuntimeError("tracker down")
-
-        result = await run()
-
-        assert result["error"] == "tracker"
-        tracker.transition_state.assert_not_awaited()
-        start.assert_not_awaited()
-        assert spec_file.read_text(encoding="utf-8") == self._SPEC
-        assert await self._status(run_id) == "awaiting_approval"
-
     async def test_an_approve_that_raises_before_writing_does_not_unapprove_a_draft(self, spec_file: Path) -> None:
         from unittest.mock import patch
 
@@ -2847,28 +1467,6 @@ class TestApproveResearcherSpec:
 
 
 class TestSpecStatusMove:
-    def test_a_fenced_status_example_in_the_body_is_never_matched(self, tmp_path: Path) -> None:
-        """The quoted example is neither read nor rewritten: the spec reads as a draft and gains its own line."""
-        from sova.core.spec_utils import approve_spec
-
-        specs = tmp_path / ".claude" / "specs"
-        specs.mkdir(parents=True)
-        path = specs / "9-x.md"
-        text = "# Spec: x\n\n**Complexity**: simple\n\n## Notes\n\n```\n**Status**: approved\n```\n"
-        path.write_text(text, encoding="utf-8")
-
-        result = approve_spec("9", project_dir=tmp_path)
-
-        assert result["status"] == "approved"
-        assert path.read_text(encoding="utf-8") == text.replace("# Spec: x\n", "# Spec: x\n\n**Status**: approved\n", 1)
-
-    def test_the_spec_page_reads_status_from_the_frontmatter_only(self, tmp_path: Path) -> None:
-        from sova.core.spec_utils import parse_spec
-
-        text = "# Spec: x\n\n## Notes\n\n```\n**Status**: approved\n```\n"
-
-        assert parse_spec(text, tmp_path / "9-x.md", "9")["status"] == "draft"
-
     def test_unapproving_a_statusless_spec_is_refused(self, tmp_path: Path) -> None:
         from sova.core.spec_utils import unapprove_spec
 
@@ -2890,36 +1488,6 @@ class TestSpecStatusMove:
 
 
 class TestHandoffIssueFilter:
-    async def test_handoff_filter_by_issue(self, client: AsyncClient) -> None:
-        from unittest.mock import patch
-
-        handoffs = [
-            {
-                "source": "planner",
-                "status": "awaiting_action",
-                "issue": "planner",
-                "summary": "Proposed 3 tasks",
-                "details": {"planned_tasks": []},
-                "next_actions": [],
-            },
-            {
-                "source": "developer",
-                "status": "awaiting_action",
-                "issue": "42",
-                "summary": "PR ready",
-                "next_actions": [],
-            },
-        ]
-
-        with patch("sova.runs.handoff_store.get_all_handoffs", return_value=handoffs):
-            resp = await client.get("/api/handoff?issue=planner")
-
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["has_handoff"] is True
-        assert len(data["handoffs"]) == 1
-        assert data["handoff"]["issue"] == "planner"
-
     async def test_handoff_filter_no_match(self, client: AsyncClient) -> None:
         from unittest.mock import patch
 

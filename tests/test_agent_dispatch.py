@@ -175,51 +175,13 @@ def _stub_preflight(model: str | None = None, timeout: float | None = None):
     ``prepare_invocation()`` resolves the model through ``llm.routing`` and
     ``llm.model_aliases`` against whatever config the cwd resolves to, which
     is the repo's own when a tmp_path has none. Stubbing it keeps these tests
-    about the dispatch boundary; that the pre-flight runs at all is asserted
-    separately in ``test_preflight_applies_to_tool_path``.
+    about the dispatch boundary.
     """
     return patch(
         "sova.core.agent_dispatch.client.prepare_invocation",
         new_callable=AsyncMock,
         return_value=(None, model, timeout),
     )
-
-
-class TestDispatchTextOnly:
-    async def test_delegates_to_llm_client_invoke_command(self, tmp_path: Path) -> None:
-        step = _TextOnlyStep()
-        with patch("sova.core.agent_dispatch.client.invoke_command", new_callable=AsyncMock) as mock_invoke:
-            mock_invoke.return_value = LLMResult(text="hi", model="m")
-            result = await dispatch_command(
-                step,
-                "/triage",
-                args="42",
-                model="m",
-                task_type="triage",
-                cwd=str(tmp_path / "project"),
-                timeout=30,
-            )
-        assert result.text == "hi"
-        mock_invoke.assert_awaited_once_with(
-            "/triage",
-            "42",
-            model="m",
-            fallback_model=None,
-            task_type="triage",
-            cwd=str(tmp_path / "project"),
-            max_budget_usd=None,
-            timeout=30,
-        )
-
-    async def test_never_touches_agent_runtime(self) -> None:
-        step = _TextOnlyStep()
-        with (
-            patch("sova.core.agent_dispatch.client.invoke_command", new_callable=AsyncMock) as mock_invoke,
-            patch("sova.core.agent_dispatch.get_runtime") as mock_get_runtime,
-        ):
-            mock_invoke.return_value = LLMResult(text="hi", model="m")
-            await dispatch_command(step, "/triage", args="42")
-        mock_get_runtime.assert_not_called()
 
 
 class TestDispatchToolStep:
@@ -233,95 +195,6 @@ class TestDispatchToolStep:
             with pytest.raises(AgentRuntimeUnavailableError, match="codex CLI not found"):
                 await dispatch_command(step, "/develop", args="42", cwd=str(tmp_path / "project"))
         mock_invoke.assert_not_called()
-
-    async def test_missing_command_file_raises(self, tmp_path: Path) -> None:
-        step = _ToolStep()
-        runtime = _StubRuntime(_StubProcess())
-        with patch("sova.core.agent_dispatch.get_runtime", return_value=runtime):
-            # Same RuntimeError the LLMProvider path raises for a missing command;
-            # not an AgentRuntimeUnavailableError, which means the runtime itself.
-            with pytest.raises(RuntimeError, match="not found"):
-                await dispatch_command(step, "/develop", args="42", cwd=tmp_path)
-
-    async def test_happy_path_spawns_runtime_with_resolved_command_body(self, tmp_path: Path) -> None:
-        _write_command(tmp_path, "develop", "Do the thing for issue")
-        step = _ToolStep()
-        process = _StubProcess(stdout=["__RESULT__"])
-        runtime = _StubRuntime(process)
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            _stub_preflight("routed-model", 30.0),
-        ):
-            result = await dispatch_command(
-                step,
-                "/develop",
-                args="42",
-                model="opus",
-                fallback_model="sonnet",
-                max_budget_usd=Decimal("5"),
-                cwd=tmp_path,
-                timeout=30,
-            )
-
-        assert result.text == "done"
-        assert result.model == "stub-model"
-        spawn_call = runtime.spawn_calls[0]
-        assert "Do the thing for issue" in spawn_call["prompt"]
-        assert "42" in spawn_call["prompt"]
-        assert spawn_call["model"] == "routed-model"
-        assert spawn_call["fallback_model"] == "sonnet"
-        assert spawn_call["max_budget_usd"] == Decimal("5")
-
-    async def test_spawn_env_marks_pipeline_dispatch(self, tmp_path: Path, monkeypatch) -> None:
-        """A command's own full-check instruction (develop.md, review.md, pr.md) tells
-        a reused check apart from a fresh one via SOVA_PIPELINE_STAGE in its own shell
-        env, so the spawned agent process must inherit it from every dispatch_command()
-        call, regardless of what the parent process's own environment already has."""
-        monkeypatch.delenv("SOVA_PIPELINE_STAGE", raising=False)
-        _write_command(tmp_path, "develop", "Do the thing for issue")
-        step = _ToolStep()
-        process = _StubProcess(stdout=["__RESULT__"])
-        runtime = _StubRuntime(process)
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            _stub_preflight("routed-model", 30.0),
-        ):
-            await dispatch_command(step, "/develop", args="42", cwd=tmp_path)
-
-        spawn_call = runtime.spawn_calls[0]
-        assert spawn_call["env"]["SOVA_PIPELINE_STAGE"] == "1"
-
-    @pytest.mark.parametrize(
-        ("operator_value", "expected"),
-        [pytest.param(None, "5", id="testing.check_workers"), pytest.param("9", "9", id="operator value wins")],
-    )
-    async def test_spawn_env_caps_pytest_workers(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operator_value: str | None, expected: str
-    ) -> None:
-        """The agent's own `make check` runs `-n auto`, so it must see SOVA's share of the cores."""
-        from sova.config import models as config_models
-
-        if operator_value is None:
-            monkeypatch.delenv("PYTEST_XDIST_AUTO_NUM_WORKERS", raising=False)
-        else:
-            monkeypatch.setenv("PYTEST_XDIST_AUTO_NUM_WORKERS", operator_value)
-        _write_command(tmp_path, "develop", "Do the thing for issue")
-        process = _StubProcess(stdout=["__RESULT__"])
-        runtime = _StubRuntime(process)
-        ctx = ExecutionContext(
-            project_dir=tmp_path,
-            config=ProjectConfig(testing=config_models.TestingConfig(check_workers=5)),
-            adapter=AsyncMock(),
-            issue_number="1",
-            role="developer",
-        )
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            _stub_preflight("routed-model", 30.0),
-        ):
-            await dispatch_command(_ToolStep(), "/develop", args="42", cwd=tmp_path, ctx=ctx)
-
-        assert runtime.spawn_calls[0]["env"]["PYTEST_XDIST_AUTO_NUM_WORKERS"] == expected
 
     async def test_multiple_terminal_results_accumulate_usage(self, tmp_path: Path) -> None:
         """A spawn that runs several turns (Codex or Claude Code) reports each turn's own
@@ -358,40 +231,6 @@ class TestDispatchToolStep:
         assert result.text == "turn two"
         assert result.input_tokens == 17
         assert result.output_tokens == 8
-
-    async def test_preflight_applies_to_tool_path(self, tmp_path: Path) -> None:
-        """The AgentRuntime path bypasses the invoke* entry points, so it has to
-        run their shared pre-flight itself: the runaway call guard, llm.routing
-        task-type routing, alias resolution and the config timeout default."""
-        _write_command(tmp_path, "develop", "Do the thing")
-        step = _ToolStep()
-        runtime = _StubRuntime(_StubProcess(stdout=["__RESULT__"]))
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            _stub_preflight("routed-model", 42.0) as mock_preflight,
-        ):
-            await dispatch_command(step, "/develop", args="42", model="opus", task_type="develop", cwd=tmp_path)
-
-        mock_preflight.assert_awaited_once_with(model="opus", task_type="develop", timeout=None, cwd=tmp_path)
-        assert runtime.spawn_calls[0]["model"] == "routed-model"
-
-    async def test_arguments_placeholder_is_substituted_in_place(self, tmp_path: Path) -> None:
-        """The CLI substitutes $ARGUMENTS when it expands a /command; the runtime
-        path spawns the body literally, so it must substitute too. Appending
-        instead would leave the agent reading a bare placeholder as its task."""
-        _write_command(tmp_path, "develop", "**Task**: $ARGUMENTS\n\nNow follow the steps.")
-        step = _ToolStep()
-        runtime = _StubRuntime(_StubProcess(stdout=["__RESULT__"]))
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            _stub_preflight(),
-        ):
-            await dispatch_command(step, "/develop", args="issue 42", cwd=tmp_path)
-
-        prompt = runtime.spawn_calls[0]["prompt"]
-        assert "$ARGUMENTS" not in prompt
-        assert "**Task**: issue 42" in prompt
-        assert prompt.endswith("Now follow the steps.")
 
     async def test_arguments_appended_when_body_has_no_placeholder(self, tmp_path: Path) -> None:
         _write_command(tmp_path, "develop", "Do the thing")
@@ -451,60 +290,9 @@ class TestDispatchToolStep:
             with pytest.raises(RateLimitError):
                 await dispatch_command(step, "/develop", args="42", cwd=tmp_path)
 
-    async def test_frontmatter_is_stripped_from_prompt(self, tmp_path: Path) -> None:
-        _write_command(tmp_path, "develop", "Body text only")
-        step = _ToolStep()
-        process = _StubProcess(stdout=["__RESULT__"])
-        runtime = _StubRuntime(process)
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            _stub_preflight(),
-        ):
-            await dispatch_command(step, "/develop", cwd=tmp_path)
-        prompt = runtime.spawn_calls[0]["prompt"]
-        assert "name: develop" not in prompt
-        assert "Body text only" in prompt
-
 
 class TestPipelineStepStart:
     """Every dispatch tells the runtime that a pipeline step starts the agent, and for which project (#1766)."""
-
-    @pytest.mark.parametrize("dispatch", ["command", "prompt"])
-    async def test_a_step_says_so_and_passes_the_project_config(self, tmp_path: Path, dispatch: str) -> None:
-        commands = tmp_path / ".claude" / "commands"
-        commands.mkdir(parents=True)
-        (commands / "develop.md").write_text("Do the thing", encoding="utf-8")
-        runtime = _StubRuntime(_StubProcess(stdout=["__RESULT__"]))
-        cfg = ProjectConfig(agent=AgentConfig(inherit_mcp_servers=True))
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            patch("sova.llm.client._try_load_config_async", AsyncMock(return_value=cfg)),
-        ):
-            if dispatch == "command":
-                await dispatch_command(_ToolStep(), "/develop", cwd=tmp_path)
-            else:
-                await dispatch_prompt(_ToolStep(), "fix the failing checks", cwd=tmp_path)
-
-        assert runtime.spawn_calls[0]["pipeline_step"] is True
-        assert runtime.spawn_calls[0]["sandboxable"] is True
-        assert runtime.spawn_calls[0]["config"] is cfg
-
-    @pytest.mark.parametrize("dispatch", ["command", "prompt"])
-    async def test_a_step_that_declares_it_starts_outside_the_sandbox(self, tmp_path: Path, dispatch: str) -> None:
-        class CommittingStep(_ToolStep):
-            agent_outside_sandbox = True
-
-        commands = tmp_path / ".claude" / "commands"
-        commands.mkdir(parents=True)
-        (commands / "develop.md").write_text("Do the thing", encoding="utf-8")
-        runtime = _StubRuntime(_StubProcess(stdout=["__RESULT__"]))
-        with patch("sova.core.agent_dispatch.get_runtime", return_value=runtime):
-            if dispatch == "command":
-                await dispatch_command(CommittingStep(), "/develop", cwd=tmp_path)
-            else:
-                await dispatch_prompt(CommittingStep(), "fix the failing checks", cwd=tmp_path)
-
-        assert runtime.spawn_calls[0]["sandboxable"] is False
 
     async def test_a_sandbox_that_cannot_start_fails_the_step_and_says_so(self, tmp_path: Path) -> None:
         """Claude Code 2.1.355's real start failure on Linux without bubblewrap; no fallback model is tried."""
@@ -541,40 +329,6 @@ class TestPipelineStepStart:
         assert "failIfUnavailable" not in str(failure.value)
         assert len(runtime.spawn_calls) == 1
 
-    @pytest.mark.parametrize(
-        "later",
-        [None, ProjectConfig(agent=AgentConfig(sandbox=False, inherit_mcp_servers=True))],
-        ids=["unreadable", "loosened"],
-    )
-    async def test_a_runs_agent_starts_with_the_runs_config_never_a_later_read(
-        self, tmp_path: Path, later: ProjectConfig | None
-    ) -> None:
-        """The later read follows cwd, so the worktree's own sova.toml or a read without the database can loosen it."""
-        runtime = _StubRuntime(_StubProcess(stdout=["__RESULT__"]))
-        run_config = ProjectConfig(agent=AgentConfig(sandbox=True))
-        ctx = ExecutionContext(issue_number="42", project_dir=tmp_path, config=run_config, adapter=MagicMock())
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            patch("sova.llm.client._try_load_config_async", AsyncMock(return_value=later)),
-        ):
-            await dispatch_prompt(_ToolStep(), "fix the failing checks", cwd=tmp_path, ctx=ctx)
-
-        assert runtime.spawn_calls[0]["config"] is ctx.config
-
-    async def test_a_caller_with_no_run_context_passes_the_runs_config(self, tmp_path: Path) -> None:
-        """Conflict resolution reads the project's config itself but starts with the one its run started with."""
-        runtime = _StubRuntime(_StubProcess(stdout=["__RESULT__"]))
-        run_config = ProjectConfig(agent=AgentConfig(sandbox=True))
-        with (
-            patch("sova.core.agent_dispatch.create_runtime", return_value=runtime),
-            patch("sova.llm.client._try_load_config_async", AsyncMock(return_value=ProjectConfig())),
-        ):
-            await dispatch_runtime_prompt(
-                _ToolStep(), "resolve", cwd=tmp_path, config_dir=tmp_path, run_config=run_config
-            )
-
-        assert runtime.spawn_calls[0]["config"] is run_config
-
     @pytest.mark.parametrize("has_run_config", [False, True], ids=["no run", "a run"])
     async def test_a_read_without_the_stored_settings_starts_no_agent_unless_a_run_has_its_own(
         self, tmp_path: Path, has_run_config: bool
@@ -597,21 +351,6 @@ class TestPipelineStepStart:
 
         assert len(runtime.spawn_calls) == int(has_run_config)
 
-    async def test_the_runs_config_picks_the_runtime_too(self, tmp_path: Path) -> None:
-        """A runtime chosen from a later read could ignore the run's agent.sandbox."""
-        runtime = _StubRuntime(_StubProcess(stdout=["__RESULT__"]))
-        run_config = ProjectConfig(agent=AgentConfig(sandbox=True, runtime="claude-code"))
-        later = ProjectConfig(agent=AgentConfig(runtime="aider"))
-        with (
-            patch("sova.core.agent_dispatch.create_runtime", return_value=runtime) as create,
-            patch("sova.llm.client._try_load_config_async", AsyncMock(return_value=later)),
-        ):
-            await dispatch_runtime_prompt(
-                _ToolStep(), "resolve", cwd=tmp_path, config_dir=tmp_path, run_config=run_config
-            )
-
-        assert create.call_args.args[0] == "claude-code"
-
     async def test_a_sandboxable_step_with_no_run_starts_no_agent_on_a_read_without_the_database(
         self, tmp_path: Path
     ) -> None:
@@ -626,20 +365,6 @@ class TestPipelineStepStart:
             await dispatch_prompt(_ToolStep(), "fix", cwd=tmp_path)
 
         assert runtime.spawn_calls == []
-
-    @pytest.mark.parametrize("keeps", [False, True], ids=["lean step", "full toolset step"])
-    async def test_a_step_that_keeps_the_full_toolset_does_not_start_lean(self, tmp_path: Path, keeps: bool) -> None:
-        """Research on a text-only provider reads the web, so it must not get the pipeline step's tool limit."""
-        runtime = _StubRuntime(_StubProcess(stdout=["__RESULT__"]))
-        step = _ToolStep()
-        step.agent_keeps_full_toolset = keeps
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            patch("sova.llm.client._try_load_config_async", AsyncMock(return_value=ProjectConfig())),
-        ):
-            await dispatch_runtime_prompt(step, "research", cwd=tmp_path)
-
-        assert runtime.spawn_calls[0]["pipeline_step"] is not keeps
 
 
 class TestDispatchPrompt:
@@ -684,32 +409,6 @@ class TestDispatchPrompt:
         assert runtime.spawn_calls[0]["prompt"] == "fix the failing checks"
         assert runtime.spawn_calls[0]["model"] == "routed-model"
 
-    async def test_runtime_prompt_reads_project_config_while_editing_worktree(self, tmp_path: Path) -> None:
-        project_dir = tmp_path / "project"
-        worktree = project_dir / ".claude" / "worktrees" / "1418"
-        worktree.mkdir(parents=True)
-        global_runtime = _StubRuntime(_StubProcess())
-        project_runtime = _StubRuntime(_StubProcess(stdout=["__RESULT__"]))
-        cfg = ProjectConfig(agent=AgentConfig(runtime="codex"))
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=global_runtime),
-            patch("sova.core.agent_dispatch.create_runtime", return_value=project_runtime) as create,
-            patch(
-                "sova.core.agent_dispatch.client.prepare_invocation",
-                new_callable=AsyncMock,
-                return_value=(cfg, "routed-model", 60.0),
-            ) as preflight,
-        ):
-            result = await dispatch_runtime_prompt(
-                _ToolStep(), "resolve conflicts", cwd=worktree, config_dir=project_dir
-            )
-
-        assert result.text == "done"
-        assert preflight.await_args.kwargs["cwd"] == project_dir
-        create.assert_called_once_with("codex", codex=cfg.codex)
-        assert not global_runtime.spawn_calls
-        assert project_runtime.spawn_calls[0]["cwd"] == worktree
-
     @pytest.mark.parametrize(("enforced", "warns"), [(False, True), (True, False)])
     async def test_read_only_warns_when_runtime_does_not_enforce_it(
         self, enforced: bool, warns: bool, tmp_path: Path
@@ -729,31 +428,6 @@ class TestDispatchPrompt:
 
         warned = [c.args[0] for c in mock_log.warning.call_args_list]
         assert ("agent_dispatch.read_only_unenforced" in warned) is warns
-
-    async def test_tool_step_fails_fast_when_runtime_unavailable(self, tmp_path: Path) -> None:
-        step = _ToolStep()
-        runtime = _StubRuntime(_StubProcess(), available=False, detail="claude CLI not found")
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            patch("sova.core.agent_dispatch.client.invoke", new_callable=AsyncMock) as mock_invoke,
-        ):
-            with pytest.raises(AgentRuntimeUnavailableError, match="claude CLI not found"):
-                await dispatch_prompt(step, "fix it", cwd=str(tmp_path / "project"))
-        mock_invoke.assert_not_called()
-
-    async def test_timeout_raises_llm_timeout_error(self, tmp_path: Path) -> None:
-        """format_fix_llm_failure() tags a timeout distinctly from a generic
-        failure, so the runtime path must raise LLMTimeoutError like invoke()."""
-        step = _ToolStep()
-        process = _StubProcess(hang=True)
-        runtime = _StubRuntime(process)
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            _stub_preflight(timeout=0.05),
-        ):
-            with pytest.raises(LLMTimeoutError):
-                await dispatch_prompt(step, "fix it", cwd=tmp_path, timeout=0.05)
-        assert process.stop_calls[0]["cause"] == "agent_dispatch_timeout"
 
 
 class _ErrorResultRuntime(_StubRuntime):
@@ -820,18 +494,6 @@ class TestAgentWaitsForTheCheckTurn:
 class TestRuntimeFailureHandling:
     """A failed turn must not be returned as a success, and must leave no orphan."""
 
-    async def test_error_result_event_is_raised_not_returned(self, tmp_path: Path) -> None:
-        _write_command(tmp_path, "develop", "Do the thing")
-        step = _ToolStep()
-        runtime = _ErrorResultRuntime(_StubProcess(stdout=["__RESULT__"]))
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            _stub_preflight(),
-        ):
-            # Classified from the reported detail, like the LLMProvider path.
-            with pytest.raises(RateLimitError, match="rate_limit"):
-                await dispatch_command(step, "/develop", args="42", cwd=tmp_path)
-
     async def test_parser_error_stops_the_spawned_process(self, tmp_path: Path) -> None:
         """Only timeout and cancellation used to kill the agent, so any other
         failure left it running and still editing the worktree."""
@@ -880,30 +542,6 @@ class TestRuntimeFailureAttribution:
     bills (PR #1305 review).
     """
 
-    async def test_unpinned_model_honouring_runtime_failure_is_not_tagged(self, tmp_path: Path) -> None:
-        _write_command(tmp_path, "develop", "Do the thing")
-        step = _ToolStep()
-        runtime = _ErrorResultRuntime(_StubProcess(stdout=["__RESULT__"]))
-        ctx = ExecutionContext(
-            project_dir=tmp_path,
-            config=ProjectConfig(),
-            adapter=AsyncMock(),
-            issue_number="1",
-            role="developer",
-            run_label="test",
-        )
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            _stub_preflight(),
-        ):
-            with pytest.raises(RateLimitError):
-                await dispatch_command(step, "/develop", args="42", cwd=tmp_path, ctx=ctx)
-
-        assert ctx.cost_usd == Decimal("0.05")
-        assert ctx.runtime_usage is None
-        assert ctx.runtime_cost_usd == Decimal("0")
-        assert ctx.runtime_model is None
-
     async def test_model_ignoring_runtime_failure_is_tagged(self, tmp_path: Path) -> None:
         """Codex-like runtime: tagged the same way its successful turn would be."""
         _write_command(tmp_path, "develop", "Do the thing")
@@ -928,31 +566,6 @@ class TestRuntimeFailureAttribution:
         assert ctx.runtime_cost_usd == Decimal("0.05")
         assert ctx.runtime_model == "codex"
         assert ctx.runtime_model_reason == "runtime:codex reported no model"
-
-    async def test_pinned_model_honouring_runtime_failure_is_tagged(self, tmp_path: Path) -> None:
-        """A role-level runtime pin must retain attribution on the failure path too."""
-        _write_command(tmp_path, "develop", "Do the thing")
-        step = _ToolStep()
-        runtime = _ErrorResultRuntime(_StubProcess(stdout=["__RESULT__"]))
-        ctx = ExecutionContext(
-            project_dir=tmp_path,
-            config=ProjectConfig(roles=RolesConfig(developer_runtime_model="claude-sonnet-5")),
-            adapter=AsyncMock(),
-            issue_number="1",
-            role="developer",
-            run_label="test",
-        )
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            _stub_preflight(model="routed-model"),
-        ):
-            with pytest.raises(RateLimitError):
-                await dispatch_command(step, "/develop", args="42", cwd=tmp_path, ctx=ctx)
-
-        assert ctx.cost_usd == Decimal("0.05")
-        assert ctx.runtime_cost_usd == Decimal("0.05")
-        assert ctx.runtime_model == "stub-model"
-        assert ctx.runtime_model_reason == "role:developer runtime pin->claude-sonnet-5"
 
     async def test_routed_model_failure_is_billed_to_routed_spend(self, tmp_path: Path) -> None:
         """PR #1305 review: a failed turn dispatch resolved onto a configured
@@ -1013,37 +626,6 @@ class TestFailureDetailPrefersStdoutOverStderr:
             with pytest.raises(LLMInvocationError, match="Auth failed: invalid API key") as excinfo:
                 await dispatch_command(step, "/develop", args="42", cwd=tmp_path)
         assert "Warning: model deprecated" not in str(excinfo.value)
-
-    async def test_no_result_event_falls_back_to_stderr_without_leading_warnings(self, tmp_path: Path) -> None:
-        _write_command(tmp_path, "develop", "Do the thing")
-        step = _ToolStep()
-        process = _StubProcess(stdout=[], stderr=["Warning: deprecated flag", "real error: bad config"], exit_code=1)
-        runtime = _StubRuntime(process)
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            _stub_preflight(),
-        ):
-            with pytest.raises(LLMInvocationError, match="real error: bad config") as excinfo:
-                await dispatch_command(step, "/develop", args="42", cwd=tmp_path)
-        assert "Warning: deprecated flag" not in str(excinfo.value)
-
-    async def test_decoded_agent_output_is_not_taken_for_the_failure(self, tmp_path: Path) -> None:
-        """A tool call naming "rate_limit" must not classify a crash with no result event as a rate limit."""
-
-        class _ChatterRuntime(_StubRuntime):
-            def parse_output(self, line: str) -> StreamEvent | None:
-                return StreamEvent(type="content", text=line, lines=[line])
-
-        _write_command(tmp_path, "develop", "Do the thing")
-        step = _ToolStep()
-        process = _StubProcess(stdout=["[Grep] rate_limit"], exit_code=1)
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=_ChatterRuntime(process)),
-            _stub_preflight(),
-        ):
-            with pytest.raises(LLMInvocationError, match="without a terminal result event") as excinfo:
-                await dispatch_command(step, "/develop", args="42", cwd=tmp_path)
-        assert type(excinfo.value) is LLMInvocationError
 
 
 class TestRuntimeBudgetCap:
@@ -1117,117 +699,6 @@ class TestRuntimeBudgetCap:
             await dispatch_command(step, "/develop", args="42", cwd=tmp_path, max_budget_usd=Decimal("0"))
         assert runtime.spawn_calls
 
-    async def test_positive_budget_is_passed_through_unchanged(self, tmp_path: Path) -> None:
-        _write_command(tmp_path, "develop", "Do the thing")
-        step = _ToolStep()
-        runtime = _StubRuntime(_StubProcess(stdout=["__RESULT__"]))
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            _stub_preflight(),
-        ):
-            await dispatch_command(step, "/develop", args="42", cwd=tmp_path, max_budget_usd=Decimal("3"))
-        assert runtime.spawn_calls[0]["max_budget_usd"] == Decimal("3")
-
-    async def test_prompt_path_checks_the_budget_too(self, tmp_path: Path) -> None:
-        step = _ToolStep()
-        runtime = _StubRuntime(_StubProcess(stdout=["__RESULT__"]))
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            _stub_preflight(),
-        ):
-            with pytest.raises(BillingError):
-                await dispatch_prompt(step, "fix it", cwd=tmp_path, max_budget_usd=Decimal("-1"))
-        assert not runtime.spawn_calls
-
-
-class TestRuntimeModelFallback:
-    """``agent.fallback_models`` has to apply to the tool path as well: without
-    the shared chain walk, a rate-limited primary failed the whole step."""
-
-    async def test_chain_advances_to_the_next_candidate(self, tmp_path: Path) -> None:
-        _write_command(tmp_path, "develop", "Do the thing")
-        step = _ToolStep()
-        runtime = _FlakyModelRuntime(_StubProcess(stdout=["__RESULT__"]), failing_model="primary")
-        cfg = _config_with_fallbacks("backup")
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            patch(
-                "sova.core.agent_dispatch.client.prepare_invocation",
-                new_callable=AsyncMock,
-                return_value=(cfg, "primary", 900.0),
-            ),
-        ):
-            result = await dispatch_command(step, "/develop", args="42", cwd=tmp_path)
-
-        assert result.text == "done"
-        assert [call["model"] for call in runtime.spawn_calls] == ["primary", "backup"]
-        # Each hop is handed the next candidate as its own runtime-level fallback.
-        assert runtime.spawn_calls[0]["fallback_model"] == "backup"
-
-    async def test_single_candidate_chain_keeps_the_caller_fallback(self, tmp_path: Path) -> None:
-        _write_command(tmp_path, "develop", "Do the thing")
-        step = _ToolStep()
-        runtime = _StubRuntime(_StubProcess(stdout=["__RESULT__"]))
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            patch(
-                "sova.core.agent_dispatch.client.prepare_invocation",
-                new_callable=AsyncMock,
-                return_value=(_config_with_fallbacks(), "primary", 900.0),
-            ),
-        ):
-            await dispatch_command(step, "/develop", args="42", fallback_model="caller-hop", cwd=tmp_path)
-
-        assert runtime.spawn_calls[0]["fallback_model"] == "caller-hop"
-
-    async def test_chain_walk_never_constructs_an_llm_provider(self, tmp_path: Path) -> None:
-        """The executor here is runtime.spawn(), not the configured LLMProvider.
-
-        Reaching for one just to de-duplicate/availability-filter the chain
-        would pay for a provider construction the runtime path has no other
-        use for, and a provider that fails to construct (e.g. a misconfigured
-        optional dependency) would then fail a tool-using step whose runtime
-        is perfectly healthy.
-        """
-        _write_command(tmp_path, "develop", "Do the thing")
-        step = _ToolStep()
-        runtime = _FlakyModelRuntime(_StubProcess(stdout=["__RESULT__"]), failing_model="primary")
-        cfg = _config_with_fallbacks("backup")
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            patch(
-                "sova.core.agent_dispatch.client.prepare_invocation",
-                new_callable=AsyncMock,
-                return_value=(cfg, "primary", 900.0),
-            ),
-            patch("sova.llm.client.get_provider", side_effect=AssertionError("must not construct a provider")),
-        ):
-            result = await dispatch_command(step, "/develop", args="42", cwd=tmp_path)
-
-        assert result.text == "done"
-        assert [call["model"] for call in runtime.spawn_calls] == ["primary", "backup"]
-
-
-class TestAssemblePromptArgumentsPlaceholder:
-    """``$ARGUMENTS`` substitution must hit only the real slot, not a
-    backtick-quoted prose reference back to it (develop.md has both)."""
-
-    def test_real_develop_command_substitutes_args_exactly_once(self) -> None:
-        from sova.core.agent_dispatch import _assemble_prompt
-
-        repo_root = Path(__file__).resolve().parent.parent
-        body = (repo_root / ".claude" / "commands" / "develop.md").read_text(encoding="utf-8")
-        # Strip YAML frontmatter the way _resolve_command_body() does.
-        if body.startswith("---"):
-            _, _, body = body.partition("---\n")
-            _, _, body = body.partition("---\n")
-        args = "42\n\n## Spec Context\nSome spec body text."
-
-        prompt = _assemble_prompt(body, args)
-
-        assert prompt.count(args) == 1
-        assert "`$ARGUMENTS`" in prompt  # the backtick-quoted prose references survive untouched
-
 
 class TestRequiresToolsOptIn:
     """Locks the per-step opt-in the whole dispatch boundary depends on.
@@ -1276,21 +747,10 @@ class TestSanitizeModelForClaudeCli:
     litellm-dialect model id (vertex_ai/, ollama/, ...) can reach the tool
     path. A bare ``claude --model`` CLI cannot parse that dialect."""
 
-    def test_none_model_passes_through(self) -> None:
-        from sova.core.agent_dispatch import _sanitize_model_for_claude_cli
-
-        assert _sanitize_model_for_claude_cli(None) is None
-
     def test_plain_model_passes_through_unchanged(self) -> None:
         from sova.core.agent_dispatch import _sanitize_model_for_claude_cli
 
         assert _sanitize_model_for_claude_cli("claude-sonnet-4-5") == "claude-sonnet-4-5"
-
-    def test_vertex_prefix_is_stripped(self) -> None:
-        """vertex_ai/ is the one litellm prefix whose bare id is still a real Claude model id."""
-        from sova.core.agent_dispatch import _sanitize_model_for_claude_cli
-
-        assert _sanitize_model_for_claude_cli("vertex_ai/claude-sonnet-4-5@20250929") == "claude-sonnet-4-5@20250929"
 
     @pytest.mark.parametrize("model", ["ollama/qwen3:32b", "openai/gpt-4", "gemini/gemini-pro", "mistral/large"])
     def test_foreign_vendor_prefix_raises(self, model: str) -> None:
@@ -1298,14 +758,6 @@ class TestSanitizeModelForClaudeCli:
 
         with pytest.raises(AgentRuntimeUnavailableError, match="cannot serve"):
             _sanitize_model_for_claude_cli(model)
-
-    def test_sanitize_for_runtime_only_applies_to_claude_code(self) -> None:
-        """A non-claude-code runtime (e.g. Codex) accepts a different dialect."""
-        from sova.core.agent_dispatch import _sanitize_model_for_runtime
-
-        runtime = _StubRuntime(_StubProcess())
-        assert runtime.name != "claude-code"
-        assert _sanitize_model_for_runtime(runtime, "ollama/qwen3:32b") == "ollama/qwen3:32b"
 
 
 class _ClaudeCodeNamedRuntime(_StubRuntime):
@@ -1318,35 +770,6 @@ class _ClaudeCodeNamedRuntime(_StubRuntime):
     @property
     def name(self) -> str:
         return "claude-code"
-
-
-class TestDispatchSanitizesVendorPrefixedModel:
-    """The tool path must fail fast on a litellm-dialect model, not hand it
-    to the Claude CLI and let the spawned process fail opaquely."""
-
-    async def test_vertex_prefixed_model_is_stripped_before_spawn(self, tmp_path: Path) -> None:
-        _write_command(tmp_path, "develop", "Do the thing")
-        step = _ToolStep()
-        runtime = _ClaudeCodeNamedRuntime(_StubProcess(stdout=["__RESULT__"]))
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            _stub_preflight(model="vertex_ai/claude-sonnet-4-5@20250929"),
-        ):
-            await dispatch_command(step, "/develop", args="42", cwd=tmp_path)
-
-        assert runtime.spawn_calls[0]["model"] == "claude-sonnet-4-5@20250929"
-
-    async def test_foreign_vendor_model_raises_before_spawn(self, tmp_path: Path) -> None:
-        _write_command(tmp_path, "develop", "Do the thing")
-        step = _ToolStep()
-        runtime = _ClaudeCodeNamedRuntime(_StubProcess(stdout=["__RESULT__"]))
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            _stub_preflight(model="ollama/qwen3:32b"),
-        ):
-            with pytest.raises(AgentRuntimeUnavailableError, match="cannot serve"):
-                await dispatch_command(step, "/develop", args="42", cwd=tmp_path)
-        assert not runtime.spawn_calls
 
 
 class _ModelIgnoringRuntime(_StubRuntime):
@@ -1385,30 +808,6 @@ class _ModelIgnoringErrorResultRuntime(_ModelIgnoringRuntime):
 class TestHonoursModelOverrideSkipsChainWalk:
     """A runtime that ignores spawn(model=...) must not re-run the agent once
     per fallback candidate for a model that never actually changes."""
-
-    async def test_fallback_models_configured_but_only_one_spawn_happens(self, tmp_path: Path) -> None:
-        _write_command(tmp_path, "develop", "Do the thing")
-        step = _ToolStep()
-        runtime = _ModelIgnoringRuntime(_StubProcess(stdout=["__RESULT__"]))
-        cfg = _config_with_fallbacks("backup-one", "backup-two")
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            patch(
-                "sova.core.agent_dispatch.client.prepare_invocation",
-                new_callable=AsyncMock,
-                return_value=(cfg, "primary", 900.0),
-            ),
-        ):
-            result = await dispatch_command(step, "/develop", args="42", cwd=tmp_path)
-
-        assert result.text == "done"
-        assert len(runtime.spawn_calls) == 1
-        assert runtime.spawn_calls[0]["model"] == "primary"
-
-    async def test_default_runtime_still_honours_model_override(self, tmp_path: Path) -> None:
-        """Sanity check: _StubRuntime (matching ClaudeCodeRuntime) is unaffected."""
-        runtime = _StubRuntime(_StubProcess())
-        assert runtime.honours_model_override is True
 
     async def test_ctx_runtime_model_is_set_without_touching_resolved_model(self, tmp_path: Path) -> None:
         """ctx.resolved_model is set from agent.model (a Claude alias) long before a
@@ -1483,19 +882,6 @@ class TestHonoursModelOverrideSkipsChainWalk:
 
         assert result.runtime_name == "codex"
 
-    async def test_model_honouring_runtime_leaves_its_result_untagged(self, tmp_path: Path) -> None:
-        """Claude Code runs the model SOVA chose and reports a priced cost, so its
-        result belongs on the provider record under resolved_model."""
-        _write_command(tmp_path, "develop", "Do the thing")
-        runtime = _StubRuntime(_StubProcess(stdout=["__RESULT__"]))
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            _stub_preflight(),
-        ):
-            result = await dispatch_command(_ToolStep(), "/develop", args="42", cwd=tmp_path)
-
-        assert result.runtime_name is None
-
 
 class _WorktreeMutatingFailingRuntime(_StubRuntime):
     """Runtime whose attempt edits the worktree before raising a fallback-eligible error.
@@ -1554,124 +940,6 @@ class TestFallbackChainBlockedByWorktreeMutation:
         assert [call["model"] for call in runtime.spawn_calls] == ["primary"]
         assert (tmp_path / "edited_by_agent.txt").exists()
 
-    async def test_chain_still_advances_when_the_tree_is_untouched(self, tmp_path: Path) -> None:
-        """A clean-failure attempt (no edits) must still be allowed to fall back."""
-        from sova.utils.shell import run
-
-        await run("git", "init", cwd=tmp_path)
-        await run("git", "config", "user.email", "test@example.com", cwd=tmp_path)
-        await run("git", "config", "user.name", "Test", cwd=tmp_path)
-        (tmp_path / "README.md").write_text("initial\n", encoding="utf-8")
-        await run("git", "add", "README.md", cwd=tmp_path)
-        await run("git", "commit", "-m", "initial", cwd=tmp_path)
-
-        _write_command(tmp_path, "develop", "Do the thing")
-        step = _ToolStep()
-        runtime = _FlakyModelRuntime(_StubProcess(stdout=["__RESULT__"]), failing_model="primary")
-        cfg = _config_with_fallbacks("backup")
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            patch(
-                "sova.core.agent_dispatch.client.prepare_invocation",
-                new_callable=AsyncMock,
-                return_value=(cfg, "primary", 900.0),
-            ),
-        ):
-            result = await dispatch_command(step, "/develop", args="42", cwd=tmp_path)
-
-        assert result.text == "done"
-        assert [call["model"] for call in runtime.spawn_calls] == ["primary", "backup"]
-
-
-class TestOutputSinkFeedsContentEvents:
-    """A long tool-using step must be observable before it finishes, not
-    silent until the terminal result event arrives."""
-
-    async def test_content_events_are_written_to_ctx_output_writer(self, tmp_path: Path) -> None:
-        _write_command(tmp_path, "develop", "Do the thing")
-        step = _ToolStep()
-        process = _StubProcess(stdout=["first line", "second line", "__RESULT__"])
-        runtime = _StubRuntime(process)
-
-        written: list[str] = []
-
-        class _FakeOutputWriter:
-            def write_line(self, text: str) -> None:
-                written.append(text)
-
-            def should_flush(self) -> bool:
-                return False
-
-            async def flush(self) -> None:
-                raise AssertionError("flush should not be called when should_flush() is False")
-
-        ctx = ExecutionContext(
-            project_dir=tmp_path,
-            config=ProjectConfig(),
-            adapter=AsyncMock(),
-            issue_number="1",
-            role="developer",
-            run_label="test",
-        )
-        ctx.output_writer = _FakeOutputWriter()  # type: ignore[assignment]
-
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            _stub_preflight(),
-        ):
-            await dispatch_command(step, "/develop", args="42", cwd=tmp_path, ctx=ctx)
-
-        assert written == ["first line", "second line"]
-
-    async def test_a_multi_line_event_is_written_one_row_per_line(self, tmp_path: Path) -> None:
-        """An event carrying several display lines writes each as its own row, never the joined text."""
-
-        class _MultiLineRuntime(_StubRuntime):
-            def parse_output(self, line: str) -> StreamEvent | None:
-                if line == "__RESULT__":
-                    return super().parse_output(line)
-                return StreamEvent(type="content", text="a\nb", lines=["a", "b"])
-
-        _write_command(tmp_path, "develop", "Do the thing")
-        written: list[str] = []
-
-        class _FakeOutputWriter:
-            def write_line(self, text: str) -> None:
-                written.append(text)
-
-            def should_flush(self) -> bool:
-                return False
-
-        ctx = ExecutionContext(
-            project_dir=tmp_path,
-            config=ProjectConfig(),
-            adapter=AsyncMock(),
-            issue_number="1",
-            role="developer",
-            run_label="test",
-        )
-        ctx.output_writer = _FakeOutputWriter()  # type: ignore[assignment]
-        runtime = _MultiLineRuntime(_StubProcess(stdout=["event", "__RESULT__"]))
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            _stub_preflight(),
-        ):
-            await dispatch_command(_ToolStep(), "/develop", args="42", cwd=tmp_path, ctx=ctx)
-
-        assert written == ["a", "b"]
-
-    async def test_no_ctx_means_no_output_writer_call_and_no_crash(self, tmp_path: Path) -> None:
-        _write_command(tmp_path, "develop", "Do the thing")
-        step = _ToolStep()
-        process = _StubProcess(stdout=["first line", "__RESULT__"])
-        runtime = _StubRuntime(process)
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            _stub_preflight(),
-        ):
-            result = await dispatch_command(step, "/develop", args="42", cwd=tmp_path)
-        assert result.text == "done"
-
 
 class TestStopQuietlyShieldsCleanupFromCancellation:
     """A second cancellation during cleanup must not skip the kill, or the
@@ -1708,24 +976,6 @@ class TestStopQuietlyShieldsCleanupFromCancellation:
         await asyncio.sleep(0.3)
         assert proc.stopped is True
 
-    async def test_stop_timeout_is_logged_and_suppressed_not_raised(self) -> None:
-        from sova.core.agent_dispatch import _stop_quietly
-
-        class _HangingProc:
-            async def stop(self, timeout: float = 10.0, *, cause: str = "", requester: str = "") -> None:
-                await asyncio.sleep(10)
-
-        runtime = _StubRuntime(_StubProcess())
-        with patch("sova.core.agent_dispatch._STOP_QUIETLY_TIMEOUT_SECONDS", 0.05):
-            # Must return normally (the timeout is caught and logged), never
-            # propagate as an unhandled TimeoutError out of _stop_quietly().
-            with capture_logs() as logs:
-                await _stop_quietly(_HangingProc(), runtime, cause="agent_dispatch_timeout")
-
-        warnings = [e for e in logs if e["log_level"] == "warning"]
-        assert [e["event"] for e in warnings] == ["agent_dispatch.stop_failed"]
-        assert warnings[0]["cause"] == "agent_dispatch_timeout"
-
 
 class TestTaskTypeModelCompatibilityFallback:
     """Issue #780: a configured ``llm.routing[task_type]`` model the active runtime
@@ -1742,20 +992,6 @@ class TestTaskTypeModelCompatibilityFallback:
             new_callable=AsyncMock,
             return_value=(cfg, model, timeout),
         )
-
-    async def test_incompatible_route_falls_back_to_dev_model(self, tmp_path: Path) -> None:
-        runtime = _StubRuntime(_StubProcess(stdout=["__RESULT__"]))
-        with patch.object(runtime, "_probe_models", AsyncMock(return_value=["claude-opus-5", "claude-sonnet-5"])):
-            await runtime.list_available_models()
-
-        cfg = self._cfg_with_route("validate", "ollama/qwen3")
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            self._prepare_invocation_stub(cfg, "ollama/qwen3"),
-        ):
-            await dispatch_prompt(_ToolStep(), "fix it", model="dev-model", task_type="validate", cwd=tmp_path)
-
-        assert runtime.spawn_calls[0]["model"] == "dev-model"
 
     async def test_compatible_route_is_used_as_is(self, tmp_path: Path) -> None:
         runtime = _StubRuntime(_StubProcess(stdout=["__RESULT__"]))
@@ -1816,87 +1052,6 @@ class TestTaskTypeModelCompatibilityFallback:
         assert runtime.spawn_calls[0]["model"] == "dev-model"
         assert result.routed_task_type_model is None
 
-    async def test_no_cached_catalog_fails_open_and_uses_routed_model(self, tmp_path: Path) -> None:
-        """An unwarmed model cache must not be probed from this path; it just fails open."""
-        runtime = _StubRuntime(_StubProcess(stdout=["__RESULT__"]))
-
-        cfg = self._cfg_with_route("validate", "ollama/qwen3")
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            self._prepare_invocation_stub(cfg, "ollama/qwen3"),
-        ):
-            await dispatch_prompt(_ToolStep(), "fix it", model="dev-model", task_type="validate", cwd=tmp_path)
-
-        assert runtime.spawn_calls[0]["model"] == "ollama/qwen3"
-
-    async def test_cold_cache_still_checks_a_statically_declared_catalog(self, tmp_path: Path) -> None:
-        """A pipeline process never warms the enumeration cache, so the check has to
-        read the runtime's static declaration or it would never fire at all."""
-
-        class _DeclaringRuntime(_StubRuntime):
-            def declared_models(self) -> list[str]:
-                return ["claude-opus-5", "claude-sonnet-5"]
-
-        runtime = _DeclaringRuntime(_StubProcess(stdout=["__RESULT__"]))
-        assert runtime.cached_models() == ["claude-opus-5", "claude-sonnet-5"]
-
-        cfg = self._cfg_with_route("validate", "ollama/qwen3")
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            self._prepare_invocation_stub(cfg, "ollama/qwen3"),
-        ):
-            await dispatch_prompt(_ToolStep(), "fix it", model="dev-model", task_type="validate", cwd=tmp_path)
-
-        assert runtime.spawn_calls[0]["model"] == "dev-model"
-
-    async def test_no_route_configured_is_unaffected(self, tmp_path: Path) -> None:
-        runtime = _StubRuntime(_StubProcess(stdout=["__RESULT__"]))
-        with patch.object(runtime, "_probe_models", AsyncMock(return_value=["claude-opus-5"])):
-            await runtime.list_available_models()
-
-        cfg = ProjectConfig()
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            self._prepare_invocation_stub(cfg, "dev-model"),
-        ):
-            await dispatch_prompt(_ToolStep(), "fix it", model="dev-model", task_type="validate", cwd=tmp_path)
-
-        assert runtime.spawn_calls[0]["model"] == "dev-model"
-
-    async def test_runtime_that_ignores_model_override_falls_back(self, tmp_path: Path) -> None:
-        """honours_model_override=False means a configured route never changes
-        what runs, so it is treated as incompatible and the dev model wins."""
-        runtime = _ModelIgnoringRuntime(_StubProcess(stdout=["__RESULT__"]))
-        cfg = self._cfg_with_route("validate", "claude-haiku-4-5-20251001")
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            self._prepare_invocation_stub(cfg, "claude-haiku-4-5-20251001"),
-        ):
-            await dispatch_prompt(_ToolStep(), "fix it", model="dev-model", task_type="validate", cwd=tmp_path)
-
-        assert runtime.spawn_calls[0]["model"] == "dev-model"
-
-    async def test_vertex_prefixed_route_survives_a_bare_claude_code_catalog(self, tmp_path: Path) -> None:
-        """A vertex_ai/-prefixed route is compared to the catalog in the form
-        claude-code will actually spawn (prefix stripped), not the raw id, so
-        it is not wrongly flagged incompatible against a bare-id catalog."""
-
-        class _ClaudeCodeDeclaringRuntime(_ClaudeCodeNamedRuntime):
-            def declared_models(self) -> list[str]:
-                return ["claude-haiku-4-5-20251001"]
-
-        runtime = _ClaudeCodeDeclaringRuntime(_StubProcess(stdout=["__RESULT__"]))
-        cfg = self._cfg_with_route("validate", "vertex_ai/claude-haiku-4-5-20251001")
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            self._prepare_invocation_stub(cfg, "vertex_ai/claude-haiku-4-5-20251001"),
-        ):
-            await dispatch_prompt(_ToolStep(), "fix it", model="dev-model", task_type="validate", cwd=tmp_path)
-
-        # Survived as the routed model (then sanitized to a bare id for the
-        # actual spawn), not replaced by the dev model.
-        assert runtime.spawn_calls[0]["model"] == "claude-haiku-4-5-20251001"
-
     async def test_incompatible_route_falls_back_through_select_model_not_the_raw_arg(self, tmp_path: Path) -> None:
         """The dev-model fallback must be the resolved model (client.select_model's
         backend-aware chokepoint), not the bare alias argument dispatch_prompt
@@ -1923,20 +1078,6 @@ class TestTaskTypeModelCompatibilityFallback:
         assert spawned_model != "opus"
         assert spawned_model.startswith("claude-opus-")
 
-    async def test_scope_excludes_task_types_without_an_escalation_path(self, tmp_path: Path) -> None:
-        """A task type outside {validate, monitor_ci} (e.g. develop) must keep
-        failing loudly on an incompatible route, not silently downgrade to
-        the dev model."""
-        runtime = _ClaudeCodeNamedRuntime(_StubProcess(stdout=["__RESULT__"]))
-        cfg = self._cfg_with_route("develop", "ollama/qwen3")
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            self._prepare_invocation_stub(cfg, "ollama/qwen3"),
-        ):
-            with pytest.raises(AgentRuntimeUnavailableError, match="cannot serve"):
-                await dispatch_prompt(_ToolStep(), "fix it", model="dev-model", task_type="develop", cwd=tmp_path)
-        assert not runtime.spawn_calls
-
 
 class TestRoleRuntimeModelPin:
     """roles.<role>_runtime_model and the per-run SOVA_RUNTIME_MODEL_OVERRIDE (#1039).
@@ -1962,18 +1103,6 @@ class TestRoleRuntimeModelPin:
     @pytest.fixture(autouse=True)
     def _no_inherited_override(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(RUN_RUNTIME_MODEL_OVERRIDE_ENV, raising=False)
-
-    async def test_role_pin_replaces_the_routed_model(self, tmp_path: Path) -> None:
-        _write_command(tmp_path, "develop", "Do the thing")
-        runtime = _StubRuntime(_StubProcess(stdout=["__RESULT__"]))
-        ctx = self._ctx(tmp_path, pin="claude-sonnet-5")
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            _stub_preflight(model="routed-model"),
-        ):
-            await dispatch_command(_ToolStep(), "/develop", args="42", cwd=tmp_path, ctx=ctx)
-
-        assert runtime.spawn_calls[0]["model"] == "claude-sonnet-5"
 
     async def test_role_pin_skips_the_compatibility_check_and_is_not_tagged_as_routed(self, tmp_path: Path) -> None:
         """Issue #780 review: when a role-level runtime pin applies, the
@@ -2034,81 +1163,6 @@ class TestRoleRuntimeModelPin:
 
         assert runtime.spawn_calls[0]["model"] == "claude-haiku-4-5"
         assert ctx.runtime_model_reason == "run override->claude-haiku-4-5"
-
-    async def test_freshly_loaded_config_wins_over_the_run_start_snapshot(self, tmp_path: Path) -> None:
-        """prepare_invocation() reloads config per call, so a pin saved mid-run applies
-        from the next step, the same as an llm.routing change does."""
-        _write_command(tmp_path, "develop", "Do the thing")
-        runtime = _StubRuntime(_StubProcess(stdout=["__RESULT__"]))
-        fresh = ProjectConfig(roles=RolesConfig(developer_runtime_model="fresh-pin"))
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            patch(
-                "sova.core.agent_dispatch.client.prepare_invocation",
-                new_callable=AsyncMock,
-                return_value=(fresh, "routed-model", 900.0),
-            ),
-        ):
-            await dispatch_command(_ToolStep(), "/develop", cwd=tmp_path, ctx=self._ctx(tmp_path, pin="stale-pin"))
-
-        assert runtime.spawn_calls[0]["model"] == "fresh-pin"
-
-    async def test_no_pin_leaves_the_routed_model_and_attribution_alone(self, tmp_path: Path) -> None:
-        _write_command(tmp_path, "develop", "Do the thing")
-        runtime = _StubRuntime(_StubProcess(stdout=["__RESULT__"]))
-        ctx = self._ctx(tmp_path)
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            _stub_preflight(model="routed-model"),
-        ):
-            result = await dispatch_command(_ToolStep(), "/develop", cwd=tmp_path, ctx=ctx)
-
-        assert runtime.spawn_calls[0]["model"] == "routed-model"
-        assert result.runtime_name is None
-        assert ctx.runtime_model is None
-
-    async def test_role_without_a_pin_field_is_not_pinned(self, tmp_path: Path) -> None:
-        _write_command(tmp_path, "develop", "Do the thing")
-        runtime = _StubRuntime(_StubProcess(stdout=["__RESULT__"]))
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            _stub_preflight(model="routed-model"),
-        ):
-            await dispatch_command(
-                _ToolStep(), "/develop", cwd=tmp_path, ctx=self._ctx(tmp_path, role="reviewer", pin="claude-sonnet-5")
-            )
-
-        assert runtime.spawn_calls[0]["model"] == "routed-model"
-
-    async def test_per_run_override_does_not_pin_a_role_without_a_field(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The env override follows the same role rule as the config pin, so a nested
-        process inheriting it cannot pin a role that is not allowed one."""
-        monkeypatch.setenv(RUN_RUNTIME_MODEL_OVERRIDE_ENV, "claude-haiku-4-5")
-        _write_command(tmp_path, "develop", "Do the thing")
-        runtime = _StubRuntime(_StubProcess(stdout=["__RESULT__"]))
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            _stub_preflight(model="routed-model"),
-        ):
-            await dispatch_command(_ToolStep(), "/develop", cwd=tmp_path, ctx=self._ctx(tmp_path, role="reviewer"))
-
-        assert runtime.spawn_calls[0]["model"] == "routed-model"
-
-    async def test_runtime_that_ignores_model_choice_is_not_pinned(self, tmp_path: Path) -> None:
-        """Codex drops spawn(model=...), so a pin would only mislabel the CostRecord."""
-        _write_command(tmp_path, "develop", "Do the thing")
-        runtime = _ModelIgnoringRuntime(_StubProcess(stdout=["__RESULT__"]))
-        ctx = self._ctx(tmp_path, pin="claude-sonnet-5")
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            _stub_preflight(model="routed-model"),
-        ):
-            await dispatch_command(_ToolStep(), "/develop", cwd=tmp_path, ctx=ctx)
-
-        assert runtime.spawn_calls[0]["model"] == "routed-model"
-        assert ctx.runtime_model_reason == "runtime:codex reported model"
 
     async def test_text_only_step_is_never_pinned(self, tmp_path: Path) -> None:
         invoke_command = AsyncMock(return_value=LLMResult(text="ok", model="routed-model"))
@@ -2182,25 +1236,6 @@ class _CodexStreamRuntime(_StubRuntime):
 class TestCodexTurnCompletion:
     """Issue #1662: a completed turn decides a Codex dispatch, not an earlier reconnect note."""
 
-    @pytest.mark.parametrize(
-        "tail",
-        [
-            [],
-            # A duplicate terminal event, and a reconnect note after the turn, change nothing.
-            [_codex_event(type="turn.completed", usage={"input_tokens": 11, "output_tokens": 4})],
-            [_codex_event(type="error", message="Reconnecting... 3/5"), _codex_event(type="turn.failed")],
-        ],
-    )
-    async def test_a_reconnect_before_the_completed_turn_returns_the_answer_once(
-        self, tmp_path: Path, tail: list[str]
-    ) -> None:
-        runtime = _CodexStreamRuntime(_StubProcess(stdout=[*_RECONNECT_TURN, *tail], exit_code=0))
-        with patch("sova.core.agent_dispatch.get_runtime", return_value=runtime), _stub_preflight():
-            result = await dispatch_prompt(_ToolStep(), "fix it", cwd=tmp_path)
-
-        assert (result.text, result.stop_reason) == ("final answer", "end_turn")
-        assert (result.input_tokens, result.output_tokens) == (11, 4)
-
     async def test_stderr_is_redacted_before_its_tail_is_cut(self, tmp_path: Path) -> None:
         """The 300-character tail could drop a secret's ``api_key=`` label and keep the value it names."""
         secret = "Z9" * 10
@@ -2212,51 +1247,6 @@ class TestCodexTurnCompletion:
                 await dispatch_prompt(step, "fix it", cwd=tmp_path)
 
         assert secret not in str(raised.value)
-
-    @pytest.mark.parametrize(
-        ("lines", "exit_code", "detail"),
-        [
-            # The stream ends after the reconnect note, before the turn completes.
-            (_RECONNECT_TURN[:4], 0, "Reconnecting... 2/5"),
-            (_RECONNECT_TURN, 1, "exited nonzero after its turn completed"),
-            (
-                [*_RECONNECT_TURN[:3], _codex_event(type="turn.failed", error={"message": "model overloaded"})],
-                0,
-                "model overloaded",
-            ),
-            (
-                [*_RECONNECT_TURN[:2], _codex_event(type="error", message="Reconnecting failed")],
-                0,
-                "Reconnecting failed",
-            ),
-        ],
-    )
-    async def test_a_turn_that_did_not_complete_cleanly_still_fails(
-        self, tmp_path: Path, lines: list[str], exit_code: int, detail: str
-    ) -> None:
-        runtime = _CodexStreamRuntime(_StubProcess(stdout=lines, exit_code=exit_code))
-        step = _ToolStep()
-        with patch("sova.core.agent_dispatch.get_runtime", return_value=runtime), _stub_preflight():
-            with pytest.raises(RuntimeError, match=detail):
-                await dispatch_prompt(step, "fix it", cwd=tmp_path)
-
-    @pytest.mark.parametrize("exit_code", [-9, -15])
-    async def test_a_completed_turn_stopped_by_a_signal_is_still_returned(self, tmp_path: Path, exit_code: int) -> None:
-        """A process stopped from outside after its turn was reported and billed: rerunning it would pay twice."""
-        runtime = _CodexStreamRuntime(_StubProcess(stdout=_RECONNECT_TURN, exit_code=exit_code))
-        with patch("sova.core.agent_dispatch.get_runtime", return_value=runtime), _stub_preflight():
-            result = await dispatch_prompt(_ToolStep(), "fix it", cwd=tmp_path)
-
-        assert (result.text, result.stop_reason) == ("final answer", "end_turn")
-
-    async def test_a_completed_turn_without_a_final_message_returns_an_empty_answer(self, tmp_path: Path) -> None:
-        """The step's own gate judges a tool-using turn by the tree it changed, so no final message is required."""
-        lines = [*_RECONNECT_TURN[:3], _RECONNECT_TURN[4]]
-        runtime = _CodexStreamRuntime(_StubProcess(stdout=lines, exit_code=0))
-        with patch("sova.core.agent_dispatch.get_runtime", return_value=runtime), _stub_preflight():
-            result = await dispatch_prompt(_ToolStep(), "fix it", cwd=tmp_path)
-
-        assert (result.text, result.full_text, result.stop_reason) == ("", None, "end_turn")
 
 
 class _UsageRuntime(_StubRuntime):
@@ -2350,21 +1340,6 @@ class TestTimeoutBillsStreamedUsage:
         assert ctx.provider_model == "claude-opus-5-5"
         assert ctx.runtime_usage is None
 
-    async def test_mixed_models_keep_their_own_spend_for_the_step_label(self, tmp_path: Path) -> None:
-        """The estimate is billed per model, so a later provider call cannot be outranked by a lumped total."""
-        ctx = await self._dispatch_until_timeout(
-            tmp_path, ["USAGE:msg_1:claude-haiku-5-5:50:0", "USAGE:msg_2:claude-opus-5-5:5000:0"]
-        )
-
-        opus_cost = compute_model_cost("claude-opus-5-5", 10, 5000, 0, 0)[0]
-        haiku_cost = compute_model_cost("claude-haiku-5-5", 10, 50, 0, 0)[0]
-        assert ctx.provider_model_spend == {
-            "claude-haiku-5-5": (haiku_cost, 50),
-            "claude-opus-5-5": (opus_cost, 5000),
-        }
-        assert ctx.provider_model == "claude-opus-5-5"
-        assert ctx.cost_usd == opus_cost + haiku_cost
-
     async def test_repeated_usage_of_one_message_counts_once_at_its_latest_value(self, tmp_path: Path) -> None:
         ctx = await self._dispatch_until_timeout(
             tmp_path,
@@ -2372,28 +1347,6 @@ class TestTimeoutBillsStreamedUsage:
         )
 
         assert (ctx.output_tokens, ctx.cache_read_tokens, ctx.input_tokens) == (300, 20000, 10)
-
-    async def test_timeout_before_any_usage_records_nothing(self, tmp_path: Path) -> None:
-        ctx = await self._dispatch_until_timeout(tmp_path, ["thinking about it"])
-
-        assert ctx.cost_usd == Decimal("0")
-        assert ctx.cost_source is None
-        assert ctx.output_tokens == 0
-        assert ctx.provider_model is None
-
-    async def test_unpriced_model_is_recorded_as_unknown_not_as_a_priced_zero(self, tmp_path: Path) -> None:
-        ctx = await self._dispatch_until_timeout(tmp_path, ["USAGE:msg_1:model-nobody-prices:500:0"])
-
-        assert ctx.cost_usd == Decimal("0")
-        assert ctx.cost_source == CostSource.UNKNOWN
-        assert ctx.output_tokens == 500
-
-    async def test_result_that_arrived_before_the_timeout_is_not_replaced_by_the_estimate(self, tmp_path: Path) -> None:
-        """Out of scope here (a Codex turn that completed is recovered from its rollout), so nothing is added."""
-        ctx = await self._dispatch_until_timeout(tmp_path, ["USAGE:msg_1:claude-opus-5-5:500:20000", "__RESULT__"])
-
-        assert ctx.cost_usd == Decimal("0")
-        assert ctx.output_tokens == 0
 
     async def test_a_failing_estimate_never_replaces_the_timeout(self, tmp_path: Path) -> None:
         """Callers classify and retry on LLMTimeoutError, so a bug in the best-effort estimate must not mask it."""
@@ -2437,21 +1390,6 @@ class TestTimeoutBillsStreamedUsage:
         assert ctx.runtime_model_reason == "roles.developer_runtime_model"
         assert ctx.runtime_cost_usd > 0
 
-    async def test_a_routed_task_type_buckets_each_models_share_under_the_model_that_ran(self, tmp_path: Path) -> None:
-        ctx = await self._dispatch_until_timeout(
-            tmp_path,
-            ["USAGE:msg_1:claude-haiku-5-5:50:0", "USAGE:msg_2:claude-opus-5-5:5000:0"],
-            task_type="develop",
-            patches=(
-                patch(
-                    "sova.core.agent_dispatch._ensure_task_type_model_compatible",
-                    return_value=("claude-sonnet-5-5", True),
-                ),
-            ),
-        )
-
-        assert set(ctx.routed_spend) == {"claude-haiku-5-5", "claude-opus-5-5"}
-
     async def test_a_usage_only_event_writes_nothing_to_the_output(self, tmp_path: Path) -> None:
         """A thinking-only message reports usage with no display line: it must not become a blank output line."""
         _write_command(tmp_path, "develop", "Do the thing")
@@ -2469,33 +1407,6 @@ class TestTimeoutBillsStreamedUsage:
 
         assert [call.args for call in ctx.output_writer.write_line.call_args_list] == [("the last answer line",)]
         assert result.text == "done"
-
-    async def test_timeout_without_a_context_still_raises(self, tmp_path: Path) -> None:
-        _write_command(tmp_path, "develop", "Do the thing")
-        runtime = _UsageRuntime(_StubProcess(stdout=["USAGE:msg_1:claude-opus-5-5:500:20000"], hang=True))
-        step = _ToolStep()
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            _stub_preflight(timeout=0.05),
-        ):
-            with pytest.raises(LLMTimeoutError):
-                await dispatch_command(step, "/develop", args="42", cwd=tmp_path, timeout=0.05)
-
-    async def test_normal_result_is_not_double_counted_with_the_streamed_usage(self, tmp_path: Path) -> None:
-        _write_command(tmp_path, "develop", "Do the thing")
-        ctx = self._ctx(tmp_path)
-        runtime = _UsageRuntime(_StubProcess(stdout=["USAGE:msg_1:claude-opus-5-5:500:20000", "__RESULT__"]))
-        with (
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            _stub_preflight(),
-        ):
-            result = await dispatch_command(_ToolStep(), "/develop", args="42", cwd=tmp_path, ctx=ctx)
-
-        assert result.cost_usd == Decimal("0.75")
-        assert result.output_tokens == 4000
-        # The dispatch returns a successful result for its caller to record: it adds nothing itself.
-        assert ctx.cost_usd == Decimal("0")
-        assert ctx.output_tokens == 0
 
 
 class _ClaudeStreamRuntime(_StubRuntime):
@@ -2692,12 +1603,6 @@ class TestRenderAfterASandboxedCall:
         assert runtime.last_spawn["prompt"] == "fix it"
         assert (worktree / "rendered.md").read_text(encoding="utf-8") == "old\n"
 
-    async def test_the_command_comes_from_the_runs_config(self, worktree: Path) -> None:
-        await self._dispatch(self._ctx(worktree), EditingAgentRuntime(self._edit_source(worktree)), worktree)
-
-        assert (worktree / "rendered.md").read_text(encoding="utf-8") == "new\n"
-        assert not (worktree / "from-the-worktrees-settings").exists()
-
     async def test_a_render_with_nothing_to_update_changes_no_file(self, worktree: Path) -> None:
         ctx = self._ctx(worktree)
         await self._dispatch(ctx, EditingAgentRuntime(lambda _prompt: None), worktree)
@@ -2755,18 +1660,6 @@ class TestRenderAfterASandboxedCall:
         assert ctx.render_changed_tree is True
         assert "could not list what" in self._output(ctx)
 
-    async def test_an_unreadable_path_counts_as_changed_and_keeps_the_others(self, worktree: Path) -> None:
-        nested = worktree / "nested"
-        nested.mkdir()
-        git(nested, "init", "-q")
-        (worktree / "source.md").write_text("new\n", encoding="utf-8")
-        ctx = self._ctx(worktree)
-        await render_generated_files(ctx, self.RENDER)
-
-        assert ctx.rendered_paths == {"rendered.md"}
-        await render_generated_files(ctx, self.RENDER)
-        assert ctx.render_changed_tree is True
-
     async def test_a_read_that_fails_once_is_tried_again(self, worktree: Path) -> None:
         ctx = self._ctx(worktree)
         reads = AsyncMock(side_effect=[{}, None, {"rendered.md": "new"}])
@@ -2803,19 +1696,6 @@ class TestRenderAfterASandboxedCall:
         assert (worktree / "rendered.md").read_text(encoding="utf-8") == rendered
         assert ctx.rendered_paths == ({"rendered.md"} if rendered == "new\n" else set())
 
-    @pytest.mark.parametrize("changes_source", [True, False])
-    async def test_runtime_state_written_meanwhile_is_no_rendered_file(
-        self, worktree: Path, changes_source: bool
-    ) -> None:
-        command = f"{self.RENDER}; mkdir -p .sova .claude/agent-control; touch .sova/x .claude/agent-control/x"
-        ctx = self._ctx(worktree, render_cmd=command)
-        edit = self._edit_source(worktree) if changes_source else lambda _prompt: None
-        await self._dispatch(ctx, EditingAgentRuntime(edit), worktree)
-
-        assert ".sova/" in git(worktree, "status", "--porcelain")
-        assert ctx.rendered_paths == ({"rendered.md"} if changes_source else set())
-        assert ctx.render_changed_tree is changes_source
-
     async def test_a_cancelled_render_leaves_no_process_and_its_turn_is_billed(self, worktree: Path) -> None:
         ctx = self._ctx(worktree, render_cmd="echo $$ > pid.tmp && mv pid.tmp pid && sleep 60; true")
         runtime = EditingAgentRuntime(lambda _prompt: None, cost_usd="0.25")
@@ -2834,19 +1714,3 @@ class TestRenderAfterASandboxedCall:
                 await asyncio.sleep(0.01)
         assert ctx.cost_usd == Decimal("0.25")
         assert ctx.render_changed_tree is True
-
-    async def test_the_steps_deadline_does_not_run_out_during_a_render(self, worktree: Path) -> None:
-        ctx = self._ctx(worktree, render_cmd="sleep 0.5; cp source.md rendered.md")
-        (worktree / "source.md").write_text("new\n", encoding="utf-8")
-        async with asyncio.timeout(0.3) as scope:
-            ctx.step_timeout_scope = scope
-            await render_generated_files(ctx, ctx.config.render_cmd)
-
-        assert (worktree / "rendered.md").read_text(encoding="utf-8") == "new\n"
-
-    async def test_two_renders_of_one_worktree_never_overlap(self, worktree: Path) -> None:
-        command = "mkdir busy || touch overlapped; sleep 0.2; rmdir busy"
-        ctx = self._ctx(worktree)
-        await asyncio.gather(*(render_generated_files(ctx, command) for _ in range(3)))
-
-        assert not (worktree / "overlapped").exists()

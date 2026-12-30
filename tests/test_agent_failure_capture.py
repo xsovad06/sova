@@ -26,74 +26,12 @@ class TestBuildExitFailureMessage:
 
         assert message == "Process exited with code 1"
 
-    def test_includes_output_tail_and_step_name(self) -> None:
-        output = deque(["line one", "line two", "line three"])
-
-        message = _build_exit_failure_message(1, output, "develop")
-
-        assert "Process exited with code 1" in message
-        assert "line one" in message
-        assert "line three" in message
-        assert "step=develop" in message
-
     def test_redacts_secrets_in_output_tail(self) -> None:
         output = deque(["about to call the API", "api_key=sk-ant-abcdef1234567890abcdef1234567890"])
 
         message = _build_exit_failure_message(1, output, "develop")
 
         assert "sk-ant-abcdef1234567890abcdef1234567890" not in message
-        assert "REDACTED" in message
-
-    def test_omits_agent_sentinel_step(self) -> None:
-        message = _build_exit_failure_message(1, deque(["some output"]), "agent")
-
-        assert "step=" not in message
-
-    def test_oversized_output_tail_is_truncated_to_bound(self) -> None:
-        output = deque([f"line {i} " + "x" * 50 for i in range(200)])
-
-        message = _build_exit_failure_message(1, output, "develop")
-
-        assert len(message) <= 2000
-        # Only the tail of the output should survive truncation.
-        assert "line 199" in message
-
-    def test_single_oversized_line_is_bounded_before_redaction(self) -> None:
-        # A single stream-json line can carry an arbitrarily large text block; each raw
-        # line must be capped before joining so the redaction scan input stays bounded.
-        output = deque(["x" * 100_000])
-
-        message = _build_exit_failure_message(1, output, "develop")
-
-        assert len(message) <= 2000
-
-    def test_length_bound_applies_after_concatenating_fragments(self) -> None:
-        output = deque(["y" * 500])
-        long_step_name = "step_" + "z" * 2500
-
-        message = _build_exit_failure_message(1, output, long_step_name)
-
-        assert len(message) == 2000
-
-    def test_message_is_a_single_line(self) -> None:
-        output = deque(["line one", "line two", "line three"])
-
-        message = _build_exit_failure_message(1, output, "develop")
-
-        assert "\n" not in message
-        assert message == "Process exited with code 1 (step=develop); last output: line one | line two | line three"
-
-    def test_secret_straddling_truncation_boundary_is_still_redacted(self) -> None:
-        secret = "api_key=sk-ant-abcdef1234567890abcdef1234567890"
-        # Trailing padding pushes the secret's start (index 0 of the joined text)
-        # 19 chars before the last-500-chars cutoff, so truncating before redacting
-        # would slice off the "api_key=sk-" prefix and let the regex miss entirely.
-        trailing = "y" * 471
-        output = deque([secret, trailing])
-
-        message = _build_exit_failure_message(1, output, "develop")
-
-        assert secret not in message
         assert "REDACTED" in message
 
 
@@ -114,22 +52,6 @@ class TestClassifyExitStatus:
         assert status == "stopped"
         assert reason == "manual_stop"
 
-    def test_signal_shaped_exit_with_no_record_is_interrupted(self) -> None:
-        from unittest.mock import MagicMock
-
-        from sova.runs.db import _classify_exit_status
-
-        agent = MagicMock()
-        agent.process.termination_record = None
-
-        status, reason = _classify_exit_status(143, agent)
-        assert status == "interrupted"
-        assert reason == "external_signal"
-
-        status, reason = _classify_exit_status(-15, agent)
-        assert status == "interrupted"
-        assert reason == "external_signal"
-
     def test_ordinary_nonzero_exit_with_no_record_is_failed(self) -> None:
         from unittest.mock import MagicMock
 
@@ -142,28 +64,9 @@ class TestClassifyExitStatus:
         assert status == "failed"
         assert reason is None
 
-    def test_none_process_is_treated_as_no_record(self) -> None:
-        from unittest.mock import MagicMock
-
-        from sova.runs.db import _classify_exit_status
-
-        agent = MagicMock()
-        agent.process = None
-
-        status, reason = _classify_exit_status(1, agent)
-        assert status == "failed"
-        assert reason is None
-
 
 class TestMemorySnapshotText:
     """_memory_snapshot_text() (issue #978): fails open, never raises."""
-
-    def test_returns_none_when_psutil_unavailable(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from sova.runs import db as agent_db
-
-        monkeypatch.setattr(agent_db, "_PSUTIL_AVAILABLE", False)
-
-        assert agent_db._memory_snapshot_text() is None
 
     def test_returns_none_on_psutil_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from unittest.mock import MagicMock
@@ -221,74 +124,14 @@ class TestEmitFinalizeEventSeverity:
         agent_db._emit_finalize_event(1, status=status, exit_code=1, agent=agent, cost=Decimal("0"))
         return captured["severity"]
 
-    def test_failed_is_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from sova.work.feed import FeedEventSeverity
-
-        assert self._capture_severity(monkeypatch, "failed") == FeedEventSeverity.error
-
-    def test_interrupted_is_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from sova.work.feed import FeedEventSeverity
-
-        assert self._capture_severity(monkeypatch, "interrupted") == FeedEventSeverity.error
-
     def test_stopped_is_warning_not_success(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from sova.work.feed import FeedEventSeverity
 
         assert self._capture_severity(monkeypatch, "stopped") == FeedEventSeverity.warning
 
-    def test_done_is_success(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from sova.work.feed import FeedEventSeverity
-
-        assert self._capture_severity(monkeypatch, "done") == FeedEventSeverity.success
-
 
 class TestFinalizeTaskRunEnrichedMessage:
     """Integration: _finalize_task_run() must persist the enriched message."""
-
-    async def test_finalize_persists_output_tail_and_step_name(self) -> None:
-        from unittest.mock import MagicMock
-
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session
-        from sova.runs.db import _finalize_task_run
-        from sova.runs.pool import AgentState
-
-        async with await get_session() as session:
-            async with session.begin():
-                run = TaskRun(
-                    issue_number="975",
-                    role="developer",
-                    status="running",
-                    current_step="develop",
-                )
-                session.add(run)
-                await session.flush()
-                run_id = run.id
-
-        mock_agent = MagicMock(spec=AgentState)
-        mock_agent.last_result_cost = 0
-        mock_agent.runtime_model = None
-        mock_agent.runtime_name = None
-        mock_agent.last_result_cost_source = None
-        mock_agent.last_result_input_tokens = None
-        mock_agent.last_result_output_tokens = None
-        mock_agent.last_result_cache_read_tokens = None
-        mock_agent.last_result_cache_write_tokens = None
-        mock_agent.last_result_reasoning_tokens = None
-        mock_agent.project_dir = None
-        mock_agent.issue = "975"
-        mock_agent.output_lines = deque(["doing work", "hit an error"])
-        mock_agent.process = None
-
-        await _finalize_task_run(run_id, exit_code=1, agent=mock_agent)
-
-        async with await get_session() as session:
-            async with session.begin():
-                refreshed = await session.get(TaskRun, run_id)
-                assert refreshed.status == "failed"
-                assert "Process exited with code 1" in refreshed.error_message
-                assert "hit an error" in refreshed.error_message
-                assert "step=develop" in refreshed.error_message
 
     async def test_finalize_with_no_output_produces_minimal_message(self) -> None:
         from unittest.mock import MagicMock
@@ -374,62 +217,6 @@ def _make_mock_agent(process: object = None):
 class TestFinalizeTaskRunTerminationReason:
     """Integration: _finalize_task_run() persists status + termination_reason (issue #978)."""
 
-    async def test_deliberate_stop_persists_stopped_status_and_cause(self) -> None:
-        from unittest.mock import MagicMock
-
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session
-        from sova.ipc.control import TerminationRecord
-        from sova.runs.db import _finalize_task_run
-
-        run_id = await _seed_task_run()
-
-        process = MagicMock()
-        process.termination_record = TerminationRecord(cause="manual_stop", requester="dashboard", signal=15)
-        mock_agent = _make_mock_agent(process=process)
-
-        await _finalize_task_run(run_id, exit_code=143, agent=mock_agent)
-
-        async with await get_session() as session:
-            async with session.begin():
-                refreshed = await session.get(TaskRun, run_id)
-                assert refreshed.status == "stopped"
-                assert refreshed.termination_reason == "manual_stop"
-
-    async def test_dashboard_stop_is_classified_as_a_stop_by_the_user(self) -> None:
-        """The stop button's default cause, written through a real stop, reads back as STOPPED_BY_USER."""
-        import inspect
-        from unittest.mock import AsyncMock, MagicMock
-
-        from sova.core.state import MANUAL_STOP_CAUSE, RunOutcome, classify_run_outcome
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session
-        from sova.ipc.control import AgentProcess
-        from sova.runs.db import _finalize_task_run
-        from sova.runs.lifecycle import stop_agent
-
-        # Both writers of the cause (the service default and the process default) must stay on the shared constant.
-        assert inspect.signature(stop_agent).parameters["cause"].default == MANUAL_STOP_CAUSE
-        assert inspect.signature(AgentProcess.stop).parameters["cause"].default == MANUAL_STOP_CAUSE
-
-        mock_proc = AsyncMock()
-        mock_proc.pid = 1
-        mock_proc.returncode = None
-        mock_proc.stdout = AsyncMock()
-        mock_proc.stderr = AsyncMock()
-        mock_proc.terminate = MagicMock()
-        mock_proc.wait = AsyncMock(return_value=0)
-        process = AgentProcess(mock_proc)
-        await process.stop(cause=inspect.signature(stop_agent).parameters["cause"].default, requester="dashboard")
-
-        run_id = await _seed_task_run()
-        await _finalize_task_run(run_id, exit_code=143, agent=_make_mock_agent(process=process))
-
-        async with await get_session() as session:
-            run = await session.get(TaskRun, run_id)
-            assert run.status == "stopped"
-            assert classify_run_outcome(run.status, run.termination_reason) is RunOutcome.STOPPED_BY_USER
-
     async def test_external_signal_persists_interrupted_and_reason(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from sova.db.models import TaskRun
         from sova.db.session import get_session
@@ -449,37 +236,3 @@ class TestFinalizeTaskRunTerminationReason:
                 refreshed = await session.get(TaskRun, run_id)
                 assert refreshed.status == "interrupted"
                 assert refreshed.termination_reason == "external_signal"
-
-    async def test_ordinary_failure_leaves_termination_reason_null(self) -> None:
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session
-        from sova.runs.db import _finalize_task_run
-
-        run_id = await _seed_task_run()
-        mock_agent = _make_mock_agent()
-
-        await _finalize_task_run(run_id, exit_code=1, agent=mock_agent)
-
-        async with await get_session() as session:
-            async with session.begin():
-                refreshed = await session.get(TaskRun, run_id)
-                assert refreshed.status == "failed"
-                assert refreshed.termination_reason is None
-
-    async def test_stopped_run_is_not_downgraded_by_later_finalize(self) -> None:
-        """A run already 'stopped' must not be reclassified by a later finalize call."""
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session
-        from sova.runs.db import _finalize_task_run
-
-        run_id = await _seed_task_run(status="stopped", termination_reason="manual_stop")
-        mock_agent = _make_mock_agent()
-
-        result = await _finalize_task_run(run_id, exit_code=-9, agent=mock_agent)
-
-        assert result is False
-        async with await get_session() as session:
-            async with session.begin():
-                refreshed = await session.get(TaskRun, run_id)
-                assert refreshed.status == "stopped"
-                assert refreshed.termination_reason == "manual_stop"

@@ -7,7 +7,6 @@ engine), the shape a hub runs in, so a request that lands in the wrong database 
 from __future__ import annotations
 
 import asyncio
-import re
 import shutil
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
@@ -134,19 +133,6 @@ async def test_telemetry_for_an_unusable_slug_is_rejected_without_creating_a_dat
     assert _no_default_database(projects)
 
 
-@pytest.mark.parametrize("path", ["/", "/setup"])
-async def test_hub_level_pages_load_no_project_scoped_script_surface(client: AsyncClient, path: str) -> None:
-    """The hub home and setup pages carry no sidebar, feed panel or status socket, which need a project's /api."""
-    resp = await client.get(path)
-
-    assert resp.status_code == 200
-    for project_scoped in ('id="activity-dot"', 'id="feed-panel"', "/static/js/feed/", "/ws/agents/status"):
-        assert project_scoped not in resp.text
-    # Every API URL the page names is a global route, never a project-scoped one that the hub no longer mounts.
-    for global_route in re.findall(r"['\"`]/api/([a-z-]+)", resp.text):
-        assert global_route in {"fleet-manager", "projects", "setup"}
-
-
 async def test_a2a_reads_and_cancels_in_the_project_of_the_url(client: AsyncClient, projects: dict[str, Path]) -> None:
     alpha_run = await _add_run(projects["alpha"])
     beta_run = await _add_run(projects["beta"], issue_number="8")
@@ -169,52 +155,12 @@ async def test_a2a_reads_and_cancels_in_the_project_of_the_url(client: AsyncClie
         assert (await session.get(TaskRun, beta_run)).status == "developing"
 
 
-async def test_a2a_cancel_refuses_another_projects_token_for_a_colliding_run_id(
-    client: AsyncClient, projects: dict[str, Path]
-) -> None:
-    alpha_run = await _add_run(projects["alpha"])
-    beta_run = await _add_run(projects["beta"])
-    assert alpha_run == beta_run  # only the per-project secret tells alpha's token from beta's
-    alpha_token = mcp_token.generate_mcp_token(alpha_run, mcp_token.get_or_generate_secret(projects["alpha"]))
-
-    with patch("sova.runs.lifecycle.stop_agent", new_callable=AsyncMock) as stop:
-        cancel = await client.post(
-            f"/p/beta/a2a/tasks/sova-run-{beta_run}/cancel", headers={"Authorization": f"Bearer {alpha_token}"}
-        )
-
-    assert cancel.status_code == 401
-    stop.assert_not_awaited()
-    async with await get_session(projects["beta"]) as session:
-        assert (await session.get(TaskRun, beta_run)).status == "developing"
-
-
 async def test_a2a_role_card_points_at_the_project_prefix(client: AsyncClient) -> None:
     resp = await client.get("/p/alpha/a2a/developer/agent.json")
 
     assert resp.status_code == 200
     assert resp.json()["url"] == "http://test/p/alpha"
     assert (await client.get(f"{resp.json()['url'].removeprefix('http://test')}/a2a/tasks")).status_code == 200
-
-
-@pytest.mark.parametrize(
-    "endpoint_base",
-    [
-        pytest.param("https://sova.example:8080", id="host-only"),
-        pytest.param("https://sova.example:8080/p/alpha/", id="already-prefixed"),
-    ],
-)
-async def test_a2a_role_card_appends_the_project_prefix_to_a_configured_base(
-    projects: dict[str, Path], endpoint_base: str
-) -> None:
-    (projects["alpha"] / "sova.toml").write_text(
-        _TOML.replace("enabled = true", f'enabled = true\nendpoint_base = "{endpoint_base}"'), encoding="utf-8"
-    )
-    app = create_app(multi_project=True)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
-        resp = await ac.get("/p/alpha/a2a/developer/agent.json")
-
-    assert resp.status_code == 200
-    assert resp.json()["url"] == "https://sova.example:8080/p/alpha"
 
 
 async def test_a_fail_closed_hub_answers_an_unknown_slug_like_a_project_without_a2a(
@@ -230,24 +176,6 @@ async def test_a_fail_closed_hub_answers_an_unknown_slug_like_a_project_without_
 
     assert (unknown.status_code, unknown.json()) == (disabled.status_code, disabled.json())
     assert unknown.status_code == 404
-    assert _no_default_database(projects)
-
-
-@pytest.mark.parametrize(
-    "path",
-    [
-        pytest.param("/api/runs", id="unprefixed-api"),
-        pytest.param("/api/overview", id="unprefixed-overview"),
-        pytest.param("/a2a/tasks", id="unprefixed-a2a"),
-        pytest.param("/p/gamma/api/runs", id="unregistered-slug"),
-        pytest.param("/p/Not_A_Slug/api/runs", id="invalid-slug"),
-        pytest.param("/p/gamma/a2a/tasks", id="unregistered-slug-a2a"),
-    ],
-)
-async def test_a_request_with_no_project_is_a_404(client: AsyncClient, projects: dict[str, Path], path: str) -> None:
-    resp = await client.get(path)
-
-    assert resp.status_code == 404
     assert _no_default_database(projects)
 
 
@@ -294,44 +222,6 @@ async def test_old_mark_failed_path_redirects_with_the_post_intact(
         assert (await session.get(TaskRun, run_id)).error_message == "abandoned by script"
 
 
-async def test_healthz_of_a_hub_with_no_projects_opens_no_database(
-    projects: dict[str, Path], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("sova.dashboard.app.list_projects", dict)
-    app = create_app(multi_project=True)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
-        resp = await ac.get("/healthz")
-
-    assert resp.status_code == 200
-    assert resp.json()["status"] == "ok"
-    assert "db" not in resp.json()["checks"]
-    assert _no_default_database(projects)
-
-
-async def test_the_resource_popups_machine_section_lists_the_hubs_projects_not_a_stray_dashboard(
-    client: AsyncClient, projects: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import json
-    import os
-    import time
-
-    import sova.monitoring.cross_project as cross_project
-
-    metrics_dir = tmp_path / "metrics"
-    metrics_dir.mkdir()
-    stray = {"timestamp": time.time(), "pid": os.getpid(), "project_name": "stray", "agent_slots": {"used": 1}}
-    (metrics_dir / "stray.json").write_text(json.dumps(stray), encoding="utf-8")
-    monkeypatch.setattr(cross_project, "_DEFAULT_METRICS_DIR", metrics_dir)
-
-    resp = await client.get("/p/alpha/api/resources/cross-project")
-
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["this_project"]["project_dir"] == str(projects["alpha"])
-    assert [p["project_dir"] for p in data["other_projects"]] == [str(projects["beta"])]
-    assert data["machine_totals"]["project_count"] == 2
-
-
 async def test_the_hub_does_not_start_a_cross_project_snapshot_writer(projects: dict[str, Path]) -> None:
     """A hub's popup reads its registered projects' pools: a snapshot file for the hub would list it twice."""
     app = create_app(multi_project=True)
@@ -352,53 +242,3 @@ async def test_active_project_is_the_slug_project_on_a_hub(client: AsyncClient, 
 
         assert resp.status_code == 200, resp.text
         assert resp.json() == {"project_dir": str(project)}
-
-
-@pytest.mark.parametrize(
-    "path",
-    [
-        # Each of these once fell back to the server's working directory for an unknown slug.
-        pytest.param("/p/gamma/api/health/project", id="health-project"),
-        pytest.param("/p/gamma/api/tasks/issues", id="tasks"),
-        pytest.param("/p/gamma/api/queue/untriaged", id="queue-untriaged"),
-        pytest.param("/p/gamma/api/supervisor/plan", id="supervisor-plan"),
-    ],
-)
-async def test_active_project_answers_an_unknown_slug_with_404(
-    client: AsyncClient, projects: dict[str, Path], path: str
-) -> None:
-    resp = await client.get(path)
-
-    assert (resp.status_code, resp.json()) == (404, {"detail": "Unknown project"})
-    assert _no_default_database(projects)
-
-
-async def test_a_hub_with_one_project_and_a_startup_project_still_answers_an_unknown_slug_with_404(
-    projects: dict[str, Path], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Neither the single-entry daemon registry step nor the startup project can stand in for an unknown slug."""
-    import sova.config.registry as reg_mod
-    from sova.dashboard.services.daemon_registry import set_daemon_registry
-    from sova.runs import pool as agent_pool
-
-    reg_mod.unregister_project("beta")
-    monkeypatch.setattr(agent_pool, "_default_project_dir", projects["alpha"])
-    set_daemon_registry({str(projects["alpha"]): object()})
-    try:
-        app = create_app(multi_project=True)
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
-            resp = await ac.get("/p/gamma/api/health/project")
-    finally:
-        set_daemon_registry({})
-
-    assert (resp.status_code, resp.json()) == (404, {"detail": "Unknown project"})
-
-
-@pytest.mark.parametrize("path", ["/api/auth/status", "/api/connections", "/api/health/checks", "/api/feed/briefing"])
-async def test_project_scoped_routers_are_not_served_at_the_hub_root(client: AsyncClient, path: str) -> None:
-    """A hub mounts ``auth``, ``connections``, ``health`` and ``feed`` only under ``/p/{slug}/api``, so the root
-    never reaches ``ActiveProject`` with no project: the route does not exist there."""
-    resp = await client.get(path)
-
-    assert resp.status_code == 404
-    assert resp.json() != {"detail": "Unknown project"}

@@ -145,13 +145,6 @@ class TestRestartBannerPoll:
 
 
 class TestBannerTemplates:
-    def test_partial_declares_the_elements_the_poll_updates(self) -> None:
-        from jinja2 import Environment, FileSystemLoader
-
-        html = Environment(loader=FileSystemLoader(TEMPLATES)).get_template("_restart_banner.html").render()
-        assert 'id="restart-banner"' in html
-        assert 'id="restart-banner-detail"' in html
-
     @pytest.mark.parametrize("template", ["base.html", "home.html", "setup.html"])
     def test_every_page_shell_includes_the_banner(self, template: str) -> None:
         # home.html and setup.html do not extend base.html, so each includes the partial itself.

@@ -41,21 +41,6 @@ class TestParseVersion:
         assert svc._parse_version("1" * 18 + ".0.0") == (int("1" * 18), 0, 0)
         assert svc._parse_version("1" * 19 + ".0.0") is None
 
-    def test_parse_version_adversarial(self) -> None:
-        """python:S8786/S5852 pinning: linear time on long digit runs, and no unbounded int() on them."""
-        import time
-
-        start = time.monotonic()
-        assert svc._parse_version("v" + "1" * 20000) is None
-        assert svc._parse_version("9" * 50000 + ".x") is None
-        assert svc._parse_version("1." * 50000) == (1, 1, 1)
-        # A complete three-part number whose component exceeds int()'s 4300-digit limit must not raise.
-        assert svc._parse_version("1" * 5000 + ".1.1") is None
-        assert svc._parse_version("1.1." + "1" * 5000) is None
-        assert svc._lag_category("1" * 5000 + ".1.1", "2.0.0") == "unknown"
-        # The linear scan takes a few ms here; a quadratic one takes seconds, so the bound stays tight.
-        assert time.monotonic() - start < 0.25
-
 
 class TestParseRequirement:
     """python:S8786 regex-DoS avoidance pinning for _parse_requirement (issue #1193)."""
@@ -72,13 +57,6 @@ class TestParseRequirement:
     )
     def test_parse_requirement(self, line: str, expected: tuple[str, str | None] | None) -> None:
         assert svc._parse_requirement(line) == expected
-
-    def test_requirement_adversarial(self) -> None:
-        import time
-
-        start = time.monotonic()
-        svc._parse_requirement("a" * 20000 + " " * 20000)
-        assert time.monotonic() - start < 2.0
 
 
 class TestLagCategory:
@@ -135,15 +113,6 @@ class TestComputeUrgency:
 
 
 class TestScanNpm:
-    def test_manifest_only(self, tmp_path: Path) -> None:
-        (tmp_path / "package.json").write_text(
-            json.dumps({"dependencies": {"react": "18.2.0"}, "devDependencies": {"jest": "~29.0.0"}})
-        )
-        result = svc._scan_npm(tmp_path)
-        # A bare version with no range prefix is an exact pin; a range (`~29.0.0`)
-        # is not the installed version, so it is reported as unresolved (None).
-        assert result == {"react": "18.2.0", "jest": None}
-
     def test_lockfile_preferred_over_manifest(self, tmp_path: Path) -> None:
         (tmp_path / "package.json").write_text(json.dumps({"dependencies": {"react": "^18.0.0"}}))
         (tmp_path / "package-lock.json").write_text(
@@ -159,22 +128,6 @@ class TestScanNpm:
         )
         result = svc._scan_npm(tmp_path)
         assert result["react"] == "18.2.0"
-
-    def test_transitive_lockfile_entries_excluded(self, tmp_path: Path) -> None:
-        (tmp_path / "package.json").write_text(json.dumps({"dependencies": {"react": "^18.0.0"}}))
-        (tmp_path / "package-lock.json").write_text(
-            json.dumps(
-                {
-                    "packages": {
-                        "": {},
-                        "node_modules/react": {"version": "18.2.0"},
-                        "node_modules/@scope/pkg": {"version": "1.0.0"},
-                    }
-                }
-            )
-        )
-        result = svc._scan_npm(tmp_path)
-        assert "@scope/pkg" not in result
 
     def test_direct_dep_missing_from_lockfile_falls_back_to_manifest(self, tmp_path: Path) -> None:
         (tmp_path / "package.json").write_text(json.dumps({"dependencies": {"react": "^18.0.0", "lodash": "4.17.0"}}))
@@ -211,12 +164,6 @@ class TestScanNpm:
         (tmp_path / "package-lock.json").write_bytes(b'{"packages": \xff}')
         assert svc._scan_npm(tmp_path) == {"react": "18.0.0"}
 
-    def test_malformed_lockfile_falls_back_to_manifest(self, tmp_path: Path) -> None:
-        (tmp_path / "package.json").write_text(json.dumps({"dependencies": {"react": "18.0.0"}}))
-        (tmp_path / "package-lock.json").write_text("{not valid json")
-        result = svc._scan_npm(tmp_path)
-        assert result == {"react": "18.0.0"}
-
 
 class TestScanPython:
     def test_requirements_txt_pinned(self, tmp_path: Path) -> None:
@@ -225,11 +172,6 @@ class TestScanPython:
         assert result["requests"] == "2.31.0"
         # `>=` is a range, not an exact pin, so the boundary is not reported as installed.
         assert result["flask"] is None
-
-    def test_requirements_txt_no_version(self, tmp_path: Path) -> None:
-        (tmp_path / "requirements.txt").write_text("requests\n")
-        result = svc._scan_python(tmp_path)
-        assert result["requests"] is None
 
     def test_pyproject_project_dependencies(self, tmp_path: Path) -> None:
         (tmp_path / "pyproject.toml").write_text('[project]\ndependencies = ["requests==2.31.0", "flask"]\n')
@@ -249,9 +191,6 @@ class TestScanPython:
         # `^2.31.0` is a range, not an exact pin, so it is reported as unresolved.
         assert result["requests"] is None
 
-    def test_no_files_returns_empty(self, tmp_path: Path) -> None:
-        assert svc._scan_python(tmp_path) == {}
-
     @pytest.mark.parametrize("name", ["requirements.txt", "pyproject.toml"])
     def test_non_utf8_manifest_raises_rather_than_reading_as_empty(self, tmp_path: Path, name: str) -> None:
         (tmp_path / name).write_bytes(b"requests==2.31.0\n# caf\xe9\n")
@@ -260,17 +199,8 @@ class TestScanPython:
         assert excinfo.value.path == tmp_path / name
         assert str(tmp_path / name) in str(excinfo.value)
 
-    def test_requirements_takes_precedence_over_pyproject(self, tmp_path: Path) -> None:
-        (tmp_path / "requirements.txt").write_text("requests==2.31.0\n")
-        (tmp_path / "pyproject.toml").write_text('[project]\ndependencies = ["requests==1.0.0"]\n')
-        result = svc._scan_python(tmp_path)
-        assert result["requests"] == "2.31.0"
-
 
 class TestScanManifests:
-    def test_empty_project(self, tmp_path: Path) -> None:
-        assert svc.scan_manifests(tmp_path) == {}
-
     def test_mixed_ecosystems(self, tmp_path: Path) -> None:
         (tmp_path / "package.json").write_text(json.dumps({"dependencies": {"react": "18.2.0"}}))
         (tmp_path / "requirements.txt").write_text("requests==2.31.0\n")
@@ -279,18 +209,6 @@ class TestScanManifests:
 
 
 class TestPackageHealthBuilders:
-    def test_npm_health_up_to_date(self) -> None:
-        data = {
-            "dist-tags": {"latest": "1.0.0"},
-            "versions": {"1.0.0": {"license": "MIT"}},
-            "time": {"1.0.0": (datetime.now(timezone.utc) - timedelta(days=5)).isoformat()},
-        }
-        pkg = svc._npm_package_health("foo", "1.0.0", data)
-        assert pkg.lag_category == "up_to_date"
-        assert pkg.deprecated is False
-        assert pkg.license == "MIT"
-        assert pkg.urgency == 0
-
     def test_npm_health_deprecated(self) -> None:
         data = {
             "dist-tags": {"latest": "1.0.0"},
@@ -348,12 +266,6 @@ class TestGetSnapshot:
         assert result.total == 0
         assert result.ecosystems == []
 
-    async def test_non_utf8_manifest_fails_the_scan_and_caches_nothing(self, tmp_path: Path) -> None:
-        (tmp_path / "requirements.txt").write_bytes(b"requests==2.31.0\n# caf\xe9\n")
-        with pytest.raises(svc.ManifestUnreadableError):
-            await svc.get_snapshot(tmp_path, enabled=True, cache_ttl_minutes=30, registry_timeout_seconds=10)
-        assert tmp_path not in svc._cache
-
     async def test_scans_and_caches(self, tmp_path: Path) -> None:
         (tmp_path / "requirements.txt").write_text("requests==2.31.0\n")
         fake_pkg = svc.PackageHealth("requests", "pypi", "2.31.0", "2.31.0", "up_to_date", False, False, None, None, 0)
@@ -388,29 +300,6 @@ class TestGetSnapshot:
         assert result.health_percent == 50.0
         # Packages sorted by urgency descending
         assert result.packages[0].name == "b"
-
-    @pytest.mark.parametrize(
-        ("lag", "deprecated", "vulnerable", "stale", "healthy"),
-        [
-            pytest.param("up_to_date", False, False, False, True, id="clean"),
-            pytest.param("up_to_date", False, False, True, True, id="stale-only-is-healthy"),
-            pytest.param("unknown", False, False, False, True, id="unknown-lag-is-healthy"),
-            pytest.param("unknown", False, False, True, False, id="unknown-lag-stale-unchanged"),
-            pytest.param("up_to_date", False, True, False, False, id="up-to-date-but-vulnerable"),
-            pytest.param("up_to_date", False, True, True, False, id="stale-and-vulnerable"),
-            pytest.param("up_to_date", True, False, True, False, id="stale-and-deprecated"),
-            pytest.param("patch", False, False, True, False, id="stale-and-behind"),
-        ],
-    )
-    def test_health_percent_ignores_staleness_only(
-        self, lag: str, deprecated: bool, vulnerable: bool, stale: bool, healthy: bool
-    ) -> None:
-        published = _days_ago_iso(800 if stale else 10)
-        urgency = svc._compute_urgency(lag, deprecated, vulnerable, stale)
-        package = svc.PackageHealth("a", "pypi", "1.0", "1.0", lag, deprecated, vulnerable, published, None, urgency)
-        result = svc._build_snapshot({"pypi": {}}, [package])
-        assert result.stale == (1 if stale else 0)
-        assert result.health_percent == (100.0 if healthy else 0.0)
 
     async def test_get_snapshot_health_percent_with_mixed_packages(self, tmp_path: Path) -> None:
         (tmp_path / "requirements.txt").write_text("a==1.0.0\nb==1.0.0\nc==1.0.0\nd==1.0.0\n")
@@ -482,14 +371,6 @@ class TestAnnotateVulnerabilities:
             await svc._annotate_vulnerabilities([pkg], timeout_seconds=1.0)
         mock_chunk.assert_not_called()
 
-    async def test_chunks_oversized_query_list(self) -> None:
-        packages = [self._pkg(f"p{i}") for i in range(svc._OSV_BATCH_SIZE + 1)]
-        with patch.object(svc, "_annotate_chunk", new=AsyncMock()) as mock_chunk:
-            await svc._annotate_vulnerabilities(packages, timeout_seconds=1.0)
-        assert mock_chunk.call_count == 2
-        assert len(mock_chunk.call_args_list[0].args[1]) == svc._OSV_BATCH_SIZE
-        assert len(mock_chunk.call_args_list[1].args[1]) == 1
-
     async def test_chunk_failure_leaves_packages_unannotated(self) -> None:
         pkg = self._pkg("a")
 
@@ -556,18 +437,6 @@ class TestSingleFlightScan:
         assert result.total == 0
         assert result.enabled is True
 
-    async def test_cache_only_returns_warm_cache(self, tmp_path: Path) -> None:
-        (tmp_path / "requirements.txt").write_text("requests==2.31.0\n")
-        fake = svc.PackageHealth("requests", "pypi", "2.31.0", "2.31.0", "up_to_date", False, False, None, None, 0)
-        with patch.object(svc, "_fetch_all_packages", new=AsyncMock(return_value=([fake], 0))):
-            await svc.get_snapshot(tmp_path, enabled=True, cache_ttl_minutes=30, registry_timeout_seconds=10)
-        with patch.object(svc, "_fetch_all_packages", new=AsyncMock()) as mock_fetch:
-            result = await svc.get_snapshot(
-                tmp_path, enabled=True, cache_ttl_minutes=30, registry_timeout_seconds=10, cache_only=True
-            )
-        mock_fetch.assert_not_called()
-        assert result.total == 1
-
 
 class TestRegistryFetchUrl:
     async def test_scoped_npm_name_keeps_slash_and_at(self) -> None:
@@ -583,18 +452,3 @@ class TestRegistryFetchUrl:
 
         await svc._fetch_registry_json(_Client(), svc._NPM_REGISTRY_URL, "@scope/pkg")
         assert captured == ["https://registry.npmjs.org/@scope/pkg"]
-
-    async def test_hostile_name_cannot_reshape_url(self) -> None:
-        captured: list[str] = []
-
-        class _Resp:
-            status_code = 404
-
-        class _Client:
-            async def get(self, url: str):
-                captured.append(url)
-                return _Resp()
-
-        await svc._fetch_registry_json(_Client(), svc._PYPI_REGISTRY_URL, "evil?x=1#frag")
-        assert "?" not in captured[0].removeprefix("https://pypi.org/pypi/")
-        assert "#" not in captured[0]

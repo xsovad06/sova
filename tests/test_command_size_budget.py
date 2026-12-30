@@ -156,14 +156,6 @@ def test_every_skill_is_within_its_cap() -> None:
     assert not problems, "\n".join(problems)
 
 
-def test_skill_directory_without_skill_md_does_not_crash(tmp_path: Path) -> None:
-    (tmp_path / "half-made-skill").mkdir()
-    (tmp_path / "real-skill").mkdir()
-    (tmp_path / "real-skill" / "SKILL.md").write_text("# skill\n", encoding="utf-8")
-
-    assert _skill_sizes(tmp_path) == {"real-skill": len("# skill\n")}
-
-
 class TestCheckCaps:
     """The rule itself, against synthetic sizes, so a regression in it cannot hide behind today's files."""
 

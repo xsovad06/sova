@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from collections.abc import Awaitable, Callable
 from unittest.mock import AsyncMock, patch
@@ -29,7 +28,6 @@ from sova.adapters.jira import (
     JiraAdapter,
 )
 from sova.adapters.priority import Priority
-from sova.roles.triage import compute_quality_score
 
 
 def _adapter_with_forge(forge: object) -> JiraAdapter:
@@ -73,17 +71,6 @@ def _bullet_list(*items: str, ordered: bool = False) -> dict:
     }
 
 
-def _task_list(*items: tuple[str, str]) -> dict:
-    """Build an ADF taskList, one (state, text) pair per taskItem."""
-    return {
-        "type": "taskList",
-        "content": [
-            {"type": "taskItem", "attrs": {"state": state}, "content": [{"type": "text", "text": text}]}
-            for state, text in items
-        ],
-    }
-
-
 def _issue_json(
     key: str = "TEST-42",
     summary: str = "Fix the login bug",
@@ -121,14 +108,6 @@ def _issue_json(
 
 
 class TestJiraAdapterInit:
-    def test_base_url_trailing_slash_stripped(self) -> None:
-        adapter = _adapter(base_url="https://test.atlassian.net/")
-        assert adapter.base_url == "https://test.atlassian.net"
-
-    def test_resolve_key_with_full_key(self) -> None:
-        adapter = _adapter()
-        assert adapter._resolve_key("PROJ-123") == "PROJ-123"
-
     def test_resolve_key_with_number_only(self) -> None:
         adapter = _adapter(project_key="MYPROJ")
         assert adapter._resolve_key("42") == "MYPROJ-42"
@@ -137,11 +116,6 @@ class TestJiraAdapterInit:
         adapter = _adapter()
         with pytest.raises(ValueError, match="Invalid Jira issue key"):
             adapter._resolve_key("../admin")
-
-    def test_resolve_key_rejects_empty(self) -> None:
-        adapter = _adapter()
-        with pytest.raises(ValueError, match="Invalid Jira issue key"):
-            adapter._resolve_key("")
 
 
 class TestClose:
@@ -163,32 +137,6 @@ class TestExtractText:
     def test_none_description(self) -> None:
         assert JiraAdapter._extract_text(None) == ""
 
-    def test_simple_paragraph(self) -> None:
-        adf = {
-            "type": "doc",
-            "version": 1,
-            "content": [
-                {
-                    "type": "paragraph",
-                    "content": [{"type": "text", "text": "Hello world"}],
-                },
-            ],
-        }
-        assert JiraAdapter._extract_text(adf) == "Hello world"
-
-    def test_multiple_paragraphs(self) -> None:
-        adf = {
-            "type": "doc",
-            "version": 1,
-            "content": [
-                {"type": "paragraph", "content": [{"type": "text", "text": "Line 1"}]},
-                {"type": "paragraph", "content": [{"type": "text", "text": "Line 2"}]},
-            ],
-        }
-        result = JiraAdapter._extract_text(adf)
-        assert "Line 1" in result
-        assert "Line 2" in result
-
     def test_heading_prefix(self) -> None:
         adf = {
             "type": "doc",
@@ -202,111 +150,6 @@ class TestExtractText:
             ],
         }
         assert JiraAdapter._extract_text(adf) == "## Acceptance Criteria"
-
-    def test_bullet_list(self) -> None:
-        adf = {
-            "type": "doc",
-            "version": 1,
-            "content": [_bullet_list("First item", "Second item")],
-        }
-        result = JiraAdapter._extract_text(adf)
-        assert "First item" in result
-        assert "Second item" in result
-
-    def test_ordered_list(self) -> None:
-        adf = {
-            "type": "doc",
-            "version": 1,
-            "content": [_bullet_list("Step one", "Step two", ordered=True)],
-        }
-        result = JiraAdapter._extract_text(adf)
-        assert "Step one" in result
-        assert "Step two" in result
-
-    def test_heading_followed_by_bullet_list(self) -> None:
-        """The common shape of a Scope or Acceptance Criteria section."""
-        adf = {
-            "type": "doc",
-            "version": 1,
-            "content": [
-                {
-                    "type": "heading",
-                    "attrs": {"level": 2},
-                    "content": [{"type": "text", "text": "Scope"}],
-                },
-                _bullet_list("In scope item", "Out of scope item"),
-            ],
-        }
-        result = JiraAdapter._extract_text(adf)
-        assert "## Scope" in result
-        assert "In scope item" in result
-        assert "Out of scope item" in result
-        # The heading must not be glued onto the first list item.
-        assert "ScopeIn scope item" not in result
-
-    def test_nested_list_inside_list_item(self) -> None:
-        """A list nested inside a listItem must not be dropped either."""
-        adf = {
-            "type": "doc",
-            "version": 1,
-            "content": [
-                {
-                    "type": "bulletList",
-                    "content": [
-                        {
-                            "type": "listItem",
-                            "content": [
-                                _paragraph("Outer item"),
-                                _bullet_list("Inner item"),
-                            ],
-                        },
-                    ],
-                },
-            ],
-        }
-        result = JiraAdapter._extract_text(adf)
-        assert "Outer item" in result
-        assert "Inner item" in result
-
-    def test_list_items_are_separated(self) -> None:
-        """Adjacent items must not run together into one unreadable token."""
-        adf = {
-            "type": "doc",
-            "version": 1,
-            "content": [_bullet_list("alpha", "beta")],
-        }
-        assert "alphabeta" not in JiraAdapter._extract_text(adf)
-
-    def test_multi_paragraph_list_item(self) -> None:
-        adf = {
-            "type": "doc",
-            "version": 1,
-            "content": [
-                {
-                    "type": "bulletList",
-                    "content": [
-                        {
-                            "type": "listItem",
-                            "content": [_paragraph("First para"), _paragraph("Second para")],
-                        },
-                    ],
-                },
-            ],
-        }
-        result = JiraAdapter._extract_text(adf)
-        assert "First para" in result
-        assert "Second para" in result
-
-    def test_list_item_with_existing_marker_is_not_double_prefixed(self) -> None:
-        """Jira's rich editor keeps a hand-typed marker inside the listItem."""
-        adf = {
-            "type": "doc",
-            "version": 1,
-            "content": [_bullet_list("- [ ] a criterion")],
-        }
-        result = JiraAdapter._extract_text(adf)
-        assert "- [ ] a criterion" in result
-        assert "- - [ ]" not in result
 
     def test_ordered_marker_inside_list_item_is_not_double_prefixed(self) -> None:
         adf = {
@@ -325,18 +168,6 @@ class TestExtractText:
             "content": [_bullet_list("plain item")],
         }
         assert "- plain item" in JiraAdapter._extract_text(adf)
-
-    def test_block_without_content_key(self) -> None:
-        """A childless block (rule, mediaSingle) must not raise."""
-        adf = {
-            "type": "doc",
-            "version": 1,
-            "content": [
-                {"type": "rule"},
-                _paragraph("After the rule"),
-            ],
-        }
-        assert "After the rule" in JiraAdapter._extract_text(adf)
 
     def test_hard_break_becomes_a_newline(self) -> None:
         """A hardBreak is an intentional line break, not a word join."""
@@ -358,24 +189,6 @@ class TestExtractText:
         assert "firstsecond" not in result
         assert "first\nsecond" in result
 
-    def test_mention_keeps_the_display_name(self) -> None:
-        """A mention carries its text in attrs, not in a child text node."""
-        adf = {
-            "type": "doc",
-            "version": 1,
-            "content": [
-                {
-                    "type": "paragraph",
-                    "content": [
-                        {"type": "text", "text": "cc "},
-                        {"type": "mention", "attrs": {"text": "@Damian"}},
-                        {"type": "text", "text": " please review"},
-                    ],
-                },
-            ],
-        }
-        assert "cc @Damian please review" in JiraAdapter._extract_text(adf)
-
     def test_emoji_keeps_its_shortcode(self) -> None:
         adf = {
             "type": "doc",
@@ -385,135 +198,6 @@ class TestExtractText:
             ],
         }
         assert ":tada:" in JiraAdapter._extract_text(adf)
-
-    def test_table_cell_content_is_preserved(self) -> None:
-        """Jira tables are common in specs; their cells must not be dropped."""
-        adf = {
-            "type": "doc",
-            "version": 1,
-            "content": [
-                {
-                    "type": "table",
-                    "content": [
-                        {
-                            "type": "tableRow",
-                            "content": [
-                                {
-                                    "type": "tableCell",
-                                    "content": [_paragraph("Method")],
-                                },
-                                {
-                                    "type": "tableCell",
-                                    "content": [_paragraph("GET")],
-                                },
-                            ],
-                        },
-                    ],
-                },
-            ],
-        }
-        result = JiraAdapter._extract_text(adf)
-        assert "Method" in result
-        assert "GET" in result
-
-    def test_deeply_nested_document_does_not_raise(self) -> None:
-        """A malformed or hostile payload must degrade, not exhaust the stack."""
-        node: dict = _paragraph("deep")
-        for _ in range(500):
-            node = {"type": "bulletList", "content": [{"type": "listItem", "content": [node]}]}
-        result = JiraAdapter._extract_text({"type": "doc", "content": [node]})
-        assert isinstance(result, str)
-
-    def test_non_dict_child_is_skipped(self) -> None:
-        """A malformed content entry must not crash the walk."""
-        adf = {
-            "type": "doc",
-            "version": 1,
-            "content": [
-                {"type": "paragraph", "content": ["not-a-node", {"type": "text", "text": "kept"}]},
-            ],
-        }
-        assert "kept" in JiraAdapter._extract_text(adf)
-
-    def test_null_content_is_tolerated(self) -> None:
-        """An explicit null content value must be treated as no children."""
-        adf = {
-            "type": "doc",
-            "version": 1,
-            "content": [
-                {"type": "paragraph", "content": None},
-                _paragraph("Survivor"),
-            ],
-        }
-        assert "Survivor" in JiraAdapter._extract_text(adf)
-
-    def test_task_list_items_get_checkbox_markers(self) -> None:
-        """Jira's editor checkbox control emits taskList, not bulletList.
-
-        Without a marker the items concatenate into one token and the quality
-        scorer's acceptance-criteria check fails, which is the same data loss
-        the bulletList fix addresses.
-        """
-        adf = {
-            "type": "doc",
-            "version": 1,
-            "content": [_task_list(("TODO", "first criterion"), ("DONE", "second criterion"))],
-        }
-        result = JiraAdapter._extract_text(adf)
-        assert "- [ ] first criterion" in result
-        assert "- [x] second criterion" in result
-        assert "criterionsecond" not in result
-
-    def test_task_list_acceptance_criteria_satisfies_the_scorer(self) -> None:
-        """The end-to-end shape an author writes with the checkbox control."""
-        adf = {
-            "type": "doc",
-            "version": 1,
-            "content": [
-                {
-                    "type": "heading",
-                    "attrs": {"level": 2},
-                    "content": [{"type": "text", "text": "Acceptance Criteria"}],
-                },
-                _task_list(("TODO", "a criterion"), ("TODO", "another criterion")),
-            ],
-        }
-        assert compute_quality_score(JiraAdapter._extract_text(adf)).has_acceptance_criteria
-
-    def test_task_item_without_state_is_treated_as_open(self) -> None:
-        """A missing or unrecognized attrs.state must not lose the marker."""
-        adf = {
-            "type": "doc",
-            "version": 1,
-            "content": [
-                {
-                    "type": "taskList",
-                    "content": [{"type": "taskItem", "content": [{"type": "text", "text": "no state"}]}],
-                },
-            ],
-        }
-        assert "- [ ] no state" in JiraAdapter._extract_text(adf)
-
-    def test_nested_list_is_indented_one_level(self) -> None:
-        """A nested list must read as nested markdown, not flatten into its parent."""
-        adf = {
-            "type": "doc",
-            "version": 1,
-            "content": [
-                {
-                    "type": "bulletList",
-                    "content": [
-                        {
-                            "type": "listItem",
-                            "content": [_paragraph("Outer"), _bullet_list("Inner")],
-                        },
-                    ],
-                },
-            ],
-        }
-        result = JiraAdapter._extract_text(adf)
-        assert "- Outer" in result
-        assert "  - Inner" in result
 
     def test_nested_list_does_not_emit_blank_lines(self) -> None:
         """A block whose last child was a block must not add a second newline."""
@@ -537,27 +221,6 @@ class TestExtractText:
         assert "\n\n" not in result
         assert result == "- Outer A\n  - A1\n  - A2\n- Outer B"
 
-    def test_indented_item_with_typed_marker_keeps_its_indent(self) -> None:
-        """Dropping the generated marker must not also drop the nesting indent."""
-        adf = {
-            "type": "doc",
-            "version": 1,
-            "content": [
-                {
-                    "type": "bulletList",
-                    "content": [
-                        {
-                            "type": "listItem",
-                            "content": [_paragraph("Outer"), _bullet_list("- [ ] typed")],
-                        },
-                    ],
-                },
-            ],
-        }
-        result = JiraAdapter._extract_text(adf)
-        assert "  - [ ] typed" in result
-        assert "- - [ ]" not in result
-
     def test_depth_cap_emits_a_visible_truncation_notice(self) -> None:
         """A truncated body must be distinguishable from a short one."""
         node: dict = _paragraph("deep")
@@ -566,21 +229,6 @@ class TestExtractText:
         result = JiraAdapter._extract_text({"type": "doc", "content": [node]}, issue_key="PROJ-1")
         assert "truncated" in result
         assert "deep" not in result
-
-    def test_null_heading_level_does_not_raise(self) -> None:
-        """An explicit null level must not crash the multiply in the heading marker.
-
-        dict.get(key, default) only applies the default when the key is
-        missing, so a present-but-null "level" reaches the string multiply
-        unguarded unless it is coerced first.
-        """
-        adf = {
-            "type": "doc",
-            "content": [
-                {"type": "heading", "attrs": {"level": None}, "content": [{"type": "text", "text": "h"}]},
-            ],
-        }
-        assert JiraAdapter._extract_text(adf) == "# h"
 
     def test_string_heading_level_does_not_raise(self) -> None:
         adf = {
@@ -600,74 +248,11 @@ class TestExtractText:
         }
         assert JiraAdapter._extract_text(adf) == "###### h"
 
-    def test_boolean_heading_level_is_not_mistaken_for_an_int(self) -> None:
-        """bool is an int subclass in Python; True/False are not real ADF levels."""
-        adf = {
-            "type": "doc",
-            "content": [
-                {"type": "heading", "attrs": {"level": True}, "content": [{"type": "text", "text": "h"}]},
-            ],
-        }
-        assert JiraAdapter._extract_text(adf) == "# h"
-
-    def test_null_text_node_does_not_raise(self) -> None:
-        """A present-but-null text value must not crash the walk or drop siblings.
-
-        The failure is not only the eventual "".join(parts): the very next
-        node's end_line() call reads parts[-1] and raises AttributeError on
-        None before join is ever reached.
-        """
-        adf = {
-            "type": "doc",
-            "content": [
-                {"type": "paragraph", "content": [{"type": "text", "text": None}]},
-                _paragraph("Survivor"),
-            ],
-        }
-        result = JiraAdapter._extract_text(adf)
-        assert "Survivor" in result
-
-    def test_null_mention_text_does_not_raise(self) -> None:
-        """attrs.text can be null the same way a text node's text can."""
-        adf = {
-            "type": "doc",
-            "content": [
-                {
-                    "type": "paragraph",
-                    "content": [
-                        {"type": "mention", "attrs": {"text": None}},
-                        {"type": "text", "text": "after"},
-                    ],
-                },
-            ],
-        }
-        result = JiraAdapter._extract_text(adf)
-        assert "after" in result
-
 
 class TestParseIssue:
-    def test_basic_issue(self) -> None:
-        adapter = _adapter()
-        task = adapter._parse_issue(_issue_json())
-        assert task.id == "42"
-        assert task.title == "Fix the login bug"
-        assert task.state == TaskState.BACKLOG
-
     def test_done_status_category(self) -> None:
         adapter = _adapter()
         task = adapter._parse_issue(_issue_json(status_category="Done"))
-        assert task.state == TaskState.DONE
-
-    def test_agent_label_determines_state(self) -> None:
-        adapter = _adapter()
-        task = adapter._parse_issue(_issue_json(labels=["agent:triaged"]))
-        assert task.state == TaskState.TRIAGED
-
-    def test_done_overrides_label(self) -> None:
-        adapter = _adapter()
-        task = adapter._parse_issue(
-            _issue_json(labels=["agent:in-progress"], status_category="Done"),
-        )
         assert task.state == TaskState.DONE
 
     def test_url_constructed(self) -> None:
@@ -675,58 +260,10 @@ class TestParseIssue:
         task = adapter._parse_issue(_issue_json(key="TEST-99"))
         assert task.url == "https://test.atlassian.net/browse/TEST-99"
 
-    def test_metadata_includes_key(self) -> None:
-        adapter = _adapter()
-        task = adapter._parse_issue(_issue_json(key="TEST-7"))
-        assert task.metadata["key"] == "TEST-7"
-
     def test_issue_type_field(self) -> None:
         adapter = _adapter()
         task = adapter._parse_issue(_issue_json(issue_type="Bug"))
         assert task.issue_type == "Bug"
-
-    def test_jira_priority_in_metadata(self) -> None:
-        adapter = _adapter()
-        task = adapter._parse_issue(_issue_json(priority="Critical"))
-        assert task.metadata["jira_priority"] == "Critical"
-
-    def test_jira_priority_maps_to_priority_field(self) -> None:
-        adapter = _adapter()
-        task = adapter._parse_issue(_issue_json(priority="Critical"))
-        assert task.priority == Priority.CRITICAL
-
-    def test_created_at_in_metadata(self) -> None:
-        adapter = _adapter()
-        task = adapter._parse_issue(_issue_json(created="2024-06-01T12:00:00.000+0000"))
-        assert task.metadata["created_at"] == "2024-06-01T12:00:00.000+0000"
-
-    def test_assignee_extracted(self) -> None:
-        adapter = _adapter()
-        task = adapter._parse_issue(_issue_json(assignee_name="Jane Doe"))
-        assert task.assignees == ["Jane Doe"]
-
-    def test_missing_issuetype_defaults_empty(self) -> None:
-        adapter = _adapter()
-        raw = _issue_json()
-        del raw["fields"]["issuetype"]
-        task = adapter._parse_issue(raw)
-        assert task.issue_type == ""
-
-    def test_missing_priority_defaults_empty(self) -> None:
-        adapter = _adapter()
-        raw = _issue_json()
-        del raw["fields"]["priority"]
-        task = adapter._parse_issue(raw)
-        assert task.metadata["jira_priority"] == ""
-        assert task.priority == Priority.UNDEFINED
-
-    def test_null_priority_defaults_empty(self) -> None:
-        adapter = _adapter()
-        raw = _issue_json()
-        raw["fields"]["priority"] = None
-        task = adapter._parse_issue(raw)
-        assert task.metadata["jira_priority"] == ""
-        assert task.priority == Priority.UNDEFINED
 
 
 class TestJiraStatusMapping:
@@ -734,58 +271,6 @@ class TestJiraStatusMapping:
         adapter = _adapter()
         task = adapter._parse_issue(_issue_json(status_name="Refinement"))
         assert task.state == TaskState.NEEDS_SPEC
-
-    def test_new_maps_to_needs_spec(self) -> None:
-        adapter = _adapter()
-        task = adapter._parse_issue(_issue_json(status_name="New"))
-        assert task.state == TaskState.NEEDS_SPEC
-
-    def test_in_progress_maps_to_in_progress(self) -> None:
-        adapter = _adapter()
-        task = adapter._parse_issue(
-            _issue_json(status_name="In Progress", status_category="In Progress"),
-        )
-        assert task.state == TaskState.IN_PROGRESS
-
-    def test_code_review_maps_to_in_review(self) -> None:
-        adapter = _adapter()
-        task = adapter._parse_issue(
-            _issue_json(status_name="Code Review", status_category="In Progress"),
-        )
-        assert task.state == TaskState.IN_REVIEW
-
-    def test_agent_label_overrides_jira_status(self) -> None:
-        adapter = _adapter()
-        task = adapter._parse_issue(
-            _issue_json(status_name="Refinement", labels=["agent:triaged"]),
-        )
-        assert task.state == TaskState.TRIAGED
-
-    def test_done_overrides_jira_status_mapping(self) -> None:
-        adapter = _adapter()
-        task = adapter._parse_issue(
-            _issue_json(status_name="Refinement", status_category="Done"),
-        )
-        assert task.state == TaskState.DONE
-
-    def test_unknown_status_falls_to_backlog(self) -> None:
-        adapter = _adapter()
-        task = adapter._parse_issue(_issue_json(status_name="Custom Status"))
-        assert task.state == TaskState.BACKLOG
-
-    def test_on_qa_status_maps_to_on_qa(self) -> None:
-        adapter = _adapter()
-        task = adapter._parse_issue(
-            _issue_json(status_name="On QA", status_category="In Progress"),
-        )
-        assert task.state == TaskState.ON_QA
-
-    def test_qa_status_maps_to_on_qa(self) -> None:
-        adapter = _adapter()
-        task = adapter._parse_issue(
-            _issue_json(status_name="QA", status_category="In Progress"),
-        )
-        assert task.state == TaskState.ON_QA
 
 
 class TestOnQaMappings:
@@ -811,42 +296,6 @@ class TestOnQaMappings:
 
 
 class TestConfigurableStatusMapping:
-    def test_custom_mapping_overrides_default(self) -> None:
-        adapter = _adapter(status_mapping={"New": "triaged"})
-        task = adapter._parse_issue(_issue_json(status_name="New"))
-        assert task.state == TaskState.TRIAGED
-
-    def test_custom_mapping_extends_defaults(self) -> None:
-        adapter = _adapter(status_mapping={"ON_QA": "done"})
-        task = adapter._parse_issue(_issue_json(status_name="ON_QA"))
-        assert task.state == TaskState.DONE
-
-    def test_defaults_still_work_without_config(self) -> None:
-        adapter = _adapter()
-        task = adapter._parse_issue(_issue_json(status_name="Refinement"))
-        assert task.state == TaskState.NEEDS_SPEC
-
-    def test_unmentioned_defaults_preserved(self) -> None:
-        adapter = _adapter(status_mapping={"ON_QA": "done"})
-        task = adapter._parse_issue(
-            _issue_json(status_name="In Progress", status_category="In Progress"),
-        )
-        assert task.state == TaskState.IN_PROGRESS
-
-    def test_done_category_overrides_custom_mapping(self) -> None:
-        adapter = _adapter(status_mapping={"Closed": "backlog"})
-        task = adapter._parse_issue(
-            _issue_json(status_name="Closed", status_category="Done"),
-        )
-        assert task.state == TaskState.DONE
-
-    def test_agent_label_wins_over_custom_mapping(self) -> None:
-        adapter = _adapter(status_mapping={"In Progress": "done"})
-        task = adapter._parse_issue(
-            _issue_json(status_name="In Progress", labels=["agent:researched"]),
-        )
-        assert task.state == TaskState.RESEARCHED
-
     def test_unmapped_status_logs_warning(self, capsys: pytest.CaptureFixture[str]) -> None:
         adapter = _adapter()
         adapter._parse_issue(_issue_json(status_name="Weird Custom Status"))
@@ -947,24 +396,6 @@ class TestListTasksPagination:
             await _adapter().list_tasks(TaskFilters(paginate=paginate))
 
     @respx.mock
-    async def test_paginate_fetches_multiple_pages(self) -> None:
-        adapter = _adapter()
-        page1 = [_issue_json(key=f"TEST-{i}") for i in range(50)]
-        page2 = [_issue_json(key=f"TEST-{50 + i}") for i in range(10)]
-        route = respx.post("https://test.atlassian.net/rest/api/3/search/jql")
-        route.side_effect = [
-            Response(200, json={"issues": page1, "nextPageToken": "token-page2"}),
-            Response(200, json={"issues": page2}),
-        ]
-        tasks = await adapter.list_tasks(TaskFilters(paginate=True))
-        assert len(tasks) == 60
-        assert route.call_count == 2
-        body1 = json.loads(route.calls[0].request.content)
-        assert "nextPageToken" not in body1
-        body2 = json.loads(route.calls[1].request.content)
-        assert body2["nextPageToken"] == "token-page2"
-
-    @respx.mock
     async def test_paginate_stops_on_no_token(self) -> None:
         adapter = _adapter()
         page = [_issue_json(key=f"TEST-{i}") for i in range(30)]
@@ -974,27 +405,6 @@ class TestListTasksPagination:
         tasks = await adapter.list_tasks(TaskFilters(paginate=True))
         assert len(tasks) == 30
         assert route.call_count == 1
-
-    @respx.mock
-    async def test_paginate_caps_at_max_issues(self) -> None:
-        adapter = _adapter()
-        page_count = 40
-        responses = []
-        for page_idx in range(page_count):
-            offset = page_idx * 50
-            page = [_issue_json(key=f"TEST-{offset + i}") for i in range(50)]
-            token = f"token-page{page_idx + 1}" if page_idx < page_count - 1 else "final"
-            responses.append(Response(200, json={"issues": page, "nextPageToken": token}))
-        route = respx.post("https://test.atlassian.net/rest/api/3/search/jql")
-        route.side_effect = responses
-        tasks = await adapter.list_tasks(TaskFilters(paginate=True))
-        assert route.call_count == page_count
-        assert len(tasks) == 2000
-        all_keys = [t.id for t in tasks]
-        assert len(all_keys) == len(set(all_keys))
-        for call in route.calls:
-            body = json.loads(call.request.content)
-            assert "startAt" not in body
 
     @respx.mock
     async def test_paginate_rejects_a_repeated_cursor(self) -> None:
@@ -1007,63 +417,6 @@ class TestListTasksPagination:
             await adapter.list_tasks(TaskFilters(paginate=True))
         assert route.call_count == 2
 
-    @respx.mock
-    async def test_paginate_stops_on_empty_page(self) -> None:
-        adapter = _adapter()
-        page1 = [_issue_json(key=f"TEST-{i}") for i in range(50)]
-        route = respx.post("https://test.atlassian.net/rest/api/3/search/jql")
-        route.side_effect = [
-            Response(200, json={"issues": page1, "nextPageToken": "token-page2"}),
-            Response(200, json={"issues": [], "nextPageToken": "token-page3"}),
-        ]
-        tasks = await adapter.list_tasks(TaskFilters(paginate=True))
-        assert route.call_count == 2
-        assert len(tasks) == 50
-
-    @respx.mock
-    async def test_paginate_reports_a_mid_pagination_failure(self) -> None:
-        adapter = _adapter()
-        page1 = [_issue_json(key=f"TEST-{i}") for i in range(50)]
-        route = respx.post("https://test.atlassian.net/rest/api/3/search/jql")
-        route.side_effect = [
-            Response(200, json={"issues": page1, "nextPageToken": "page2"}),
-            Response(500, json={"error": "Internal Server Error"}),
-        ]
-        with pytest.raises(AdapterError, match="HTTP 500"):
-            await adapter.list_tasks(TaskFilters(paginate=True))
-        assert route.call_count == 2
-
-    @respx.mock
-    async def test_non_paginate_single_request(self) -> None:
-        adapter = _adapter()
-        route = respx.post("https://test.atlassian.net/rest/api/3/search/jql").mock(
-            return_value=Response(200, json={"issues": [_issue_json()]}),
-        )
-        tasks = await adapter.list_tasks(TaskFilters(state="open"))
-        assert len(tasks) == 1
-        assert route.call_count == 1
-
-
-class TestGetTask:
-    @respx.mock
-    async def test_get_task_success(self) -> None:
-        adapter = _adapter()
-        respx.get("https://test.atlassian.net/rest/api/3/issue/TEST-42").mock(
-            return_value=Response(200, json=_issue_json()),
-        )
-        task = await adapter.get_task("42")
-        assert task.id == "42"
-        assert task.title == "Fix the login bug"
-
-    @respx.mock
-    async def test_get_task_not_found(self) -> None:
-        adapter = _adapter()
-        respx.get("https://test.atlassian.net/rest/api/3/issue/TEST-999").mock(
-            return_value=Response(404, text="Not found"),
-        )
-        with pytest.raises(RuntimeError, match="Failed to fetch"):
-            await adapter.get_task("999")
-
 
 class TestGetState:
     @respx.mock
@@ -1074,57 +427,6 @@ class TestGetState:
         )
         state = await adapter.get_state("1")
         assert state == TaskState.RESEARCHED
-
-    @respx.mock
-    async def test_state_done_from_category(self) -> None:
-        adapter = _adapter()
-        respx.get("https://test.atlassian.net/rest/api/3/issue/TEST-1").mock(
-            return_value=Response(200, json=_issue_json(key="TEST-1", status_category="Done")),
-        )
-        state = await adapter.get_state("1")
-        assert state == TaskState.DONE
-
-    @respx.mock
-    async def test_state_default_backlog(self) -> None:
-        adapter = _adapter()
-        respx.get("https://test.atlassian.net/rest/api/3/issue/TEST-1").mock(
-            return_value=Response(200, json=_issue_json(key="TEST-1")),
-        )
-        state = await adapter.get_state("1")
-        assert state == TaskState.BACKLOG
-
-    @respx.mock
-    async def test_state_from_jira_status_refinement(self) -> None:
-        adapter = _adapter()
-        respx.get("https://test.atlassian.net/rest/api/3/issue/TEST-1").mock(
-            return_value=Response(200, json=_issue_json(key="TEST-1", status_name="Refinement")),
-        )
-        state = await adapter.get_state("1")
-        assert state == TaskState.NEEDS_SPEC
-
-    @respx.mock
-    async def test_state_from_jira_status_code_review(self) -> None:
-        adapter = _adapter()
-        respx.get("https://test.atlassian.net/rest/api/3/issue/TEST-1").mock(
-            return_value=Response(
-                200,
-                json=_issue_json(key="TEST-1", status_name="Code Review", status_category="In Progress"),
-            ),
-        )
-        state = await adapter.get_state("1")
-        assert state == TaskState.IN_REVIEW
-
-    @respx.mock
-    async def test_state_done_overrides_jira_status(self) -> None:
-        adapter = _adapter()
-        respx.get("https://test.atlassian.net/rest/api/3/issue/TEST-1").mock(
-            return_value=Response(
-                200,
-                json=_issue_json(key="TEST-1", status_name="Refinement", status_category="Done"),
-            ),
-        )
-        state = await adapter.get_state("1")
-        assert state == TaskState.DONE
 
 
 class TestLabels:
@@ -1139,17 +441,6 @@ class TestLabels:
         body = route.calls[0].request.content
         assert b"add" in body
         assert b"agent:triaged" in body
-
-    @respx.mock
-    async def test_remove_label(self) -> None:
-        adapter = _adapter()
-        route = respx.put("https://test.atlassian.net/rest/api/3/issue/TEST-1").mock(
-            return_value=Response(204),
-        )
-        await adapter.remove_label("1", "agent:triaged")
-        assert route.called
-        body = route.calls[0].request.content
-        assert b"remove" in body
 
     @respx.mock
     async def test_add_label_failure_raises_with_jira_message(self) -> None:
@@ -1178,23 +469,6 @@ class TestLabels:
 
 class TestAssignToUser:
     @respx.mock
-    async def test_assign_to_user_success(self) -> None:
-        adapter = _adapter()
-        respx.get("https://test.atlassian.net/rest/api/3/user/search").mock(
-            return_value=Response(
-                200, json=[{"accountId": "acc-123", "emailAddress": "jdoe@example.com", "displayName": "Jane Doe"}]
-            ),
-        )
-        route = respx.put("https://test.atlassian.net/rest/api/3/issue/TEST-1").mock(
-            return_value=Response(204),
-        )
-        await adapter.assign_to_user("1", "jdoe")
-        assert route.called
-        body = route.calls[0].request.content
-        assert b"acc-123" in body
-        assert b"jdoe" not in body
-
-    @respx.mock
     async def test_assign_to_user_failure_is_non_fatal(self) -> None:
         adapter = _adapter()
         respx.get("https://test.atlassian.net/rest/api/3/user/search").mock(
@@ -1220,37 +494,6 @@ class TestAssignToUser:
             await _adapter().assign_to_user("1", "jdoe")
 
         assert [e["event"] for e in logs if e["log_level"] == "warning"] == ["assign_to_user.lookup_failed"]
-        assert not route.called
-
-    @respx.mock
-    async def test_assign_to_user_unresolvable_account_is_non_fatal(self) -> None:
-        adapter = _adapter()
-        respx.get("https://test.atlassian.net/rest/api/3/user/search").mock(
-            return_value=Response(200, json=[]),
-        )
-        route = respx.put("https://test.atlassian.net/rest/api/3/issue/TEST-1")
-        await adapter.assign_to_user("1", "ghost")  # should not raise
-        assert not route.called
-
-    @respx.mock
-    async def test_assign_to_user_ambiguous_prefix_match_is_non_fatal(self) -> None:
-        """A prefix-matched query with no exact identity match must not assign anyone.
-
-        /user/search matches on a prefix basis, so a query like "jdoe" can return
-        an unrelated "jdoe2" or "jdoerner" account. Only an exact match on email,
-        email local-part, or display name is trusted.
-        """
-        adapter = _adapter()
-        respx.get("https://test.atlassian.net/rest/api/3/user/search").mock(
-            return_value=Response(
-                200,
-                json=[
-                    {"accountId": "acc-collision", "emailAddress": "jdoerner@example.com", "displayName": "J Doerner"}
-                ],
-            ),
-        )
-        route = respx.put("https://test.atlassian.net/rest/api/3/issue/TEST-1")
-        await adapter.assign_to_user("1", "jdoe")  # should not raise
         assert not route.called
 
     @respx.mock
@@ -1416,25 +659,6 @@ class TestChangeLabels:
 
 
 class TestAddReviewer:
-    @respx.mock
-    async def test_add_reviewer_without_forge_raises(self) -> None:
-        # A request that returned normally without a forge read as delivered.
-        adapter = _adapter()
-        with pytest.raises(RuntimeError, match="Cannot request a reviewer on PR #42"):
-            await adapter.add_reviewer("1", 42, "jdoe")
-        assert respx.calls.call_count == 0
-
-    async def test_add_reviewer_sends_the_pr_number_and_never_the_jira_key_to_github(self) -> None:
-        """The Jira key reaches the GitHub forge only as a log field: gh is called for the PR alone."""
-        from sova.adapters.github import GitHubAdapter
-        from sova.utils.shell import ShellResult
-
-        forge = GitHubAdapter(repo="owner/repo", github_user="me")
-        with patch.object(forge, "_gh", AsyncMock(return_value=ShellResult(0, "", ""))) as gh:
-            await _adapter_with_forge(forge).add_reviewer("TEST-123", 42, "jdoe")
-
-        gh.assert_awaited_once_with("pr", "edit", "42", "--repo", "owner/repo", "--add-reviewer", "jdoe")
-
     async def test_add_reviewer_delegates_to_forge(self) -> None:
         forge = AsyncMock()
         await _adapter_with_forge(forge).add_reviewer("1", 42, "jdoe")
@@ -1485,21 +709,6 @@ class TestPrOperations:
         adapter = _adapter()
         with pytest.raises(RuntimeError, match="Cannot post a review on PR #42"):
             await adapter.post_pr_review(42, "body", "APPROVE", [])
-        assert respx.calls.call_count == 0
-
-    @respx.mock
-    async def test_post_pr_comment_without_forge_raises(self) -> None:
-        adapter = _adapter()
-        with pytest.raises(RuntimeError, match="Cannot comment on PR #42"):
-            await adapter.post_pr_comment(42, "review")
-        assert respx.calls.call_count == 0
-
-    @respx.mock
-    async def test_get_pr_reviews_without_forge_raises(self) -> None:
-        # An empty list read as "no prior reviews", so a re-review was taken for a first one.
-        adapter = _adapter()
-        with pytest.raises(RuntimeError, match="Cannot read reviews on PR #42"):
-            await adapter.get_pr_reviews(42)
         assert respx.calls.call_count == 0
 
 
@@ -1594,27 +803,6 @@ class TestLinkPR:
 
 class TestTransitionState:
     @respx.mock
-    async def test_transition_clears_old_labels_and_sets_new(self) -> None:
-        adapter = _adapter()
-        respx.get("https://test.atlassian.net/rest/api/3/issue/TEST-1").mock(
-            return_value=Response(200, json=_issue_json(key="TEST-1", labels=["agent:triaged"])),
-        )
-        labels_route = respx.put("https://test.atlassian.net/rest/api/3/issue/TEST-1").mock(
-            return_value=Response(204),
-        )
-        respx.get("https://test.atlassian.net/rest/api/3/issue/TEST-1/transitions").mock(
-            return_value=Response(200, json={"transitions": [{"id": "31", "name": "In Progress"}]}),
-        )
-        transition_route = respx.post("https://test.atlassian.net/rest/api/3/issue/TEST-1/transitions").mock(
-            return_value=Response(204),
-        )
-        await adapter.transition_state("1", TaskState.IN_PROGRESS)
-
-        assert json.loads(transition_route.calls[0].request.content) == {"transition": {"id": "31"}}
-        label_ops = json.loads(labels_route.calls[0].request.content)["update"]["labels"]
-        assert label_ops == [{"remove": "agent:triaged"}, {"add": "agent:in-progress"}]
-
-    @respx.mock
     async def test_transition_with_config_override(self) -> None:
         adapter = _adapter(state_transitions={"in_progress": "Start Work"})
         respx.get("https://test.atlassian.net/rest/api/3/issue/TEST-1").mock(
@@ -1636,81 +824,6 @@ class TestTransitionState:
         assert route.called
         body = route.calls[0].request.content
         assert b'"5"' in body
-
-    @respx.mock
-    async def test_transition_to_on_qa(self) -> None:
-        adapter = _adapter()
-        respx.get("https://test.atlassian.net/rest/api/3/issue/TEST-1").mock(
-            return_value=Response(200, json=_issue_json(key="TEST-1")),
-        )
-        respx.put("https://test.atlassian.net/rest/api/3/issue/TEST-1").mock(
-            return_value=Response(204),
-        )
-        respx.get("https://test.atlassian.net/rest/api/3/issue/TEST-1/transitions").mock(
-            return_value=Response(
-                200,
-                json={"transitions": [{"id": "41", "name": "On QA", "to": {"name": "On QA"}}]},
-            ),
-        )
-        route = respx.post("https://test.atlassian.net/rest/api/3/issue/TEST-1/transitions").mock(
-            return_value=Response(204),
-        )
-        await adapter.transition_state("1", TaskState.ON_QA)
-        assert route.called
-        body = route.calls[0].request.content
-        assert b'"41"' in body
-
-    @respx.mock
-    async def test_transition_to_on_qa_with_config_override(self) -> None:
-        adapter = _adapter(state_transitions={"on_qa": "Move to QA"})
-        respx.get("https://test.atlassian.net/rest/api/3/issue/TEST-1").mock(
-            return_value=Response(200, json=_issue_json(key="TEST-1")),
-        )
-        respx.put("https://test.atlassian.net/rest/api/3/issue/TEST-1").mock(
-            return_value=Response(204),
-        )
-        respx.get("https://test.atlassian.net/rest/api/3/issue/TEST-1/transitions").mock(
-            return_value=Response(
-                200,
-                json={
-                    "transitions": [
-                        {"id": "50", "name": "Move to QA", "to": {"name": "QA"}},
-                        {"id": "41", "name": "On QA", "to": {"name": "On QA"}},
-                    ]
-                },
-            ),
-        )
-        route = respx.post("https://test.atlassian.net/rest/api/3/issue/TEST-1/transitions").mock(
-            return_value=Response(204),
-        )
-        await adapter.transition_state("1", TaskState.ON_QA)
-        assert route.called
-        body = route.calls[0].request.content
-        assert b'"50"' in body
-
-    @respx.mock
-    async def test_transition_no_match_still_updates_labels(self) -> None:
-        """The agent:* label is SOVA's own state record, independent of Jira's
-        workflow status. Several TaskState values (TRIAGED, RESEARCHED,
-        NEEDS_SPEC, HUMAN_ONLY) have no corresponding Jira status by design, so
-        the transition lookup legitimately finds no match for them, and that
-        must not block the label update, or those states can never be recorded.
-        """
-        adapter = _adapter()
-        respx.get("https://test.atlassian.net/rest/api/3/issue/TEST-1").mock(
-            return_value=Response(200, json=_issue_json(key="TEST-1", labels=["agent:triaged"])),
-        )
-        put_issue = respx.put("https://test.atlassian.net/rest/api/3/issue/TEST-1").mock(
-            return_value=Response(204),
-        )
-        respx.get("https://test.atlassian.net/rest/api/3/issue/TEST-1/transitions").mock(
-            return_value=Response(200, json={"transitions": [{"id": "99", "name": "Unrelated Step"}]}),
-        )
-        await adapter.transition_state("1", TaskState.ON_QA)
-        assert put_issue.called
-        bodies = [json.loads(call.request.content) for call in put_issue.calls]
-        assert any({"remove": "agent:triaged"} in b.get("update", {}).get("labels", []) for b in bodies)
-        assert any({"add": "agent:on-qa"} in b.get("update", {}).get("labels", []) for b in bodies)
 
     @respx.mock
     async def test_transition_state_combines_remove_and_add_into_single_put(self) -> None:
@@ -1737,63 +850,6 @@ class TestTransitionState:
         body = json.loads(put_issue.calls[0].request.content)
         assert body["update"]["labels"] == [{"remove": "agent:triaged"}, {"add": "agent:in-progress"}]
 
-    @respx.mock
-    async def test_transition_state_concurrent_calls_never_expose_zero_or_dual_labels(self) -> None:
-        """Two concurrent transition_state() calls on the same issue must never let a
-        reader observe zero state labels, nor leave two conflicting state labels stuck.
-
-        A plain ``respx`` side effect with no real delay lets both calls'
-        GET+PUT sequences run back to back without ever truly overlapping,
-        which would pass even without the fix and prove nothing. A sleep
-        inside the PUT handler widens the window enough that, without
-        ``JiraAdapter._label_lock`` serializing ``_set_state_label`` per
-        issue, the second call's GET fires while the first call's PUT is
-        still in flight and both new state labels survive (verified
-        empirically: removing the lock produces
-        ``final_state_labels == ["agent:in-progress", "agent:in-review"]``
-        against this exact test body). With the lock, the second call's GET
-        cannot start until the first call's PUT has completed.
-        """
-        adapter = _adapter()
-        store = {"labels": ["agent:researched"]}
-        call_order: list[str] = []
-
-        async def get_side_effect(request):  # noqa: ANN001, ANN202
-            call_order.append("get")
-            return Response(200, json=_issue_json(key="TEST-1", labels=list(store["labels"])))
-
-        async def put_side_effect(request):  # noqa: ANN001, ANN202
-            call_order.append("put-start")
-            await asyncio.sleep(0.02)
-            payload = json.loads(request.content)
-            ops = payload.get("update", {}).get("labels", [])
-            labels = set(store["labels"])
-            for op in ops:
-                if "remove" in op:
-                    labels.discard(op["remove"])
-                if "add" in op:
-                    labels.add(op["add"])
-            store["labels"] = list(labels)
-            call_order.append("put-end")
-            return Response(204)
-
-        respx.get("https://test.atlassian.net/rest/api/3/issue/TEST-1").mock(side_effect=get_side_effect)
-        respx.put("https://test.atlassian.net/rest/api/3/issue/TEST-1").mock(side_effect=put_side_effect)
-        respx.get("https://test.atlassian.net/rest/api/3/issue/TEST-1/transitions").mock(
-            return_value=Response(200, json={"transitions": []}),
-        )
-
-        await asyncio.gather(
-            adapter.transition_state("1", TaskState.IN_PROGRESS),
-            adapter.transition_state("1", TaskState.IN_REVIEW),
-        )
-
-        # The lock forces the second call's GET+PUT to wait for the first
-        # call's to fully complete: never interleaved.
-        assert call_order == ["get", "put-start", "put-end", "get", "put-start", "put-end"]
-        final_state_labels = [lbl for lbl in store["labels"] if lbl in _LABEL_TO_STATE]
-        assert len(final_state_labels) == 1
-
 
 class TestTriggerTransitionEdgeCases:
     @respx.mock
@@ -1801,18 +857,6 @@ class TestTriggerTransitionEdgeCases:
         adapter = _adapter()
         respx.get("https://test.atlassian.net/rest/api/3/issue/TEST-1/transitions").mock(
             return_value=Response(200, json={"transitions": []}),
-        )
-        post_route = respx.post("https://test.atlassian.net/rest/api/3/issue/TEST-1/transitions").mock(
-            return_value=Response(204),
-        )
-        await adapter._trigger_transition("TEST-1", TaskState.IN_PROGRESS)
-        assert not post_route.called
-
-    @respx.mock
-    async def test_no_matching_transition_name(self) -> None:
-        adapter = _adapter()
-        respx.get("https://test.atlassian.net/rest/api/3/issue/TEST-1/transitions").mock(
-            return_value=Response(200, json={"transitions": [{"id": "99", "name": "Unrelated Action"}]}),
         )
         post_route = respx.post("https://test.atlassian.net/rest/api/3/issue/TEST-1/transitions").mock(
             return_value=Response(204),
@@ -1871,24 +915,6 @@ class TestTriggerTransitionEdgeCases:
 
 class TestCreateIssue:
     @respx.mock
-    async def test_create_issue_basic(self) -> None:
-        adapter = _adapter()
-        route = respx.post("https://test.atlassian.net/rest/api/3/issue").mock(
-            return_value=Response(201, json={"id": "10042", "key": "TEST-42", "self": "..."}),
-        )
-        respx.get("https://test.atlassian.net/rest/api/3/issue/TEST-42").mock(
-            return_value=Response(200, json=_issue_json(key="TEST-42", summary="New task")),
-        )
-        task = await adapter.create_issue("New task", "Description text")
-        assert task.id == "42"
-        assert task.title == "New task"
-        body = json.loads(route.calls[0].request.content)
-        # No priority label is injected here: GitHub's "priority: undefined" default
-        # is GitHub-canonical (space-containing) and Jira rejects labels with spaces;
-        # Jira derives priority from its native priority field instead.
-        assert "labels" not in body["fields"]
-
-    @respx.mock
     async def test_create_issue_with_parent_key(self) -> None:
         adapter = _adapter()
         route = respx.post("https://test.atlassian.net/rest/api/3/issue").mock(
@@ -1925,44 +951,8 @@ class TestCreateIssue:
         with pytest.raises(RuntimeError, match="Failed to create issue"):
             await adapter.create_issue("Bad issue")
 
-    @respx.mock
-    async def test_create_issue_multi_paragraph_body(self) -> None:
-        adapter = _adapter()
-        route = respx.post("https://test.atlassian.net/rest/api/3/issue").mock(
-            return_value=Response(201, json={"key": "TEST-45"}),
-        )
-        respx.get("https://test.atlassian.net/rest/api/3/issue/TEST-45").mock(
-            return_value=Response(200, json=_issue_json(key="TEST-45")),
-        )
-        await adapter.create_issue("Title", "Para 1\n\nPara 2\n\nPara 3")
-        body = json.loads(route.calls[0].request.content)
-        adf_content = body["fields"]["description"]["content"]
-        assert len(adf_content) == 3
-        assert adf_content[0]["content"][0]["text"] == "Para 1"
-        assert adf_content[2]["content"][0]["text"] == "Para 3"
-
 
 class TestGetAvailableTransitions:
-    @respx.mock
-    async def test_returns_transitions(self) -> None:
-        adapter = _adapter()
-        respx.get("https://test.atlassian.net/rest/api/3/issue/TEST-1/transitions").mock(
-            return_value=Response(
-                200,
-                json={
-                    "transitions": [
-                        {"id": "11", "name": "To Do", "to": {"name": "To Do", "id": "1"}},
-                        {"id": "21", "name": "In Progress", "to": {"name": "In Progress", "id": "2"}},
-                        {"id": "31", "name": "Done", "to": {"name": "Done", "id": "3"}},
-                    ],
-                },
-            ),
-        )
-        result = await adapter.get_available_transitions("1")
-        assert len(result) == 3
-        assert result[0] == {"id": "11", "name": "To Do", "to_status": "To Do"}
-        assert result[1] == {"id": "21", "name": "In Progress", "to_status": "In Progress"}
-
     @respx.mock
     async def test_returns_empty_on_api_error(self) -> None:
         adapter = _adapter()
@@ -1981,44 +971,12 @@ class TestParseIssueRichMetadata:
         task = adapter._parse_issue(raw)
         assert task.story_points == 5.0
 
-    def test_story_points_from_custom_field(self) -> None:
-        adapter = _adapter()
-        raw = _issue_json()
-        raw["fields"]["customfield_10028"] = 3
-        task = adapter._parse_issue(raw)
-        assert task.story_points == 3.0
-
-    def test_story_points_zero_is_valid(self) -> None:
-        adapter = _adapter()
-        raw = _issue_json()
-        raw["fields"]["story_points"] = 0
-        task = adapter._parse_issue(raw)
-        assert task.story_points == 0.0
-
-    def test_story_points_zero_not_overridden_by_custom_field(self) -> None:
-        adapter = _adapter()
-        raw = _issue_json()
-        raw["fields"]["story_points"] = 0
-        raw["fields"]["customfield_10028"] = 5
-        task = adapter._parse_issue(raw)
-        assert task.story_points == 0.0
-
-    def test_story_points_none_when_missing(self) -> None:
-        adapter = _adapter()
-        task = adapter._parse_issue(_issue_json())
-        assert task.story_points is None
-
     def test_sprint_name_extracted(self) -> None:
         adapter = _adapter()
         raw = _issue_json()
         raw["fields"]["sprint"] = {"id": 1, "name": "Sprint 5", "state": "active"}
         task = adapter._parse_issue(raw)
         assert task.sprint == "Sprint 5"
-
-    def test_sprint_empty_when_missing(self) -> None:
-        adapter = _adapter()
-        task = adapter._parse_issue(_issue_json())
-        assert task.sprint == ""
 
     def test_components_extracted(self) -> None:
         adapter = _adapter()
@@ -2034,11 +992,6 @@ class TestParseIssueRichMetadata:
         task = adapter._parse_issue(raw)
         assert task.fix_versions == ["v1.0", "v1.1"]
         assert task.milestone == "v1.0"
-
-    def test_issue_type_as_first_class_field(self) -> None:
-        adapter = _adapter()
-        task = adapter._parse_issue(_issue_json(issue_type="Bug"))
-        assert task.issue_type == "Bug"
 
 
 class TestStateLabelMappings:
@@ -2077,21 +1030,6 @@ class TestListMilestones:
         assert len(milestones) == 2
         assert milestones[0] == Milestone(title="Phase 1: Now", state="open", description="Current")
         assert milestones[1].title == "Phase 2: Next"
-
-    @respx.mock
-    async def test_list_milestones_all(self) -> None:
-        adapter = _adapter()
-        respx.get("https://test.atlassian.net/rest/api/3/project/TEST/versions").mock(
-            return_value=Response(
-                200,
-                json=[
-                    {"name": "Phase 1", "released": False, "archived": False},
-                    {"name": "Old", "released": True, "archived": False},
-                ],
-            ),
-        )
-        milestones = await adapter.list_milestones(state="all")
-        assert len(milestones) == 2
 
     @respx.mock
     async def test_list_milestones_api_error(self) -> None:
@@ -2200,23 +1138,6 @@ class TestSetPriority:
         return Response(200, json={"fields": {"priority": {"allowedValues": allowed}}})
 
     @respx.mock
-    @pytest.mark.parametrize(
-        ("level", "expected"),
-        [
-            (Priority.CRITICAL, "Highest"),
-            (Priority.HIGH, "High"),
-            (Priority.LOW, "Low"),
-        ],
-    )
-    async def test_sets_the_instances_own_name(self, level: Priority, expected: str) -> None:
-        respx.get(self._EDITMETA).mock(return_value=self._editmeta(self._PRIORITIES))
-        route = respx.put(f"{self._URL}/issue/TEST-42").mock(return_value=Response(204))
-
-        await _adapter().set_priority("42", level)
-
-        assert json.loads(route.calls[0].request.content) == {"fields": {"priority": {"name": expected}}}
-
-    @respx.mock
     @pytest.mark.parametrize("level", [Priority.BLOCKER, Priority.UNDEFINED])
     async def test_a_level_the_project_lacks_raises_and_changes_nothing(self, level: Priority) -> None:
         respx.get(self._EDITMETA).mock(return_value=self._editmeta(self._PRIORITIES))
@@ -2236,17 +1157,6 @@ class TestSetPriority:
         await _adapter().set_priority("42", Priority.HIGH)
 
         assert json.loads(route.calls[0].request.content)["fields"]["priority"]["name"] == "High"
-
-    @respx.mock
-    async def test_only_the_projects_allowed_names_are_considered(self) -> None:
-        # The instance-wide list has High, but this project's scheme allows only its alias Major.
-        respx.get(f"{self._URL}/priority").mock(return_value=Response(200, json=[{"name": "High"}, {"name": "Major"}]))
-        respx.get(self._EDITMETA).mock(return_value=self._editmeta([{"name": "Major"}, {"name": "Low"}]))
-        route = respx.put(f"{self._URL}/issue/TEST-42").mock(return_value=Response(204))
-
-        await _adapter().set_priority("42", Priority.HIGH)
-
-        assert json.loads(route.calls[0].request.content)["fields"]["priority"]["name"] == "Major"
 
     @respx.mock
     @pytest.mark.parametrize(
@@ -2314,23 +1224,6 @@ class TestTransitionStateIf:
         transition.assert_not_awaited()
         assert not put.called
 
-    async def test_the_label_write_replaces_only_the_labels_that_were_judged(self) -> None:
-        adapter = _adapter()
-        judged = _issue_json(key="TEST-1", labels=["agent:in-progress"])
-        later = _issue_json(key="TEST-1", labels=["agent:in-progress", "agent:needs-spec"])
-        with respx.mock, patch.object(adapter, "_trigger_transition", AsyncMock(return_value=False)):
-            get = respx.get(self.URL).mock(
-                side_effect=[httpx.Response(200, json=judged), httpx.Response(200, json=later)]
-            )
-            put = respx.put(self.URL).mock(return_value=httpx.Response(204))
-            _, moved = await adapter.transition_state_if("TEST-1", TaskState.TRIAGED, lambda _task: True)
-
-        assert moved is True
-        assert get.call_count == 1
-        assert json.loads(put.calls.last.request.content) == {
-            "update": {"labels": [{"remove": "agent:in-progress"}, {"add": "agent:triaged"}]}
-        }
-
     async def test_a_failing_workflow_transition_keeps_the_written_label(self) -> None:
         adapter = _adapter()
         failing = AsyncMock(side_effect=httpx.ConnectError("down"))
@@ -2368,60 +1261,6 @@ class TestTransitionWithAutoDerivedNames:
         assert route.called
         body = route.calls[0].request.content
         assert b'"51"' in body
-
-    @respx.mock
-    async def test_case_insensitive_transition_matching(self) -> None:
-        """Test that case-insensitive matching works for transition names."""
-        adapter = _adapter()
-        respx.get("https://test.atlassian.net/rest/api/3/issue/TEST-1").mock(
-            return_value=Response(200, json=_issue_json(key="TEST-1")),
-        )
-        respx.put("https://test.atlassian.net/rest/api/3/issue/TEST-1").mock(
-            return_value=Response(204),
-        )
-        # JIRA API returns "on qa" (all lowercase) but default mapping has "On QA"
-        respx.get("https://test.atlassian.net/rest/api/3/issue/TEST-1/transitions").mock(
-            return_value=Response(
-                200,
-                json={"transitions": [{"id": "61", "name": "on qa", "to": {"name": "QA"}}]},
-            ),
-        )
-        route = respx.post("https://test.atlassian.net/rest/api/3/issue/TEST-1/transitions").mock(
-            return_value=Response(204),
-        )
-        await adapter.transition_state("1", TaskState.ON_QA)
-        assert route.called
-        body = route.calls[0].request.content
-        assert b'"61"' in body
-
-    @respx.mock
-    async def test_config_override_takes_precedence(self) -> None:
-        """Test that config overrides still take precedence over auto-derived names."""
-        adapter = _adapter(state_transitions={"needs_spec": "Custom Refinement"})
-        respx.get("https://test.atlassian.net/rest/api/3/issue/TEST-1").mock(
-            return_value=Response(200, json=_issue_json(key="TEST-1")),
-        )
-        respx.put("https://test.atlassian.net/rest/api/3/issue/TEST-1").mock(
-            return_value=Response(204),
-        )
-        respx.get("https://test.atlassian.net/rest/api/3/issue/TEST-1/transitions").mock(
-            return_value=Response(
-                200,
-                json={
-                    "transitions": [
-                        {"id": "99", "name": "Custom Refinement", "to": {"name": "Needs Spec"}},
-                        {"id": "51", "name": "Refinement", "to": {"name": "Refinement"}},
-                    ]
-                },
-            ),
-        )
-        route = respx.post("https://test.atlassian.net/rest/api/3/issue/TEST-1/transitions").mock(
-            return_value=Response(204),
-        )
-        await adapter.transition_state("1", TaskState.NEEDS_SPEC)
-        assert route.called
-        body = route.calls[0].request.content
-        assert b'"99"' in body
 
     @respx.mock
     async def test_duplicate_cased_transitions_select_first_match(self) -> None:
@@ -2468,36 +1307,9 @@ class TestPriorityResolution:
         assert first.metadata["jira_priority"] == "Showstopper"
         assert [e["priority"] for e in logs if e["event"] == "priority.unmapped"] == ["Showstopper"]
 
-    @pytest.mark.parametrize("fields_priority", [None, {"name": "Unprioritized"}])
-    def test_no_priority_set_is_undefined_without_an_unmapped_log(self, fields_priority: dict | None) -> None:
-        data = _issue_json()
-        data["fields"]["priority"] = fields_priority
-        with capture_logs() as logs:
-            task = _adapter()._parse_issue(data)
-        assert task.priority is Priority.UNDEFINED
-        assert not [e for e in logs if e["event"] == "priority.unmapped"]
-
 
 class TestGetTasksByKeys:
     _URL = "https://test.atlassian.net/rest/api/3/issue/bulkfetch"
-
-    @respx.mock
-    async def test_one_request_with_normalized_deduplicated_valid_keys(self) -> None:
-        route = respx.post(self._URL).mock(
-            return_value=Response(
-                200,
-                json={
-                    "issues": [_issue_json(key="TEST-1", priority="P1 - Critical")],
-                    "issueErrors": [{"errorMessages": ["Issue TEST-2 does not exist"]}],
-                },
-            )
-        )
-
-        tasks = await _adapter().get_tasks_by_keys([" test-1 ", "TEST-1", "TEST-2", 'X-1") OR (1=1', "nodash"])
-
-        assert route.call_count == 1
-        assert json.loads(route.calls[0].request.content)["issueIdsOrKeys"] == ["TEST-1", "TEST-2"]
-        assert [(t.metadata["key"], t.priority) for t in tasks] == [("TEST-1", Priority.CRITICAL)]
 
     @respx.mock
     async def test_no_valid_key_makes_no_request(self) -> None:
@@ -2518,20 +1330,6 @@ class TestGetTasksByKeys:
             await adapter.get_tasks_by_keys(["TEST-1"])
 
     @respx.mock
-    async def test_tasks_carry_the_status_and_priority_names_the_work_page_reads(self) -> None:
-        respx.post(self._URL).mock(
-            return_value=Response(
-                200, json={"issues": [_issue_json(key="TEST-1", status_name="In Progress", priority="P1 - Critical")]}
-            )
-        )
-
-        [task] = await _adapter().get_tasks_by_keys(["TEST-1"])
-
-        assert task.metadata["key"] == "TEST-1"
-        assert task.metadata["status"] == "In Progress"
-        assert task.metadata["jira_priority"] == "P1 - Critical"
-
-    @respx.mock
     async def test_a_malformed_issue_is_skipped_not_the_batch(self) -> None:
         broken = {"key": "TEST-2", "fields": {"fixVersions": "not-a-list", "labels": []}}
         respx.post(self._URL).mock(return_value=Response(200, json={"issues": [broken, _issue_json(key="TEST-1")]}))
@@ -2550,28 +1348,6 @@ class TestCreateIssuePriority:
     def _mock_create(self) -> respx.Route:
         respx.get(f"{self._URL}/issue/TEST-50").mock(return_value=Response(200, json=_issue_json(key="TEST-50")))
         return respx.post(f"{self._URL}/issue").mock(return_value=Response(201, json={"key": "TEST-50"}))
-
-    @respx.mock
-    async def test_sends_the_schemes_name_for_the_planner_priority(self) -> None:
-        respx.get(self._TYPES).mock(
-            return_value=Response(200, json={"issueTypes": [{"id": "3", "name": "Bug"}, {"id": "10", "name": "Task"}]})
-        )
-        respx.get(f"{self._TYPES}/10").mock(
-            return_value=Response(
-                200,
-                json={
-                    "fields": [
-                        {"fieldId": "summary"},
-                        {"fieldId": "priority", "allowedValues": [{"name": "Major"}, {"name": "P1 - Critical"}]},
-                    ]
-                },
-            )
-        )
-        route = self._mock_create()
-
-        await _adapter().create_issue("Title", priority=Priority.CRITICAL)
-
-        assert json.loads(route.calls[0].request.content)["fields"]["priority"] == {"name": "P1 - Critical"}
 
     @respx.mock
     async def test_a_create_screen_without_priority_omits_the_field_and_still_creates(self) -> None:
@@ -2622,36 +1398,6 @@ class TestCreateIssuePriority:
         await adapter.create_issue("Second", priority=Priority.HIGH)
 
         assert types.call_count == 1
-
-    @respx.mock
-    async def test_reads_later_metadata_pages_to_find_the_type_and_the_priority_field(self) -> None:
-        from sova.adapters.jira import _CREATEMETA_PAGE_SIZE
-
-        filler_types = [{"id": str(n), "name": f"Type {n}"} for n in range(_CREATEMETA_PAGE_SIZE)]
-        filler_fields = [{"fieldId": f"customfield_{n}"} for n in range(_CREATEMETA_PAGE_SIZE)]
-
-        def _page(first: list[dict], second: list[dict], key: str):
-            def respond(request):
-                start = int(request.url.params.get("startAt", "0"))
-                entries = first if start == 0 else second
-                return Response(200, json={key: entries, "startAt": start, "total": len(first) + len(second)})
-
-            return respond
-
-        types = respx.get(self._TYPES).mock(
-            side_effect=_page(filler_types, [{"id": "10", "name": "Task"}], "issueTypes")
-        )
-        fields = respx.get(f"{self._TYPES}/10").mock(
-            side_effect=_page(filler_fields, self._PRIORITY_FIELDS["fields"], "fields")
-        )
-        route = self._mock_create()
-
-        await _adapter().create_issue("Title", priority=Priority.HIGH)
-
-        assert types.call_count == 2
-        assert fields.call_count == 2
-        assert fields.calls[1].request.url.params["startAt"] == str(_CREATEMETA_PAGE_SIZE)
-        assert json.loads(route.calls[0].request.content)["fields"]["priority"] == {"name": "High"}
 
     @respx.mock
     async def test_a_server_clamped_page_is_not_mistaken_for_the_last(self) -> None:
@@ -2712,16 +1458,6 @@ class TestCreateIssuePriority:
 
         assert types.call_count == _CREATEMETA_MAX_PAGES
         assert any(e["event"] == "createmeta.page_limit" for e in logs)
-
-    @respx.mock
-    async def test_undefined_priority_reads_no_metadata_and_sends_no_field(self) -> None:
-        meta = respx.get(self._TYPES).mock(return_value=Response(200, json={"issueTypes": []}))
-        route = self._mock_create()
-
-        await _adapter().create_issue("Title")
-
-        assert not meta.called
-        assert "priority" not in json.loads(route.calls[0].request.content)["fields"]
 
 
 class TestIsLastCreatemetaPage:

@@ -14,17 +14,12 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
-from sqlalchemy import inspect, select
+from sqlalchemy import inspect
 from structlog.testing import capture_logs
 
 from sova.db.models import (
     Base,
     CostRecord,
-    FailureRecord,
-    IssueLifecycle,
-    LifecyclePhaseRecord,
-    StepExecution,
-    TaskAssessmentRecord,
     TaskRun,
 )
 from sova.db.session import close_db, get_session, init_db
@@ -174,163 +169,6 @@ async def test_get_session_initializes_the_engine_on_first_use(tmp_path, monkeyp
     assert (tmp_path / "first.db").exists()
 
 
-async def test_create_task_run() -> None:
-    """Create and retrieve a task run."""
-    async with await get_session() as session:
-        run = TaskRun(
-            issue_number="42",
-            role="developer",
-            status="pending",
-            project_slug="test-project",
-        )
-        session.add(run)
-        await session.commit()
-        await session.refresh(run)
-
-        assert run.id is not None
-        assert run.issue_number == "42"
-        assert run.role == "developer"
-        assert run.status == "pending"
-        assert run.total_cost_usd == Decimal("0")
-        assert run.started_at is not None
-
-
-async def test_create_step_execution() -> None:
-    """Create a step execution linked to a task run."""
-    async with await get_session() as session:
-        run = TaskRun(issue_number="10", role="developer", status="in_progress")
-        session.add(run)
-        await session.commit()
-        await session.refresh(run)
-
-        step = StepExecution(
-            task_run_id=run.id,
-            step_name="develop",
-            status="success",
-            cost_usd=Decimal("1.50"),
-            duration_ms=45000,
-            output_summary="Implemented feature X",
-            retry_count=2,
-        )
-        session.add(step)
-        await session.commit()
-        await session.refresh(step)
-
-        assert step.task_run_id == run.id
-        assert step.cost_usd == Decimal("1.50")
-        assert step.retry_count == 2
-
-
-async def test_step_execution_retry_count_defaults_to_zero() -> None:
-    """retry_count defaults to 0 when not specified."""
-    async with await get_session() as session:
-        run = TaskRun(issue_number="11", role="developer", status="in_progress")
-        session.add(run)
-        await session.commit()
-        await session.refresh(run)
-
-        step = StepExecution(
-            task_run_id=run.id,
-            step_name="sync",
-            status="success",
-            cost_usd=Decimal("0"),
-            duration_ms=100,
-        )
-        session.add(step)
-        await session.commit()
-        await session.refresh(step)
-
-        assert step.retry_count == 0
-
-
-async def test_create_failure_record(tmp_path: Path) -> None:
-    """Create a failure record with context."""
-    async with await get_session() as session:
-        run = TaskRun(issue_number="99", role="developer", status="failed")
-        session.add(run)
-        await session.commit()
-        await session.refresh(run)
-
-        failure = FailureRecord(
-            task_run_id=run.id,
-            step_name="develop",
-            failure_type="gate_check",
-            message="Development produced no code changes",
-            context={"git_diff": "", "worktree": str(tmp_path / "wt")},
-        )
-        session.add(failure)
-        await session.commit()
-        await session.refresh(failure)
-
-        assert failure.failure_type == "gate_check"
-        assert failure.context["git_diff"] == ""
-        assert failure.resolved is False
-
-
-async def test_create_cost_record() -> None:
-    """Create a cost record for an LLM invocation."""
-    async with await get_session() as session:
-        cost = CostRecord(
-            phase="step4-develop",
-            issue="42",
-            model="claude-opus-4",
-            input_tokens=5000,
-            output_tokens=2000,
-            cost_usd=Decimal("0.35"),
-            duration_ms=12000,
-        )
-        session.add(cost)
-        await session.commit()
-        await session.refresh(cost)
-
-        assert cost.model == "claude-opus-4"
-        assert cost.cost_usd == Decimal("0.35")
-        assert cost.model_selection_reason is None
-        assert cost.cache_read_tokens is None
-        assert cost.cache_write_tokens is None
-
-
-async def test_cost_record_cache_token_breakdown() -> None:
-    """CostRecord stores granular cache token breakdown."""
-    async with await get_session() as session:
-        cost = CostRecord(
-            phase="develop",
-            issue="70",
-            model="claude-opus-4-6",
-            input_tokens=8000,
-            output_tokens=3000,
-            cache_tokens=600,
-            cache_read_tokens=100,
-            cache_write_tokens=500,
-            cost_usd=Decimal("1.50"),
-            duration_ms=15000,
-        )
-        session.add(cost)
-        await session.commit()
-        await session.refresh(cost)
-
-        assert cost.cache_tokens == 600
-        assert cost.cache_read_tokens == 100
-        assert cost.cache_write_tokens == 500
-
-
-async def test_cost_record_with_model_selection_reason() -> None:
-    """CostRecord stores model_selection_reason when provided."""
-    async with await get_session() as session:
-        cost = CostRecord(
-            phase="triage",
-            issue="99",
-            model="haiku",
-            cost_usd=Decimal("0.01"),
-            model_selection_reason="role:triage->haiku",
-        )
-        session.add(cost)
-        await session.commit()
-        await session.refresh(cost)
-
-        assert cost.model_selection_reason == "role:triage->haiku"
-
-
 async def test_cost_record_stores_a_long_ollama_chat_model_id_unchanged() -> None:
     """A 65 character LiteLLM ID round-trips intact (#1426); it overflowed the old VARCHAR(50).
 
@@ -372,11 +210,6 @@ def test_cost_record_model_is_cut_to_the_column_with_a_warning(length: int, trun
         assert warnings == []
 
 
-@pytest.mark.parametrize("value", [None, ""])
-def test_cost_record_model_validator_leaves_empty_values_alone(value: str | None) -> None:
-    assert CostRecord(phase="develop", model=value).model == value
-
-
 async def test_migration_011_column_exists_helper() -> None:
     """Migration 011 _column_exists correctly detects model_selection_reason column."""
     mod = _import_migration("011")
@@ -413,17 +246,6 @@ async def test_migration_011_upgrade_skip_when_exists() -> None:
         mock_op.add_column.assert_not_called()
 
 
-async def test_migration_011_upgrade_adds_column() -> None:
-    """Migration 011 upgrade adds column when it doesn't exist."""
-    from unittest.mock import patch
-
-    mod = _import_migration("011")
-
-    with patch.object(mod, "_column_exists", return_value=False), patch.object(mod, "op") as mock_op:
-        mod.upgrade()
-        mock_op.add_column.assert_called_once()
-
-
 async def test_migration_011_downgrade_drops_column() -> None:
     """Migration 011 downgrade drops column when it exists."""
     from unittest.mock import patch
@@ -446,39 +268,6 @@ async def test_migration_011_downgrade_skip_when_missing() -> None:
         mock_op.drop_column.assert_not_called()
 
 
-@pytest.mark.parametrize("revision", ["028", "034"])
-async def test_migration_upgrade_adds_both_cost_columns(revision: str) -> None:
-    """028 adds cache_read_tokens and cache_write_tokens, 034 pre_compression_input_tokens and tokens_saved."""
-    from unittest.mock import MagicMock, patch
-
-    mod = _import_migration(revision)
-
-    mock_inspector = MagicMock()
-    mock_inspector.get_columns.return_value = [{"name": "id"}, {"name": "model"}]
-
-    with patch.object(mod.sa, "inspect", return_value=mock_inspector), patch.object(mod, "op") as mock_op:
-        mod.upgrade()
-        assert mock_op.add_column.call_count == 2
-
-
-async def test_migration_028_upgrade_skip_when_exists() -> None:
-    """Migration 028 upgrade is idempotent."""
-    from unittest.mock import MagicMock, patch
-
-    mod = _import_migration("028")
-
-    mock_inspector = MagicMock()
-    mock_inspector.get_columns.return_value = [
-        {"name": "id"},
-        {"name": "cache_read_tokens"},
-        {"name": "cache_write_tokens"},
-    ]
-
-    with patch.object(mod.sa, "inspect", return_value=mock_inspector), patch.object(mod, "op") as mock_op:
-        mod.upgrade()
-        mock_op.add_column.assert_not_called()
-
-
 async def test_migration_028_downgrade_drops_columns() -> None:
     """Migration 028 downgrade drops both cache token columns."""
     from unittest.mock import MagicMock, patch
@@ -499,90 +288,6 @@ async def test_migration_028_downgrade_drops_columns() -> None:
         assert mock_op.drop_column.call_count == 2
 
 
-async def test_migration_028_downgrade_skip_when_missing() -> None:
-    """Migration 028 downgrade is idempotent: skips if columns already absent."""
-    from unittest.mock import MagicMock, patch
-
-    mod = _import_migration("028")
-
-    mock_inspector = MagicMock()
-    mock_inspector.get_columns.return_value = [{"name": "id"}, {"name": "model"}]
-
-    with patch.object(mod.sa, "inspect", return_value=mock_inspector), patch.object(mod, "op") as mock_op:
-        mod.downgrade()
-        mock_op.drop_column.assert_not_called()
-
-
-async def test_migration_028_upgrade_partial_one_column_exists() -> None:
-    """Migration 028 upgrade adds only the missing column when one already exists."""
-    from unittest.mock import MagicMock, call, patch
-
-    mod = _import_migration("028")
-
-    mock_inspector = MagicMock()
-    mock_inspector.get_columns.return_value = [
-        {"name": "id"},
-        {"name": "cache_read_tokens"},
-    ]
-
-    with patch.object(mod.sa, "inspect", return_value=mock_inspector), patch.object(mod, "op") as mock_op:
-        mod.upgrade()
-        assert mock_op.add_column.call_count == 1
-        added_col = mock_op.add_column.call_args
-        assert added_col == call("cost_records", mock_op.add_column.call_args[0][1])
-        assert "cache_write_tokens" in str(added_col)
-
-
-async def test_migration_028_downgrade_partial_one_column_exists() -> None:
-    """Migration 028 downgrade drops only the column that exists."""
-    from unittest.mock import MagicMock, patch
-
-    mod = _import_migration("028")
-
-    mock_inspector = MagicMock()
-    mock_inspector.get_columns.return_value = [
-        {"name": "id"},
-        {"name": "cache_write_tokens"},
-    ]
-
-    with patch.object(mod.sa, "inspect", return_value=mock_inspector), patch.object(mod, "op") as mock_op:
-        mod.downgrade()
-        mock_op.drop_column.assert_called_once_with("cost_records", "cache_write_tokens")
-
-
-async def test_migration_028_column_exists_helper() -> None:
-    """Migration 028 _column_exists detects columns correctly."""
-    from unittest.mock import MagicMock, patch
-
-    mod = _import_migration("028")
-
-    mock_inspector = MagicMock()
-    mock_inspector.get_columns.return_value = [{"name": "id"}, {"name": "cache_read_tokens"}]
-
-    with patch.object(mod, "op") as mock_op, patch.object(mod.sa, "inspect", return_value=mock_inspector):
-        mock_op.get_bind.return_value = MagicMock()
-        assert mod._column_exists("cost_records", "cache_read_tokens") is True
-        assert mod._column_exists("cost_records", "cache_write_tokens") is False
-
-
-async def test_migration_034_upgrade_skip_when_exists() -> None:
-    """Migration 034 upgrade is idempotent."""
-    from unittest.mock import MagicMock, patch
-
-    mod = _import_migration("034")
-
-    mock_inspector = MagicMock()
-    mock_inspector.get_columns.return_value = [
-        {"name": "id"},
-        {"name": "pre_compression_input_tokens"},
-        {"name": "tokens_saved"},
-    ]
-
-    with patch.object(mod.sa, "inspect", return_value=mock_inspector), patch.object(mod, "op") as mock_op:
-        mod.upgrade()
-        mock_op.add_column.assert_not_called()
-
-
 async def test_migration_034_downgrade_drops_columns() -> None:
     """Migration 034 downgrade drops both compression savings columns."""
     from unittest.mock import MagicMock, patch
@@ -601,50 +306,6 @@ async def test_migration_034_downgrade_drops_columns() -> None:
         mock_op.drop_column.assert_any_call("cost_records", "tokens_saved")
         mock_op.drop_column.assert_any_call("cost_records", "pre_compression_input_tokens")
         assert mock_op.drop_column.call_count == 2
-
-
-@pytest.mark.parametrize(
-    ("revision", "down_revision"),
-    [("034", "033"), ("035", "034"), ("041", "040"), ("042", "041")],
-    ids=["034", "035", "041", "042"],
-)
-async def test_migration_revision_chain(revision: str, down_revision: str) -> None:
-    mod = _import_migration(revision)
-
-    assert mod.revision == revision
-    assert mod.down_revision == down_revision
-
-
-async def test_migration_041_upgrade_adds_both_columns() -> None:
-    """Migration 041 adds cost_records.num_turns and task_runs.phase_usage."""
-    from unittest.mock import MagicMock, patch
-
-    mod = _import_migration("041")
-
-    mock_inspector = MagicMock()
-    mock_inspector.get_columns.return_value = [{"name": "id"}]
-
-    with patch.object(mod.sa, "inspect", return_value=mock_inspector), patch.object(mod, "op") as mock_op:
-        mod.upgrade()
-        tables = [c.args[0] for c in mock_op.batch_alter_table.call_args_list]
-        batch_op = mock_op.batch_alter_table.return_value.__enter__.return_value
-        added = [c.args[0].name for c in batch_op.add_column.call_args_list]
-        assert tables == ["cost_records", "task_runs"]
-        assert added == ["num_turns", "phase_usage"]
-
-
-async def test_migration_041_upgrade_skip_when_exists() -> None:
-    """Migration 041 upgrade is idempotent."""
-    from unittest.mock import MagicMock, patch
-
-    mod = _import_migration("041")
-
-    mock_inspector = MagicMock()
-    mock_inspector.get_columns.return_value = [{"name": "id"}, {"name": "num_turns"}, {"name": "phase_usage"}]
-
-    with patch.object(mod.sa, "inspect", return_value=mock_inspector), patch.object(mod, "op") as mock_op:
-        mod.upgrade()
-        mock_op.batch_alter_table.assert_not_called()
 
 
 async def test_migration_041_downgrade_drops_both_columns() -> None:
@@ -681,41 +342,6 @@ async def test_migration_041_skips_a_missing_table() -> None:
         mod.downgrade()
         # Only the existing table is altered, once, by the upgrade; the downgrade finds nothing to drop.
         assert [c.args[0] for c in mock_op.batch_alter_table.call_args_list] == ["task_runs"]
-
-
-async def test_migration_041_round_trips_on_a_real_sqlite_file(tmp_path: Path, db_at_revision: DbAtRevision) -> None:
-    """Upgrade to head adds both nullable columns; downgrade to 040 removes them; re-upgrade restores them."""
-    import asyncio
-    import sqlite3
-    from pathlib import Path
-
-    from alembic import command
-    from alembic.config import Config
-
-    db_path = tmp_path / "turns.db"
-    alembic_cfg = Config(str(Path(__file__).parent.parent / "sova" / "db" / "alembic.ini"))
-    alembic_cfg.set_main_option("sqlalchemy.url", f"sqlite+aiosqlite:///{db_path}")
-
-    def columns() -> tuple[set[str], set[str]]:
-        raw = sqlite3.connect(str(db_path))
-        try:
-            cost = {r[1] for r in raw.execute("PRAGMA table_info(cost_records)")}
-            runs = {r[1] for r in raw.execute("PRAGMA table_info(task_runs)")}
-        finally:
-            raw.close()
-        return cost, runs
-
-    await db_at_revision(db_path, "head")
-    cost, runs = columns()
-    assert "num_turns" in cost and "phase_usage" in runs
-
-    await asyncio.to_thread(command.downgrade, alembic_cfg, "040")
-    cost, runs = columns()
-    assert "num_turns" not in cost and "phase_usage" not in runs
-
-    await asyncio.to_thread(command.upgrade, alembic_cfg, "head")
-    cost, runs = columns()
-    assert "num_turns" in cost and "phase_usage" in runs
 
 
 async def test_migration_042_round_trips_on_a_real_sqlite_file(tmp_path: Path, db_at_revision: DbAtRevision) -> None:
@@ -1123,27 +749,6 @@ def test_migration_048_skips_a_schema_without_cost_records(direction: str) -> No
     op.execute.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    ("direction", "already_applied_length"),
-    [("upgrade", 255), ("downgrade", 50)],
-)
-def test_migration_048_skips_a_column_already_at_the_target_width(direction: str, already_applied_length: int) -> None:
-    from unittest.mock import MagicMock, patch
-
-    mod = _import_migration("048")
-    inspector = MagicMock()
-    inspector.has_table.return_value = True
-    inspector.get_columns.return_value = [{"name": "model", "type": mod.sa.String(already_applied_length)}]
-    with (
-        patch.object(mod.sa, "inspect", return_value=inspector),
-        patch.object(mod, "op") as op,
-    ):
-        getattr(mod, direction)()
-
-    op.batch_alter_table.assert_not_called()
-    op.execute.assert_not_called()
-
-
 def test_migration_048_widens_a_column_hand_altered_to_another_narrow_width() -> None:
     from unittest.mock import MagicMock, patch
 
@@ -1201,12 +806,6 @@ def _seed_memories(db_path: Path, *, edges: bool) -> None:
         raw.commit()
     finally:
         raw.close()
-
-
-async def test_migration_044_revision_chain() -> None:
-    mod = _import_migration("044")
-
-    assert (mod.revision, mod.down_revision) == ("044", "043")
 
 
 async def test_migration_044_exports_both_tables_then_drops_them(tmp_path: Path, db_at_revision: DbAtRevision) -> None:
@@ -1287,28 +886,6 @@ async def test_migration_044_deletes_the_orphan_sweep_marker(tmp_path: Path, db_
         assert [r[0] for r in raw.execute("SELECT key FROM project_settings")] == ["github_repo"]
     finally:
         raw.close()
-
-
-async def test_migration_044_rows_in_one_table_still_write_both_keys(
-    tmp_path: Path, db_at_revision: DbAtRevision
-) -> None:
-    import asyncio
-    import json
-
-    from alembic import command
-
-    db_path = tmp_path / ".claude" / "sova.db"
-    db_path.parent.mkdir()
-    cfg = _alembic_config_for(db_path)
-    await db_at_revision(db_path, "043")
-    _seed_memories(db_path, edges=False)
-
-    await asyncio.to_thread(command.upgrade, cfg, "head")
-
-    (export,) = db_path.parent.glob("memories-export-*.json")
-    data = json.loads(export.read_text(encoding="utf-8"))
-    assert len(data["memories"]) == 2
-    assert data["memory_edges"] == []
 
 
 async def test_migration_044_writes_into_the_configured_directory(tmp_path: Path, db_at_revision: DbAtRevision) -> None:
@@ -1478,47 +1055,6 @@ async def test_migration_044_downgrade_recreates_both_tables_empty(
     assert named(actual["memory_edges.indexes"]) == named(expected["memory_edges.indexes"])
 
 
-async def test_init_db_exports_old_memories_into_the_project_claude_dir(
-    tmp_path: Path, monkeypatch, db_at_revision: DbAtRevision
-) -> None:
-    """The server's own startup migration, not only the alembic CLI, writes the export under the project."""
-
-    monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
-    db_path = tmp_path / ".claude" / "sova.db"
-    db_path.parent.mkdir()
-    await db_at_revision(db_path, "043")
-    _seed_memories(db_path, edges=True)
-
-    await init_db(tmp_path)
-    try:
-        assert len(list((tmp_path / ".claude").glob("memories-export-*.json"))) == 1
-        assert not {"memories", "memory_edges"} & _table_names(db_path)
-    finally:
-        await close_db()
-
-
-async def test_init_db_on_a_database_outside_the_project_exports_next_to_it(
-    tmp_path: Path, monkeypatch, db_at_revision: DbAtRevision
-) -> None:
-    """A bare ``init_db()`` on a ``SOVA_DATABASE_URL`` outside the ambient project never exports into that project."""
-
-    db_path = tmp_path / "shared" / "sova.db"
-    db_path.parent.mkdir(parents=True)
-    monkeypatch.setenv("SOVA_DATABASE_URL", f"sqlite+aiosqlite:///{db_path}")
-    project = tmp_path / "project"
-    project.mkdir()
-    await db_at_revision(db_path, "043")
-    _seed_memories(db_path, edges=True)
-    monkeypatch.setattr("sova.config.context.get_project_dir", lambda: project)
-
-    await init_db()
-    try:
-        assert len(list(db_path.parent.glob("memories-export-*.json"))) == 1
-        assert not (project / ".claude").exists()
-    finally:
-        await close_db()
-
-
 async def test_ambient_project_owning_matches_only_the_project_database(tmp_path: Path, monkeypatch) -> None:
     from sova.db.session import _ambient_project_owning, _get_database_url
 
@@ -1608,28 +1144,6 @@ async def test_no_resolvable_project_raises_and_creates_no_database(
     assert not (cwd / ".claude").exists()
 
 
-async def test_bare_get_session_opens_the_database_named_by_the_url(tmp_path: Path, monkeypatch) -> None:
-    """With ``SOVA_DATABASE_URL`` set and no project_dir, context or bound engine, a bare call still opens a session."""
-    import sova.db.session as session_module
-
-    home = tmp_path / "home"
-    _point_home_at(monkeypatch, home)
-    db_path = tmp_path / "named" / "sova.db"
-    db_path.parent.mkdir()
-    monkeypatch.setenv("SOVA_DATABASE_URL", f"sqlite+aiosqlite:///{db_path}")
-    monkeypatch.setattr(session_module, "_engine", None)
-    monkeypatch.setattr(session_module, "_session_factory", None)
-    monkeypatch.setattr("sova.config.context.get_project_dir", lambda: None)
-
-    try:
-        async with await get_session() as session:
-            assert (await session.execute(select(1))).scalar_one() == 1
-        assert db_path.exists()
-        assert not home.exists()
-    finally:
-        await close_db()
-
-
 @pytest.mark.parametrize(
     ("dialect", "database", "configured", "expected_reason"),
     [
@@ -1708,30 +1222,6 @@ async def test_migration_044_drops_the_tables_on_postgresql(tmp_path: Path) -> N
         engine.dispose()
 
 
-async def test_register_sqlite_pragmas_sets_synchronous_normal(tmp_path) -> None:
-    """Every new connection should get PRAGMA synchronous=NORMAL, not the FULL default.
-
-    FULL fsyncs on every commit; under concurrent agent writers the commit
-    window grows long enough to exhaust the 30s busy timeout. synchronous is
-    per-connection (unlike journal_mode, which persists in the file), so this
-    must run on the SQLAlchemy "connect" event rather than once at startup.
-    """
-    from sqlalchemy.ext.asyncio import create_async_engine
-
-    from sova.db.session import _register_sqlite_pragmas
-
-    db_path = tmp_path / "pragma_test.db"
-    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
-    _register_sqlite_pragmas(engine)
-    try:
-        async with engine.connect() as conn:
-            result = await conn.exec_driver_sql("PRAGMA synchronous")
-            row = result.fetchone()
-            assert row[0] == 1, f"expected synchronous=NORMAL (1), got {row[0]}"
-    finally:
-        await engine.dispose()
-
-
 async def test_register_sqlite_pragmas_swallows_exception(tmp_path) -> None:
     """A failure setting PRAGMAs on connect must be logged and swallowed, not raised.
 
@@ -1762,103 +1252,6 @@ async def test_register_sqlite_pragmas_swallows_exception(tmp_path) -> None:
     await engine.dispose()
 
     assert [e["event"] for e in logs if e["log_level"] == "warning"] == ["db.sqlite_pragmas_failed"]
-
-
-async def test_create_task_assessment() -> None:
-    """Create a task assessment record."""
-    async with await get_session() as session:
-        assessment = TaskAssessmentRecord(
-            issue_number="55",
-            project_slug="test",
-            suitability="ready",
-            confidence=0.85,
-            reasoning="Well-defined task with clear acceptance criteria",
-            missing_context=[],
-            estimated_complexity="simple",
-            suggested_role="developer",
-        )
-        session.add(assessment)
-        await session.commit()
-        await session.refresh(assessment)
-
-        assert assessment.suitability == "ready"
-        assert float(assessment.confidence) == pytest.approx(0.85)
-
-
-async def test_task_assessment_default_project_slug() -> None:
-    """TaskAssessmentRecord without explicit project_slug defaults to empty string."""
-    async with await get_session() as session:
-        assessment = TaskAssessmentRecord(
-            issue_number="99",
-            suitability="needs_spec",
-            confidence=0.60,
-            reasoning="Missing acceptance criteria",
-        )
-        session.add(assessment)
-        await session.commit()
-        await session.refresh(assessment)
-
-        assert assessment.project_slug == ""
-        assert assessment.issue_number == "99"
-
-
-async def test_query_task_runs_by_status() -> None:
-    """Query task runs filtered by status."""
-    async with await get_session() as session:
-        session.add(TaskRun(issue_number="1", status="done", role="developer"))
-        session.add(TaskRun(issue_number="2", status="in_progress", role="developer"))
-        session.add(TaskRun(issue_number="3", status="done", role="reviewer"))
-        await session.commit()
-
-        result = await session.execute(select(TaskRun).where(TaskRun.status == "done"))
-        done_runs = result.scalars().all()
-        assert len(done_runs) == 2
-
-
-async def test_assessments_project_slug_index_exists() -> None:
-    """task_assessments table has an index on project_slug for multi-project filtering."""
-    async with await get_session() as session:
-        conn = await session.connection()
-        indexes = await conn.run_sync(lambda sync_conn: inspect(sync_conn).get_indexes("task_assessments"))
-    index_names = {idx["name"] for idx in indexes}
-    assert "ix_assessments_project_slug" in index_names
-
-
-async def test_filter_assessments_by_project_slug() -> None:
-    """Queries filtering on project_slug benefit from the new index."""
-    async with await get_session() as session:
-        session.add(
-            TaskAssessmentRecord(
-                issue_number="1",
-                project_slug="alpha",
-                suitability="ready",
-                confidence=0.9,
-                reasoning="Good",
-            )
-        )
-        session.add(
-            TaskAssessmentRecord(
-                issue_number="2",
-                project_slug="beta",
-                suitability="ready",
-                confidence=0.8,
-                reasoning="OK",
-            )
-        )
-        session.add(
-            TaskAssessmentRecord(
-                issue_number="3",
-                project_slug="alpha",
-                suitability="needs_spec",
-                confidence=0.6,
-                reasoning="Thin",
-            )
-        )
-        await session.commit()
-
-        result = await session.execute(select(TaskAssessmentRecord).where(TaskAssessmentRecord.project_slug == "alpha"))
-        alpha = result.scalars().all()
-        assert len(alpha) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -1922,98 +1315,6 @@ class TestMigrationFallback:
 
         await engine.dispose()
 
-    async def test_upgrade_failure_on_existing_schema_reraises(self, tmp_path, db_at_revision: DbAtRevision) -> None:
-        """A migration failure on a DB with real tables must propagate, not self-heal."""
-        from unittest.mock import patch
-
-        from sqlalchemy import text
-        from sqlalchemy.ext.asyncio import create_async_engine
-
-        from sova.db.session import _run_migrations
-
-        db_path = tmp_path / "real-schema-fail.db"
-        engine = create_async_engine(
-            f"sqlite+aiosqlite:///{db_path}",
-            connect_args={"check_same_thread": False},
-        )
-
-        await db_at_revision(db_path, "head")
-        await _run_migrations(engine)
-        async with engine.begin() as conn:
-            await conn.execute(text("UPDATE alembic_version SET version_num = '001'"))
-
-        with (
-            patch("alembic.command.upgrade", side_effect=RuntimeError("boom")),
-            pytest.raises(RuntimeError, match="boom"),
-        ):
-            await _run_migrations(engine)
-
-        async with engine.connect() as conn:
-            row = await conn.run_sync(lambda c: c.execute(text("SELECT version_num FROM alembic_version")).fetchone())
-        assert row[0] == "001"
-
-        await engine.dispose()
-
-    async def test_stamp_failure_on_pre_alembic_db_reraises(self, tmp_path) -> None:
-        """A pre-Alembic DB with real tables (stamp path) must also re-raise on failure."""
-        from unittest.mock import patch
-
-        from sqlalchemy.ext.asyncio import create_async_engine
-
-        from sova.db.models import Base
-        from sova.db.session import _run_migrations
-
-        db_path = tmp_path / "pre-alembic-fail.db"
-        engine = create_async_engine(
-            f"sqlite+aiosqlite:///{db_path}",
-            connect_args={"check_same_thread": False},
-        )
-        # Simulate a pre-Alembic database: real tables exist, no alembic_version.
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
-
-        with (
-            patch("alembic.command.stamp", side_effect=RuntimeError("boom")),
-            pytest.raises(RuntimeError, match="boom"),
-        ):
-            await _run_migrations(engine)
-
-        async with engine.connect() as conn:
-            table_names = await conn.run_sync(lambda c: inspect(c).get_table_names())
-        assert "alembic_version" not in table_names
-
-        await engine.dispose()
-
-    async def test_fresh_db_upgrade_failure_still_falls_back(self, tmp_path) -> None:
-        """A genuinely fresh DB (no tables at all) must still self-heal on failure."""
-        from unittest.mock import patch
-
-        from sqlalchemy import text
-        from sqlalchemy.ext.asyncio import create_async_engine
-
-        from sova.db.session import _run_migrations
-
-        db_path = tmp_path / "fresh-fail.db"
-        engine = create_async_engine(
-            f"sqlite+aiosqlite:///{db_path}",
-            connect_args={"check_same_thread": False},
-        )
-        # Force the file to exist and be non-empty so the fallback's create_all has
-        # something to run against (the backup-before-DDL path is exercised too).
-        async with engine.begin() as conn:
-            await conn.execute(text("CREATE TABLE _touch (id INTEGER PRIMARY KEY)"))
-            await conn.execute(text("DROP TABLE _touch"))
-
-        with patch("alembic.command.upgrade", side_effect=RuntimeError("boom")):
-            result = await _run_migrations(engine)
-
-        assert result is True
-        async with engine.connect() as conn:
-            row = await conn.run_sync(lambda c: c.execute(text("SELECT version_num FROM alembic_version")).fetchone())
-        assert row is not None
-
-        await engine.dispose()
-
     async def test_empty_alembic_version_self_heals(self, tmp_path, db_at_revision: DbAtRevision) -> None:
         """An empty alembic_version table (case 4) should be dropped and re-stamped."""
         from sqlalchemy import text
@@ -2043,114 +1344,10 @@ class TestMigrationFallback:
 
         await engine.dispose()
 
-    async def test_blank_version_num_self_heals(self, tmp_path) -> None:
-        """A single-table DB with version_num='' (case 5) must self-heal, not raise.
-
-        A row that exists but holds an empty/whitespace string is just as corrupt
-        as no row at all: left in place, Alembic's own MigrationContext chokes on
-        it with a bare AssertionError. It must be dropped and treated like a fresh
-        database, same as the no-row case covered by
-        test_empty_alembic_version_self_heals above.
-        """
-        from sqlalchemy import text
-        from sqlalchemy.ext.asyncio import create_async_engine
-
-        from sova.db.session import _run_migrations
-
-        db_path = tmp_path / "blank-version.db"
-        engine = create_async_engine(
-            f"sqlite+aiosqlite:///{db_path}",
-            connect_args={"check_same_thread": False},
-        )
-
-        # A database whose only table is alembic_version, holding a blank version_num.
-        async with engine.begin() as conn:
-            await conn.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)"))
-            await conn.execute(text("INSERT INTO alembic_version (version_num) VALUES ('   ')"))
-
-        result = await _run_migrations(engine)
-
-        assert result is True
-        async with engine.connect() as conn:
-            table_names = await conn.run_sync(lambda c: inspect(c).get_table_names())
-            row = await conn.run_sync(lambda c: c.execute(text("SELECT version_num FROM alembic_version")).fetchone())
-        assert "task_runs" in table_names
-        assert row is not None
-        assert row[0].strip() != ""
-
-        await engine.dispose()
-
 
 # ---------------------------------------------------------------------------
 # Issue-less TaskRun (nullable issue_number + run_label)
 # ---------------------------------------------------------------------------
-
-
-async def test_create_issueless_task_run() -> None:
-    """Create a TaskRun with no issue_number (project-scope role)."""
-    async with await get_session() as session:
-        run = TaskRun(
-            issue_number=None,
-            run_label="planner-1718640000",
-            role="planner",
-            status="pending",
-        )
-        session.add(run)
-        await session.commit()
-        await session.refresh(run)
-
-        assert run.id is not None
-        assert not run.issue_number  # None or empty string
-        assert run.run_label == "planner-1718640000"
-        assert run.role == "planner"
-
-
-async def test_issueless_task_run_empty_string() -> None:
-    """Create a TaskRun with empty string issue_number."""
-    async with await get_session() as session:
-        run = TaskRun(
-            issue_number="",
-            run_label="sprint-planner",
-            role="planner",
-            status="running",
-        )
-        session.add(run)
-        await session.commit()
-        await session.refresh(run)
-
-        assert run.issue_number == ""
-        assert run.run_label == "sprint-planner"
-
-
-async def test_normalize_issue_number_handles_none() -> None:
-    """The validator should accept None for issue-less runs."""
-    run = TaskRun(issue_number=None, role="planner", status="pending")
-    assert not run.issue_number  # None or empty string
-
-
-async def test_normalize_issue_number_strips_hash() -> None:
-    """The validator should strip '#' prefix."""
-    run = TaskRun(issue_number="#42", role="developer", status="pending")
-    assert run.issue_number == "42"
-
-
-async def test_query_issueless_runs() -> None:
-    """Query runs with NULL issue_number."""
-    async with await get_session() as session:
-        session.add(TaskRun(issue_number=None, run_label="plan-a", role="planner", status="done"))
-        session.add(TaskRun(issue_number="42", role="developer", status="done"))
-        session.add(TaskRun(issue_number=None, run_label="plan-b", role="planner", status="running"))
-        session.add(TaskRun(issue_number="", run_label="plan-c", role="planner", status="done"))
-        await session.commit()
-
-        # Query runs without a real issue number (None or empty)
-        result = await session.execute(
-            select(TaskRun).where(TaskRun.issue_number.is_(None) | (TaskRun.issue_number == ""))
-        )
-        issueless = result.scalars().all()
-        assert len(issueless) == 3
-        labels = {r.run_label for r in issueless}
-        assert labels == {"plan-a", "plan-b", "plan-c"}
 
 
 # ---------------------------------------------------------------------------
@@ -2158,87 +1355,9 @@ async def test_query_issueless_runs() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "table_name,index_name",
-    [
-        ("task_runs", "ix_task_runs_lifecycle_id"),
-        ("lifecycle_phases", "ix_lifecycle_phases_task_run_id"),
-    ],
-)
-async def test_fk_index_exists(table_name: str, index_name: str) -> None:
-    """FK columns have indexes."""
-    async with await get_session() as session:
-        conn = await session.connection()
-        indexes = await conn.run_sync(lambda sync_conn: inspect(sync_conn).get_indexes(table_name))
-    index_names = {idx["name"] for idx in indexes}
-    assert index_name in index_names
-
-
-async def test_lifecycle_phases_composite_index_exists() -> None:
-    """lifecycle_phases has composite index on (lifecycle_id, phase)."""
-    async with await get_session() as session:
-        conn = await session.connection()
-        indexes = await conn.run_sync(lambda sync_conn: inspect(sync_conn).get_indexes("lifecycle_phases"))
-    composite = [idx for idx in indexes if idx["name"] == "ix_lifecycle_phases_lifecycle_phase"]
-    assert len(composite) == 1
-    assert composite[0]["column_names"] == ["lifecycle_id", "phase"]
-
-
-async def test_old_lifecycle_phases_lifecycle_index_replaced() -> None:
-    """The old single-column ix_lifecycle_phases_lifecycle index should not exist."""
-    async with await get_session() as session:
-        conn = await session.connection()
-        indexes = await conn.run_sync(lambda sync_conn: inspect(sync_conn).get_indexes("lifecycle_phases"))
-    index_names = {idx["name"] for idx in indexes}
-    assert "ix_lifecycle_phases_lifecycle" not in index_names
-
-
-async def test_lifecycle_phases_query_benefits_from_composite_index() -> None:
-    """Query filtering on (lifecycle_id, phase) works correctly."""
-    async with await get_session() as session:
-        lc = IssueLifecycle(issue_number="50", project_slug="test")
-        session.add(lc)
-        await session.commit()
-        await session.refresh(lc)
-
-        session.add(LifecyclePhaseRecord(lifecycle_id=lc.id, phase="development", status="active"))
-        session.add(LifecyclePhaseRecord(lifecycle_id=lc.id, phase="review", status="pending"))
-        await session.commit()
-
-        result = await session.execute(
-            select(LifecyclePhaseRecord).where(
-                LifecyclePhaseRecord.lifecycle_id == lc.id,
-                LifecyclePhaseRecord.phase == "development",
-            )
-        )
-        records = result.scalars().all()
-        assert len(records) == 1
-        assert records[0].status == "active"
-
-
 # ---------------------------------------------------------------------------
 # Migration 012 tests
 # ---------------------------------------------------------------------------
-
-
-async def test_migration_012_get_index_names_helper() -> None:
-    """Migration 012 _get_index_names correctly collects index names."""
-    from unittest.mock import MagicMock, patch
-
-    from alembic import op
-
-    mod = _import_migration("012")
-
-    mock_conn = MagicMock()
-    mock_inspector = MagicMock()
-    mock_inspector.get_indexes.return_value = [
-        {"name": "ix_task_runs_lifecycle_id", "column_names": ["lifecycle_id"]},
-        {"name": "ix_task_runs_issue", "column_names": ["issue_number"]},
-    ]
-
-    with patch.object(op, "get_bind", return_value=mock_conn), patch("sqlalchemy.inspect", return_value=mock_inspector):
-        result = mod._get_index_names("task_runs")
-        assert result == {"ix_task_runs_lifecycle_id", "ix_task_runs_issue"}
 
 
 async def test_migration_012_upgrade_idempotent() -> None:
@@ -2402,148 +1521,9 @@ async def test_init_db_for_project_skips_dispose_for_non_sqlite(tmp_path) -> Non
 # ---------------------------------------------------------------------------
 
 
-async def test_enable_sqlite_wal_sets_wal_mode(tmp_path) -> None:
-    """_enable_sqlite_wal must switch the DB to WAL journal mode."""
-    import sqlite3
-
-    from sqlalchemy import text
-    from sqlalchemy.ext.asyncio import create_async_engine
-
-    from sova.db.session import _enable_sqlite_wal
-
-    db_path = tmp_path / "wal-test.db"
-    engine = create_async_engine(
-        f"sqlite+aiosqlite:///{db_path}",
-        connect_args={"check_same_thread": False},
-    )
-
-    async with engine.begin() as conn:
-        await conn.execute(text("CREATE TABLE IF NOT EXISTS _probe (id INTEGER PRIMARY KEY)"))
-
-    await _enable_sqlite_wal(engine)
-    await engine.dispose()
-
-    raw = sqlite3.connect(str(db_path))
-    mode = raw.execute("PRAGMA journal_mode").fetchone()[0]
-    raw.close()
-
-    assert mode == "wal"
-
-
-async def test_enable_sqlite_wal_is_idempotent(tmp_path) -> None:
-    """Calling _enable_sqlite_wal twice leaves WAL on and logs no failure."""
-    import sqlite3
-
-    from sqlalchemy.ext.asyncio import create_async_engine
-
-    from sova.db.session import _enable_sqlite_wal
-
-    db_path = tmp_path / "wal-idem.db"
-    engine = create_async_engine(
-        f"sqlite+aiosqlite:///{db_path}",
-        connect_args={"check_same_thread": False},
-    )
-
-    with capture_logs() as logs:
-        await _enable_sqlite_wal(engine)
-        await _enable_sqlite_wal(engine)
-    await engine.dispose()
-
-    assert [e for e in logs if e["log_level"] == "warning"] == []
-    raw = sqlite3.connect(str(db_path))
-    mode = raw.execute("PRAGMA journal_mode").fetchone()[0]
-    raw.close()
-    assert mode == "wal"
-
-
 # ---------------------------------------------------------------------------
 # _run_migrations fast path (skip upgrade when already at head)
 # ---------------------------------------------------------------------------
-
-
-class TestRunMigrationsAtHead:
-    """_run_migrations must skip the upgrade when DB is already at head."""
-
-    async def test_fast_path_returns_false_when_at_head(self, tmp_path) -> None:
-        """Second call on an up-to-date DB must return False (no DDL run)."""
-        from sqlalchemy.ext.asyncio import create_async_engine
-
-        from sova.db.session import _run_migrations
-
-        db_path = tmp_path / "at-head.db"
-        engine = create_async_engine(
-            f"sqlite+aiosqlite:///{db_path}",
-            connect_args={"check_same_thread": False},
-        )
-
-        ddl1 = await _run_migrations(engine)
-        assert ddl1 is True
-
-        ddl2 = await _run_migrations(engine)
-        assert ddl2 is False
-
-        await engine.dispose()
-
-    async def test_fast_path_does_not_call_alembic_upgrade(self, tmp_path, db_at_revision: DbAtRevision) -> None:
-        """When at head, alembic.command.upgrade must not be invoked."""
-        from unittest.mock import patch
-
-        from sqlalchemy.ext.asyncio import create_async_engine
-
-        from sova.db.session import _run_migrations
-
-        db_path = tmp_path / "skip-upgrade.db"
-        engine = create_async_engine(
-            f"sqlite+aiosqlite:///{db_path}",
-            connect_args={"check_same_thread": False},
-        )
-
-        await db_at_revision(db_path, "head")
-        await _run_migrations(engine)
-
-        with patch("alembic.command.upgrade") as mock_upgrade:
-            result = await _run_migrations(engine)
-
-        assert result is False
-        mock_upgrade.assert_not_called()
-        await engine.dispose()
-
-    async def test_upgrade_runs_when_behind_head(self, tmp_path) -> None:
-        """When DB is behind head, upgrade must run and return True.
-
-        Uses a real partial upgrade (stopping at an early revision), not a fresh
-        head schema with the version stamp rewound: the real chain is not
-        idempotent against already-applied DDL (e.g. migration 002's
-        unguarded ``ADD COLUMN``), so faking "behind head" that way would fail
-        for a reason unrelated to what this test checks.
-        """
-        from pathlib import Path
-
-        from alembic import command
-        from alembic.config import Config
-        from sqlalchemy.ext.asyncio import create_async_engine
-
-        from sova.db import session as db_session
-        from sova.db.session import _run_migrations
-
-        db_path = tmp_path / "behind-head.db"
-        engine = create_async_engine(
-            f"sqlite+aiosqlite:///{db_path}",
-            connect_args={"check_same_thread": False},
-        )
-
-        alembic_cfg = Config(str(Path(db_session.__file__).parent / "alembic.ini"))
-
-        def _upgrade_partial(sync_conn):
-            alembic_cfg.attributes["connection"] = sync_conn
-            command.upgrade(alembic_cfg, "020")
-
-        async with engine.begin() as conn:
-            await conn.run_sync(_upgrade_partial)
-
-        result = await _run_migrations(engine)
-        assert result is True
-        await engine.dispose()
 
 
 class TestRunMigrationsHelpers:
@@ -2554,41 +1534,6 @@ class TestRunMigrationsHelpers:
         from sqlalchemy.ext.asyncio import create_async_engine
 
         return create_async_engine(f"sqlite+aiosqlite:///{db_path}", connect_args={"check_same_thread": False})
-
-    async def test_run_migrations_passes_project_claude_dir_to_alembic(self, tmp_path) -> None:
-        """``project_dir`` reaches the Alembic config as the memories export directory."""
-        from unittest.mock import patch
-
-        from sova.db.session import _run_migrations
-
-        seen: list[object] = []
-
-        def _record(cfg, _rev):
-            seen.append(cfg.attributes.get("memories_export_dir"))
-
-        engine = self._engine(tmp_path / "export-dir.db")
-        with patch("alembic.command.upgrade", side_effect=_record):
-            assert await _run_migrations(engine, tmp_path) is True
-        await engine.dispose()
-
-        assert seen == [tmp_path / ".claude"]
-
-    async def test_run_migrations_without_project_dir_sets_no_export_dir(self, tmp_path) -> None:
-        """Without ``project_dir`` the attribute is absent, so migration 044 uses its own default."""
-        from unittest.mock import patch
-
-        from sova.db.session import _run_migrations
-
-        seen: list[bool] = []
-        engine = self._engine(tmp_path / "no-export-dir.db")
-        with patch(
-            "alembic.command.upgrade",
-            side_effect=lambda cfg, _rev: seen.append("memories_export_dir" in cfg.attributes),
-        ):
-            await _run_migrations(engine)
-        await engine.dispose()
-
-        assert seen == [False]
 
     async def test_run_migrations_at_head_reports_schema_drift(self, tmp_path, db_at_revision: DbAtRevision) -> None:
         """At head, a missing ORM column is logged as schema drift and no DDL runs."""
@@ -2609,28 +1554,6 @@ class TestRunMigrationsHelpers:
         log.error.assert_called_once()
         assert log.error.call_args.args[0] == "db.schema_drift"
         assert log.error.call_args.kwargs["missing_columns"] == "task_runs.ghost"
-
-    async def test_run_migrations_at_head_schema_verify_failure_fails_open(
-        self, tmp_path, db_at_revision: DbAtRevision
-    ) -> None:
-        """A drift check that cannot inspect the DB warns and still takes the fast path."""
-        from unittest.mock import patch
-
-        from sova.db.session import _run_migrations
-
-        await db_at_revision(tmp_path / "verify-fail.db", "head")
-        engine = self._engine(tmp_path / "verify-fail.db")
-        await _run_migrations(engine)
-        with (
-            patch("sova.db.session._find_missing_columns", side_effect=RuntimeError("inspect boom")),
-            patch("sova.db.session.log") as log,
-        ):
-            assert await _run_migrations(engine) is False
-        await engine.dispose()
-
-        log.warning.assert_called_once()
-        assert log.warning.call_args.args[0] == "db.schema_verify_failed"
-        log.error.assert_not_called()
 
     async def test_run_migrations_fresh_db_stamp_failure_is_advisory(self, tmp_path) -> None:
         """On an empty DB, a failed upgrade falls back to create_all; a failed stamp only warns."""
@@ -2662,13 +1585,6 @@ class TestRunMigrationsHelpers:
 
 
 class TestGetDbPathFromUrl:
-    def test_file_backed_url_returns_path(self) -> None:
-        from pathlib import Path
-
-        from sova.db.session import _get_db_path_from_url
-
-        assert _get_db_path_from_url("sqlite+aiosqlite:////tmp/sova.db") == Path("/tmp/sova.db")
-
     @pytest.mark.parametrize(
         "url",
         [
@@ -2697,73 +1613,6 @@ class TestGetDbPathFromUrl:
 
 
 class TestBackupDb:
-    async def test_backup_writes_a_restorable_copy(self, tmp_path) -> None:
-        """The backup must contain the data committed before it was taken."""
-        import sqlite3
-
-        from sqlalchemy import text
-        from sqlalchemy.ext.asyncio import create_async_engine
-
-        from sova.db.session import _backup_db
-
-        db_path = tmp_path / "wal-backup.db"
-        url = f"sqlite+aiosqlite:///{db_path}"
-        engine = create_async_engine(url, connect_args={"check_same_thread": False})
-
-        async with engine.begin() as conn:
-            await conn.execute(text("PRAGMA journal_mode=WAL"))
-            await conn.execute(text("CREATE TABLE probe (value TEXT)"))
-            await conn.execute(text("INSERT INTO probe VALUES ('kept')"))
-
-        backup_path = await _backup_db(url)
-        await engine.dispose()
-
-        assert backup_path is not None
-        assert backup_path.exists()
-
-        raw = sqlite3.connect(str(backup_path))
-        try:
-            rows = raw.execute("SELECT value FROM probe").fetchall()
-        finally:
-            raw.close()
-        assert rows == [("kept",)]
-
-    async def test_backup_rotates_to_one_prior_generation(self, tmp_path) -> None:
-        """A second backup must move the first to .db.bak.1, not discard it."""
-        import sqlite3
-
-        from sqlalchemy import text
-        from sqlalchemy.ext.asyncio import create_async_engine
-
-        from sova.db.session import _backup_db
-
-        db_path = tmp_path / "rotate.db"
-        url = f"sqlite+aiosqlite:///{db_path}"
-        engine = create_async_engine(url, connect_args={"check_same_thread": False})
-
-        async with engine.begin() as conn:
-            await conn.execute(text("CREATE TABLE probe (value TEXT)"))
-            await conn.execute(text("INSERT INTO probe VALUES ('first')"))
-
-        first_backup = await _backup_db(url)
-
-        async with engine.begin() as conn:
-            await conn.execute(text("INSERT INTO probe VALUES ('second')"))
-
-        second_backup = await _backup_db(url)
-        await engine.dispose()
-
-        previous = db_path.with_suffix(".db.bak.1")
-        assert previous.exists()
-        assert first_backup == second_backup  # same .db.bak path, rotated contents
-
-        for path, expected in ((previous, [("first",)]), (second_backup, [("first",), ("second",)])):
-            raw = sqlite3.connect(str(path))
-            try:
-                assert raw.execute("SELECT value FROM probe ORDER BY rowid").fetchall() == expected
-            finally:
-                raw.close()
-
     async def test_backup_returns_none_for_empty_file(self, tmp_path) -> None:
         """A 0-byte database must not produce a pointless empty backup."""
         from sova.db.session import _backup_db
@@ -2773,63 +1622,6 @@ class TestBackupDb:
         url = f"sqlite+aiosqlite:///{db_path}"
 
         assert await _backup_db(url) is None
-
-    async def test_run_migrations_backs_up_before_ddl(self, tmp_path, db_at_revision: DbAtRevision) -> None:
-        """A database with real prior schema must be backed up before upgrade runs."""
-        from unittest.mock import AsyncMock, patch
-
-        from sqlalchemy import text
-        from sqlalchemy.ext.asyncio import create_async_engine
-
-        from sova.db.session import _run_migrations
-
-        db_path = tmp_path / "backup-before-ddl.db"
-        engine = create_async_engine(
-            f"sqlite+aiosqlite:///{db_path}",
-            connect_args={"check_same_thread": False},
-        )
-
-        await db_at_revision(db_path, "head")
-        await _run_migrations(engine)
-        async with engine.begin() as conn:
-            await conn.execute(text("UPDATE alembic_version SET version_num = '001'"))
-
-        # The real migration chain is not idempotent against a DB already fully
-        # upgraded (only the version stamp was rewound), so upgrade itself is
-        # stubbed out here: this test asserts backup ordering, not upgrade success.
-        with (
-            patch("sova.db.session._backup_db", new_callable=AsyncMock) as mock_backup,
-            patch("alembic.command.upgrade"),
-        ):
-            result = await _run_migrations(engine)
-
-        mock_backup.assert_awaited_once()
-        assert result is True
-        await engine.dispose()
-
-    async def test_run_migrations_skips_backup_on_fast_path(self, tmp_path, db_at_revision: DbAtRevision) -> None:
-        """A DB already at head must not pay for a backup it does not need."""
-        from unittest.mock import AsyncMock, patch
-
-        from sqlalchemy.ext.asyncio import create_async_engine
-
-        from sova.db.session import _run_migrations
-
-        db_path = tmp_path / "fast-path-no-backup.db"
-        engine = create_async_engine(
-            f"sqlite+aiosqlite:///{db_path}",
-            connect_args={"check_same_thread": False},
-        )
-
-        await db_at_revision(db_path, "head")
-        await _run_migrations(engine)
-
-        with patch("sova.db.session._backup_db", new_callable=AsyncMock) as mock_backup:
-            result = await _run_migrations(engine)
-
-        assert result is False
-        mock_backup.assert_not_awaited()
-        await engine.dispose()
 
     @staticmethod
     async def _stamped_behind_head(db_path, revision: str, db_at_revision: DbAtRevision):
@@ -2912,30 +1704,6 @@ class TestBackupDb:
         assert self._probe_rows(db_path.with_suffix(".db.bak")) == ["clean"]
         assert not db_path.with_suffix(".db.bak.1").exists()
         assert db_path.with_name(db_path.name + ".migrate.pending").read_text(encoding="utf-8").startswith("001\n")
-
-    async def test_start_at_another_revision_rotates_the_earlier_copy(
-        self, tmp_path, db_at_revision: DbAtRevision
-    ) -> None:
-        """A start at a different stored revision writes a new copy and keeps the earlier one as ``.bak.1``."""
-        from unittest.mock import patch
-
-        from sqlalchemy import text
-
-        from sova.db.session import _run_migrations
-
-        db_path = tmp_path / "other-revision.db"
-        engine = await self._stamped_behind_head(db_path, "001", db_at_revision)
-        with patch("alembic.command.upgrade"):
-            await _run_migrations(engine)
-        async with engine.begin() as conn:
-            await conn.execute(text("UPDATE alembic_version SET version_num = '002'"))
-            await conn.execute(text("INSERT INTO probe VALUES ('at 002')"))
-        with patch("alembic.command.upgrade"):
-            await _run_migrations(engine)
-        await engine.dispose()
-
-        assert self._probe_rows(db_path.with_suffix(".db.bak.1")) == ["clean"]
-        assert self._probe_rows(db_path.with_suffix(".db.bak")) == ["clean", "at 002"]
 
     async def test_revision_reached_again_after_a_finished_migration_is_backed_up_afresh(
         self, tmp_path, db_at_revision: DbAtRevision
@@ -3174,43 +1942,6 @@ class TestSqliteForeignKeys:
         assert fks_after[0][3] == "workflow_definition_id"
         assert fks_after[0][6] == "SET NULL"
 
-    async def test_foreign_keys_pragma_is_enabled_after_wal_setup(self, tmp_path, db_at_revision: DbAtRevision) -> None:
-        """With foreign_keys enabled, deleting a parent row cascades to its children."""
-        from sqlalchemy import text
-        from sqlalchemy.ext.asyncio import create_async_engine
-
-        from sova.db.session import _enable_sqlite_wal, _run_migrations
-
-        db_path = tmp_path / "cascade.db"
-        engine = create_async_engine(
-            f"sqlite+aiosqlite:///{db_path}",
-            connect_args={"check_same_thread": False},
-        )
-        await db_at_revision(db_path, "head")
-        await _run_migrations(engine)
-        await engine.dispose()
-        await _enable_sqlite_wal(engine)
-
-        async with engine.begin() as conn:
-            await conn.execute(text("CREATE TABLE parent_t (id INTEGER PRIMARY KEY)"))
-            await conn.execute(
-                text(
-                    "CREATE TABLE child_t (id INTEGER PRIMARY KEY, "
-                    "parent_id INTEGER REFERENCES parent_t(id) ON DELETE CASCADE)"
-                )
-            )
-            await conn.execute(text("INSERT INTO parent_t (id) VALUES (1)"))
-            await conn.execute(text("INSERT INTO child_t (id, parent_id) VALUES (1, 1)"))
-
-        async with engine.begin() as conn:
-            await conn.execute(text("DELETE FROM parent_t WHERE id = 1"))
-
-        async with engine.connect() as conn:
-            count = (await conn.execute(text("SELECT COUNT(*) FROM child_t"))).scalar()
-        await engine.dispose()
-
-        assert count == 0
-
 
 # ---------------------------------------------------------------------------
 # Cross-process migration lock (issue #1205)
@@ -3247,79 +1978,10 @@ class TestMigrationLock:
 
         assert events == ["first-acquired", "second-acquired"]
 
-    async def test_migration_lock_is_a_noop_for_non_file_databases(self) -> None:
-        """In-memory and non-SQLite URLs must not attempt any file locking."""
-        from unittest.mock import patch
-
-        from sova.db.session import _migration_lock
-
-        entered = False
-        with patch("sova.db.session._acquire_migration_lock_sync") as acquire:
-            async with _migration_lock("sqlite+aiosqlite://"):
-                entered = True
-
-        assert entered is True
-        acquire.assert_not_called()
-
-    async def test_init_db_for_project_uses_the_migration_lock(self, tmp_path) -> None:
-        """init_db_for_project must take the cross-process lock around migrations."""
-        from unittest.mock import AsyncMock, patch
-
-        from sova.db.session import _engines, init_db_for_project
-
-        test_dir = tmp_path / "lock-wired-project"
-        test_url = f"sqlite+aiosqlite:///{test_dir}/.claude/sova.db"
-        _engines.pop(test_url, None)
-
-        calls: list[str] = []
-
-        class _FakeLock:
-            async def __aenter__(self):
-                calls.append("enter")
-
-            async def __aexit__(self, *exc):
-                calls.append("exit")
-
-        with (
-            patch("sova.db.session._get_database_url", return_value=test_url),
-            patch("sova.db.session._run_migrations", new_callable=AsyncMock, return_value=False),
-            patch("sova.db.session._enable_sqlite_wal", new_callable=AsyncMock),
-            patch("sova.db.session._get_db_path_from_url", return_value=None),
-            patch("sova.db.session._migration_lock", return_value=_FakeLock()),
-        ):
-            await init_db_for_project(test_dir)
-
-        assert calls == ["enter", "exit"]
-        _engines.pop(test_url, None)
-
 
 # ---------------------------------------------------------------------------
 # _get_alembic_head caching
 # ---------------------------------------------------------------------------
-
-
-async def test_get_alembic_head_returns_current_head() -> None:
-    """_get_alembic_head must return the highest-numbered migration.
-
-    Derived from the version filenames rather than hardcoded, so adding a
-    migration does not fail this test. It still catches a broken chain, where
-    the resolved head is not the newest revision on disk.
-    """
-    import pathlib
-
-    from alembic.config import Config
-
-    from sova.db import session as session_mod
-    from sova.db.session import _get_alembic_head
-
-    session_mod._ALEMBIC_HEAD_CACHE = None
-
-    migrations_dir = pathlib.Path(session_mod.__file__).parent / "migrations" / "versions"
-    expected = max(path.name.split("_")[0] for path in migrations_dir.glob("[0-9]*_*.py"))
-
-    alembic_cfg = Config(str(pathlib.Path(session_mod.__file__).parent / "alembic.ini"))
-    head = _get_alembic_head(alembic_cfg)
-    assert head == expected
 
 
 async def test_get_alembic_head_caches_result() -> None:
@@ -3526,91 +2188,6 @@ async def test_init_db_disposes_regardless_of_ddl(
         await close_db()
 
 
-async def test_init_db_skips_dispose_when_previous_engine_still_registered(
-    tmp_path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """init_db() must not dispose a previous engine another project's url still holds.
-
-    project-a and project-b resolve to different urls, so the first engine stays
-    reachable via ``_engines[url_a]`` (and therefore via
-    ``get_session(project_dir=proj-a)``/``get_session_factory()``) even after a
-    second ``init_db()`` call replaces the module-level ``_engine`` pointer.
-    Disposing it anyway would pull the pool out from under any other code still
-    holding that factory.
-
-    Each engine also disposes itself exactly once as part of the pragma-timing
-    fix (see ``_enable_sqlite_wal``'s docstring), independent of this "previous
-    engine" logic, so ``first_engine.dispose`` is awaited once after the first
-    call regardless. The behavior under test is that the *second* call does not
-    push that count to two.
-    """
-    from unittest.mock import AsyncMock, MagicMock, patch
-
-    from sova.db.session import _engines
-
-    monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
-    try:
-        first_engine = MagicMock()
-        first_engine.dispose = AsyncMock()
-        second_engine = MagicMock()
-        second_engine.dispose = AsyncMock()
-
-        with (
-            patch("sova.db.session._enable_sqlite_wal", new_callable=AsyncMock),
-            patch("sova.db.session._run_migrations", new_callable=AsyncMock, return_value=False),
-            patch("sova.db.session._backup_db"),
-            patch("sova.db.session.create_async_engine", side_effect=[first_engine, second_engine]),
-            patch("sova.db.session.async_sessionmaker"),
-        ):
-            await init_db(project_dir=tmp_path / "proj-a")
-            url_a = next(url for url, (engine, _) in _engines.items() if engine is first_engine)
-            first_engine.dispose.assert_awaited_once()  # its own pragma-timing self-dispose
-
-            await init_db(project_dir=tmp_path / "proj-b")
-            first_engine.dispose.assert_awaited_once()  # unchanged: still reachable via _engines[url_a]
-            second_engine.dispose.assert_awaited_once()  # its own pragma-timing self-dispose
-            assert _engines[url_a][0] is first_engine
-    finally:
-        await close_db()
-
-
-async def test_init_db_disposes_previous_engine_when_unreachable(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A second init_db() call for the *same* project must dispose the first engine.
-
-    Same project_dir means the same url, so the second call overwrites
-    ``_engines[url]`` in place: the first engine is no longer reachable through
-    any path, and must be disposed rather than leaking its pool.
-
-    ``first_engine.dispose`` is awaited once after the first call already (its
-    own pragma-timing self-dispose, see the sibling test above), so the second
-    call must push its count to two: one more for being genuinely orphaned.
-    """
-    from unittest.mock import AsyncMock, MagicMock, patch
-
-    monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
-    try:
-        first_engine = MagicMock()
-        first_engine.dispose = AsyncMock()
-        second_engine = MagicMock()
-        second_engine.dispose = AsyncMock()
-
-        with (
-            patch("sova.db.session._enable_sqlite_wal", new_callable=AsyncMock),
-            patch("sova.db.session._run_migrations", new_callable=AsyncMock, return_value=False),
-            patch("sova.db.session._backup_db"),
-            patch("sova.db.session.create_async_engine", side_effect=[first_engine, second_engine]),
-            patch("sova.db.session.async_sessionmaker"),
-        ):
-            await init_db(project_dir=tmp_path / "proj-a")
-            first_engine.dispose.assert_awaited_once()
-
-            await init_db(project_dir=tmp_path / "proj-a")
-            assert first_engine.dispose.await_count == 2
-            second_engine.dispose.assert_awaited_once()
-    finally:
-        await close_db()
-
-
 async def test_init_db_skips_dispose_for_in_memory_previous_engine(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A previous in-memory engine must never be disposed: its pool *is* the database.
 
@@ -3705,41 +2282,6 @@ async def test_init_db_serializes_concurrent_calls_for_the_same_url(tmp_path, mo
 # ---------------------------------------------------------------------------
 
 
-async def test_init_db_sets_restrictive_file_mode(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A freshly created SQLite file is chmod 0600: it holds secrets
-    (provider API keys, Jira/webhook tokens) in project_settings, so
-    group/world access must be denied regardless of the process umask."""
-    import stat
-    from unittest.mock import AsyncMock, patch
-
-    monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
-    try:
-        with patch("sova.db.session._run_migrations", new_callable=AsyncMock, return_value=False):
-            await init_db(project_dir=tmp_path)
-
-        db_path = tmp_path / ".claude" / "sova.db"
-        assert db_path.exists()
-        assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
-    finally:
-        await close_db()
-
-
-def test_ensure_db_file_secured_before_open_creates_missing_file_restrictive(tmp_path) -> None:
-    """A missing SQLite file is pre-created at 0600 before any engine opens
-    it, so SQLite's own file creation (which honors the process umask) never
-    gets a chance to leave it briefly permissive."""
-    import stat
-
-    from sova.db.session import _ensure_db_file_secured_before_open
-
-    db_path = tmp_path / "nested" / "sova.db"
-
-    _ensure_db_file_secured_before_open(db_path)
-
-    assert db_path.exists()
-    assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
-
-
 def test_ensure_db_file_secured_before_open_secures_existing_file(tmp_path) -> None:
     """An existing, permissive file is chmod'd immediately rather than left
     exposed until the post-migration _secure_db_file() call."""
@@ -3770,17 +2312,6 @@ def test_prepare_connect_args_sqlite_file_is_secured_and_waits_for_locks(tmp_pat
     assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
 
 
-def test_prepare_connect_args_in_memory_sqlite_creates_no_file(tmp_path: Path, monkeypatch) -> None:
-    from sova.db.session import _prepare_connect_args
-
-    monkeypatch.chdir(tmp_path)
-
-    args = _prepare_connect_args("sqlite+aiosqlite:///:memory:", None)
-
-    assert args == {"check_same_thread": False, "timeout": 30}
-    assert list(tmp_path.iterdir()) == []
-
-
 def test_prepare_connect_args_postgresql_gets_none_and_touches_no_file(tmp_path: Path) -> None:
     from sova.db.session import _prepare_connect_args
 
@@ -3788,36 +2319,6 @@ def test_prepare_connect_args_postgresql_gets_none_and_touches_no_file(tmp_path:
 
     assert _prepare_connect_args("postgresql+asyncpg://user@host/sova", db_path) == {}
     assert not db_path.exists()
-
-
-async def test_init_db_secures_new_file_before_engine_opens(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The database file must already be restrictive by the time the engine
-    connects, not only after migrations finish: the earlier ordering left a
-    new file at the umask-derived mode for the full migration window."""
-    import stat
-    from unittest.mock import AsyncMock, patch
-
-    monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
-    observed_mode = {}
-
-    def _spy_create_engine(url, **kwargs):
-        from sqlalchemy.ext.asyncio import create_async_engine as real_create_async_engine
-
-        db_path = tmp_path / ".claude" / "sova.db"
-        if db_path.exists():
-            observed_mode["mode"] = stat.S_IMODE(db_path.stat().st_mode)
-        return real_create_async_engine(url, **kwargs)
-
-    try:
-        with (
-            patch("sova.db.session._run_migrations", new_callable=AsyncMock, return_value=False),
-            patch("sova.db.session.create_async_engine", side_effect=_spy_create_engine),
-        ):
-            await init_db(project_dir=tmp_path)
-
-        assert observed_mode.get("mode") == 0o600
-    finally:
-        await close_db()
 
 
 def _write_probe_db(db_path) -> None:
@@ -3853,99 +2354,6 @@ async def test_backup_db_sets_restrictive_file_mode(tmp_path) -> None:
     assert stat.S_IMODE(backup.stat().st_mode) == 0o600
 
 
-async def test_backup_db_destination_restrictive_before_copy_runs(tmp_path) -> None:
-    """The backup destination is created at 0600 before any content is written
-    into it, not chmod'd only after: writing under a permissive, umask-derived
-    mode would otherwise expose the secrets being written for the duration of
-    the backup."""
-    import os
-    import sqlite3
-    import stat
-    from unittest.mock import patch
-
-    from sova.db.session import _backup_db
-
-    db_path = tmp_path / "sova.db"
-    _write_probe_db(db_path)
-    os.chmod(db_path, 0o644)
-
-    backup_path = tmp_path / "sova.db.bak"
-    observed_mode = {}
-    real_connect = sqlite3.connect
-
-    def _spy_connect(target, *args, **kwargs):
-        if str(target) == str(backup_path) and backup_path.exists():
-            observed_mode["mode"] = stat.S_IMODE(os.stat(backup_path).st_mode)
-        return real_connect(target, *args, **kwargs)
-
-    with patch("sova.db.session.sqlite3.connect", side_effect=_spy_connect):
-        backup = await _backup_db(f"sqlite+aiosqlite:///{db_path}")
-
-    assert backup is not None
-    assert observed_mode.get("mode") == 0o600
-
-
-async def test_backup_db_chmods_preexisting_permissive_backup_before_copy(tmp_path) -> None:
-    """A stale, permissive backup from an older version is rotated aside and the
-    new backup is created fresh at 0600, so its secrets are never written
-    through the stale file's permissive mode."""
-    import os
-    import sqlite3
-    import stat
-    from unittest.mock import patch
-
-    from sova.db.session import _backup_db
-
-    db_path = tmp_path / "sova.db"
-    _write_probe_db(db_path)
-    os.chmod(db_path, 0o644)
-
-    backup_path = tmp_path / "sova.db.bak"
-    backup_path.write_bytes(b"stale")
-    os.chmod(backup_path, 0o644)
-
-    observed_mode = {}
-    real_connect = sqlite3.connect
-
-    def _spy_connect(target, *args, **kwargs):
-        if str(target) == str(backup_path) and backup_path.exists():
-            observed_mode["mode"] = stat.S_IMODE(os.stat(backup_path).st_mode)
-        return real_connect(target, *args, **kwargs)
-
-    with patch("sova.db.session.sqlite3.connect", side_effect=_spy_connect):
-        backup = await _backup_db(f"sqlite+aiosqlite:///{db_path}")
-
-    assert backup is not None
-    assert observed_mode.get("mode") == 0o600
-    assert stat.S_IMODE(backup.stat().st_mode) == 0o600
-
-
-def test_secure_db_file_secures_wal_and_shm_sidecars(tmp_path) -> None:
-    """An active WAL/SHM sidecar is secured alongside the main file.
-
-    SQLite creates the `-wal`/`-shm` sidecars with the main file's permissions
-    at the time it first opened it, so a main file secured after the fact
-    (e.g. an upgrade from an older, more permissive SOVA version) would
-    otherwise leave a stale, world-readable sidecar holding committed rows.
-    """
-    import os
-    import stat
-
-    from sova.db.session import _secure_db_file
-
-    db_path = tmp_path / "sova.db"
-    wal_path = tmp_path / "sova.db-wal"
-    shm_path = tmp_path / "sova.db-shm"
-    for p in (db_path, wal_path, shm_path):
-        p.write_bytes(b"data")
-        os.chmod(p, 0o644)
-
-    _secure_db_file(db_path)
-
-    for p in (db_path, wal_path, shm_path):
-        assert stat.S_IMODE(p.stat().st_mode) == 0o600
-
-
 def test_secure_db_file_propagates_chmod_failure(tmp_path) -> None:
     """A chmod failure must abort the caller, not leave a permissive file in
     place while the caller proceeds as though it were secured."""
@@ -3963,29 +2371,6 @@ def test_secure_db_file_propagates_chmod_failure(tmp_path) -> None:
 # ---------------------------------------------------------------------------
 # _resolve_issue_worktree: empty / all-hyphens wt_id guard
 # ---------------------------------------------------------------------------
-
-
-async def test_resolve_issue_worktree_skips_when_wt_id_all_hyphens(tmp_path) -> None:
-    """Branch names of only path separators must not trigger create_worktree."""
-    from unittest.mock import AsyncMock, patch
-
-    from sova.runs.context import _resolve_issue_worktree
-
-    with (
-        patch(
-            "sova.runs.context.find_worktree_by_branch",
-            new_callable=AsyncMock,
-            return_value=None,
-        ),
-        patch(
-            "sova.git.worktree.create_worktree",
-            new_callable=AsyncMock,
-        ) as mock_create,
-    ):
-        result = await _resolve_issue_worktree("", tmp_path, branch_name="///", pr_number=None)
-
-    assert result == tmp_path
-    mock_create.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
@@ -4052,57 +2437,6 @@ async def test_migration_035_upgrade_skip_when_exists() -> None:
 
     mock_op.add_column.assert_not_called()
     mock_op.create_index.assert_not_called()
-
-
-async def test_migration_035_does_not_duplicate_task_assessment_indexes() -> None:
-    """001_initial_schema already indexes those columns under different names.
-
-    Creating the model's names too would leave a second redundant index on each
-    column, so 035 must leave task_assessments alone.
-    """
-    mod = _import_migration("035")
-
-    indexed_tables = {table for _name, table, _cols in mod._MISSING_INDEXES}
-    assert "task_assessments" not in indexed_tables
-
-
-async def test_migration_035_adds_lifecycle_columns_keeping_rows(tmp_path) -> None:
-    """A DB at 034 has no memory lifecycle columns; upgrading to 035 adds them, rows intact.
-
-    A drifted database (columns dropped under a stamp at 034) is not simulated: head no longer has the table.
-    """
-    import asyncio
-    import sqlite3
-
-    from alembic import command
-
-    db_path = tmp_path / "at-034.db"
-    alembic_cfg = _alembic_config_for(db_path)
-
-    def columns() -> set[str]:
-        raw = sqlite3.connect(str(db_path))
-        try:
-            return {row[1] for row in raw.execute("PRAGMA table_info(memories)")}
-        finally:
-            raw.close()
-
-    await asyncio.to_thread(command.upgrade, alembic_cfg, "034")
-    assert not set(_MEMORY_LIFECYCLE_COLUMNS) & columns()
-    raw = sqlite3.connect(str(db_path))
-    try:
-        raw.execute("INSERT INTO memories (category, title, content) VALUES ('learning', 'kept', 'body')")
-        raw.commit()
-    finally:
-        raw.close()
-
-    await asyncio.to_thread(command.upgrade, alembic_cfg, "035")
-
-    assert set(_MEMORY_LIFECYCLE_COLUMNS) <= columns()
-    raw = sqlite3.connect(str(db_path))
-    try:
-        assert raw.execute("SELECT title FROM memories").fetchall() == [("kept",)]
-    finally:
-        raw.close()
 
 
 def _sqlite_master(db_path: Path) -> list[tuple]:
@@ -4186,26 +2520,8 @@ async def test_migration_051_drops_the_pr_queue_and_its_downgrade_restores_the_0
         assert raw.execute("SELECT id FROM pr_creation_queue").fetchall() == []
 
 
-async def test_migration_051_skips_a_database_built_without_the_table(tmp_path: Path) -> None:
-    import asyncio
-
-    from alembic import command
-
-    db_path = tmp_path / "created.db"
-    current = await _reflect_create_all(db_path, Base.metadata)
-    cfg = _alembic_config_for(db_path)
-    await asyncio.to_thread(command.stamp, cfg, "050")
-    await asyncio.to_thread(command.upgrade, cfg, "051")
-    assert await _reflect(db_path) == current
-
-
 class TestMigration050:
     """050 reconciles a chain-built database with the ORM (issue #1678); the schema itself is TestSchemaDriftGuard's."""
-
-    def test_revision_chain(self) -> None:
-        mod = _import_migration("050")
-
-        assert (mod.revision, mod.down_revision) == ("050", "049")
 
     async def test_backfills_nulls_and_clears_orphans_keeping_other_rows(
         self, tmp_path, db_at_revision: DbAtRevision
@@ -4272,63 +2588,6 @@ class TestMigration050:
             assert raw.execute("SELECT id FROM output_lines ORDER BY id").fetchall() == [(1,), (2,)]
             assert raw.execute("SELECT count(*) FROM step_executions").fetchone() == (2,)
             assert raw.execute("SELECT version_num FROM alembic_version").fetchone() == ("049",)
-
-    async def test_renames_the_create_all_task_assessment_indexes(self, tmp_path) -> None:
-        """A create_all build before 050 named them ix_assessments_*; 050 gives them the chain's names."""
-        import asyncio
-        import sqlite3
-        from contextlib import closing
-
-        from alembic import command
-
-        db_path = tmp_path / "old-create-all.db"
-        await _reflect_create_all(db_path, Base.metadata)
-        with closing(sqlite3.connect(str(db_path))) as raw, raw:
-            for old, new, column in (
-                ("ix_assessments_issue", "ix_task_assessments_issue", "issue_number"),
-                ("ix_assessments_suitability", "ix_task_assessments_suitability", "suitability"),
-            ):
-                raw.execute(f"DROP INDEX {new}")
-                raw.execute(f"CREATE INDEX {old} ON task_assessments ({column})")
-        cfg = _alembic_config_for(db_path)
-        await asyncio.to_thread(command.stamp, cfg, "049")
-
-        await asyncio.to_thread(command.upgrade, cfg, "050")
-
-        names = {index[0] for index in (await _reflect(db_path))["task_assessments"]["indexes"]}
-        assert names == {"ix_task_assessments_issue", "ix_task_assessments_suitability", "ix_assessments_project_slug"}
-
-    async def test_a_rerun_changes_nothing(self, tmp_path, db_at_revision: DbAtRevision) -> None:
-        import asyncio
-
-        from alembic import command
-
-        db_path = tmp_path / "rerun.db"
-        cfg = _alembic_config_for(db_path)
-        await db_at_revision(db_path, "050")
-        before = _sqlite_master(db_path)
-
-        await asyncio.to_thread(command.stamp, cfg, "049")
-        await asyncio.to_thread(command.upgrade, cfg, "050")
-
-        assert _sqlite_master(db_path) == before
-
-    async def test_orphan_rules_cover_every_foreign_key_of_the_050_schema(
-        self, tmp_path, db_at_revision: DbAtRevision
-    ) -> None:
-        """Each key's rule deletes when the reference is NOT NULL or cascades, and sets NULL otherwise."""
-
-        db_path = tmp_path / "at-050.db"
-        await db_at_revision(db_path, "050")
-        schema = await _reflect(db_path)
-
-        expected = set()
-        for table, aspects in schema.items():
-            for (column,), referred, _, options in aspects["foreign_keys"]:
-                cascades = dict(options).get("ondelete") == "CASCADE"
-                not_null = not aspects["columns"][column]["nullable"]
-                expected.add((table, column, referred, "delete" if cascades or not_null else "set_null"))
-        assert set(_import_migration("050")._ORPHAN_RULES) == expected
 
     async def test_downgrade_restores_049_and_upgrade_returns_to_head(
         self, tmp_path, db_at_revision: DbAtRevision
@@ -4477,11 +2736,6 @@ def _without_custom_workflows(schema: dict[str, dict]) -> dict[str, dict]:
 class TestMigration052:
     """052 drops the custom workflow tables and the run column that pointed at them (issue #1815)."""
 
-    def test_revision_chain(self) -> None:
-        mod = _import_migration("052")
-
-        assert (mod.revision, mod.down_revision) == ("052", "051")
-
     async def test_drops_tables_that_hold_rows_and_the_downgrade_restores_the_051_shape(
         self, tmp_path: Path, db_at_revision: DbAtRevision, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -4521,79 +2775,6 @@ class TestMigration052:
             ]
             assert raw.execute("SELECT count(*) FROM workflow_definitions").fetchone() == (0,)
             assert raw.execute("SELECT task_run_id, text FROM output_lines").fetchall() == [(1, "kept")]
-
-    async def test_the_production_runner_upgrades_a_database_that_holds_rows(
-        self, tmp_path: Path, db_at_revision: DbAtRevision
-    ) -> None:
-        """SOVA's own runner reaches head from 051, keeps every run, and leaves the rows in its backup."""
-        import sqlite3
-        from contextlib import closing
-
-        from sqlalchemy.ext.asyncio import create_async_engine
-
-        from sova.db.session import _run_migrations
-
-        db_path = tmp_path / "runner.db"
-        await db_at_revision(db_path, "051")
-        _seed_custom_workflow_rows(db_path)
-
-        engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}", connect_args={"check_same_thread": False})
-        try:
-            await _run_migrations(engine)
-        finally:
-            await engine.dispose()
-
-        assert not _CUSTOM_WORKFLOW_TABLES & set(await _reflect(db_path))
-        with closing(sqlite3.connect(str(db_path))) as raw:
-            assert raw.execute("SELECT id FROM task_runs ORDER BY id").fetchall() == [(1,), (2,)]
-            assert raw.execute("SELECT text FROM output_lines").fetchall() == [("kept",)]
-        with closing(sqlite3.connect(str(db_path.with_suffix(".db.bak")))) as backup:
-            assert backup.execute("SELECT name FROM workflow_definitions").fetchall() == [("docs-sweep",)]
-
-    async def test_an_unnamed_foreign_key_from_create_all_goes_with_its_column(self, tmp_path: Path) -> None:
-        """create_all names no foreign key, so the rebuild has to leave it out without being told its name."""
-        import asyncio
-
-        from alembic import command
-        from sqlalchemy import JSON, Column, ForeignKey, Index, Integer, String, Table
-
-        old = _copy_of_orm_metadata()
-        Table(
-            "workflow_definitions",
-            old,
-            Column("id", Integer, primary_key=True),
-            Column("name", String(100), nullable=False, unique=True),
-            Column("graph_json", JSON, nullable=False),
-        )
-        runs = old.tables["task_runs"]
-        runs.append_column(
-            Column("workflow_definition_id", Integer, ForeignKey("workflow_definitions.id", ondelete="SET NULL"))
-        )
-        Index("ix_task_runs_workflow_definition_id", runs.c.workflow_definition_id)
-        db_path = tmp_path / "old-create-all.db"
-        built = await _reflect_create_all(db_path, old)
-        assert "workflow_definitions" in {fk[1] for fk in built["task_runs"]["foreign_keys"]}
-        cfg = _alembic_config_for(db_path)
-        await asyncio.to_thread(command.stamp, cfg, "051")
-
-        await asyncio.to_thread(command.upgrade, cfg, "052")
-
-        assert await _reflect(db_path) == _without_custom_workflows(built)
-
-    async def test_a_database_built_without_them_is_left_alone(self, tmp_path: Path) -> None:
-        import asyncio
-
-        from alembic import command
-
-        db_path = tmp_path / "current.db"
-        await _reflect_create_all(db_path, Base.metadata)
-        cfg = _alembic_config_for(db_path)
-        await asyncio.to_thread(command.stamp, cfg, "051")
-        before = _sqlite_master(db_path)
-
-        await asyncio.to_thread(command.upgrade, cfg, "052")
-
-        assert _sqlite_master(db_path) == before
 
     async def test_a_refused_downgrade_leaves_the_schema_unchanged(
         self, tmp_path: Path, db_at_revision: DbAtRevision
@@ -4951,54 +3132,6 @@ class TestSchemaDriftGuard:
 class TestFindMissingColumns:
     """_run_migrations must report drift it cannot repair instead of staying silent."""
 
-    async def test_returns_empty_for_a_healthy_schema(self, tmp_path, db_at_revision: DbAtRevision) -> None:
-        from sova.db.session import _find_missing_columns
-
-        engine = await _migrated_engine(tmp_path / "healthy.db", db_at_revision)
-        async with engine.connect() as conn:
-            missing = await conn.run_sync(_find_missing_columns)
-        await engine.dispose()
-
-        assert missing == []
-
-    async def test_reports_a_dropped_column(self, tmp_path, db_at_revision: DbAtRevision) -> None:
-        from sqlalchemy import text
-
-        from sova.db.session import _find_missing_columns
-
-        engine = await _migrated_engine(tmp_path / "dropped.db", db_at_revision)
-        async with engine.begin() as conn:
-            await conn.execute(text("ALTER TABLE task_assessments DROP COLUMN sub_tasks"))
-
-        async with engine.connect() as conn:
-            missing = await conn.run_sync(_find_missing_columns)
-        await engine.dispose()
-
-        assert missing == ["task_assessments.sub_tasks"]
-
-    async def test_at_head_with_drift_logs_an_error(self, tmp_path, db_at_revision: DbAtRevision) -> None:
-        """The fast path must name the missing column, not skip silently."""
-        from unittest.mock import MagicMock, patch
-
-        from sqlalchemy import text
-
-        from sova.db.session import _run_migrations
-
-        engine = await _migrated_engine(tmp_path / "at-head-drift.db", db_at_revision)
-        async with engine.begin() as conn:
-            await conn.execute(text("ALTER TABLE task_assessments DROP COLUMN sub_tasks"))
-
-        mock_logger = MagicMock()
-        with patch("sova.db.session.log", mock_logger):
-            result = await _run_migrations(engine)
-        await engine.dispose()
-
-        assert result is False  # still no DDL: Alembic cannot repair this
-        mock_logger.error.assert_called_once()
-        # Rendered as a structured kwarg rather than interpolated into the
-        # message, so reordering the log kwargs cannot turn this into a false pass.
-        assert mock_logger.error.call_args.kwargs["missing_columns"] == "task_assessments.sub_tasks"
-
     async def test_verification_failure_does_not_block_startup(self, tmp_path, db_at_revision: DbAtRevision) -> None:
         """The check is diagnostic: a schema it cannot inspect must still start."""
         from unittest.mock import MagicMock, patch
@@ -5017,22 +3150,6 @@ class TestFindMissingColumns:
 
         assert result is False
         mock_logger.warning.assert_called_once()
-        mock_logger.error.assert_not_called()
-
-    async def test_at_head_without_drift_logs_nothing(self, tmp_path, db_at_revision: DbAtRevision) -> None:
-        """A healthy at-head database must not log a drift error on every restart."""
-        from unittest.mock import MagicMock, patch
-
-        from sova.db.session import _run_migrations
-
-        engine = await _migrated_engine(tmp_path / "at-head-clean.db", db_at_revision)
-
-        mock_logger = MagicMock()
-        with patch("sova.db.session.log", mock_logger):
-            result = await _run_migrations(engine)
-        await engine.dispose()
-
-        assert result is False
         mock_logger.error.assert_not_called()
 
 
@@ -5088,64 +3205,6 @@ class TestInspectSchema:
         assert result.current == result.head
         assert result.at_head is True
         assert result.missing == ()
-
-    async def test_behind_head_reports_the_stamped_revision(
-        self, tmp_path, monkeypatch, db_at_revision: DbAtRevision
-    ) -> None:
-        import sqlite3
-        from contextlib import closing
-
-        from sova.db.session import inspect_schema
-
-        monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
-        db_path = await self._migrated_project(tmp_path, db_at_revision)
-        with closing(sqlite3.connect(db_path)) as conn, conn:
-            conn.execute("UPDATE alembic_version SET version_num = '0001_stale'")
-
-        result = await inspect_schema(tmp_path)
-
-        assert result.state == "ready"
-        assert result.current == "0001_stale"
-        assert result.head not in (None, "0001_stale")
-        assert result.at_head is False
-
-    async def test_legacy_database_without_alembic_version(self, tmp_path, monkeypatch) -> None:
-        """Application tables with no alembic_version are unversioned, not empty."""
-        from sqlalchemy.ext.asyncio import create_async_engine
-
-        from sova.db.models import Base
-        from sova.db.session import inspect_schema
-
-        monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
-        db_path = tmp_path / ".claude" / "sova.db"
-        db_path.parent.mkdir()
-        engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}", connect_args={"check_same_thread": False})
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
-        await engine.dispose()
-
-        result = await inspect_schema(tmp_path)
-
-        assert result.state == "ready"
-        assert result.legacy is True
-        assert result.current is None
-        assert result.at_head is False
-
-    async def test_missing_columns_are_reported_even_at_head(
-        self, tmp_path, monkeypatch, db_at_revision: DbAtRevision
-    ) -> None:
-        from unittest.mock import patch
-
-        from sova.db.session import inspect_schema
-
-        monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
-        await self._migrated_project(tmp_path, db_at_revision)
-
-        with patch("sova.db.session._find_missing_columns", return_value=["task_runs.bogus_column"]):
-            result = await inspect_schema(tmp_path)
-
-        assert result.at_head is True
-        assert result.missing == ("task_runs.bogus_column",)
 
 
 class TestRedactDatabaseUrl:

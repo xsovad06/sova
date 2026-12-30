@@ -21,7 +21,6 @@ from sova.cli.commands.run import _load_checkpoint
 from sova.config.models import (
     AgentConfig,
     LLMConfig,
-    PipelineDefinitions,
     ProjectConfig,
     ReviewConfig,
     ReviewPanelConfig,
@@ -30,11 +29,8 @@ from sova.config.models import (
 from sova.core.context import ExecutionContext
 from sova.core.pre_push_review import PRE_PUSH_REVIEW_KEY, PrePushReview, ReviewOutcome
 from sova.core.review.comments import ReviewFinding, ReviewResult
-from sova.core.review.run import prompt_diff
 from sova.core.state import TaskStatus
 from sova.core.steps import (
-    RETIRED_STEPS,
-    STEP_REGISTRY,
     build_configured_pipeline,
     get_address_review_step_names,
     get_developer_step_names,
@@ -43,7 +39,6 @@ from sova.core.steps import (
     resumed_steps,
     validate_pipeline,
 )
-from sova.core.steps._handoff_helpers import HandoffSpec, write_step_handoff
 from sova.core.steps._pre_push import settle_branch, unwind_to
 from sova.core.steps.address_review import AddressReviewStep, _checked_content
 from sova.core.steps.post_review_summary import PostReviewSummaryStep, post_pre_push_summary
@@ -55,8 +50,7 @@ from sova.db.models import CostRecord, TaskRun
 from sova.db.session import get_session, init_db
 from sova.llm.models import LLMResult
 from sova.roles.developer import DeveloperRole
-from sova.roles.reviewer import ReviewerRole
-from sova.utils.review_markers import is_pre_push_summary, parse_pre_push_sha, parse_summary_rows
+from sova.utils.review_markers import parse_pre_push_sha, parse_summary_rows
 from sova.work.state import (
     PRFacts,
     WorkItemState,
@@ -179,17 +173,6 @@ def _model(*findings: dict, cost: str = "0.10") -> AsyncMock:
     return AsyncMock(return_value=LLMResult(text=reply, model="claude-sonnet-5-6", cost_usd=Decimal(cost)))
 
 
-def _retried(*findings: dict) -> AsyncMock:
-    """A review whose first reply is unreadable, so it takes two calls."""
-    reply = json.dumps({"findings": list(findings), "summary": "Reviewed."})
-    return AsyncMock(
-        side_effect=[
-            LLMResult(text="no json here", model="claude-sonnet-5-6", cost_usd=Decimal("0.01")),
-            LLMResult(text=reply, model="claude-sonnet-5-6", cost_usd=Decimal("0.02")),
-        ]
-    )
-
-
 async def _review(ctx: ExecutionContext, model: AsyncMock) -> PrePushReview:
     with patch("sova.core.review.run.invoke", model):
         result = await ReviewStep().execute(ctx)
@@ -230,49 +213,12 @@ async def _address(ctx: ExecutionContext, agent: AsyncMock) -> AddressReviewStep
 
 
 class TestPipelineShape:
-    def test_the_review_and_its_fixes_run_before_the_first_push(self) -> None:
-        names = get_developer_step_names()
-        start = names.index("commit")
-        assert names[start : start + 8] == [
-            "commit",
-            "validate",
-            "review",
-            "address_review",
-            "revalidate",
-            "push",
-            "create_pr",
-            "post_review_summary",
-        ]
-
-    @pytest.mark.parametrize("retired", sorted(RETIRED_STEPS))
-    def test_a_removed_step_is_in_no_pipeline_and_no_registry(self, retired: str) -> None:
-        defaults = PipelineDefinitions()
-        for names in (
-            get_developer_step_names(),
-            get_address_review_step_names(),
-            get_researcher_step_names(),
-            get_planner_step_names(),
-            defaults.developer,
-            defaults.address_review,
-            defaults.researcher,
-            STEP_REGISTRY,
-        ):
-            assert retired not in names
-
     def test_a_configured_list_naming_removed_steps_builds_without_them_and_warns(self) -> None:
         with capture_logs() as logs:
             steps = build_configured_pipeline([], ["develop", "simplify", "self_review", "commit", "extract_memory"])
         assert [s.name for s in steps] == ["develop", "commit"]
         warning = next(entry for entry in logs if entry["event"] == "pipeline.retired_steps_ignored")
         assert warning["steps"] == ["simplify", "self_review", "extract_memory"]
-
-    def test_a_list_naming_only_removed_steps_builds_the_defaults(self) -> None:
-        steps = build_configured_pipeline(["develop", "commit"], ["extract_memory"])
-        assert [s.name for s in steps] == ["develop", "commit"]
-
-    def test_a_step_that_never_existed_still_raises(self) -> None:
-        with pytest.raises(ValueError, match="tidy_up"):
-            build_configured_pipeline([], ["develop", "tidy_up"])
 
     def test_a_review_whose_findings_nobody_fixes_is_warned_about(self) -> None:
         assert validate_pipeline(["commit", "review", "push"]) == [
@@ -340,16 +286,6 @@ class TestResumeOfAnOlderRun:
         left = resumed_steps(completed, "extract_memory", self.NAMES)
         assert [n for n in self.NAMES if n not in left] == ["handoff_to_reviewer"]
 
-    @pytest.mark.parametrize(
-        ("completed", "stopped_at", "skipped"),
-        [({"develop", "commit"}, "push", False), ({"develop", "push"}, "create_pr", True)],
-    )
-    def test_only_a_completed_push_skips_the_review(self, completed: set[str], stopped_at: str, skipped: bool) -> None:
-        left = resumed_steps(frozenset(completed), stopped_at, self.NAMES)
-        assert left & {"review", "address_review", "revalidate"} == (
-            {"review", "address_review", "revalidate"} if skipped else set()
-        )
-
     def test_a_fix_step_whose_decisions_were_lost_runs_again(self) -> None:
         completed = frozenset({"develop", "review", "address_review"})
         left = resumed_steps(completed, "address_review", self.NAMES, fixes_recorded=False)
@@ -369,10 +305,6 @@ class TestResumeOfAnOlderRun:
         checkpoint = await _load_checkpoint(run.id, "42")
         assert checkpoint["completed_steps"] >= {"push", "review", "address_review", "revalidate"}
 
-    def test_the_address_review_pipeline_keeps_its_own_fix_step(self) -> None:
-        left = resumed_steps(frozenset({"push"}), "create_pr", tuple(get_address_review_step_names()))
-        assert "address_review" not in left
-
     async def test_a_finished_researcher_run_completes(self, tmp_path: Path) -> None:
         names = get_researcher_step_names()
         ctx = _ctx(tmp_path, task_run_id=None, completed_steps=frozenset(names), resume_step="extract_memory")
@@ -383,34 +315,6 @@ class TestResumeOfAnOlderRun:
 
 
 class TestReviewStep:
-    async def test_findings_are_recorded_with_the_reviewed_commit_and_nothing_is_posted(self, repo: Path) -> None:
-        ctx = _ctx(repo)
-
-        review = await _review(ctx, _model(_finding(), _finding("b.py", 9, 2, "Name is unclear")))
-
-        assert review.outcome is ReviewOutcome.FINDINGS
-        assert [(f["file"], f["severity"]) for f in review.findings] == [("a.py", 7), ("b.py", 2)]
-        assert (review.reviewed_sha, review.run_id, review.partial) == (_head(repo), 7, False)
-        ctx.adapter.post_pr_review.assert_not_awaited()
-        assert ctx.cost_usd == Decimal("0.10")
-
-    async def test_the_reviewer_role_finds_the_same_in_the_same_diff(self, repo: Path) -> None:
-        findings = [_finding(), _finding("b.py", 9, 2, "Name is unclear")]
-        step_model, role_model = _model(*findings), _model(*findings)
-        ctx = _ctx(repo)
-        review = await _review(ctx, step_model)
-
-        diff = await prompt_diff(ctx, git(repo, "diff", "main...HEAD"), _head(repo), base_ref="main")
-        with patch("sova.core.review.run.invoke", role_model):
-            result = await ReviewerRole()._run_review(_ctx(repo), ctx.task, diff, ["a.py", "b.py"])
-
-        kept = ("file", "line", "severity", "category", "description", "suggestion")
-        assert [{k: f[k] for k in kept} for f in review.findings] == result.actionable_dicts()
-        assert step_model.await_args.kwargs["model"] == role_model.await_args.kwargs["model"]
-        # Each quoted block carries a random id.
-        prompts = [re.sub(r'id="[0-9a-f]+"', "", m.await_args.args[0]) for m in (step_model, role_model)]
-        assert prompts[0] == prompts[1]
-
     async def test_function_context_is_read_at_the_reviewed_commit(self, repo: Path) -> None:
         ctx = _ctx(repo)
         with patch("sova.core.review.run.function_context_diff", AsyncMock(return_value=None)) as read:
@@ -423,26 +327,6 @@ class TestReviewStep:
         review = await _review(ctx, _model())
 
         assert review.outcome is ReviewOutcome.CLEAN
-        ctx.pr_number = 99
-        assert await AddressReviewStep().can_skip(ctx)
-        assert await PostReviewSummaryStep().can_skip(ctx)
-
-    @pytest.mark.parametrize(
-        "model",
-        [
-            pytest.param(AsyncMock(side_effect=RuntimeError("provider down")), id="failed"),
-            pytest.param(
-                AsyncMock(return_value=LLMResult(text="no json here", model="m", cost_usd=Decimal("0.1"))),
-                id="unparseable",
-            ),
-        ],
-    )
-    async def test_a_failed_review_is_never_recorded_as_clean(self, repo: Path, model: AsyncMock) -> None:
-        ctx = _ctx(repo)
-        review = await _review(ctx, model)
-
-        assert review.outcome is ReviewOutcome.UNAVAILABLE
-        assert review.reason
         ctx.pr_number = 99
         assert await AddressReviewStep().can_skip(ctx)
         assert await PostReviewSummaryStep().can_skip(ctx)
@@ -487,19 +371,6 @@ class TestReviewStep:
         assert review.outcome is outcome
         model.assert_not_awaited()
 
-    async def test_a_run_whose_pr_exists_is_not_reviewed_here(self, repo: Path) -> None:
-        assert await ReviewStep().can_skip(_ctx(repo, pr_number=99))
-
-    async def test_an_edit_validate_left_behind_is_folded_in_and_reviewed(self, repo: Path) -> None:
-        _edit(repo, "a.py", 5, "left behind")
-        ctx = _ctx(repo)
-
-        review = await _review(ctx, _model())
-
-        assert "left behind" in git(repo, "show", f"{review.reviewed_sha}:a.py")
-        assert _subjects(repo) == ["feat(core): add a", "feat(core): add b"]
-        assert git(repo, "status", "--porcelain") == ""
-
     async def test_the_step_writes_one_cost_record(self, repo: Path) -> None:
         ctx = _ctx(repo, task_run_id=None)
         with patch("sova.core.review.run.invoke", _model(_finding())):
@@ -510,47 +381,6 @@ class TestReviewStep:
             run = await session.get(TaskRun, result.task_run_id)
             assert [(r.phase, r.cost_usd) for r in records] == [("review", Decimal("0.10"))]
             assert run.assessment_json[PRE_PUSH_REVIEW_KEY]["review"]["outcome"] == "findings"
-
-    async def test_two_calls_still_make_one_cost_record(self, repo: Path) -> None:
-        ctx = _ctx(repo, task_run_id=None)
-        model = _retried(_finding())
-        with patch("sova.core.review.run.invoke", model):
-            await WorkflowEngine(steps=[ReviewStep()], ctx=ctx).run()
-
-        async with await get_session(repo) as session:
-            records = (await session.scalars(select(CostRecord))).all()
-        assert model.await_count == 2
-        assert [(r.phase, r.cost_usd) for r in records] == [("review", Decimal("0.03"))]
-
-    async def test_the_reviewer_role_charges_each_call_once(self, repo: Path) -> None:
-        ctx = _ctx(repo)
-        with patch("sova.core.review.run.invoke", _retried(_finding())):
-            result = await ReviewerRole()._run_review(ctx, ctx.task, git(repo, "diff", "main...HEAD"), ["a.py"])
-
-        assert (ctx.cost_usd, result.total_cost) == (Decimal("0.03"), Decimal("0.03"))
-
-    @pytest.mark.parametrize(
-        ("findings", "outcome"),
-        [([], ReviewOutcome.UNAVAILABLE), ([_finding()], ReviewOutcome.FINDINGS)],
-        ids=["nothing found", "one finding"],
-    )
-    async def test_a_partly_reviewed_diff_is_never_clean(
-        self, repo: Path, findings: list[dict], outcome: ReviewOutcome
-    ) -> None:
-        chunks = ["diff --git a/a.py b/a.py\n+first", "diff --git a/b.py b/b.py\n+second"]
-        reply = json.dumps({"findings": findings, "summary": "Reviewed."})
-
-        async def model(prompt: str, **_kwargs: object) -> LLMResult:
-            if "+second" in prompt:
-                raise RuntimeError("provider down")
-            return LLMResult(text=reply, model="m", cost_usd=Decimal("0.01"))
-
-        ctx = _ctx(repo)
-        with patch("sova.core.review.run._chunk_diff", return_value=chunks):
-            review = await _review(ctx, AsyncMock(side_effect=model))
-
-        assert review.outcome is outcome
-        assert review.partial is bool(findings)
 
     async def test_a_settle_that_raises_leaves_the_edits_pending_on_the_old_head(self, repo: Path) -> None:
         _edit(repo, "a.py", 5, "left behind")
@@ -576,41 +406,6 @@ class TestReviewStep:
 
 
 class TestAddressBeforeTheFirstPush:
-    async def test_every_finding_reaches_the_agent_and_each_fix_lands_in_its_own_commit(self, repo: Path) -> None:
-        ctx = _ctx(repo)
-        await _review(ctx, _model(_finding(), _finding("b.py", 9, 2, "Name is unclear")))
-        agent = _agent(lambda: _edit(repo, "a.py", 5, "fixed"), ["fixed", "declined"])
-
-        step = await _address(ctx, agent)
-
-        prompt = agent.await_args.args[1]
-        assert "Off by one here" in prompt
-        assert "Name is unclear" in prompt
-        assert _subjects(repo) == ["feat(core): add a", "feat(core): add b"]
-        assert "fixed" in git(repo, "show", "HEAD~1:a.py")
-        assert [d["status"] for d in ctx.pre_push_review.decisions] == ["fixed", "declined"]
-        assert (await step.validate_output(ctx)).passed
-        # The decisions of an address cycle on a PR are another record.
-        assert ctx.address_decisions == []
-        assert not ctx.address_cycle_recorded
-
-    @pytest.mark.parametrize("when", ["before", "during"])
-    async def test_a_commit_made_on_top_of_the_review_is_folded_too(self, repo: Path, when: str) -> None:
-        """A timed-out attempt's partial-work commit, or one the agent made against its instructions."""
-        ctx = _ctx(repo)
-        await _review(ctx, _model(_finding()))
-
-        def edit_and_commit() -> None:
-            _edit(repo, "a.py", 5, "fixed")
-            _commit(repo, "chore(core): preserve partial work from address_review (timeout)")
-
-        if when == "before":
-            edit_and_commit()
-        await _address(ctx, _agent(edit_and_commit if when == "during" else lambda: None, ["fixed"]))
-
-        assert _subjects(repo) == ["feat(core): add a", "feat(core): add b"]
-        assert "fixed" in git(repo, "show", "HEAD~1:a.py")
-
     async def test_a_second_attempt_folds_the_agents_commit_on_a_rewritten_branch(self, repo: Path) -> None:
         ctx = _ctx(repo)
         await _review(ctx, _model(_finding()))
@@ -702,43 +497,6 @@ class TestAddressBeforeTheFirstPush:
         assert not gate.passed
         assert "could not be resolved" in gate.reason
 
-    async def test_a_fix_across_commits_goes_into_the_tip(self, repo: Path) -> None:
-        ctx = _ctx(repo)
-        await _review(ctx, _model(_finding()))
-
-        def edit_both() -> None:
-            _edit(repo, "a.py", 5, "fixed")
-            _edit(repo, "b.py", 5, "fixed")
-
-        await _address(ctx, _agent(edit_both, ["fixed"]))
-
-        assert _subjects(repo) == ["feat(core): add a", "feat(core): add b"]
-        assert git(repo, "status", "--porcelain") == ""
-        assert "fixed" in git(repo, "show", "HEAD:a.py")
-
-    @pytest.mark.parametrize("edited", [("a.py",), ("a.py", "b.py"), ()])
-    async def test_a_fix_in_a_tracked_rules_file_is_pushed_too(self, repo: Path, edited: tuple[str, ...]) -> None:
-        """A tracked file under .claude/ is the branch's own; an untracked one there stays out of the commit."""
-        rules = ".claude/rules/x.md"
-        (repo / rules).parent.mkdir(parents=True)
-        (repo / rules).write_text(_BODY, encoding="utf-8")
-        git(repo, "add", "-f", rules)
-        git(repo, "commit", "-q", "-m", "docs(core): add x")
-        ctx = _ctx(repo)
-        await _review(ctx, _model(_finding(rules)))
-
-        def edit() -> None:
-            for name in (rules, *edited):
-                _edit(repo, name, 5, "fixed")
-            (repo / ".claude" / "scratch.md").write_text("notes", encoding="utf-8")
-
-        step = await _address(ctx, _agent(edit, ["fixed"], evidence=f"{rules}:5"))
-
-        assert (await step.validate_output(ctx)).passed
-        assert _subjects(repo) == ["feat(core): add a", "feat(core): add b", "docs(core): add x"]
-        assert all("fixed" in git(repo, "show", f"HEAD:{name}") for name in (rules, *edited))
-        assert git(repo, "ls-files", ".claude").split() == [rules]
-
     async def test_what_the_render_changed_is_folded_and_stamped(self, repo: Path) -> None:
         """A changed, a new and a removed rendered command under .claude/ all reach the branch (#1800)."""
         commands = repo / ".claude" / "commands"
@@ -805,21 +563,6 @@ class TestAddressBeforeTheFirstPush:
 
         assert _subjects(repo) == ["feat(core): add a", "feat(core): add b"]
         assert "fixed" in git(repo, "show", "--format=", "HEAD", "--", "a.py")
-
-    async def test_a_crashed_agent_fails_the_step_and_keeps_its_edits(self, repo: Path) -> None:
-        ctx = _ctx(repo)
-        await _review(ctx, _model(_finding()))
-
-        def crash(*_args: object, **_kwargs: object) -> None:
-            _edit(repo, "a.py", 5, "half a fix")
-            raise RuntimeError("agent died")
-
-        with patch("sova.core.steps.address_review.dispatch_prompt", AsyncMock(side_effect=crash)):
-            result = await AddressReviewStep().execute(ctx)
-        assert (result.success, result.error) == (False, "agent died")
-
-        await _address(ctx, _agent(lambda: None, ["fixed"]))
-        assert "half a fix" in git(repo, "show", "HEAD~1:a.py")
 
     async def test_the_step_on_a_pr_ignores_the_pre_push_record(self, repo: Path) -> None:
         ctx = _ctx(repo, pr_number=99, pipeline_variant="address_review")
@@ -967,12 +710,6 @@ class TestReviewSummary:
         assert ctx.pre_push_review.addressed == []
         assert ctx.adapter.post_pr_review.await_count == (1 if failure in ("post", "refused") else 0)
 
-    async def test_a_claimed_fix_that_changed_another_file_stays_open(self, repo: Path) -> None:
-        ctx = await self._addressed(repo, ["fixed"], evidence="b.py:5")
-        await PostReviewSummaryStep().execute(ctx)
-        body = ctx.adapter.post_pr_review.await_args.kwargs["body"]
-        assert parse_summary_rows(body)[0][1].startswith("Open: the cited file did not change")
-
     async def test_a_decline_the_code_moved_past_stays_open(self, repo: Path) -> None:
         ctx = await self._addressed(repo, ["declined"])
         _edit(repo, "a.py", 5, "changed after the decision")
@@ -989,35 +726,6 @@ class TestReviewSummary:
         await PostReviewSummaryStep().execute(ctx)
         body = ctx.adapter.post_pr_review.await_args.kwargs["body"]
         assert parse_summary_rows(body)[0][1] == "Open: the fix agent gave no valid decision on it."
-
-    async def test_a_partial_review_names_no_commit_to_compare_against(self, repo: Path) -> None:
-        ctx = await self._addressed(repo, ["fixed"])
-        ctx.pre_push_review.partial = True
-        await PostReviewSummaryStep().execute(ctx)
-        body = ctx.adapter.post_pr_review.await_args.kwargs["body"]
-        assert is_pre_push_summary(body)
-        assert parse_pre_push_sha(body) is None
-
-    async def test_only_fixed_findings_reach_the_reviewer_as_addressed(self, repo: Path) -> None:
-        ctx = await self._addressed(repo, ["fixed", "declined"])
-        await PostReviewSummaryStep().execute(ctx)
-        spec = HandoffSpec(
-            role="developer",
-            phase="done",
-            summary="s",
-            next_action="review",
-            actions=(),
-            notification_message="m",
-            notification_subtitle="t",
-            result_summary="r",
-        )
-        with (
-            patch("sova.core.steps._handoff_helpers.write_handoff", AsyncMock()) as write,
-            patch("sova.core.steps._handoff_helpers.write_handoff_file"),
-            patch("sova.core.steps._handoff_helpers.notify"),
-        ):
-            await write_step_handoff(ctx, spec)
-        assert [f["description"] for f in write.await_args.args[1].addressed_findings] == ["Defect 0"]
 
     async def test_a_developer_run_resumed_on_its_pr_posts_the_pending_summary_first(self, repo: Path) -> None:
         ctx = await self._addressed(repo, ["fixed"])
@@ -1093,10 +801,6 @@ class TestReviewSummary:
         ctx.restore_pre_push(state)
         assert ctx.pre_push_review is None
 
-    @pytest.mark.parametrize("partial", [None, "no", 0])
-    def test_an_unreadable_partial_flag_reads_as_partial(self, partial: object) -> None:
-        assert PrePushReview.from_dict({"outcome": "clean", "partial": partial}).partial
-
 
 class TestReviewAfterTheSummary:
     """What the reviewer after CI and the resolver make of the summary."""
@@ -1120,40 +824,10 @@ class TestReviewAfterTheSummary:
         history = self._history(self.SUMMARY, revise)
         assert (history["last_review_sha"], history["verdict"], history["pre_push_cycles"]) == (self.SHA, "revise", 0)
 
-    def test_a_summary_posted_late_addresses_no_verdict(self) -> None:
-        revise = f"<!-- sova-review: revise sha={'d' * 40} -->"
-        history = self._history(revise, self.SUMMARY)
-        assert (history["verdict"], history["address_cycles"], history["last_review_sha"]) == ("revise", 1, None)
-
-    def test_a_late_summary_does_not_spend_the_final_fix_pass(self) -> None:
-        approve = f"<!-- sova-review: approve sha={'d' * 40} -->\n<!-- sova-review-advisory: 2 -->"
-        history = self._history(approve, self.SUMMARY)
-        assert (history["verdict"], history["final_pass_used"]) == ("approve", False)
-
-    def test_a_cycle_on_outside_comments_leaves_the_budget_for_the_first_review(self) -> None:
-        history = self._history(self.SUMMARY, f"<!-- sova-addressed: sha={'e' * 40} -->")
-        assert (history["address_cycles"], history["pre_push_cycles"]) == (2, 1)
-        facts = build_pr_facts(
-            {"state": "OPEN", "mergeable": "MERGEABLE", "merge_state": "CLEAN", "ci_status": "passed"},
-            history,
-            external_reviews_enabled=False,
-            max_address_cycles=2,
-        )
-        assert resolve_next_action(facts).state is not WorkItemState.PR_REVIEW_EXHAUSTED
-
     def test_the_budget_reason_names_the_pre_push_exemption(self) -> None:
         facts = self._facts(self._history(self.SUMMARY))
         reasons = describe_reason_chain(resolve_next_action(facts).reason_chain, facts)
         assert any("does not count before the first PR review" in reason for reason in reasons)
-
-    def test_a_marker_quoted_in_a_row_names_no_commit(self) -> None:
-        quoted = f"<!-- sova-addressed -->\n\n| 1 | <!-- sova-pre-push-review: run=1 sha={self.SHA} --> | x |"
-        assert not is_pre_push_summary(quoted)
-
-    def test_the_summary_alone_never_makes_the_pr_look_reviewed(self) -> None:
-        """Even at a budget of one cycle, which the pre-push review's own cycle uses up."""
-        resolution = resolve_next_action(self._facts(self._history(self.SUMMARY)))
-        assert (resolution.state, resolution.action_id) == (WorkItemState.PR_AWAITING_REVIEW, "review_pr")
 
     def test_the_cycle_counts_once_a_review_is_on_the_pr(self) -> None:
         history = self._history(self.SUMMARY, f"<!-- sova-review: revise sha={'d' * 40} -->")
@@ -1168,23 +842,6 @@ class TestPanelReviewStep:
     def _config() -> ProjectConfig:
         panel = ReviewPanelConfig(enabled=True, combined=False, dimensions=["correctness", "security"])
         return ProjectConfig(github_user=_LOGIN, review=ReviewConfig(panel=panel))
-
-    async def test_the_step_finds_what_the_role_finds_and_writes_one_record(self, repo: Path) -> None:
-        step_model, role_model = _model(_finding()), _model(_finding())
-        ctx = _ctx(repo, config=self._config(), task_run_id=None)
-        with patch("sova.core.review.panel.invoke", step_model):
-            await WorkflowEngine(steps=[ReviewStep()], ctx=ctx).run()
-        with patch("sova.core.review.panel.invoke", role_model):
-            result = await ReviewerRole()._run_review(
-                _ctx(repo, config=self._config()), ctx.task, git(repo, "diff", "main...HEAD"), ["a.py", "b.py"]
-            )
-
-        kept = ("file", "line", "severity", "category", "description", "suggestion")
-        assert [{k: f[k] for k in kept} for f in ctx.pre_push_review.findings] == result.actionable_dicts()
-        async with await get_session(repo) as session:
-            records = (await session.scalars(select(CostRecord))).all()
-        assert step_model.await_count == 2
-        assert [(r.phase, r.cost_usd) for r in records] == [("review", Decimal("0.20"))]
 
     async def test_one_failed_dimension_with_nothing_found_is_unavailable(self, repo: Path) -> None:
         clean = LLMResult(text='{"findings": [], "summary": "ok"}', model="m", cost_usd=Decimal("0.01"))

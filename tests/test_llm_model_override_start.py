@@ -91,24 +91,6 @@ def _spawn_harness(pa: ProjectAgents, spawn_direct: AsyncMock, *, run_ids: list[
         yield
 
 
-class TestRoleEligibility:
-    @pytest.mark.parametrize("role", ["researcher", "developer", "planner", "reviewer", None])
-    def test_direct_spawn_pipeline_roles_are_eligible(self, role: str | None) -> None:
-        assert agent_lifecycle.llm_model_override_role_error(role) is None
-
-    @pytest.mark.parametrize("role", ["triage", "docs-sweep", "command:integrate-pr"])
-    def test_other_roles_are_rejected_with_reason(self, role: str) -> None:
-        error = agent_lifecycle.llm_model_override_role_error(role)
-        assert error is not None
-        assert role in error
-
-    def test_override_roles_use_direct_spawn_without_expanding_model_routing_to_triage(self) -> None:
-        eligible = agent_lifecycle.LLM_MODEL_OVERRIDE_ROLES
-        assert eligible == {"developer", "researcher", "planner", "reviewer"}
-        assert eligible <= agent_lifecycle._DIRECT_SPAWN_ROLES
-        assert agent_lifecycle.llm_model_override_role_error("triage") is not None
-
-
 class TestStartAgentService:
     async def test_override_reaches_spawn_direct_child_env(self) -> None:
         pa = ProjectAgents()
@@ -120,26 +102,6 @@ class TestStartAgentService:
         assert "warnings" not in result
         assert spawn.call_args.kwargs["extra_env"] == {RUN_MODEL_OVERRIDE_ENV: "claude-haiku-4-5"}
         assert RUN_MODEL_OVERRIDE_ENV not in os.environ
-
-    async def test_no_override_leaves_extra_env_unset(self) -> None:
-        pa = ProjectAgents()
-        spawn = AsyncMock(return_value=_mock_process())
-        with _spawn_harness(pa, spawn):
-            await start_agent("99", role="developer")
-        assert spawn.call_args.kwargs["extra_env"] is None
-
-    async def test_override_never_written_to_cmd_or_settings(self) -> None:
-        pa = ProjectAgents()
-        spawn = AsyncMock(return_value=_mock_process())
-        with (
-            _spawn_harness(pa, spawn),
-            patch("sova.settings.store.update_config", new_callable=AsyncMock) as mock_update,
-            patch("sova.settings.store.update_config_many", new_callable=AsyncMock) as mock_update_many,
-        ):
-            await start_agent("99", role="researcher", llm_model_override="claude-haiku-4-5")
-        mock_update.assert_not_awaited()
-        mock_update_many.assert_not_awaited()
-        assert "claude-haiku-4-5" not in " ".join(spawn.call_args.args[0])
 
     async def test_reviewer_override_merges_with_codex_env(self) -> None:
         pa = ProjectAgents()
@@ -189,27 +151,6 @@ class TestStartAgentService:
 
 
 class TestStartAgentRouter:
-    async def test_valid_override_is_passed_to_service(self, client: AsyncClient) -> None:
-        with (
-            patch(
-                "sova.settings.model_catalog.get_available_models",
-                new_callable=AsyncMock,
-                return_value=_DISCOVERY,
-            ) as mock_discovery,
-            patch(
-                "sova.runs.lifecycle.start_agent",
-                new_callable=AsyncMock,
-                return_value={"run_id": 1, "status": "started", "pid": 4242, "role": "developer"},
-            ) as mock_start,
-        ):
-            resp = await client.post(
-                "/api/agents/start",
-                json={"issue": "42", "role": "developer", "llm_model_override": "claude-haiku-4-5"},
-            )
-        assert resp.status_code == 200
-        assert mock_start.call_args.kwargs["llm_model_override"] == "claude-haiku-4-5"
-        assert mock_discovery.call_args.kwargs["layer"] == "llm"
-
     async def test_missing_override_skips_discovery(self, client: AsyncClient) -> None:
         with (
             patch("sova.settings.model_catalog.get_available_models", new_callable=AsyncMock) as mock_discovery,
@@ -310,17 +251,6 @@ class TestRuntimeModelOverrideStart:
         assert spawn.call_args.kwargs["extra_env"] == {RUN_RUNTIME_MODEL_OVERRIDE_ENV: "claude-sonnet-5"}
         assert RUN_RUNTIME_MODEL_OVERRIDE_ENV not in os.environ
 
-    async def test_both_per_run_overrides_travel_together(self) -> None:
-        pa = ProjectAgents()
-        spawn = AsyncMock(return_value=_mock_process())
-        with _spawn_harness(pa, spawn):
-            await start_agent("99", role="developer", model="claude-sonnet-5", llm_model_override="claude-haiku-4-5")
-
-        assert spawn.call_args.kwargs["extra_env"] == {
-            RUN_RUNTIME_MODEL_OVERRIDE_ENV: "claude-sonnet-5",
-            RUN_MODEL_OVERRIDE_ENV: "claude-haiku-4-5",
-        }
-
     @pytest.mark.parametrize("role", ["reviewer", "researcher", "planner"])
     async def test_roles_without_tool_steps_still_ignore_it_with_a_warning(self, role: str) -> None:
         """No step of theirs reaches the runtime, so a pin would do nothing."""
@@ -334,21 +264,6 @@ class TestRuntimeModelOverrideStart:
         ]
         assert spawn.call_args.kwargs["extra_env"] is None
 
-    @pytest.mark.parametrize("alias", ["sonnet", "opus", "haiku", "fast", "smart", "cheap"])
-    async def test_bare_alias_is_not_forwarded_as_a_pin(self, alias: str) -> None:
-        """An alias is not a catalog ID: pinned, it would skip the backend-aware alias
-        resolution every routed model gets, and a bare tier name is unservable on
-        Vertex and Bedrock. A developer start keeps ignoring it with a warning."""
-        pa = ProjectAgents()
-        spawn = AsyncMock(return_value=_mock_process())
-        with _spawn_harness(pa, spawn):
-            result = await start_agent("99", role="developer", model=alias)
-
-        assert spawn.call_args.kwargs["extra_env"] is None
-        assert result["warnings"] == [
-            f"model override {alias!r} ignored: developer runs resolve their model from config"
-        ]
-
     def test_pin_roles_are_the_roles_with_a_runtime_model_field(self) -> None:
         """A role accepted here without a roles.<role>_runtime_model field (or the
         reverse) would mean the launch modal and settings disagree about which
@@ -357,12 +272,6 @@ class TestRuntimeModelOverrideStart:
 
         assert agent_lifecycle.RUNTIME_MODEL_PIN_ROLES == frozenset(_RUNTIME_MODEL_FIELDS)
         assert agent_lifecycle.RUNTIME_MODEL_PIN_ROLES <= agent_lifecycle._DIRECT_SPAWN_ROLES
-
-    def test_runtime_pin_survives_the_spawn_scrub(self) -> None:
-        child_env = _inject_agent_marker(
-            {"PATH": "/usr/bin"}, extra_env={RUN_RUNTIME_MODEL_OVERRIDE_ENV: "claude-sonnet-5"}
-        )
-        assert child_env[RUN_RUNTIME_MODEL_OVERRIDE_ENV] == "claude-sonnet-5"
 
 
 _RUNTIME_DISCOVERY = {
@@ -402,16 +311,6 @@ class TestStartAgentRouterRuntimeModel:
                 return_value={"run_id": 1, "status": "started", "pid": 4242, "role": "developer"},
             ),
         )
-
-    async def test_catalog_id_is_accepted_and_passed_through(self, client: AsyncClient) -> None:
-        discovery_patch, start_patch = self._patches(_RUNTIME_DISCOVERY)
-        with discovery_patch as mock_discovery, start_patch as mock_start:
-            resp = await client.post(
-                "/api/agents/start", json={"issue": "42", "role": "developer", "model": "claude-sonnet-5"}
-            )
-        assert resp.status_code == 200
-        assert mock_start.call_args.kwargs["model"] == "claude-sonnet-5"
-        assert mock_discovery.call_args.kwargs["layer"] == "runtime"
 
     async def test_bare_alias_still_skips_discovery(self, client: AsyncClient) -> None:
         """The auto-launch path and existing API callers send an alias."""

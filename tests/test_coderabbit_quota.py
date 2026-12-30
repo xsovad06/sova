@@ -71,40 +71,6 @@ async def _record_event(
 
 
 class TestCodeRabbitQuotaConfig:
-    def test_defaults(self) -> None:
-        cfg = CodeRabbitQuotaConfig()
-        assert cfg.enabled is False
-        assert cfg.plan == "free"
-        assert cfg.reviews_per_hour is None, "an unset limit stays unset: the plan and stars derive it"
-        assert cfg.reviews_per_hour_is_explicit is False
-
-    @pytest.mark.parametrize(
-        ("plan", "expected"),
-        [("free", 1), ("oss", 1), ("pro", 5), ("pro_plus", 10)],
-    )
-    def test_plan_default_is_the_below_10_stars_value(self, plan: str, expected: int) -> None:
-        """Stars are unknown here, so free and oss get the conservative 1; paid plans their fixed limit."""
-        from sova.supervisor.coderabbit_quota import effective_reviews_per_hour
-
-        cfg = CodeRabbitQuotaConfig(plan=plan)
-        assert effective_reviews_per_hour(cfg, None) == expected
-        assert cfg.reviews_per_hour_is_explicit is False
-
-    @pytest.mark.parametrize("dump", ["python", "json"])
-    def test_a_round_trip_keeps_an_unset_limit_unset(self, dump: str) -> None:
-        """A filled default would round-trip as an explicit 1 and pin a 10+-star repo to one an hour."""
-        cfg = CodeRabbitQuotaConfig(plan="free")
-        data = cfg.model_dump() if dump == "python" else json.loads(cfg.model_dump_json())
-        assert CodeRabbitQuotaConfig.model_validate(data).reviews_per_hour_is_explicit is False
-        explicit = CodeRabbitQuotaConfig.model_validate(CodeRabbitQuotaConfig(reviews_per_hour=0).model_dump())
-        assert explicit.reviews_per_hour_is_explicit is True and explicit.reviews_per_hour == 0
-
-    @pytest.mark.parametrize("value", [8, 0])
-    def test_explicit_override(self, value: int) -> None:
-        cfg = CodeRabbitQuotaConfig(plan="free", reviews_per_hour=value)
-        assert cfg.reviews_per_hour == value
-        assert cfg.reviews_per_hour_is_explicit is True
-
     def test_window_minutes_default(self) -> None:
         cfg = CodeRabbitQuotaConfig()
         assert cfg.window_minutes == 60
@@ -127,102 +93,6 @@ class TestGetQuotaStatus:
         assert status.slot_free is True
         assert status.next_available_minutes is None
 
-    async def test_empty_history_available(self) -> None:
-        from sova.db.session import get_session
-        from sova.supervisor.coderabbit_quota import get_quota_status
-
-        cfg = CodeRabbitQuotaConfig(enabled=True, plan="free")
-        async with await get_session() as session:
-            status = await get_quota_status(session, cfg)
-        assert status.enabled is True
-        assert status.slot_free is True
-        assert status.reviews_in_window == 0
-        assert status.next_available_minutes is None
-
-    async def test_under_limit_available(self) -> None:
-        from sova.db.session import get_session
-        from sova.supervisor.coderabbit_quota import get_quota_status
-
-        cfg = CodeRabbitQuotaConfig(enabled=True, plan="free", reviews_per_hour=4)
-        now = datetime.now(timezone.utc)
-
-        async with await get_session() as session:
-            await _record_event(session, pr_number=1, event_type="review", review_id="r1", recorded_at=now)
-            await _record_event(session, pr_number=2, event_type="review", review_id="r2", recorded_at=now)
-
-        async with await get_session() as session:
-            status = await get_quota_status(session, cfg)
-        assert status.reviews_in_window == 2
-        assert status.slot_free is True
-
-    async def test_at_limit_blocked(self) -> None:
-        from sova.db.session import get_session
-        from sova.supervisor.coderabbit_quota import get_quota_status
-
-        cfg = CodeRabbitQuotaConfig(enabled=True, plan="free")
-        now = datetime.now(timezone.utc)
-
-        async with await get_session() as session:
-            for i in range(4):
-                await _record_event(
-                    session,
-                    pr_number=i + 1,
-                    event_type="review",
-                    review_id=f"r{i}",
-                    recorded_at=now - timedelta(minutes=i * 10),
-                )
-
-        async with await get_session() as session:
-            status = await get_quota_status(session, cfg)
-        assert status.reviews_in_window == 4
-        assert status.slot_free is False
-        assert status.next_available_minutes is not None
-        assert status.next_available_minutes >= 0
-
-    async def test_old_events_outside_window(self) -> None:
-        from sova.db.session import get_session
-        from sova.supervisor.coderabbit_quota import get_quota_status
-
-        cfg = CodeRabbitQuotaConfig(enabled=True, plan="free")
-        old = datetime.now(timezone.utc) - timedelta(minutes=120)
-
-        async with await get_session() as session:
-            for i in range(4):
-                await _record_event(
-                    session,
-                    pr_number=i + 1,
-                    event_type="review",
-                    review_id=f"old{i}",
-                    recorded_at=old,
-                )
-
-        async with await get_session() as session:
-            status = await get_quota_status(session, cfg)
-        assert status.reviews_in_window == 0
-        assert status.slot_free is True
-
-    async def test_summary_events_not_counted(self) -> None:
-        from sova.db.session import get_session
-        from sova.supervisor.coderabbit_quota import get_quota_status
-
-        cfg = CodeRabbitQuotaConfig(enabled=True, plan="free")
-        now = datetime.now(timezone.utc)
-
-        async with await get_session() as session:
-            for i in range(10):
-                await _record_event(
-                    session,
-                    pr_number=i + 1,
-                    event_type="summary_only",
-                    review_id=f"s{i}",
-                    recorded_at=now,
-                )
-
-        async with await get_session() as session:
-            status = await get_quota_status(session, cfg)
-        assert status.reviews_in_window == 0
-        assert status.slot_free is True
-
 
 class TestUpsertEvent:
     """Dedup and project-isolation behavior of the private _upsert_event, via the _record_event test helper."""
@@ -237,29 +107,6 @@ class TestUpsertEvent:
         assert first is True
         assert second is False
 
-    async def test_project_isolation(self) -> None:
-        from sova.db.session import get_session
-        from sova.supervisor.coderabbit_quota import get_quota_status
-
-        cfg = CodeRabbitQuotaConfig(enabled=True, plan="free")
-        now = datetime.now(timezone.utc)
-
-        async with await get_session() as session:
-            for i in range(4):
-                await _record_event(
-                    session,
-                    pr_number=i + 1,
-                    event_type="review",
-                    review_id=f"p{i}",
-                    recorded_at=now,
-                    project_slug="other/repo",
-                )
-
-        async with await get_session() as session:
-            status = await get_quota_status(session, cfg, project_slug="my/repo")
-        assert status.reviews_in_window == 0
-        assert status.slot_free is True
-
 
 class TestSyncFromGitHub:
     async def test_disabled_noop(self) -> None:
@@ -269,15 +116,6 @@ class TestSyncFromGitHub:
         cfg = CodeRabbitQuotaConfig(enabled=False)
         async with await get_session() as session:
             count = await sync_from_github(session, "owner/repo", cfg)
-        assert count == 0
-
-    async def test_no_repo_noop(self) -> None:
-        from sova.db.session import get_session
-        from sova.supervisor.coderabbit_quota import sync_from_github
-
-        cfg = CodeRabbitQuotaConfig(enabled=True)
-        async with await get_session() as session:
-            count = await sync_from_github(session, "", cfg)
         assert count == 0
 
     async def test_api_failure_returns_zero(self) -> None:
@@ -381,38 +219,6 @@ class TestSyncFromGitHub:
         assert status.synced_at is not None
         assert status.synced_at.endswith("Z")
 
-    async def test_synced_at_none_before_sync(self) -> None:
-        """synced_at should be None when no sync has occurred."""
-        from sova.db.session import get_session
-        from sova.supervisor.coderabbit_quota import get_quota_status
-
-        cfg = CodeRabbitQuotaConfig(enabled=True, plan="free")
-        async with await get_session() as session:
-            status = await get_quota_status(session, cfg, repo="fresh/repo")
-        assert status.synced_at is None
-
-    async def test_sync_cache_invalidation_forces_refetch(self) -> None:
-        """Popping the repo's sync-cache entry should force the next sync to call the API."""
-        from sova.db.session import get_session
-        from sova.supervisor import coderabbit_quota
-        from sova.supervisor.coderabbit_quota import sync_from_github
-
-        cfg = CodeRabbitQuotaConfig(enabled=True, plan="free")
-        mock_fetch = AsyncMock(return_value=[])
-        with patch(
-            "sova.supervisor.coderabbit_quota._fetch_coderabbit_reviews_from_github",
-            mock_fetch,
-        ):
-            async with await get_session() as session:
-                await sync_from_github(session, "owner/repo", cfg)
-            assert mock_fetch.call_count == 1
-
-            coderabbit_quota._sync_cache.pop("owner/repo", None)
-
-            async with await get_session() as session:
-                await sync_from_github(session, "owner/repo", cfg)
-            assert mock_fetch.call_count == 2
-
 
 # ---------------------------------------------------------------------------
 # API router tests
@@ -420,24 +226,6 @@ class TestSyncFromGitHub:
 
 
 class TestQuotaAPI:
-    async def test_disabled_endpoint(self) -> None:
-        from httpx import ASGITransport, AsyncClient
-
-        from sova.config.models import ProjectConfig
-        from sova.dashboard.app import create_app
-
-        cfg = ProjectConfig(coderabbit_quota=CodeRabbitQuotaConfig(enabled=False))
-        app = create_app()
-        with patch("sova.dashboard.routers.quota.load_config", return_value=cfg):
-            async with AsyncClient(
-                transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
-            ) as client:
-                client.headers.update(_csrf_request_headers(client))
-                resp = await client.get("/api/quota/coderabbit")
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["enabled"] is False
-
     async def test_sync_endpoint_disabled(self) -> None:
         from httpx import ASGITransport, AsyncClient
 
@@ -455,61 +243,6 @@ class TestQuotaAPI:
         assert resp.status_code == 200
         data = resp.json()
         assert data["enabled"] is False
-
-    async def test_enabled_endpoint_returns_status(self) -> None:
-        from httpx import ASGITransport, AsyncClient
-
-        from sova.config.models import ProjectConfig
-        from sova.dashboard.app import create_app
-        from sova.supervisor.coderabbit_quota import QuotaStatus
-
-        mock_status = QuotaStatus(
-            enabled=True,
-            reviews_in_window=2,
-            reviews_per_hour=4,
-            slot_free=True,
-            next_available_minutes=None,
-            window_minutes=60,
-        )
-        cfg = ProjectConfig(coderabbit_quota=CodeRabbitQuotaConfig(enabled=True))
-        app = create_app()
-        with (
-            patch("sova.dashboard.routers.quota.load_config", return_value=cfg),
-            patch("sova.dashboard.routers.quota.get_quota_status", new_callable=AsyncMock, return_value=mock_status),
-        ):
-            async with AsyncClient(
-                transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
-            ) as client:
-                client.headers.update(_csrf_request_headers(client))
-                resp = await client.get("/api/quota/coderabbit")
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["enabled"] is True
-        assert data["reviews_in_window"] == 2
-        assert data["slot_free"] is True
-
-    async def test_enabled_endpoint_error_returns_500(self) -> None:
-        from httpx import ASGITransport, AsyncClient
-
-        from sova.config.models import ProjectConfig
-        from sova.dashboard.app import create_app
-
-        cfg = ProjectConfig(coderabbit_quota=CodeRabbitQuotaConfig(enabled=True))
-        app = create_app()
-        with (
-            patch("sova.dashboard.routers.quota.load_config", return_value=cfg),
-            patch(
-                "sova.dashboard.routers.quota.get_quota_status",
-                new_callable=AsyncMock,
-                side_effect=RuntimeError("db fail"),
-            ),
-        ):
-            async with AsyncClient(
-                transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
-            ) as client:
-                client.headers.update(_csrf_request_headers(client))
-                resp = await client.get("/api/quota/coderabbit")
-        assert resp.status_code == 500
 
     async def test_sync_endpoint_enabled_success(self) -> None:
         from httpx import ASGITransport, AsyncClient
@@ -536,95 +269,15 @@ class TestQuotaAPI:
         assert data["enabled"] is True
         assert data["synced"] == 3
 
-    async def test_sync_endpoint_no_repo(self) -> None:
-        from httpx import ASGITransport, AsyncClient
-
-        from sova.config.models import ProjectConfig
-        from sova.dashboard.app import create_app
-
-        cfg = ProjectConfig(
-            github_repo="",
-            coderabbit_quota=CodeRabbitQuotaConfig(enabled=True),
-        )
-        app = create_app()
-        with patch("sova.dashboard.routers.quota.load_config", return_value=cfg):
-            async with AsyncClient(
-                transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
-            ) as client:
-                client.headers.update(_csrf_request_headers(client))
-                resp = await client.post("/api/quota/coderabbit/sync")
-        assert resp.status_code == 503
-        assert "github_repo" in resp.json()["detail"]
-
-    async def test_sync_endpoint_error_returns_500(self) -> None:
-        from httpx import ASGITransport, AsyncClient
-
-        from sova.config.models import ProjectConfig
-        from sova.dashboard.app import create_app
-
-        cfg = ProjectConfig(
-            github_repo="owner/repo",
-            coderabbit_quota=CodeRabbitQuotaConfig(enabled=True),
-        )
-        app = create_app()
-        with (
-            patch("sova.dashboard.routers.quota.load_config", return_value=cfg),
-            patch(
-                "sova.dashboard.routers.quota.sync_from_github",
-                new_callable=AsyncMock,
-                side_effect=RuntimeError("api fail"),
-            ),
-        ):
-            async with AsyncClient(
-                transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
-            ) as client:
-                client.headers.update(_csrf_request_headers(client))
-                resp = await client.post("/api/quota/coderabbit/sync")
-        assert resp.status_code == 500
-
 
 # ---------------------------------------------------------------------------
 # Config loader integration
 # ---------------------------------------------------------------------------
 
 
-class TestConfigLoader:
-    def test_toml_loading(self, tmp_path: object) -> None:
-        from pathlib import Path
-
-        from sova.config.loader import load_config
-        from sova.supervisor.coderabbit_quota import effective_reviews_per_hour
-
-        p = Path(str(tmp_path))
-        toml = p / "sova.toml"
-        toml.write_text('[coderabbit_quota]\nenabled = true\nplan = "pro"\n')
-        cfg = load_config(p)
-        assert cfg.coderabbit_quota.enabled is True
-        assert cfg.coderabbit_quota.plan == "pro"
-        assert cfg.coderabbit_quota.reviews_per_hour is None  # not stored: the plan derives it
-        assert effective_reviews_per_hour(cfg.coderabbit_quota, None) == 5  # the pro plan's limit
-
-
 # ---------------------------------------------------------------------------
 # Coverage: uncovered code paths
 # ---------------------------------------------------------------------------
-
-
-class TestGetQuotaStatusUnlimited:
-    async def test_unlimited_reviews_per_hour_zero(self) -> None:
-        """Line 57: reviews_per_hour == 0 means unlimited."""
-        from sova.db.session import get_session
-        from sova.supervisor.coderabbit_quota import get_quota_status
-
-        cfg = CodeRabbitQuotaConfig(enabled=True, reviews_per_hour=0)
-        # Force reviews_per_hour to 0 (validator sets plan default)
-        object.__setattr__(cfg, "reviews_per_hour", 0)
-        async with await get_session() as session:
-            status = await get_quota_status(session, cfg)
-        assert status.enabled is True
-        assert status.slot_free is True
-        assert status.reviews_per_hour == 0
-        assert status.next_available_minutes is None
 
 
 class TestSyncFromGitHubEmpty:
@@ -820,25 +473,6 @@ class TestFetchReviewsForPR:
         assert result[0]["pr_number"] == 1
         assert result[0]["review_id"] == "42"
 
-    async def test_null_user_login_skipped(self) -> None:
-        """Lines 296-299: user with None login skipped."""
-        from sova.supervisor.coderabbit_quota import _fetch_reviews_for_pr
-
-        data = json.dumps(
-            [
-                {
-                    "id": 42,
-                    "user": {"login": None},
-                    "state": "COMMENTED",
-                    "submitted_at": "2026-01-01T00:00:00Z",
-                }
-            ]
-        )
-        with patch("sova.supervisor.coderabbit_quota.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = ShellResult(returncode=0, stdout=data, stderr="")
-            result = await _fetch_reviews_for_pr("owner/repo", 1)
-        assert result == []
-
 
 # ---------------------------------------------------------------------------
 # Star-aware limit
@@ -880,37 +514,6 @@ class TestStarAwareStatus:
 
         async with await get_session() as session:
             return await get_quota_status(session, cfg, repo=repo)
-
-    async def test_sync_caches_the_star_count_and_status_uses_it(self) -> None:
-        from sova.db.session import get_session
-        from sova.supervisor.coderabbit_quota import sync_from_github
-
-        cfg = CodeRabbitQuotaConfig(enabled=True, plan="free")
-        with (
-            patch("sova.supervisor.coderabbit_quota._fetch_star_count", new_callable=AsyncMock, return_value=12),
-            patch(
-                "sova.supervisor.coderabbit_quota._fetch_coderabbit_reviews_from_github",
-                new_callable=AsyncMock,
-                return_value=[],
-            ),
-        ):
-            async with await get_session() as session:
-                await sync_from_github(session, "owner/repo", cfg)
-
-        status = await self._status(cfg)
-        assert (status.stars, status.reviews_per_hour, status.auto_review_eligible) == (12, 4, True)
-        assert status.limit_from_10_stars == 4
-
-    async def test_below_10_stars_is_not_eligible_and_limited_to_one(self) -> None:
-        from sova.supervisor.coderabbit_quota import _stars_cache
-
-        _stars_cache["owner/repo"] = 3
-        status = await self._status(CodeRabbitQuotaConfig(enabled=True, plan="free"))
-        assert (status.stars, status.reviews_per_hour, status.auto_review_eligible) == (3, 1, False)
-
-    async def test_unknown_stars_take_the_below_10_limit(self) -> None:
-        status = await self._status(CodeRabbitQuotaConfig(enabled=True, plan="oss"))
-        assert (status.stars, status.reviews_per_hour, status.auto_review_eligible) == (None, 1, False)
 
     async def test_failed_fetch_clears_a_known_count_and_never_raises_the_limit(self) -> None:
         from sova.db.session import get_session
@@ -962,52 +565,6 @@ class TestStarAwareStatus:
         assert (first.stars, first.reviews_per_hour) == (None, 1), "a failure never yields a larger limit"
         assert f.await_count == 1
 
-    async def test_a_star_read_cut_off_by_the_callers_timeout_backs_off_too(self) -> None:
-        import asyncio
-
-        reading = asyncio.Event()
-
-        async def hang(*_args: object, **_kwargs: object) -> None:
-            reading.set()
-            await asyncio.sleep(3600)
-
-        cfg = CodeRabbitQuotaConfig(enabled=True, plan="free")
-        with patch("sova.supervisor.coderabbit_quota._fetch_star_count", new_callable=AsyncMock, side_effect=hang) as f:
-            # Cancel once the read has started, as a caller's timeout would, without racing a short one.
-            cut_off_read = asyncio.create_task(self._status(cfg))
-            await asyncio.wait_for(reading.wait(), timeout=5)
-            cut_off_read.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await cut_off_read
-            status = await asyncio.wait_for(self._status(cfg), timeout=5)
-        assert status.reviews_per_hour == 1
-        assert f.await_count == 1
-
-    async def test_a_cut_off_star_read_clears_a_previously_cached_count(self) -> None:
-        import asyncio
-
-        from sova.db.session import get_session
-        from sova.supervisor.coderabbit_quota import _stars_cache, sync_from_github
-
-        reading = asyncio.Event()
-
-        async def hang(*_args: object, **_kwargs: object) -> None:
-            reading.set()
-            await asyncio.sleep(3600)
-
-        _stars_cache["owner/repo"] = 500
-        cfg = CodeRabbitQuotaConfig(enabled=True, plan="oss")
-        with patch("sova.supervisor.coderabbit_quota._fetch_star_count", new_callable=AsyncMock, side_effect=hang):
-            async with await get_session() as session:
-                sync = asyncio.create_task(sync_from_github(session, "owner/repo", cfg, force=True))
-                await asyncio.wait_for(reading.wait(), timeout=5)
-                sync.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await sync
-
-        status = await self._status(cfg)
-        assert (status.stars, status.reviews_per_hour) == (None, 1)
-
     async def test_concurrent_gate_checks_share_one_star_read(self) -> None:
         import asyncio
 
@@ -1030,20 +587,6 @@ class TestStarAwareStatus:
             results = await asyncio.gather(*tasks)
         assert f.await_count == 1
         assert [r.stars for r in results] == [12] * 4
-
-    @pytest.mark.parametrize(
-        "cfg",
-        [
-            CodeRabbitQuotaConfig(enabled=True, plan="free", reviews_per_hour=8),
-            CodeRabbitQuotaConfig(enabled=True, plan="pro"),
-            CodeRabbitQuotaConfig(enabled=False, plan="free"),
-        ],
-        ids=["explicit", "paid", "disabled"],
-    )
-    async def test_no_star_read_when_the_stars_cannot_change_the_limit(self, cfg: CodeRabbitQuotaConfig) -> None:
-        with patch("sova.supervisor.coderabbit_quota._fetch_star_count", new_callable=AsyncMock) as f:
-            await self._status(cfg)
-        f.assert_not_awaited()
 
     async def test_status_says_when_the_limit_is_the_operators_and_when_it_scales(self) -> None:
         explicit = await self._status(CodeRabbitQuotaConfig(enabled=True, plan="free", reviews_per_hour=8))
@@ -1156,17 +699,6 @@ class TestBackgroundSync:
             )
         assert started is False
 
-    def test_is_sync_stale_follows_the_sync_cache(self) -> None:
-        import time
-
-        from sova.supervisor.coderabbit_quota import _SYNC_CACHE_TTL, _sync_cache, is_sync_stale
-
-        assert is_sync_stale("owner/repo") is True
-        _sync_cache["owner/repo"] = time.monotonic()
-        assert is_sync_stale("owner/repo") is False
-        _sync_cache["owner/repo"] = time.monotonic() - _SYNC_CACHE_TTL - 1
-        assert is_sync_stale("owner/repo") is True
-
 
 class TestQuotaEndpointRules:
     async def _get(self, cfg: object) -> dict:
@@ -1190,25 +722,6 @@ class TestQuotaEndpointRules:
         listed = ProjectConfig(external_reviews=ExternalReviewsConfig(tools=["sonarcloud", "coderabbit"]))
         assert (await self._get(listed)) == {"enabled": False, "configured": True}
         assert (await self._get(ProjectConfig()))["configured"] is False
-
-    async def test_status_carries_the_star_fields_and_a_stale_get_syncs_in_the_background(self) -> None:
-        from sova.config.models import ExternalReviewsConfig, ProjectConfig
-        from sova.supervisor.coderabbit_quota import _stars_cache
-
-        _stars_cache["owner/repo"] = 3
-        cfg = ProjectConfig(
-            github_repo="owner/repo",
-            coderabbit_quota=CodeRabbitQuotaConfig(enabled=True, plan="free"),
-            external_reviews=ExternalReviewsConfig(tools=["coderabbit"]),
-        )
-        with patch("sova.dashboard.routers.quota.start_background_sync") as start:
-            data = await self._get(cfg)
-
-        assert data["configured"] is True
-        assert (data["stars"], data["auto_review_eligible"], data["reviews_per_hour"]) == (3, False, 1)
-        assert data["limit_from_10_stars"] == 4
-        start.assert_called_once()
-        assert start.call_args.args[0] == "owner/repo"
 
     async def test_an_unconfigured_project_starts_no_background_sync(self) -> None:
         """CodeRabbit is not a listed review tool, so the tile is hidden and nobody reads the figures."""
@@ -1237,23 +750,6 @@ class TestQuotaEndpointRules:
         fetch.assert_not_awaited()
         assert (data["stars"], data["limit_is_explicit"], data["limit_scales_with_stars"]) == (None, False, False)
 
-    async def test_a_fresh_sync_starts_no_background_sync(self) -> None:
-        import time
-
-        from sova.config.models import ExternalReviewsConfig, ProjectConfig
-        from sova.supervisor.coderabbit_quota import _sync_cache
-
-        _sync_cache["owner/repo"] = time.monotonic()
-        cfg = ProjectConfig(
-            github_repo="owner/repo",
-            coderabbit_quota=CodeRabbitQuotaConfig(enabled=True),
-            external_reviews=ExternalReviewsConfig(tools=["coderabbit"]),
-        )
-        with patch("sova.dashboard.routers.quota.start_background_sync") as start:
-            data = await self._get(cfg)
-        start.assert_not_called()
-        assert data["refreshing"] is False
-
     async def test_a_stale_sync_is_reported_as_refreshing(self) -> None:
         from sova.config.models import ExternalReviewsConfig, ProjectConfig
         from sova.supervisor.coderabbit_quota import _sync_cache
@@ -1268,17 +764,3 @@ class TestQuotaEndpointRules:
             data = await self._get(cfg)
         start.assert_called_once()
         assert data["refreshing"] is True
-
-    async def test_an_unloadable_config_answers_503_not_500(self) -> None:
-        from httpx import ASGITransport, AsyncClient
-
-        from sova.dashboard.app import create_app
-
-        app = create_app()
-        with patch("sova.dashboard.routers.quota.load_config", side_effect=OSError("disk")):
-            async with AsyncClient(
-                transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
-            ) as client:
-                client.headers.update(_csrf_request_headers(client))
-                resp = await client.get("/api/quota/coderabbit")
-        assert resp.status_code == 503

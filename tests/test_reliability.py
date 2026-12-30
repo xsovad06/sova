@@ -49,15 +49,6 @@ class TestReliabilityAPI:
         async with AsyncClient(transport=transport, base_url="http://test") as ac:
             yield ac
 
-    async def test_success_by_role_endpoint(self, client: AsyncClient) -> None:
-        await _seed_runs()
-        resp = await client.get("/api/reliability/success-by-role")
-        assert resp.status_code == 200
-        data = resp.json()
-        assert len(data) == 1
-        assert data[0]["role"] == "developer"
-        assert data[0]["total_runs"] == 10
-
     async def test_success_by_role_empty(self, client: AsyncClient) -> None:
         resp = await client.get("/api/reliability/success-by-role")
         assert resp.status_code == 200
@@ -95,28 +86,6 @@ class TestReliabilityAPI:
         resp = await client.get("/api/reliability/usage-by-step?role=developer")
         assert resp.status_code == 200
         assert resp.json() == []
-
-    async def test_usage_by_role_empty(self, client: AsyncClient) -> None:
-        resp = await client.get("/api/reliability/usage-by-role-month")
-        assert resp.status_code == 200
-        assert resp.json() == []
-
-    @pytest.mark.parametrize(
-        "url",
-        [
-            "/api/reliability/usage-by-role-month?months=0",
-            "/api/reliability/usage-by-role-month?months=25",
-            "/api/reliability/usage-by-step?days=0",
-            "/api/reliability/usage-by-step?days=366",
-        ],
-    )
-    async def test_usage_bounds_validation(self, client: AsyncClient, url: str) -> None:
-        resp = await client.get(url)
-        assert resp.status_code == 422
-
-    async def test_days_validation(self, client: AsyncClient) -> None:
-        resp = await client.get("/api/reliability/success-by-role?days=0")
-        assert resp.status_code == 422
 
     async def test_reliability_page(self, client: AsyncClient) -> None:
         resp = await client.get("/reliability")

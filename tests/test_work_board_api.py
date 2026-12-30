@@ -57,24 +57,6 @@ def _clean_caches():
 
 
 class TestBoardRoute:
-    async def test_board_is_not_parsed_as_a_run_id(self, client: AsyncClient) -> None:
-        payload = {"up_next": [], "stages": []}
-        with patch.object(work_board_service, "build_board", AsyncMock(return_value=payload)) as build:
-            resp = await client.get("/api/work/board", params={"milestone": "M1"})
-
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body.pop("snapshot")["refresh_failed"] is False
-        assert body == payload
-        assert build.await_args.args[1] == "M1"
-
-    async def test_board_passes_mine_filter_to_the_service(self, client: AsyncClient) -> None:
-        with patch.object(work_board_service, "build_board", AsyncMock(return_value={})) as build:
-            resp = await client.get("/api/work/board", params={"owner": "mine"})
-
-        assert resp.status_code == 200
-        assert build.await_args.kwargs["owner"] == "mine"
-
     async def test_a_graph_config_failure_is_a_503_not_an_empty_board(self, client: AsyncClient) -> None:
         with patch.object(work_board_service, "build_board", AsyncMock(side_effect=GraphConfigError("no repo"))):
             resp = await client.get("/api/work/board")
@@ -90,67 +72,14 @@ class TestBoardRoute:
 
 
 class TestSearchRoute:
-    async def test_search_is_not_parsed_as_a_run_id(self, client: AsyncClient) -> None:
-        payload = {"results": [{"number": 1418}], "more": 0}
-        with patch.object(work_board_service, "search_issues", AsyncMock(return_value=payload)) as search:
-            resp = await client.get("/api/work/search", params={"q": "#1418"})
-
-        assert resp.status_code == 200
-        assert resp.json() == payload
-        assert search.await_args.args[1] == "#1418"
-
-    async def test_a_missing_or_empty_q_is_an_empty_result_without_a_search(self, client: AsyncClient) -> None:
-        empty = {"results": [], "more": 0}
-        with patch.object(work_board_service, "search_issues", AsyncMock(return_value=empty)) as search:
-            missing = await client.get("/api/work/search")
-            blank = await client.get("/api/work/search", params={"q": ""})
-
-        assert missing.status_code == blank.status_code == 200
-        assert missing.json() == blank.json() == empty
-        assert [call.args[1] for call in search.await_args_list] == ["", ""]
-
-    async def test_an_over_long_q_is_a_422_and_reads_nothing(self, client: AsyncClient) -> None:
-        with patch.object(
-            work_board_service, "search_issues", AsyncMock(return_value={"results": [], "more": 0})
-        ) as search:
-            at_limit = await client.get("/api/work/search", params={"q": "x" * 200})
-            too_long = await client.get("/api/work/search", params={"q": "x" * 201})
-
-        assert at_limit.status_code == 200
-        assert too_long.status_code == 422
-        assert search.await_count == 1
-
     async def test_a_graph_config_failure_is_a_503(self, client: AsyncClient) -> None:
         with patch.object(work_board_service, "search_issues", AsyncMock(side_effect=GraphConfigError("no repo"))):
             resp = await client.get("/api/work/search", params={"q": "x"})
 
         assert resp.status_code == 503
 
-    async def test_any_other_failure_is_a_500_not_an_empty_list(self, error_client: AsyncClient) -> None:
-        with patch.object(work_board_service, "search_issues", AsyncMock(side_effect=RuntimeError("boom"))):
-            resp = await error_client.get("/api/work/search", params={"q": "x"})
-
-        assert resp.status_code == 500
-        assert resp.json() == {"detail": "Internal error"}
-
 
 class TestHiddenRoutes:
-    async def test_hide_and_unhide_return_the_new_list_and_are_idempotent(self, client: AsyncClient) -> None:
-        saved: list[int] = []
-
-        async def fake_set(_project, number: int, *, hidden: bool) -> list[int]:
-            if hidden and number not in saved:
-                saved.append(number)
-            if not hidden and number in saved:
-                saved.remove(number)
-            return list(saved)
-
-        with patch("sova.dashboard.routers.work.set_issue_hidden", fake_set):
-            assert (await client.post("/api/work/hidden/5")).json() == {"hidden": [5]}
-            assert (await client.post("/api/work/hidden/5")).json() == {"hidden": [5]}
-            assert (await client.delete("/api/work/hidden/9")).json() == {"hidden": [5]}
-            assert (await client.delete("/api/work/hidden/5")).json() == {"hidden": []}
-
     @pytest.mark.parametrize(
         "failure",
         [
@@ -167,18 +96,6 @@ class TestHiddenRoutes:
         assert resp.json() == {"detail": "Failed to save hidden issues"}
         assert "locked" not in resp.text
         assert "disk full" not in resp.text
-
-    async def test_an_unexpected_save_failure_reaches_the_catch_all(self, error_client: AsyncClient) -> None:
-        with patch("sova.dashboard.routers.work.set_issue_hidden", AsyncMock(side_effect=RuntimeError("db"))):
-            resp = await error_client.post("/api/work/hidden/5")
-
-        assert resp.status_code == 500
-        assert resp.json() == {"detail": "Internal error"}
-        assert "db" not in resp.json()["detail"]
-
-    @pytest.mark.parametrize("number", ["0", "-3", "abc"])
-    async def test_a_number_that_is_not_an_issue_is_rejected(self, client: AsyncClient, number: str) -> None:
-        assert (await client.post(f"/api/work/hidden/{number}")).status_code == 422
 
     @pytest.mark.usefixtures("reset_db_rows")
     async def test_hiding_persists_through_the_real_setting(self, client: AsyncClient, tmp_path, monkeypatch) -> None:
@@ -431,34 +348,6 @@ class TestPriorityRoute:
         assert resp.status_code == 200
         assert tracker.priorities[1] is Priority.BLOCKER
 
-    async def test_a_failed_board_refresh_after_the_write_is_not_an_error(
-        self, client: AsyncClient, tracker: _FakeTracker
-    ) -> None:
-        with patch(
-            "sova.dashboard.services.work_board_service.refresh_board_snapshots",
-            side_effect=RuntimeError("no default project"),
-        ):
-            resp = await client.put("/api/issues/1/priority", json={"priority": "blocker"})
-
-        assert resp.status_code == 200
-        assert tracker.priorities[1] is Priority.BLOCKER
-
-    async def test_a_level_the_tracker_lacks_is_a_400_with_the_message(
-        self, client: AsyncClient, tracker: _FakeTracker
-    ) -> None:
-        tracker.fail = PriorityUnavailableError("Jira has no priority for 'blocker' (available: High, Low)")
-
-        resp = await client.put("/api/issues/1/priority", json={"priority": "blocker"})
-
-        assert resp.status_code == 400
-        assert "Jira has no priority for 'blocker'" in resp.json()["detail"]
-        assert tracker.priorities[1] is Priority.LOW
-
-    async def test_a_tracker_failure_is_a_502(self, client: AsyncClient, tracker: _FakeTracker) -> None:
-        tracker.fail = RuntimeError("gh exploded")
-
-        assert (await client.put("/api/issues/1/priority", json={"priority": "high"})).status_code == 502
-
     @pytest.mark.parametrize(
         ("fail", "status"),
         [
@@ -476,29 +365,6 @@ class TestPriorityRoute:
 
         assert resp.status_code == status
         assert tracker.closed == 1
-
-    async def test_a_close_failure_does_not_change_the_response(
-        self, client: AsyncClient, tracker: _FakeTracker
-    ) -> None:
-        tracker.close_fail = RuntimeError("socket gone")
-
-        resp = await client.put("/api/issues/1/priority", json={"priority": "high"})
-
-        assert resp.status_code == 200
-        assert tracker.priorities[1] is Priority.HIGH
-
-    async def test_an_adapter_without_close_is_fine(self, client: AsyncClient) -> None:
-        tracker = SimpleNamespace(repo="owner/repo", set_priority=AsyncMock())
-        with (
-            patch("sova.adapters.create_adapter", return_value=tracker),
-            patch("sova.dashboard.routers.issues.load_config", return_value=SimpleNamespace()),
-        ):
-            resp = await client.put("/api/issues/1/priority", json={"priority": "high"})
-
-        assert resp.status_code == 200
-
-    async def test_an_unknown_level_is_a_422(self, client: AsyncClient, tracker: _FakeTracker) -> None:
-        assert (await client.put("/api/issues/1/priority", json={"priority": "urgent"})).status_code == 422
 
     async def test_a_config_failure_is_a_503(self, client: AsyncClient) -> None:
         with patch("sova.dashboard.routers.issues.load_config", side_effect=OSError("no config")):

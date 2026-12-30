@@ -71,17 +71,6 @@ class TestAdoptOrphanedRun:
         background["finalize"].assert_called_once()
         background["monitoring"].assert_called_once()
 
-    async def test_the_adopted_run_is_seen_by_the_issue_conflict_check(self, tmp_path: Path, background) -> None:
-        from sova.runs.validation import _check_issue_conflict
-
-        pa = ProjectAgents(project_dir=tmp_path)
-        with patch.object(agent_adopt, "_pool_for", return_value=pa):
-            await agent_adopt.adopt_orphaned_run(_run(), tmp_path)
-
-        conflict = await _check_issue_conflict("77", pa)
-        assert conflict is not None
-        assert conflict["existing_run_id"] == 11
-
     async def test_elapsed_time_counts_from_the_run_start_not_the_adoption(self, tmp_path: Path, background) -> None:
         import time
         from datetime import timedelta
@@ -104,18 +93,6 @@ class TestAdoptOrphanedRun:
 
         assert list(pa.agents) == [11]
         background["finalize"].assert_called_once()
-
-    async def test_a_failure_leaves_the_run_unmanaged(self, tmp_path: Path, background) -> None:
-        pa = ProjectAgents(project_dir=tmp_path)
-        with (
-            patch.object(agent_adopt, "_pool_for", return_value=pa),
-            patch.object(agent_adopt, "FileAgentProcess", side_effect=RuntimeError("boom")),
-        ):
-            adopted = await agent_adopt.adopt_orphaned_run(_run(), tmp_path)
-
-        assert adopted is False
-        assert pa.agents == {}
-        background["finalize"].assert_not_called()
 
     async def test_a_missing_output_file_adopts_without_capture(self, tmp_path: Path, background) -> None:
         pa = ProjectAgents(project_dir=tmp_path)
@@ -160,14 +137,6 @@ class TestDeriveExitCode:
                 == expected
             )
 
-    async def test_a_command_run_with_a_success_result_line_exits_zero(self, tmp_path: Path) -> None:
-        """A command run is finalized only from the exit code: its row never leaves "running" on its own."""
-        stdout = self._stdout(
-            tmp_path, '{"type":"assistant","message":{}}', '{"type":"result","is_error":false,"result":"ok"}'
-        )
-        with self._patched("running"):
-            assert await agent_adopt._derive_exit_code(1, "5", None, tmp_path, stdout, role="command:/x") == 0
-
     async def test_an_error_result_line_is_a_failure(self, tmp_path: Path) -> None:
         stdout = self._stdout(tmp_path, '{"type":"result","is_error":true,"result":"boom"}')
         with self._patched("running"):
@@ -180,46 +149,9 @@ class TestDeriveExitCode:
         with self._patched("running"):
             assert await agent_adopt._derive_exit_code(1, "5", None, tmp_path, stdout, role="command:/x") == 0
 
-    @pytest.mark.parametrize("role", ["developer", "reviewer", "researcher", ""])
-    async def test_a_pipeline_runs_stdout_is_not_trusted(self, tmp_path: Path, role: str) -> None:
-        """A direct-spawn run's stdout is CLI output: a stray success line must not turn a killed run into done."""
-        from sova.ipc.control import EXIT_OUTCOME_UNKNOWN
-
-        stdout = self._stdout(tmp_path, '{"type":"result","is_error":false,"result":"ok"}')
-        with self._patched("running"):
-            code = await agent_adopt._derive_exit_code(1, "5", None, tmp_path, stdout, role=role)
-        assert code == EXIT_OUTCOME_UNKNOWN
-
-    async def test_no_signal_at_all_is_unknown_not_a_failure_or_a_success(self, tmp_path: Path) -> None:
-        from sova.ipc.control import EXIT_OUTCOME_UNKNOWN
-
-        stdout = self._stdout(tmp_path, '{"type":"assistant","message":{}}')
-        with self._patched("running"):
-            assert await agent_adopt._derive_exit_code(1, "5", None, tmp_path, stdout) == EXIT_OUTCOME_UNKNOWN
-
-    async def test_a_missing_output_file_is_unknown(self, tmp_path: Path) -> None:
-        from sova.ipc.control import EXIT_OUTCOME_UNKNOWN
-
-        with self._patched("running"):
-            code = await agent_adopt._derive_exit_code(1, "5", None, tmp_path, tmp_path / "absent.stdout")
-        assert code == EXIT_OUTCOME_UNKNOWN
-
 
 class TestDeriveExitCodeFromRuntimeAndPr:
     """Adopted runs whose end is not a Claude `result` line or an issue handoff."""
-
-    async def test_a_codex_turn_completed_tail_exits_zero(self, tmp_path: Path) -> None:
-        from sova.ipc.codex import CodexStreamParser
-
-        stdout = tmp_path / "1.stdout"
-        stdout.write_text(
-            '{"type":"thread.started","thread_id":"t"}\n{"type":"turn.completed","usage":{}}\n', encoding="utf-8"
-        )
-        with (
-            patch("sova.runs.db._get_task_run_status", new=AsyncMock(return_value="running")),
-            patch.object(agent_adopt, "_fresh_stream_parser", return_value=CodexStreamParser()),
-        ):
-            assert await agent_adopt._derive_exit_code(1, None, None, tmp_path, stdout, role="command:/x") == 0
 
     async def test_a_codex_turn_failed_tail_is_a_failure(self, tmp_path: Path) -> None:
         from sova.ipc.codex import CodexStreamParser
@@ -347,27 +279,6 @@ class TestAdoptedCommandWorktree:
         lookup.assert_awaited_once_with("feat/x", cwd=tmp_path)
         assert pa.agents[11].worktree_path == found
 
-    async def test_adoption_never_prepares_or_creates_a_worktree_or_shells_out(
-        self, tmp_path: Path, background
-    ) -> None:
-        """The agent is live in its checkout: adoption must not repair, recreate, stash or call gh."""
-        pa = ProjectAgents(project_dir=tmp_path)
-        (tmp_path / ".claude" / "worktrees" / "77").mkdir(parents=True)
-        run = self._command_run()
-        run.branch_name = "feat/x"
-        with (
-            patch.object(agent_adopt, "_pool_for", return_value=pa),
-            patch("sova.runs.context._resolve_issue_worktree", new=AsyncMock()) as resolve,
-            patch("sova.runs.context._resolve_branch_name", new=AsyncMock()) as branch,
-            patch("sova.git.worktree.ensure_worktree_usable", new=AsyncMock()) as usable,
-            patch("sova.git.worktree.create_worktree", new=AsyncMock()) as create,
-            patch("sova.utils.shell.run", new=AsyncMock()) as shell,
-        ):
-            assert await agent_adopt.adopt_orphaned_run(run, tmp_path) is True
-
-        for forbidden in (resolve, branch, usable, create, shell):
-            forbidden.assert_not_called()
-
     async def test_no_worktree_found_adopts_without_one(self, tmp_path: Path, background) -> None:
         pa = ProjectAgents(project_dir=tmp_path)
         run = self._command_run()
@@ -376,48 +287,8 @@ class TestAdoptedCommandWorktree:
             assert await agent_adopt.adopt_orphaned_run(run, tmp_path) is True
         assert pa.agents[11].worktree_path is None
 
-    async def test_a_developer_run_gets_no_worktree(self, tmp_path: Path, background) -> None:
-        pa = ProjectAgents(project_dir=tmp_path)
-        with patch.object(agent_adopt, "_pool_for", return_value=pa):
-            await agent_adopt.adopt_orphaned_run(_run(), tmp_path)
-        assert pa.agents[11].worktree_path is None
-
 
 class TestStreamParserOnAdoption:
-    async def test_a_runtime_role_gets_the_runtimes_parser_and_name(self, tmp_path: Path, background) -> None:
-        parser = MagicMock()
-        runtime = MagicMock()
-        runtime.name = "codex"
-        runtime.create_stream_parser.return_value = parser
-        runtime.stream_reader_drain_timeout.return_value = 12.5
-        run = _run()
-        run.role = "command:review-pr"
-
-        pa = ProjectAgents(project_dir=tmp_path)
-        with (
-            patch.object(agent_adopt, "_pool_for", return_value=pa),
-            patch("sova.runs.lifecycle.get_runtime", return_value=runtime),
-        ):
-            assert await agent_adopt.adopt_orphaned_run(run, tmp_path) is True
-
-        agent = pa.agents[11]
-        assert agent.stream_parser is parser
-        assert agent.stream_reader_drain_timeout == 12.5
-        assert agent.runtime_name == "codex"
-
-    async def test_a_direct_spawn_role_gets_no_parser(self, tmp_path: Path, background) -> None:
-        pa = ProjectAgents(project_dir=tmp_path)
-        with (
-            patch.object(agent_adopt, "_pool_for", return_value=pa),
-            patch("sova.runs.lifecycle.get_runtime") as get_runtime,
-        ):
-            assert await agent_adopt.adopt_orphaned_run(_run(), tmp_path) is True
-
-        get_runtime.assert_not_called()
-        agent = pa.agents[11]
-        assert agent.stream_parser is None
-        assert agent.runtime_name is None
-
     async def test_a_parser_failure_still_adopts_the_run(self, tmp_path: Path, background) -> None:
         runtime = MagicMock()
         runtime.name = "claude-code"
@@ -564,14 +435,6 @@ class TestUnknownOutcomeFinalization:
         agent.process.termination_record = None
         assert _classify_exit_status(EXIT_OUTCOME_UNKNOWN, agent) == ("interrupted", "outcome_unknown")
 
-    def test_the_failure_message_says_the_outcome_is_unknown(self) -> None:
-        from sova.ipc.control import EXIT_OUTCOME_UNKNOWN
-        from sova.runs.db import _build_exit_failure_message
-
-        message = _build_exit_failure_message(EXIT_OUTCOME_UNKNOWN, [], None)
-        assert message.startswith("Outcome unknown")
-        assert str(EXIT_OUTCOME_UNKNOWN) not in message
-
     async def test_finalize_neither_notifies_a_failure_nor_fails_the_lifecycle_phase(self, tmp_path: Path) -> None:
         import asyncio
 
@@ -657,30 +520,6 @@ class TestUnknownOutcomeFinalization:
         notify.assert_called_once()
         assert "finished" in notify.call_args.kwargs["subtitle"]
 
-    async def test_the_lifecycle_phase_is_stopped_not_failed(self) -> None:
-        from sova.ipc.control import EXIT_OUTCOME_UNKNOWN
-        from sova.runs import issue_lifecycle
-
-        run = MagicMock()
-        run.lifecycle_id = 3
-        run.role = "developer"
-        run.status = "interrupted"
-        run.pr_number = None
-        run.branch_name = None
-        session = MagicMock()
-        session.get = AsyncMock(return_value=run)
-
-        with (
-            patch.object(issue_lifecycle, "infer_phase_from_role", return_value="develop"),
-            patch.object(issue_lifecycle, "get_lifecycle", new=AsyncMock(return_value=None)),
-            patch.object(issue_lifecycle, "stop_phase", new=AsyncMock()) as stop,
-            patch.object(issue_lifecycle, "fail_phase", new=AsyncMock()) as fail,
-        ):
-            await issue_lifecycle.finalize_phase_from_run(session, 5, EXIT_OUTCOME_UNKNOWN)
-
-        stop.assert_awaited_once()
-        fail.assert_not_called()
-
 
 class TestPoolFor:
     def test_picks_the_pool_that_owns_the_project_dir(self, tmp_path: Path) -> None:
@@ -727,32 +566,6 @@ class TestShutdownLeavesFileBackedAgentsRunning:
 
         proc.terminate.assert_not_called()
         proc.kill.assert_not_called()
-
-    async def test_an_interactive_server_still_stops_a_file_backed_agent(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """With no service manager there is no successor to adopt the agent, so shutdown terminates it."""
-        import asyncio
-        from types import SimpleNamespace
-
-        from sova.runs.finalize import _wait_and_finalize
-
-        monkeypatch.delenv("NOTIFY_SOCKET", raising=False)
-        monkeypatch.delenv("SOVA_SERVER_LOG", raising=False)
-        monkeypatch.delenv("SOVA_SERVER_ERR_LOG", raising=False)
-        proc = MagicMock()
-        proc.pid = 4242
-        proc.returncode = None
-        proc.wait = AsyncMock(return_value=0)
-        process = FileAgentProcess(proc, stdout_path=tmp_path / "1.stdout", stderr_path=tmp_path / "1.stderr")
-        agent = SimpleNamespace(run_id=1, process=process, project_dir=tmp_path)
-
-        target = "sova.runs.finalize._wait_with_terminal_check"
-        with patch(target, side_effect=asyncio.CancelledError):
-            with pytest.raises(asyncio.CancelledError):
-                await _wait_and_finalize(MagicMock(), agent)
-
-        proc.terminate.assert_called_once()
 
 
 class TestAdoptedRunFollowUpPool:

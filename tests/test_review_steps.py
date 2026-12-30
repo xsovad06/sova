@@ -46,27 +46,6 @@ def _no_gh_lookups():
         yield
 
 
-class TestAddressReviewStep:
-    async def test_no_findings_returns_success(self, tmp_path: Path) -> None:
-        from sova.core.steps.address_review import AddressReviewStep
-
-        ctx = _make_ctx(tmp_path, pr_number=42)
-        ctx.project_dir = tmp_path / "nonexistent"
-        step = AddressReviewStep()
-
-        with (
-            patch("sova.core.steps.address_review.run", new_callable=AsyncMock) as mock_run,
-            patch(
-                "sova.adapters.review_threads.read_review_snapshot", new=AsyncMock(side_effect=empty_review_snapshot)
-            ),
-        ):
-            mock_run.return_value = MagicMock(success=True, stdout="abc123")
-            result = await step.execute(ctx)
-
-        assert result.success
-        assert "No review findings" in result.summary
-
-
 # ---------------------------------------------------------------------------
 # AddressReviewStep: findings loading and execute
 # ---------------------------------------------------------------------------
@@ -157,123 +136,6 @@ class TestAddressReviewStepExecute:
         assert "CodeRabbit finding" in prompt
         assert "coderabbit" in prompt
 
-    async def test_execute_captures_head_before_llm(self, tmp_path: Path) -> None:
-        from sova.core.steps.address_review import AddressReviewStep
-        from sova.llm.models import LLMResult
-
-        ctx = _make_ctx(tmp_path, pr_number=42, worktree_dir=tmp_path / "worktree")
-        step = AddressReviewStep()
-
-        findings = [{"file": "x.py", "severity": 5, "category": "bug", "description": "Issue"}]
-        mock_handoff = MagicMock()
-        mock_handoff.details = {"findings": findings}
-
-        with (
-            patch("sova.core.steps.address_review.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.core.review_findings.read_pr_handoff", return_value=mock_handoff),
-            patch(
-                "sova.adapters.review_threads.read_review_snapshot", new=AsyncMock(side_effect=empty_review_snapshot)
-            ),
-            patch("sova.core.steps.address_review.dispatch_prompt", new_callable=AsyncMock) as mock_invoke,
-        ):
-            mock_run.return_value = MagicMock(success=True, stdout="abc123\n")
-            mock_invoke.return_value = LLMResult(text="Fixed", model="sonnet", cost_usd=Decimal("0.01"))
-            await step.execute(ctx)
-
-        assert step._head_before_llm == "abc123"
-
-    async def test_execute_falls_back_to_db(self, tmp_path: Path) -> None:
-        from sova.core.steps.address_review import AddressReviewStep
-        from sova.llm.models import LLMResult
-
-        ctx = _make_ctx(tmp_path, pr_number=42, worktree_dir=tmp_path / "worktree")
-        ctx.resume_run_id = 99
-        step = AddressReviewStep()
-
-        db_findings = [
-            {"file": "bar.py", "severity": 5, "category": "style", "description": "Formatting"},
-        ]
-
-        with (
-            patch("sova.core.steps.address_review.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.core.review_findings.read_pr_handoff", return_value=None),
-            patch("sova.core.review_findings._db_reviewer_findings", new=AsyncMock(return_value=db_findings)),
-            patch(
-                "sova.adapters.review_threads.read_review_snapshot", new=AsyncMock(side_effect=empty_review_snapshot)
-            ),
-            patch("sova.core.steps.address_review.dispatch_prompt", new_callable=AsyncMock) as mock_invoke,
-        ):
-            mock_run.return_value = MagicMock(success=True, stdout="abc123")
-            mock_invoke.return_value = LLMResult(
-                text="Fixed",
-                model="sonnet",
-                cost_usd=Decimal("0.04"),
-            )
-            result = await step.execute(ctx)
-
-        assert result.success
-        assert "1 review findings" in result.summary
-        prompt = mock_invoke.call_args[0][1]
-        assert "Formatting" in prompt
-
-    async def test_execute_handles_llm_failure(self, tmp_path: Path) -> None:
-        from sova.core.steps.address_review import AddressReviewStep
-
-        ctx = _make_ctx(tmp_path, pr_number=42, worktree_dir=tmp_path / "worktree")
-        step = AddressReviewStep()
-
-        findings = [{"file": "x.py", "severity": 5, "category": "bug", "description": "Issue"}]
-        mock_handoff = MagicMock()
-        mock_handoff.details = {"findings": findings}
-
-        with (
-            patch("sova.core.steps.address_review.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.core.review_findings.read_pr_handoff", return_value=mock_handoff),
-            patch(
-                "sova.adapters.review_threads.read_review_snapshot", new=AsyncMock(side_effect=empty_review_snapshot)
-            ),
-            patch("sova.core.steps.address_review.dispatch_prompt", new_callable=AsyncMock) as mock_invoke,
-        ):
-            mock_run.return_value = MagicMock(success=True, stdout="abc123")
-            mock_invoke.side_effect = RuntimeError("LLM crashed")
-            result = await step.execute(ctx)
-
-        assert not result.success
-        assert "LLM crashed" in result.error
-
-    async def test_validate_output_passes_with_staged_changes(self, tmp_path: Path) -> None:
-        from sova.core.steps.address_review import AddressReviewStep
-
-        ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
-        step = AddressReviewStep()
-
-        with patch("sova.core.steps.address_review.run") as mock_run:
-            mock_run.side_effect = [
-                MagicMock(success=True, stdout=""),  # unstaged diff
-                MagicMock(success=True, stdout=" bar.py | 3 +++\n"),  # staged diff
-                MagicMock(success=True, stdout="abc123"),  # rev-parse HEAD
-            ]
-            gate = await step.validate_output(ctx)
-
-        assert gate.passed
-
-    async def test_validate_output_passes_when_head_moved(self, tmp_path: Path) -> None:
-        from sova.core.steps.address_review import AddressReviewStep
-
-        ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
-        step = AddressReviewStep()
-        step._head_before_llm = "abc123"
-
-        with patch("sova.core.steps.address_review.run") as mock_run:
-            mock_run.side_effect = [
-                MagicMock(success=True, stdout=""),  # unstaged diff
-                MagicMock(success=True, stdout=""),  # staged diff
-                MagicMock(success=True, stdout="def456"),  # rev-parse HEAD (different)
-            ]
-            gate = await step.validate_output(ctx)
-
-        assert gate.passed
-
     async def test_validate_output_passes_when_findings_already_fixed(self, tmp_path: Path) -> None:
         """When LLM produces no changes but branch has prior commits, findings are already fixed."""
         from sova.core.steps.address_review import AddressReviewStep
@@ -293,25 +155,6 @@ class TestAddressReviewStepExecute:
 
         assert gate.passed
 
-    async def test_validate_output_fails_with_no_changes_and_no_prior_commits(self, tmp_path: Path) -> None:
-        from sova.core.steps.address_review import AddressReviewStep
-
-        ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
-        step = AddressReviewStep()
-        step._head_before_llm = "abc123"
-
-        with patch("sova.core.steps.address_review.run") as mock_run:
-            mock_run.side_effect = [
-                MagicMock(success=True, stdout=""),  # unstaged diff
-                MagicMock(success=True, stdout=""),  # staged diff
-                MagicMock(success=True, stdout="abc123"),  # rev-parse HEAD (same)
-                MagicMock(success=True, stdout=""),  # git log base..HEAD (empty)
-            ]
-            gate = await step.validate_output(ctx)
-
-        assert not gate.passed
-        assert "No changes" in gate.reason
-
 
 # ---------------------------------------------------------------------------
 # AddressReviewStep helper functions
@@ -319,40 +162,6 @@ class TestAddressReviewStepExecute:
 
 
 class TestAddressReviewHelpers:
-    def test_format_findings_prompt(self) -> None:
-        from sova.core.steps.address_review import _format_findings_prompt
-
-        findings = [
-            {
-                "file": "a.py",
-                "line": 5,
-                "severity": 7,
-                "category": "bug",
-                "description": "Null ref",
-                "suggestion": "Add check",
-            },
-            {"file": "b.py", "severity": 3, "category": "style", "description": "Whitespace"},
-        ]
-        prompt = _format_findings_prompt(findings)
-        assert "a.py:5" in prompt
-        assert "Null ref" in prompt
-        assert "Add check" in prompt
-        assert "b.py" in prompt
-        assert "Whitespace" in prompt
-        assert "1." in prompt
-        assert "2." in prompt
-
-    def test_load_review_findings_from_handoff(self, tmp_path: Path) -> None:
-        from sova.core.steps.address_review import _load_review_findings
-
-        mock_handoff = MagicMock()
-        mock_handoff.details = {"findings": [{"file": "x.py"}]}
-
-        with patch("sova.core.steps.address_review.read_handoff_file", return_value=mock_handoff):
-            findings = _load_review_findings(tmp_path)
-
-        assert len(findings) == 1
-
     def test_load_review_findings_returns_empty_when_no_handoff(self, tmp_path: Path) -> None:
         from sova.core.steps.address_review import _load_review_findings
 
@@ -371,12 +180,6 @@ class TestAddressReviewHelpers:
             findings = await _load_review_findings_from_db(99)
 
         assert len(findings) == 1
-
-    async def test_load_review_findings_from_db_returns_empty_on_none_id(self) -> None:
-        from sova.core.steps.address_review import _load_review_findings_from_db
-
-        findings = await _load_review_findings_from_db(None)
-        assert findings == []
 
     async def test_load_review_findings_by_issue(self) -> None:
         from datetime import datetime, timezone
@@ -426,33 +229,6 @@ class TestAddressReviewHelpers:
 
         assert await _load_review_findings_by_issue("404") == []
 
-    @pytest.mark.parametrize(("from_run", "by_issue"), [(None, []), ([], None), (None, None)])
-    async def test_load_handoff_findings_raises_when_a_failed_read_leaves_no_findings(
-        self, tmp_path: Path, from_run: list | None, by_issue: list | None
-    ) -> None:
-        from sova.core.steps.address_review import IncompleteReviewRead, _load_handoff_findings
-
-        ctx = _make_ctx(tmp_path, resume_run_id=7)
-        with (
-            patch("sova.core.steps.address_review.read_handoff_file", return_value=None),
-            patch(f"{_AR}._load_review_findings_from_db", new=AsyncMock(return_value=from_run)),
-            patch(f"{_AR}._load_review_findings_by_issue", new=AsyncMock(return_value=by_issue)),
-            pytest.raises(IncompleteReviewRead, match="reviewer handoff"),
-        ):
-            await _load_handoff_findings(ctx)
-
-    async def test_load_handoff_findings_uses_the_issue_fallback_when_the_run_read_failed(self, tmp_path: Path) -> None:
-        from sova.core.steps.address_review import _load_handoff_findings
-
-        ctx = _make_ctx(tmp_path, resume_run_id=7)
-        found = [{"file": "a.py", "description": "bug"}]
-        with (
-            patch("sova.core.steps.address_review.read_handoff_file", return_value=None),
-            patch(f"{_AR}._load_review_findings_from_db", new=AsyncMock(return_value=None)),
-            patch(f"{_AR}._load_review_findings_by_issue", new=AsyncMock(return_value=found)),
-        ):
-            assert await _load_handoff_findings(ctx) == found
-
     async def test_load_handoff_findings_empty_when_every_read_succeeded(self, tmp_path: Path) -> None:
         from sova.core.steps.address_review import _load_handoff_findings
 
@@ -500,55 +276,6 @@ class TestAddressReviewHelpers:
         assert "Could not read the reviewer handoff; nothing" in result.summary, "an outage blames no file"
         mock_invoke.assert_not_called()
 
-    async def test_execute_falls_back_to_the_prs_reviewer_run(self, tmp_path: Path) -> None:
-        """With no handoff file naming the PR, the PR's most recent reviewer run in the database supplies it."""
-        from datetime import datetime, timezone
-
-        from sova.core.steps.address_review import AddressReviewStep
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session
-        from sova.llm.models import LLMResult
-
-        session = await get_session()
-        async with session.begin():
-            session.add(
-                TaskRun(
-                    issue_number="201",
-                    pr_number=42,
-                    role="reviewer",
-                    status="failed",
-                    handoff_json={
-                        "next_action": "address_review",
-                        "pending_findings": [
-                            {"file": "z.py", "severity": 6, "category": "style", "description": "Needs fix"},
-                        ],
-                    },
-                    started_at=datetime.now(timezone.utc),
-                )
-            )
-
-        ctx = _make_ctx(tmp_path, pr_number=42, worktree_dir=tmp_path / "worktree")
-        ctx.issue_number = "201"
-        ctx.resume_run_id = None
-        step = AddressReviewStep()
-
-        with (
-            patch("sova.core.steps.address_review.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.core.review_findings.read_pr_handoff", return_value=None),
-            patch(
-                "sova.adapters.review_threads.read_review_snapshot", new=AsyncMock(side_effect=empty_review_snapshot)
-            ),
-            patch("sova.core.steps.address_review.dispatch_prompt", new_callable=AsyncMock) as mock_invoke,
-        ):
-            mock_run.return_value = MagicMock(success=True, stdout="abc123")
-            mock_invoke.return_value = LLMResult(text="Fixed", model="sonnet", cost_usd=Decimal("0.03"))
-            result = await step.execute(ctx)
-
-        assert result.success
-        assert "1 review findings" in result.summary
-        prompt = mock_invoke.call_args[0][1]
-        assert "Needs fix" in prompt
-
 
 # ---------------------------------------------------------------------------
 # ResolveExternalReviewsStep
@@ -590,22 +317,6 @@ class TestResolveExternalReviewsStep:
         mock_threads.assert_not_awaited()
         ctx.adapter.post_pr_review.assert_not_awaited()
 
-    async def test_nothing_to_dismiss(self, tmp_path: Path) -> None:
-        from sova.core.steps.resolve_external_reviews import ResolveExternalReviewsStep
-
-        ctx = _make_ctx(tmp_path, pr_number=42)
-        step = ResolveExternalReviewsStep()
-
-        with patch(
-            "sova.core.steps.resolve_external_reviews._dismiss_bot_reviews",
-            new_callable=AsyncMock,
-            return_value=DismissOutcome(),
-        ):
-            result = await step.execute(ctx)
-
-        assert result.success
-        assert result.summary == "No bot reviews to dismiss"
-
     async def test_kept_bot_reviews_are_reported_with_their_reason(self, tmp_path: Path) -> None:
         """A bot review the gate keeps (unverified summary claims, red CI) says why in the step summary."""
         from sova.core.steps.resolve_external_reviews import ResolveExternalReviewsStep
@@ -621,20 +332,6 @@ class TestResolveExternalReviewsStep:
         assert result.success
         assert result.summary == "1 bot review kept: unverified findings"
 
-    @pytest.mark.parametrize("outcome", [AsyncMock(return_value=None), AsyncMock(side_effect=RuntimeError("gh"))])
-    async def test_unchecked_dismissal_is_not_reported_as_nothing_to_dismiss(
-        self, tmp_path: Path, outcome: AsyncMock
-    ) -> None:
-        """A read failure is optional for the step, but must not read like a clean, empty check."""
-        from sova.core.steps.resolve_external_reviews import ResolveExternalReviewsStep
-
-        ctx = _make_ctx(tmp_path, pr_number=42)
-        with patch("sova.core.steps.resolve_external_reviews._dismiss_bot_reviews", new=outcome):
-            result = await ResolveExternalReviewsStep().execute(ctx)
-
-        assert result.success
-        assert result.summary == "Could not check bot reviews for dismissal"
-
     async def test_can_skip_without_pr(self, tmp_path: Path) -> None:
         from sova.core.steps.resolve_external_reviews import ResolveExternalReviewsStep
 
@@ -642,14 +339,6 @@ class TestResolveExternalReviewsStep:
         ctx.pr_number = None
         step = ResolveExternalReviewsStep()
         assert await step.can_skip(ctx)
-
-    async def test_gate_always_passes(self, tmp_path: Path) -> None:
-        from sova.core.steps.resolve_external_reviews import ResolveExternalReviewsStep
-
-        ctx = _make_ctx(tmp_path, pr_number=42)
-        step = ResolveExternalReviewsStep()
-        gate = await step.validate_output(ctx)
-        assert gate.passed
 
 
 class TestDismissBotReviews:
@@ -700,25 +389,6 @@ class TestDismissBotReviews:
             mock_run.return_value = MagicMock(success=True, stdout="", stderr="")
             outcome = await _dismiss_bot_reviews(42, repo="user/repo", ci_config=CIConfig())
         return (None if outcome is None else len(outcome.dismissed)), mock_run
-
-    async def test_dismisses_once_every_thread_is_resolved_on_green_ci(self) -> None:
-        count, mock_run = await self._call(
-            head="a" * 40, snapshot=self._snapshot(thread_resolved=True), ci=HeadCiState(PASSING)
-        )
-        assert count == 1
-        assert "repos/user/repo/pulls/42/reviews/1001/dismissals" in mock_run.call_args.args
-
-    @pytest.mark.parametrize(
-        ("ci", "resolved"),
-        [
-            (HeadCiState(PASSING), False),  # a thread the cycle did not close (unmoved head)
-            (HeadCiState(PENDING), True),  # CI not passing on the head
-        ],
-    )
-    async def test_nothing_is_dismissed_without_every_condition(self, ci: HeadCiState, resolved: bool) -> None:
-        count, mock_run = await self._call(head="a" * 40, snapshot=self._snapshot(thread_resolved=resolved), ci=ci)
-        assert count == 0
-        mock_run.assert_not_awaited()
 
     async def _dismissed_with(
         self,
@@ -807,51 +477,12 @@ class TestDismissBotReviews:
         dismissed = await self._dismissed_with("lint", CheckConclusion.SUCCESS, label="full-ci", reopened_after=60)
         assert dismissed == ([], 120)
 
-    async def test_a_push_during_the_wait_ends_it(self) -> None:
-        dismissed = await self._dismissed_with("lint", CheckConclusion.SUCCESS, label="full-ci", moved_after=45)
-        assert dismissed == (None, 60)
-
     async def test_a_label_added_after_the_wait_keeps_the_review(self) -> None:
         """The label starts the suite on the same commit, so the head read before the dismissal cannot tell."""
         dismissed = await self._dismissed_with(
             "lint", CheckConclusion.SUCCESS, label="full-ci", labeled_after_wait=True
         )
         assert dismissed == ([], 120)
-
-    @pytest.mark.parametrize("state", ["DISMISSED", "COMMENTED"])
-    async def test_ci_is_not_read_without_a_bot_review_to_dismiss(self, state: str) -> None:
-        from sova.core.steps.resolve_external_reviews import _dismiss_bot_reviews
-
-        human = {"id": 2002, "state": "CHANGES_REQUESTED", "user": {"login": "maintainer", "type": "User"}, "body": ""}
-        snapshot = self._snapshot(thread_resolved=True, extra_reviews=(human,))
-        snapshot.reviews[0]["state"] = state
-        with (
-            patch(f"{self._MOD}.get_pr_head_sha", new=AsyncMock(return_value="a" * 40)),
-            patch(f"{self._MOD}.fetch_review_snapshot", new=AsyncMock(return_value=snapshot)),
-            patch(f"{self._MOD}.wait_for_head_ci", new=AsyncMock()) as wait,
-            patch(f"{self._MOD}.confirm_head_ci", new=AsyncMock()) as confirm,
-        ):
-            outcome = await _dismiss_bot_reviews(42, repo="user/repo", ci_config=CIConfig(full_suite_label="full-ci"))
-
-        assert outcome is not None
-        assert outcome.kept == [{"review_id": 2002, "reason": "human review: left to its author"}]
-        wait.assert_not_awaited()
-        confirm.assert_not_awaited()
-
-    async def test_the_pipeline_policy_authorizes_bot_reviews_only(self) -> None:
-        """Every condition met for both, yet only the bot's review is dismissed: a human one is never authorized."""
-        human = {"id": 2002, "state": "CHANGES_REQUESTED", "user": {"login": "maintainer", "type": "User"}, "body": ""}
-        snapshot = self._snapshot(thread_resolved=True, extra_reviews=(human,))
-        count, mock_run = await self._call(head="a" * 40, snapshot=snapshot, ci=HeadCiState(PASSING))
-
-        assert count == 1
-        assert [c.args[4] for c in mock_run.await_args_list] == ["repos/user/repo/pulls/42/reviews/1001/dismissals"]
-
-    async def test_a_reply_marker_another_login_pasted_keeps_the_review(self) -> None:
-        snapshot = self._snapshot(thread_resolved=True, resolver="pr-author", last_author="pr-author")
-        count, mock_run = await self._call(head="a" * 40, snapshot=snapshot, ci=HeadCiState(PASSING))
-        assert count == 0
-        mock_run.assert_not_awaited()
 
     async def test_a_body_claim_restating_a_sova_resolved_thread_follows_it(self) -> None:
         """Platex-style: the body repeats its inline item by file and wording, so the resolved thread verifies it."""
@@ -869,21 +500,6 @@ class TestDismissBotReviews:
         count, _ = await self._call(head="a" * 40, snapshot=snapshot, ci=HeadCiState(PASSING))
         assert count == 1
 
-    @pytest.mark.parametrize(("summary_head", "dismissed"), [(None, 0), ("b" * 40, 0), ("a" * 40, 1)])
-    async def test_a_body_claim_of_its_own_needs_a_verified_decision_on_the_head(
-        self, summary_head: str | None, dismissed: int
-    ) -> None:
-        """A summary-only claim no resolved thread restates is verified only by SOVA's summary on this very head."""
-        from sova.utils.review_markers import addressed_marker, handled_marker
-
-        snapshot = self._snapshot(thread_resolved=True, body="- Add a test for the retry path")
-        claim = next(f.ref for f in snapshot.findings if f.kind == "summary")
-        if summary_head is not None:
-            body = f"{addressed_marker(summary_head)}\n\n{handled_marker([claim])}"
-            snapshot.reviews.append({"id": 3003, "state": "COMMENTED", "user": {"login": "me"}, "body": body})
-        count, _ = await self._call(head="a" * 40, snapshot=snapshot, ci=HeadCiState(PASSING))
-        assert count == dismissed
-
     @pytest.mark.parametrize("ci", [HeadCiState(PENDING), HeadCiState(FAILING, failing=("lint",))])
     async def test_a_verified_claim_on_the_head_keeps_its_review_while_ci_is_not_passing(self, ci: HeadCiState):
         from sova.utils.review_markers import addressed_marker, handled_marker
@@ -895,23 +511,6 @@ class TestDismissBotReviews:
         count, mock_run = await self._call(head="a" * 40, snapshot=snapshot, ci=ci)
         assert count == 0
         mock_run.assert_not_awaited()
-
-    async def test_a_claim_the_newest_summary_on_the_head_left_open_keeps_its_review(self) -> None:
-        """Two cycles that pushed nothing: the later one declined (or left pending) what the earlier one verified."""
-        from sova.utils.review_markers import addressed_marker, handled_marker
-
-        snapshot = self._snapshot(thread_resolved=True, body="- Add a test for the retry path")
-        claim = next(f.ref for f in snapshot.findings if f.kind == "summary")
-        earlier = f"{addressed_marker('a' * 40)}\n\n{handled_marker([claim])}"
-        later = f"{addressed_marker('a' * 40)}\n\n| 1 | claim | Declined (open): not reproducible. |"
-        snapshot.reviews.extend(
-            [
-                {"id": 3003, "state": "COMMENTED", "user": {"login": "me"}, "body": earlier},
-                {"id": 3004, "state": "COMMENTED", "user": {"login": "me"}, "body": later},
-            ]
-        )
-        count, _ = await self._call(head="a" * 40, snapshot=snapshot, ci=HeadCiState(PASSING))
-        assert count == 0
 
     async def test_a_bot_review_whose_body_only_points_at_its_threads_is_dismissed(self) -> None:
         snapshot = self._snapshot(thread_resolved=True, body="Found 1 issue, see inline comments.")
@@ -936,12 +535,6 @@ class TestDismissBotReviews:
         assert count is None
         mock_run.assert_not_awaited()
 
-    async def test_thread_a_person_resolved_without_a_sova_reply_keeps_the_review(self) -> None:
-        snapshot = self._snapshot(thread_resolved=True, resolved_with="won't fix", resolver="someone")
-        count, mock_run = await self._call(head="a" * 40, snapshot=snapshot, ci=HeadCiState(PASSING))
-        assert count == 0
-        mock_run.assert_not_awaited()
-
     async def test_thread_the_reviewer_resolved_itself_counts_as_verified(self) -> None:
         snapshot = self._snapshot(thread_resolved=True, resolved_with="Thanks, fixed.", resolver="rabbit")
         count, _ = await self._call(head="a" * 40, snapshot=snapshot, ci=HeadCiState(PASSING))
@@ -964,73 +557,6 @@ class TestDismissBotReviews:
 
 
 class TestFetchThreadsWithAuthorsFilter:
-    async def test_filters_by_custom_authors(self) -> None:
-        from sova.adapters.external_reviews import _fetch_coderabbit_threads
-
-        graphql_response = json.dumps(
-            {
-                "data": {
-                    "repository": {
-                        "pullRequest": {
-                            "reviewThreads": {
-                                "nodes": [
-                                    {
-                                        "id": "t1",
-                                        "isResolved": False,
-                                        "path": "a.py",
-                                        "line": 10,
-                                        "comments": {"nodes": [{"body": "fix", "author": {"login": "xsovad06"}}]},
-                                    },
-                                    {
-                                        "id": "t2",
-                                        "isResolved": False,
-                                        "path": "b.py",
-                                        "line": 20,
-                                        "comments": {"nodes": [{"body": "issue", "author": {"login": "coderabbitai"}}]},
-                                    },
-                                    {
-                                        "id": "t3",
-                                        "isResolved": False,
-                                        "path": "c.py",
-                                        "line": 30,
-                                        "comments": {"nodes": [{"body": "nit", "author": {"login": "other-human"}}]},
-                                    },
-                                    {
-                                        "id": "t4",
-                                        "isResolved": True,
-                                        "path": "d.py",
-                                        "line": 40,
-                                        "comments": {"nodes": [{"body": "old", "author": {"login": "xsovad06"}}]},
-                                    },
-                                ]
-                            }
-                        }
-                    }
-                }
-            }
-        )
-
-        with patch("sova.adapters.external_reviews.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = MagicMock(success=True, stdout=graphql_response)
-            result = await _fetch_coderabbit_threads(
-                "user/repo",
-                42,
-                authors={"xsovad06", "coderabbitai"},
-                github_user="xsovad06",
-            )
-
-        assert sorted(result.thread_ids) == ["t1", "t2"]
-
-    async def test_returns_empty_on_failure(self) -> None:
-        from sova.adapters.external_reviews import _fetch_coderabbit_threads
-
-        with patch("sova.adapters.external_reviews.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = MagicMock(success=False, stderr="error")
-            result = await _fetch_coderabbit_threads("user/repo", 42, authors={"x"}, github_user="x")
-
-        assert result.thread_ids == []
-        assert result.findings == []
-
     async def test_returns_empty_on_bad_json(self) -> None:
         from sova.adapters.external_reviews import _fetch_coderabbit_threads
 

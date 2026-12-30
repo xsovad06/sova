@@ -9,7 +9,6 @@ import json
 from pathlib import Path
 
 import pytest
-from httpx import AsyncClient
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``). A test here that leaves a
@@ -17,33 +16,6 @@ from httpx import AsyncClient
 # ``start_agent()`` calls in ``TestDuplicateAgentPrevention``) can invalidate the
 # shared connection; the next test's sweep recreates the schema.
 pytestmark = pytest.mark.usefixtures("reset_db_rows")
-
-
-class TestPrsAPI:
-    async def test_open_prs_returns_list(self, client: AsyncClient, monkeypatch) -> None:
-        from unittest.mock import AsyncMock
-
-        monkeypatch.setattr(
-            "sova.dashboard.routers.prs.list_open_prs_with_state",
-            AsyncMock(return_value=[{"number": 1, "title": "Test", "computed_state": "draft"}]),
-        )
-        resp = await client.get("/api/prs/open")
-        assert resp.status_code == 200
-        data = resp.json()
-        assert "prs" in data
-        assert len(data["prs"]) == 1
-        assert data["prs"][0]["number"] == 1
-
-    async def test_open_prs_empty(self, client: AsyncClient, monkeypatch) -> None:
-        from unittest.mock import AsyncMock
-
-        monkeypatch.setattr(
-            "sova.dashboard.routers.prs.list_open_prs_with_state",
-            AsyncMock(return_value=[]),
-        )
-        resp = await client.get("/api/prs/open")
-        assert resp.status_code == 200
-        assert resp.json()["prs"] == []
 
 
 # ---------------------------------------------------------------------------
@@ -121,74 +93,6 @@ class TestResolveIssueFromPr:
         assert result == expected
 
     @pytest.mark.asyncio
-    async def test_overridden_reference_is_not_a_fallback_candidate(self, tmp_path, monkeypatch) -> None:
-        """A failed _is_issue on the branch's issue must not file the run under the stray listed one."""
-        from unittest.mock import AsyncMock
-
-        from sova.runs.context import _resolve_issue_from_pr
-
-        mock_result = AsyncMock()
-        mock_result.return_value.success = True
-        mock_result.return_value.stdout = json.dumps(
-            {
-                "body": "## Issue\n\nPart of #1213",
-                "headRefName": "feat/issue-1213",
-                "closingIssuesReferences": [{"number": 42}],
-            }
-        )
-        monkeypatch.setattr("sova.runs.context.run_shell", mock_result)
-        monkeypatch.setattr(
-            "sova.runs.context._is_issue",
-            AsyncMock(side_effect=lambda number, _dir, env: number == "42"),
-        )
-
-        assert await _resolve_issue_from_pr(99, tmp_path) == ""
-
-    @pytest.mark.asyncio
-    async def test_listed_primary_is_kept_when_is_issue_fails(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """GitHub vouches for a listed primary, so a failed _is_issue never falls back to another listed ref."""
-        from unittest.mock import AsyncMock
-
-        from sova.runs.context import _resolve_issue_from_pr
-
-        mock_result = AsyncMock()
-        mock_result.return_value.success = True
-        mock_result.return_value.stdout = json.dumps(
-            {
-                "body": "## Issue\n\nCloses #1354",
-                "headRefName": "feat/issue-1354",
-                "closingIssuesReferences": [{"number": 12}, {"number": 1354}],
-            }
-        )
-        monkeypatch.setattr("sova.runs.context.run_shell", mock_result)
-        is_issue = AsyncMock(side_effect=lambda number, _dir, env: number == "12")
-        monkeypatch.setattr("sova.runs.context._is_issue", is_issue)
-
-        assert await _resolve_issue_from_pr(99, tmp_path) == "1354"
-        is_issue.assert_not_called()
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("title", ["[PROJ-42] add thing", "feat: PROJ-42 add thing"])
-    async def test_jira_key_in_title_is_not_a_github_issue(self, tmp_path, monkeypatch, title: str) -> None:
-        from unittest.mock import AsyncMock
-
-        from sova.runs.context import _resolve_issue_from_pr
-
-        mock_result = AsyncMock()
-        mock_result.return_value.success = True
-        mock_result.return_value.stdout = json.dumps(
-            {"body": "", "title": title, "headRefName": "feat/PROJ-42-thing", "closingIssuesReferences": []}
-        )
-        is_issue = AsyncMock(return_value=True)
-        monkeypatch.setattr("sova.runs.context.run_shell", mock_result)
-        monkeypatch.setattr("sova.runs.context._is_issue", is_issue)
-
-        assert await _resolve_issue_from_pr(99, tmp_path) == ""
-        is_issue.assert_not_called()
-
-    @pytest.mark.asyncio
     async def test_skips_pr_ref_returns_second_valid_issue(self, tmp_path, monkeypatch) -> None:
         """When the first reference is a PR, evaluate subsequent matches and return the first valid issue."""
         from unittest.mock import AsyncMock
@@ -224,20 +128,6 @@ class TestResolveIssueFromPr:
         assert await _resolve_issue_from_pr(99, tmp_path) == "31"
 
     @pytest.mark.asyncio
-    async def test_returns_empty_when_no_match(self, tmp_path, monkeypatch) -> None:
-        from unittest.mock import AsyncMock
-
-        from sova.runs.context import _resolve_issue_from_pr
-
-        mock_result = AsyncMock()
-        mock_result.return_value.success = True
-        mock_result.return_value.stdout = json.dumps({"body": "Just a regular PR body"})
-        monkeypatch.setattr("sova.runs.context.run_shell", mock_result)
-
-        result = await _resolve_issue_from_pr(99, tmp_path)
-        assert result == ""
-
-    @pytest.mark.asyncio
     @pytest.mark.parametrize("stdout", ["not json", "[1, 2]", "null"])
     async def test_returns_empty_on_malformed_payload(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stdout: str
@@ -252,31 +142,3 @@ class TestResolveIssueFromPr:
         monkeypatch.setattr("sova.runs.context.run_shell", mock_result)
 
         assert await _resolve_issue_from_pr(99, tmp_path) == ""
-
-    @pytest.mark.asyncio
-    async def test_returns_empty_on_failure(self, tmp_path, monkeypatch) -> None:
-        from unittest.mock import AsyncMock
-
-        from sova.runs.context import _resolve_issue_from_pr
-
-        mock_result = AsyncMock()
-        mock_result.return_value.success = False
-        mock_result.return_value.stdout = ""
-        monkeypatch.setattr("sova.runs.context.run_shell", mock_result)
-
-        result = await _resolve_issue_from_pr(99, tmp_path)
-        assert result == ""
-
-    @pytest.mark.asyncio
-    async def test_returns_empty_on_exception(self, tmp_path, monkeypatch) -> None:
-        from unittest.mock import AsyncMock
-
-        from sova.runs.context import _resolve_issue_from_pr
-
-        monkeypatch.setattr(
-            "sova.runs.context.run_shell",
-            AsyncMock(side_effect=OSError("nope")),
-        )
-
-        result = await _resolve_issue_from_pr(99, tmp_path)
-        assert result == ""

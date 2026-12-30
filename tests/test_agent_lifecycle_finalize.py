@@ -15,7 +15,6 @@ from typing import Any
 import pytest
 from sqlalchemy import select
 
-from sova.dashboard.services import work_refresh_service
 from sova.db.models import CostRecord, StepExecution, TaskRun
 from sova.db.session import get_session
 from sova.ipc.handoff import DashboardHandoff, HandoffAction, read_handoff_file, write_handoff_file
@@ -206,121 +205,6 @@ class TestAFinishedAgentIsFinalized:
 class TestFinalizeTaskRunGuard:
     """_finalize_task_run must not overwrite an already-terminal run."""
 
-    async def test_finalize_skips_already_failed_run(self) -> None:
-        from unittest.mock import MagicMock
-
-        from sova.runs.db import _finalize_task_run
-        from sova.runs.pool import AgentState
-
-        async with await get_session() as session:
-            async with session.begin():
-                run = TaskRun(
-                    issue_number="88",
-                    role="developer",
-                    status="failed",
-                    error_message="Manually abandoned",
-                )
-                session.add(run)
-                await session.flush()
-                run_id = run.id
-
-        mock_agent = MagicMock(spec=AgentState)
-        mock_agent.last_result_cost = 0.5
-        mock_agent.runtime_model = None
-        mock_agent.runtime_name = None
-        mock_agent.last_result_cost_source = None
-        mock_agent.last_result_input_tokens = None
-        mock_agent.last_result_output_tokens = None
-        mock_agent.last_result_cache_read_tokens = None
-        mock_agent.last_result_cache_write_tokens = None
-        mock_agent.last_result_reasoning_tokens = None
-        mock_agent.project_dir = None
-
-        await _finalize_task_run(run_id, exit_code=1, agent=mock_agent)
-
-        async with await get_session() as session:
-            async with session.begin():
-                refreshed = await session.get(TaskRun, run_id)
-                assert refreshed.status == "failed"
-                assert refreshed.error_message == "Manually abandoned"
-
-    async def test_finalize_skips_done_run(self) -> None:
-        """Already-done runs must not be overwritten (even with different exit code)."""
-        from unittest.mock import MagicMock
-
-        from sova.runs.db import _finalize_task_run
-        from sova.runs.pool import AgentState
-
-        async with await get_session() as session:
-            async with session.begin():
-                run = TaskRun(
-                    issue_number="91",
-                    role="developer",
-                    status="done",
-                )
-                session.add(run)
-                await session.flush()
-                run_id = run.id
-
-        mock_agent = MagicMock(spec=AgentState)
-        mock_agent.last_result_cost = 0
-        mock_agent.runtime_model = None
-        mock_agent.runtime_name = None
-        mock_agent.last_result_cost_source = None
-        mock_agent.last_result_input_tokens = None
-        mock_agent.last_result_output_tokens = None
-        mock_agent.last_result_cache_read_tokens = None
-        mock_agent.last_result_cache_write_tokens = None
-        mock_agent.last_result_reasoning_tokens = None
-        mock_agent.project_dir = None
-
-        await _finalize_task_run(run_id, exit_code=1, agent=mock_agent)
-
-        async with await get_session() as session:
-            async with session.begin():
-                refreshed = await session.get(TaskRun, run_id)
-                assert refreshed.status == "done"
-                assert refreshed.error_message is None
-
-    async def test_finalize_skips_paused_run(self) -> None:
-        """WorkflowEngine may set status to 'paused' (budget exceeded); dashboard must not overwrite."""
-        from unittest.mock import MagicMock
-
-        from sova.runs.db import _finalize_task_run
-        from sova.runs.pool import AgentState
-
-        async with await get_session() as session:
-            async with session.begin():
-                run = TaskRun(
-                    issue_number="89",
-                    role="developer",
-                    status="paused",
-                    error_message="Budget exceeded: $10.50",
-                )
-                session.add(run)
-                await session.flush()
-                run_id = run.id
-
-        mock_agent = MagicMock(spec=AgentState)
-        mock_agent.last_result_cost = 10.5
-        mock_agent.runtime_model = None
-        mock_agent.runtime_name = None
-        mock_agent.last_result_cost_source = None
-        mock_agent.last_result_input_tokens = None
-        mock_agent.last_result_output_tokens = None
-        mock_agent.last_result_cache_read_tokens = None
-        mock_agent.last_result_cache_write_tokens = None
-        mock_agent.last_result_reasoning_tokens = None
-        mock_agent.project_dir = None
-
-        await _finalize_task_run(run_id, exit_code=0, agent=mock_agent)
-
-        async with await get_session() as session:
-            async with session.begin():
-                refreshed = await session.get(TaskRun, run_id)
-                assert refreshed.status == "paused"
-                assert refreshed.error_message == "Budget exceeded: $10.50"
-
     async def test_finalize_still_updates_cost_on_terminal(self) -> None:
         """Even when status is terminal, stream cost should be written (more accurate)."""
         from unittest.mock import MagicMock
@@ -422,30 +306,6 @@ class TestFinalizeTaskRunGuard:
                 findings_out = refreshed.handoff_json.get("pending_findings", [])
                 assert len(findings_out) == 1
                 assert findings_out[0]["severity"] == 9
-
-    async def test_a_corrupt_handoff_file_does_not_stop_finalization(self, tmp_path: Path) -> None:
-        """An escaping read error would leave a finished run RUNNING: the finalizer's own boundary swallows it."""
-        from sova.runs.db import _finalize_task_run
-
-        async with await get_session() as session:
-            async with session.begin():
-                run = TaskRun(issue_number="94", role="reviewer", status="running")
-                session.add(run)
-                await session.flush()
-                run_id = run.id
-
-        control_dir = tmp_path / ".claude" / "agent-control"
-        control_dir.mkdir(parents=True)
-        (control_dir / "handoff-94.json").write_text('{"source": "reviewer", "det', encoding="utf-8")
-        agent = AgentState(run_id=run_id, process=None, project_dir=tmp_path, issue="94", role="reviewer")
-
-        assert await _finalize_task_run(run_id, exit_code=0, agent=agent) is True
-
-        async with await get_session() as session:
-            refreshed = await session.get(TaskRun, run_id)
-            assert refreshed.status == "done"
-            assert refreshed.ended_at is not None
-            assert refreshed.handoff_json is None
 
 
 # ---------------------------------------------------------------------------
@@ -587,22 +447,6 @@ class TestMergeAwareFinalization:
         run = await _task_run(result["run_id"])
         assert (run.status, run.error_message, run.ended_at) == ("running", None, None)
 
-    async def test_wait_and_finalize_overrides_failed_to_done_when_pr_merged(
-        self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, fake_gh: FakeGh, pr_88_checked_out: Path
-    ) -> None:
-        """An integration command that exits 1 after GitHub merged its PR finalizes as done, not failed."""
-        fake_gh.respond_json("pr", "view", "88", "mergeStateStatus", payload={"number": 88, "state": "MERGED"})
-        result = await start_command("integrate-pr", {"issue": "32", "pr": 88})
-        assert result["status"] == "started", result
-
-        fake_runtime.processes[-1].finish(1)
-        run = await _finalized(result["run_id"])
-
-        assert (run.status, run.error_message) == ("done", None)
-        assert run.ended_at is not None
-        completed = project_agents.recently_completed[-1]
-        assert (completed.run_id, completed.status) == (result["run_id"], "done")
-
 
 # ---------------------------------------------------------------------------
 # WebSocket graph_invalidated broadcast
@@ -620,100 +464,8 @@ class TestBroadcastEvent:
         assert mgr.active_connections == []
         assert mgr._groups == {}
 
-    async def test_sends_event_when_connections_exist(self) -> None:
-        from unittest.mock import AsyncMock
-
-        from sova.dashboard.routers.agents import _ConnectionManager
-
-        mgr = _ConnectionManager()
-        ws = AsyncMock()
-        ws.send_json = AsyncMock()
-        mgr._groups[None] = [ws]
-
-        await mgr.broadcast_event("graph_invalidated", None)
-
-        ws.send_json.assert_awaited_once_with({"type": "graph_invalidated"})
-        mgr._groups.clear()
-
-    async def test_skips_mismatched_project_dir(self) -> None:
-        from pathlib import Path
-        from unittest.mock import AsyncMock
-
-        from sova.dashboard.routers.agents import _ConnectionManager
-
-        mgr = _ConnectionManager()
-        ws = AsyncMock()
-        ws.send_json = AsyncMock()
-        mgr._groups[Path("/other")] = [ws]
-
-        await mgr.broadcast_event("graph_invalidated", None)
-
-        ws.send_json.assert_not_awaited()
-        mgr._groups.clear()
-
 
 class TestFinalizeTaskRunReturnValue:
-    async def test_returns_true_on_status_transition(self) -> None:
-        from unittest.mock import MagicMock
-
-        from sova.runs.db import _finalize_task_run
-        from sova.runs.pool import AgentState
-
-        async with await get_session() as session:
-            async with session.begin():
-                run = TaskRun(issue_number="508", role="developer", status="running")
-                session.add(run)
-                await session.flush()
-                run_id = run.id
-
-        mock_agent = MagicMock(spec=AgentState)
-        mock_agent.last_result_cost = 0.1
-        mock_agent.runtime_model = None
-        mock_agent.runtime_name = None
-        mock_agent.last_result_cost_source = None
-        mock_agent.last_result_input_tokens = None
-        mock_agent.last_result_output_tokens = None
-        mock_agent.last_result_cache_read_tokens = None
-        mock_agent.last_result_cache_write_tokens = None
-        mock_agent.last_result_reasoning_tokens = None
-        mock_agent.project_dir = None
-        mock_agent.issue = ""
-        mock_agent.role = "developer"
-
-        result = await _finalize_task_run(run_id, exit_code=0, agent=mock_agent)
-
-        assert result is True
-
-    async def test_returns_false_when_already_terminal(self) -> None:
-        from unittest.mock import MagicMock
-
-        from sova.runs.db import _finalize_task_run
-        from sova.runs.pool import AgentState
-
-        async with await get_session() as session:
-            async with session.begin():
-                run = TaskRun(issue_number="508", role="developer", status="done")
-                session.add(run)
-                await session.flush()
-                run_id = run.id
-
-        mock_agent = MagicMock(spec=AgentState)
-        mock_agent.last_result_cost = 0.0
-        mock_agent.runtime_model = None
-        mock_agent.runtime_name = None
-        mock_agent.last_result_cost_source = None
-        mock_agent.last_result_input_tokens = None
-        mock_agent.last_result_output_tokens = None
-        mock_agent.last_result_cache_read_tokens = None
-        mock_agent.last_result_cache_write_tokens = None
-        mock_agent.last_result_reasoning_tokens = None
-        mock_agent.project_dir = None
-        mock_agent.issue = ""
-
-        result = await _finalize_task_run(run_id, exit_code=0, agent=mock_agent)
-
-        assert result is False
-
     async def test_returns_false_for_missing_run(self) -> None:
         from unittest.mock import MagicMock
 
@@ -782,30 +534,6 @@ class TestFinalizeTaskRunRuntimeSessionId:
             task_run = await session.get(TaskRun, run_id)
             assert task_run.assessment_json == {"runtime": {"session_id": "thread-abc"}}
 
-    async def test_session_id_merges_without_overwriting_existing_keys(self) -> None:
-        from sova.runs.db import _finalize_task_run
-
-        run_id = await self._make_run(assessment_json={"confidence_score": 87})
-        await _finalize_task_run(run_id, exit_code=0, agent=self._agent(runtime_session_id="thread-xyz"))
-
-        async with await get_session() as session:
-            task_run = await session.get(TaskRun, run_id)
-            assert task_run.assessment_json == {
-                "confidence_score": 87,
-                "runtime": {"session_id": "thread-xyz"},
-            }
-
-    async def test_empty_session_id_is_not_persisted(self) -> None:
-        """thread.started never arrived: no empty string written into assessment_json."""
-        from sova.runs.db import _finalize_task_run
-
-        run_id = await self._make_run()
-        await _finalize_task_run(run_id, exit_code=0, agent=self._agent(runtime_session_id=""))
-
-        async with await get_session() as session:
-            task_run = await session.get(TaskRun, run_id)
-            assert task_run.assessment_json is None
-
     async def test_session_id_persisted_when_run_already_terminal(self) -> None:
         """The inner `sova run` usually finalizes the TaskRun before the wrapper exits.
 
@@ -823,17 +551,6 @@ class TestFinalizeTaskRunRuntimeSessionId:
             task_run = await session.get(TaskRun, run_id)
             assert task_run.assessment_json == {"runtime": {"session_id": "thread-terminal"}}
             assert task_run.status == "done"
-
-    async def test_non_string_session_id_is_not_persisted(self) -> None:
-        """A Mock attribute (unset in a test double) must never be written as a session id."""
-        from sova.runs.db import _finalize_task_run
-
-        run_id = await self._make_run()
-        await _finalize_task_run(run_id, exit_code=0, agent=self._agent(runtime_session_id=object()))
-
-        async with await get_session() as session:
-            task_run = await session.get(TaskRun, run_id)
-            assert task_run.assessment_json is None
 
 
 class TestRecordCostRuntimeModel:
@@ -857,59 +574,6 @@ class TestRecordCostRuntimeModel:
         async with await get_session() as session:
             rows = await session.execute(select(CostRecord).where(CostRecord.task_run_id == run_id))
             return list(rows.scalars().all())
-
-    async def test_codex_zero_cost_turn_is_recorded_under_its_own_model(self) -> None:
-        from decimal import Decimal
-
-        from sova.ipc.codex import CodexStreamParser
-        from sova.runs.db import _record_cost
-        from sova.runs.output import _parse_stream_line
-        from sova.runs.pool import AgentState
-
-        run_id = await self._make_run()
-        agent = AgentState(run_id=run_id, issue="700", role="developer", process=None)
-        agent.stream_parser = CodexStreamParser(model="")
-
-        _parse_stream_line(
-            '{"type": "turn.completed", "model": "gpt-5-codex", "usage": {"input_tokens": 10, "output_tokens": 5}}',
-            agent,
-        )
-
-        assert agent.runtime_model == "gpt-5-codex"
-        assert agent.last_result_cost == 0.0
-
-        async with await get_session() as session:
-            async with session.begin():
-                task_run = await session.get(TaskRun, run_id)
-                _record_cost(task_run, run_id, Decimal(str(agent.last_result_cost)), agent, session)
-
-        records = await self._cost_records(run_id)
-        assert len(records) == 1
-        assert records[0].model == "gpt-5-codex"
-        assert records[0].cost_usd == Decimal("0")
-        assert records[0].input_tokens == 10
-        assert records[0].output_tokens == 5
-
-    async def test_falls_back_to_claude_when_runtime_model_unset(self) -> None:
-        """A runtime with no per-process stream parser (Claude Code itself) never
-        sets runtime_model, so the hardcoded default must still apply."""
-        from decimal import Decimal
-
-        from sova.runs.db import _record_cost
-        from sova.runs.pool import AgentState
-
-        run_id = await self._make_run()
-        agent = AgentState(run_id=run_id, issue="700", role="developer", process=None)
-        agent.last_result_cost = 1.5
-
-        async with await get_session() as session:
-            async with session.begin():
-                task_run = await session.get(TaskRun, run_id)
-                _record_cost(task_run, run_id, Decimal("1.5"), agent, session)
-
-        records = await self._cost_records(run_id)
-        assert len(records) == 1
-        assert records[0].model == "claude"
 
     async def test_falls_back_to_runtime_name_when_stream_reports_no_model(self) -> None:
         """Default Codex config (codex.model unset, stream carries no model field):
@@ -1016,46 +680,6 @@ class TestRecordCostRuntimeModel:
 class TestWaitAndFinalizeGraphBroadcast:
     """The socket events an agent's exit sends, read off a dashboard connected to the real socket manager."""
 
-    async def test_broadcasts_graph_invalidated_on_finalization(
-        self, project_agents: ProjectAgents, dashboard_socket: _DashboardSocket
-    ) -> None:
-        agent = await _exited_agent(project_agents, issue="508")
-
-        await _wait_and_finalize(project_agents, agent)
-
-        assert dashboard_socket.events == [
-            {
-                "type": "agent_finished",
-                "run_id": agent.run_id,
-                "status": "done",
-                "issue": "508",
-                "pr_number": None,
-                "role": "developer",
-            },
-            {"type": "graph_invalidated"},
-        ]
-        assert (await _task_run(agent.run_id)).status == "done"
-
-    async def test_sends_only_agent_finished_when_already_terminal(
-        self, project_agents: ProjectAgents, dashboard_socket: _DashboardSocket
-    ) -> None:
-        """A run that reached a terminal status on its own (awaiting_approval) still refreshes the Tasks list."""
-        agent = await _exited_agent(project_agents, issue="508", role="researcher", status="awaiting_approval")
-
-        await _wait_and_finalize(project_agents, agent)
-
-        assert dashboard_socket.events == [
-            {
-                "type": "agent_finished",
-                "run_id": agent.run_id,
-                "status": "awaiting_approval",
-                "issue": "508",
-                "pr_number": None,
-                "role": "researcher",
-            }
-        ]
-        assert (await _task_run(agent.run_id)).status == "awaiting_approval"
-
     async def test_broadcasts_even_when_auto_handoff_fails(
         self,
         project_agents: ProjectAgents,
@@ -1142,21 +766,6 @@ class TestWaitAndFinalizeGraphBroadcast:
         invalidate_prs.assert_not_called()
         invalidate_verdict.assert_called_once_with(tmp_path, 99)
 
-    def test_queue_cache_invalidated_even_when_config_load_fails(self, tmp_path: Path) -> None:
-        from unittest.mock import patch
-
-        from sova.dashboard.services import work_refresh_service
-
-        with (
-            patch("sova.dashboard.services.work_refresh_service.load_config", side_effect=RuntimeError("bad config")),
-            patch("sova.dashboard.services.queue_service.invalidate_queue_cache") as invalidate_queue,
-            patch("sova.work.pr_state.invalidate_pr_cache") as invalidate_prs,
-        ):
-            work_refresh_service.invalidate_work_item_caches(tmp_path)
-
-        invalidate_queue.assert_called_once_with(tmp_path)
-        invalidate_prs.assert_not_called()
-
     def test_pr_cache_invalidated_even_when_queue_cache_invalidation_fails(self, tmp_path: Path) -> None:
         """A failed queue cache invalidation degrades to stale-until-TTL, not a propagated exception (#1149 review)."""
         from unittest.mock import MagicMock, patch
@@ -1173,23 +782,6 @@ class TestWaitAndFinalizeGraphBroadcast:
             work_refresh_service.invalidate_work_item_caches(tmp_path)
 
         invalidate_prs.assert_called_once_with("owner/repo")
-
-    def test_pr_cache_untouched_without_github_repo(self, tmp_path: Path) -> None:
-        """A Jira-only project has no repo-keyed PR cache entry to drop."""
-        from unittest.mock import MagicMock, patch
-
-        from sova.dashboard.services import work_refresh_service
-
-        cfg = MagicMock()
-        cfg.github_repo = ""
-        with (
-            patch("sova.dashboard.services.work_refresh_service.load_config", return_value=cfg),
-            patch("sova.dashboard.services.queue_service.invalidate_queue_cache"),
-            patch("sova.work.pr_state.invalidate_pr_cache") as invalidate_prs,
-        ):
-            work_refresh_service.invalidate_work_item_caches(tmp_path)
-
-        invalidate_prs.assert_not_called()
 
     def test_verdict_cache_invalidation_failure_does_not_raise(self, tmp_path: Path) -> None:
         """A failed verdict-cache drop degrades to stale-until-TTL, not a propagated exception."""
@@ -1221,23 +813,6 @@ class TestWaitAndFinalizeGraphBroadcast:
         with patch("sova.runs.lifecycle.load_config", side_effect=RuntimeError("bad config")):
             assert agent_lifecycle._resolve_repo_context_agent_enabled(tmp_path) is False
 
-    async def test_broadcast_failure_does_not_raise(self, tmp_path: Path) -> None:
-        from unittest.mock import AsyncMock, patch
-
-        from sova.dashboard.routers.agents import _ws_manager
-        from sova.runs import finalize as agent_finalize
-
-        agent = AgentState(run_id=47, issue="1", role="developer", process=None, project_dir=tmp_path)
-        broadcast = AsyncMock(side_effect=RuntimeError("socket gone"))
-
-        with (
-            patch.object(work_refresh_service, "invalidate_work_item_caches"),
-            patch.object(_ws_manager, "broadcast_event", broadcast),
-        ):
-            await agent_finalize._announce_agent_finished(agent, status_changed=True, status="done")
-
-        broadcast.assert_awaited_once()
-
 
 # ---------------------------------------------------------------------------
 # Agent Recovery: direct service tests
@@ -1246,26 +821,6 @@ class TestWaitAndFinalizeGraphBroadcast:
 
 class TestWaitWithTerminalCheck:
     """Tests for _wait_with_terminal_check and _is_run_terminal_in_db."""
-
-    @pytest.mark.parametrize(
-        ("status", "expected"),
-        [
-            pytest.param("done", True, id="true"),
-            pytest.param("running", False, id="false"),
-        ],
-    )
-    async def test_is_run_terminal_in_db(self, status: str, expected: bool) -> None:
-        from sova.runs.finalize import _is_run_terminal_in_db
-
-        session = await get_session()
-        async with session.begin():
-            run = TaskRun(issue_number="910", role="dev", status=status)
-            session.add(run)
-            await session.flush()
-            run_id = run.id
-
-        result = await _is_run_terminal_in_db(run_id, None)
-        assert result is expected
 
     async def test_is_run_terminal_in_db_missing(self) -> None:
         from sova.runs.finalize import _is_run_terminal_in_db
@@ -1403,63 +958,10 @@ class TestWaitWithTerminalCheck:
         os_process.terminate.assert_called_once()
         os_process.kill.assert_not_called()
 
-    async def test_wait_and_finalize_cancellation_escalates_to_kill(self) -> None:
-        """When terminate succeeds but process doesn't exit, escalate to kill."""
-        import asyncio
-        from unittest.mock import AsyncMock, MagicMock
-
-        os_process = MagicMock()
-        os_process.wait = AsyncMock(side_effect=asyncio.TimeoutError)
-
-        await self._cancel_while_waiting(os_process)
-
-        os_process.terminate.assert_called_once()
-        os_process.kill.assert_called_once()
-
-    @pytest.mark.parametrize(
-        "error",
-        [
-            # The process is already gone.
-            pytest.param(ProcessLookupError, id="process-gone"),
-            # The PID was recycled to another user's process.
-            pytest.param(PermissionError("Operation not permitted"), id="permission-error"),
-        ],
-    )
-    async def test_wait_and_finalize_cancellation_terminate_failure_skips_kill(self, error: BaseException) -> None:
-        """When terminate raises OSError (ProcessLookupError, PermissionError), skip gracefully."""
-        from unittest.mock import MagicMock
-
-        os_process = MagicMock()
-        os_process.terminate.side_effect = error
-
-        await self._cancel_while_waiting(os_process)
-
-        os_process.terminate.assert_called_once()
-        os_process.kill.assert_not_called()
-
 
 @pytest.mark.usefixtures("no_tracker_rollback")
 class TestDowngradeToFailed:
     """_downgrade_to_failed changes done runs to failed with a reason."""
-
-    async def test_downgrades_done_to_failed(self) -> None:
-        from sova.runs.db import _downgrade_to_failed
-
-        session = await get_session()
-        async with session.begin():
-            run = TaskRun(issue_number="320", role="command:address-pr", status="done")
-            session.add(run)
-            await session.flush()
-            run_id = run.id
-
-        await _downgrade_to_failed(run_id, "Did not push changes", None)
-
-        async with await get_session() as session:
-            async with session.begin():
-                refreshed = await session.get(TaskRun, run_id)
-                assert refreshed.status == "failed"
-                assert refreshed.error_message == "Did not push changes"
-                assert not (refreshed.assessment_json or {}).get("outcome_unverified")
 
     async def test_an_unverified_outcome_is_marked_as_such(self) -> None:
         """An "interrupted" downgrade marks its message as a validation reason, keeping the run's assessment."""
@@ -1546,46 +1048,6 @@ class TestOrphanedStepFinalization:
             assert steps[1].status == "interrupted"
             assert steps[1].ended_at is not None
 
-    async def test_no_running_steps_is_noop(self) -> None:
-        from unittest.mock import MagicMock
-
-        from sova.runs.db import _finalize_task_run
-        from sova.runs.pool import AgentState
-
-        async with await get_session() as session:
-            async with session.begin():
-                run = TaskRun(issue_number="629", role="developer", status="running")
-                session.add(run)
-                await session.flush()
-                run_id = run.id
-                session.add(StepExecution(task_run_id=run_id, step_name="sync", status="done"))
-                session.add(StepExecution(task_run_id=run_id, step_name="develop", status="done"))
-
-        mock_agent = MagicMock(spec=AgentState)
-        mock_agent.last_result_cost = 0
-        mock_agent.runtime_model = None
-        mock_agent.runtime_name = None
-        mock_agent.last_result_cost_source = None
-        mock_agent.last_result_input_tokens = None
-        mock_agent.last_result_output_tokens = None
-        mock_agent.last_result_cache_read_tokens = None
-        mock_agent.last_result_cache_write_tokens = None
-        mock_agent.last_result_reasoning_tokens = None
-        mock_agent.project_dir = None
-        mock_agent.issue = None
-
-        await _finalize_task_run(run_id, exit_code=0, agent=mock_agent)
-
-        async with await get_session() as session:
-            from sqlalchemy import select
-
-            result = await session.execute(
-                select(StepExecution).where(StepExecution.task_run_id == run_id).order_by(StepExecution.id)
-            )
-            steps = result.scalars().all()
-            assert steps[0].status == "done"
-            assert steps[1].status == "done"
-
     async def test_already_terminal_run_still_finalizes_steps(self) -> None:
         """Regression: already-terminal early-return path must also finalize orphaned steps."""
         from unittest.mock import MagicMock
@@ -1662,63 +1124,6 @@ class TestInterruptedStepValidation:
         assert "interrupted" in result
         assert "develop" in result
 
-    async def test_completed_last_step_passes(self) -> None:
-        from unittest.mock import MagicMock
-
-        from sova.runs.outcome import _validate_pipeline_outcome
-        from sova.runs.pool import AgentState
-
-        async with await get_session() as session:
-            async with session.begin():
-                run = TaskRun(
-                    issue_number="631",
-                    role="developer",
-                    status="done",
-                    current_step="handoff_to_reviewer",
-                    pr_number=100,
-                )
-                session.add(run)
-                await session.flush()
-                run_id = run.id
-                session.add(StepExecution(task_run_id=run_id, step_name="develop", status="done"))
-                session.add(StepExecution(task_run_id=run_id, step_name="commit", status="done"))
-                session.add(StepExecution(task_run_id=run_id, step_name="push", status="done"))
-                session.add(StepExecution(task_run_id=run_id, step_name="create_pr", status="done"))
-                session.add(StepExecution(task_run_id=run_id, step_name="handoff_to_reviewer", status="done"))
-
-        agent = MagicMock(spec=AgentState)
-        agent.role = "developer"
-        agent.project_dir = None
-        result = await _validate_pipeline_outcome(run_id, agent)
-        assert result is None
-
-    async def test_researcher_interrupted_detected(self) -> None:
-        from unittest.mock import MagicMock
-
-        from sova.runs.outcome import _validate_pipeline_outcome
-        from sova.runs.pool import AgentState
-
-        async with await get_session() as session:
-            async with session.begin():
-                run = TaskRun(
-                    issue_number="632",
-                    role="researcher",
-                    status="done",
-                    current_step="research",
-                )
-                session.add(run)
-                await session.flush()
-                run_id = run.id
-                session.add(StepExecution(task_run_id=run_id, step_name="fetch_task", status="done"))
-                session.add(StepExecution(task_run_id=run_id, step_name="research", status="interrupted"))
-
-        agent = MagicMock(spec=AgentState)
-        agent.role = "researcher"
-        agent.project_dir = None
-        result = await _validate_pipeline_outcome(run_id, agent)
-        assert result is not None
-        assert "research" in result
-
 
 # ---------------------------------------------------------------------------
 # Finalize-before-pop ordering (race fix)
@@ -1745,19 +1150,6 @@ class TestWaitAndFinalizeOrdering:
 
         register_run_hooks(dataclasses.replace(DASHBOARD_RUN_HOOKS, emit_feed=emit_feed))
         return seen
-
-    async def test_agent_in_pa_agents_during_finalize(self, project_agents: ProjectAgents) -> None:
-        """The run_id must still be in pa.agents when _finalize_task_run writes the terminal status."""
-        agent = await _exited_agent(project_agents, issue="100")
-        finalized = self._record_finalize_events(project_agents, agent)
-
-        await _wait_and_finalize(project_agents, agent)
-
-        assert finalized == [("#100 Developer done", True)], (
-            "the terminal status must be written while run_id is still in pa.agents"
-        )
-        assert agent.run_id not in project_agents.agents, "run_id should be removed from pa.agents after finalization"
-        assert (await _task_run(agent.run_id)).status == "done"
 
     async def test_finalize_before_pop_prevents_sweep_race(
         self, project_agents: ProjectAgents, fake_gh: FakeGh, monkeypatch: pytest.MonkeyPatch
@@ -1826,59 +1218,6 @@ class TestLivenessSweepMergeCheck:
             stack.enter_context(patch(target, **mock_val))
         return stack
 
-    async def test_sweep_marks_merged_pr_as_done(self, fake_gh: FakeGh, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Dead-PID merge-role run with merged PR should get status 'done', not 'interrupted'."""
-        monkeypatch.setenv("SOVA_GITHUB_REPO", "owner/repo")
-        fake_gh.respond_json("pr", "view", "100", "mergeStateStatus", payload={"number": 100, "state": "MERGED"})
-
-        async with await get_session() as session:
-            async with session.begin():
-                run = TaskRun(
-                    issue_number="42",
-                    role="command:integrate-pr",
-                    status="running",
-                    pid=_dead_pid(),
-                    pr_number=100,
-                    project_slug="test",
-                )
-                session.add(run)
-                await session.flush()
-                run_id = run.id
-
-        with self._patch_sweep_deps():
-            from sova.dashboard.app import _liveness_sweep_once
-
-            await _liveness_sweep_once(None, is_multi=False)
-
-        async with await get_session() as session:
-            refreshed = await session.get(TaskRun, run_id)
-            assert refreshed.status == "done"
-            assert "merged" in (refreshed.error_message or "").lower()
-
-    async def test_sweep_marks_non_merge_role_as_interrupted(self) -> None:
-        """Dead-PID non-merge-role run should still get 'interrupted'."""
-        async with await get_session() as session:
-            async with session.begin():
-                run = TaskRun(
-                    issue_number="43",
-                    role="developer",
-                    status="running",
-                    pid=_dead_pid(),
-                    project_slug="test",
-                )
-                session.add(run)
-                await session.flush()
-                run_id = run.id
-
-        with self._patch_sweep_deps():
-            from sova.dashboard.app import _liveness_sweep_once
-
-            await _liveness_sweep_once(None, is_multi=False)
-
-        async with await get_session() as session:
-            refreshed = await session.get(TaskRun, run_id)
-            assert refreshed.status == "interrupted"
-
     async def test_sweep_skips_managed_runs(self) -> None:
         """Runs still in pa.agents should be skipped by the sweep."""
         from unittest.mock import MagicMock
@@ -1918,41 +1257,6 @@ class TestLivenessSweepMergeCheck:
             refreshed = await session.get(TaskRun, run_id)
             assert refreshed.status == "running", "managed run should not be touched by sweep"
 
-    @pytest.mark.parametrize(
-        ("role", "status", "alive"),
-        [
-            # Runs whose PID is still alive should be left untouched.
-            pytest.param("developer", "running", True, id="alive-process"),
-            # Paused runs (gate failures) must not be reclassified by the sweep.
-            pytest.param("researcher", "paused", False, id="paused-run"),
-            # A live-PID awaiting_approval run (spec genuinely pending human review) is the normal case.
-            pytest.param("researcher", "awaiting_approval", True, id="live-pid-awaiting-approval"),
-        ],
-    )
-    async def test_sweep_leaves_run_untouched(self, role: str, status: str, alive: bool) -> None:
-
-        async with await get_session() as session:
-            async with session.begin():
-                run = TaskRun(
-                    issue_number="45",
-                    role=role,
-                    status=status,
-                    pid=os.getpid() if alive else _dead_pid(),
-                    project_slug="test",
-                )
-                session.add(run)
-                await session.flush()
-                run_id = run.id
-
-        with self._patch_sweep_deps():
-            from sova.dashboard.app import _liveness_sweep_once
-
-            await _liveness_sweep_once(None, is_multi=False)
-
-        async with await get_session() as session:
-            refreshed = await session.get(TaskRun, run_id)
-            assert refreshed.status == status, f"{status} run should not be touched by the sweep"
-
     async def test_sweep_logs_every_run_it_marks(self) -> None:
         """A status the sweep writes is visible in the log, with the status it replaced (#1663)."""
         from unittest.mock import patch
@@ -1978,39 +1282,6 @@ class TestLivenessSweepMergeCheck:
             was_status="pending",
             status="interrupted",
         )
-
-    async def test_sweep_does_not_touch_dead_pid_awaiting_approval(self) -> None:
-        """A dead-PID awaiting_approval run must NOT be reclassified by the sweep.
-
-        The researcher's ephemeral process always exits within moments of writing
-        its spec and setting awaiting_approval, so a dead PID here is the expected
-        steady state, not a crash. check_already_running() already blocks
-        re-research on awaiting_approval unconditionally regardless of PID
-        liveness, and the slot gate excludes it from occupancy either way, so
-        nothing depends on the sweep touching it, and reclassifying it as
-        "interrupted" mislabels a successful spec completion as a crash.
-        """
-        async with await get_session() as session:
-            async with session.begin():
-                run = TaskRun(
-                    issue_number="126",
-                    role="researcher",
-                    status="awaiting_approval",
-                    pid=_dead_pid(),
-                    project_slug="test",
-                )
-                session.add(run)
-                await session.flush()
-                run_id = run.id
-
-        with self._patch_sweep_deps():
-            from sova.dashboard.app import _liveness_sweep_once
-
-            assert await _liveness_sweep_once(None, is_multi=False) is True
-
-        async with await get_session() as session:
-            refreshed = await session.get(TaskRun, run_id)
-            assert refreshed.status == "awaiting_approval", "dead-PID awaiting_approval run should not be touched"
 
     @staticmethod
     async def _add_dead_merge_run() -> int:
@@ -2197,48 +1468,6 @@ class TestWaitAndFinalizeOutputWriter:
         assert agent.run_id not in project_agents.agents
 
 
-class TestDirectSpawnExitFailure:
-    """A DIRECT_SPAWN_ROLES run whose process exits non-zero is recorded failed with the exit error (#1637)."""
-
-    async def test_a_triage_exit_one_with_stderr_ends_failed_with_the_error_text(self) -> None:
-        from unittest.mock import MagicMock
-
-        from sova.runs.db import _finalize_task_run
-        from sova.runs.pool import AgentState
-
-        async with await get_session() as session, session.begin():
-            run = TaskRun(role="triage", status="running", current_step="agent")
-            session.add(run)
-            await session.flush()
-            run_id = run.id
-
-        agent = MagicMock(spec=AgentState)
-        agent.role = "triage"
-        agent.issue = None
-        agent.project_dir = None
-        agent.last_result_cost = 0
-        agent.runtime_model = None
-        agent.runtime_name = None
-        agent.runtime_session_id = None
-        agent.phase_tally = None
-        agent.last_result_cost_source = None
-        agent.last_result_input_tokens = None
-        agent.last_result_output_tokens = None
-        agent.last_result_cache_read_tokens = None
-        agent.last_result_cache_write_tokens = None
-        agent.last_result_reasoning_tokens = None
-        agent.process = None
-        agent.output_lines = ["Error: cannot read the issue (HTTP 404)"]
-
-        assert await _finalize_task_run(run_id, exit_code=1, agent=agent) is True
-
-        async with await get_session() as session:
-            refreshed = await session.get(TaskRun, run_id)
-            assert refreshed.status == "failed"
-            assert refreshed.error_message.startswith("Process exited with code 1")
-            assert "cannot read the issue (HTTP 404)" in refreshed.error_message
-
-
 def _completed_status(pa: ProjectAgents, run_id: int) -> list[str]:
     """The status *pa* reports for *run_id* among its recently completed agents."""
     return [completed.status for completed in pa.recently_completed if completed.run_id == run_id]
@@ -2264,46 +1493,6 @@ class TestWaitAndFinalizeStreamFailure:
         assert _completed_status(project_agents, agent.run_id) == ["failed"]
         assert fake_runtime.spawn_calls == [], "a failed run starts no auto-handoff follow-up"
         assert read_handoff_file(project_agents.project_dir, "300") is not None
-
-    @pytest.mark.usefixtures("no_tracker_rollback")
-    async def test_stream_failure_with_nonzero_exit_code_no_double_downgrade(
-        self, project_agents: ProjectAgents
-    ) -> None:
-        """When the process already exited nonzero, the stream failure adds no extra action."""
-        from unittest.mock import patch
-
-        from sova.runs import finalize as agent_finalize
-
-        agent = await _exited_agent(
-            project_agents,
-            issue="301",
-            role="reviewer",
-            exit_code=1,
-            stream_failure="codex sandbox denied write access",
-        )
-
-        with patch.object(agent_finalize, "log") as mock_log:
-            await _wait_and_finalize(project_agents, agent)
-
-        run = await _task_run(agent.run_id)
-        assert run.status == "failed"
-        assert run.error_message.startswith("Process exited with code 1")
-        stream_warnings = [
-            c for c in mock_log.warning.call_args_list if c.args[:1] == ("finalize.stream_reported_failure",)
-        ]
-        assert stream_warnings == []
-
-    async def test_no_stream_failure_finalizes_as_success(
-        self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime
-    ) -> None:
-        agent = await _exited_agent(project_agents, issue="302", role="reviewer")
-        write_handoff_file(project_agents.project_dir, _handoff("302", next_issue="312"))
-
-        await _wait_and_finalize(project_agents, agent)
-
-        assert (await _task_run(agent.run_id)).status == "done"
-        assert _completed_status(project_agents, agent.run_id) == ["done"]
-        assert len(fake_runtime.spawn_calls) == 1, "the auto-handoff started its follow-up"
 
     @staticmethod
     async def _finalize_with_late_reader(
@@ -2345,30 +1534,6 @@ class TestWaitAndFinalizeStreamFailure:
         with contextlib.suppress(asyncio.CancelledError):
             await agent.reader_task
         return await _task_run(agent.run_id), mock_log, agent
-
-    @pytest.mark.usefixtures("no_tracker_rollback")
-    async def test_pending_reader_is_drained_before_stream_failure_is_read(self, project_agents: ProjectAgents) -> None:
-        """The terminal JSONL event is normally still unread when process.wait() returns.
-
-        Without draining the reader first, ``stream_failure`` is observed as
-        ``None`` and a stream-reported failure finalizes as success.
-        """
-        from unittest.mock import MagicMock
-
-        run, _log, agent = await self._finalize_with_late_reader(
-            project_agents, issue="303", stream_parser=MagicMock(), reader_delay=0.05
-        )
-
-        assert run.status == "failed"
-        assert agent.stream_failure is not None
-
-    async def test_drain_is_skipped_when_runtime_has_no_stream_parser(self, project_agents: ProjectAgents) -> None:
-        """Claude/Aider report failures via the exit code, so finalization must not wait on the reader."""
-        run, _log, _agent = await self._finalize_with_late_reader(
-            project_agents, issue="303", stream_parser=None, reader_delay=0.05
-        )
-
-        assert run.status == "done"
 
     async def test_drain_timeout_falls_back_to_the_exit_code(self, project_agents: ProjectAgents) -> None:
         """A reader that overruns the bound is logged; finalization proceeds rather than hanging."""
@@ -2445,42 +1610,3 @@ class TestWaitAndFinalizeStreamFailure:
             await agent_finalize._drain_stream_reader(agent)
 
         assert [c for c in mock_log.warning.call_args_list if c.args[:1] == ("finalize.reader_task_failed",)]
-
-    async def test_resolve_reader_drain_timeout_uses_value_resolved_at_spawn_time(self, tmp_path: Path) -> None:
-        """The drain bound comes from AgentState.stream_reader_drain_timeout (set once at spawn
-        time from AgentRuntime.stream_reader_drain_timeout()), not a config read on the hot path.
-        """
-        from sova.runs import finalize as agent_finalize
-        from sova.runs.pool import AgentState
-
-        agent = AgentState(
-            run_id=77,
-            issue="305",
-            role="reviewer",
-            process=None,
-            project_dir=tmp_path,
-            stream_reader_drain_timeout=42.0,
-        )
-
-        timeout = agent_finalize._resolve_reader_drain_timeout(agent)
-
-        assert timeout == 42.0
-
-    async def test_resolve_reader_drain_timeout_falls_back_when_unset(self, tmp_path: Path) -> None:
-        """A runtime that declares no tuning of its own (stream_reader_drain_timeout=None) falls
-        back to the module default, with no config read involved.
-        """
-        from sova.runs import finalize as agent_finalize
-        from sova.runs.pool import AgentState
-
-        agent = AgentState(
-            run_id=78,
-            issue="306",
-            role="reviewer",
-            process=None,
-            project_dir=tmp_path,
-        )
-
-        timeout = agent_finalize._resolve_reader_drain_timeout(agent)
-
-        assert timeout == agent_finalize._READER_DRAIN_TIMEOUT

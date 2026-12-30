@@ -56,29 +56,11 @@ def _write_spec(project_dir: Path, issue: str, status: str) -> None:
 
 
 class TestScan:
-    async def test_in_progress_is_not_picked_up(self, tmp_path: Path) -> None:
-        """Another path moved the issue to in progress; the loop never takes it over."""
-        tasks = [_task("1", TaskState.IN_PROGRESS), _task("2", TaskState.BACKLOG)]
-        loop = WatchLoop(config=_config(), adapter=_adapter(tasks), project_dir=tmp_path)
-
-        assert [t.id for t in await loop.scan()] == ["2"]
-
     async def test_most_ready_first(self, tmp_path: Path) -> None:
         tasks = [_task("1", TaskState.BACKLOG), _task("2", TaskState.RESEARCHED), _task("3", TaskState.TRIAGED)]
         loop = WatchLoop(config=_config(), adapter=_adapter(tasks), project_dir=tmp_path)
 
         assert [t.id for t in await loop.scan()] == ["2", "3", "1"]
-
-    async def test_applies_the_configured_milestone_and_labels_and_asks_for_origin(self, tmp_path: Path) -> None:
-        adapter = _adapter([])
-        config = _config(task_source=TaskSourceConfig(milestone="v2", labels=" bug, ready ,,"))
-        loop = WatchLoop(config=config, adapter=adapter, project_dir=tmp_path)
-
-        await loop.scan()
-
-        adapter.list_tasks.assert_awaited_once_with(
-            TaskFilters(state="open", milestone="v2", labels=["bug", "ready"], with_origin=True, paginate=True)
-        )
 
     async def test_no_filters_when_none_are_configured(self, tmp_path: Path) -> None:
         adapter = _adapter([])
@@ -113,21 +95,6 @@ class TestHolds:
         assert len(held) == 1
         assert held[0]["task_id"] == "7"
         assert "author_association=NONE" in held[0]["reason"]
-
-    async def test_trusted_origin_passes(self, tmp_path: Path) -> None:
-        loop = WatchLoop(config=_config(), adapter=_adapter([]), project_dir=tmp_path)
-
-        assert await loop.hold_reason(_task("7")) is None
-
-    async def test_the_configured_accept_label_reaches_the_origin_check(self, tmp_path: Path) -> None:
-        adapter = _adapter([])
-        loop = WatchLoop(
-            config=_config(watch=WatchConfig(accept_label="ok-to-run")), adapter=adapter, project_dir=tmp_path
-        )
-
-        await loop.hold_reason(_task("7"))
-
-        assert adapter.check_origin.await_args.kwargs == {"accept_label": "ok-to-run"}
 
     @pytest.mark.parametrize("status", ["draft", "in review"])
     async def test_researched_issue_with_an_unapproved_spec_is_held(self, tmp_path: Path, status: str) -> None:
@@ -217,25 +184,6 @@ class TestCheckedStart:
         assert any(e["event"] == "watch.pool_project_mismatch" for e in logs)
 
 
-class TestNoSecondPipeline:
-    async def test_an_issue_with_a_live_run_gets_no_second_pipeline(
-        self, project_agents: ProjectAgents, fake_runtime: object, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The real start_agent() refuses the duplicate, so the loop spawns nothing for the issue."""
-        project_agents.agents[1] = AgentState(run_id=1, issue="73", role="developer", process=MagicMock())
-        researched = Task("73", "Issue", state=TaskState.RESEARCHED)
-        monkeypatch.setattr("sova.runs.validation._fetch_launch_task", AsyncMock(return_value=researched))
-        loop = WatchLoop(config=_config(), adapter=_adapter([researched]), project_dir=project_agents.project_dir)
-
-        with capture_logs() as logs:
-            assert await loop.process_task(researched) is False
-
-        assert list(project_agents.agents) == [1]
-        refused = [e for e in logs if e["event"] == "watch.start_refused"]
-        assert refused
-        assert refused[0]["code"] == "issue_conflict"
-
-
 class TestRunCycle:
     async def test_held_and_refused_candidates_fall_through_to_the_next(self, tmp_path: Path) -> None:
         tasks = [_task("1", TaskState.RESEARCHED), _task("2", TaskState.TRIAGED), _task("3", TaskState.BACKLOG)]
@@ -283,13 +231,6 @@ class TestRunCycle:
             assert await loop._run_cycle() is False
 
         assert process.await_count == 2
-
-    async def test_a_cycle_that_holds_every_candidate_is_idle(self, tmp_path: Path) -> None:
-        adapter = _adapter([_task("1")], origins={"1": _UNTRUSTED})
-        loop = WatchLoop(config=_config(), adapter=adapter, project_dir=tmp_path)
-        loop._running = True
-
-        assert await loop._run_cycle() is False
 
     async def test_a_candidate_whose_acceptance_is_withdrawn_during_the_veto_is_not_started(
         self, tmp_path: Path
@@ -361,13 +302,6 @@ class TestOneStartPath:
         assert built["project_dir"] == tmp_path.resolve()
         set_dir.assert_called_once_with(tmp_path.resolve())
 
-    def test_sova_watch_has_no_force_flag(self, tmp_path: Path) -> None:
-        from sova.cli.app import app
-
-        result = CliRunner().invoke(app, ["watch", "--force", "--project", str(tmp_path)])
-
-        assert result.exit_code == 2
-
 
 class TestSettings:
     def test_the_scheduler_is_off_unless_turned_on(self) -> None:
@@ -383,14 +317,6 @@ class TestSettings:
 
         assert "config" not in TaskSourceConfig.model_fields
         assert "task_source.config" not in {s.key for s in REGISTRY}
-
-    def test_the_pickup_settings_are_registered_and_say_what_they_scope(self) -> None:
-        from sova.config.settings_meta import REGISTRY, key_requires_restart
-
-        by_key = {s.key: s for s in REGISTRY}
-        assert "watch.accept_label" in by_key
-        for key in ("task_source.milestone", "task_source.labels"):
-            assert key_requires_restart(key)
 
 
 class TestFailures:

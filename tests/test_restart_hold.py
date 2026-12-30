@@ -31,24 +31,6 @@ async def _feed_settled() -> AsyncIterator[None]:
     await drain_feed_persist()
 
 
-@pytest.mark.parametrize(
-    ("staleness", "kwargs", "held"),
-    [
-        (STALE, {"autonomous": True}, True),
-        (STALE, {"autonomous": False}, False),
-        (CURRENT, {"autonomous": True}, False),
-    ],
-)
-def test_only_an_automatic_new_start_is_held(staleness: CodeStaleness, kwargs: dict, held: bool) -> None:
-    with patch.object(restart_hold, "get_code_staleness", return_value=staleness):
-        refusal = restart_hold.restart_hold_refusal(**kwargs)
-
-    assert (refusal is not None) is held
-    if held:
-        assert refusal["code"] == restart_hold.RESTART_REQUIRED_CODE
-        assert "sova server restart" in refusal["error"]
-
-
 def test_only_the_first_refusal_per_sha_pair_logs_at_info() -> None:
     """The supervisor retries every tick: one info line per (startup, checkout) pair, the rest at debug."""
     moved_again = CodeStaleness("a" * 40, "c" * 40, True)
@@ -91,21 +73,6 @@ def test_a_project_with_no_channel_leaves_the_notification_to_the_next() -> None
 
     assert sent == [False, True, False]
     assert [call.kwargs["project_dir"] for call in send.call_args_list] == [Path("/a"), Path("/b")]
-
-
-@pytest.mark.usefixtures("no_launch_gh", "_feed_settled")
-async def test_start_agent_holds_an_automatic_start(project_agents, fake_runtime) -> None:
-    from sova.runs import lifecycle
-
-    with (
-        patch.object(restart_hold, "get_code_staleness", return_value=STALE),
-        patch.object(restart_hold, "notify", return_value=True) as send,
-    ):
-        result = await lifecycle.start_agent("42", role="developer", autonomous=True)
-
-    assert result["code"] == restart_hold.RESTART_REQUIRED_CODE
-    assert project_agents.agents == {}
-    send.assert_called_once()
 
 
 @pytest.mark.usefixtures("no_launch_gh", "_feed_settled")

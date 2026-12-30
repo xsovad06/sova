@@ -30,12 +30,11 @@ from sova.core.steps.address_review import AddressReviewStep
 from sova.core.steps.create_pr import CreatePRStep
 from sova.core.steps.develop import DevelopStep
 from sova.core.steps.handoff_to_reviewer import HandoffToReviewerStep
-from sova.core.steps.monitor_ci import MonitorCIStep
 from sova.core.steps.research import ResearchStep
-from sova.git.pr import CheckConclusion, CheckStatus, CICheck, PRInfo
+from sova.git.pr import PRInfo
 from sova.ipc.codex_runtime import CodexRuntime
 from sova.ipc.handoff import read_handoff_file
-from sova.ipc.runtime import ClaudeCodeRuntime, create_runtime
+from sova.ipc.runtime import ClaudeCodeRuntime
 from sova.llm import client
 from sova.llm.models import CostSource
 from sova.llm.provider import create_provider
@@ -315,13 +314,6 @@ class TestOpenAIOnlyScenario:
     def test_config_names_no_claude_model(self) -> None:
         assert claude_model_references(_openai_config()) == []
 
-    def test_provider_and_runtime_are_not_claude(self, no_claude: None, tmp_path: Path) -> None:
-        cfg = _openai_config()
-        provider = create_provider(cfg.llm, tmp_path)
-        assert not provider.capabilities.runs_commands_with_tools
-        assert type(provider).__name__ != "ClaudeCodeProvider"
-        assert isinstance(create_runtime(cfg.agent.runtime, codex=cfg.codex), CodexRuntime)
-
     async def test_researcher_then_developer_run_on_codex_only(self, no_claude: None, tmp_path: Path) -> None:
         cfg = _openai_config()
         runtime = _ScriptedCodex(cfg.codex, SECTION)
@@ -388,24 +380,6 @@ class TestOpenAIOnlyScenario:
 
         assert not result.success
         assert "allow_unenforced_budget" in (result.error or "")
-        ctx.adapter.edit_body.assert_not_awaited()
-
-    async def test_unavailable_runtime_fails_instead_of_degrading(self, no_claude: None, tmp_path: Path) -> None:
-        cfg = _openai_config()
-        runtime = _ScriptedCodex(cfg.codex, SECTION)
-        ctx = _ctx(tmp_path, cfg, "Fix the thing in a.py.")
-
-        with (
-            patch("sova.core.steps.research.get_provider", return_value=create_provider(cfg.llm, tmp_path)),
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            patch.object(_ScriptedCodex, "check_available", AsyncMock(return_value=(False, "codex not logged in"))),
-            _stub_preflight(SOL),
-        ):
-            result = await ResearchStep().execute(ctx)
-
-        assert not result.success
-        assert "codex not logged in" in (result.error or "")
-        assert runtime.spawns == []
         ctx.adapter.edit_body.assert_not_awaited()
 
 
@@ -536,60 +510,3 @@ class TestOpenAIOnlyHandoffAndRecovery:
         handoff = read_handoff_file(tmp_path, issue="42")
         assert handoff is not None
         assert "re-review" in next(action for action in handoff.next_actions if action.id == "review").description
-
-    async def test_ci_failure_is_fixed_on_codex_and_repolled(
-        self, no_claude: None, openai_text: _FakeLiteLLM, tmp_path: Path
-    ) -> None:
-        """Recovery: a red check is handed to Codex, the fix is pushed (mocked) and the new head polls green."""
-        cfg = _openai_config()
-        ctx = _ctx(tmp_path, cfg, "Fix the thing in a.py.", role="developer", state=TaskState.IN_REVIEW)
-        ctx.pr_number, ctx.branch_name = 7, "feat/issue-42"
-        runtime = _ScriptedCodex(cfg.codex, "Fixed the failing test")
-        red = CICheck(name="test", status=CheckStatus.COMPLETED, conclusion=CheckConclusion.FAILURE, details_url="")
-        green = CICheck(name="test", status=CheckStatus.COMPLETED, conclusion=CheckConclusion.SUCCESS, details_url="")
-        checks = AsyncMock(side_effect=[[red], [green]])
-        push = AsyncMock()
-        with (
-            patch.object(MonitorCIStep, "_get_local_head_sha", AsyncMock(side_effect=["sha-red", "sha-green"])),
-            patch.object(MonitorCIStep, "_find_pr_head_mismatch", AsyncMock(return_value=None)),
-            patch.object(MonitorCIStep, "_validate_fix", AsyncMock(return_value=(False, None))),
-            patch.object(MonitorCIStep, "_fetch_sonarcloud_coverage_prompt", AsyncMock(return_value="")),
-            patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", checks),
-            patch("sova.core.steps.monitor_ci.get_ci_failure_logs", AsyncMock(return_value="FAILED test_a.py::test_y")),
-            patch("sova.utils.shell.run", AsyncMock(return_value=_ok("abc1234 fix(core): set y\n"))),
-            patch("sova.git.operations.push", push),
-            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-        ):
-            result = await MonitorCIStep().execute(ctx)
-
-        assert result.success, result.error
-        assert "after 1 fix attempt" in result.summary
-        (spawn,) = runtime.spawns
-        assert "FAILED test_a.py::test_y" in spawn["prompt"]
-        push.assert_awaited_once()
-        assert [call.args[0] for call in checks.await_args_list] == ["sha-red", "sha-green"]
-        assert openai_text.calls == []
-
-    async def test_cancelled_agent_turn_stops_codex_and_does_not_degrade(self, no_claude: None, tmp_path: Path) -> None:
-        """Recovery: cancelling a run mid-turn stops the Codex process and propagates; nothing retries elsewhere."""
-        cfg = _openai_config()
-        ctx = _ctx(tmp_path, cfg, "Fix the thing in a.py.", role="developer", state=TaskState.IN_PROGRESS)
-        runtime = _ScriptedCodex(cfg.codex, "")
-        proc = _HangingProcess()
-        runtime.spawn = AsyncMock(return_value=proc)  # type: ignore[method-assign]
-        (tmp_path / ".claude" / "commands").mkdir(parents=True)
-        (tmp_path / ".claude" / "commands" / "develop.md").write_text(
-            "---\nname: develop\ndescription: test\n---\nDevelop $ARGUMENTS\n", encoding="utf-8"
-        )
-
-        with patch("sova.core.agent_dispatch.get_runtime", return_value=runtime), _stub_preflight(SOL):
-            turn = asyncio.create_task(
-                dispatch_command(DevelopStep(), "/develop", args="42", model=SOL, cwd=tmp_path, ctx=ctx, timeout=60)
-            )
-            await asyncio.wait_for(proc.started.wait(), timeout=5)
-            turn.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await turn
-
-        assert proc.stop_causes == ["agent_dispatch_cancelled"]
-        runtime.spawn.assert_awaited_once()

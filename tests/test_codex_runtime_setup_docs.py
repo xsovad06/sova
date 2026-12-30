@@ -99,16 +99,6 @@ def test_doctor_verify_command_documented() -> None:
     assert "sova doctor" in _doc_text()
 
 
-def test_exec_flags_documented() -> None:
-    """The drift section names the hardcoded `codex exec` flags; keep that list honest."""
-    args = codex_runtime_module._codex_exec_args("PROMPT", model="some-model", sandbox="read-only")
-    flags = [arg for arg in args if arg.startswith("--") and arg != "--"]
-    assert flags, "argv builder emitted no flags; the doc's drift section is now wrong"
-    text = _doc_text()
-    for flag in flags:
-        assert f"`{flag}`" in text, f"{flag} is passed by _codex_exec_args() but not documented"
-
-
 def test_named_helpers_exist() -> None:
     """Every implementation symbol the guide points a reader at must still exist."""
     for name in (

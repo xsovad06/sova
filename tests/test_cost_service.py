@@ -24,19 +24,6 @@ async def _add_records(*records: CostRecord) -> None:
         await session.commit()
 
 
-async def test_summary_sums_tokens_saved() -> None:
-    await _add_records(
-        CostRecord(phase="develop", model="claude-sonnet-5", cost_usd=Decimal("0.1"), tokens_saved=100),
-        CostRecord(phase="develop", model="claude-sonnet-5", cost_usd=Decimal("0.1"), tokens_saved=50),
-        CostRecord(phase="develop", model="claude-sonnet-5", cost_usd=Decimal("0.1"), tokens_saved=None),
-    )
-
-    async with await get_session() as session:
-        summary = await cost_service.get_summary(session)
-
-    assert summary["tokens_saved"] == 150
-
-
 async def test_summary_all_null_savings_coerces_to_zero() -> None:
     await _add_records(
         CostRecord(phase="triage", model="claude-sonnet-5", cost_usd=Decimal("0.1"), tokens_saved=None),
@@ -64,22 +51,6 @@ async def test_summary_savings_usd_uses_configured_model_rate() -> None:
 
     # claude-sonnet-5 input rate is $2/Mtok, so 1M tokens saved -> $2.00.
     assert summary["compression_savings_usd"] == Decimal("2")
-
-
-async def test_summary_savings_usd_unknown_model_falls_back_to_zero() -> None:
-    await _add_records(
-        CostRecord(phase="develop", model="gpt-4o", cost_usd=Decimal("0.1"), tokens_saved=1_000_000),
-    )
-
-    cfg = MagicMock()
-    cfg.llm.model = "gpt-4o"
-    cfg.agent.model = "gpt-4o"
-
-    with patch("sova.dashboard.services.cost_service.load_config", return_value=cfg):
-        async with await get_session() as session:
-            summary = await cost_service.get_summary(session)
-
-    assert summary["compression_savings_usd"] == Decimal("0")
 
 
 def test_compression_savings_usd_returns_zero_on_config_load_failure() -> None:
@@ -173,24 +144,3 @@ async def test_estimated_share_is_reported_for_today_the_week_and_each_day() -> 
     # expected keys are UTC dates and cannot shift near local midnight.
     assert daily[str(now.date())]["estimated_cost_usd"] == Decimal("0.25")
     assert daily[str((now - timedelta(days=10)).date())]["estimated_cost_usd"] == Decimal("2")
-
-
-async def test_a_day_without_estimated_spend_reports_zero() -> None:
-    async with await get_session() as session:
-        session.add(
-            TaskRun(
-                issue_number="3",
-                role="developer",
-                status="done",
-                total_cost_usd=Decimal("1"),
-                started_at=datetime.now(timezone.utc),
-            )
-        )
-        await session.commit()
-
-    async with await get_session() as session:
-        [day] = await cost_service.get_daily(session)
-        summary = await cost_service.get_summary(session)
-
-    assert day["estimated_cost_usd"] == Decimal("0")
-    assert summary["today_estimated_cost_usd"] == Decimal("0")

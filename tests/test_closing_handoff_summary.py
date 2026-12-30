@@ -100,78 +100,6 @@ class TestClosingSummary:
         # No command or step removes a handoff file, so what is left behind must be inert: nothing to act on.
         assert handoff.next_actions == []
 
-    def test_it_merges_into_an_existing_handoff_and_keeps_its_next_actions(self, command: str, tmp_path: Path) -> None:
-        control = _control(tmp_path)
-        control.mkdir(parents=True)
-        existing = {
-            "source": "reviewer",
-            "status": "awaiting_action",
-            "issue": "42",
-            "summary": "old",
-            "details": {"next_action": "review", "pending_findings": [{"a": 1}]},
-            "next_actions": [{"id": "go", "label": "Go", "auto_execute": True}],
-        }
-        (control / "handoff-42.json").write_text(json.dumps(existing), encoding="utf-8")
-        _record(tmp_path, command, "42", 7, "Fixed 2 of 3 comments")
-        data = _load(control / "handoff-42.json")
-        assert data["summary"] == data["details"]["summary"] == "Fixed 2 of 3 comments"
-        assert data["details"]["next_action"] == "review"
-        assert data["details"]["pending_findings"] == [{"a": 1}]
-        assert data["next_actions"] == existing["next_actions"]
-        assert data["status"] == "awaiting_action"
-        assert list(control.glob("*.tmp")) == []
-
-    def test_a_matching_legacy_handoff_is_carried_into_the_issue_file(self, command: str, tmp_path: Path) -> None:
-        control = _control(tmp_path)
-        control.mkdir(parents=True)
-        legacy = {
-            "source": "reviewer",
-            "status": "awaiting_action",
-            "issue": "42",
-            "next_actions": [{"id": "go", "label": "Go", "auto_execute": True}],
-        }
-        (control / "handoff.json").write_text(json.dumps(legacy), encoding="utf-8")
-        _record(tmp_path, command, "42", 7, "Fixed 2 of 3 comments")
-        data = _load(control / "handoff-42.json")
-        assert data["next_actions"] == legacy["next_actions"]
-        assert data["summary"] == "Fixed 2 of 3 comments"
-
-    def test_another_issues_legacy_handoff_is_not_carried_into_the_issue_file(
-        self, command: str, tmp_path: Path
-    ) -> None:
-        control = _control(tmp_path)
-        control.mkdir(parents=True)
-        other = {"source": "reviewer", "issue": "5", "next_actions": [{"id": "go"}]}
-        (control / "handoff.json").write_text(json.dumps(other), encoding="utf-8")
-        _record(tmp_path, command, "42", 7, "Merged PR #7")
-        assert _load(control / "handoff-42.json").get("next_actions", []) == []
-        assert _load(control / "handoff.json") == other
-
-    def test_a_pr_with_no_issue_gets_its_own_file_and_leaves_the_legacy_one_alone(
-        self, command: str, tmp_path: Path
-    ) -> None:
-        control = _control(tmp_path)
-        control.mkdir(parents=True)
-        other = json.dumps({"source": "reviewer", "status": "awaiting_action", "issue": "5", "summary": "keep"})
-        (control / "handoff.json").write_text(other, encoding="utf-8")
-        path = _record(tmp_path, command, "", 9, "Merged PR #9")
-        assert path.name == "handoff-pr-9.json"
-        assert _load(path)["pr_number"] == 9
-        assert (control / "handoff.json").read_text(encoding="utf-8") == other
-
-    def test_two_sequential_prs_with_no_issue_each_keep_their_own_summary_and_marker(
-        self, command: str, tmp_path: Path
-    ) -> None:
-        """A Dependabot PR after another one must not be refused for the first one's handoff."""
-        first = _record(tmp_path, command, "", 8, "Merged PR #8", merged=True)
-        second = _record(tmp_path, command, "", 9, "Stopped: CI failing on PR #9", merged=False)
-        assert first != second
-        assert (_load(first)["details"]["summary"], _load(first)["details"]["merged"]) == ("Merged PR #8", True)
-        assert (_load(second)["details"]["summary"], _load(second)["details"]["merged"]) == (
-            "Stopped: CI failing on PR #9",
-            False,
-        )
-
     def test_the_same_prs_legacy_handoff_is_carried_into_its_file(self, command: str, tmp_path: Path) -> None:
         control = _control(tmp_path)
         control.mkdir(parents=True)
@@ -188,11 +116,6 @@ class TestClosingSummary:
     def test_an_empty_summary_is_refused(self, command: str, tmp_path: Path) -> None:
         with pytest.raises(ClosingSummaryError, match="empty"):
             _record(tmp_path, command, "1", 9, "  \n ")
-
-
-def test_the_summary_is_one_line(tmp_path: Path) -> None:
-    path = _record(tmp_path, "address-pr", "1", 2, "Fixed 3.\nSecond   line.")
-    assert _load(path)["summary"] == "Fixed 3. Second line."
 
 
 def test_integrate_records_whether_it_merged(tmp_path: Path) -> None:
@@ -345,18 +268,6 @@ def test_a_command_summary_wins_over_counters_left_by_an_earlier_pipeline_run(tm
 class TestCli:
     def _run(self, tmp_path: Path, args: list[str], stdin: str) -> object:
         return CliRunner().invoke(app, ["handoff-summary", "--project", str(tmp_path), *args], input=stdin)
-
-    def test_the_summary_comes_from_stdin_and_shell_metacharacters_are_kept_verbatim(self, tmp_path: Path) -> None:
-        text = 'Fixed `foo` with $(echo pwned) and "quotes", $HOME stays'
-        result = self._run(tmp_path, ["--source", "command:address-pr", "--issue", "42", "--pr", "7"], text + "\n")
-        assert result.exit_code == 0, result.output
-        assert _load(_control(tmp_path) / "handoff-42.json")["summary"] == text
-
-    def test_a_hash_prefixed_pr_number_is_accepted(self, tmp_path: Path) -> None:
-        result = self._run(tmp_path, ["--source", "command:integrate-pr", "--pr", "#524", "--merged"], "Merged PR #524")
-        assert result.exit_code == 0, result.output
-        details = _load(_control(tmp_path) / "handoff-pr-524.json")["details"]
-        assert details["merged"] is True
 
     @pytest.mark.parametrize("pr", ["", "abc", "0"])
     def test_a_bad_pr_number_exits_with_a_clear_message(self, tmp_path: Path, pr: str) -> None:

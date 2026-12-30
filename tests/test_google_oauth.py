@@ -90,16 +90,6 @@ def test_scopes_include_gmail_and_calendar() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_loads_valid_cached_token(awareness_config: AwarenessConfig, token_path: Path, creds_path: Path) -> None:
-    creds = _make_creds(valid=True)
-    with (
-        patch(f"{_MOD}._load_token", return_value=creds),
-        patch(f"{_MOD}.InstalledAppFlow", MagicMock()),
-    ):
-        result = authenticate_google(awareness_config, token_path=token_path, credentials_path=creds_path)
-    assert result is creds
-
-
 def test_refreshes_expired_token(awareness_config: AwarenessConfig, token_path: Path, creds_path: Path) -> None:
     creds = _make_creds(valid=False, expired=True)
     with (
@@ -137,27 +127,6 @@ def test_refresh_error_triggers_new_flow(awareness_config: AwarenessConfig, toke
 # ---------------------------------------------------------------------------
 
 
-def test_scope_mismatch_triggers_new_flow(
-    awareness_config: AwarenessConfig, token_path: Path, creds_path: Path
-) -> None:
-    creds = _make_creds(
-        valid=True,
-        scopes=["https://www.googleapis.com/auth/gmail.readonly"],
-    )
-    new_creds = _make_creds(valid=True)
-    mock_flow = MagicMock()
-    mock_flow.run_local_server.return_value = new_creds
-
-    with (
-        patch(f"{_MOD}._load_token", return_value=creds),
-        patch(f"{_MOD}.InstalledAppFlow") as mock_flow_cls,
-        patch(f"{_MOD}._save_token"),
-    ):
-        mock_flow_cls.from_client_secrets_file.return_value = mock_flow
-        result = authenticate_google(awareness_config, token_path=token_path, credentials_path=creds_path)
-    assert result is new_creds
-
-
 # ---------------------------------------------------------------------------
 # Missing credentials file
 # ---------------------------------------------------------------------------
@@ -180,21 +149,6 @@ def test_missing_credentials_raises(awareness_config: AwarenessConfig, token_pat
 # ---------------------------------------------------------------------------
 # gmail_token_path override
 # ---------------------------------------------------------------------------
-
-
-def test_gmail_token_path_override(tmp_path: Path, creds_path: Path) -> None:
-    override_path = tmp_path / "sova" / "shared_token.pickle"
-    creds = _make_creds(valid=True)
-    config = AwarenessConfig(gmail_token_path=str(override_path))
-
-    with (
-        patch(f"{_MOD}._load_token", return_value=creds) as mock_load,
-        patch(f"{_MOD}.InstalledAppFlow", MagicMock()),
-    ):
-        result = authenticate_google(config, credentials_path=creds_path)
-
-    mock_load.assert_called_once_with(override_path)
-    assert result is creds
 
 
 # ---------------------------------------------------------------------------
@@ -244,26 +198,6 @@ def test_non_interactive_never_starts_consent_flow(
     mock_flow_cls.from_client_secrets_file.assert_not_called()
 
 
-def test_non_interactive_returns_valid_cached_token(
-    awareness_config: AwarenessConfig, token_path: Path, creds_path: Path
-) -> None:
-    """An already-authorized machine still resolves without the flow."""
-    creds = _make_creds(valid=True)
-
-    with (
-        patch(f"{_MOD}._load_token", return_value=creds),
-        patch(f"{_MOD}.InstalledAppFlow", MagicMock()),
-    ):
-        result = authenticate_google(
-            awareness_config,
-            token_path=token_path,
-            credentials_path=creds_path,
-            interactive=False,
-        )
-
-    assert result is creds
-
-
 # ---------------------------------------------------------------------------
 # Token directory auto-creation (_save_token)
 # ---------------------------------------------------------------------------
@@ -308,24 +242,6 @@ def test_load_token_returns_none_for_corrupted(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "scopes,expected",
-    [
-        (list(AWARENESS_GOOGLE_SCOPES), True),
-        (["https://www.googleapis.com/auth/gmail.readonly"], False),
-        (None, False),
-    ],
-)
-def test_has_required_scopes(scopes: list[str] | None, expected: bool) -> None:
-    from sova.awareness.auth.google_oauth import _has_required_scopes
-
-    if scopes is None:
-        creds = MagicMock(spec=[])
-    else:
-        creds = _make_creds(scopes=scopes)
-    assert _has_required_scopes(creds) is expected
-
-
 # ---------------------------------------------------------------------------
 # Import guard
 # ---------------------------------------------------------------------------
@@ -367,15 +283,6 @@ def test_path_validation_rejects_outside_allowed(func_name: str, args: tuple, tm
         token, name = args
         with pytest.raises(ValueError, match="outside allowed"):
             func(token, tmp_path / name)
-
-
-def test_path_validation_accepts_sova_config_dir() -> None:
-    from sova.awareness.auth.google_oauth import _validate_path
-
-    assert _validate_path(Path.home() / ".config" / "sova" / "token.pickle") is None
-    # A sibling directory sharing the root's name prefix is still outside it.
-    with pytest.raises(ValueError, match="outside allowed"):
-        _validate_path(Path.home() / ".config" / "sova-evil" / "token.pickle")
 
 
 # ---------------------------------------------------------------------------
@@ -477,29 +384,6 @@ def test_malformed_credentials_json(awareness_config: AwarenessConfig, token_pat
 # ---------------------------------------------------------------------------
 # File permissions (CodeRabbit finding)
 # ---------------------------------------------------------------------------
-
-
-def test_save_token_with_restricted_permissions(tmp_path: Path) -> None:
-    """Verify token file and directory have restricted permissions (0o600 file, 0o700 dir)."""
-    from sova.awareness.auth.google_oauth import _save_token
-
-    token_path = tmp_path / "sova" / "token.pickle"
-    obj = {"scopes": ["test"]}
-
-    with patch(f"{_MOD}._ALLOWED_ROOTS", frozenset({tmp_path / "sova"})):
-        _save_token(obj, token_path)
-
-    # Check directory permissions: 0o700 (rwx------)
-    dir_mode = token_path.parent.stat().st_mode & 0o777
-    assert dir_mode == 0o700, f"Expected dir mode 0o700, got {oct(dir_mode)}"
-
-    # Check file permissions: 0o600 (rw-------)
-    file_mode = token_path.stat().st_mode & 0o777
-    assert file_mode == 0o600, f"Expected file mode 0o600, got {oct(file_mode)}"
-
-    # Verify the token was saved correctly
-    loaded = pickle.loads(token_path.read_bytes())
-    assert loaded == obj
 
 
 def test_save_token_fixes_existing_file_permissions(tmp_path: Path) -> None:

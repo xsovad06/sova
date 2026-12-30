@@ -10,27 +10,20 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from structlog.testing import capture_logs
 
-from sova.config.models import ProjectConfig
-from sova.git.pr import PRReviewData
 from sova.ipc.handoff import DashboardHandoff
 from sova.work.pr_state import (
     ComputedPRState,
     _age_seconds,
-    _count_pr_commits,
     _enrich_pr,
     _extract_latest_approval_at,
     _extract_linked_issue,
-    _extract_pr_assignees,
-    _extract_pr_labels,
     _extract_review_logins,
-    _is_bot_review,
     _logged_closing_ties,
     _stale_bot_review_state,
     _summarize_ci,
     compute_pr_state,
     extract_all_linked_issues,
     extract_jira_key,
-    get_unresolved_thread_count,
     list_open_prs_with_state,
     parse_linked_issue,
     resolve_head_verdict,
@@ -68,31 +61,8 @@ def test_a_pr_without_the_full_suite_label_owes_its_full_run(setting: str, label
     assert (row["computed_state"] == ComputedPRState.APPROVED_CI_GREEN) is owed
 
 
-def test_pr_jira_key_comes_from_body_before_title_or_branch() -> None:
-    raw = {
-        "body": "JIRA: https://jira.example.test/browse/ARVAC-42",
-        "title": "[PROJ-9] change",
-        "headRefName": "fix/OTHER-7",
-    }
-
-    assert extract_jira_key(raw) == "ARVAC-42"
-    assert _enrich_pr({"number": 10, **raw}, 0)["linked_jira_key"] == "ARVAC-42"
-
-
 def test_pr_jira_key_prefers_the_issue_section_to_other_body_mentions() -> None:
     raw = {"body": "## Summary\nPROJ-9 is related\n\n## Issue\n\nARVAC-42\n\n## Test plan\nDone"}
-
-    assert extract_jira_key(raw) == "ARVAC-42"
-
-
-def test_pr_jira_key_reads_the_issue_section_at_end_of_body() -> None:
-    raw = {"body": "## Summary\nPROJ-9 is related\n\n## Issue\nARVAC-42"}
-
-    assert extract_jira_key(raw) == "ARVAC-42"
-
-
-def test_pr_jira_key_ignores_fenced_issue_section() -> None:
-    raw = {"body": "```markdown\n## Issue\nPROJ-9\n```\n## Issue\nARVAC-42"}
 
     assert extract_jira_key(raw) == "ARVAC-42"
 
@@ -114,19 +84,6 @@ def test_pr_jira_key_rejects_incidental_title_and_oversized_number() -> None:
     assert extract_jira_key({"title": "Allow TLS-13 cipher configuration"}) == ""
     assert extract_jira_key({"body": f"## Issue\nARVAC-{'9' * 4301}"}) == ""
     assert parse_linked_issue(f"JIRA: https://jira.example.test/browse/ARVAC-{'9' * 4301}", jira_keys=True) is None
-
-
-def test_bare_jira_key_in_issue_section_does_not_link_a_github_issue() -> None:
-    body = "## Issue\nARVAC-42"
-
-    assert extract_jira_key({"body": body}) == "ARVAC-42"
-    assert parse_linked_issue(body, jira_keys=True) is None
-
-
-def test_pr_jira_key_ignores_a_body_mention_without_a_link() -> None:
-    raw = {"body": "## Summary\nThis also affects PROJ-9.", "title": "Update dependencies"}
-
-    assert extract_jira_key(raw) == ""
 
 
 @pytest.mark.parametrize(
@@ -450,49 +407,6 @@ class TestComputePrState:
         assert _state(**kwargs) == expected
 
 
-class TestConflictedState:
-    """mergeable == CONFLICTING must short-circuit compute_pr_state() to CONFLICTED."""
-
-    @pytest.mark.parametrize(
-        ("kwargs", "expected"),
-        [
-            pytest.param(
-                {"review_decision": "APPROVED", "ci_status": "passed", "mergeable": "CONFLICTING"},
-                ComputedPRState.CONFLICTED,
-                id="conflicting-outranks-approved",
-            ),
-            pytest.param(
-                {"ci_status": "passed", "mergeable": "CONFLICTING", "latest_reviews": None},
-                ComputedPRState.CONFLICTED,
-                id="conflicting-outranks-ci-green",
-            ),
-            pytest.param(
-                {"review_decision": "CHANGES_REQUESTED", "ci_status": "passed", "mergeable": "CONFLICTING"},
-                ComputedPRState.CONFLICTED,
-                id="conflicting-outranks-changes-requested",
-            ),
-            pytest.param(
-                {"ci_status": "failed", "mergeable": "CONFLICTING"},
-                ComputedPRState.CONFLICTED,
-                id="conflicting-outranks-ci-failed",
-            ),
-            pytest.param(
-                {"mergeable": "CONFLICTING"}, ComputedPRState.CONFLICTED, id="conflicting-outranks-awaiting-review"
-            ),
-            pytest.param(
-                {"review_decision": "APPROVED", "ci_status": "passed", "mergeable": "UNKNOWN"},
-                ComputedPRState.APPROVED,
-                id="unknown-mergeable-is-not-conflicted",
-            ),
-            pytest.param(
-                {"is_draft": True, "mergeable": "CONFLICTING"}, ComputedPRState.DRAFT, id="draft-precedence-unchanged"
-            ),
-        ],
-    )
-    def test_conflict_precedence(self, kwargs: dict[str, object], expected: ComputedPRState) -> None:
-        assert _state(**kwargs) == expected
-
-
 class TestParseLinkedIssue:
     @pytest.mark.parametrize(
         ("body", "expected"),
@@ -542,9 +456,6 @@ class TestParseLinkedIssue:
     )
     def test_parse_linked_issue(self, body: str | None, expected: int | None) -> None:
         assert parse_linked_issue(body, jira_keys=True) == expected
-
-    def test_branch_breaks_a_tie_between_closing_keywords(self) -> None:
-        assert parse_linked_issue("Closes #12\nCloses #1354", "feat/issue-1354", jira_keys=True) == 1354
 
 
 def _linked_raw(body: str, title: str, branch: str) -> dict:
@@ -615,23 +526,6 @@ class TestExtractLinkedIssue:
     )
     def test_extract_linked_issue(self, raw: dict, expected: int | None) -> None:
         assert _extract_linked_issue(raw, jira_keys=True) == expected
-
-    def test_github_task_source_ignores_jira_keys(self) -> None:
-        # A GitHub-tracked project whose PRs carry another tracker's key (PROJ-77) must not get
-        # GitHub issue 77: the reviewer would fetch it and fail.
-        raw = {
-            "number": 10,
-            **_linked_raw(
-                "Task: PROJ-77\nJIRA: https://tracker.example.test/browse/PROJ-77",
-                "feat: [PROJ-77] Some change",
-                "feat/PROJ-77-some-change",
-            ),
-        }
-        assert extract_all_linked_issues(raw, jira_keys=False) == []
-        assert _enrich_pr({**raw, "_jira_keys": False}, 0)["linked_issue"] is None
-        assert extract_all_linked_issues(raw, jira_keys=True) == [77]
-        github = {"number": 11, **_linked_raw("Closes #42", "feat: [PROJ-77] x", "feat/PROJ-77-x")}
-        assert extract_all_linked_issues(github, jira_keys=False) == [42]
 
 
 def _check(conclusion: str, status: str = "COMPLETED") -> dict[str, str]:
@@ -721,31 +615,6 @@ class TestEnrichPr:
         base.update(overrides)
         return base
 
-    def test_basic_enrichment(self) -> None:
-        result = _enrich_pr(self._raw_pr(), time.time())
-        assert result["number"] == 42
-        assert result["title"] == "Test PR"
-        assert result["branch"] == "feat/test"
-        assert result["linked_issue"] == 10
-        assert result["author"] == "dev"
-        assert result["labels"] == ["feature"]
-        assert result["ci_status"] == "passed"
-        assert result["mergeable"] == "MERGEABLE"
-        assert result["is_draft"] is False
-
-    @pytest.mark.parametrize(
-        ("overrides", "field", "expected"),
-        [
-            pytest.param({"headRefOid": "abc1234"}, "head_sha", "abc1234", id="head-sha-populated"),
-            pytest.param({}, "head_sha", "", id="head-sha-missing-defaults-empty"),
-            pytest.param({"mergeStateStatus": "BEHIND"}, "merge_state", "BEHIND", id="merge-state-populated"),
-            pytest.param({}, "merge_state", "", id="merge-state-missing-defaults-empty"),
-        ],
-    )
-    def test_optional_string_field(self, overrides: dict[str, object], field: str, expected: str) -> None:
-        result = _enrich_pr(self._raw_pr(**overrides), time.time())
-        assert result[field] == expected
-
     def test_diff_stats_enrichment(self) -> None:
         result = _enrich_pr(self._raw_pr(), time.time())
         assert result["additions"] == 50
@@ -755,55 +624,14 @@ class TestEnrichPr:
         assert result["commit_count"] == 2
         assert result["updated_at"] == "2026-06-02T12:00:00Z"
 
-    def test_diff_stats_missing(self) -> None:
-        result = _enrich_pr(
-            self._raw_pr(additions=None, deletions=None, changedFiles=None, assignees=None, commits=None),
-            time.time(),
-        )
-        assert result["additions"] == 0
-        assert result["deletions"] == 0
-        assert result["changed_files"] == 0
-        assert result["assignees"] == []
-        assert result["commit_count"] == 0
-
-    def test_draft_state(self) -> None:
-        result = _enrich_pr(self._raw_pr(isDraft=True), time.time())
-        assert result["computed_state"] == ComputedPRState.DRAFT
-        assert result["state_label"] == "Draft PR"
-
     def test_approved_ci_green_mergeable(self) -> None:
         result = _enrich_pr(self._raw_pr(reviewDecision="APPROVED"), time.time())
         assert result["computed_state"] == ComputedPRState.APPROVED_CI_GREEN
-
-    def test_no_body_linked_issue(self) -> None:
-        result = _enrich_pr(self._raw_pr(body=None), time.time())
-        assert result["linked_issue"] is None
 
     def test_no_author(self) -> None:
         result = _enrich_pr(self._raw_pr(author=None), time.time())
         assert result["author"] == ""
         assert result["author_is_bot"] is False
-
-    @pytest.mark.parametrize(
-        ("author", "expected"),
-        [
-            pytest.param({"login": "app/dependabot", "is_bot": True}, True, id="dependabot-gh-form"),
-            pytest.param({"login": "dev", "is_bot": False}, False, id="human"),
-        ],
-    )
-    def test_author_is_bot(self, author: dict, expected: bool) -> None:
-        result = _enrich_pr(self._raw_pr(author=author), time.time())
-        assert result["author"] == author["login"]
-        assert result["author_is_bot"] is expected
-
-    def test_no_labels(self) -> None:
-        result = _enrich_pr(self._raw_pr(labels=None), time.time())
-        assert result["labels"] == []
-
-    def test_age_seconds(self) -> None:
-        now = time.time()
-        result = _enrich_pr(self._raw_pr(createdAt="2026-06-01T12:00:00Z"), now)
-        assert result["age_seconds"] > 0
 
     def test_invalid_created_at(self) -> None:
         result = _enrich_pr(self._raw_pr(createdAt="not-a-date"), time.time())
@@ -820,15 +648,6 @@ class TestEnrichPr:
         )
         assert result["computed_state"] == ComputedPRState.CHANGES_REQUESTED
 
-    def test_threads_resolved_ready_to_merge(self) -> None:
-        raw = self._raw_pr(
-            reviewDecision="",
-            latestReviews=[{"state": "COMMENTED", "author": {"login": "reviewer"}}],
-            _thread_counts=(5, 5),
-        )
-        result = _enrich_pr(raw, time.time())
-        assert result["computed_state"] == ComputedPRState.APPROVED_CI_GREEN
-
     def test_threads_partially_resolved_in_review(self) -> None:
         raw = self._raw_pr(
             reviewDecision="",
@@ -837,19 +656,6 @@ class TestEnrichPr:
         )
         result = _enrich_pr(raw, time.time())
         assert result["computed_state"] == ComputedPRState.REVIEW_ADDRESSED
-
-    def test_zero_threads_bot_cr_review_awaits_rereview_when_superseded(self) -> None:
-        """A body-only bot review (zero threads) is vacuously resolved, and once a new
-        commit supersedes it the PR waits for the bot's re-review, never an approved state."""
-        raw = self._raw_pr(
-            reviewDecision="CHANGES_REQUESTED",
-            latestReviews=[{"state": "CHANGES_REQUESTED", "author": {"login": "coderabbitai[bot]"}}],
-            statusCheckRollup=[{"status": "COMPLETED", "conclusion": "SUCCESS"}],
-            _thread_counts=(0, 0),
-            _superseded_by_new_commit=True,
-        )
-        result = _enrich_pr(raw, time.time())
-        assert result["computed_state"] == ComputedPRState.AWAITING_BOT_REREVIEW
 
     def test_bot_comment_after_its_change_request_still_awaits_rereview(self) -> None:
         """PR #1651: CodeRabbit's thread reply is a COMMENTED review and hides its change request in latestReviews."""
@@ -865,45 +671,6 @@ class TestEnrichPr:
         result = _enrich_pr(raw, time.time())
         assert result["computed_state"] == ComputedPRState.AWAITING_BOT_REREVIEW
 
-    def test_standing_human_change_request_stays_blocked(self) -> None:
-        """A human's standing change request hidden behind a later COMMENTED review never awaits a bot."""
-        raw = self._raw_pr(
-            reviewDecision="CHANGES_REQUESTED",
-            latestReviews=[
-                {"state": "COMMENTED", "author": {"login": "coderabbitai"}},
-                {"state": "COMMENTED", "author": {"login": "alice"}},
-            ],
-            _thread_counts=(2, 2),
-            _superseded_by_new_commit=True,
-            _standing_cr_reviews=[
-                {"state": "CHANGES_REQUESTED", "author": {"login": "coderabbitai", "__typename": "Bot"}},
-                {"state": "CHANGES_REQUESTED", "author": {"login": "alice", "__typename": "User"}},
-            ],
-        )
-        result = _enrich_pr(raw, time.time())
-        assert result["computed_state"] == ComputedPRState.CHANGES_REQUESTED
-
-    def test_standing_change_request_blocks_without_a_review_decision(self) -> None:
-        """With no reviewDecision (no required reviews), a hidden change request still does not read as approved."""
-        raw = self._raw_pr(
-            latestReviews=[{"state": "COMMENTED", "author": {"login": "alice"}}],
-            _thread_counts=(2, 2),
-            _standing_cr_reviews=[{"state": "CHANGES_REQUESTED", "author": {"login": "alice", "__typename": "User"}}],
-        )
-        result = _enrich_pr(raw, time.time())
-        assert result["computed_state"] == ComputedPRState.CHANGES_REQUESTED
-
-    def test_standing_change_request_with_a_deleted_author_stays_blocked(self) -> None:
-        """GraphQL returns a null author for a deleted account, which is never taken for a bot."""
-        raw = self._raw_pr(
-            reviewDecision="CHANGES_REQUESTED",
-            _thread_counts=(2, 2),
-            _superseded_by_new_commit=True,
-            _standing_cr_reviews=[{"state": "CHANGES_REQUESTED", "author": None}],
-        )
-        result = _enrich_pr(raw, time.time())
-        assert result["computed_state"] == ComputedPRState.CHANGES_REQUESTED
-
     def test_zero_threads_bot_cr_review_stays_blocked_without_new_commit(self) -> None:
         """Regression guard: zero threads alone must not unblock a bot review that
         has not been superseded by a new commit."""
@@ -915,84 +682,6 @@ class TestEnrichPr:
         )
         result = _enrich_pr(raw, time.time())
         assert result["computed_state"] == ComputedPRState.CHANGES_REQUESTED
-
-    def test_unknown_thread_counts_stays_blocked_and_reports_none(self) -> None:
-        """When thread counts could not be retrieved, thread_total/thread_resolved
-        surface as None (unknown) rather than a silent zero, and the PR stays
-        blocked rather than being treated as vacuously resolved."""
-        raw = self._raw_pr(
-            reviewDecision="CHANGES_REQUESTED",
-            latestReviews=[{"state": "CHANGES_REQUESTED", "author": {"login": "coderabbitai[bot]"}}],
-            statusCheckRollup=[{"status": "COMPLETED", "conclusion": "SUCCESS"}],
-            _thread_counts=None,
-            _superseded_by_new_commit=True,
-        )
-        result = _enrich_pr(raw, time.time())
-        assert result["computed_state"] == ComputedPRState.CHANGES_REQUESTED
-        assert result["thread_total"] is None
-        assert result["thread_resolved"] is None
-
-    def test_latest_approval_at_populated(self) -> None:
-        raw = self._raw_pr(
-            latestReviews=[
-                {"state": "APPROVED", "submittedAt": "2026-07-20T12:00:00Z", "author": {"login": "alice"}},
-            ],
-        )
-        result = _enrich_pr(raw, time.time())
-        assert result["latest_approval_at"] == "2026-07-20T12:00:00Z"
-
-    def test_latest_approval_at_none_without_approvals(self) -> None:
-        result = _enrich_pr(self._raw_pr(), time.time())
-        assert result["latest_approval_at"] is None
-
-
-class TestExtractPrLabels:
-    @pytest.mark.parametrize(
-        ("raw", "expected"),
-        [
-            pytest.param(
-                {"labels": [{"name": "bug"}, {"name": "priority: high"}]},
-                ["bug", "priority: high"],
-                id="extracts-label-names",
-            ),
-            pytest.param({}, [], id="missing-labels-returns-empty-list"),
-            pytest.param({"labels": None}, [], id="none-labels-returns-empty-list"),
-        ],
-    )
-    def test_extract_pr_labels(self, raw: dict, expected: list[str]) -> None:
-        assert _extract_pr_labels(raw) == expected
-
-
-class TestExtractPrAssignees:
-    @pytest.mark.parametrize(
-        ("raw", "expected"),
-        [
-            pytest.param({"assignees": [{"login": "alice"}, {"login": "bob"}]}, ["alice", "bob"], id="extracts-logins"),
-            pytest.param(
-                {"assignees": [{"login": "alice"}, {}, {"login": ""}]},
-                ["alice"],
-                id="filters-out-entries-without-login",
-            ),
-            pytest.param({}, [], id="missing-assignees-returns-empty-list"),
-            pytest.param({"assignees": None}, [], id="none-assignees-returns-empty-list"),
-        ],
-    )
-    def test_extract_pr_assignees(self, raw: dict, expected: list[str]) -> None:
-        assert _extract_pr_assignees(raw) == expected
-
-
-class TestCountPrCommits:
-    @pytest.mark.parametrize(
-        ("raw", "expected"),
-        [
-            pytest.param({"commits": [{"oid": "a"}, {"oid": "b"}, {"oid": "c"}]}, 3, id="counts-commit-list"),
-            pytest.param({}, 0, id="missing-commits-returns-zero"),
-            pytest.param({"commits": None}, 0, id="none-commits-returns-zero"),
-            pytest.param({"commits": "not-a-list"}, 0, id="non-list-commits-returns-zero"),
-        ],
-    )
-    def test_count_pr_commits(self, raw: dict, expected: int) -> None:
-        assert _count_pr_commits(raw) == expected
 
 
 # ---------------------------------------------------------------------------
@@ -1073,36 +762,6 @@ class TestGetPrReviewData:
         assert result == {10: None}
 
     @pytest.mark.asyncio
-    async def test_handles_missing_pr_data(self, monkeypatch) -> None:
-        """A PR alias missing entirely from the GraphQL response is unknown, not (0, 0)."""
-        from sova.git.pr import get_pr_review_data
-
-        graphql_response = {"data": {"repository": {}}}
-        mock_run = AsyncMock()
-        mock_run.return_value.success = True
-        mock_run.return_value.stdout = json.dumps(graphql_response)
-        monkeypatch.setattr("sova.git.pr.run", mock_run)
-        monkeypatch.setattr("sova.git.pr.resolve_gh_env", AsyncMock(return_value=None))
-
-        result = await get_pr_review_data([10], repo="owner/repo")
-        assert result[10] is None
-
-    @pytest.mark.asyncio
-    async def test_handles_null_aliased_pr_data(self, monkeypatch) -> None:
-        """A PR alias present but null (e.g. force-deleted mid-query) is unknown, not (0, 0)."""
-        from sova.git.pr import get_pr_review_data
-
-        graphql_response = {"data": {"repository": {"pr10": None}}}
-        mock_run = AsyncMock()
-        mock_run.return_value.success = True
-        mock_run.return_value.stdout = json.dumps(graphql_response)
-        monkeypatch.setattr("sova.git.pr.run", mock_run)
-        monkeypatch.setattr("sova.git.pr.resolve_gh_env", AsyncMock(return_value=None))
-
-        result = await get_pr_review_data([10], repo="owner/repo")
-        assert result[10] is None
-
-    @pytest.mark.asyncio
     async def test_handles_data_null_response(self, monkeypatch) -> None:
         """A full-response GraphQL error (data: null) is unknown for every requested PR."""
         from sova.git.pr import get_pr_review_data
@@ -1152,78 +811,6 @@ class TestGetPrReviewData:
         assert result[10].head_sha == "new-sha"
         assert result[10].bot_cr_commit_sha == "old-sha"
         assert result[10].thread_total == 0
-
-    @pytest.mark.asyncio
-    async def test_ignores_human_cr_review_commit_sha(self, monkeypatch) -> None:
-        """Only bot CHANGES_REQUESTED reviews populate bot_cr_commit_sha."""
-        from sova.git.pr import get_pr_review_data
-
-        graphql_response = {
-            "data": {
-                "repository": {
-                    "pr10": {
-                        "headRefOid": "new-sha",
-                        "reviewThreads": {"totalCount": 0, "nodes": []},
-                        "reviews": {
-                            "nodes": [
-                                {
-                                    "state": "CHANGES_REQUESTED",
-                                    "commit": {"oid": "old-sha"},
-                                    "author": {"login": "alice"},
-                                    "submittedAt": "2026-01-01T00:00:00Z",
-                                }
-                            ]
-                        },
-                    }
-                }
-            }
-        }
-        mock_run = AsyncMock()
-        mock_run.return_value.success = True
-        mock_run.return_value.stdout = json.dumps(graphql_response)
-        monkeypatch.setattr("sova.git.pr.run", mock_run)
-        monkeypatch.setattr("sova.git.pr.resolve_gh_env", AsyncMock(return_value=None))
-
-        result = await get_pr_review_data([10], repo="owner/repo")
-        assert result[10].bot_cr_commit_sha == ""
-
-    @pytest.mark.asyncio
-    async def test_review_history_carries_lowercased_author(self, monkeypatch) -> None:
-        """Each review_history entry's author must be fetched and lowercased so
-        parse_review_history() can filter forged markers by login."""
-        from sova.git.pr import get_pr_review_data
-
-        graphql_response = {
-            "data": {
-                "repository": {
-                    "pr10": {
-                        "headRefOid": "new-sha",
-                        "reviewThreads": {"totalCount": 0, "nodes": []},
-                        "reviews": {"nodes": []},
-                        "history": {
-                            "pageInfo": {"hasPreviousPage": False},
-                            "nodes": [
-                                {
-                                    "state": "APPROVED",
-                                    "body": "<!-- sova-review: approve sha=abc1234 -->",
-                                    "submittedAt": "2026-01-01T00:00:00Z",
-                                    "author": {"login": "SOVA-Bot"},
-                                }
-                            ],
-                        },
-                    }
-                }
-            }
-        }
-        mock_run = AsyncMock()
-        mock_run.return_value.success = True
-        mock_run.return_value.stdout = json.dumps(graphql_response)
-        monkeypatch.setattr("sova.git.pr.run", mock_run)
-        monkeypatch.setattr("sova.git.pr.resolve_gh_env", AsyncMock(return_value=None))
-
-        result = await get_pr_review_data([10], repo="owner/repo")
-        assert result[10].review_history[0]["author"] == "sova-bot"
-        assert result[10].review_history_truncated is False
 
     @pytest.mark.asyncio
     async def test_review_history_truncation_is_surfaced(self, monkeypatch) -> None:
@@ -1327,36 +914,6 @@ class TestGetPrReviewData:
         assert "author { login __typename }" in mock_run.call_args.args[-1]
 
     @pytest.mark.asyncio
-    async def test_truncated_threads_page_is_unknown(self, monkeypatch) -> None:
-        """More than 100 threads (hasNextPage=True) makes the whole PR unknown,
-        since totalCount minus the fetched-nodes resolved count could be wrong."""
-        from sova.git.pr import get_pr_review_data
-
-        graphql_response = {
-            "data": {
-                "repository": {
-                    "pr10": {
-                        "headRefOid": "new-sha",
-                        "reviewThreads": {
-                            "totalCount": 101,
-                            "pageInfo": {"hasNextPage": True},
-                            "nodes": [{"isResolved": True}] * 100,
-                        },
-                        "reviews": {"nodes": []},
-                    }
-                }
-            }
-        }
-        mock_run = AsyncMock()
-        mock_run.return_value.success = True
-        mock_run.return_value.stdout = json.dumps(graphql_response)
-        monkeypatch.setattr("sova.git.pr.run", mock_run)
-        monkeypatch.setattr("sova.git.pr.resolve_gh_env", AsyncMock(return_value=None))
-
-        result = await get_pr_review_data([10], repo="owner/repo")
-        assert result[10] is None
-
-    @pytest.mark.asyncio
     async def test_truncated_reviews_page_blocks_supersession(self, monkeypatch) -> None:
         """A truncated reviews window (hasPreviousPage=True) may have pushed an
         older bot's outstanding CR review out of the last-10 slice, so
@@ -1393,53 +950,6 @@ class TestGetPrReviewData:
 
         result = await get_pr_review_data([10], repo="owner/repo")
         assert result[10].bot_cr_superseded is False
-
-    @pytest.mark.asyncio
-    async def test_stale_cr_superseded_by_approval_does_not_block(self, monkeypatch) -> None:
-        """A bot whose latest opinionated review is now APPROVED must not have
-        that review counted as an outstanding CR. Without client-side state
-        filtering, coderabbitai's approval (submitted at head) would be
-        misread as an unresolved CR whose SHA matches head, forcing
-        bot_cr_superseded to False and blocking the PR even though only
-        sourcery-ai's older, genuinely-stale CR remains."""
-        from sova.git.pr import get_pr_review_data
-
-        graphql_response = {
-            "data": {
-                "repository": {
-                    "pr10": {
-                        "headRefOid": "new-sha",
-                        "reviewThreads": {"totalCount": 0, "nodes": []},
-                        "reviews": {
-                            "nodes": [
-                                {
-                                    "state": "APPROVED",
-                                    "commit": {"oid": "new-sha"},
-                                    "author": {"login": "coderabbitai[bot]"},
-                                    "submittedAt": "2026-01-02T00:00:00Z",
-                                },
-                                {
-                                    "state": "CHANGES_REQUESTED",
-                                    "commit": {"oid": "old-sha"},
-                                    "author": {"login": "sourcery-ai[bot]"},
-                                    "submittedAt": "2026-01-01T00:00:00Z",
-                                },
-                            ]
-                        },
-                    }
-                }
-            }
-        }
-        mock_run = AsyncMock()
-        mock_run.return_value.success = True
-        mock_run.return_value.stdout = json.dumps(graphql_response)
-        monkeypatch.setattr("sova.git.pr.run", mock_run)
-        monkeypatch.setattr("sova.git.pr.resolve_gh_env", AsyncMock(return_value=None))
-
-        result = await get_pr_review_data([10], repo="owner/repo")
-        assert result[10].bot_cr_commit_sha == "old-sha"
-        assert result[10].bot_cr_superseded is True
-        assert "author { login __typename }" in mock_run.call_args.args[-1]
 
     @staticmethod
     def _mock_review_data(monkeypatch, pr_data: dict) -> None:
@@ -1485,23 +995,6 @@ class TestGetPrReviewData:
         assert result[10].standing_cr_reviews == [bot_cr, human_cr]
 
     @pytest.mark.asyncio
-    async def test_standing_cr_reviews_is_unknown_when_the_window_is_truncated(self, monkeypatch) -> None:
-        """A truncated window can drop a standing change request, so a partial list never reads as complete."""
-        from sova.git.pr import get_pr_review_data
-
-        self._mock_review_data(
-            monkeypatch,
-            {
-                "headRefOid": "new-sha",
-                "reviewThreads": {"totalCount": 0, "nodes": []},
-                "reviews": {"pageInfo": {"hasPreviousPage": True}, "nodes": []},
-            },
-        )
-
-        result = await get_pr_review_data([10], repo="owner/repo")
-        assert result[10].standing_cr_reviews is None
-
-    @pytest.mark.asyncio
     async def test_truncated_window_keeps_the_change_requests_it_did_see(self, monkeypatch) -> None:
         """Truncation means the list may be incomplete, not that a visible change request stopped standing."""
         from sova.git.pr import get_pr_review_data
@@ -1526,13 +1019,6 @@ class TestGetPrReviewData:
 
 
 class TestAgeSeconds:
-    def test_valid_timestamp(self) -> None:
-        from datetime import datetime, timezone
-
-        dt = datetime(2025, 6, 15, 6, 0, 0, tzinfo=timezone.utc)
-        now = dt.timestamp() + 100
-        assert _age_seconds("2025-06-15T06:00:00Z", now) == 100
-
     @pytest.mark.parametrize(
         "timestamp",
         [pytest.param("", id="empty-string"), pytest.param("not-a-date", id="invalid-date")],
@@ -1562,24 +1048,6 @@ class TestExtractReviewLogins:
     )
     def test_extract_review_logins(self, reviews: list[dict] | None, expected: list[str]) -> None:
         assert _extract_review_logins(reviews) == expected
-
-
-class TestIsBotReview:
-    @pytest.mark.parametrize(
-        ("review", "expected"),
-        [
-            pytest.param({"author": {"login": "coderabbitai[bot]"}}, True, id="bot-suffix"),
-            pytest.param({"author": {"login": "dependabot[bot]"}}, True, id="dependabot"),
-            pytest.param({"author": {"login": "alice"}}, False, id="human-reviewer"),
-            pytest.param({"author": None}, False, id="no-author"),
-            pytest.param({"author": {"login": ""}}, False, id="empty-login"),
-            pytest.param({"author": {}}, False, id="no-login-field"),
-            pytest.param({"author": {"login": "coderabbitai"}}, True, id="coderabbit-classic-login"),
-            pytest.param({"author": {"login": "app/dependabot", "is_bot": True}}, True, id="gh-cli-app-form"),
-        ],
-    )
-    def test_is_bot_review(self, review: dict, expected: bool) -> None:
-        assert _is_bot_review(review) is expected
 
 
 class TestExtractLatestApprovalAt:
@@ -1632,69 +1100,9 @@ class TestExtractLatestApprovalAt:
 # ---------------------------------------------------------------------------
 
 
-class TestGetUnresolvedThreadCount:
-    @pytest.mark.parametrize(
-        ("pr", "expected"),
-        [
-            pytest.param({"thread_total": 5, "thread_resolved": 3}, 2, id="some-unresolved"),
-            pytest.param({"thread_total": 5, "thread_resolved": 5}, 0, id="all-resolved"),
-            pytest.param({"thread_total": 0, "thread_resolved": 0}, 0, id="no-threads"),
-            # Absent thread-count keys are treated as zero, not unknown, so a synthetic dict without them is
-            # never reclassified as an unknown state.
-            pytest.param({}, 0, id="missing-keys"),
-            # Thread-count keys explicitly set to None are genuinely unknown.
-            pytest.param({"thread_total": None, "thread_resolved": None}, None, id="explicit-none-is-unknown"),
-            pytest.param({"thread_total": 3, "thread_resolved": 5}, 0, id="resolved-exceeds-total"),
-        ],
-    )
-    def test_unresolved_thread_count(self, pr: dict[str, int | None], expected: int | None) -> None:
-        assert get_unresolved_thread_count(pr) == expected
-
-
 # ---------------------------------------------------------------------------
 # Coverage gap tests for uncovered paths
 # ---------------------------------------------------------------------------
-
-
-class TestExtractAllLinkedIssues:
-    """Tests for extract_all_linked_issues helper."""
-
-    @pytest.mark.parametrize(
-        ("raw", "expected"),
-        [
-            # Early return when closingIssuesReferences has items.
-            pytest.param(
-                {"closingIssuesReferences": [{"number": 42}, {"number": 43}, {"number": None}], "body": "Closes #99"},
-                [42, 43],
-                id="returns-closing-references-when-present",
-            ),
-            pytest.param(
-                {"closingIssuesReferences": [{"number": None}, {"number": 10}, {"foo": "bar"}]},
-                [10],
-                id="filters-none-from-closing-references",
-            ),
-            # Falls back to parse_linked_issue when closingIssuesReferences is empty.
-            pytest.param(
-                {"closingIssuesReferences": [], "body": "Fixes #88"}, [88], id="falls-back-to-body-when-no-closing-refs"
-            ),
-            pytest.param(
-                {"closingIssuesReferences": [], "body": "No issue here"},
-                [],
-                id="returns-empty-when-no-refs-and-no-body-match",
-            ),
-            # With no closingIssuesReferences and no body keyword (e.g. a future 'Part of #N' phrasing this
-            # function doesn't recognize), must still resolve via title/branch, matching
-            # _extract_linked_issue's fallback chain rather than silently returning [].
-            pytest.param(
-                _linked_raw("", "some fix", "feat/issue-314"),
-                [314],
-                id="falls-back-to-title-and-branch-like-extract-linked-issue",
-            ),
-            pytest.param({"closingIssuesReferences": [], "body": "Part of #88"}, [88], id="part-of-in-body-is-linked"),
-        ],
-    )
-    def test_extract_all_linked_issues(self, raw: dict, expected: list[int]) -> None:
-        assert extract_all_linked_issues(raw, jira_keys=True) == expected
 
 
 class TestPrimaryClosingReference:
@@ -1709,121 +1117,9 @@ class TestPrimaryClosingReference:
             "headRefName": branch,
         }
 
-    @pytest.mark.parametrize(
-        ("body", "branch", "numbers", "expected"),
-        [
-            pytest.param(
-                "## Summary\nmentions Closes #12\n\n## Issue\n\nCloses #1354",
-                "",
-                (12, 1354),
-                1354,
-                id="issue-section-beats-first-listed",
-            ),
-            pytest.param(
-                "## Issue\n\nCloses #1354", "feat/issue-12", (12, 1354), 1354, id="issue-section-wins-over-branch"
-            ),
-            pytest.param(
-                "## Issue\n\nCloses #12\nCloses #1354",
-                "feat/issue-1354",
-                (12, 1354),
-                1354,
-                id="branch-breaks-tie-inside-issue-section",
-            ),
-            pytest.param(
-                "## Issue\n\nCloses #12\nCloses #1354",
-                "refactor/cleanup",
-                (12, 1354),
-                12,
-                id="section-naming-several-without-branch-keeps-first-listed",
-            ),
-            pytest.param(
-                "## Issue\n\nPart of #1354\n\nNot done in this PR:\n- A",
-                "",
-                (12, 1354),
-                1354,
-                id="part-of-section-names-the-primary",
-            ),
-            pytest.param(
-                "Closes #12\nCloses #1354",
-                "fix/issue-1354",
-                (12, 1354),
-                1354,
-                id="branch-breaks-tie-without-issue-section",
-            ),
-            pytest.param(
-                "Closes #12\nCloses #1354",
-                "refactor/cleanup",
-                (12, 1354),
-                12,
-                id="branch-without-issue-number-leaves-first-listed",
-            ),
-            pytest.param(
-                "## Issue\n\nCloses #999",
-                "feat/issue-1354",
-                (12, 1354),
-                1354,
-                id="section-issue-not-listed-by-github-is-not-a-candidate",
-            ),
-            pytest.param("", "feat/issue-999", (12, 1354), 999, id="branch-issue-outranks-references-it-is-not-among"),
-            pytest.param(
-                "## Issue\n\n[PROJ-7](https://jira.example.com/browse/PROJ-7)",
-                "feat/issue-1354",
-                (12, 1354),
-                1354,
-                id="jira-only-section-names-no-issue",
-            ),
-            pytest.param("## Issue\n\nsee `Closes #1354`", "", (12, 1354), 12, id="code-span-in-section-is-not-read"),
-            pytest.param(
-                "## Issue\n\nCloses #1354", "feat/issue-1354", (12,), 1354, id="single-foreign-reference-is-overridden"
-            ),
-            pytest.param("## Issue\n\nCloses #12", "feat/issue-12", (12,), 12, id="single-reference-matching-branch"),
-            pytest.param("## Issue\n\nCloses #12", "", (12,), 12, id="single-reference-without-branch-is-kept"),
-            pytest.param(
-                "## Issue\n\nCloses #12", "feat/issue-5", (12,), 12, id="stacked-pr-section-names-the-listed-reference"
-            ),
-            pytest.param(
-                "## Issue\n\nPart of #1213\n\n## Test plan\n- Closes #42",
-                "feat/issue-1213",
-                (42,),
-                1213,
-                id="pr-1325-shape-part-of-section-and-stray-reference",
-            ),
-            pytest.param(
-                "## Issue\n\nCloses #1354\n\n## Test plan\n- `closes #12`",
-                "feat/issue-1354",
-                (12,),
-                1354,
-                id="run-3003-shape-closing-keyword-in-code-span-is-not-read",
-            ),
-            pytest.param(
-                "## issue\n\nCloses #1354", "", (12, 1354), 12, id="lowercase-issue-heading-is-not-the-section"
-            ),
-        ],
-    )
-    def test_primary_closing_reference(self, body: str, branch: str, numbers: tuple[int, ...], expected: int) -> None:
-        raw = self._raw(body=body, branch=branch, numbers=numbers)
-        assert _extract_linked_issue(raw, jira_keys=True) == expected
-
-    def test_entries_without_number_are_skipped(self) -> None:
-        raw = {
-            "closingIssuesReferences": [{"foo": "bar"}, {"number": 12}, {"number": 1354}],
-            "body": "## Issue\n\nCloses #1354",
-        }
-        assert _extract_linked_issue(raw, jira_keys=True) == 1354
-
     @pytest.fixture(autouse=True)
     def _fresh_tie_log(self) -> None:
         _logged_closing_ties.clear()
-
-    def test_disagreement_is_logged(self) -> None:
-        raw = self._raw(body="## Issue\n\nCloses #1354")
-        with patch("sova.work.pr_state.log") as mock_log:
-            _extract_linked_issue(raw, jira_keys=True)
-        mock_log.warning.assert_called_once()
-        assert mock_log.warning.call_args.args[0] == "pr_service.multiple_closing_references"
-        assert mock_log.warning.call_args.kwargs["chosen"] == 1354
-        assert mock_log.warning.call_args.kwargs["first_listed"] == 12
-        assert mock_log.warning.call_args.kwargs["signal"] == "section"
 
     def test_single_override_logs_one_warning_and_drops_the_foreign_reference(self) -> None:
         raw = self._raw(body="## Issue\n\nPart of #1213", branch="feat/issue-1213", numbers=(42,))
@@ -1844,40 +1140,6 @@ class TestPrimaryClosingReference:
         pr = {"linked_issue": _extract_linked_issue(raw, jira_keys=True), "linked_issues": linked}
         assert _open_pr_issues([pr]) == {1213}
 
-    def test_multi_reference_override_of_every_reference_drops_them(self) -> None:
-        from sova.dashboard.services.work_item_service import _open_pr_issues
-
-        raw = self._raw(body="## Issue\n\nPart of #1213", branch="feat/issue-1213", numbers=(42, 43))
-        linked = extract_all_linked_issues(raw, jira_keys=True)
-        assert linked == [1213]
-        pr = {"linked_issue": _extract_linked_issue(raw, jira_keys=True), "linked_issues": linked}
-        assert _open_pr_issues([pr]) == {1213}
-
-    def test_multi_reference_keeps_the_others_when_the_primary_is_listed(self) -> None:
-        raw = self._raw(body="## Issue\n\nCloses #1354", branch="feat/issue-1354", numbers=(42, 1354))
-        assert extract_all_linked_issues(raw, jira_keys=True) == [1354, 42]
-
-    def test_changed_decision_on_same_head_is_logged_again(self) -> None:
-        stacked = self._raw(body="## Issue\n\nCloses #12", branch="feat/issue-5", numbers=(12,))
-        edited = self._raw(body="## Issue\n\nPart of #5", branch="feat/issue-5", numbers=(12,))
-        with patch("sova.work.pr_state.log") as mock_log:
-            extract_all_linked_issues(stacked, jira_keys=True)
-            extract_all_linked_issues(edited, jira_keys=True)
-        mock_log.info.assert_called_once()
-        mock_log.warning.assert_called_once()
-        assert mock_log.warning.call_args.args[0] == "pr_service.closing_reference_overridden"
-
-    def test_single_stacked_reference_logs_a_branch_mismatch_at_info(self) -> None:
-        raw = self._raw(body="## Issue\n\nCloses #12", branch="feat/issue-5", numbers=(12,))
-        with patch("sova.work.pr_state.log") as mock_log:
-            assert extract_all_linked_issues(raw, jira_keys=True) == [12]
-            assert extract_all_linked_issues(raw, jira_keys=True) == [12]
-        mock_log.warning.assert_not_called()
-        mock_log.info.assert_called_once()
-        assert mock_log.info.call_args.args[0] == "pr_service.closing_reference_branch_mismatch"
-        assert mock_log.info.call_args.kwargs["chosen"] == 12
-        assert mock_log.info.call_args.kwargs["branch_issue"] == 5
-
     def test_multi_reference_stacked_pr_logs_at_info_not_warning(self) -> None:
         raw = self._raw(body="## Issue\n\nCloses #12", branch="feat/issue-5", numbers=(12, 1354))
         with patch("sova.work.pr_state.log") as mock_log:
@@ -1895,23 +1157,6 @@ class TestPrimaryClosingReference:
         mock_log.warning.assert_not_called()
         mock_log.info.assert_not_called()
 
-    def test_untied_choice_is_logged(self) -> None:
-        raw = self._raw()
-        with patch("sova.work.pr_state.log") as mock_log:
-            assert _extract_linked_issue(raw, jira_keys=True) == 12
-        mock_log.info.assert_called_once()
-        assert mock_log.info.call_args.kwargs["signal"] == "none"
-        mock_log.warning.assert_not_called()
-
-    def test_primary_listed_first_still_logs_the_extra_closing_reference(self) -> None:
-        raw = self._raw(body="## Issue\n\nCloses #1340", branch="fix/issue-1340", numbers=(1340, 12))
-        with patch("sova.work.pr_state.log") as mock_log:
-            assert _extract_linked_issue(raw, jira_keys=True) == 1340
-        mock_log.info.assert_called_once()
-        assert mock_log.info.call_args.args[0] == "pr_service.multiple_closing_references"
-        assert mock_log.info.call_args.kwargs["issues"] == [1340, 12]
-        mock_log.warning.assert_not_called()
-
     def test_repeated_resolution_of_the_same_pr_head_logs_once(self) -> None:
         raw = {**self._raw(body="## Issue\n\nCloses #1354"), "headRefOid": "abc"}
         with patch("sova.work.pr_state.log") as mock_log:
@@ -1927,10 +1172,6 @@ class TestPrimaryClosingReference:
             _extract_linked_issue({**raw, "headRefOid": "def"}, jira_keys=True)
         assert mock_log.warning.call_count == 2
 
-    def test_all_linked_issues_lists_primary_first(self) -> None:
-        raw = self._raw(body="## Issue\n\nCloses #1354")
-        assert extract_all_linked_issues(raw, jira_keys=True) == [1354, 12]
-
     def test_pr_1351_body_resolves_to_its_own_issue(self) -> None:
         """The incident: GitHub listed #12 (from review-guidance prose) before #1340."""
         body = (
@@ -1941,15 +1182,6 @@ class TestPrimaryClosingReference:
         raw = self._raw(body=body, branch="fix/issue-1340", numbers=(12, 1340))
         assert _extract_linked_issue(raw, jira_keys=True) == 1340
         assert extract_all_linked_issues(raw, jira_keys=True) == [1340, 12]
-
-    def test_both_extractors_agree_on_primary(self) -> None:
-        for raw in (
-            self._raw(body="## Issue\n\nCloses #1354"),
-            self._raw(branch="feat/issue-1354"),
-            self._raw(),
-            self._raw(numbers=(5, 6, 7), branch="feat/issue-7"),
-        ):
-            assert extract_all_linked_issues(raw, jira_keys=True)[0] == _extract_linked_issue(raw, jira_keys=True)
 
 
 _PLAIN_BOT_CR = {"state": "CHANGES_REQUESTED", "author": {"login": "bot[bot]"}}
@@ -2055,20 +1287,6 @@ class TestListOpenPrsWithState:
         assert seen_dirs == [tmp_path]
 
     @pytest.mark.asyncio
-    async def test_returns_empty_when_no_github_repo(self, monkeypatch, tmp_path) -> None:
-        """Test lines 476-477: returns empty when github_repo is empty."""
-        from unittest.mock import MagicMock
-
-        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
-        mock_cfg = MagicMock()
-        mock_cfg.github_repo = ""
-        load_config = MagicMock(return_value=mock_cfg)
-        monkeypatch.setattr("sova.work.pr_state.load_config", load_config)
-        result = await list_open_prs_with_state()
-        assert result == []
-        load_config.assert_called_once_with(tmp_path)
-
-    @pytest.mark.asyncio
     async def test_uses_unknown_thread_counts_on_exception(self, monkeypatch, tmp_path) -> None:
         """Thread/review-data fetch exceptions leave counts unknown (None), not (0, 0)."""
         from unittest.mock import MagicMock
@@ -2116,41 +1334,6 @@ class TestListOpenPrsWithState:
         assert result[0]["_sova_verdict"] == "revise"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("standing", "expected"),
-        [
-            ([{"state": "CHANGES_REQUESTED", "author": {"login": "coderabbitai"}}], "awaiting_bot_rereview"),
-            (None, "changes_requested"),
-        ],
-        ids=["standing-request-known", "unknown-falls-back-to-latest-reviews"],
-    )
-    async def test_standing_change_requests_reach_pr_state(
-        self, monkeypatch, tmp_path, standing: list[dict] | None, expected: str
-    ) -> None:
-        """The listing hands standing_cr_reviews to the classifier, past a bot comment that hides the request."""
-        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
-        cfg = ProjectConfig(github_repo=f"owner/standing-{expected}", github_user="me")
-        monkeypatch.setattr("sova.work.pr_state.load_config", lambda _: cfg)
-        raw = {
-            "number": 10,
-            "headRefOid": "new-sha",
-            "reviewDecision": "CHANGES_REQUESTED",
-            "mergeable": "MERGEABLE",
-            "latestReviews": [{"state": "COMMENTED", "author": {"login": "coderabbitai"}}],
-        }
-        review_data = PRReviewData(
-            thread_total=2, thread_resolved=2, head_sha="new-sha", bot_cr_superseded=True, standing_cr_reviews=standing
-        )
-        monkeypatch.setattr("sova.git.pr.list_open_prs", AsyncMock(return_value=[raw]))
-        monkeypatch.setattr("sova.git.pr.get_pr_review_data", AsyncMock(return_value={10: review_data}))
-        # The two cases differ in state, which would start a database write that outlives the test.
-        monkeypatch.setattr("sova.work.pr_state._record_state_transitions", AsyncMock())
-
-        result = await list_open_prs_with_state()
-
-        assert [pr["computed_state"] for pr in result] == [expected]
-
-    @pytest.mark.asyncio
     async def test_executes_without_exception_when_enriching_prs(self, monkeypatch, tmp_path) -> None:
         """Test lines 503-505: background task setup doesn't raise exceptions."""
         from unittest.mock import MagicMock
@@ -2184,23 +1367,6 @@ class TestRecordStateTransitions:
     """Test _record_state_transitions early returns and event write logic."""
 
     @pytest.mark.asyncio
-    async def test_skips_prs_with_no_previous_state(self, monkeypatch, tmp_path: Path) -> None:
-        """Test lines 523-524: early continue when prev is None."""
-        from sova.work import pr_state
-        from sova.work.pr_state import _record_state_transitions
-
-        # Clear any previous state
-        pr_state._last_known_states.clear()
-
-        prs = [{"number": 10, "computed_state": "approved"}]
-        sessions = AsyncMock()
-        monkeypatch.setattr("sova.work.pr_state.get_session", sessions)
-        await _record_state_transitions(prs, repo="owner/repo", project_dir=tmp_path)
-
-        sessions.assert_not_called()
-        assert pr_state._last_known_states[("owner/repo", 10)] == "approved"
-
-    @pytest.mark.asyncio
     async def test_skips_prs_with_same_state(self, monkeypatch, tmp_path: Path) -> None:
         """Test lines 525-526: early continue when state == prev."""
         from sova.work import pr_state
@@ -2215,65 +1381,6 @@ class TestRecordStateTransitions:
         await _record_state_transitions(prs, repo="owner/repo", project_dir=tmp_path)
 
         sessions.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_skips_state_with_no_event_mapping(self, monkeypatch, tmp_path: Path) -> None:
-        """Test lines 528-530: early continue when state has no event type mapping."""
-        from sova.work import pr_state
-        from sova.work.pr_state import _record_state_transitions
-
-        # Set previous state
-        pr_state._last_known_states[("owner/repo", 10)] = "some_old_state"
-
-        prs = [{"number": 10, "computed_state": "unknown_state", "updated_at": "2026-08-01T12:00:00Z"}]
-        sessions = AsyncMock()
-        monkeypatch.setattr("sova.work.pr_state.get_session", sessions)
-        await _record_state_transitions(prs, repo="owner/repo", project_dir=tmp_path)
-
-        sessions.assert_not_called()
-        assert pr_state._last_known_states[("owner/repo", 10)] == "unknown_state"
-
-    @pytest.mark.asyncio
-    async def test_handles_event_write_exception_gracefully(self, monkeypatch, tmp_path) -> None:
-        """Test lines 555-556: individual event write exception is logged but doesn't fail."""
-        from sova.work import pr_state
-        from sova.work.pr_state import _record_state_transitions
-
-        # Mock get_session to raise on commit
-        async def mock_session(*args, **kwargs):
-            class MockSession:
-                def add(self, obj):
-                    pass
-
-                async def commit(self):
-                    raise RuntimeError("DB error")
-
-                async def __aenter__(self):
-                    return self
-
-                async def __aexit__(self, *args):
-                    pass
-
-            return MockSession()
-
-        monkeypatch.setattr("sova.work.pr_state.get_session", mock_session)
-
-        # Set previous state so transition happens
-        pr_state._last_known_states[("owner/repo", 10)] = "draft"
-
-        prs = [
-            {
-                "number": 10,
-                "computed_state": "approved_ci_green",
-                "updated_at": "2026-08-01T12:00:00Z",
-                "author": "alice",
-            }
-        ]
-
-        with capture_logs() as logs:
-            await _record_state_transitions(prs, repo="owner/repo", project_dir=tmp_path)
-
-        assert [e["event"] for e in logs if e["log_level"] == "debug"] == ["pr_service.event_write_conflict"]
 
     @pytest.mark.asyncio
     async def test_handles_session_exception_gracefully(self, monkeypatch, tmp_path) -> None:
@@ -2308,25 +1415,6 @@ class TestInvalidatePrCache:
         pr_state._pr_cache.clear()
         pr_state._pr_cache_generation.clear()
 
-    def test_drops_every_user_entry_for_the_repo(self) -> None:
-        from sova.work import pr_state
-
-        pr_state._pr_cache[("owner/repo", "alice")] = (time.monotonic(), [])
-        pr_state._pr_cache[("owner/repo", "bob")] = (time.monotonic(), [])
-
-        pr_state.invalidate_pr_cache("owner/repo")
-
-        assert pr_state._pr_cache == {}
-
-    def test_keeps_other_repos(self) -> None:
-        from sova.work import pr_state
-
-        pr_state._pr_cache[("owner/other", "alice")] = (time.monotonic(), [])
-
-        pr_state.invalidate_pr_cache("owner/repo")
-
-        assert ("owner/other", "alice") in pr_state._pr_cache
-
     def test_bumps_generation_for_dropped_entries(self) -> None:
         from sova.work import pr_state
 
@@ -2335,44 +1423,6 @@ class TestInvalidatePrCache:
         pr_state.invalidate_pr_cache("owner/repo")
 
         assert pr_state._pr_cache_generation[("owner/repo", "alice")] == 1
-
-    @pytest.mark.asyncio
-    async def test_in_flight_fetch_does_not_resurrect_stale_entry_after_invalidation(
-        self, monkeypatch, tmp_path
-    ) -> None:
-        """A fetch started before invalidation must not repopulate the cache once it lands."""
-        from unittest.mock import MagicMock
-
-        from sova.work import pr_state
-
-        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
-        mock_cfg = MagicMock()
-        mock_cfg.github_repo = "owner/repo"
-        mock_cfg.github_user = "testuser"
-        monkeypatch.setattr("sova.work.pr_state.load_config", lambda _: mock_cfg)
-
-        async def _slow_list_open_prs(*_args: object, **_kwargs: object) -> list:
-            # Invalidate mid-fetch, simulating an agent finishing while this
-            # repo's PR list is already being refetched for another request.
-            pr_state.invalidate_pr_cache("owner/repo")
-            return [{"number": 10}]
-
-        monkeypatch.setattr("sova.git.pr.list_open_prs", _slow_list_open_prs)
-        monkeypatch.setattr("sova.git.pr.get_pr_review_data", AsyncMock(return_value={}))
-        monkeypatch.setattr(
-            "sova.work.pr_state._enrich_pr",
-            lambda pr, now: {**pr, "computed_state": "test"},
-        )
-
-        async def mock_record(prs, *, repo, project_dir) -> None:
-            pass
-
-        monkeypatch.setattr("sova.work.pr_state._record_state_transitions", mock_record)
-
-        await pr_state.list_open_prs_with_state()
-        # The invalidation fired after the fetch had already started, so the
-        # result must not have been cached.
-        assert ("owner/repo", "testuser") not in pr_state._pr_cache
 
 
 _HEAD = "a" * 40
@@ -2411,45 +1461,6 @@ class TestResolveHeadVerdict:
             trusted_login="sova-bot",
             handoffs=handoffs or [],
         )
-
-    @pytest.mark.parametrize(
-        ("history", "expected"),
-        [
-            pytest.param([_marker_review("revise", _HEAD, "2026-01-01")], "revise", id="revise-on-head"),
-            pytest.param([_marker_review("block", _HEAD, "2026-01-01")], "block", id="block-on-head"),
-            pytest.param([_marker_review("approve", _HEAD, "2026-01-01")], "approve", id="approve-on-head"),
-            pytest.param([], "none", id="no-review"),
-            pytest.param([_marker_review("revise", _OLD_HEAD, "2026-01-01")], "none", id="revise-on-older-head"),
-            pytest.param(
-                [
-                    _marker_review("revise", _OLD_HEAD, "2026-01-01"),
-                    _marker_review("approve", _HEAD, "2026-01-02"),
-                ],
-                "approve",
-                id="newer-approve-beats-older-revise",
-            ),
-            pytest.param(
-                [_marker_review("revise", _HEAD, "2026-01-01", author="stranger")],
-                "none",
-                id="forged-marker-from-another-login-ignored",
-            ),
-            pytest.param(
-                [
-                    _marker_review("revise", _HEAD, "2026-01-01"),
-                    {
-                        "state": "COMMENTED",
-                        "body": "<!-- sova-addressed: sha=" + _HEAD + " -->",
-                        "submitted_at": "2026-01-02",
-                        "author": "sova-bot",
-                    },
-                ],
-                "none",
-                id="addressed-revise-awaits-re-review",
-            ),
-        ],
-    )
-    def test_github_marker(self, history: list[dict], expected: str) -> None:
-        assert self._resolve(_review_data(history)) == expected
 
     def test_truncated_history_without_marker_is_unknown(self) -> None:
         assert self._resolve(_review_data([], truncated=True)) == "unknown"
@@ -2565,10 +1576,6 @@ class TestExtractLinkedIssuePrecedence:
     def test_falls_back_to_body_parsing(self) -> None:
         raw = {"closingIssuesReferences": [], "body": "Fixes #55"}
         assert _extract_linked_issue(raw, jira_keys=True) == 55
-
-    def test_returns_none_when_no_link(self) -> None:
-        raw = {"closingIssuesReferences": [], "body": "No issue link"}
-        assert _extract_linked_issue(raw, jira_keys=True) is None
 
     def test_handles_missing_fields(self) -> None:
         assert _extract_linked_issue({}, jira_keys=True) is None

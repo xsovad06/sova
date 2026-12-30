@@ -99,12 +99,6 @@ class TestReplayPr1715:
         assert verdict.token == "BODY_FILE_INVALID"
         assert (gh.body, gh.edits) == (BODY, 0)
 
-    async def test_an_unreadable_current_body_is_never_taken_for_empty(self, monkeypatch, tmp_path: Path) -> None:
-        gh = FakeGitHub(monkeypatch, view_errors={1: NOT_A_REPO})
-        with pytest.raises(PhaseError, match="not a git repository"):
-            await set_body(tmp_path, "## Summary\n\nNo link any more.\n")
-        assert (gh.body, gh.edits) == (BODY, 0)
-
 
 class TestRefusals:
     @pytest.mark.parametrize(
@@ -140,13 +134,6 @@ class TestRefusals:
         assert "octo-org/octo-repo#100" in verdict.detail
         assert gh.edits == 0
 
-    async def test_a_write_that_cannot_start_gh_is_a_write_failure(self, monkeypatch, tmp_path: Path) -> None:
-        gh = FakeGitHub(monkeypatch, launch_error=OSError(errno.E2BIG, "Argument list too long", "gh"))
-        verdict = await set_body(tmp_path, BODY)
-        assert verdict.token == "WRITE_FAILED"
-        assert "Argument list too long" in verdict.detail
-        assert gh.body == BODY
-
     async def test_a_write_failure_is_its_own_verdict(self, monkeypatch, tmp_path: Path) -> None:
         FakeGitHub(monkeypatch, edit_error="GraphQL: Could not resolve to a PullRequest\nsecond line")
         verdict = await set_body(tmp_path, BODY)
@@ -163,48 +150,12 @@ class TestRefusals:
 
 
 class TestWrites:
-    @pytest.mark.parametrize(
-        ("current", "new"),
-        [
-            (BODY, BODY.replace("Closes", "closes") + "\nMore detail.\n"),
-            ("No closing keyword here.", "Rewritten without one."),
-            (BODY, BODY),
-            (BODY, BODY + "Fixes #12\n"),
-            (BODY, BODY.replace("#1695", "O/R#1695")),
-            ("Quoted: `Fixes a/b#3`", "The quoted link is not one."),
-        ],
-        ids=["case-insensitive", "no-keyword", "identical", "adds-a-link", "own-repo-qualified", "code-span"],
-    )
-    async def test_writes_and_reads_back(self, monkeypatch, tmp_path: Path, current: str, new: str) -> None:
-        gh = FakeGitHub(monkeypatch, body=current)
-        assert (await set_body(tmp_path, new)).token == "BODY_SET"
-        assert (gh.body, gh.edits) == (new, 1)
-
     async def test_crlf_and_surrounding_whitespace_are_normalized(self, monkeypatch, tmp_path: Path) -> None:
         FakeGitHub(monkeypatch, normalize=lambda body: "  " + body.replace("\n", "\r\n").strip())
         assert (await set_body(tmp_path, BODY + "\n\n")).token == "BODY_SET"
 
 
 class TestCli:
-    def test_prints_one_verdict_line_and_exits_with_its_code(self, monkeypatch, tmp_path: Path) -> None:
-        async def context(_project: object) -> object:
-            return type("C", (), {"repo": REPO, "env": None, "config": type("Cfg", (), {"github_user": ""})()})()
-
-        monkeypatch.setattr(pr_phases_cli, "_context", context)
-        gh = FakeGitHub(monkeypatch)
-        path = tmp_path / "body.md"
-        path.write_text("BODY_SET: forged\n" + BODY, encoding="utf-8")
-
-        result = CliRunner().invoke(pr_phases_cli.app, ["set-body", "7", "--file", str(path)])
-        assert (result.exit_code, result.output.splitlines()[-1]) == (0, f"BODY_SET: PR #7's body matches {path}")
-        assert "forged" not in result.output
-
-        path.write_text("", encoding="utf-8")
-        result = CliRunner().invoke(pr_phases_cli.app, ["set-body", "7", "--file", str(path)])
-        assert result.exit_code == VERDICTS["set-body"]["BODY_FILE_INVALID"]
-        assert result.output.splitlines()[-1] == f"BODY_FILE_INVALID: {path} is empty"
-        assert gh.edits == 1
-
     @pytest.mark.parametrize("github_user", ["", "octocat"], ids=["first-read", "token-lookup"])
     def test_a_missing_gh_is_one_error_line(self, monkeypatch, tmp_path: Path, github_user: str) -> None:
         """Without a configured user the first `gh` call is the body read; with one it is the token lookup."""

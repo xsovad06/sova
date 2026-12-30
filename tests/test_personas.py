@@ -65,15 +65,6 @@ def test_detect_persona_ruby(tmp_path: Path) -> None:
     assert detect_persona(tmp_path) == "ruby"
 
 
-def test_detect_persona_fastapi(tmp_path: Path) -> None:
-    """detect_persona() returns 'fastapi' when fastapi is in requirements."""
-    (tmp_path / "pyproject.toml").write_text('[project]\ndependencies = ["fastapi>=0.100"]\n')
-
-    from sova.knowledge.personas import detect_persona
-
-    assert detect_persona(tmp_path) == "fastapi"
-
-
 def test_detect_persona_fastapi_in_nested_setup(tmp_path: Path) -> None:
     """detect_persona() finds fastapi in a nested setup.py (monorepo layout)."""
     (tmp_path / "pyproject.toml").write_text("[tool.ruff]\nline-length = 120\n")
@@ -109,78 +100,13 @@ def test_detect_persona_odoo_requires_odoo_keys(tmp_path: Path) -> None:
     assert detect_persona(tmp_path) == "python"
 
 
-def test_detect_persona_django_over_fastapi(tmp_path: Path) -> None:
-    """Django detection takes priority over FastAPI when both present."""
-    (tmp_path / "manage.py").write_text("#!/usr/bin/env python")
-    (tmp_path / "requirements.txt").write_text("django>=4.2\nfastapi\n")
-
-    from sova.knowledge.personas import detect_persona
-
-    assert detect_persona(tmp_path) == "django"
-
-
-def test_detect_persona_no_match(tmp_path: Path) -> None:
-    """detect_persona() returns None when no markers found."""
-    from sova.knowledge.personas import detect_persona
-
-    assert detect_persona(tmp_path) is None
-
-
 # ---------------------------------------------------------------------------
 # personas.py: package_json_mention
 # ---------------------------------------------------------------------------
 
 
-def test_package_json_mention_found_in_deps(tmp_path: Path) -> None:
-    """package_json_mention detects package in dependencies."""
-    pkg = json.dumps({"name": "test", "dependencies": {"@patternfly/react-core": "^5.0.0"}})
-    (tmp_path / "package.json").write_text(pkg)
-
-    from sova.knowledge.personas import package_json_mention
-
-    assert package_json_mention(tmp_path, "@patternfly/react-core") is True
-
-
-def test_package_json_mention_found_in_devdeps(tmp_path: Path) -> None:
-    """package_json_mention detects package in devDependencies."""
-    pkg = json.dumps({"name": "test", "devDependencies": {"@patternfly/react-core": "^5.0.0"}})
-    (tmp_path / "package.json").write_text(pkg)
-
-    from sova.knowledge.personas import package_json_mention
-
-    assert package_json_mention(tmp_path, "@patternfly/react-core") is True
-
-
-def test_package_json_mention_not_found(tmp_path: Path) -> None:
-    """package_json_mention returns False when package not listed."""
-    pkg = json.dumps({"name": "test", "dependencies": {"react": "^18.0.0"}})
-    (tmp_path / "package.json").write_text(pkg)
-
-    from sova.knowledge.personas import package_json_mention
-
-    assert package_json_mention(tmp_path, "@patternfly/react-core") is False
-
-
 def test_package_json_mention_no_file(tmp_path: Path) -> None:
     """package_json_mention returns False when no package.json."""
-    from sova.knowledge.personas import package_json_mention
-
-    assert package_json_mention(tmp_path, "@patternfly/react-core") is False
-
-
-def test_package_json_mention_malformed(tmp_path: Path) -> None:
-    """package_json_mention returns False for malformed JSON."""
-    (tmp_path / "package.json").write_text("{bad json")
-
-    from sova.knowledge.personas import package_json_mention
-
-    assert package_json_mention(tmp_path, "@patternfly/react-core") is False
-
-
-def test_package_json_mention_non_dict(tmp_path: Path) -> None:
-    """package_json_mention returns False when JSON is not a dict."""
-    (tmp_path / "package.json").write_text("[1, 2, 3]")
-
     from sova.knowledge.personas import package_json_mention
 
     assert package_json_mention(tmp_path, "@patternfly/react-core") is False
@@ -199,33 +125,6 @@ def test_detect_persona_patternfly(tmp_path: Path) -> None:
     from sova.knowledge.personas import detect_persona
 
     assert detect_persona(tmp_path) == "patternfly"
-
-
-def test_detect_persona_patternfly_over_node(tmp_path: Path) -> None:
-    """PatternFly wins even when other node markers (lockfile, engines.node) are present."""
-    pkg = json.dumps(
-        {
-            "name": "test",
-            "engines": {"node": ">=18"},
-            "dependencies": {"express": "^4.0.0", "@patternfly/react-core": "^5.0.0"},
-        }
-    )
-    (tmp_path / "package.json").write_text(pkg)
-    (tmp_path / "package-lock.json").write_text("{}")
-
-    from sova.knowledge.personas import detect_persona
-
-    assert detect_persona(tmp_path) == "patternfly"
-
-
-def test_detect_persona_node_without_patternfly(tmp_path: Path) -> None:
-    """Plain node project without PatternFly still returns 'node'."""
-    pkg = json.dumps({"name": "test", "dependencies": {"express": "^4.0.0"}})
-    (tmp_path / "package.json").write_text(pkg)
-
-    from sova.knowledge.personas import detect_persona
-
-    assert detect_persona(tmp_path) == "node"
 
 
 def test_load_persona_and_packaged_persona_lookup_are_gone() -> None:

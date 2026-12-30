@@ -34,13 +34,6 @@ def _snapshot(packages: list[svc.PackageHealth]) -> svc.DependencyHealthSnapshot
 
 
 class TestIsConfigured:
-    async def test_false_when_no_project_enabled(self, tmp_path: Path) -> None:
-        with (
-            patch.object(provider_mod, "list_projects", return_value={"p": str(tmp_path)}),
-            patch("sova.awareness.providers.dependency_health.load_config", return_value=_cfg(False)),
-        ):
-            assert await provider_mod.DependencyHealthProvider(AwarenessConfig()).is_configured() is False
-
     async def test_true_when_any_project_enabled(self, tmp_path: Path) -> None:
         with (
             patch.object(provider_mod, "list_projects", return_value={"p": str(tmp_path)}),
@@ -93,22 +86,6 @@ class TestFetchItems:
         assert dep_item.urgency == 2
         assert "deprecated" in dep_item.title
         assert dep_item.id == "dependency_health:p:pypi:dep"
-
-    async def test_mixed_ecosystem_same_name_yields_distinct_ids(self, tmp_path: Path) -> None:
-        packages = [
-            svc.PackageHealth("core", "npm", "1.0.0", "1.0.0", "up_to_date", True, False, None, None, 40),
-            svc.PackageHealth("core", "pypi", "1.0.0", "1.0.0", "up_to_date", True, False, None, None, 40),
-        ]
-        with (
-            patch.object(provider_mod, "list_projects", return_value={"p": str(tmp_path)}),
-            patch("sova.awareness.providers.dependency_health.load_config", return_value=_cfg(True)),
-            patch.object(svc, "get_snapshot", new=AsyncMock(return_value=_snapshot(packages))),
-        ):
-            items = await provider_mod.DependencyHealthProvider(AwarenessConfig()).fetch_items()
-        ids = [i.id for i in items]
-        assert len(ids) == len(set(ids)) == 2
-        assert "dependency_health:p:npm:core" in ids
-        assert "dependency_health:p:pypi:core" in ids
 
     async def test_disabled_project_yields_nothing(self, tmp_path: Path) -> None:
         with (

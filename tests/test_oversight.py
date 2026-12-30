@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
-from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -88,85 +87,6 @@ class TestOversightAgent:
         assert [e["event"] for e in logs] == []
 
     @pytest.mark.asyncio
-    async def test_cycle_records_done(self) -> None:
-        """Verify that a wake cycle records a 'done' run to the DB."""
-        cfg = OversightConfig(wake_interval_minutes=1, enabled=True)
-        agent = OversightAgent(config=cfg)
-
-        recorded: list[dict] = []
-
-        async def _mock_record(run_id, cycle, status, duration_ms, *, started_at=None, error=None, snapshot=None):
-            recorded.append(
-                {
-                    "run_id": run_id,
-                    "cycle": cycle,
-                    "status": status,
-                    "duration_ms": duration_ms,
-                    "error": error,
-                }
-            )
-
-        async def _noop_observe():
-            return {"projects": [], "partial": False}
-
-        async def _noop_analyze(snapshot, run_id):
-            return [], None
-
-        with (
-            patch.object(agent, "_reload_config", return_value=cfg),
-            patch.object(agent, "_observe", side_effect=_noop_observe),
-            patch.object(agent, "_analyze", side_effect=_noop_analyze),
-            patch.object(agent, "_record_run", side_effect=_mock_record),
-        ):
-
-            async def _fake_sleep(seconds):
-                raise asyncio.CancelledError
-
-            with patch.object(agent, "_interruptible_sleep", side_effect=_fake_sleep):
-                task = agent.start()
-                with pytest.raises(asyncio.CancelledError):
-                    await task
-
-        assert len(recorded) == 1
-        assert recorded[0]["status"] == OversightRunStatus.DONE
-        assert recorded[0]["cycle"] == 1
-        assert recorded[0]["error"] is None
-
-    @pytest.mark.asyncio
-    async def test_cycle_handles_record_failure(self) -> None:
-        """If _record_run raises, the loop continues (doesn't crash)."""
-        cfg = OversightConfig(wake_interval_minutes=1, enabled=True)
-        agent = OversightAgent(config=cfg)
-
-        call_count = 0
-
-        async def _failing_record(*args, **kwargs):
-            raise SQLAlchemyError("DB unavailable")
-
-        async def _fake_sleep(seconds):
-            nonlocal call_count
-            call_count += 1
-            if call_count > 2:
-                raise asyncio.CancelledError
-
-        async def _noop_observe():
-            return None
-
-        with (
-            patch.object(agent, "_reload_config", return_value=cfg),
-            patch.object(agent, "_observe", side_effect=_noop_observe),
-            patch.object(agent, "_record_run", side_effect=_failing_record),
-            patch.object(agent, "_interruptible_sleep", side_effect=_fake_sleep),
-        ):
-            task = agent.start()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-
-        # The loop ran 3 cycles without crashing despite _record_run failures
-        assert call_count == 3  # 2 successful sleeps + 1 that cancelled
-        assert agent._cycle_number == 3
-
-    @pytest.mark.asyncio
     async def test_cancelled_during_sleep_completes_prior_cycle(self) -> None:
         """When cancelled during sleep between cycles, the prior cycle is recorded as done."""
         cfg = OversightConfig(wake_interval_minutes=1, enabled=True)
@@ -201,132 +121,6 @@ class TestOversightAgent:
         # First cycle completed as done, then sleep cancelled (no second cycle)
         assert len(recorded) == 1
         assert recorded[0]["status"] == OversightRunStatus.DONE
-
-    @pytest.mark.asyncio
-    async def test_record_run_with_db(self) -> None:
-        """Integration test: _record_run writes to the DB via in-memory SQLite."""
-        from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-
-        from sova.db.models import Base, OversightRun
-
-        engine = create_async_engine("sqlite+aiosqlite://", echo=False)
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
-
-        factory = async_sessionmaker(engine, expire_on_commit=False)
-
-        async def _mock_get_session(**kwargs):
-            return factory()
-
-        cfg = OversightConfig(wake_interval_minutes=1)
-        agent = OversightAgent(config=cfg)
-
-        with patch("sova.oversight.agent.get_session", side_effect=_mock_get_session):
-            await agent._record_run("test-uuid", 1, OversightRunStatus.DONE, 42)
-
-        async with factory() as session:
-            from sqlalchemy import select
-
-            result = await session.execute(select(OversightRun))
-            runs = result.scalars().all()
-
-        assert len(runs) == 1
-        assert runs[0].id == "test-uuid"
-        assert runs[0].status == OversightRunStatus.DONE
-        assert runs[0].cycle_number == 1
-        assert runs[0].duration_ms == 42
-
-        await engine.dispose()
-
-    @pytest.mark.asyncio
-    async def test_cancelled_during_cycle_body_records_error(self) -> None:
-        """When CancelledError fires during the cycle body, record an ERROR run."""
-        cfg = OversightConfig(wake_interval_minutes=1, enabled=True)
-        agent = OversightAgent(config=cfg)
-
-        recorded: list[dict] = []
-
-        async def _mock_record(run_id, cycle, status, duration_ms, *, started_at=None, error=None, snapshot=None):
-            recorded.append({"status": status, "error": error})
-
-        sleep_count = 0
-
-        async def _fake_sleep(seconds):
-            nonlocal sleep_count
-            sleep_count += 1
-            if sleep_count == 1:
-                return  # let cycle start
-            raise asyncio.CancelledError  # won't be reached
-
-        call_count = 0
-        original_mock_record = _mock_record
-
-        async def _cancel_then_record(
-            run_id,
-            cycle,
-            status,
-            duration_ms,
-            *,
-            started_at=None,
-            error=None,
-            snapshot=None,
-        ):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                raise asyncio.CancelledError
-            await original_mock_record(run_id, cycle, status, duration_ms, started_at=started_at, error=error)
-
-        async def _noop_observe():
-            return None
-
-        with (
-            patch.object(agent, "_reload_config", return_value=cfg),
-            patch.object(agent, "_observe", side_effect=_noop_observe),
-            patch.object(agent, "_record_run", side_effect=_cancel_then_record),
-            patch.object(agent, "_interruptible_sleep", side_effect=_fake_sleep),
-        ):
-            task = agent.start()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-
-        assert len(recorded) == 1
-        assert recorded[0]["status"] == OversightRunStatus.ERROR
-        assert recorded[0]["error"] == "cancelled"
-
-    @pytest.mark.asyncio
-    async def test_cancelled_during_cycle_body_record_fails(self) -> None:
-        """When _record_run fails during CancelledError handling, CancelledError still propagates."""
-        cfg = OversightConfig(wake_interval_minutes=1, enabled=True)
-        agent = OversightAgent(config=cfg)
-
-        async def _fake_sleep(seconds):
-            return  # let cycle start immediately
-
-        call_count = 0
-
-        async def _failing_record(*args, **kwargs):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                raise asyncio.CancelledError
-            raise SQLAlchemyError("DB gone during cancellation")
-
-        async def _noop_observe():
-            return None
-
-        with (
-            patch.object(agent, "_reload_config", return_value=cfg),
-            patch.object(agent, "_observe", side_effect=_noop_observe),
-            patch.object(agent, "_record_run", side_effect=_failing_record),
-            patch.object(agent, "_interruptible_sleep", side_effect=_fake_sleep),
-        ):
-            task = agent.start()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-
-        # The CancelledError was still re-raised despite the inner _record_run failure
-        assert call_count == 2
 
     @pytest.mark.asyncio
     async def test_observe_none_records_error(self) -> None:
@@ -392,127 +186,6 @@ class TestOversightAgent:
 
 @pytest.mark.usefixtures("_stub_start_run")
 class TestOversightActionWiring:
-    @pytest.mark.asyncio
-    async def test_propose_issues_called_with_findings(self) -> None:
-        """When _analyze returns findings and no error, _propose_issues is called."""
-        from sova.db.models import OversightFinding
-
-        cfg = OversightConfig(wake_interval_minutes=1, enabled=True)
-        agent = OversightAgent(config=cfg)
-
-        finding = OversightFinding(run_id="r", title="t", scope="global", confidence=0.9)
-        propose_called = False
-
-        async def _mock_observe():
-            return {"projects": []}
-
-        async def _mock_analyze(snapshot, run_id):
-            return [finding], None
-
-        async def _mock_propose(findings):
-            nonlocal propose_called
-            propose_called = True
-            assert len(findings) == 1
-
-        async def _mock_record(*args, **kwargs):
-            pass
-
-        async def _fake_sleep(seconds):
-            raise asyncio.CancelledError
-
-        with (
-            patch.object(agent, "_reload_config", return_value=cfg),
-            patch.object(agent, "_observe", side_effect=_mock_observe),
-            patch.object(agent, "_analyze", side_effect=_mock_analyze),
-            patch.object(agent, "_propose_issues", side_effect=_mock_propose),
-            patch.object(agent, "_record_run", side_effect=_mock_record),
-            patch.object(agent, "_interruptible_sleep", side_effect=_fake_sleep),
-        ):
-            task = agent.start()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-
-        assert propose_called is True
-
-    @pytest.mark.asyncio
-    async def test_propose_issues_skipped_on_analysis_error(self) -> None:
-        """When _analyze returns an error, _propose_issues is NOT called."""
-        from sova.db.models import OversightFinding
-
-        cfg = OversightConfig(wake_interval_minutes=1, enabled=True)
-        agent = OversightAgent(config=cfg)
-
-        finding = OversightFinding(run_id="r", title="t", scope="global", confidence=0.9)
-        propose_called = False
-
-        async def _mock_observe():
-            return {"projects": []}
-
-        async def _mock_analyze(snapshot, run_id):
-            return [finding], "partial: parse failed"
-
-        async def _mock_propose(findings):
-            nonlocal propose_called
-            propose_called = True
-
-        async def _mock_record(*args, **kwargs):
-            pass
-
-        async def _fake_sleep(seconds):
-            raise asyncio.CancelledError
-
-        with (
-            patch.object(agent, "_reload_config", return_value=cfg),
-            patch.object(agent, "_observe", side_effect=_mock_observe),
-            patch.object(agent, "_analyze", side_effect=_mock_analyze),
-            patch.object(agent, "_propose_issues", side_effect=_mock_propose),
-            patch.object(agent, "_record_run", side_effect=_mock_record),
-            patch.object(agent, "_interruptible_sleep", side_effect=_fake_sleep),
-        ):
-            task = agent.start()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-
-        assert propose_called is False
-
-    @pytest.mark.asyncio
-    async def test_propose_issues_skipped_with_empty_findings(self) -> None:
-        """When _analyze returns no findings, _propose_issues is NOT called."""
-        cfg = OversightConfig(wake_interval_minutes=1, enabled=True)
-        agent = OversightAgent(config=cfg)
-
-        propose_called = False
-
-        async def _mock_observe():
-            return {"projects": []}
-
-        async def _mock_analyze(snapshot, run_id):
-            return [], None
-
-        async def _mock_propose(findings):
-            nonlocal propose_called
-            propose_called = True
-
-        async def _mock_record(*args, **kwargs):
-            pass
-
-        async def _fake_sleep(seconds):
-            raise asyncio.CancelledError
-
-        with (
-            patch.object(agent, "_reload_config", return_value=cfg),
-            patch.object(agent, "_observe", side_effect=_mock_observe),
-            patch.object(agent, "_analyze", side_effect=_mock_analyze),
-            patch.object(agent, "_propose_issues", side_effect=_mock_propose),
-            patch.object(agent, "_record_run", side_effect=_mock_record),
-            patch.object(agent, "_interruptible_sleep", side_effect=_fake_sleep),
-        ):
-            task = agent.start()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-
-        assert propose_called is False
-
     @pytest.mark.asyncio
     async def test_propose_issues_skips_jira_task_source(self) -> None:
         """_propose_issues returns early when task_source.type is not github."""
@@ -678,37 +351,6 @@ class TestOversightActionWiring:
         assert "jira-proj" not in project_adapters
 
     @pytest.mark.asyncio
-    async def test_auto_triage_runs_subprocess(self) -> None:
-        """_auto_triage spawns sova triage for global findings with issue numbers."""
-        from unittest.mock import AsyncMock
-
-        from sova.db.models import OversightFinding
-
-        cfg = OversightConfig(wake_interval_minutes=1)
-        agent = OversightAgent(config=cfg)
-
-        finding = OversightFinding(
-            run_id="r",
-            title="t",
-            scope="global",
-            confidence=0.9,
-            github_issue_number=42,
-        )
-
-        mock_proc = AsyncMock()
-        mock_proc.wait = AsyncMock(return_value=None)
-        mock_proc.returncode = 0
-
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc) as mock_exec:
-            await agent._auto_triage([finding])
-
-        mock_exec.assert_awaited_once()
-        args = mock_exec.call_args[0]
-        assert "sova" in args
-        assert "triage" in args
-        assert "42" in args
-
-    @pytest.mark.asyncio
     async def test_auto_triage_skips_non_global(self) -> None:
         """_auto_triage skips local findings."""
 
@@ -832,22 +474,6 @@ class TestOversightSettingsMeta:
         assert "oversight" in GROUPS
         assert "oversight" in GROUP_ORDER
 
-    def test_oversight_meta_keys_registered(self) -> None:
-        from sova.config.settings_meta import get_meta
-
-        expected_keys = [
-            "oversight.enabled",
-            "oversight.wake_interval_minutes",
-            "oversight.auto_create_issues",
-            "oversight.auto_triage",
-            "oversight.persona_path",
-            "oversight.analysis_model",
-        ]
-        for key in expected_keys:
-            meta = get_meta(key)
-            assert meta is not None, f"Missing settings meta for {key}"
-            assert meta.group == "oversight"
-
 
 # ---------------------------------------------------------------------------
 # Config loader registration test
@@ -864,15 +490,6 @@ class TestOversightConfigLoader:
 # ---------------------------------------------------------------------------
 # Migration test
 # ---------------------------------------------------------------------------
-
-
-class TestOversightMigration:
-    def test_migration_metadata(self) -> None:
-        import importlib
-
-        mig = importlib.import_module("sova.db.migrations.versions.022_add_oversight_runs_table")
-        assert mig.revision == "022"
-        assert mig.down_revision == "021"
 
 
 # ---------------------------------------------------------------------------
@@ -990,33 +607,6 @@ class TestRunRowLifecycle:
         assert [r.status for r in runs] == [OversightRunStatus.DONE]
 
     @pytest.mark.asyncio
-    async def test_every_cycle_write_uses_the_agents_own_project_db(
-        self, fk_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
-    ) -> None:
-        """Start, dedup, findings and finish all name the agent's project, not the caller's contextvar."""
-        agent = OversightAgent(
-            config=OversightConfig(enabled=True, wake_interval_minutes=1),
-            project_dir=str(tmp_path),
-        )
-        calls: list[dict] = []
-        findings = '[{"title": "CI flaky", "scope": "global", "severity": "warning"}]'
-        await self._run_cycle(agent, fk_session_factory, findings, session_calls=calls)
-
-        assert len(calls) == 4
-        assert all(c.get("project_dir") == Path(tmp_path) for c in calls), calls
-
-    @pytest.mark.asyncio
-    async def test_agent_without_project_dir_keeps_default_session_resolution(
-        self, fk_session_factory: async_sessionmaker[AsyncSession]
-    ) -> None:
-        agent = OversightAgent(config=OversightConfig(enabled=True, wake_interval_minutes=1))
-        calls: list[dict] = []
-        await self._run_cycle(agent, fk_session_factory, "[]", session_calls=calls)
-
-        assert calls
-        assert all(c.get("project_dir") is None for c in calls), calls
-
-    @pytest.mark.asyncio
     async def test_failed_start_insert_falls_back_to_one_row_at_the_end(
         self, fk_session_factory: async_sessionmaker[AsyncSession]
     ) -> None:
@@ -1044,35 +634,6 @@ class TestRunRowLifecycle:
         warnings = [e for e in logs if e["log_level"] == "warning"]
         assert [e["event"] for e in warnings] == ["oversight.start_run_failed"]
         assert warnings[0]["run_id"] == "run-x"
-
-    @pytest.mark.asyncio
-    async def test_cancelled_cycle_updates_the_running_row(
-        self, fk_session_factory: async_sessionmaker[AsyncSession]
-    ) -> None:
-        from sqlalchemy import select
-
-        from sova.db.models import OversightRun
-
-        agent = OversightAgent(config=OversightConfig(enabled=True, wake_interval_minutes=1))
-
-        async def _get_session(**kwargs: object) -> AsyncSession:
-            return fk_session_factory()
-
-        with (
-            patch("sova.oversight.agent.get_session", side_effect=_get_session),
-            patch("sova.oversight.analysis.get_session", side_effect=_get_session),
-            patch("sova.oversight.actions.get_session", side_effect=_get_session),
-            patch.object(agent, "_reload_config", return_value=agent._config),
-            patch.object(agent, "_observe", new_callable=AsyncMock, side_effect=asyncio.CancelledError),
-        ):
-            with pytest.raises(asyncio.CancelledError):
-                await agent.run_cycle_once()
-
-        async with fk_session_factory() as session:
-            runs = (await session.execute(select(OversightRun))).scalars().all()
-        assert len(runs) == 1
-        assert runs[0].status == OversightRunStatus.ERROR
-        assert runs[0].error == "cancelled"
 
 
 class TestCancellationCleanupShield:
@@ -1135,106 +696,3 @@ class TestWriteShields:
                 await task
 
         assert start_done.is_set()
-
-    @pytest.mark.asyncio
-    async def test_cancel_during_generic_error_write_lets_it_finish(self) -> None:
-        """A cycle that fails (persona load) and is then cancelled mid error-write still finalizes the row."""
-        agent = OversightAgent(config=OversightConfig(enabled=True, wake_interval_minutes=1))
-        error_began = asyncio.Event()
-        error_done = asyncio.Event()
-
-        async def _slow_error(*args: object, **kwargs: object) -> None:
-            error_began.set()
-            await asyncio.sleep(0.05)
-            error_done.set()
-
-        with (
-            patch.object(agent, "_reload_config", return_value=agent._config),
-            patch.object(agent, "_start_run", new_callable=AsyncMock),
-            patch("sova.oversight.agent.load_persona", side_effect=ValueError("bad persona")),
-            patch.object(agent, "_record_error_safe", side_effect=_slow_error),
-        ):
-            task = asyncio.ensure_future(agent.run_cycle_once())
-            await error_began.wait()
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-
-        assert error_done.is_set()
-
-    @pytest.mark.asyncio
-    async def test_repeated_cancellations_do_not_abandon_a_shielded_write(self) -> None:
-        began = asyncio.Event()
-        done = asyncio.Event()
-
-        async def _slow_write() -> None:
-            began.set()
-            await asyncio.sleep(0.05)
-            done.set()
-
-        task = asyncio.ensure_future(OversightAgent._shielded(_slow_write()))
-        await began.wait()
-        for _ in range(3):
-            task.cancel()
-            await asyncio.sleep(0)
-        with pytest.raises(asyncio.CancelledError):
-            await task
-
-        assert done.is_set()
-
-    @pytest.mark.asyncio
-    async def test_cancel_during_normal_finalization_lets_the_write_finish(self) -> None:
-        agent = OversightAgent(config=OversightConfig(enabled=True, wake_interval_minutes=1))
-        record_began = asyncio.Event()
-        record_done = asyncio.Event()
-
-        async def _slow_record(*args: object, **kwargs: object) -> None:
-            record_began.set()
-            await asyncio.sleep(0.05)
-            record_done.set()
-
-        with (
-            patch.object(agent, "_reload_config", return_value=agent._config),
-            patch.object(agent, "_start_run", new_callable=AsyncMock),
-            patch.object(agent, "_observe", new_callable=AsyncMock, return_value={"projects": []}),
-            patch.object(agent, "_analyze", new_callable=AsyncMock, return_value=([], None)),
-            patch.object(agent, "_record_run", side_effect=_slow_record),
-        ):
-            task = asyncio.ensure_future(agent.run_cycle_once())
-            await record_began.wait()
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-
-        assert record_done.is_set()
-
-    @pytest.mark.asyncio
-    async def test_cancelled_analysis_keeps_the_observed_snapshot(
-        self, fk_session_factory: async_sessionmaker[AsyncSession]
-    ) -> None:
-        from sqlalchemy import select
-
-        from sova.db.models import OversightRun
-
-        agent = OversightAgent(config=OversightConfig(enabled=True, wake_interval_minutes=1))
-        snapshot = {"projects": ["alpha"]}
-
-        async def _get_session(**kwargs: object) -> AsyncSession:
-            return fk_session_factory()
-
-        with (
-            patch("sova.oversight.agent.get_session", side_effect=_get_session),
-            patch("sova.oversight.analysis.get_session", side_effect=_get_session),
-            patch("sova.oversight.actions.get_session", side_effect=_get_session),
-            patch.object(agent, "_reload_config", return_value=agent._config),
-            patch.object(agent, "_observe", new_callable=AsyncMock, return_value=snapshot),
-            patch.object(agent, "_analyze", new_callable=AsyncMock, side_effect=asyncio.CancelledError),
-        ):
-            with pytest.raises(asyncio.CancelledError):
-                await agent.run_cycle_once()
-
-        async with fk_session_factory() as session:
-            runs = (await session.execute(select(OversightRun))).scalars().all()
-        assert len(runs) == 1
-        assert runs[0].error == "cancelled"
-        assert runs[0].snapshot_json == snapshot

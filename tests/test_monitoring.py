@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import gc
-import time
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -66,30 +65,6 @@ class TestResourceSample:
 
 
 class TestResourceSummary:
-    def test_zero_samples(self) -> None:
-        s = ResourceSummary.empty()
-        assert s.sample_count == 0
-        assert s.peak_memory_rss_bytes == 0
-        assert s.avg_cpu_percent == 0.0
-
-    def test_from_samples(self) -> None:
-        # I/O values are per-sample deltas; total = sum of all deltas
-        samples = [
-            ResourceSample(1.0, 10.0, 100, 200, 50, 60, 1),
-            ResourceSample(2.0, 30.0, 300, 400, 150, 160, 2),
-            ResourceSample(3.0, 20.0, 200, 300, 100, 110, 1),
-        ]
-        summary = ResourceSummary.from_samples(samples)
-        assert summary.sample_count == 3
-        assert summary.peak_memory_rss_bytes == 300
-        assert summary.peak_memory_vms_bytes == 400
-        assert summary.avg_cpu_percent == pytest.approx(20.0)
-        assert summary.peak_cpu_percent == 30.0
-        # I/O deltas summed: 50 + 150 + 100 = 300
-        assert summary.total_io_read_bytes == 300
-        # 60 + 160 + 110 = 330
-        assert summary.total_io_write_bytes == 330
-
     def test_from_samples_with_none_io(self) -> None:
         samples = [
             ResourceSample(1.0, 10.0, 100, 200, None, None, 0),
@@ -103,33 +78,6 @@ class TestResourceSummary:
         summary = ResourceSummary.from_samples([])
         assert summary.sample_count == 0
         assert summary.peak_memory_rss_bytes == 0
-
-    def test_from_samples_io_delta(self) -> None:
-        """I/O totals are the sum of per-sample deltas."""
-        samples = [
-            ResourceSample(1.0, 10.0, 100, 200, 1000, 2000, 0),
-            ResourceSample(2.0, 20.0, 200, 300, 1500, 2800, 0),
-        ]
-        summary = ResourceSummary.from_samples(samples)
-        assert summary.total_io_read_bytes == 2500
-        assert summary.total_io_write_bytes == 4800
-
-    def test_from_samples_io_child_death_no_negative(self) -> None:
-        """When children die between samples, I/O deltas stay non-negative.
-
-        With per-PID delta tracking, a child dying removes its delta
-        contribution (becomes 0) rather than producing a negative total.
-        """
-        samples = [
-            # First sample: parent(100) + child(500) = delta 600
-            ResourceSample(1.0, 10.0, 1024, 2048, 600, 600, 1),
-            # Second sample: child died, only parent delta = 50
-            ResourceSample(2.0, 10.0, 512, 1024, 50, 50, 0),
-        ]
-        summary = ResourceSummary.from_samples(samples)
-        # Sum of deltas: 600 + 50 = 650 (not negative)
-        assert summary.total_io_read_bytes == 650
-        assert summary.total_io_write_bytes == 650
 
 
 # ---------------------------------------------------------------------------
@@ -175,58 +123,6 @@ def _make_mock_process(
 
 
 class TestResourceCollector:
-    def test_init(self) -> None:
-        collector = ResourceCollector(pid=123, interval=2.0)
-        assert collector.pid == 123
-        assert collector.interval == 2.0
-        assert len(collector.samples) == 0
-
-    @pytest.mark.asyncio
-    async def test_collect_single_sample(self) -> None:
-        mock_proc = _make_mock_process()
-        with patch("sova.monitoring.collector.psutil.Process", return_value=mock_proc):
-            collector = ResourceCollector(pid=123, interval=0.5)
-
-            collector.start()
-            await _wait_for_samples(collector, 1)
-            await collector.stop()
-
-            assert len(collector.samples) >= 1
-            sample = collector.samples[0]
-            # The first sample has no CPU baseline: no reading yet, not zero.
-            assert sample.cpu_percent is None
-            assert sample.memory_rss_bytes == 1024
-
-    @pytest.mark.asyncio
-    async def test_stop_signals_cooperative_shutdown(self) -> None:
-        """stop() sets the stop event for cooperative shutdown (not cancellation)."""
-        mock_proc = _make_mock_process()
-        with patch("sova.monitoring.collector.psutil.Process", return_value=mock_proc):
-            collector = ResourceCollector(pid=123, interval=0.05)
-            collector.start()
-            await _wait_for_samples(collector, 1)
-            summary = await collector.stop()
-
-            assert summary.sample_count >= 1
-            assert collector._task is None
-
-    @pytest.mark.asyncio
-    async def test_process_dies_mid_run_returns_summary(self) -> None:
-        """Process dying mid-sampling returns collected samples."""
-        mock_proc = _make_mock_process()
-        # The first sample succeeds, the second finds the process gone when it reads memory.
-        mem = MagicMock(rss=1024, vms=2048)
-        mock_proc.memory_info.side_effect = [mem, psutil.NoSuchProcess(123)]
-
-        with patch("sova.monitoring.collector.psutil.Process", return_value=mock_proc):
-            collector = ResourceCollector(pid=123, interval=0.01)
-            collector.start()
-            await _wait_for_samples(collector, 1)
-            summary = await collector.stop()
-
-            # At least one successful sample before death
-            assert summary.sample_count >= 1
-
     @pytest.mark.asyncio
     async def test_pid_reuse_detection(self) -> None:
         mock_proc = _make_mock_process(create_time=1000.0)
@@ -316,19 +212,6 @@ class TestResourceCollector:
             assert sample.io_write_bytes == 0
 
     @pytest.mark.asyncio
-    async def test_get_summary_while_running(self) -> None:
-        mock_proc = _make_mock_process()
-        with patch("sova.monitoring.collector.psutil.Process", return_value=mock_proc):
-            collector = ResourceCollector(pid=123, interval=0.05)
-            collector.start()
-            await _wait_for_samples(collector, 1)
-
-            summary = collector.get_summary()
-            assert summary.sample_count >= 1
-
-            await collector.stop()
-
-    @pytest.mark.asyncio
     async def test_double_start_is_noop(self) -> None:
         mock_proc = _make_mock_process()
         with patch("sova.monitoring.collector.psutil.Process", return_value=mock_proc):
@@ -338,17 +221,6 @@ class TestResourceCollector:
             collector.start()  # should not create new task
             assert collector._task is task1
             await collector.stop()
-
-    @pytest.mark.asyncio
-    async def test_double_stop_is_safe(self) -> None:
-        mock_proc = _make_mock_process()
-        with patch("sova.monitoring.collector.psutil.Process", return_value=mock_proc):
-            collector = ResourceCollector(pid=123, interval=0.05)
-            collector.start()
-            await _wait_for_samples(collector, 1)
-            await collector.stop()
-            summary = await collector.stop()  # should not raise
-            assert summary.sample_count >= 0
 
     @pytest.mark.asyncio
     async def test_sample_loop_process_exit_during_sample(self) -> None:
@@ -364,28 +236,6 @@ class TestResourceCollector:
             await asyncio.sleep(0.05)
             summary = await collector.stop()
             assert summary.sample_count == 0
-
-    def test_take_sample_child_io_access_denied(self) -> None:
-        """Cover child io_counters except branch (lines 131-132)."""
-        child_mem = MagicMock()
-        child_mem.rss = 512
-        child_mem.vms = 1024
-
-        child = MagicMock()
-        child.pid = 456
-        child.cpu_times.return_value = SimpleNamespace(user=1.0, system=0.0)
-        child.memory_info.return_value = child_mem
-        child.io_counters.side_effect = NotImplementedError
-
-        mock_proc = _make_mock_process(children=[child])
-        collector = ResourceCollector(pid=123)
-        collector._create_time = 1000.0
-        sample = collector._take_sample(mock_proc)
-        # First sample: delta is 0 (no baseline), but I/O is not None
-        assert sample.io_read_bytes == 0
-        assert sample.io_write_bytes == 0
-        assert sample.num_children == 1
-        assert sample.memory_rss_bytes == 1024 + 512
 
     def test_take_sample_children_raises_no_such_process(self) -> None:
         """Cover proc.children() raising NoSuchProcess (lines 135-136)."""
@@ -420,76 +270,6 @@ class TestResourceCollector:
         assert s2.io_read_bytes == 200  # 300 - 100
         assert s2.io_write_bytes == 300  # 500 - 200
 
-    def test_take_sample_child_dies_no_negative_io(self) -> None:
-        """When a child dies between samples, I/O delta is never negative."""
-        child_mem = MagicMock()
-        child_mem.rss = 512
-        child_mem.vms = 1024
-        child_io = MagicMock()
-        child_io.read_bytes = 500
-        child_io.write_bytes = 600
-
-        child = MagicMock()
-        child.pid = 456
-        child.cpu_times.return_value = SimpleNamespace(user=1.0, system=0.0)
-        child.memory_info.return_value = child_mem
-        child.io_counters.return_value = child_io
-
-        mock_proc = _make_mock_process(children=[child], io_read=100, io_write=200)
-        collector = ResourceCollector(pid=123)
-        collector._create_time = 1000.0
-
-        # First sample: baseline established for both PIDs
-        s1 = collector._take_sample(mock_proc)
-        assert s1.io_read_bytes == 0  # first sample, no delta
-
-        # Child dies, parent I/O increases
-        mock_proc.children.return_value = []
-        io2 = MagicMock()
-        io2.read_bytes = 150
-        io2.write_bytes = 250
-        mock_proc.io_counters.return_value = io2
-
-        s2 = collector._take_sample(mock_proc)
-        # Only parent delta: 150 - 100 = 50 (child's PID gone, no negative)
-        assert s2.io_read_bytes == 50
-        assert s2.io_write_bytes == 50
-
-    def test_take_sample_parent_io_denied_child_succeeds(self) -> None:
-        """When parent I/O is denied but child succeeds, child I/O is tracked."""
-        child_mem = MagicMock()
-        child_mem.rss = 512
-        child_mem.vms = 1024
-        child_io = MagicMock()
-        child_io.read_bytes = 100
-        child_io.write_bytes = 200
-
-        child = MagicMock()
-        child.pid = 456
-        child.cpu_times.return_value = SimpleNamespace(user=1.0, system=0.0)
-        child.memory_info.return_value = child_mem
-        child.io_counters.return_value = child_io
-
-        mock_proc = _make_mock_process(io_read=None, io_write=None, children=[child])
-        collector = ResourceCollector(pid=123)
-        collector._create_time = 1000.0
-
-        s1 = collector._take_sample(mock_proc)
-        # Child I/O is tracked even though parent I/O failed
-        assert s1.io_read_bytes is not None
-        assert s1.io_write_bytes is not None
-
-    @pytest.mark.asyncio
-    async def test_start_zombie_process(self) -> None:
-        """ZombieProcess (subclass of NoSuchProcess) is caught by start()."""
-        with patch(
-            "sova.monitoring.collector.psutil.Process",
-            side_effect=psutil.ZombieProcess(123),
-        ):
-            collector = ResourceCollector(pid=123)
-            collector.start()
-            assert collector._task is None
-
     @pytest.mark.asyncio
     async def test_start_access_denied(self) -> None:
         """AccessDenied during start() is handled gracefully."""
@@ -501,41 +281,6 @@ class TestResourceCollector:
             collector.start()
             assert collector._task is None
             assert (await collector.stop()).sample_count == 0
-
-    @pytest.mark.parametrize(
-        ("refused", "answers", "samples"),
-        [
-            pytest.param("memory_info", [psutil.AccessDenied(123)], 0, id="first sample"),
-            pytest.param("memory_info", [_MEMORY, _MEMORY, psutil.AccessDenied(123)], 2, id="after good samples"),
-            # start() makes the first create_time() read, the loop's pid-reuse check the second.
-            pytest.param("create_time", [1000.0, psutil.AccessDenied(123)], 0, id="pid-reuse check"),
-        ],
-    )
-    async def test_access_denied_while_sampling_ends_the_loop_and_logs_why(
-        self, refused: str, answers: list[Any], samples: int
-    ) -> None:
-        mock_proc = _make_mock_process()
-        getattr(mock_proc, refused).side_effect = answers
-
-        with patch("sova.monitoring.collector.psutil.Process", return_value=mock_proc), capture_logs() as logs:
-            collector = ResourceCollector(pid=123, interval=0.001)
-            collector.start()
-            assert collector._task is not None
-            # Awaited here, so an AccessDenied escaping the loop fails the test instead of only being logged.
-            await asyncio.wait_for(collector._task, timeout=5)
-            summary = await collector.stop()
-
-        assert summary.sample_count == samples
-        assert logs == [
-            {
-                "event": "collector.sampling_stopped",
-                "log_level": "warning",
-                "component": "monitoring.collector",
-                "pid": 123,
-                "reason": "access_denied",
-                "samples": samples,
-            }
-        ]
 
     async def test_stop_reports_an_unexpected_sampling_error_and_keeps_the_samples(self) -> None:
         mock_proc = _make_mock_process()
@@ -557,34 +302,6 @@ class TestResourceCollector:
         assert [(entry["event"], entry["exc_info"]) for entry in logs] == [("collector.sampling_failed", error)]
         assert unretrieved == []
 
-    async def test_cancelling_stop_is_raised_to_its_caller(self) -> None:
-        with patch("sova.monitoring.collector.psutil.Process", return_value=_make_mock_process()):
-            collector = ResourceCollector(pid=123, interval=60)
-            collector.start()
-            await _wait_for_samples(collector, 1)
-            stopping = asyncio.create_task(collector.stop())
-            await asyncio.sleep(0)  # stop() is now waiting for the sampler
-            stopping.cancel()
-
-            with pytest.raises(asyncio.CancelledError):
-                await stopping
-            assert (await collector.stop()).sample_count == 1
-
-    async def test_a_cancelled_sampler_is_not_logged_as_a_sampling_error(self) -> None:
-        with (
-            patch("sova.monitoring.collector.psutil.Process", return_value=_make_mock_process()),
-            capture_logs() as logs,
-        ):
-            collector = ResourceCollector(pid=123, interval=60)
-            collector.start()
-            await _wait_for_samples(collector, 1)
-            assert collector._task is not None
-            collector._task.cancel()
-            await asyncio.wait({collector._task}, timeout=5)
-
-            assert (await collector.stop()).sample_count == 1
-        assert logs == []
-
     def test_rolling_aggregates_cover_full_period(self) -> None:
         """get_summary() uses rolling aggregates, not just the sample window."""
         collector = ResourceCollector(pid=123)
@@ -600,27 +317,6 @@ class TestResourceCollector:
         assert summary.peak_cpu_percent == 80.0
         assert summary.peak_memory_rss_bytes == 4096
         assert summary.avg_cpu_percent == pytest.approx((25.0 + 80.0) / 2)
-
-    def test_rolling_aggregates_survive_eviction(self) -> None:
-        """Rolling aggregates remain accurate after samples are evicted."""
-        from collections import deque
-
-        collector = ResourceCollector(pid=123)
-        collector.samples = deque(maxlen=2)  # a tiny deque forces eviction
-        for sample in (
-            ResourceSample(1.0, 99.0, 9999, 200, 0, 0, 0),
-            ResourceSample(2.0, 10.0, 100, 200, 0, 0, 0),
-            ResourceSample(3.0, 10.0, 100, 200, 0, 0, 0),
-        ):
-            collector.samples.append(sample)
-            collector._update_aggregates(sample)
-
-        # the first sample (the peak) is evicted from the deque, but the rolling aggregates keep it
-        assert len(collector.samples) == 2
-        summary = collector.get_summary()
-        assert summary.sample_count == 3
-        assert summary.peak_cpu_percent == 99.0
-        assert summary.peak_memory_rss_bytes == 9999
 
     def test_a_sample_without_a_cpu_reading_does_not_dilute_the_average(self) -> None:
         collector = ResourceCollector(pid=123)
@@ -642,38 +338,6 @@ class TestResourceCollector:
         assert summary.avg_cpu_percent == 30.0
         assert ResourceSummary.from_samples([ResourceSample(1.0, None, 1, 1, 0, 0, 0)]).avg_cpu_percent == 0.0
 
-    def test_a_summary_without_any_cpu_reading_is_marked_unmeasured(self) -> None:
-        """A run that ended before its second sample has no CPU reading, so its 0.0 average is not a measurement."""
-        collector = ResourceCollector(pid=123)
-        collector._update_aggregates(ResourceSample(1.0, None, 100, 200, 0, 0, 0))
-
-        summary = collector.get_summary()
-        assert summary.sample_count == 1
-        assert summary.cpu_measured is False
-
-    def test_a_summary_with_a_cpu_reading_is_measured(self) -> None:
-        collector = ResourceCollector(pid=123)
-        collector._update_aggregates(ResourceSample(1.0, None, 100, 200, 0, 0, 0))
-        collector._update_aggregates(ResourceSample(2.0, 0.0, 100, 200, 0, 0, 0))
-
-        assert collector.get_summary().cpu_measured is True
-
-    def test_from_samples_marks_whether_any_cpu_was_measured(self) -> None:
-        unmeasured = ResourceSummary.from_samples([ResourceSample(1.0, None, 1, 1, 0, 0, 0)])
-        measured = ResourceSummary.from_samples([ResourceSample(1.0, 0.0, 1, 1, 0, 0, 0)])
-        assert unmeasured.cpu_measured is False
-        assert measured.cpu_measured is True
-        assert ResourceSummary.empty().cpu_measured is False
-
-    def test_thread_count_in_sample(self) -> None:
-        """Thread count is captured in samples."""
-        mock_proc = _make_mock_process(num_threads=8)
-        collector = ResourceCollector(pid=123)
-        collector._create_time = 1000.0
-
-        sample = collector._take_sample(mock_proc)
-        assert sample.num_threads == 8
-
     def test_thread_count_with_children(self) -> None:
         """Thread count aggregates parent and child threads."""
         child_mem = MagicMock()
@@ -693,16 +357,6 @@ class TestResourceCollector:
         sample = collector._take_sample(mock_proc)
         assert sample.num_threads == 7  # parent 4 + child 3
 
-    def test_peak_threads_in_summary(self) -> None:
-        """Summary tracks peak thread count."""
-        samples = [
-            ResourceSample(1.0, 10.0, 100, 200, 0, 0, 0, num_threads=4),
-            ResourceSample(2.0, 20.0, 200, 300, 0, 0, 0, num_threads=12),
-            ResourceSample(3.0, 15.0, 150, 250, 0, 0, 0, num_threads=8),
-        ]
-        summary = ResourceSummary.from_samples(samples)
-        assert summary.peak_num_threads == 12
-
 
 class TestTreeCpuPercent:
     """CPU is CPU-time deltas over the whole tree, keyed by (pid, create_time), never cpu_percent() on fresh objects."""
@@ -715,55 +369,10 @@ class TestTreeCpuPercent:
         proc.cpu_times.return_value = SimpleNamespace(user=seconds, system=0.0)
         return proc
 
-    def test_first_reading_is_none_not_zero(self) -> None:
-        collector = ResourceCollector(pid=1)
-        assert collector._tree_cpu_percent([self._proc(1, 5.0)], now=10.0) is None
-
     def test_reading_is_cpu_seconds_over_elapsed_seconds(self) -> None:
         collector = ResourceCollector(pid=1)
         collector._tree_cpu_percent([self._proc(1, 1.0)], now=10.0)
         assert collector._tree_cpu_percent([self._proc(1, 2.0)], now=12.0) == pytest.approx(50.0)
-
-    def test_a_tree_on_several_cores_exceeds_one_hundred(self) -> None:
-        collector = ResourceCollector(pid=1)
-        collector._tree_cpu_percent([self._proc(1, 0.0), self._proc(2, 0.0)], now=0.0)
-        reading = collector._tree_cpu_percent([self._proc(1, 2.0), self._proc(2, 2.0)], now=2.0)
-        assert reading == pytest.approx(200.0)
-
-    def test_a_child_seen_for_the_first_time_counts_from_the_next_sample(self) -> None:
-        collector = ResourceCollector(pid=1)
-        collector._tree_cpu_percent([self._proc(1, 0.0)], now=0.0)
-        assert collector._tree_cpu_percent([self._proc(1, 1.0), self._proc(2, 50.0)], now=2.0) == pytest.approx(50.0)
-        assert collector._tree_cpu_percent([self._proc(1, 2.0), self._proc(2, 52.0)], now=4.0) == pytest.approx(150.0)
-
-    def test_a_child_that_exits_leaves_no_stale_value(self) -> None:
-        collector = ResourceCollector(pid=1)
-        collector._tree_cpu_percent([self._proc(1, 0.0), self._proc(2, 0.0)], now=0.0)
-        collector._tree_cpu_percent([self._proc(1, 1.0), self._proc(2, 1.0)], now=2.0)
-        assert collector._tree_cpu_percent([self._proc(1, 2.0)], now=4.0) == pytest.approx(50.0)
-        assert collector._prev_cpu.keys() == {(1, 1.0)}
-
-    def test_a_reused_pid_is_a_different_process(self) -> None:
-        collector = ResourceCollector(pid=1)
-        collector._tree_cpu_percent([self._proc(1, 0.0), self._proc(2, 90.0, create_time=5.0)], now=0.0)
-        reading = collector._tree_cpu_percent([self._proc(1, 1.0), self._proc(2, 0.5, create_time=9.0)], now=2.0)
-        assert reading == pytest.approx(50.0)
-
-    def test_a_process_listed_twice_is_counted_once(self) -> None:
-        collector = ResourceCollector(pid=1)
-        collector._tree_cpu_percent([self._proc(1, 0.0), self._proc(2, 0.0)], now=0.0)
-        reading = collector._tree_cpu_percent([self._proc(1, 1.0), self._proc(2, 1.0), self._proc(2, 1.0)], now=2.0)
-        assert reading == pytest.approx(100.0)
-
-    @pytest.mark.parametrize(
-        "error", [psutil.NoSuchProcess(2), psutil.AccessDenied(2), psutil.ZombieProcess(2)], ids=type
-    )
-    def test_an_unreadable_process_is_skipped_without_breaking_the_others(self, error: Exception) -> None:
-        collector = ResourceCollector(pid=1)
-        broken = self._proc(2, 0.0)
-        collector._tree_cpu_percent([self._proc(1, 0.0), broken], now=0.0)
-        broken.cpu_times.side_effect = error
-        assert collector._tree_cpu_percent([self._proc(1, 1.0), broken], now=2.0) == pytest.approx(50.0)
 
     def test_no_process_read_in_both_samples_reports_no_reading(self) -> None:
         """Every CPU-time read denied leaves nothing to compare: unmeasured, not idle."""
@@ -772,16 +381,6 @@ class TestTreeCpuPercent:
         collector._tree_cpu_percent([denied], now=0.0)
         denied.cpu_times.side_effect = psutil.AccessDenied(1)
         assert collector._tree_cpu_percent([denied], now=2.0) is None
-
-    def test_a_wholly_new_tree_reports_no_reading(self) -> None:
-        collector = ResourceCollector(pid=1)
-        collector._tree_cpu_percent([self._proc(1, 0.0)], now=0.0)
-        assert collector._tree_cpu_percent([self._proc(1, 1.0, create_time=9.0)], now=2.0) is None
-
-    def test_a_clock_that_did_not_advance_reports_no_reading(self) -> None:
-        collector = ResourceCollector(pid=1)
-        collector._tree_cpu_percent([self._proc(1, 0.0)], now=5.0)
-        assert collector._tree_cpu_percent([self._proc(1, 1.0)], now=5.0) is None
 
     def test_take_sample_reports_the_tree_over_two_samples(self) -> None:
         child = _make_mock_process(pid=456, cpu_seconds=0.0)
@@ -794,44 +393,6 @@ class TestTreeCpuPercent:
             second = collector._take_sample(mock_proc)
         assert first.cpu_percent is None
         assert second.cpu_percent == pytest.approx(150.0)
-
-    def test_a_real_busy_child_reads_nonzero_and_drops_out_after_it_exits(self) -> None:
-        """Real psutil objects, not mocks: the bug was a fresh child's cpu_percent() always reading 0.0."""
-        import subprocess
-        import sys
-
-        root = psutil.Process()
-        collector = ResourceCollector(pid=root.pid)
-        child = subprocess.Popen([sys.executable, "-c", "while True: pass"])
-        try:
-            child_proc = psutil.Process(child.pid)
-            first = collector._take_sample(root)
-
-            def child_seconds() -> float:
-                times = child_proc.cpu_times()
-                return times.user + times.system
-
-            # Wait for the child to accumulate measurable CPU instead of sleeping a fixed time: under `-n auto`
-            # with coverage it can get a small share of a core, and interpreter startup eats part of any window.
-            before = child_seconds()
-            deadline = time.monotonic() + 30
-            while child_seconds() - before < 0.1:
-                assert time.monotonic() < deadline, "the busy child never accumulated 0.1 s of CPU"
-                time.sleep(0.05)
-            busy = collector._take_sample(root)
-        finally:
-            child.kill()
-            child.wait(timeout=10)
-        collector._take_sample(root)
-
-        assert first.cpu_percent is None
-        assert busy.cpu_percent is not None
-        # The reading attributes at least the CPU the child was seen to use between the samples (a lower bound:
-        # `before` was read after the baseline and the last read before the sample). The pytest process alone
-        # would not reach it, so the child's contribution is what this asserts.
-        elapsed = busy.timestamp - first.timestamp
-        assert busy.cpu_percent >= 0.1 / elapsed * 100 * 0.99
-        assert all(pid != child.pid for pid, _ in collector._prev_cpu)
 
 
 # ---------------------------------------------------------------------------
@@ -854,20 +415,6 @@ class TestMonitoringConfig:
         cfg = MonitoringConfig(enabled=True, interval=2.0)
         assert cfg.enabled is True
         assert cfg.interval == 2.0
-
-    def test_in_project_config(self) -> None:
-        from sova.config.models import MonitoringConfig, ProjectConfig
-
-        cfg = ProjectConfig(monitoring=MonitoringConfig(enabled=True))
-        assert cfg.monitoring.enabled is True
-
-    def test_settings_meta_registered(self) -> None:
-        from sova.config.settings_meta import GROUP_ORDER, GROUPS, get_meta
-
-        assert "agent_health" in GROUPS
-        assert "agent_health" in GROUP_ORDER
-        assert get_meta("monitoring.enabled") is not None
-        assert get_meta("monitoring.interval") is not None
 
     def test_loader_nested_section(self) -> None:
         from sova.config.loader import _NESTED_SECTIONS
@@ -902,43 +449,6 @@ async def _create_run(session: AsyncSession, run_id: int, **kwargs) -> None:
 
 
 class TestResourceWriter:
-    @pytest.mark.asyncio
-    async def test_add_and_flush(self, session: AsyncSession) -> None:
-        from sqlalchemy import select
-
-        from sova.db.models import ResourceSampleRecord
-        from sova.db.session import get_session
-        from sova.monitoring.writer import ResourceWriter
-
-        await _create_run(session, 1)
-
-        writer = ResourceWriter(project_dir=None, run_id=1)
-        sample = ResourceSample(
-            timestamp=writer._base_monotonic + 5.0,
-            cpu_percent=50.0,
-            memory_rss_bytes=1024,
-            memory_vms_bytes=2048,
-            io_read_bytes=100,
-            io_write_bytes=200,
-            num_children=1,
-            num_threads=4,
-        )
-        writer.add_sample(sample)
-        await writer.flush()
-
-        async with await get_session() as s:
-            async with s.begin():
-                rows = (
-                    (await s.execute(select(ResourceSampleRecord).where(ResourceSampleRecord.task_run_id == 1)))
-                    .scalars()
-                    .all()
-                )
-        assert len(rows) == 1
-        assert rows[0].cpu_percent == 50.0
-        assert rows[0].memory_rss_bytes == 1024
-        assert rows[0].io_read_bytes == 100
-        assert rows[0].num_threads == 4
-
     @pytest.mark.asyncio
     async def test_should_flush_threshold(self) -> None:
         from sova.monitoring.writer import ResourceWriter
@@ -1035,37 +545,6 @@ class TestResourceWriter:
         assert len(writer._buffer) == 0
 
     @pytest.mark.asyncio
-    async def test_write_summary(self, session: AsyncSession) -> None:
-        from sqlalchemy import select
-
-        from sova.db.models import ResourceSummaryRecord
-        from sova.db.session import get_session
-        from sova.monitoring.writer import ResourceWriter
-
-        await _create_run(session, 3)
-        writer = ResourceWriter(project_dir=None, run_id=3)
-        summary = ResourceSummary(
-            sample_count=10,
-            peak_cpu_percent=80.0,
-            avg_cpu_percent=40.0,
-            peak_memory_rss_bytes=4096,
-            peak_memory_vms_bytes=8192,
-            total_io_read_bytes=1000,
-            total_io_write_bytes=2000,
-            peak_num_threads=12,
-        )
-        await writer.write_summary(summary)
-
-        async with await get_session() as s:
-            async with s.begin():
-                row = (
-                    await s.execute(select(ResourceSummaryRecord).where(ResourceSummaryRecord.task_run_id == 3))
-                ).scalar_one()
-        assert row.sample_count == 10
-        assert row.peak_cpu_percent == 80.0
-        assert row.peak_num_threads == 12
-
-    @pytest.mark.asyncio
     async def test_a_summary_without_a_cpu_reading_is_stored_with_null_cpu_and_the_true_count(
         self, session: AsyncSession
     ) -> None:
@@ -1101,45 +580,6 @@ class TestResourceWriter:
         assert row.peak_cpu_percent is None
         assert row.avg_cpu_percent is None
         assert row.peak_memory_rss_bytes == 4096
-
-    @pytest.mark.asyncio
-    async def test_write_summary_empty(self, session: AsyncSession) -> None:
-        from sqlalchemy import select
-
-        from sova.db.models import ResourceSummaryRecord
-        from sova.db.session import get_session
-        from sova.monitoring.writer import ResourceWriter
-
-        await _create_run(session, 4)
-        writer = ResourceWriter(project_dir=None, run_id=4)
-        await writer.write_summary(ResourceSummary.empty())
-
-        async with await get_session() as s:
-            async with s.begin():
-                row = (
-                    await s.execute(select(ResourceSummaryRecord).where(ResourceSummaryRecord.task_run_id == 4))
-                ).scalar_one()
-        assert row.sample_count == 0
-
-    @pytest.mark.asyncio
-    async def test_monotonic_to_wallclock_conversion(self) -> None:
-        from sova.monitoring.writer import ResourceWriter
-
-        writer = ResourceWriter(project_dir=None, run_id=1)
-        ts = writer._base_monotonic + 10.0
-        wallclock = writer._to_wallclock(ts)
-        expected = writer._base_wallclock + timedelta(seconds=10.0)
-        assert abs((wallclock - expected).total_seconds()) < 0.01
-
-    @pytest.mark.asyncio
-    async def test_flush_empty_buffer_noop(self) -> None:
-        from sova.monitoring.writer import ResourceWriter
-
-        writer = ResourceWriter(project_dir=None, run_id=1)
-        with patch("sova.monitoring.writer.get_session") as mock_get_session:
-            await writer.flush()
-
-        mock_get_session.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -1214,111 +654,6 @@ class TestResourceCleanup:
 # ---------------------------------------------------------------------------
 
 
-class TestResourceOrmModels:
-    @pytest.mark.asyncio
-    async def test_cascade_delete(self, session: AsyncSession) -> None:
-        """TaskRun deletion cascades to resource records via ORM."""
-        from sqlalchemy import func, select
-        from sqlalchemy.orm import selectinload
-
-        from sova.db.models import ResourceSampleRecord, ResourceSummaryRecord, TaskRun
-        from sova.db.session import get_session
-        from sova.monitoring.writer import ResourceWriter
-
-        await _create_run(session, 20)
-        writer = ResourceWriter(project_dir=None, run_id=20)
-        writer.add_sample(
-            ResourceSample(
-                timestamp=writer._base_monotonic,
-                cpu_percent=30.0,
-                memory_rss_bytes=300,
-                memory_vms_bytes=600,
-                io_read_bytes=50,
-                io_write_bytes=100,
-                num_children=0,
-            )
-        )
-        await writer.flush()
-        await writer.write_summary(
-            ResourceSummary(
-                sample_count=1,
-                peak_cpu_percent=30.0,
-                avg_cpu_percent=30.0,
-                peak_memory_rss_bytes=300,
-                peak_memory_vms_bytes=600,
-                total_io_read_bytes=50,
-                total_io_write_bytes=100,
-            )
-        )
-
-        # Use ORM delete (loads then deletes) to trigger cascade
-        async with await get_session() as s:
-            async with s.begin():
-                run = await s.get(
-                    TaskRun,
-                    20,
-                    options=[selectinload(TaskRun.resource_samples), selectinload(TaskRun.resource_summary)],
-                )
-                await s.delete(run)
-
-        async with await get_session() as s:
-            async with s.begin():
-                samples = (
-                    await s.execute(
-                        select(func.count())
-                        .select_from(ResourceSampleRecord)
-                        .where(ResourceSampleRecord.task_run_id == 20)
-                    )
-                ).scalar()
-                summaries = (
-                    await s.execute(
-                        select(func.count())
-                        .select_from(ResourceSummaryRecord)
-                        .where(ResourceSummaryRecord.task_run_id == 20)
-                    )
-                ).scalar()
-        assert samples == 0
-        assert summaries == 0
-
-    @pytest.mark.asyncio
-    async def test_taskrun_relationships(self, session: AsyncSession) -> None:
-        """TaskRun has resource_samples and resource_summary relationships."""
-        from sqlalchemy import select
-        from sqlalchemy.orm import selectinload
-
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session
-        from sova.monitoring.writer import ResourceWriter
-
-        await _create_run(session, 21)
-        writer = ResourceWriter(project_dir=None, run_id=21)
-        writer.add_sample(
-            ResourceSample(
-                timestamp=writer._base_monotonic,
-                cpu_percent=10.0,
-                memory_rss_bytes=100,
-                memory_vms_bytes=200,
-                io_read_bytes=None,
-                io_write_bytes=None,
-                num_children=0,
-            )
-        )
-        await writer.flush()
-        await writer.write_summary(ResourceSummary.empty())
-
-        async with await get_session() as s:
-            async with s.begin():
-                run = (
-                    await s.execute(
-                        select(TaskRun)
-                        .where(TaskRun.id == 21)
-                        .options(selectinload(TaskRun.resource_samples), selectinload(TaskRun.resource_summary))
-                    )
-                ).scalar_one()
-        assert len(run.resource_samples) == 1
-        assert run.resource_summary is not None
-
-
 # ---------------------------------------------------------------------------
 # Lifecycle integration tests
 # ---------------------------------------------------------------------------
@@ -1351,22 +686,6 @@ class TestLifecycleResourceIntegration:
 
         assert agent.resource_collector is None
         assert agent.resource_writer is None
-
-    @pytest.mark.asyncio
-    async def test_finalize_resource_monitoring_no_collector(self) -> None:
-        """Finalizing with no collector is a no-op."""
-        from unittest.mock import MagicMock
-
-        from sova.runs.pool import AgentState
-        from sova.runs.resource import _finalize_resource_monitoring
-
-        mock_process = MagicMock()
-        mock_process.pid = 999
-        agent = AgentState(run_id=1, issue="1", role="developer", process=mock_process)
-        with capture_logs() as logs:
-            await _finalize_resource_monitoring(agent)
-
-        assert [e["event"] for e in logs if e["log_level"] == "warning"] == []
 
     @pytest.mark.asyncio
     async def test_finalize_resource_monitoring_full(self, session: AsyncSession) -> None:

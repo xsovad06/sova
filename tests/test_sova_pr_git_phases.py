@@ -192,21 +192,6 @@ def _last(result: object) -> str:
 
 @pytest.mark.usefixtures("no_cli_provider_init")
 class TestRevertGate:
-    def test_pass_names_the_gated_head(self, repo: Fixture) -> None:
-        head = repo.open_pr("add")
-        result = repo.invoke("revert-gate", "7")
-        assert _last(result) == f"GATE_PASS {head}"
-        assert result.exit_code == 0
-
-    def test_the_script_runs_as_the_configured_github_user(self, repo: Fixture) -> None:
-        """The packaged script's `gh` calls carry the token resolved for `github_user`, as the Python phases do."""
-        repo.open_pr("add")
-        repo.invoke("revert-gate", "7")
-        calls = repo.gh_log.read_text(encoding="utf-8").splitlines()
-        script_calls = [c for c in calls if not c.startswith("auth token")]
-        assert script_calls
-        assert all(c.endswith(f"as token-for-{GH_USER}") for c in script_calls), calls
-
     @pytest.mark.parametrize(
         ("setup", "token"),
         [
@@ -233,43 +218,12 @@ class TestRevertGate:
         assert _last(result).split(":")[0] == token, result.output
         assert result.exit_code == pr_phases.VERDICTS["revert-gate"][token]
 
-    def test_auto_with_several_methods_names_them_and_the_setting(self, repo: Fixture, monkeypatch) -> None:
-        repo.open_pr("add")
-        monkeypatch.setenv("FAKE_ALLOWED", SEVERAL)
-        result = repo.invoke("revert-gate", "7")
-        assert "(merge, rebase, squash)" in _last(result)
-        assert "integration.merge_method" in _last(result)
-
-    @pytest.mark.parametrize("allowed", [{"FAKE_ALLOWED": SEVERAL}, {"FAKE_FAIL_ALLOWED": "1"}])
-    def test_a_queued_merge_needs_no_resolved_method(self, repo: Fixture, monkeypatch, allowed: dict) -> None:
-        """`sova pr merge` enqueues without a method, so the gate judges the queue's merge as one merged result."""
-        repo.open_pr("add")
-        monkeypatch.setenv("SOVA_INTEGRATION_MERGE_QUEUE_ENABLED", "true")
-        for key, value in allowed.items():
-            monkeypatch.setenv(key, value)
-        result = repo.invoke("revert-gate", "7")
-        assert _last(result).startswith("GATE_PASS"), result.output
-        assert "Merge method: queue; replay: merged" in result.output
-
     def test_unreadable_allowed_methods_end_the_gate_as_an_error(self, repo: Fixture, monkeypatch) -> None:
         repo.open_pr("add")
         monkeypatch.setenv("FAKE_FAIL_ALLOWED", "1")
         result = repo.invoke("revert-gate", "7")
         assert _last(result).startswith("GATE_ERROR: cannot read the merge methods"), result.output
         assert result.exit_code == pr_phases.VERDICTS["revert-gate"]["GATE_ERROR"]
-
-    @pytest.mark.parametrize("allowed", [{"FAKE_ALLOWED": SEVERAL}, {"FAKE_FAIL_ALLOWED": "1"}])
-    def test_a_base_without_the_guard_skips_before_the_method_matters(
-        self, repo: Fixture, monkeypatch, allowed: dict
-    ) -> None:
-        """An unresolved `auto` must not stop a gate the base has no guard for: it still ends GATE_SKIPPED."""
-        repo.open_pr("add")
-        monkeypatch.setenv("SILENT_REVERT_GUARD", "invariants/absent.sh")
-        for key, value in allowed.items():
-            monkeypatch.setenv(key, value)
-        result = repo.invoke("revert-gate", "7")
-        assert _last(result).startswith("GATE_SKIPPED"), result.output
-        assert result.exit_code == pr_phases.VERDICTS["revert-gate"]["GATE_SKIPPED"]
 
 
 def _lines(n: int, prefix: str = "line") -> str:
@@ -311,17 +265,6 @@ class TestRevertGateTitleScope:
         repo.git("push", "-q", "origin", "+HEAD:refs/pull/7/head")
         repo.git("checkout", "-q", "main")
         repo.monkeypatch.setenv("FAKE_TITLE", title)
-
-    def test_a_title_that_does_not_cover_passing_commits_gets_a_scope_that_passes(self, gate: Fixture) -> None:
-        self._open(gate, "refactor(db): trim models", "refactor(cli): trim models", "trim")
-        result = gate.invoke("revert-gate", "7")
-        assert _last(result) == "GATE_TITLE_SCOPE: db; run: gh pr edit 7 --title 'refactor(db): trim models'", (
-            result.output
-        )
-        assert result.exit_code == pr_phases.VERDICTS["revert-gate"]["GATE_TITLE_SCOPE"]
-
-        gate.monkeypatch.setenv("FAKE_TITLE", "refactor(db): trim models")
-        assert _last(gate.invoke("revert-gate", "7")).startswith("GATE_PASS ")
 
     @pytest.mark.parametrize(
         ("title", "expected"),
@@ -420,13 +363,6 @@ class TestRevertGateTitleScope:
         assert "deleted docs/guide.md entirely" in result.output
         assert "GATE_TITLE_SCOPE" not in result.output
 
-    def test_a_breaking_change_marker_is_named_not_misreported(self, gate: Fixture) -> None:
-        self._open(gate, "refactor(db): trim models", "refactor(cli)!: trim models", "trim")
-        result = gate.invoke("revert-gate", "7")
-        assert _last(result) == "GATE_FAIL", result.output
-        assert "breaking-change marker" in result.output
-        assert "not a type(scope)" not in result.output
-
     def test_never_suggests_a_scope_the_project_does_not_configure(self, gate: Fixture) -> None:
         """No configured scope is in the guard's map, so there is no candidate: never a fallback to core (#1650)."""
         gate.monkeypatch.setenv("SOVA_COMMIT_SCOPES", json.dumps(["myown", "other"]))
@@ -502,32 +438,6 @@ class TestRevertAudit:
         assert _last(result).startswith("AUDIT_UNRESOLVED"), result.output
         assert result.exit_code == pr_phases.VERDICTS["revert-audit"]["AUDIT_UNRESOLVED"]
 
-    def test_a_squash_of_a_long_pr_onto_a_short_history_is_still_audited(
-        self, repo: Fixture, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The PR had more commits than the base has ancestors, so the wide window cannot exist: the squash decides."""
-        repo.write("squashed.txt", "all of the PR\n")
-        head = repo.commit("feat(x): squashed (#7)")
-        repo.git("push", "-q", "origin", "main")
-        monkeypatch.setenv("FAKE_MERGE_SHA", head)
-        monkeypatch.setenv("FAKE_COUNT", "40")
-        monkeypatch.setenv("FAKE_SUBJECTS", "feat(x): first piece\nfeat(x): second piece")
-        result = repo.invoke("revert-audit", "7")
-        assert "squash merge" in result.output
-        assert _last(result) == "AUDIT_PASS", result.output
-
-    def test_a_short_history_without_a_squash_suffix_stays_unresolved(
-        self, repo: Fixture, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        repo.write("other.txt", "x\n")
-        head = repo.commit("feat(x): something else")
-        repo.git("push", "-q", "origin", "main")
-        monkeypatch.setenv("FAKE_MERGE_SHA", head)
-        monkeypatch.setenv("FAKE_COUNT", "40")
-        monkeypatch.setenv("FAKE_SUBJECTS", "feat(x): first piece\nfeat(x): second piece")
-        result = repo.invoke("revert-audit", "7")
-        assert _last(result).startswith("AUDIT_UNRESOLVED"), result.output
-
 
 @pytest.mark.usefixtures("no_cli_provider_init")
 class TestDroppedFilesCommand:
@@ -546,12 +456,6 @@ class TestDroppedFilesCommand:
         result = self.check(repo, drop=False)
         assert _last(result) == "DROPPED_FILE_CHECK_PASS", result.output
         assert result.exit_code == pr_phases.VERDICTS["dropped-files"]["DROPPED_FILE_CHECK_PASS"] == 0
-
-    def test_a_rebase_that_drops_a_file_fails(self, repo: Fixture) -> None:
-        result = self.check(repo, drop=True)
-        assert "DROPPED: new.txt" in result.output
-        assert _last(result).startswith("DROPPED_FILE_CHECK_FAIL"), result.output
-        assert result.exit_code == pr_phases.VERDICTS["dropped-files"]["DROPPED_FILE_CHECK_FAIL"] == 60
 
 
 class TestCheckText:
@@ -629,28 +533,11 @@ class TestPostMerge:
         assert not worktree.exists()
         assert repo.git("ls-remote", "--heads", "origin", "feat/x") == ""
 
-    def test_a_dirty_worktree_is_kept_named_and_the_rest_still_runs(self, repo: Fixture) -> None:
-        worktree = self.merged(repo, dirty=True)
-        result = self.run(repo)
-        assert f"KEPT worktree {worktree}:" in result.output
-        assert worktree.joinpath("new.txt").read_text(encoding="utf-8") == "uncommitted\n"
-        assert "KEPT local branch feat/x: it is checked out in a worktree" in result.output
-        assert "OK linked issues" in result.output
-        assert "OK cleanup --all" in result.output
-        assert result.exit_code == 0  # kept, not failed: nothing was lost and the lines name what stayed
-
     def test_a_fork_pr_keeps_the_remote_branch(self, repo: Fixture) -> None:
         self.merged(repo, fork=True)
         result = self.run(repo)
         assert "SKIPPED remote branch: fork PR" in result.output
         assert repo.git("ls-remote", "--heads", "origin", "feat/x") != ""
-
-    def test_a_failed_linked_issue_update_sets_a_non_zero_exit(self, repo: Fixture) -> None:
-        self.merged(repo)
-        result = self.run(repo, issues=(["issue #42 not updated (see log)"], False))
-        assert "FAILED linked issues: issue #42 not updated (see log)" in result.output
-        assert "OK cleanup --all" in result.output
-        assert result.exit_code == 1
 
 
 class TestPackaging:

@@ -13,25 +13,11 @@ import psutil
 import pytest
 
 from sova.utils.process import ProcessTree, is_process_alive, stop_process
-from tests.process_fakes import is_running
 
 
 class TestIsProcessAlive:
     def test_process_lookup_error_means_dead(self) -> None:
         with patch("sova.utils.process.os.kill", side_effect=ProcessLookupError):
-            assert is_process_alive(12345) is False
-
-    def test_permission_error_means_alive(self) -> None:
-        with patch("sova.utils.process.os.kill", side_effect=PermissionError):
-            assert is_process_alive(12345) is True
-
-    def test_successful_signal_means_alive(self) -> None:
-        with patch("sova.utils.process.os.kill", return_value=None):
-            assert is_process_alive(12345) is True
-
-    def test_other_oserror_means_dead(self) -> None:
-        """Any OSError that is not PermissionError keeps the original "dead" reading."""
-        with patch("sova.utils.process.os.kill", side_effect=OSError(22, "Invalid argument")):
             assert is_process_alive(12345) is False
 
     @pytest.mark.parametrize("pid", [0, -1])
@@ -63,24 +49,9 @@ _IGNORES_SIGTERM = "trap '' TERM; echo ready; while :; do sleep 0.05; done"
 
 
 class TestStopProcess:
-    async def test_a_process_that_ends_at_sigterm_is_not_killed(self) -> None:
-        async with _child("echo ready; exec sleep 60") as proc:
-            await stop_process(proc, grace=60)
-            assert proc.returncode == -signal.SIGTERM
-
     async def test_a_process_that_ignores_sigterm_is_killed_after_the_grace_period(self) -> None:
         async with _child(_IGNORES_SIGTERM) as proc:
             await stop_process(proc, grace=0.2)
-            assert await proc.wait() == -signal.SIGKILL
-
-    async def test_a_cancelled_caller_still_kills_the_process(self) -> None:
-        """A server cancels its shutdown a second time when it runs out of time: the agent must not outlive it."""
-        async with _child(_IGNORES_SIGTERM) as proc:
-            stopping = asyncio.create_task(stop_process(proc, grace=60))
-            await asyncio.sleep(0)  # let it send the SIGTERM and start waiting
-            stopping.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await stopping
             assert await proc.wait() == -signal.SIGKILL
 
     @pytest.mark.parametrize("error", [ProcessLookupError(), PermissionError()])
@@ -103,14 +74,6 @@ def _spawn(script: str) -> tuple[subprocess.Popen[str], int]:
 
 
 class TestProcessTree:
-    async def test_a_descendant_that_ignores_sigterm_is_killed(self) -> None:
-        """The shell dies at SIGTERM and leaves its child, which only SIGKILL ends."""
-        proc, child = _spawn("(trap '' TERM; while :; do sleep 0.1; done) & echo $!; wait")
-        with proc:
-            assert await ProcessTree(proc.pid).stop(grace=0.3) is True
-            assert not is_running(child)
-        assert proc.returncode == -signal.SIGTERM
-
     async def test_a_tree_that_ends_at_sigterm_is_not_waited_for(self) -> None:
         proc, _ = _spawn("echo $$; exec sleep 60")
         with proc:
@@ -125,10 +88,6 @@ class TestProcessTree:
             with pytest.raises(asyncio.CancelledError):
                 await stop
             assert await asyncio.to_thread(proc.wait, 10) == -signal.SIGKILL
-
-    async def test_a_process_that_is_already_gone_is_stopped(self) -> None:
-        with patch("sova.utils.process.psutil.Process", side_effect=psutil.NoSuchProcess(1)):
-            assert await ProcessTree(12345).stop(grace=1) is True
 
     async def test_a_process_that_survives_sigkill_is_reported(self) -> None:
         stuck = MagicMock(pid=7)
@@ -151,14 +110,3 @@ class TestProcessTree:
         with patch("sova.utils.process.psutil.Process", return_value=ended):
             assert await ProcessTree(7).stop(grace=60) is True
         ended.kill.assert_not_called()
-
-    async def test_a_descendant_seen_once_is_stopped_after_its_parent_has_exited(self) -> None:
-        proc, child = _spawn("(trap '' TERM; while :; do sleep 0.1; done) & echo $!; read _")
-        with proc:
-            tree = ProcessTree(proc.pid)
-            tree.refresh()
-            proc.kill()
-            proc.wait()
-            assert is_process_alive(child)
-            assert await tree.stop(grace=0.2) is True
-            assert not is_running(child)

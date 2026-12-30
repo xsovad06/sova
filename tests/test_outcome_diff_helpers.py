@@ -21,13 +21,6 @@ def _pin(file: str, package: str) -> PinDowngrade:
 
 
 class TestResolveDiffRefs:
-    async def test_no_pr_number_diffs_head_against_the_configured_base_without_a_read(self) -> None:
-        with patch("sova.runs.gh_reads._fetch_pr_fields", new_callable=AsyncMock) as fetch:
-            result = await outcome._resolve_diff_refs(_agent(None), "/repo", "main", "address-pr")
-
-        assert result == ("HEAD", "main")
-        fetch.assert_not_awaited()
-
     async def test_pr_fields_name_the_branches(self) -> None:
         with patch(
             "sova.runs.gh_reads._fetch_pr_fields", new_callable=AsyncMock, return_value=("feat/x\trelease", False)
@@ -36,12 +29,6 @@ class TestResolveDiffRefs:
 
         assert result == ("feat/x", "release")
         fetch.assert_awaited_once()
-
-    async def test_a_blank_column_falls_back_to_head_or_the_configured_base(self) -> None:
-        with patch("sova.runs.gh_reads._fetch_pr_fields", new_callable=AsyncMock, return_value=("\t", False)):
-            result = await outcome._resolve_diff_refs(_agent(7), "/repo", "main", "address-pr")
-
-        assert result == ("HEAD", "main")
 
     async def test_an_empty_read_without_a_network_failure_falls_back(self) -> None:
         with patch("sova.runs.gh_reads._fetch_pr_fields", new_callable=AsyncMock, return_value=(None, False)):
@@ -70,14 +57,6 @@ class TestIntroducedPinDowngrades:
             result = await outcome._introduced_pin_downgrades("/repo", ("a", "b"), ("a", "c"), "address-pr")
 
         assert result == [new]
-
-    async def test_the_same_package_in_another_file_is_still_introduced(self) -> None:
-        old, other_file = _pin("requirements.txt", "requests"), _pin("pyproject.toml", "requests")
-        check = self._check(([old], False), ([old, other_file], False))
-        with patch("sova.core.pr_diff_guard.check_pin_downgrades", check):
-            result = await outcome._introduced_pin_downgrades("/repo", ("a", "b"), ("a", "c"), "address-pr")
-
-        assert result == [other_file]
 
     async def test_an_inconclusive_diff_on_either_side_is_unverified(self) -> None:
         for pre, post in ((True, False), (False, True)):

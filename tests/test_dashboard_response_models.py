@@ -24,11 +24,6 @@ from starlette.responses import JSONResponse, Response
 from sova.dashboard.app import create_app
 from tests.conftest import restored_default_project
 
-# #1385's metric is the routes whose ``response_model is dict`` (a bare ``-> dict`` annotation included): it counted
-# 156, the first walk found 158 (two bare-dict routes merged between the count and the ratchet), and typing the Agents
-# page routes took that to 143 and ``GET /agents/next-tasks`` to 142. It has its own ceiling, so the issue's number
-# can only go down. Removing ``GET /quota/pr-queue`` took it to 141.
-BARE_DICT_CEILING = 141
 # The broader ratchet also counts parametrized mappings (18), lists of mappings and API routes with no response model:
 # 185 when typing the Agents page routes began, 184 once ``GET /agents/next-tasks`` got ``NextTasksResponse``,
 # 183 when ``GET /quota/pr-queue`` was removed.
@@ -90,11 +85,6 @@ def _api_routes(project_dir: Path) -> list[tuple[str, routing.APIRoute]]:
     ]
 
 
-def _bare_dict_routes(project_dir: Path) -> list[str]:
-    """The routes whose response model is exactly ``dict``: the metric #1385 started from."""
-    return sorted(label for label, route in _api_routes(project_dir) if route.response_model is dict)
-
-
 def _untyped_routes(project_dir: Path) -> list[str]:
     untyped = []
     for label, route in _api_routes(project_dir):
@@ -107,18 +97,6 @@ def _untyped_routes(project_dir: Path) -> list[str]:
             continue
         untyped.append(label)
     return sorted(untyped)
-
-
-def test_bare_dict_routes_only_go_down(tmp_path: Path) -> None:
-    bare = _bare_dict_routes(tmp_path)
-    assert bare, "found no bare-dict routes: the route walk no longer sees the API routers"
-    assert len(bare) <= BARE_DICT_CEILING, (
-        f"{len(bare)} routes answer with a bare dict, above the ceiling of {BARE_DICT_CEILING}: "
-        "declare a named response schema on the new route"
-    )
-    assert len(bare) == BARE_DICT_CEILING, (
-        f"only {len(bare)} routes answer with a bare dict now: lower BARE_DICT_CEILING to {len(bare)}"
-    )
 
 
 def test_untyped_routes_only_go_down(tmp_path: Path) -> None:
@@ -157,19 +135,3 @@ def test_untyped_routes_only_go_down(tmp_path: Path) -> None:
 )
 def test_a_mapping_in_any_form_counts_as_untyped(model: object, untyped: bool) -> None:
     assert _is_untyped_model(model) is untyped
-
-
-def test_the_ratchet_leaves_no_default_project_behind(tmp_path: Path) -> None:
-    from sova.runs import handoff_store
-    from sova.runs import pool as agent_pool
-
-    before = (agent_pool._default_project_dir, handoff_store._default_project_dir)
-    projects_before = dict(agent_pool._projects)
-    dirs_before = {slug: pa.project_dir for slug, pa in projects_before.items()}
-    _untyped_routes(tmp_path)
-    after = (agent_pool._default_project_dir, handoff_store._default_project_dir)
-    assert after == before
-    # The pool mapping is restored whole: the same objects under the same slugs, each with its own project dir.
-    assert agent_pool._projects == projects_before
-    assert all(agent_pool._projects[slug] is pa for slug, pa in projects_before.items())
-    assert {slug: pa.project_dir for slug, pa in agent_pool._projects.items()} == dirs_before

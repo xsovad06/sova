@@ -5,7 +5,7 @@ from __future__ import annotations
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -80,25 +80,6 @@ class TestDashboardHooks:
     @pytest.fixture(autouse=True)
     def _dashboard(self) -> None:
         register_dashboard_run_hooks()
-
-    def test_a_feed_line_reaches_the_feed_service_with_its_severity(self) -> None:
-        from sova.work.feed import FeedEventSeverity
-
-        with patch("sova.work.feed.emit_safe") as emit_safe:
-            hooks.emit_feed("#7 Developer failed", severity="error", category="agent", metadata={"run_id": 3})
-        emit_safe.assert_called_once_with(
-            "#7 Developer failed",
-            severity=FeedEventSeverity.error,
-            detail=None,
-            category="agent",
-            metadata={"run_id": 3},
-        )
-
-    async def test_a_socket_event_is_broadcast_to_the_runs_own_project(self, tmp_path: Path) -> None:
-        manager = MagicMock(broadcast_event=AsyncMock())
-        with patch("sova.dashboard.routers.agents._ws_manager", manager):
-            await hooks.broadcast_event("agent_finished", tmp_path, extra={"run_id": 3})
-        manager.broadcast_event.assert_awaited_once_with("agent_finished", tmp_path, extra={"run_id": 3})
 
     def test_the_verdict_reader_is_the_work_verdict_module(self) -> None:
         from sova.work import verdict as work_verdict

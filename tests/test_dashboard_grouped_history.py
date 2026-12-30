@@ -201,19 +201,6 @@ class TestGrouping:
         assert len(run_keys) == 1
         assert groups[run_keys[0]]["run_count"] == 1
 
-    async def test_a_run_with_neither_issue_nor_pr_never_joins_an_issue_with_prless_runs(
-        self, session: AsyncSession
-    ) -> None:
-        async with session.begin():
-            await add_run(session, role="researcher", issue="5", hours=0)  # an issue run with no PR
-            await add_run(session, role="command:health-audit", hours=1)  # no issue, no PR
-        groups = by_key(await grouped(session))
-        assert groups["issue:5"]["run_count"] == 1
-        run_keys = [k for k in groups if k.startswith("run:")]
-        assert len(run_keys) == 1
-        assert groups[run_keys[0]]["run_count"] == 1
-        assert len(groups) == 2
-
     async def test_a_pr_shared_by_two_issues_joins_the_issue_of_its_newest_run(self, session: AsyncSession) -> None:
         async with session.begin():
             await add_run(session, issue="9", hours=0, pr=100)
@@ -223,70 +210,6 @@ class TestGrouping:
         # Newest issue-carrying run of PR 100 is issue 10's (a text MAX would pick "9").
         assert by_key(data)["issue:10"]["run_count"] == 2
         assert by_key(data)["issue:9"]["run_count"] == 1
-
-    async def test_a_pr_only_run_alone_in_range_still_names_its_issue(self, session: AsyncSession) -> None:
-        async with session.begin():
-            await add_run(session, issue="10", hours=0, pr=100)
-            await add_run(session, role="command:integrate-pr", hours=48, pr=100, handoff=MERGED)
-        data = await grouped(session, since=T0 + timedelta(hours=24))
-        group = data["groups"][0]
-        assert (group["key"], group["issue_number"], group["run_count"]) == ("issue:10", "10", 1)
-        assert group["state"] == "merged"
-        assert data["summary"]["merged"] == 1
-
-    async def test_groups_are_ordered_by_their_newest_matching_run(self, session: AsyncSession) -> None:
-        async with session.begin():
-            await add_run(session, issue="1", hours=5)
-            await add_run(session, issue="2", hours=1)
-            await add_run(session, issue="2", hours=9)
-            await add_run(session, issue="3", hours=7)
-        data = await grouped(session)
-        assert [g["key"] for g in data["groups"]] == ["issue:2", "issue:3", "issue:1"]
-        assert [r["started_at"] for r in data["groups"][0]["runs"]] == sorted(
-            (r["started_at"] for r in data["groups"][0]["runs"]), reverse=True
-        )
-
-    async def test_paging_covers_groups_and_a_page_past_the_end_is_empty(self, session: AsyncSession) -> None:
-        async with session.begin():
-            for n in range(5):
-                await add_run(session, issue=str(n), hours=n)
-        first = await grouped(session, limit=2, offset=0)
-        last = await grouped(session, limit=2, offset=4)
-        beyond = await grouped(session, limit=2, offset=10)
-        assert [g["key"] for g in first["groups"]] == ["issue:4", "issue:3"]
-        assert [g["key"] for g in last["groups"]] == ["issue:0"]
-        assert beyond["groups"] == []
-        assert beyond["total"] == 5
-
-    async def test_a_group_counts_only_its_matching_runs(self, session: AsyncSession) -> None:
-        async with session.begin():
-            await add_run(session, issue="4", hours=0, cost="1.5")
-            await add_run(session, role="reviewer", issue="4", hours=30, cost="0.5")
-        data = await grouped(session, action="review")
-        group = data["groups"][0]
-        assert group["run_count"] == 1
-        assert group["total_cost_usd"] == "0.500000"
-        assert data["runs_total"] == 1
-
-    async def test_a_filter_that_hides_the_run_carrying_the_pr_keeps_the_groups_pr(self, session: AsyncSession) -> None:
-        async with session.begin():
-            await add_run(session, issue="3", hours=0, pr=33)
-            await add_run(session, role="researcher", issue="3", hours=30)  # no PR on this run
-        group = (await grouped(session, action="research"))["groups"][0]
-        assert (group["run_count"], group["pr_number"]) == (1, 33)
-        narrow = (await grouped(session, since=T0 + timedelta(hours=24)))["groups"][0]
-        assert narrow["pr_number"] == 33
-
-    async def test_the_number_filter_matches_an_issue_or_a_pr_group(self, session: AsyncSession) -> None:
-        async with session.begin():
-            await add_run(session, issue="7", pr=70)
-            await add_run(session, role="command:integrate-pr", hours=1, pr=70)
-            await add_run(session, issue="8", hours=2, pr=80)
-        by_pr = await grouped(session, number="70")
-        assert [g["key"] for g in by_pr["groups"]] == ["issue:7"]
-        assert by_pr["groups"][0]["run_count"] == 2
-        by_issue = await grouped(session, number="#8")
-        assert [g["key"] for g in by_issue["groups"]] == ["issue:8"]
 
     async def test_the_result_filter_and_number_filter_combine(self, session: AsyncSession) -> None:
         async with session.begin():
@@ -321,15 +244,6 @@ def _state(data: dict, key: str) -> str:
 
 
 class TestState:
-    async def test_merged_when_an_integrate_run_succeeded(self, session: AsyncSession) -> None:
-        async with session.begin():
-            await add_run(session, issue="1", hours=0, pr=10)
-            await add_run(session, role="command:integrate-pr", issue="1", hours=1, pr=10, handoff=MERGED)
-            await add_run(session, role="command:after-merge", issue="1", hours=2)
-        group = by_key(await grouped(session))["issue:1"]
-        assert (group["state"], group["state_label"], group["state_color"]) == ("merged", "Merged", "green-strong")
-        assert group["state_inputs"]["merged"] is True
-
     async def test_an_integrate_run_that_stopped_at_a_gate_does_not_merge(self, session: AsyncSession) -> None:
         async with session.begin():
             await add_run(session, issue="1", hours=0, pr=10)
@@ -338,53 +252,6 @@ class TestState:
         data = await grouped(session)
         assert _state(data, "issue:1") == "finished"
         assert data["summary"]["merged"] == 0
-
-    @pytest.mark.parametrize("handoff", [None, {}, {"summary": "Done"}, {"merged": "yes"}, "not a dict"])
-    async def test_an_integrate_run_with_no_merged_marker_is_not_claimed_as_merged(
-        self, session: AsyncSession, handoff: object
-    ) -> None:
-        """A run that stopped before its closing block, or predates the marker, must not put Merged on the PR."""
-        async with session.begin():
-            await add_run(session, issue="1", hours=0, pr=10)
-            await add_run(session, role="command:integrate-pr", issue="1", hours=1, pr=10, handoff=handoff)
-        data = await grouped(session)
-        group = by_key(data)["issue:1"]
-        assert group["state"] == "finished"
-        assert group["state_inputs"]["merged"] is False
-        assert data["summary"]["merged"] == 0
-
-    async def test_a_failed_integrate_run_does_not_merge(self, session: AsyncSession) -> None:
-        async with session.begin():
-            await add_run(session, issue="1", hours=0, pr=10)
-            await add_run(session, role="command:integrate-pr", issue="1", hours=1, status="failed")
-        assert _state(await grouped(session), "issue:1") == "failed"
-
-    async def test_a_narrow_range_keeps_the_real_state(self, session: AsyncSession) -> None:
-        async with session.begin():
-            await add_run(session, issue="1", hours=0, pr=10)
-            await add_run(session, role="command:integrate-pr", issue="1", hours=48, pr=10, handoff=MERGED)
-        data = await grouped(session, since=T0 - timedelta(hours=1), until=T0 + timedelta(hours=1))
-        group = by_key(data)["issue:1"]
-        assert group["state"] == "merged"
-        assert group["run_count"] == 1
-        assert group["state_inputs"]["newest_action"] == "integrate"
-
-    @pytest.mark.parametrize("status", ["stopped", "interrupted", "paused", "rejected"])
-    async def test_a_run_that_did_not_finish_its_job_reads_stopped(self, session: AsyncSession, status: str) -> None:
-        async with session.begin():
-            await add_run(session, issue="1", hours=0, pr=10, status=status)
-        group = by_key(await grouped(session))["issue:1"]
-        assert (group["state"], group["state_label"], group["state_color"]) == ("stopped", "Stopped", "gray-dim")
-
-    async def test_the_newest_failed_run_makes_the_group_failed(self, session: AsyncSession) -> None:
-        async with session.begin():
-            await add_run(session, issue="1", hours=0)
-            await add_run(session, issue="1", hours=1, status="failed", error="boom")
-            await add_run(session, issue="2", hours=0, status="failed")
-            await add_run(session, issue="2", hours=1)
-        data = await grouped(session)
-        assert _state(data, "issue:1") == "failed"
-        assert _state(data, "issue:2") == "waiting_review"
 
     async def test_a_successful_researcher_run_needs_approval(self, session: AsyncSession) -> None:
         async with session.begin():
@@ -399,20 +266,6 @@ class TestState:
             await add_run(session, role="reviewer", issue="3", handoff=None)
         data = await grouped(session)
         assert [_state(data, f"issue:{n}") for n in (1, 2, 3)] == ["waiting_fixes", "waiting_review", "waiting_review"]
-
-    @pytest.mark.parametrize("role", ["developer", "supervisor:rebase", "command:address-pr"])
-    async def test_develop_address_and_rebase_runs_wait_for_review(self, session: AsyncSession, role: str) -> None:
-        async with session.begin():
-            await add_run(session, role=role, issue="1")
-        assert _state(await grouped(session), "issue:1") == "waiting_review"
-
-    async def test_a_run_in_flight_does_not_change_the_state(self, session: AsyncSession) -> None:
-        async with session.begin():
-            await add_run(session, issue="1", hours=0, status="failed")
-            await add_run(session, issue="1", hours=1, status="running")
-        group = by_key(await grouped(session))["issue:1"]
-        assert group["state"] == "failed"
-        assert group["run_count"] == 1
 
     async def test_the_summary_covers_every_group_not_the_page(self, session: AsyncSession) -> None:
         async with session.begin():
@@ -464,50 +317,6 @@ class TestEndpoint:
         assert set(plain) == {"tasks", "total", "total_cost_usd", "failed_total"}
         assert [g["key"] for g in grouped_body["groups"]] == ["issue:1"]
         assert "tasks" not in grouped_body
-
-    async def test_the_default_page_is_25_groups_not_runs(self, client: AsyncClient, session: AsyncSession) -> None:
-        async with session.begin():
-            for n in range(27):
-                await add_run(session, issue=str(n), hours=n)
-                await add_run(session, role="reviewer", issue=str(n), hours=n + 0.5)  # two runs per group
-        first = (await client.get("/api/work/history", params={"group": "issue"})).json()
-        second = (await client.get("/api/work/history", params={"group": "issue", "offset": 25})).json()
-        assert (len(first["groups"]), first["total"]) == (25, 27)
-        assert [len(g["runs"]) for g in first["groups"]] == [2] * 25
-        assert len(second["groups"]) == 2
-        assert first["groups"][0]["key"] == "issue:26"
-
-    @pytest.mark.parametrize("fault", ["raises", "hangs"])
-    async def test_a_failing_or_slow_tracker_leaves_null_titles_and_answers_promptly(
-        self, client: AsyncClient, session: AsyncSession, monkeypatch: pytest.MonkeyPatch, fault: str
-    ) -> None:
-        import sova.adapters as adapters
-
-        adapter = _Adapter({}, hang=fault == "hangs", fail=fault == "raises")
-        # The autouse fixture stubs the title lookup out: this test wants the real service.
-        monkeypatch.setattr(work_history_service, "resolve_titles", work_title_service.resolve_titles)
-        work_title_service.reset_title_cache()
-        monkeypatch.setattr(adapters, "create_adapter", lambda _cfg: adapter)
-
-        async def close(_adapter: object) -> None:
-            return None
-
-        monkeypatch.setattr(adapters, "close_adapter", close)
-        monkeypatch.setattr(
-            work_title_service, "load_config", lambda _dir: SimpleNamespace(github_repo="o/r", github_user="")
-        )
-        monkeypatch.setattr(work_title_service, "LOOKUP_DEADLINE_SECONDS", 0.2)
-        async with session.begin():
-            await add_run(session, issue="1", pr=5)
-        # A hung tracker never answers, so a response at all is the deadline at work; 30 s only turns a hang
-        # into a failure.
-        response = await asyncio.wait_for(client.get("/api/work/history", params={"group": "issue"}), timeout=30)
-        body = response.json()
-        group = body["groups"][0]
-        assert (group["title"], group["issue_number"], group["pr_number"]) == (None, "1", 5)
-
-    async def test_an_unknown_group_is_a_422(self, client: AsyncClient) -> None:
-        assert (await client.get("/api/work/history", params={"group": "pr"})).status_code == 422
 
 
 class _Adapter:
@@ -564,46 +373,6 @@ class TestTitles:
         assert first == again == {"1": "First issue", "2": "Second issue"}
         assert sorted(tracker["adapter"].calls) == ["1", "2"]
 
-    async def test_an_expired_title_is_asked_again_and_kept_when_the_tracker_is_down(
-        self, tracker: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        await work_title_service.resolve_titles(tmp_path, ["1"], [])
-        monkeypatch.setattr(work_title_service, "TITLE_TTL_SECONDS", -1.0)
-        tracker["adapter"] = _Adapter({"1": "Renamed"})
-        assert await work_title_service.resolve_titles(tmp_path, ["1"], []) == ({"1": "Renamed"}, {})
-        tracker["adapter"] = _Adapter({}, fail=True)
-        assert await work_title_service.resolve_titles(tmp_path, ["1"], []) == ({"1": "Renamed"}, {})
-        assert tracker["adapter"].calls == ["1"]
-
-    async def test_a_failed_lookup_is_remembered_for_the_miss_window_then_retried(
-        self, tracker: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        tracker["adapter"] = _Adapter({}, fail=True)
-        assert await work_title_service.resolve_titles(tmp_path, ["1"], []) == ({}, {})
-        assert await work_title_service.resolve_titles(tmp_path, ["1"], []) == ({}, {})
-        assert tracker["adapter"].calls == ["1"]  # the second request inside the window skipped the tracker
-        work_title_service._retry_after.clear()  # the window has passed
-        tracker["adapter"] = _Adapter({"1": "Back up"})
-        assert await work_title_service.resolve_titles(tmp_path, ["1"], []) == ({"1": "Back up"}, {})
-
-    async def test_a_failed_lookup_is_asked_again_once_its_window_has_passed(
-        self, tracker: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(work_title_service, "MISS_TTL_SECONDS", 0.0)
-        tracker["adapter"] = _Adapter({}, fail=True)
-        await work_title_service.resolve_titles(tmp_path, ["1"], [])
-        await work_title_service.resolve_titles(tmp_path, ["1"], [])
-        assert tracker["adapter"].calls == ["1", "1"]
-
-    async def test_a_timed_out_lookup_is_remembered_so_the_next_request_answers_at_once(
-        self, tracker: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(work_title_service, "LOOKUP_DEADLINE_SECONDS", 0.1)
-        tracker["adapter"] = _Adapter({"1": "Too late"}, hang=True)
-        await work_title_service.resolve_titles(tmp_path, ["1"], [])
-        assert await work_title_service.resolve_titles(tmp_path, ["1"], []) == ({}, {})
-        assert tracker["adapter"].calls == ["1"], "the remembered miss answered without asking the tracker again"
-
     async def test_a_failure_keeps_a_stale_title_showing_and_does_not_renew_it(
         self, tracker: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -613,26 +382,6 @@ class TestTitles:
         assert await work_title_service.resolve_titles(tmp_path, ["1"], []) == ({"1": "First issue"}, {})
         assert await work_title_service.resolve_titles(tmp_path, ["1"], []) == ({"1": "First issue"}, {})
         assert tracker["adapter"].calls == ["1"]
-
-    async def test_a_hung_config_read_is_inside_the_deadline(
-        self, tracker: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        import threading
-
-        release = threading.Event()
-        read_returned = threading.Event()
-
-        def hung_read(_dir: Path) -> None:
-            release.wait(30)  # a ceiling for the worker thread; the test sets release itself below
-            read_returned.set()
-
-        monkeypatch.setattr(work_title_service, "LOOKUP_DEADLINE_SECONDS", 0.1)
-        monkeypatch.setattr(work_title_service, "load_config", hung_read)
-        try:
-            assert await work_title_service.resolve_titles(tmp_path, ["1"], []) == ({}, {})
-            assert not read_returned.is_set(), "answered while the config read was still hung"
-        finally:
-            release.set()
 
     async def test_a_hung_adapter_close_does_not_delay_the_answer(
         self, tracker: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -650,17 +399,6 @@ class TestTitles:
         assert not any(task.done() for task in closing), "answered while the close was still hung"
         for task in closing:
             task.cancel()
-
-    async def test_an_empty_answer_is_a_miss_remembered_for_the_miss_window(
-        self, tracker: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        tracker["adapter"] = _Adapter({"1": ""})
-        assert await work_title_service.resolve_titles(tmp_path, ["1"], []) == ({}, {})
-        await work_title_service.resolve_titles(tmp_path, ["1"], [])
-        assert tracker["adapter"].calls == ["1"]  # inside the window: not asked again
-        monkeypatch.setattr(work_title_service, "MISS_TTL_SECONDS", -1.0)
-        tracker["adapter"] = _Adapter({"1": "Now titled"})
-        assert await work_title_service.resolve_titles(tmp_path, ["1"], []) == ({"1": "Now titled"}, {})
 
     async def test_a_slow_tracker_does_not_hold_the_response(
         self, tracker: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

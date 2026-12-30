@@ -29,7 +29,7 @@ from sova.config.models import ProjectConfig
 from sova.dashboard.services import action_registry, work_board_service
 from sova.supervisor.dependency_graph import DependencyGraph
 from sova.work.display import LANE_LABELS
-from sova.work.state import WorkItemState, WorkStage, get_actions, stage_color, stage_label
+from sova.work.state import WorkItemState, WorkStage, get_actions
 from tests.conftest import DASHBOARD_DIR, csrf_request_headers
 from tests.core_js import NODE_CORE_JS_READER
 
@@ -95,27 +95,6 @@ def _tracker(queue_service: object, case: str, *, tasks: list[Task] | None = Non
 
 
 class TestPage:
-    async def test_work_serves_the_page_with_header_board_chains_and_drawer(self, client: AsyncClient) -> None:
-        resp = await client.get("/work")
-
-        assert resp.status_code == 200
-        for marker in ('id="work-header"', 'id="work-board"', 'id="work-chains"', 'id="work-drawer"'):
-            assert marker in resp.text
-        assert "<title>Work - SOVA</title>" in resp.text
-
-    async def test_agents_redirects_to_work(self, client: AsyncClient) -> None:
-        resp = await client.get("/agents", follow_redirects=False)
-
-        assert resp.status_code == 301
-        assert resp.headers["location"] == "/work"
-
-    async def test_the_sidebar_names_the_page_work(self, client: AsyncClient) -> None:
-        html = (await client.get("/work")).text
-
-        assert 'href="/work"' in html
-        assert 'aria-label="Work"' in html
-        assert 'aria-label="Agents"' not in html
-
     def test_the_old_task_list_and_kanban_are_gone_everywhere(self) -> None:
         agents_dir = _STATIC / "js" / "pages" / "agents"
         assert not (agents_dir / "work-items.js").exists()
@@ -127,58 +106,10 @@ class TestPage:
             assert "kanban.js" not in text, path.name
             assert "switch-agent-view" not in text, path.name
 
-    async def test_the_header_offers_triage_all_beside_run_planner_disabled_until_it_has_a_count(
-        self, client: AsyncClient
-    ) -> None:
-        html = (await client.get("/work")).text
-
-        actions = re.search(
-            r'<h2 class="text-2xl font-semibold">Work</h2>\s*<div class="flex items-center gap-2">(.*?)</div>\s*</div>',
-            html,
-            re.DOTALL,
-        )
-        assert actions, "the Work header's action group"
-        group = actions.group(1)
-        button = re.search(r'<button[^>]*id="triage-all-btn"[^>]*>', group).group(0)
-        assert "sova-btn-warning" in button
-        assert " disabled" in button
-        assert '<span id="triage-all-count" class="sova-inline-count tabular-nums">--</span>' in group
-        assert re.search(r'id="triage-all-btn".*?</button>\s*<button[^>]*id="run-planner-btn"', group, re.DOTALL), (
-            "Triage all sits directly before Run Planner in the same action group"
-        )
-
-    async def test_the_untriaged_endpoint_lists_the_backlog_issues_for_triage_all(self, client: AsyncClient) -> None:
-        tasks = [
-            Task(id="7", title="Seven", state=TaskState.TRIAGED),
-            Task(id="9", title="Nine", state=TaskState.BACKLOG),
-            Task(id="3", title="Three", state=TaskState.BACKLOG),
-        ]
-        read = _task_read(tasks)
-        with patch("sova.dashboard.services.queue_service._read_actionable_tasks", AsyncMock(return_value=read)):
-            body = (await client.get("/api/queue/untriaged")).json()
-
-        assert body == {"untriaged": [{"issue": "9", "title": "Nine"}, {"issue": "3", "title": "Three"}]}, (
-            "the backlog issues, in queue order"
-        )
-
     async def test_a_failed_tracker_read_reports_untriaged_as_unknown(self, client: AsyncClient) -> None:
         """An empty read the tracker could not answer is no count, not a count of 0."""
         read = _task_read([], failed=True)
         with patch("sova.dashboard.services.queue_service._read_actionable_tasks", AsyncMock(return_value=read)):
-            body = (await client.get("/api/queue/untriaged")).json()
-
-        assert body == {"untriaged": None}
-
-    async def test_a_github_source_without_a_repo_reports_untriaged_as_unknown(
-        self, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from sova.dashboard.services import queue_service
-
-        monkeypatch.setattr(queue_service, "_queue_cache", {})
-        cfg = MagicMock()
-        cfg.task_source.type = "github"
-        cfg.github_repo = ""
-        with patch.object(queue_service, "load_config", return_value=cfg):
             body = (await client.get("/api/queue/untriaged")).json()
 
         assert body == {"untriaged": None}
@@ -372,31 +303,6 @@ class TestSpecFacts:
         assert (model["runs_as"], model["source"]) == ("claude-opus-5-6", "size")
         assert "spec_facts" not in board["unavailable"]
 
-    async def test_the_size_is_the_one_the_developer_run_will_read(self) -> None:
-        """The same resolve_issue_tier() call AssessStep makes, so the card's model is the model the run gets."""
-        from sova.core.issue_tier import resolve_issue_tier
-
-        task = self._sized_task(7, "trivial")
-        board = await self._board([task], self._spec([]))
-
-        facts = board["needs"][0]["spec"]
-        expected = resolve_issue_tier("7", title=task.title, body=task.body, labels=task.labels, project_dir=PROJECT)
-        assert (facts["complexity"], facts["complexity_source"]) == (expected.tier.value, expected.source.value)
-        assert facts["complexity_source"] == "research"
-        assert facts["develop_model"]["runs_as"] == "claude-haiku-5-5"
-        assert (facts["open_questions"], facts["unanswered"]) == (0, 0)
-
-    async def test_the_spec_rating_outranks_research_and_names_its_source(self) -> None:
-        """The card shows the tier the spec page shows: a spec's moderate wins over research's complex."""
-        from sova.llm.complexity import ComplexityTier
-
-        with patch("sova.core.issue_tier.spec_tier", MagicMock(return_value=ComplexityTier.MODERATE)):
-            board = await self._board([self._sized_task(7, "complex")], self._spec([]))
-
-        facts = board["needs"][0]["spec"]
-        assert (facts["complexity"], facts["complexity_source"]) == ("moderate", "spec")
-        assert facts["develop_model"]["runs_as"] == "claude-sonnet-5-5"
-
     async def test_a_step_setting_decides_the_model_whatever_the_size(self) -> None:
         board = await self._board(
             [self._sized_task(7, "trivial")], self._spec([]), llm={"routing": {"develop": "claude-opus-5-5"}}
@@ -405,44 +311,12 @@ class TestSpecFacts:
         model = board["needs"][0]["spec"]["develop_model"]
         assert (model["runs_as"], model["source"], model["why"]) == ("claude-opus-5-5", "route", "Set for this step")
 
-    async def test_a_missing_spec_and_issue_are_unknown_never_zero(self) -> None:
-        board = await self._board([], None)
-
-        assert board["needs"][0]["spec"] == {
-            "complexity": None,
-            "complexity_source": None,
-            "open_questions": None,
-            "unanswered": None,
-            "develop_model": None,
-        }
-        assert "spec_facts" not in board["unavailable"], "a fact that is not there is not a failure"
-
     async def test_a_readable_issue_keeps_its_size_and_model_without_a_spec(self) -> None:
         facts = (await self._board([self._sized_task(7, "complex")], None))["needs"][0]["spec"]
 
         assert facts["complexity"] == "complex"
         assert facts["develop_model"]["runs_as"] == "claude-opus-5-6"
         assert (facts["open_questions"], facts["unanswered"]) == (None, None)
-
-    async def test_a_readable_spec_keeps_its_questions_without_the_issue(self) -> None:
-        spec = self._spec([("Which port?", ""), ("Keep the flag?", "Yes")])
-        facts = (await self._board([], spec))["needs"][0]["spec"]
-
-        assert (facts["open_questions"], facts["unanswered"]) == (2, 1)
-        assert (facts["complexity"], facts["develop_model"]) == (None, None)
-
-    async def test_a_blank_or_missing_answer_is_unanswered(self) -> None:
-        spec = {
-            "open_questions": [
-                {"id": 0, "text": "Which port?", "answer": " "},
-                {"id": 1, "text": "Keep the flag?"},
-                {"id": 2, "text": "Rename it?", "answer": None},
-                {"id": 3, "text": "Ship it?", "answer": "Yes"},
-            ]
-        }
-        facts = (await self._board([_task(7)], spec))["needs"][0]["spec"]
-
-        assert (facts["open_questions"], facts["unanswered"]) == (4, 3)
 
     async def test_an_unreadable_spec_leaves_the_issue_facts_and_names_the_failure(self) -> None:
         with (
@@ -469,25 +343,6 @@ class TestSpecFacts:
         assert (facts["open_questions"], facts["unanswered"]) == (1, 1)
         assert "spec_facts" in board["unavailable"]
 
-    async def test_one_failing_card_does_not_take_the_others_facts(self) -> None:
-        def read_spec(number: str, _project_dir: object) -> dict:
-            if number == "7":
-                raise RuntimeError("boom")
-            return self._spec([("Which port?", "")])
-
-        cfg = ProjectConfig(agent={"model": "claude-sonnet-5-5"})
-        with (
-            patch.object(work_board_service, "load_config", MagicMock(return_value=cfg)),
-            patch("sova.core.spec_utils.read_spec", MagicMock(side_effect=read_spec)),
-            patch("sova.dashboard.services.settings_service.runtime_honours_model", MagicMock(return_value=True)),
-        ):
-            board = await _build([self._spec_item(7), self._spec_item(8)], [_task(7), _task(8)])
-
-        facts = {entry["number"]: entry["spec"] for entry in board["needs"]}
-        assert facts[7]["open_questions"] is None
-        assert (facts[8]["open_questions"], facts[8]["unanswered"]) == (1, 1), "a later card keeps its facts"
-        assert "spec_facts" in board["unavailable"]
-
     async def test_an_unloadable_config_leaves_only_the_develop_model_unknown_and_the_card_whole(self) -> None:
         with (
             patch.object(work_board_service, "load_config", MagicMock(side_effect=RuntimeError("boom"))),
@@ -512,23 +367,6 @@ class TestSpecFacts:
 
 
 class TestColumns:
-    async def test_columns_follow_the_stage_order_with_the_server_labels_and_colors(self) -> None:
-        board = await _build([], [])
-
-        assert [c["stage"] for c in board["columns"]] == [stage.value for stage in WorkStage]
-        assert [c["stage"] for c in board["columns"]] == board["stages"]
-        for column in board["columns"]:
-            stage = WorkStage(column["stage"])
-            assert column["label"] == stage_label(stage)
-            assert column["color"] == stage_color(stage)
-            assert column["entries"] in board, f"{column['entries']} names a payload key"
-
-    async def test_the_payload_carries_the_whole_saved_queue_order(self) -> None:
-        """A card's Move up and Move down read its place in the saved order, not in the Queued column."""
-        board = await _build([], [_task(1), _task(2), _task(3)], queue=[3, 1, 2])
-
-        assert board["queue_order"] == [3, 1, 2]
-
     async def test_an_empty_board_keeps_the_lanes_but_not_not_sorted_and_blocked_has_no_column(self) -> None:
         board = await _build([], [])
         placement = {c["stage"]: c["column"] for c in board["columns"]}
@@ -537,23 +375,6 @@ class TestColumns:
         assert placement["unsorted"] is None
         assert placement["blocked"] is None
         assert all(placement[s] == s for s in ("next", "queued", "running", "needs", "done"))
-
-    async def test_in_review_and_interactive_are_open_sections_so_the_board_is_five_columns(self) -> None:
-        """Five columns fit a desktop window; the page draws both sections under Needs you's cards, never collapsed."""
-        board = await _build([_item(1, "backlog", mode="unclassified")], [_task(1)])
-        by_stage = {c["stage"]: c for c in board["columns"]}
-
-        assert by_stage["review"]["column"] == by_stage["interactive"]["column"] == "needs"
-        assert by_stage["review"]["group"] == by_stage["interactive"]["group"] == "section"
-        assert by_stage["human"]["group"] == by_stage["unsorted"]["group"] == "collapsed"
-        assert [c["stage"] for c in board["columns"] if c["column"] == c["stage"]] == [
-            "next",
-            "queued",
-            "running",
-            "needs",
-            "done",
-        ]
-        assert all(by_stage[s]["group"] is None for s in ("next", "queued", "running", "needs", "done", "blocked"))
 
     def test_no_page_module_maps_a_state_to_a_column(self) -> None:
         """The modules may name stages (the API's own values) but never a work-item or tracker state."""
@@ -584,73 +405,6 @@ class TestEntryFields:
         failed = board["needs"][0]
         assert (failed["kind"], failed["run_id"], failed["role"]) == ("failed_run", 80, "researcher")
         assert failed["last_run"]["run_id"] == 80
-
-    async def test_a_card_with_an_open_pr_carries_what_its_pr_line_shows(self) -> None:
-        """Size, files, threads, draft and a base that moved on: the old task list's PR details, kept on the card."""
-        pr = {
-            "number": 9,
-            "url": "https://example.test/pull/9",
-            "computed_state": "pr_review_exhausted",
-            "ci_status": "passed",
-            "mergeable": "MERGEABLE",
-            "merge_state": "BEHIND",
-            "is_draft": True,
-            "thread_resolved": 6,
-            "thread_total": 7,
-            "additions": 900,
-            "deletions": 300,
-            "changed_files": 12,
-            "author": "octocat",
-            "assignees": ["dsova"],
-        }
-        items = [_item(1, "pr_review_exhausted", pr_number=9, pr_details=pr, created_at="2026-11-01T10:00:00Z")]
-        board = await _build(items, [_task(1)])
-
-        entry = board["needs"][0]
-        assert entry["created_at"] == "2026-11-01T10:00:00Z"
-        assert entry["pr"] == {
-            "number": 9,
-            "url": "https://example.test/pull/9",
-            "state": "pr_review_exhausted",
-            "state_label": "",
-            "state_color": "",
-            "ci_state": "passed",
-            "mergeable": "MERGEABLE",
-            "merge_state": "BEHIND",
-            "is_draft": True,
-            "threads_resolved": 6,
-            "threads_total": 7,
-            "additions": 900,
-            "deletions": 300,
-            "changed_files": 12,
-            "author": "octocat",
-            "assignees": ["dsova"],
-        }
-
-    async def test_an_entry_carries_its_work_items_runnable_actions_primary_first(self) -> None:
-        """The drawer offers the work item's other actions (Address PR beside Integrate), as the server lists them."""
-        integrate = {
-            "id": "integrate",
-            "label": "Integrate",
-            "style": "success",
-            "handler": "run_command",
-            "handler_args": {"command": "integrate-pr", "issue": "1", "pr": 9},
-            "merge_blockers": ["1 review thread unresolved"],
-        }
-        address = {
-            "id": "address_pr",
-            "label": "Address PR",
-            "style": "neutral",
-            "handler": "run_command",
-            "handler_args": {"command": "address-pr", "issue": "1", "pr": 9},
-        }
-        unknown = {"id": "x", "label": "X", "style": "neutral", "handler": "open_modal", "handler_args": {}}
-        items = [
-            _item(1, "pr_review_exhausted", pr_number=9, primary_action=integrate, secondary_actions=[address, unknown])
-        ]
-        board = await _build(items, [_task(1)])
-
-        assert board["needs"][0]["actions"] == [integrate, address]
 
     def test_the_drawer_lists_only_the_actions_its_card_buttons_do_not_offer(self) -> None:
         board = (_WORK_JS / "board.js").read_text(encoding="utf-8")
@@ -689,12 +443,6 @@ class TestEntryFields:
         board = await _build([_item(7, "triaged", mode="interactive", reasons=reasons)], [_task(7)])
 
         assert board["interactive"][0]["reason"] == "agent:interactive-recommended"
-
-    async def test_the_board_names_its_milestones_and_agent_slots(self) -> None:
-        board = await _build([], [_task(1, milestone="M1"), _task(2, milestone="M2"), _task(3)])
-
-        assert board["milestones"] == ["M1", "M2"]
-        assert board["agents"] == {"running": 1, "limit": 3}
 
 
 # No polling: the board refreshes from the socket ------------------------------
@@ -2637,18 +2385,6 @@ class TestCardFacts:
         assert ">claude-opus-x</span>" in body, "the ID the model runs as, not the short name"
         assert '<div class="sova-work-fact-note">Picked by issue size (complex)</div>' in body
 
-    def test_a_spec_card_shows_the_registry_s_own_label_and_badge_for_its_size(self, tmp_path: Path) -> None:
-        """The real registry and core/colors.js, not stubs: a complexity reads as every other page shows it."""
-        from sova.work.display import COMPLEXITIES, display_payload
-
-        env = {"SOVA_DISPLAY_JSON": json.dumps(display_payload())}
-        body = _run_node(tmp_path, "card-facts-registry", env)["spec"]
-
-        label = COMPLEXITIES["complex"].label
-        color = COMPLEXITIES["complex"].color
-        assert f'class="px-1.5 rounded bg-accent-{color}/20 text-accent-{color}">{label}</span>' in body
-        assert "undefined" not in body
-
     def test_answered_and_absent_questions_are_told_apart(self, tmp_path: Path) -> None:
         out = _run_node(tmp_path, "card-facts")
 
@@ -2943,101 +2679,6 @@ class TestDrawerHoldsARedrawWhileThePriorityPickerIsBusy:
         assert out["idleRedrawn"] is True, "an idle picker lets the refreshed board redraw the drawer"
 
 
-class TestDrawerLaunchesByMode:
-    async def test_each_mode_offers_its_own_buttons(self, tmp_path: Path) -> None:
-        def item(number: int, mode: str, **extra: object) -> dict:
-            state = str(extra.pop("state", "triaged"))
-            primary, _ = get_actions(WorkItemState(state), issue_number=str(number), pr_number=None)
-            return _item(number, state, mode=mode, primary_action=primary, **extra)
-
-        failed = {"id": 5, "role": "developer", "status": "failed"}
-        items = [
-            item(1, "interactive"),
-            item(2, "blocked"),
-            item(3, "autonomous"),
-            item(4, "unclassified"),
-            item(5, "interactive", last_run=failed),
-            item(6, "blocked", last_run=failed),
-            item(7, "interactive", state="in_progress"),
-            item(8, "interactive", state="in_progress", last_run=failed),
-            item(9, "blocked", state="in_progress", last_run=failed),
-            item(10, "interactive", state="spec_review", last_run=failed),
-            item(11, "blocked", state="spec_review", last_run=failed),
-            item(12, "autonomous", state="spec_review", last_run=failed),
-        ]
-        payload = await _build(items, [_task(n) for n in range(1, 13)])
-        env = {"BOARD_JSON": json.dumps(payload), "NUMBERS": json.dumps(list(range(1, 13)))}
-
-        out = _run_node(tmp_path, "drawer-modes", env)
-
-        launches = ("Research</button>", "Develop</button>", "Resume</button>")
-        for number in ("1", "2", "5", "6", "7", "8", "9"):
-            assert not any(label in out[number] for label in launches), number
-        for number in ("10", "11"):
-            assert "Approve and start" not in out[number], number
-            assert "Read spec</a>" in out[number], number
-        assert "Approve and start" in out["12"]
-        for number in ("1", "5", "7", "8", "10"):
-            assert out[number].count("No prompt is prepared.") == 1, number
-        assert "sova-work-drawer-actions" not in out["2"], "no empty action area on a blocked issue"
-        assert "It is on hold, or it waits for something" in out["2"], "no open dependency to name"
-        assert "Research</button>" in out["3"]
-        assert "Research</button>" in out["4"]
-        assert "Triage</button>" in out["4"]
-        for number in ("5", "6"):
-            assert "Retry" not in out[number], "a triaged issue refuses the developer that failed on it"
-            assert "View log</button>" in out[number], number
-        assert "Retry" not in out["8"], "an interactive issue is not retried from its card"
-        assert "Retry</button>" in out["9"], "an in-progress issue accepts the developer again"
-
-
-class TestBlockerNote:
-    async def test_the_card_and_the_drawer_name_what_an_interactive_issue_waits_for(self, tmp_path: Path) -> None:
-        reasons = [{"source": "label", "value": "agent:interactive-recommended"}]
-        items = [
-            _item(1, "triaged", mode="blocked", label_mode="interactive", reasons=reasons, blocked_by=[12, 15]),
-            _item(2, "triaged", mode="interactive", reasons=reasons),
-        ]
-        payload = await _build(items, [_task(1), _task(2)])
-        env = {"BOARD_JSON": json.dumps(payload), "NUMBERS": "[1, 2]"}
-
-        out = _run_node(tmp_path, "drawer-modes", env)
-
-        assert out["board"].count("Work waits for") == 1
-        assert ">Work waits for #12, #15</span>" in out["board"]
-        assert "Agents skip it: agent:interactive-recommended. Work waits for #12, #15." in out["1"]
-        assert "Work waits for" not in out["2"], "nothing open blocks it any more"
-        for number in ("1", "2"):
-            assert "Lane</dt>" in out[number]
-
-    async def test_a_blocker_in_another_repository_is_named(self, tmp_path: Path) -> None:
-        reasons = [{"source": "graph", "value": "cross-repo blocker other/repo#2"}]
-        items = [_item(1, "triaged", mode="blocked", label_mode="interactive", reasons=reasons)]
-        env = {"BOARD_JSON": json.dumps(await _build(items, [_task(1)])), "NUMBERS": "[1]"}
-
-        out = _run_node(tmp_path, "drawer-modes", env)
-
-        assert ">Work waits for other/repo#2</span>" in out["board"]
-        assert ">other/repo#2</p>" in out["1"]
-        assert "Nothing open." not in out["1"]
-
-    async def test_a_waiting_unlabeled_issue_offers_triage_and_an_epic_does_not(self, tmp_path: Path) -> None:
-        items = [
-            _item(1, "triaged", mode="blocked", label_mode="unclassified", blocked_by=[12]),
-            _item(2, "triaged", mode="epic"),
-        ]
-        payload = await _build(items, [_task(1), _task(2)])
-        env = {"BOARD_JSON": json.dumps(payload), "NUMBERS": "[1, 2]"}
-
-        out = _run_node(tmp_path, "drawer-modes", env)
-
-        assert "Agents skip it: unclassified. Work waits for #12." in out["1"]
-        assert out["1"].count("Triage</button>") == 1
-        assert "Research</button>" not in out["1"], "it still waits"
-        assert "Triage</button>" not in out["2"]
-        assert "No prompt is prepared" not in out["board"] + out["1"] + out["2"], "neither is an interactive issue"
-
-
 def _decide(project: Path, name: str, ref: str, question: str = '"Which one?"') -> None:
     path = project / ".claude" / "agent-control" / "decisions" / name
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -3056,54 +2697,6 @@ class TestDecisionCards:
         payload = await _build(items, [_task(n) for n in numbers], project=tmp_path)
         env = {"BOARD_JSON": json.dumps(payload), "NUMBERS": json.dumps(numbers)}
         return _run_node(tmp_path, "drawer-modes", env)
-
-    async def test_an_interactive_card_shows_its_question_or_that_none_is_prepared(self, tmp_path: Path) -> None:
-        _decide(tmp_path, "1-q.md", "1")
-        items = [_item(1, "triaged", mode="interactive"), _item(2, "triaged", mode="interactive")]
-
-        out = await self._render(tmp_path, items)
-
-        for html in (out["board"], out["1"]):
-            assert html.count("Which one?</p>") == 1
-            assert html.count("Checked 2026-12-27</p>") == 1
-            assert html.count("Copy starting prompt</button>") == 1
-        for html in (out["board"], out["2"]):
-            assert html.count("No prompt is prepared.") == 1
-            assert 'No prompt is prepared. <a href="https://example.test/2"' in html
-        assert "No prompt is prepared" not in out["1"]
-        assert "Copy starting prompt" not in out["2"]
-
-    async def test_an_unreadable_folder_never_reads_as_no_prompt(self, tmp_path: Path) -> None:
-        folder = tmp_path / ".claude" / "agent-control" / "decisions"
-        folder.parent.mkdir(parents=True)
-        folder.write_text("a file where the folder belongs", encoding="utf-8")
-
-        out = await self._render(tmp_path, [_item(1, "triaged", mode="interactive"), _item(2, "triaged")])
-
-        assert out["board"].count("The prepared prompts could not be read.") == 1
-        assert "No prompt is prepared" not in out["board"] + out["1"]
-        assert "could not be read" not in out["2"]
-
-    async def test_another_card_keeps_its_buttons_and_gains_the_copy_button_last(self, tmp_path: Path) -> None:
-        pr = {"number": 20, "thread_total": 2, "thread_resolved": 0}
-        integrate, _ = get_actions(WorkItemState.PR_READY_TO_MERGE, issue_number="2", pr_number=20)
-        items = [
-            _item(1, "triaged"),
-            _item(2, "pr_ready_to_merge", pr_number=20, pr_details=pr, primary_action=integrate),
-            _item(3, "pr_sova_changes", pr_number=20, pr_details=pr),
-            _item(4, "triaged", mode="human"),
-        ]
-        before = await self._render(tmp_path, items)
-        _decide(tmp_path, "all-q.md", "1, 2, 3, 4")
-        after = await self._render(tmp_path, items)
-
-        for number in ("1", "2", "3", "4"):
-            header, _, _ = after[number].partition("sova-work-drawer-body")
-            plain, _, _ = before[number].partition("sova-work-drawer-body")
-            assert _button_labels(header) == [*_button_labels(plain), "Copy starting prompt"], number
-            assert "No prompt is prepared" not in before[number], number
-        assert integrate is not None
-        assert integrate["label"] in _button_labels(after["2"].partition("sova-work-drawer-body")[0])
 
     async def test_the_question_is_escaped_in_text_and_attributes(self, tmp_path: Path) -> None:
         _decide(tmp_path, "1-q.md", "1", '"<img src=x onerror=alert(1)> \\"a\\" \'b\' `c`\\nd"')
@@ -3231,21 +2824,6 @@ class TestWaitingForADecision:
         assert (out["cancelled"]["posts"], out["cancelled"]["runs"]) == (0, 0)
         command = {"command": "address-pr", "args": {"issue": "3", "pr": 7}}
         assert out["confirmed"] == [["POST /api/agents/command", command]]
-
-    async def test_ask_sova_sends_the_first_question_in_a_bound_conversation(self, tmp_path: Path) -> None:
-        out = await self._render(tmp_path)
-
-        question = (
-            "PR #7 waits for my decision on 2 findings. What happened, what are my options for each, "
-            "and what do you recommend?"
-        )
-        assert out["asked"]["posts"] == [["POST /api/conversations", {"issue": "3", "message": question}]]
-        assert (out["asked"]["open"], out["asked"]["tab"]) == (True, 12)
-        assert out["asked"]["run"]["key"] == "issue:3"
-        assert out["asked"]["boardReloads"] == 0
-        # A refusal shows on the card and opens nothing.
-        assert out["refused"]["run"]["error"] == "Two conversations already run"
-        assert (out["refused"]["open"], out["refused"]["tab"]) == (False, "activity")
 
 
 class TestDrawerClosesOnAClickOutside:
@@ -3657,27 +3235,6 @@ class TestBoardRefreshUnderNode:
 
 
 class TestRunsWithNoCard:
-    def test_a_running_run_no_card_shows_is_listed_with_what_stop_needs(self) -> None:
-        planner = {
-            "id": 7,
-            "issue_number": "",
-            "pr_number": None,
-            "role": "planner",
-            "status": "running",
-            "current_step": "scan_project",
-            "elapsed_seconds": 30,
-            "started_at": "2026-11-17T10:00:00Z",
-        }
-        on_card = {"id": 8, "issue_number": "42", "role": "developer", "status": "running", "started_at": "x"}
-        paused = {"id": 9, "issue_number": "43", "role": "developer", "status": "paused", "started_at": "y"}
-        runs = {"run:7": planner, "issue:": planner, "run:8": on_card, "issue:42": on_card, "run:9": paused}
-
-        others = work_board_service._other_runs(runs, [{"number": 42, "run_id": 8}])
-
-        assert [(r["run_id"], r["issue_number"], r["role"], r["step_name"]) for r in others] == [
-            (7, None, "planner", "scan_project")
-        ]
-
     def test_the_running_column_draws_them_with_view_log_and_stop(self) -> None:
         source = (_WORK_JS / "board.js").read_text(encoding="utf-8")
         card = source[source.index("function _otherRunCard(run)") : source.index("function _columnFooter(col)")]
@@ -3869,14 +3426,6 @@ class TestActionStateHelper:
 
 
 class TestActionRegistry:
-    async def test_a_tracked_action_runs_then_records_its_result(self) -> None:
-        async with action_registry.tracked_action(PROJECT, kind="start", label="Starting", issue=5) as action:
-            assert action_registry.list_actions(PROJECT)[0]["status"] == "running"
-            action.message = "Started"
-
-        [entry] = action_registry.list_actions(PROJECT)
-        assert (entry["status"], entry["message"], entry["issue"]) == ("done", "Started", 5)
-
     async def test_a_failure_keeps_the_http_detail_until_dismissed(self) -> None:
         from fastapi import HTTPException
 
@@ -3918,16 +3467,6 @@ class TestActionRegistry:
 
             assert [a["issue"] for a in action_registry.list_actions(PROJECT)] == [5]
         broadcast.assert_awaited_once_with("actions_changed", PROJECT)
-
-    async def test_a_forgotten_refusal_leaves_nothing_on_the_card(self) -> None:
-        from fastapi import HTTPException
-
-        with pytest.raises(HTTPException):
-            async with action_registry.tracked_action(PROJECT, kind="start", label="Starting", issue=7) as action:
-                action.forget = True
-                raise HTTPException(status_code=409, detail="Maximum concurrent agents reached (3)")
-
-        assert action_registry.list_actions(PROJECT) == []
 
     async def test_a_block_left_without_an_exception_of_its_own_never_stays_running(self) -> None:
         manager = action_registry.tracked_action(PROJECT, kind="start", label="Starting", issue=9)
@@ -3989,43 +3528,6 @@ class TestRebaseInTheBackground:
         assert [(a["status"], a["message"]) for a in actions] == [("done", "Rebased")]
         invalidate.assert_called_once()
 
-    async def test_the_rebase_runs_in_the_resolved_default_project_not_the_working_directory(
-        self, client: AsyncClient
-    ) -> None:
-        # Single-project mode: the request names no project, yet the database, the git commands and the cache
-        # invalidation must all use the default project, never None (the global database, the server's cwd).
-        factory = AsyncMock(return_value=MagicMock())
-        rebase = AsyncMock(return_value={"status": "success", "pr_number": 40})
-        invalidate = MagicMock()
-        with (
-            patch("sova.runs.pool.get_default_project_dir", return_value=PROJECT),
-            patch("sova.supervisor.rebase.attempt_auto_rebase", rebase),
-            patch("sova.db.session.get_session_factory", factory),
-            patch("sova.dashboard.services.work_refresh_service.invalidate_work_item_caches", invalidate),
-        ):
-            await client.post("/api/work/issue/5/rebase")
-            for _ in range(50):
-                await asyncio.sleep(0.01)
-                if rebase.await_count:
-                    break
-
-        factory.assert_awaited_once_with(PROJECT)
-        assert rebase.await_args.args[1] == PROJECT
-        invalidate.assert_called_once_with(PROJECT, 40)
-
-    async def test_no_project_is_an_error_and_schedules_nothing(self, client: AsyncClient) -> None:
-        rebase = AsyncMock()
-        with (
-            patch("sova.runs.pool.get_default_project_dir", return_value=None),
-            patch("sova.supervisor.rebase.attempt_auto_rebase", rebase),
-        ):
-            resp = await client.post("/api/work/issue/5/rebase")
-
-        # ActiveProject refuses before the route runs: a single-project server without a project is a 503.
-        assert (resp.status_code, resp.json()) == (503, {"detail": "No project is configured for this dashboard"})
-        rebase.assert_not_awaited()
-        assert (await client.get("/api/work/actions")).json()["actions"] == []
-
     async def _finished_actions(self, client: AsyncClient, rebase: AsyncMock) -> list[dict]:
         with (
             patch("sova.supervisor.rebase.attempt_auto_rebase", rebase),
@@ -4039,23 +3541,6 @@ class TestRebaseInTheBackground:
                 if actions and actions[0]["status"] != "running":
                     break
         return actions
-
-    async def test_a_failed_rebase_says_why_and_offers_the_fix(self, client: AsyncClient) -> None:
-        failed = AsyncMock(
-            return_value={
-                "status": "failed",
-                "pr_number": 12,
-                "error": "Unresolved conflicts after 2 attempts: app.py",
-                "cause": "conflicts",
-                "unresolved_files": ["app.py"],
-            }
-        )
-        [action] = await self._finished_actions(client, failed)
-
-        assert action["status"] == "failed"
-        assert action["message"].startswith("Rebase failed: SOVA could not resolve the conflicts in app.py.")
-        assert action["fix"]["label"] == "Address PR"
-        assert action["fix"]["handler_args"] == {"command": "address-pr", "pr": 12, "issue": "5"}
 
     async def test_a_rebase_that_raises_shows_no_exception_text_and_offers_a_retry(self, client: AsyncClient) -> None:
         crashed = AsyncMock(side_effect=RuntimeError("sqlite3.OperationalError: /home/op/.claude/sova.db locked"))

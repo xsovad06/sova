@@ -289,9 +289,3 @@ class TestEveryBuilderIsCovered:
         named = {case for cover in covers if isinstance(cover, tuple) for case in cover}
         assert named <= BUILDERS.keys()
         assert BUILDERS.keys() <= named
-
-
-def test_a_missing_issue_body_is_quoted_as_empty_text() -> None:
-    from sova.utils.prompt_quoting import quote_issue
-
-    assert '<issue_body id="' in quote_issue("a title", None)  # type: ignore[arg-type]

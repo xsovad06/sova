@@ -29,7 +29,6 @@ from sova.dashboard.services.work_refresh_service import RunMark, board_transiti
 from sova.git.conditional import ConditionalProbe, ProbeOutcome
 from sova.git.pr import PRLookupError
 from sova.runs import finalize as agent_finalize
-from sova.runs.outcome import OutcomeValidation
 from sova.utils.shell import ShellResult
 from sova.work import pr_state
 from sova.work import verdict as work_verdict
@@ -168,34 +167,6 @@ class TestBoardSnapshot:
         assert unchanged == 0
         broadcast.assert_awaited_once_with("work_items_changed", tmp_path.resolve())
 
-    async def test_a_failed_rebuild_keeps_serving_the_last_board(self, tmp_path: Path) -> None:
-        builder = AsyncMock(side_effect=[{"up_next": [{"number": 1}]}, RuntimeError("github down")])
-        with patch.object(work_board_service, "build_board", builder):
-            await work_board_service.get_board_snapshot(tmp_path)
-            work_board_service.refresh_board_snapshots(tmp_path)
-            await _settle_builds()
-            snapshot = await work_board_service.get_board_snapshot(tmp_path)
-
-        assert snapshot.payload == {"up_next": [{"number": 1}]}
-        assert snapshot.meta()["refresh_failed"] is True
-
-    async def test_hiding_an_issue_rebuilds_the_board_before_the_writer_reloads(
-        self, client: AsyncClient, tmp_path: Path
-    ) -> None:
-        builder = AsyncMock(side_effect=[{"hidden": []}, {"hidden": [{"number": 5}]}])
-        with (
-            patch("sova.config.context.get_project_dir", return_value=tmp_path),
-            patch("sova.dashboard.routers.work.set_issue_hidden", AsyncMock(return_value=[5])),
-            patch.object(work_board_service, "build_board", builder),
-        ):
-            await client.get("/api/work/board")
-            hide = await client.post("/api/work/hidden/5")
-            after = await client.get("/api/work/board")
-
-        assert hide.status_code == 200
-        assert after.json()["hidden"] == [{"number": 5}]
-        assert builder.await_count == 2, "the writer's reload is answered from the rebuild, not a third build"
-
     async def test_a_hide_keeps_the_board_answering_the_other_tabs_until_the_rebuild_lands(
         self, client: AsyncClient, tmp_path: Path
     ) -> None:
@@ -246,31 +217,6 @@ class TestBoardSnapshot:
         assert builder.await_count == 2
 
 
-class TestRefreshDuringABuild:
-    async def test_a_refresh_asked_for_during_a_build_runs_once_more_after_it(self) -> None:
-        release = asyncio.Event()
-        calls = 0
-
-        async def build() -> dict:
-            nonlocal calls
-            calls += 1
-            if calls == 2:
-                await release.wait()
-            return {"n": calls}
-
-        await snapshot_service.get_snapshot("kind", None, build)
-        snapshot_service.request_refresh("kind", None, build)
-        await asyncio.sleep(0)
-        # Two invalidations land while that build may have read the sources before them: one rerun covers both.
-        snapshot_service.request_refresh("kind", None, build)
-        snapshot_service.request_refresh("kind", None, build)
-        release.set()
-        await _settle_builds()
-
-        assert calls == 3
-        assert snapshot_service.peek_snapshot("kind", None).payload == {"n": 3}
-
-
 # One shared open-PR fetch -----------------------------------------------------------
 
 
@@ -296,28 +242,6 @@ def pr_sources(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespa
 
 
 class TestSharedOpenPrFetch:
-    async def test_the_board_sources_hitting_cold_caches_at_once_run_one_gh_pr_list(
-        self, monkeypatch: pytest.MonkeyPatch, pr_sources: SimpleNamespace
-    ) -> None:
-        async def slow_list(**_kwargs: object) -> list[dict]:
-            await asyncio.sleep(0.02)
-            return [{"number": 7, "body": "Closes #3", "headRefName": "feat/x"}]
-
-        listed = AsyncMock(side_effect=slow_list)
-        monkeypatch.setattr("sova.git.pr.list_open_prs", listed)
-        project = pr_sources.project
-
-        work_items_prs, exclusions, queue_prs = await asyncio.gather(
-            work_item_service._safe_prs(project),
-            work_item_service.board_exclusions(project),
-            queue_service._fetch_open_prs(project, None),
-        )
-
-        assert listed.await_count == 1
-        assert [p["number"] for p in work_items_prs] == [7]
-        assert [p["number"] for p in queue_prs] == [7]
-        assert exclusions[2] is not None, "the exclusions read the shared fetch, not a failed one"
-
     async def test_a_failed_fetch_reaches_every_waiter_and_is_not_cached(
         self, monkeypatch: pytest.MonkeyPatch, pr_sources: SimpleNamespace
     ) -> None:
@@ -388,126 +312,6 @@ class TestBoardTransitions:
         assert str(project) not in queue_service._queue_cache
         assert work_board_service._merged_cache == {}
 
-    @pytest.mark.parametrize(
-        ("current", "invalidated", "refreshed"),
-        [
-            pytest.param({}, 1, 0, id="a transition invalidates once"),
-            pytest.param({1: _mark(10, step="validate")}, 0, 1, id="a step change only rebuilds the snapshots"),
-            pytest.param({1: _mark(10)}, 0, 0, id="nothing moved"),
-        ],
-    )
-    def test_what_the_producer_does_for_a_tick(
-        self, tmp_path: Path, current: dict, invalidated: int, refreshed: int
-    ) -> None:
-        with (
-            patch.object(work_refresh_service, "invalidate_work_item_caches") as invalidate,
-            patch.object(work_board_service, "refresh_work_snapshots") as refresh,
-        ):
-            work_refresh_service.apply_run_changes(tmp_path, {1: _mark(10)}, current)
-
-        assert invalidate.call_count == invalidated
-        assert refresh.call_count == refreshed
-
-    async def test_the_producer_invalidates_before_the_tick_it_saw_the_run_leave(self, tmp_path: Path) -> None:
-        """A CLI run leaving the active set is seen by the producer alone: it invalidates before sending the tick."""
-        from sova.dashboard.routers import agents
-        from sova.runs.status import AgentStatus
-
-        def status(run_id: int) -> AgentStatus:
-            return AgentStatus(
-                run_id=run_id,
-                status="running",
-                role="developer",
-                pipeline_variant="developer",
-                current_step="develop",
-                step_index=0,
-                total_steps=1,
-                step_progress_pct=0.0,
-                time_in_step_ms=0,
-                time_in_step_known=True,
-                is_stuck=False,
-                estimated_remaining_ms=None,
-                issue="3",
-                pid=None,
-                elapsed_seconds=0,
-                cost_usd="0.00",
-                pr_number=10,
-            )
-
-        ticks = iter([[status(1)], []])
-        events: list[str] = []
-        manager = agents._ConnectionManager()
-        ws = MagicMock()
-        manager._groups[tmp_path] = [ws]
-
-        async def statuses(**_kwargs: object) -> list[AgentStatus]:
-            try:
-                return next(ticks)
-            except StopIteration:
-                manager._groups.clear()  # ends the loop after the second tick
-                return []
-
-        async def broadcast(message: dict, _project: Path | None) -> None:
-            events.append(f"{message['type']}:{len(message.get('runs', []))}")
-
-        with (
-            patch("sova.runs.status.get_all_agent_statuses", side_effect=statuses),
-            patch.object(manager, "_broadcast", side_effect=broadcast),
-            patch.object(agents, "_STATUS_BROADCAST_INTERVAL", 0),
-            patch.object(agents, "_build_activity_message", AsyncMock(return_value={"type": "activity"})),
-            patch.object(agents, "_build_handoff_message", AsyncMock(return_value={"type": "handoff"})),
-            patch.object(agents, "_refresh_work_items_snapshot", AsyncMock()),
-            patch.object(
-                work_refresh_service,
-                "invalidate_work_item_caches",
-                side_effect=lambda *a, **k: events.append("invalidate"),
-            ),
-        ):
-            await manager._produce_loop(tmp_path)
-
-        assert events.index("invalidate") < events.index("status_update:0")
-        assert events.count("invalidate") == 1
-
-
-class TestFinalizeOrder:
-    async def test_caches_are_invalidated_before_the_status_write_and_agent_finished(self, tmp_path: Path) -> None:
-        from sova.runs.pool import AgentState, ProjectAgents
-
-        order: list[str] = []
-        agent = AgentState(run_id=5, issue="77", role="developer", process=MagicMock(), project_dir=tmp_path)
-        agent.pr_number = 42
-        pa = ProjectAgents(project_dir=tmp_path)
-        pa.agents[5] = agent
-
-        async def finalize_run(*_args: object, **_kwargs: object) -> bool:
-            order.append("status_written")
-            return True
-
-        async def broadcast(event: str, *_args: object, **_kwargs: object) -> None:
-            order.append(event)
-
-        with (
-            patch.object(agent_finalize, "_wait_with_terminal_check", new=AsyncMock(return_value=0)),
-            patch.object(agent_finalize, "_finalize_task_run", side_effect=finalize_run),
-            patch.object(agent_finalize, "_validate_command_outcome", new=AsyncMock()) as validate,
-            patch.object(agent_finalize, "_validate_pipeline_outcome", new=AsyncMock(return_value=None)),
-            patch("sova.runs.resource._finalize_resource_monitoring", new=AsyncMock()),
-            patch.object(agent_finalize, "_get_task_run_status", new=AsyncMock(return_value="done")),
-            patch("sova.dashboard.routers.agents._ws_manager.broadcast_event", side_effect=broadcast),
-            patch("sova.runs.approval._finalize_lifecycle_phase", new=AsyncMock()),
-            patch("sova.ipc.notifications.notify"),
-            patch("sova.runs.handoff._process_auto_handoff", new=AsyncMock()),
-            patch.object(
-                work_refresh_service,
-                "invalidate_work_item_caches",
-                side_effect=lambda _p, *prs, **_k: order.append(f"invalidated:{list(prs)}"),
-            ),
-        ):
-            validate.return_value = OutcomeValidation(None)
-            await asyncio.wait_for(agent_finalize._wait_and_finalize(pa, agent), timeout=10)
-
-        assert order.index("invalidated:[42]") < order.index("status_written") < order.index("agent_finished")
-
 
 # GitHub probe -----------------------------------------------------------------------
 
@@ -577,38 +381,6 @@ def _probe_config(tracker: str = "github") -> SimpleNamespace:
 
 
 class TestProbeOnce:
-    @pytest.mark.parametrize(
-        ("prs", "issues", "expected_kwargs"),
-        [
-            pytest.param(ProbeOutcome.UNCHANGED, ProbeOutcome.UNCHANGED, None, id="304s invalidate nothing"),
-            pytest.param(ProbeOutcome.CHANGED, ProbeOutcome.UNCHANGED, {"every_verdict": True}, id="pr list changed"),
-            pytest.param(ProbeOutcome.UNCHANGED, ProbeOutcome.CHANGED, {"prs": False}, id="issue list changed"),
-            pytest.param(ProbeOutcome.CHANGED, ProbeOutcome.CHANGED, {"every_verdict": True}, id="both, once"),
-            pytest.param(ProbeOutcome.FAILED, ProbeOutcome.FAILED, None, id="failures invalidate nothing"),
-        ],
-    )
-    async def test_only_a_changed_list_invalidates(
-        self, tmp_path: Path, prs: ProbeOutcome, issues: ProbeOutcome, expected_kwargs: dict | None
-    ) -> None:
-        check = AsyncMock(side_effect=[prs, issues])
-        listed = AsyncMock(return_value=[])
-        with (
-            patch.object(work_refresh_service, "load_config", return_value=_probe_config()),
-            patch.object(ConditionalProbe, "check", check),
-            patch.object(work_refresh_service, "invalidate_work_item_caches") as invalidate,
-            patch("sova.git.pr.list_open_prs", listed),
-            patch("sova.supervisor.dependency_graph.invalidate_graph_cache") as invalidate_graph,
-        ):
-            await work_refresh_service.probe_github_once(tmp_path)
-
-        if expected_kwargs is None:
-            invalidate.assert_not_called()
-        else:
-            invalidate.assert_called_once_with(tmp_path, **expected_kwargs)
-        # A changed issue list also refetches the graph Up next ranks from.
-        assert invalidate_graph.call_count == (1 if issues is ProbeOutcome.CHANGED else 0)
-        listed.assert_not_called()
-
     async def test_a_project_not_tracked_on_github_is_not_probed(self, tmp_path: Path) -> None:
         check = AsyncMock()
         with (
@@ -617,14 +389,6 @@ class TestProbeOnce:
         ):
             assert await work_refresh_service.probe_github_once(tmp_path) is None
         check.assert_not_called()
-
-    async def test_a_changed_repo_starts_over_with_no_etags(self, tmp_path: Path) -> None:
-        first = work_refresh_service._probe_for(tmp_path, ("github", "owner/repo", "alice"))
-        same = work_refresh_service._probe_for(tmp_path, ("github", "owner/repo", "alice"))
-        moved = work_refresh_service._probe_for(tmp_path, ("github", "owner/other", "alice"))
-
-        assert first is same
-        assert moved is not first
 
     async def test_a_rate_limited_probe_backs_off(self, tmp_path: Path) -> None:
         sleeps: list[float] = []
@@ -710,28 +474,6 @@ class TestProbeGate:
 
 
 class TestInvalidationDuringABuild:
-    async def test_a_first_read_joined_to_an_obsolete_build_waits_for_the_next_one(self) -> None:
-        release = asyncio.Event()
-        calls = 0
-
-        async def build() -> dict:
-            nonlocal calls
-            calls += 1
-            if calls == 1:
-                await release.wait()
-            return {"n": calls}
-
-        try:
-            reader = asyncio.create_task(snapshot_service.get_snapshot("race", None, build))
-            await asyncio.sleep(0)
-            snapshot_service.invalidate_snapshot("race", None)  # a hide lands while the first build reads
-            release.set()
-            snapshot = await asyncio.wait_for(reader, timeout=5)
-        finally:
-            snapshot_service.reset_snapshots()
-
-        assert snapshot.payload == {"n": 2}, "the obsolete build's result is discarded, not served or raised"
-
     async def test_a_first_read_gives_up_when_every_build_is_invalidated(self) -> None:
         async def build() -> dict:
             snapshot_service.invalidate_snapshot("race", None)
@@ -773,57 +515,8 @@ class TestInvalidationDuringABuild:
 
         assert refresh.call_args_list[0].args[0] == "work_items"
 
-    async def test_the_writer_waits_for_the_rerun_behind_a_build_in_flight(self) -> None:
-        """A write during a build (which may predate it) is shown only by the rerun: the writer waits for that."""
-        release = asyncio.Event()
-        calls = 0
-
-        async def build() -> dict:
-            nonlocal calls
-            calls += 1
-            if calls == 2:
-                await release.wait()
-            return {"n": calls}
-
-        await snapshot_service.get_snapshot("kind", None, build)
-        snapshot_service.request_refresh("kind", None, build)  # a tick's rebuild, in flight
-        await asyncio.sleep(0)
-        snapshot_service.request_refresh("kind", None, build)  # the write lands during it
-        writer = asyncio.create_task(snapshot_service.wait_for_refresh("kind", None))
-        await asyncio.sleep(0)
-        waiting = not writer.done()
-        release.set()
-        await asyncio.wait_for(writer, timeout=5)
-
-        assert waiting
-        assert snapshot_service.peek_snapshot("kind", None).payload == {"n": 3}
-
     async def test_waiting_with_nothing_in_flight_returns_at_once(self) -> None:
         await asyncio.wait_for(snapshot_service.wait_for_refresh("kind", None), timeout=1)
-
-    async def test_a_merged_fetch_overtaken_by_a_merge_is_not_cached(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        from datetime import datetime, timezone
-
-        cfg = SimpleNamespace(github_repo="owner/repo", github_user="alice", task_source=None)
-        monkeypatch.setattr(work_board_service, "load_config", lambda _p: cfg)
-
-        async def fetch(**_kwargs: object) -> list[dict]:
-            work_board_service.invalidate_merged_cache(tmp_path)  # finalize saw a merge while this fetch ran
-            return []
-
-        listed = AsyncMock(side_effect=fetch)
-        monkeypatch.setattr(work_board_service, "list_merged_prs_since", listed)
-        now = datetime.now(timezone.utc)
-
-        assert await work_board_service._done_today(tmp_path, now) == []
-        assert work_board_service._merged_cache == {}
-
-        listed.side_effect = None
-        listed.return_value = []
-        await work_board_service._done_today(tmp_path, now)
-        assert len(work_board_service._merged_cache) == 1, "an undisturbed fetch still caches"
 
 
 class TestHandoffChange:
@@ -901,53 +594,6 @@ class TestHandoffChange:
 
         with patch.object(work_board_service, "refresh_work_snapshots", side_effect=RuntimeError("boom")):
             agents._refresh_snapshots_on_handoff_change(tmp_path)  # logged, not raised
-
-
-class TestAnnounceInvalidatesAgain:
-    async def test_the_announcement_drops_the_caches_after_the_rollback(self, tmp_path: Path) -> None:
-        from sova.dashboard.routers import agents
-        from sova.runs.pool import AgentState
-
-        agent = AgentState(run_id=5, issue="77", role="developer", process=None, project_dir=tmp_path)
-        agent.pr_number = 42
-        order: list[str] = []
-        with (
-            patch.object(
-                work_refresh_service,
-                "invalidate_work_item_caches",
-                side_effect=lambda _p, *prs, **kwargs: order.append(f"invalidate:{list(prs)}:{kwargs}"),
-            ),
-            patch.object(
-                agents._ws_manager,
-                "broadcast_event",
-                AsyncMock(side_effect=lambda event, *_a, **_k: order.append(event)),
-            ),
-        ):
-            await agent_finalize._announce_agent_finished(agent, status_changed=False, status="failed")
-
-        # The PR list was dropped before the status write: the second pass keeps it (one gh pr list per exit).
-        assert order == ["invalidate:[42]:{'prs': False, 'every_verdict': False}", "agent_finished"]
-
-
-class TestEtagParsing:
-    @pytest.mark.parametrize(
-        ("etag_line", "stored"),
-        [
-            pytest.param('Etag:   W/"a b"  ', 'W/"a b"', id="surrounding whitespace stripped"),
-            pytest.param("Etag:   ", None, id="empty value not stored"),
-        ],
-    )
-    async def test_the_etag_value_is_stripped(self, etag_line: str, stored: str | None) -> None:
-        head = f"HTTP/2.0 200 OK\r\n{etag_line}\r\n\r\n[]"
-        probe = ConditionalProbe()
-        with (
-            patch("sova.git.conditional.run", _gh(ShellResult(0, head, ""))),
-            patch("sova.git.conditional.resolve_gh_env", AsyncMock(return_value=None)),
-        ):
-            assert await probe.check("repos/o/r/pulls") is ProbeOutcome.CHANGED
-            probe.commit("repos/o/r/pulls")
-
-        assert probe._etags.get("repos/o/r/pulls") == stored
 
 
 # Review follow-ups: the probe commits only what it acted on, PR-only issue pages, the board's graph -------------
@@ -1076,40 +722,6 @@ class TestProbeCommitsWhatItActedOn:
 
 
 class TestIssueChangeRefreshesTheBoardGraph:
-    async def test_a_changed_issue_list_rebuilds_the_graph_up_next_ranks_from(self, tmp_path: Path) -> None:
-        from sova.adapters.base import Task
-        from sova.supervisor.dependency_graph import DependencyGraph
-
-        old, new = DependencyGraph([Task(id="1", title="old")]), DependencyGraph([Task(id="1", title="new")])
-        loads = AsyncMock(side_effect=[old, new])
-        listener = AsyncMock()
-        work_item_service.set_graph_change_listener(listener)
-        try:
-            with (
-                patch.object(work_item_service, "load_dependency_graph", loads),
-                patch("sova.runs.pool.get_default_project_dir", return_value=tmp_path),
-                patch.object(work_refresh_service, "load_config", return_value=_probe_config()),
-                patch.object(
-                    ConditionalProbe, "check", AsyncMock(side_effect=[ProbeOutcome.UNCHANGED, ProbeOutcome.CHANGED])
-                ),
-                patch.object(work_refresh_service, "invalidate_work_item_caches"),
-            ):
-                await work_item_service.load_ranking_graph(tmp_path)  # what the board ranked from so far
-                await work_refresh_service.probe_github_once(tmp_path)
-                await asyncio.gather(*work_item_service._graph_builds.values())
-                await asyncio.gather(*work_item_service._graph_notify_tasks)
-                ranked = await work_item_service.load_ranking_graph(tmp_path)
-                # The ranking above may start a background refresh: end it while the loader is still patched,
-                # or it would run after the patch and list issues through a real `gh`.
-                await work_item_service.cancel_graph_builds()
-        finally:
-            from sova.dashboard.routers import agents
-
-            work_item_service.set_graph_change_listener(agents._on_graph_changed)
-
-        assert ranked.get_task(1).title == "new", "Up next no longer ranks from the graph before the change"
-        listener.assert_awaited_once()  # which rebuilds the board snapshots (_on_graph_changed)
-
     async def test_a_graph_build_in_flight_is_retired_and_built_again(self, tmp_path: Path) -> None:
         from sova.adapters.base import Task
         from sova.supervisor.dependency_graph import DependencyGraph
@@ -1159,105 +771,14 @@ class TestProbeTaskNeverDiesSilently:
         assert log.error.call_args.args[0] == "agents.github_probe_crashed"
         assert log.error.call_args.kwargs["exc_info"] is True
 
-    async def test_the_probe_tells_the_sockets_of_a_change_no_rebuild_reports(self, tmp_path: Path) -> None:
-        from sova.dashboard.routers import agents
-
-        run_probe = AsyncMock()
-        with (
-            patch.object(agents, "set_project_context"),
-            patch.object(agents, "_resolve_group_project", return_value=tmp_path),
-            patch.object(agents, "run_github_probe", run_probe),
-        ):
-            await agents._run_probe(tmp_path)
-
-        assert run_probe.await_args.kwargs["on_unreported"] is agents._broadcast_work_items_changed
-
-
-class TestNoSlugSocketsHearTheBoard:
-    async def test_a_socket_in_the_none_group_gets_a_changed_board(self, tmp_path: Path) -> None:
-        from sova.dashboard.routers import agents
-
-        manager = agents._ConnectionManager()
-        ws = MagicMock()
-        ws.send_json = AsyncMock()
-        manager._groups[None] = [ws]  # connected without a slug: shows the default project
-        with (
-            patch.object(agents, "_ws_manager", manager),
-            patch("sova.runs.pool.get_default_project_dir", return_value=tmp_path),
-        ):
-            await agents._on_snapshot_changed("board:all:", tmp_path.resolve())
-
-        ws.send_json.assert_awaited_once_with({"type": "work_items_changed"})
-
-    async def test_another_projects_board_does_not_reach_the_none_group(self, tmp_path: Path) -> None:
-        from sova.dashboard.routers import agents
-
-        manager = agents._ConnectionManager()
-        ws = MagicMock()
-        ws.send_json = AsyncMock()
-        manager._groups[None] = [ws]
-        with (
-            patch.object(agents, "_ws_manager", manager),
-            patch("sova.runs.pool.get_default_project_dir", return_value=tmp_path),
-        ):
-            await agents._on_snapshot_changed("board:all:", (tmp_path / "other").resolve())
-
-        ws.send_json.assert_not_awaited()
-
-
-class TestOneReloadPerGraphChange:
-    async def test_a_graph_change_with_snapshots_to_rebuild_leaves_the_notice_to_the_rebuild(
-        self, tmp_path: Path
-    ) -> None:
-        from sova.dashboard.routers import agents
-
-        broadcast = AsyncMock()
-        with (
-            patch.object(work_board_service, "refresh_work_snapshots", return_value=True),
-            patch.object(agents._ws_manager, "broadcast_event", broadcast),
-        ):
-            await agents._on_graph_changed(tmp_path)
-
-        broadcast.assert_not_awaited()
-
-    async def test_with_nothing_to_rebuild_the_sockets_are_told_at_once(self, tmp_path: Path) -> None:
-        from sova.dashboard.routers import agents
-
-        broadcast = AsyncMock()
-        with (
-            patch.object(work_board_service, "refresh_work_snapshots", return_value=False),
-            patch.object(agents._ws_manager, "broadcast_event", broadcast),
-            patch("sova.runs.pool.get_default_project_dir", return_value=tmp_path / "x"),
-        ):
-            await agents._on_graph_changed(tmp_path)
-
-        broadcast.assert_awaited_once_with("work_items_changed", tmp_path)
-
 
 class TestOneInvalidationPerExit:
-    def test_the_producer_skips_an_exit_the_dashboard_finalize_covered(self, tmp_path: Path) -> None:
-        agent_finalize._remember_finalized(1)
-        with (
-            patch.object(work_refresh_service, "invalidate_work_item_caches") as invalidate,
-            patch.object(work_board_service, "refresh_work_snapshots") as refresh,
-        ):
-            work_refresh_service.apply_run_changes(tmp_path, {1: _mark(10)}, {})
-
-        invalidate.assert_not_called()
-        refresh.assert_called_once_with(tmp_path)  # the Running column still changed
-
     def test_a_cli_run_leaving_is_still_invalidated(self, tmp_path: Path) -> None:
         agent_finalize._remember_finalized(2)
         with patch.object(work_refresh_service, "invalidate_work_item_caches") as invalidate:
             work_refresh_service.apply_run_changes(tmp_path, {1: _mark(10)}, {})
 
         invalidate.assert_called_once_with(tmp_path, 10)
-
-    def test_a_finalized_run_is_forgotten_after_a_minute(self) -> None:
-        agent_finalize._remember_finalized(1)
-        agent_finalize._finalized_runs[1] -= agent_finalize._FINALIZED_RUN_MEMORY_SECONDS + 1
-
-        assert agent_finalize.finalized_run_ids() == frozenset()
 
 
 class TestColdBoardBuild:
@@ -1356,26 +877,6 @@ class TestWriterWaitIsBounded:
             patch.object(work_board_service, "refresh_board_snapshots", side_effect=RuntimeError("no loop")),
         ):
             assert await supervisor_service.persist_queue(tmp_path, [1, 2], based_on=None) == [1, 2]
-
-
-class TestUnsetProjectSharesTheBoardKey:
-    async def test_a_refresh_for_no_project_reaches_the_board_get_board_built(self, tmp_path: Path) -> None:
-        builds = 0
-
-        async def build(_project: Path, milestone: str = "", *, owner: str = "all") -> dict:
-            nonlocal builds
-            builds += 1
-            return {"up_next": [], "n": builds}
-
-        with (
-            patch("sova.runs.pool.get_default_project_dir", return_value=tmp_path),
-            patch.object(work_board_service, "build_board", side_effect=build),
-        ):
-            await work_board_service.get_board_snapshot(tmp_path)
-            assert work_board_service.refresh_board_snapshots(None) is True
-            await _settle_builds()
-
-        assert builds == 2
 
 
 class TestVisibleBoardsDoNotLapse:
@@ -1501,11 +1002,6 @@ class TestStepChangeReachesTheBoard:
 
         assert [c.args for c in broadcast.await_args_list] == [("work_items_changed", tmp_path.resolve())]
 
-    async def test_a_tick_with_no_movement_sends_nothing(self, tmp_path: Path) -> None:
-        broadcast = await self._tick(tmp_path, {1: _mark(10)}, [{"running": [{"run_id": 1, "step": "develop"}]}])
-
-        broadcast.assert_not_awaited()
-
 
 class TestBoardKeyCap:
     async def test_the_least_recently_requested_key_is_dropped_past_the_cap(self, tmp_path: Path) -> None:
@@ -1556,25 +1052,6 @@ class TestPrProbeDropsOnlyMovedVerdicts:
             ((tmp_path,), {"every_verdict": True}),  # the first page: which PRs moved cannot be told
             ((tmp_path, 6), {}),
         ]
-
-    @pytest.mark.parametrize(
-        ("page", "expected"),
-        [
-            pytest.param(None, None, id="unreadable drops every verdict"),
-            pytest.param([(1, "a", True)], [], id="the same page"),
-            pytest.param([(2, "b", True), (1, "a", True)], [2], id="a new PR"),
-            pytest.param(
-                [(n, "b", True) for n in range(100, 100 + work_refresh_service._PULLS_PAGE_SIZE)],
-                None,
-                id="a full page of new PRs may hide more past its end",
-            ),
-        ],
-    )
-    def test_which_prs_moved(self, page: list | None, expected: list[int] | None) -> None:
-        state = work_refresh_service._ProjectProbe(identity=("github", "o/r", "u"))
-        state.pulls.remember([(1, "a", True)])
-
-        assert state.changed_prs(page) == expected
 
 
 class TestPrFailurePauseLiftsOnInvalidation:

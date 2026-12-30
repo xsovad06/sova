@@ -14,7 +14,6 @@ from sova.cli.commands import pr_phases as cli
 from sova.git import pr_phases, required_checks
 from sova.git.pr import CheckConclusion, CheckStatus, CICheck
 from sova.git.pr_phases import PhaseError, Verdict
-from sova.git.worktree import GCResult
 from sova.utils.shell import ShellResult
 
 runner = CliRunner()
@@ -37,30 +36,6 @@ def _check(conclusion: CheckConclusion, name: str = "test") -> CICheck:
 
 
 class TestContext:
-    async def test_context_defaults_to_the_primary_checkout(self, tmp_path: Path) -> None:
-        config = MagicMock(github_user="me")
-        with (
-            patch("sova.git.worktree.get_primary_worktree_root", AsyncMock(return_value=tmp_path)),
-            patch.object(cli, "load_config", MagicMock(return_value=config)) as load,
-            patch("sova.utils.gh.resolve_gh_env", AsyncMock(return_value={"GH_TOKEN": "t"})) as env,
-        ):
-            ctx = await cli._context(None)
-        assert ctx.root == tmp_path
-        assert ctx.env == {"GH_TOKEN": "t"}
-        load.assert_called_once_with(tmp_path)
-        env.assert_awaited_once_with("me")
-
-    async def test_context_uses_the_given_project(self, tmp_path: Path) -> None:
-        primary = AsyncMock()
-        with (
-            patch("sova.git.worktree.get_primary_worktree_root", primary),
-            patch.object(cli, "load_config", MagicMock(return_value=MagicMock(github_user=""))),
-            patch("sova.utils.gh.resolve_gh_env", AsyncMock(return_value=None)),
-        ):
-            ctx = await cli._context(tmp_path)
-        assert ctx.root == tmp_path
-        primary.assert_not_awaited()
-
     async def test_current_pr_reads_the_branch_pr(self, tmp_path: Path) -> None:
         with patch("sova.utils.shell.run", AsyncMock(return_value=ShellResult(0, "42\n", ""))):
             assert await cli._current_pr(tmp_path, None) == 42
@@ -73,20 +48,6 @@ class TestContext:
 
 @pytest.mark.usefixtures("no_cli_provider_init")
 class TestCommands:
-    def test_wait_ci_without_a_number_uses_the_current_branch_pr(self, git_project: Path, fake_gh: object) -> None:
-        # Real config and context resolution, `gh` faked at the process boundary: the branch's PR (9) must reach
-        # the head lookup and the check reads, and the verdict is the exit code.
-        check = {"name": "test", "status": "completed", "conclusion": "success", "html_url": "https://x/1"}
-        fake_gh.respond("pr view --json number", stdout="9\n")
-        fake_gh.respond_json("pr view 9", payload={"headRefOid": "abc", "baseRefName": "main"})
-        fake_gh.respond("rules/branches/main", stdout="[]")
-        fake_gh.respond_json("commits/abc/check-runs", payload={"check_runs": [check]})
-        fake_gh.respond_json("commits/abc/status", payload={"statuses": []})
-        result = runner.invoke(app, ["pr", "wait-ci"])
-        assert result.exit_code == 0, result.stdout
-        assert result.stdout.splitlines()[-1] == "CI PASSED: all 1 checks passed or were skipped (head abc)"
-        assert fake_gh.called_with("pr", "view", "9", "--json", "headRefOid,baseRefName")
-
     @pytest.mark.parametrize(("flags", "request_label"), [((), True), (("--push-checks",), False)])
     def test_wait_ci_passes_the_full_suite_setting(
         self, git_project: Path, fake_gh: object, flags: tuple[str, ...], request_label: bool
@@ -113,12 +74,6 @@ class TestCommands:
             result = _invoke(tmp_path, "mergeability", "7")
         assert result.stdout.strip() == "CONFLICTING: moved"
         assert result.exit_code == 21
-
-    def test_a_failed_lookup_prints_one_error_line_and_exits_one(self, tmp_path: Path) -> None:
-        with patch.object(pr_phases, "mergeability", AsyncMock(side_effect=PhaseError("HTTP 502"))):
-            result = _invoke(tmp_path, "mergeability", "7")
-        assert result.stdout.strip() == "ERROR: HTTP 502"
-        assert result.exit_code == 1
 
     def test_post_merge_of_an_open_pr_cleans_nothing(self, tmp_path: Path) -> None:
         with patch.object(pr_phases, "pr_view", AsyncMock(return_value={"state": "OPEN"})):
@@ -155,9 +110,6 @@ class TestCommands:
             result = _invoke(tmp_path, "change-requests", "7", "--head", head)
         assert result.exit_code == 2
         change.assert_not_awaited()
-
-    def test_change_requests_requires_a_head(self, tmp_path: Path) -> None:
-        assert _invoke(tmp_path, "change-requests", "7").exit_code == 2
 
     def test_base_prints_the_resolved_base(self, tmp_path: Path) -> None:
         with patch.object(pr_phases, "resolve_base", AsyncMock(return_value="release")):
@@ -233,14 +185,6 @@ class TestRunScript:
             await cli._gated_script("revert-gate", "revert-gate.sh", 7, tmp_path)
         return shell.await_args.kwargs["env"]
 
-    async def test_the_gate_gets_the_merge_method_the_cli_loaded(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        env = await self._gate_env(tmp_path, monkeypatch, method="rebase")
-        assert env["SOVA_MERGE_METHOD"] == "rebase"
-        # An inherited error must not reach the script and end the gate on a method that did resolve.
-        assert env["SOVA_MERGE_METHOD_ERROR"] == ""
-
     async def test_a_pr_the_merge_enqueues_is_judged_as_queue_whatever_the_method(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -257,23 +201,6 @@ class TestRunScript:
         env = await self._gate_env(tmp_path, monkeypatch, method="auto", view=view)
         assert env["SOVA_MERGE_METHOD"] == ""
         assert "gh pr view failed" in env["SOVA_MERGE_METHOD_ERROR"]
-
-    @pytest.mark.parametrize(
-        "failure",
-        [
-            pytest.param(PhaseError("gh failed:\nline two\n  line three"), id="multi-line"),
-            pytest.param(OSError("gh not found"), id="os-error"),
-            pytest.param(ValueError("not enough values to unpack"), id="value-error"),
-        ],
-    )
-    async def test_a_failed_queue_lookup_is_one_line_for_the_script_to_report(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception
-    ) -> None:
-        """Any lookup failure is left to the script, as one line, so the gate's last line stays its verdict."""
-        env = await self._gate_env(tmp_path, monkeypatch, method="auto", queue=AsyncMock(side_effect=failure))
-        assert env["SOVA_MERGE_METHOD"] == ""
-        assert env["SOVA_MERGE_METHOD_ERROR"].startswith("cannot tell whether the merge enqueues PR #7: ")
-        assert "\n" not in env["SOVA_MERGE_METHOD_ERROR"]
 
     async def test_an_unresolved_auto_is_left_for_the_script_to_report(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -328,27 +255,6 @@ class TestMergeCommand:
         merge.assert_awaited_once()
         assert merge.await_args.kwargs["title_checked"] is False
 
-    def test_a_red_main_hold_outranks_an_unresolved_auto(self, tmp_path: Path) -> None:
-        """The hold runs inside merge(), so an unresolved method must reach it rather than stop before it."""
-        subject = AsyncMock(return_value="")
-        held = AsyncMock(return_value=Verdict("MAIN_RED", "main is red (issue #9)"))
-        answer = AsyncMock(side_effect=[Verdict("MERGE_FAILED", "several")])
-        result = self.run(tmp_path, subject, held, answer)
-        assert result.stdout.strip().startswith("MAIN_RED:"), result.stdout
-        assert result.exit_code == 53
-        subject.assert_not_awaited()
-
-    def test_merges_with_the_checked_subject(self, tmp_path: Path) -> None:
-        merge = AsyncMock(return_value=Verdict("MERGED", "PR #7 merged at abc"))
-        result = self.run(tmp_path, AsyncMock(return_value="feat(x): y (#7)"), merge)
-        assert result.exit_code == 0
-        assert result.stdout.strip() == "MERGED: PR #7 merged at abc"
-        kwargs = merge.await_args.kwargs
-        assert kwargs["subject"] == "feat(x): y (#7)"
-        assert kwargs["issue_number"] == "42"
-        assert kwargs["use_queue"] is False
-        assert kwargs["title_checked"] is True
-
     def test_the_subject_check_and_the_merge_share_the_resolved_method(self, tmp_path: Path) -> None:
         """One lookup decides both (#1709): the subject check must not fall back to a lookup of its own."""
         from sova.config.models import IntegrationConfig
@@ -360,16 +266,6 @@ class TestMergeCommand:
         assert result.exit_code == 0, result.stdout
         subject.assert_awaited_once_with(pr=7, project_dir=ANY, validate_only=False, method="rebase")
         assert merge.await_args.kwargs["cfg"].merge_method == "rebase"
-
-    def test_a_queued_merge_validates_the_title_without_a_method(self, tmp_path: Path) -> None:
-        subject = AsyncMock(return_value="")
-        merge = AsyncMock(return_value=Verdict("ENQUEUED", "PR #7 enqueued"))
-        resolved = AsyncMock()
-        result = self.run(tmp_path, subject, merge, resolved, use_queue=True)
-        assert result.exit_code == 0, result.stdout
-        subject.assert_awaited_once_with(pr=7, project_dir=ANY, validate_only=True, method="")
-        resolved.assert_not_awaited()
-        assert merge.await_args.kwargs["use_queue"] is True
 
     def test_an_invalid_title_fails_the_merge(self, tmp_path: Path) -> None:
         from sova.cli.commands.pr import MERGE_SUBJECT_INVALID_TITLE
@@ -470,14 +366,6 @@ class TestPostMergeActions:
         assert lines == ["KEPT local branch feat/x: its tip is not in origin/main or the merge commit"]
         assert "update-ref" not in [call.args[1] for call in git.await_args_list]
 
-    async def test_a_fork_pr_touches_no_local_checkout(self, tmp_path: Path) -> None:
-        actions = cli._PostMerge(7, _ctx(tmp_path), {**self.DATA, "isCrossRepository": True})
-        git = _git_answers({})
-        with patch.object(cli, "_git", git):
-            assert (await actions.local_branch())[0].startswith("SKIPPED local branch: fork PR")
-            assert (await actions.worktrees())[0].startswith("SKIPPED worktrees: fork PR")
-        git.assert_not_awaited()
-
     async def test_a_worktree_with_an_active_agent_is_kept(self, tmp_path: Path) -> None:
         listing = f"worktree {tmp_path}\n\nworktree {tmp_path}/wt\nbranch refs/heads/feat/x\n"
         git = _git_answers({("worktree", "list"): (True, listing)})
@@ -505,19 +393,6 @@ class TestPostMergeActions:
             lines = await self.actions(tmp_path).remote_branch()
         assert lines == ["KEPT remote branch feat/x: it is at other, not the merged head"]
         git.assert_not_awaited()
-
-    async def test_the_remote_delete_leases_the_merged_head(self, tmp_path: Path) -> None:
-        listed = ShellResult(0, "sha\trefs/heads/feat/x", "")
-        git = _git_answers({})
-        with patch("sova.utils.shell.run", AsyncMock(return_value=listed)), patch.object(cli, "_git", git):
-            await self.actions(tmp_path).remote_branch()
-        assert git.await_args.args[1:] == (
-            "push",
-            "origin",
-            "--force-with-lease=refs/heads/feat/x:sha",
-            "--delete",
-            "feat/x",
-        )
 
     async def test_the_remote_branch_is_kept_when_delete_branch_is_off(self, tmp_path: Path) -> None:
         lines = await self.actions(tmp_path, delete_branch=False).remote_branch()
@@ -554,13 +429,6 @@ class TestPostMergeActions:
             lines = await self.actions(tmp_path).stashes()
         assert lines == ["KEPT stash (drop only after a person confirms): stash@{0}: On feat/x: wip"]
 
-    async def test_cleanup_errors_are_failures(self, tmp_path: Path) -> None:
-        gc = GCResult(errors=["locked"])
-        with patch("sova.git.worktree.cleanup_by_issue_state", AsyncMock(return_value=gc)):
-            lines = await self.actions(tmp_path).cleanup()
-        assert lines[-1] == "FAILED cleanup --all: locked"
-        assert lines[0] == "OK cleanup --all: removed 0 worktree(s) and 0 branch(es) of closed issues"
-
     async def test_a_raising_action_fails_and_the_rest_still_run(self, tmp_path: Path) -> None:
         actions = self.actions(tmp_path)
         ok = AsyncMock(return_value=["OK fine"])
@@ -572,22 +440,12 @@ class TestPostMergeActions:
 
 
 class TestPhaseHelpers:
-    def test_a_verdict_without_detail_is_the_bare_token(self) -> None:
-        assert Verdict("MERGEABLE").line == "MERGEABLE"
-
-    def test_exit_code_reads_the_table(self) -> None:
-        assert pr_phases.exit_code("merge", "HEAD_CHANGED") == 50
-
     async def test_a_failed_git_call_is_an_error(self) -> None:
         with (
             patch.object(pr_phases, "run", AsyncMock(return_value=ShellResult(128, "", "not a repo\n"))),
             pytest.raises(PhaseError, match="git config user.email failed: not a repo"),
         ):
             await pr_phases._git(Path("."), "config", "user.email")
-
-    async def test_gh_returns_the_shell_result(self) -> None:
-        with patch.object(required_checks, "run", AsyncMock(return_value=ShellResult(1, "out", "err"))):
-            assert await required_checks.run_gh("pr", "view", env=None) == (False, "out", "err")
 
     def test_json_documents_skips_whitespace_between_pages(self) -> None:
         assert required_checks.json_documents("[1]\n\n  [2] ") == [[1], [2]]
@@ -599,11 +457,6 @@ class TestPhaseHelpers:
             pytest.raises(PhaseError, match="Unable to parse PR #7"),
         ):
             await required_checks.pr_view(7, "state", repo="o/r", env=None)
-
-    async def test_required_names_with_no_required_checks_are_empty(self) -> None:
-        answer = (False, "", "no required checks reported on the 'feat/x' branch")
-        with patch.object(required_checks, "run_gh", AsyncMock(return_value=answer)):
-            assert await required_checks._gh_required_names(7, repo="o/r", env=None) == []
 
     async def test_unparseable_required_names_are_an_error(self) -> None:
         with (

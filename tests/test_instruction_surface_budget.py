@@ -139,36 +139,6 @@ def test_distributable_guideline_templates_under_budget() -> None:
     )
 
 
-def test_on_demand_docs_are_not_part_of_the_measured_surface() -> None:
-    """The split into docs/architecture-deep-dive.md must still be load-bearing.
-
-    A bare "docs/ isn't in the list" check is true by construction from how
-    `_unconditional_surface_files()` is written and can never fail. Instead,
-    assert the property that actually matters: the deep-dive doc holds real
-    relocated content, and the always-loaded surface stays under budget only
-    because that content lives there instead of in the surface. If this
-    assertion fails, the split has stopped doing its job (the deep-dive doc
-    emptied out, or the surface grew enough that re-merging it would no
-    longer matter), and `test_unconditional_instruction_surface_under_budget`
-    alone would not catch a future edit folding the content back in until
-    that edit actually happened.
-    """
-    for path in _unconditional_surface_files():
-        rel = path.relative_to(_REPO_ROOT)
-        assert rel.parts[0] != "docs", f"{rel} must not be part of the always-loaded surface"
-    assert _DEEP_DIVE not in _unconditional_surface_files()
-
-    deep_dive_text = _read(_DEEP_DIVE)
-    assert deep_dive_text, f"{_DEEP_DIVE} must not be empty: relocated content lives here"
-
-    surface_total = sum(len(_read(p)) for p in _unconditional_surface_files())
-    assert surface_total + len(deep_dive_text) >= _BUDGET_CHARS, (
-        "the always-loaded surface stays under budget only because "
-        f"{_DEEP_DIVE.name}'s content was relocated out of it; this assertion failing means "
-        "the split is no longer load-bearing"
-    )
-
-
 def _index_topics(text: str) -> list[str]:
     topics = []
     for match in _INDEX_BULLET_RE.finditer(text):

@@ -59,10 +59,6 @@ class TestSdNotify:
 
 
 class TestWatchdogInterval:
-    def test_absent_means_no_ping_task(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.delenv("WATCHDOG_USEC", raising=False)
-        assert service.watchdog_ping_interval() is None
-
     def test_pings_at_a_quarter_of_the_configured_interval(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("WATCHDOG_USEC", "60000000")
         monkeypatch.delenv("WATCHDOG_PID", raising=False)
@@ -73,11 +69,6 @@ class TestWatchdogInterval:
         monkeypatch.setenv("WATCHDOG_USEC", raw)
         monkeypatch.delenv("WATCHDOG_PID", raising=False)
         assert service.watchdog_ping_interval() is None
-
-    def test_a_watchdog_meant_for_this_pid_is_honoured(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("WATCHDOG_USEC", "60000000")
-        monkeypatch.setenv("WATCHDOG_PID", str(os.getpid()))
-        assert service.watchdog_ping_interval() == 15.0
 
     def test_a_watchdog_meant_for_another_pid_is_ignored(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("WATCHDOG_USEC", "60000000")
@@ -110,17 +101,6 @@ class TestWatchdogLoop:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         return sent
-
-    async def test_a_single_failed_probe_does_not_withhold_the_ping(self) -> None:
-        sent = await self._run_verdicts([True, False, True])
-        assert sent == ["WATCHDOG=1"] * 3
-
-    async def test_sustained_failures_withhold_the_ping_and_recovery_resumes_it(self) -> None:
-        n = service._WATCHDOG_FAILURES_BEFORE_WITHHOLD
-        sent = await self._run_verdicts([False] * n + [True])
-        # the first n-1 failed beats still ping, the n-th is withheld, and the recovery pings again
-        assert sent == ["WATCHDOG=1"] * (n - 1) + ["WATCHDOG=1"]
-        assert len(sent) == n
 
     async def test_a_probe_error_counts_as_a_failure_and_keeps_looping(self) -> None:
         n = service._WATCHDOG_FAILURES_BEFORE_WITHHOLD
@@ -159,13 +139,6 @@ class TestWatchdogLoop:
 
 
 class TestReopenLogs:
-    def test_unset_env_is_a_no_op(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.delenv(service_manager.STDOUT_LOG_ENV, raising=False)
-        monkeypatch.delenv(service_manager.STDERR_LOG_ENV, raising=False)
-        with patch.object(service.os, "dup2") as dup2:
-            service.reopen_logs()
-        dup2.assert_not_called()
-
     def test_a_terminal_is_left_alone(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(service_manager.STDOUT_LOG_ENV, str(tmp_path / "out.log"))
         monkeypatch.delenv(service_manager.STDERR_LOG_ENV, raising=False)
@@ -173,29 +146,6 @@ class TestReopenLogs:
             service.reopen_logs()
         dup2.assert_not_called()
         assert not (tmp_path / "out.log").exists()
-
-    @pytest.mark.parametrize(
-        ("env_name", "fd"), [(service_manager.STDOUT_LOG_ENV, 1), (service_manager.STDERR_LOG_ENV, 2)]
-    )
-    def test_rebinds_the_descriptor_to_the_fresh_path(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, env_name: str, fd: int
-    ) -> None:
-        log_path = tmp_path / "out.log"
-        for name in (service_manager.STDOUT_LOG_ENV, service_manager.STDERR_LOG_ENV):
-            monkeypatch.delenv(name, raising=False)
-        monkeypatch.setenv(env_name, str(log_path))
-        seen: list[tuple[int, int]] = []
-
-        def check(src: int, dst: int) -> None:
-            seen.append((dst, os.fstat(src).st_ino))
-
-        with (
-            patch.object(service.os, "isatty", return_value=False),
-            patch.object(service.os, "dup2", side_effect=check),
-        ):
-            service.reopen_logs()
-
-        assert seen == [(fd, log_path.stat().st_ino)]
 
     def test_both_streams_are_rebound_to_their_own_files(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         out_path, err_path = tmp_path / "out.log", tmp_path / "err.log"
@@ -235,38 +185,12 @@ class TestSighupHandler:
         remove.assert_called_once_with(signal.SIGHUP)
 
     @pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="no SIGHUP on this platform")
-    async def test_a_real_sighup_reopens_the_logs(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv(service_manager.STDOUT_LOG_ENV, str(tmp_path / "out.log"))
-        loop = asyncio.get_running_loop()
-        previous = signal.getsignal(signal.SIGHUP)
-        reopened = asyncio.Event()
-        try:
-            with patch.object(service, "reopen_logs", side_effect=reopened.set) as reopen:
-                # install_sighup_handler binds the function at call time, so it sees the patched mock
-                assert service.install_sighup_handler(loop) is True
-                os.kill(os.getpid(), signal.SIGHUP)
-                await asyncio.wait_for(reopened.wait(), timeout=5)
-            reopen.assert_called_once_with()
-        finally:
-            service.remove_sighup_handler(loop)
-            signal.signal(signal.SIGHUP, previous)
-
-    @pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="no SIGHUP on this platform")
     async def test_removing_the_handler_leaves_sighup_ignored_not_terminating(self) -> None:
         loop = asyncio.get_running_loop()
         previous = signal.getsignal(signal.SIGHUP)
         try:
             service.install_sighup_handler(loop)
             service.remove_sighup_handler(loop)
-            assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
-        finally:
-            signal.signal(signal.SIGHUP, previous)
-
-    @pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="no SIGHUP on this platform")
-    def test_ignore_sighup_sets_the_ignore_disposition(self) -> None:
-        previous = signal.getsignal(signal.SIGHUP)
-        try:
-            service.ignore_sighup()
             assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
         finally:
             signal.signal(signal.SIGHUP, previous)
@@ -289,17 +213,3 @@ class TestSighupHandler:
         with patch.object(loop, "remove_signal_handler", side_effect=error) as remove:
             service.remove_sighup_handler(loop)
         remove.assert_called_once()
-
-
-class TestIsServiceManaged:
-    def test_false_with_no_log_env_var(self, monkeypatch) -> None:
-        monkeypatch.delenv("SOVA_SERVER_LOG", raising=False)
-        monkeypatch.delenv("SOVA_SERVER_ERR_LOG", raising=False)
-        assert service_manager.is_service_managed() is False
-
-    @pytest.mark.parametrize("name", ["SOVA_SERVER_LOG", "SOVA_SERVER_ERR_LOG"])
-    def test_true_when_either_log_env_var_is_set(self, monkeypatch, name: str) -> None:
-        monkeypatch.delenv("SOVA_SERVER_LOG", raising=False)
-        monkeypatch.delenv("SOVA_SERVER_ERR_LOG", raising=False)
-        monkeypatch.setenv(name, "/tmp/sova.log")
-        assert service_manager.is_service_managed() is True

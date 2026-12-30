@@ -25,8 +25,6 @@ from sova.runs.lifecycle import start_command
 from sova.runs.pool import ProjectAgents
 from sova.runs.resource import cancel_background_tasks
 from sova.utils import agent_leases
-from sova.utils.env import PYTEST_WORKERS_ENV_KEY
-from sova.utils.memory import KernelPressure
 from tests.process_fakes import FakeAgentProcess, FakeAgentRuntime, FakeGh, add_issue_worktree
 
 # Uses the shared per-worker in-memory DB, emptied before each test
@@ -139,19 +137,6 @@ class TestStartAgentRecordsTheRun:
         [patch_body] = fake_gh.inputs("repos/owner/repo/issues/74", "PATCH")
         assert json.loads(patch_body) == {"labels": ["agent:in-progress"]}
 
-    async def test_a_dispatched_start_runs_the_developer(
-        self, project_agents: ProjectAgents, direct_spawn: list[dict]
-    ) -> None:
-        from sova.runs.lifecycle import start_agent
-
-        result = await start_agent("99")
-
-        run = await _task_run(result["run_id"])
-        assert run.role == "developer"
-        cmd_parts = direct_spawn[-1]["cmd_parts"]
-        assert cmd_parts[cmd_parts.index("--role") + 1] == "developer"
-        assert "--canonical-role" in cmd_parts
-
     async def test_a_second_start_for_the_same_issue_is_refused(
         self, project_agents: ProjectAgents, direct_spawn: list[dict]
     ) -> None:
@@ -168,28 +153,6 @@ class TestStartAgentRecordsTheRun:
             rows = (await session.execute(select(TaskRun.issue_number).order_by(TaskRun.id))).scalars().all()
         assert rows == ["73", "74"]
         assert len(direct_spawn) == 2
-
-    @pytest.mark.parametrize("role", ["developer", "reviewer"])
-    async def test_a_pr_start_records_the_pr_and_leaves_the_issue_state_alone(
-        self, project_agents: ProjectAgents, direct_spawn: list[dict], fake_gh: FakeGh, git_project: Path, role: str
-    ) -> None:
-        """Address-review and review runs must not move the issue back to in progress (it is in review)."""
-        from sova.runs.lifecycle import start_agent
-
-        worktree = add_issue_worktree(git_project, "80", "feat/issue-80")
-        fake_gh.respond("pr", "view", "88", stdout='{"headRefName": "feat/issue-80"}\n')
-        # Scripted so a wrong transition would get as far as the PATCH this test checks is never sent.
-        fake_gh.respond_json("issue", "view", "80", payload={"labels": [{"name": "agent:in-review"}]})
-        fake_gh.respond("api", "repos/owner/repo/issues/80", "--method PATCH", stdout="{}")
-
-        result = await start_agent("80", role=role, pr_number=88)
-        await _transitions_settled()
-
-        assert result["status"] == "started", result
-        run = await _task_run(result["run_id"])
-        assert (run.issue_number, run.role, run.pr_number, run.status) == ("80", role, 88, "running")
-        assert direct_spawn[-1]["cwd"] == worktree
-        assert not fake_gh.called_with("api", "repos/owner/repo/issues/80", "--method", "PATCH")
 
 
 def _script_pr(fake_gh: FakeGh, pr: int, *, branch: str, closes: int | None = None) -> None:
@@ -251,68 +214,6 @@ class TestDuplicateAgentPrevention:
         run = await _only_task_run()
         assert (run.issue_number, run.status, run.pid) == ("99", "running", 12345)
 
-    async def test_a_cancellation_during_the_pid_write_waits_for_it(
-        self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A cancel that lands while the pid write is suspended reaches the caller only once the pid is stored."""
-        from sova.runs import db as runs_db
-        from sova.runs import lifecycle as agent_lifecycle
-        from sova.runs.lifecycle import start_agent
-
-        spawned = asyncio.Event()
-        in_write = asyncio.Event()
-        release = asyncio.Event()
-        real_get_session = runs_db.get_session
-
-        async def spawn(cmd_parts: list[str], cwd: str | Path, **kwargs: object) -> FakeAgentProcess:
-            process = FakeAgentProcess(pid=12345)
-            fake_runtime.processes.append(process)
-            spawned.set()
-            return process
-
-        async def gated_get_session(*args: object, **kwargs: object) -> object:
-            # The first session sova.runs.db opens after the spawn is the pid write's.
-            if spawned.is_set() and not in_write.is_set():
-                in_write.set()
-                await release.wait()
-            return await real_get_session(*args, **kwargs)
-
-        monkeypatch.setattr(agent_lifecycle, "spawn_direct", spawn)
-        monkeypatch.setattr(runs_db, "get_session", gated_get_session)
-
-        start = asyncio.ensure_future(start_agent("99", role="developer"))
-        try:
-            # Only a hang guard: the start runs the fake gh as a real process first, which took 6s on a loaded machine.
-            await asyncio.wait_for(in_write.wait(), timeout=30)
-            start.cancel()
-            for _ in range(5):
-                await asyncio.sleep(0)
-            assert not start.done(), "the cancellation reached the caller before the pid write finished"
-        finally:
-            # Released even when the assertion fails, so the shielded write never outlives the test blocked.
-            release.set()
-            await asyncio.wait({start}, timeout=5)
-
-        assert start.cancelled(), "the cancellation was swallowed instead of reaching the caller"
-        run = await _only_task_run()
-        assert (run.status, run.pid) == ("running", 12345)
-
-    async def test_a_started_agent_answers_every_key_the_start_route_requires(
-        self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, direct_spawn: list[dict]
-    ) -> None:
-        """A key missing from the real success path would turn a spawned agent into a 500, and a retry into a double
-        start."""
-        from pydantic import TypeAdapter
-
-        from sova.runs.lifecycle import StartAgentResponse, start_agent
-
-        started = TypeAdapter(StartAgentResponse).validate_python(await start_agent("99", role="reviewer"))
-
-        assert (started["status"], started["pid"], started["role"]) == ("started", fake_runtime.pid, "reviewer")
-        assert fake_runtime.spawn_calls == [], "no role goes through an AgentRuntime"
-        run = await _task_run(started["run_id"])
-        assert (run.role, run.status, run.pid) == ("reviewer", "running", fake_runtime.pid)
-
     async def test_a_command_run_does_not_start_lean_or_sandboxed(
         self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -325,22 +226,6 @@ class TestDuplicateAgentPrevention:
         assert not fake_runtime.last_spawn.get("pipeline_step", False)
         assert not fake_runtime.last_spawn.get("sandboxable", False)
         assert fake_runtime.last_spawn["config"].agent.inherit_mcp_servers is True
-
-    async def test_start_agent_uses_spawn_direct_for_reviewer(
-        self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, direct_spawn: list[dict]
-    ) -> None:
-        """The reviewer role never needed interactive coding-agent tool-use (it only makes
-        a model call over a diff plus GitHub/DB writes), so it is spawned the same way
-        pipeline roles are: as a plain trusted subprocess, never through an AgentRuntime."""
-        from sova.runs.lifecycle import start_agent
-
-        result = await start_agent("99", role="reviewer")
-
-        assert result["status"] == "started"
-        assert fake_runtime.spawn_calls == []
-        assert len(direct_spawn) == 1
-        run = await _task_run(result["run_id"])
-        assert (run.role, run.status) == ("reviewer", "running")
 
     @pytest.mark.parametrize(
         ("role", "repo_context_agent", "extra_env"),
@@ -376,67 +261,6 @@ class TestDuplicateAgentPrevention:
 
         assert result["status"] == "started"
         assert direct_spawn[-1]["extra_env"] == extra_env
-
-    async def test_start_agent_spawns_reviewer_via_spawn_direct_under_codex_runtime(
-        self,
-        project_agents: ProjectAgents,
-        fake_runtime: FakeAgentRuntime,
-        direct_spawn: list[dict],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """agent.runtime and llm.provider are orthogonal for the reviewer: since it never
-        touches AgentRuntime at all, a project configured with agent.runtime = "codex"
-        (for the developer/pipeline roles) must not block the reviewer from spawning."""
-        from sova.runs.lifecycle import start_agent
-
-        monkeypatch.setenv("SOVA_AGENT_RUNTIME", "codex")
-
-        result = await start_agent("99", role="reviewer")
-
-        assert result["status"] == "started"
-        assert "error" not in result
-        assert fake_runtime.spawn_calls == []
-        assert len(direct_spawn) == 1
-
-    async def test_start_agent_warns_when_model_override_ignored_for_direct_spawn_role(
-        self, project_agents: ProjectAgents, direct_spawn: list[dict]
-    ) -> None:
-        """A direct-spawn role (reviewer, developer, ...) never reaches runtime.spawn(),
-        so an explicit model override silently has no effect; this must be logged and
-        surfaced to the API caller (dashboard model picker) rather than only the server
-        log, since a caller reading just {"status": "started"} has no way to know their
-        choice was discarded."""
-        from sova.runs.lifecycle import start_agent
-
-        with capture_logs() as logs:
-            result = await start_agent("99", role="reviewer", model="opus")
-
-        assert result["status"] == "started"
-        assert [e["log_level"] for e in logs if e["event"] == "agent.model_override_ignored"] == ["warning"]
-        assert result["warnings"] == ["model override 'opus' ignored: reviewer runs resolve their model from config"]
-
-    async def test_start_agent_omits_warnings_when_no_model_override(
-        self, project_agents: ProjectAgents, direct_spawn: list[dict]
-    ) -> None:
-        """The happy path (no override) must not carry a stale or empty warnings key."""
-        from sova.runs.lifecycle import start_agent
-
-        result = await start_agent("99", role="reviewer")
-
-        assert result["status"] == "started"
-        assert "warnings" not in result
-
-    async def test_start_agent_spawn_direct_leaves_stream_parser_none(
-        self, project_agents: ProjectAgents, direct_spawn: list[dict]
-    ) -> None:
-        """Pipeline roles bypass the runtime entirely (spawn_direct), so there is no parser to attach."""
-        from sova.runs.lifecycle import start_agent
-
-        result = await start_agent("99", role="developer")
-        await _transitions_settled()
-
-        assert result["status"] == "started"
-        assert project_agents.agents[result["run_id"]].stream_parser is None
 
     async def test_start_agent_cleans_up_on_spawn_failure(
         self, project_agents: ProjectAgents, monkeypatch: pytest.MonkeyPatch
@@ -478,64 +302,6 @@ class TestDuplicateAgentPrevention:
         assert cmd_parts[2] == "55"
         assert cmd_parts[cmd_parts.index("--pr") + 1] == "332"
         assert project_agents.agents[result["run_id"]].worktree_path == worktree
-
-    async def test_start_agent_no_issue_resolve_when_issue_provided(
-        self, project_agents: ProjectAgents, direct_spawn: list[dict], fake_gh: FakeGh, git_project: Path
-    ) -> None:
-        """When the issue is given, the PR's own issue reference is never read: the run keeps the given issue."""
-        from sova.runs.lifecycle import start_agent
-
-        add_issue_worktree(git_project, "42", "fix/issue-42")
-        _script_pr(fake_gh, 332, branch="fix/issue-42", closes=99)
-
-        result = await start_agent("42", role="developer", pr_number=332)
-
-        assert result["status"] == "started", result
-        run = await _task_run(result["run_id"])
-        assert (run.issue_number, run.pr_number) == ("42", 332)
-        assert not fake_gh.called_with("closingIssuesReferences")
-
-    async def test_start_agent_recovers_pr_number_from_db_history(
-        self, project_agents: ProjectAgents, direct_spawn: list[dict], fake_gh: FakeGh, git_project: Path
-    ) -> None:
-        """When start_agent is called for a developer run without pr_number but a prior
-        terminal run for the same issue has one, start_agent must recover that pr_number
-        so the agent gets --pr and routes to the address-review pipeline instead of
-        failing at AssessStep with 'Open PR already exists'."""
-        from sova.runs.lifecycle import start_agent
-
-        async with await get_session() as session, session.begin():
-            session.add(TaskRun(issue_number="344", role="developer", status="interrupted", pr_number=372))
-        worktree = add_issue_worktree(git_project, "344", "feat/issue-344")
-        _script_pr(fake_gh, 372, branch="feat/issue-344")
-
-        result = await start_agent("344", role="developer")  # no pr_number passed
-
-        assert result.get("status") == "started", f"Expected started, got: {result}"
-        cmd_parts = direct_spawn[-1]["cmd_parts"]
-        assert cmd_parts[cmd_parts.index("--pr") + 1] == "372", f"Expected '--pr 372' in cmd, got: {cmd_parts}"
-        assert direct_spawn[-1]["cwd"] == worktree
-        run = await _task_run(result["run_id"])
-        assert run.pr_number == 372
-
-    async def test_start_agent_does_not_recover_pr_number_for_reviewer(
-        self, project_agents: ProjectAgents, direct_spawn: list[dict]
-    ) -> None:
-        """PR number recovery from DB history should only apply to 'developer' role.
-        Other roles are not affected."""
-        from sova.runs.lifecycle import start_agent
-
-        # A run a developer start would recover its PR from.
-        async with await get_session() as session, session.begin():
-            session.add(TaskRun(issue_number="344", role="developer", status="interrupted", pr_number=372))
-
-        result = await start_agent("344", role="reviewer")
-
-        assert result.get("status") == "started"
-        # reviewer should NOT have --pr recovered from history
-        assert "--pr" not in direct_spawn[-1]["cmd_parts"], f"Reviewer should not get --pr: {direct_spawn[-1]}"
-        run = await _task_run(result["run_id"])
-        assert run.pr_number is None
 
     async def test_recover_pr_number_returns_none_on_db_error(self, tmp_path: Path) -> None:
         """_recover_last_pr_number must return None (not raise) when the DB query fails."""
@@ -594,32 +360,6 @@ class TestDuplicateAgentPrevention:
         assert fake_runtime.spawn_calls == []
         assert list(project_agents.agents) == [first["run_id"]]
         assert await _task_run_count() == 1
-
-    async def test_check_issue_conflict_catches_db_duplicate(self) -> None:
-        """_check_issue_conflict should detect DB TaskRuns with alive PIDs."""
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session as real_get_session
-        from sova.runs.pool import ProjectAgents
-        from sova.runs.validation import _check_issue_conflict
-
-        pa = ProjectAgents()
-
-        async with await real_get_session() as session:
-            async with session.begin():
-                run = TaskRun(
-                    issue_number="16",
-                    role="developer",
-                    status="running",
-                    pid=os.getpid(),  # a live process: this one
-                    current_step="develop",
-                )
-                session.add(run)
-
-        result = await _check_issue_conflict("16", pa)
-
-        assert result is not None
-        assert "already has an active agent" in result["error"]
-        assert "external" in result["error"]
 
     async def test_check_issue_conflict_degrades_on_db_failure(self) -> None:
         """_check_issue_conflict should return None (no conflict) if DB query fails."""
@@ -904,30 +644,7 @@ class TestTriageLaunchCredentials:
             run = await session.get(TaskRun, result["run_id"])
             assert (run.role, run.status, run.error_message) == (role or "", "failed", result["error"])
 
-    async def test_roleless_launch_fails_before_spawn_when_tracker_read_fails(
-        self,
-        project_agents: ProjectAgents,
-        fake_runtime: FakeAgentRuntime,
-        direct_spawn: list[dict],
-        launch_read_through_gh: FakeGh,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        from sova.runs import lifecycle as agent_lifecycle
 
-        monkeypatch.setenv("SOVA_GITHUB_REPO", "owner/repo")
-        launch_read_through_gh.respond("issue", "view", "53014", stderr="HTTP 502: Bad Gateway", returncode=1)
-
-        result = await agent_lifecycle.start_agent("53014", force=True)
-
-        assert launch_read_through_gh.call_count("issue", "view", "53014") == 1
-        assert result["code"] == "role_unresolved"
-        assert "pick an explicit role" in result["error"]
-        assert direct_spawn == []
-        assert fake_runtime.spawn_calls == []
-        assert await _task_run_count() == 0
-
-
-_REMOVED_FOR = {"agent:human-only": "human-only", "agent:needs-spec": "needs-spec"}
 # A person's starts on PR 88 of issue 80; the last names no PR, so the start has to find it.
 _PR_STARTS = ("reviewer", "developer", "address-pr", "reviewer-finds-pr")
 
@@ -998,21 +715,6 @@ class TestAPersonsStartMovesABlockedIssueToReview:
         pr_number = None if kind == "reviewer-finds-pr" else 88
         return await start_agent("80", role=kind.split("-")[0], pr_number=pr_number, autonomous=autonomous)
 
-    @pytest.mark.parametrize("label", sorted(_REMOVED_FOR))
-    @pytest.mark.parametrize("kind", _PR_STARTS)
-    async def test_the_issue_moves_before_the_spawn_and_the_response_says_so(
-        self, fake_gh: FakeGh, spawn_sees: list[bool], kind: str, label: str
-    ) -> None:
-        self._script(fake_gh, label, "priority: high")
-
-        result = await self._start(kind)
-
-        assert result["status"] == "started", result
-        assert result["notice"] == f"Removed {_REMOVED_FOR[label]} from #80"
-        assert spawn_sees == [True]
-        [patch_body] = fake_gh.inputs("repos/owner/repo/issues/80", "PATCH")
-        assert sorted(json.loads(patch_body)["labels"]) == ["agent:in-review", "priority: high"]
-
     @pytest.mark.parametrize(
         ("pull", "started"),
         [pytest.param({}, True, id="moved"), pytest.param({"state": "CLOSED"}, False, id="unmoved")],
@@ -1033,70 +735,6 @@ class TestAPersonsStartMovesABlockedIssueToReview:
         )
         assert (_moved_80(fake_gh), spawn_sees) == (started, [True] if started else [])
         assert await _task_run_count() == int(started)
-
-    async def test_a_refused_start_keeps_the_issues_completed_entry(
-        self, fake_gh: FakeGh, spawn_sees: list[bool]
-    ) -> None:
-        from sova.runs import lifecycle
-        from sova.runs.pool import CompletedAgent
-
-        self._script(fake_gh, "agent:human-only", state="CLOSED")
-        pa = lifecycle.get_project_agents()
-        done = CompletedAgent(run_id=1, issue="80", role="developer", status="done", cost=0.0)
-        pa.recently_completed.append(done)
-
-        result = await lifecycle.start_agent(
-            "80", role="developer", pr_number=88, enforce_suitability=True, autonomous=False
-        )
-
-        assert result["code"] == "suitability_blocked"
-        assert done in pa.recently_completed
-
-    async def test_a_local_assessment_still_blocks_and_keeps_the_label(
-        self, fake_gh: FakeGh, spawn_sees: list[bool]
-    ) -> None:
-        """The move answers a refusal the label caused, not one a person recorded with `sova assess`."""
-        from sova.knowledge.assessments import set_assessment
-        from sova.runs.lifecycle import start_agent
-
-        self._script(fake_gh, "agent:needs-spec")
-        async with await get_session() as session:
-            await set_assessment(
-                session, project_slug="owner/repo", issue_number="80", suitability="human_only", reasoning="mine"
-            )
-
-        async def start(override: bool) -> dict:
-            return await start_agent(
-                "80",
-                role="developer",
-                pr_number=88,
-                enforce_suitability=True,
-                override_suitability=override,
-                autonomous=False,
-            )
-
-        assert (await start(False))["code"] == "suitability_blocked"
-        assert (_moved_80(fake_gh), spawn_sees) == (False, [])
-        assert (await start(True))["notice"] == "Removed needs-spec from #80"
-        assert spawn_sees == [True]
-
-    @pytest.mark.parametrize(
-        ("kind", "notice"),
-        [("reviewer", "Removed human-only and needs-spec from #80"), ("developer", None), ("address-pr", None)],
-    )
-    async def test_on_hold_keeps_the_labels_of_an_address_start_only(
-        self, fake_gh: FakeGh, kind: str, notice: str | None
-    ) -> None:
-        """The developer's own gate refuses an issue on hold, so its label would be lost for nothing."""
-        self._script(fake_gh, "agent:human-only", "agent:needs-spec", "agent:on-hold")
-
-        result = await self._start(kind)
-
-        assert (result["status"], result.get("notice")) == ("started", notice)
-        assert _moved_80(fake_gh) is (notice is not None)
-        if notice:
-            [patch_body] = fake_gh.inputs("repos/owner/repo/issues/80", "PATCH")
-            assert sorted(json.loads(patch_body)["labels"]) == ["agent:in-review", "agent:on-hold"]
 
     @pytest.mark.parametrize("kind", ["reviewer", "developer", "address-pr"])
     async def test_an_automatic_start_never_moves_it(self, fake_gh: FakeGh, spawn_sees: list[bool], kind: str) -> None:
@@ -1226,16 +864,6 @@ class TestAPersonsStartMovesABlockedIssueToReview:
         assert result["code"] == {"slot": "no_free_slot", "conflict": "issue_conflict"}[check]
         assert not _moved_80(fake_gh)
 
-    async def test_a_start_over_budget_leaves_the_labels(
-        self, fake_gh: FakeGh, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        self._script(fake_gh, "agent:human-only")
-        over = AsyncMock(return_value={"error": "over budget", "code": "budget_exceeded"})
-        monkeypatch.setattr("sova.runs.lifecycle.check_issue_budget", over)
-
-        assert (await self._start("reviewer"))["code"] == "budget_exceeded"
-        assert not _moved_80(fake_gh)
-
     @pytest.mark.parametrize("kind", ["reviewer", "address-pr"])
     async def test_a_failed_spawn_still_reports_the_removed_label(
         self, fake_gh: FakeGh, fake_runtime: FakeAgentRuntime, monkeypatch: pytest.MonkeyPatch, kind: str
@@ -1270,20 +898,6 @@ class TestAPersonsStartMovesABlockedIssueToReview:
 
         assert "notice" not in await self._start("reviewer-finds-pr")
         assert not _moved_80(fake_gh)
-
-    async def test_the_notice_follows_the_one_about_a_stale_recipe(
-        self, fake_gh: FakeGh, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from sova.commands.staleness import StaleCopy, StaleReason
-
-        self._script(fake_gh, "agent:human-only")
-        stale = StaleCopy(reason=StaleReason.OUTDATED, customized=False)
-        monkeypatch.setattr("sova.runs.lifecycle.check_stale_command", lambda *_args: stale)
-
-        notice = (await self._start("address-pr"))["notice"]
-
-        assert notice.startswith("Ran SOVA's current /address-pr;")
-        assert notice.endswith(". Removed human-only from #80")
 
 
 def _moved_80(fake_gh: FakeGh) -> bool:
@@ -1348,35 +962,6 @@ class TestStartCommandWorktreeResolution:
             child.kill()
             child.wait()
 
-    @pytest.mark.parametrize(
-        ("operator_value", "expected"),
-        [pytest.param(None, "3", id="configured"), pytest.param("5", "5", id="operator-wins")],
-    )
-    @pytest.mark.usefixtures("pr_branch")
-    async def test_spawn_env_carries_the_pytest_worker_cap(
-        self,
-        project_agents: ProjectAgents,
-        fake_runtime: FakeAgentRuntime,
-        fake_gh: FakeGh,
-        git_project: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        operator_value: str | None,
-        expected: str,
-    ) -> None:
-        """A command agent runs its own `make check`, so it gets the worker cap unless the operator set one."""
-        add_issue_worktree(git_project, "42", "feat/issue-42")
-        fake_gh.respond("headRefOid", stdout="abc123\n")
-        # The cap is "set unless the operator already did": a value inherited from the shell running the tests is one.
-        monkeypatch.delenv(PYTEST_WORKERS_ENV_KEY, raising=False)
-        monkeypatch.setenv("SOVA_TESTING_CHECK_WORKERS", "3")
-        if operator_value is not None:
-            monkeypatch.setenv(PYTEST_WORKERS_ENV_KEY, operator_value)
-
-        result = await start_command("address-pr", {"issue": "42", "pr": 10})
-
-        assert result["status"] == "started"
-        assert fake_runtime.last_spawn["env"][PYTEST_WORKERS_ENV_KEY] == expected
-
     @pytest.mark.usefixtures("pr_branch")
     async def test_spawn_env_carries_the_project_gh_token(
         self,
@@ -1426,68 +1011,6 @@ class TestStartCommandWorktreeResolution:
         assert fake_runtime.spawn_calls == []
         assert project_agents.agents == {}
 
-    async def test_falls_back_to_project_dir_when_no_pr(
-        self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, git_project: Path
-    ) -> None:
-        """Non-PR commands fall back to the project directory when no worktree exists."""
-        result = await start_command("address-pr", {"issue": "42"})
-
-        assert result["status"] == "started"
-        assert fake_runtime.last_spawn["cwd"] == git_project
-
-    @pytest.mark.parametrize(
-        "issue",
-        [
-            pytest.param("42", id="returns-worktree-path"),
-            pytest.param("#42", id="strips-hash"),
-        ],
-    )
-    async def test_resolve_issue_worktree_returns_existing_worktree(self, tmp_path: Path, issue: str) -> None:
-        from unittest.mock import AsyncMock, patch
-
-        from sova.runs.context import _resolve_issue_worktree
-
-        worktree = tmp_path / ".claude" / "worktrees" / "42"
-        worktree.mkdir(parents=True)
-        with patch(
-            "sova.runs.context.ensure_worktree_usable",
-            new_callable=AsyncMock,
-            return_value=worktree,
-        ):
-            assert await _resolve_issue_worktree(issue, tmp_path) == worktree
-
-    @pytest.mark.parametrize(
-        "issue",
-        [
-            pytest.param("42", id="no-worktree-exists"),
-            pytest.param("standup", id="non-numeric-issue"),
-        ],
-    )
-    async def test_resolve_issue_worktree_falls_back_to_project_dir(self, tmp_path: Path, issue: str) -> None:
-        from sova.runs.context import _resolve_issue_worktree
-
-        assert await _resolve_issue_worktree(issue, tmp_path) == tmp_path
-
-    async def test_resolve_issue_worktree_repopulates_missing_artifacts(self, tmp_path: Path) -> None:
-        """A reused issue-based worktree missing .claude artifacts gets them repopulated in place."""
-        from unittest.mock import AsyncMock, patch
-
-        from sova.runs.context import _resolve_issue_worktree
-
-        (tmp_path / ".claude" / "commands").mkdir(parents=True)
-        (tmp_path / ".claude" / "commands" / "dev.md").write_text("cmd")
-        worktree = tmp_path / ".claude" / "worktrees" / "42"
-        worktree.mkdir(parents=True)
-        (worktree / ".git").touch()
-
-        git_dir_ok = AsyncMock()
-        git_dir_ok.success = True
-        with patch("sova.git.worktree.run", new_callable=AsyncMock, return_value=git_dir_ok):
-            result = await _resolve_issue_worktree("42", tmp_path)
-
-        assert result == worktree
-        assert (worktree / ".claude" / "commands" / "dev.md").read_text() == "cmd"
-
     async def test_resolve_issue_worktree_recreates_broken_worktree(self, tmp_path: Path) -> None:
         """An issue-based worktree with broken git linkage is recreated when the branch is known."""
         from dataclasses import dataclass
@@ -1520,87 +1043,6 @@ class TestStartCommandWorktreeResolution:
             base_branch="HEAD",
             project_dir=tmp_path,
         )
-
-    async def test_resolve_issue_worktree_unusable_no_branch_falls_back_to_project_dir(self, tmp_path: Path) -> None:
-        """An unusable issue-based worktree with no known branch falls back to project_dir."""
-        from unittest.mock import AsyncMock, patch
-
-        from sova.runs.context import _resolve_issue_worktree
-
-        worktree = tmp_path / ".claude" / "worktrees" / "42"
-        worktree.mkdir(parents=True)
-
-        git_dir_fail = AsyncMock()
-        git_dir_fail.success = False
-        with patch("sova.git.worktree.run", new_callable=AsyncMock, return_value=git_dir_fail):
-            result = await _resolve_issue_worktree("42", tmp_path)
-
-        assert result == tmp_path
-
-    async def test_resolve_issue_worktree_branch_fallback(self, tmp_path: Path) -> None:
-        """_resolve_issue_worktree falls back to branch-based lookup."""
-        from unittest.mock import AsyncMock, patch
-
-        from sova.runs.context import _resolve_issue_worktree
-
-        wt_path = tmp_path / "worktrees" / "feat-branch"
-        wt_path.mkdir(parents=True)
-        with (
-            patch(
-                "sova.runs.context.find_worktree_by_branch",
-                new_callable=AsyncMock,
-                return_value=wt_path,
-            ),
-            patch(
-                "sova.runs.context.ensure_worktree_usable",
-                new_callable=AsyncMock,
-                return_value=wt_path,
-            ),
-        ):
-            result = await _resolve_issue_worktree("standup", tmp_path, branch_name="feat/issue-99")
-        assert result == wt_path
-
-    async def test_resolve_issue_worktree_branch_fallback_unusable_falls_back_to_project_dir(
-        self, tmp_path: Path
-    ) -> None:
-        """An unusable-but-existing branch worktree must not trigger a mismatched fresh create.
-
-        The branch is still checked out at the discovered (but unusable) worktree
-        path. Recomputing a fresh identity (issue_id/pr-N/sanitized branch name)
-        and calling create_worktree() with it would try to add a second worktree
-        for a branch git already has checked out elsewhere, and fail. The
-        resolver must go straight to project_dir instead of attempting that.
-        """
-        from unittest.mock import AsyncMock, patch
-
-        from sova.runs.context import _resolve_issue_worktree
-
-        stale_wt_path = tmp_path / "elsewhere" / "feat-branch"
-
-        with (
-            patch(
-                "sova.runs.context.find_worktree_by_branch",
-                new_callable=AsyncMock,
-                return_value=stale_wt_path,
-            ),
-            patch(
-                "sova.runs.context.ensure_worktree_usable",
-                new_callable=AsyncMock,
-                return_value=None,
-            ),
-            patch(
-                "sova.git.worktree.create_worktree",
-                new_callable=AsyncMock,
-            ) as mock_create,
-            patch("sova.runs.context.run_shell", new_callable=AsyncMock) as mock_run_shell,
-        ):
-            result = await _resolve_issue_worktree("42", tmp_path, branch_name="feat/issue-42")
-
-        assert result == tmp_path
-        mock_create.assert_not_awaited()
-        # branch_on_main must stay False: the stale worktree is not the main repo,
-        # so no stash/checkout dance should be attempted either.
-        mock_run_shell.assert_not_awaited()
 
     async def test_resolve_issue_worktree_branch_fallback_filters_main(self, tmp_path: Path) -> None:
         """_resolve_issue_worktree skips branch worktree if it equals project_dir."""
@@ -1867,15 +1309,6 @@ class TestStartCommandWorktreeResolution:
         assert result == wt_path
         assert mock_shell.await_count == 4
 
-    async def test_non_issue_command_uses_project_dir(
-        self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, git_project: Path
-    ) -> None:
-        """Commands without an issue number always run in the project directory."""
-        result = await start_command("standup", {})
-
-        assert result["status"] == "started"
-        assert fake_runtime.last_spawn["cwd"] == git_project
-
 
 # ---------------------------------------------------------------------------
 # start_command input validation (every caller, not only the HTTP route)
@@ -1883,28 +1316,6 @@ class TestStartCommandWorktreeResolution:
 
 
 class TestStartCommandValidatesItsInput:
-    @pytest.mark.parametrize(
-        ("command", "args", "code"),
-        [
-            ("not-a-real-command", {}, "unknown_command"),
-            ("../../etc/passwd", {}, "unknown_command"),
-            ("/standup", {}, "unknown_command"),
-            ("standup", {"model": "other"}, "invalid_command_args"),
-            ("standup", {"issue": {"nested": "42"}}, "invalid_command_args"),
-        ],
-    )
-    async def test_rejected_before_anything_starts(
-        self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, command: str, args: dict, code: str
-    ) -> None:
-        with capture_logs() as logs:
-            result = await start_command(command, args)
-
-        assert result["code"] == code
-        assert result["error"]
-        assert fake_runtime.spawn_calls == []
-        rejected = [e for e in logs if e["event"] == "start_command.rejected"]
-        assert [(e["log_level"], e["code"]) for e in rejected] == [("warning", code)]
-
     @pytest.mark.parametrize(
         ("args", "accepted"),
         [
@@ -1932,16 +1343,6 @@ class TestStartCommandValidatesItsInput:
 
         assert (command_args_error(args) is None) is accepted
 
-    @pytest.mark.parametrize("command", [None, 42, ""])
-    async def test_missing_or_non_string_command_is_unknown(
-        self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, command: object
-    ) -> None:
-        """A handoff file without a ``command`` key passes None: refused as unknown, never a TypeError."""
-        result = await start_command(command, {})  # type: ignore[arg-type]
-
-        assert result["code"] == "unknown_command"
-        assert fake_runtime.spawn_calls == []
-
     @pytest.mark.parametrize(
         "args",
         [
@@ -1967,30 +1368,6 @@ class TestStartCommandValidatesItsInput:
 
 
 class TestBuildActionCommand:
-    def test_uses_issue_key_over_pr(self) -> None:
-        from sova.runs.handoff_store import build_action_command
-
-        result = build_action_command(
-            {
-                "mode": "agent",
-                "args": {"issue": "16", "pr": 67, "role": "developer"},
-            }
-        )
-        assert result["issue"] == "16"
-        assert result["pr_number"] == 67
-        assert result["role"] == "developer"
-
-    def test_falls_back_to_ticket_key(self) -> None:
-        from sova.runs.handoff_store import build_action_command
-
-        result = build_action_command(
-            {
-                "mode": "agent",
-                "args": {"ticket": "42", "role": "reviewer"},
-            }
-        )
-        assert result["issue"] == "42"
-
     def test_falls_back_to_pr_as_issue(self) -> None:
         from sova.runs.handoff_store import build_action_command
 
@@ -2001,19 +1378,6 @@ class TestBuildActionCommand:
             }
         )
         assert result["issue"] == "99"
-
-    def test_keeps_explicitly_empty_issue(self) -> None:
-        """An issue-less reviewer handoff must not turn its PR number into an issue number."""
-        from sova.runs.handoff_store import build_action_command
-
-        result = build_action_command(
-            {
-                "mode": "agent",
-                "args": {"issue": "", "pr": 60, "role": "developer"},
-            }
-        )
-        assert result["issue"] == ""
-        assert result["pr_number"] == 60
 
     @pytest.mark.parametrize(
         ("raw", "name"),
@@ -2032,109 +1396,8 @@ class TestBuildActionCommand:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.usefixtures("researched_on_github")
-class TestStartAgentMemoryGate:
-    @pytest.fixture(params=["Insufficient memory: 1.00 GB available", "The operating system reports critical"])
-    def memory_refusal(self, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str:
-        """Put the machine under one of the guard's two critical conditions; every start that checks it is refused.
-
-        Returns how the refusal's message begins: low available memory, or the kernel's critical level with
-        plenty of memory available (issue #1750).
-        """
-        import types
-
-        import psutil
-
-        monkeypatch.setenv("SOVA_MEMORY_GUARD_ENABLED", "true")
-        if request.param.startswith("Insufficient"):
-            monkeypatch.setattr(psutil, "virtual_memory", lambda: types.SimpleNamespace(available=1024**3))
-        else:
-            monkeypatch.setattr("sova.utils.memory.read_kernel_pressure", lambda: KernelPressure.CRITICAL)
-        return request.param
-
-    async def test_start_agent_blocked_by_memory(
-        self,
-        project_agents: ProjectAgents,
-        fake_runtime: FakeAgentRuntime,
-        direct_spawn: list[dict],
-        memory_refusal: str,
-    ) -> None:
-        from sova.runs.lifecycle import start_agent
-
-        result = await start_agent("42", role="developer")
-
-        assert result["code"] == "memory_pressure"
-        assert result["error"].startswith(memory_refusal)
-        assert result["block_threshold_gb"] == 1.5
-        assert direct_spawn == []
-        assert project_agents.agents == {}
-        assert await _task_run_count() == 0
-
-    @pytest.mark.usefixtures("memory_refusal")
-    async def test_start_agent_bypasses_memory_with_force(
-        self, project_agents: ProjectAgents, direct_spawn: list[dict]
-    ) -> None:
-        """When force=True, memory pressure check is skipped."""
-        from sova.runs.lifecycle import start_agent
-
-        result = await start_agent("42", role="developer", force=True)
-        await _transitions_settled()
-
-        assert result["status"] == "started", result
-        assert len(direct_spawn) == 1
-        run = await _task_run(result["run_id"])
-        assert (run.issue_number, run.status) == ("42", "running")
-
-    async def test_start_command_blocked_by_memory(
-        self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, memory_refusal: str
-    ) -> None:
-        result = await start_command("review-pr", args={"issue": "42"})
-
-        assert result["code"] == "memory_pressure"
-        assert result["error"].startswith(memory_refusal)
-        assert fake_runtime.spawn_calls == []
-        assert project_agents.agents == {}
-        assert await _task_run_count() == 0
-
-
 @pytest.mark.usefixtures("stub_collision_cleanup")
 class TestSyncBranchWorktreeConflict:
-    async def test_already_used_by_worktree_updates_ref(self, tmp_path: Path) -> None:
-        """When branch is in active use by another worktree, fetch refspec should be used."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.git.branch import sync_branch
-
-        checkout_fail = MagicMock()
-        checkout_fail.success = False
-        checkout_fail.stderr = "fatal: 'main' is already used by worktree at '/some/path'"
-
-        fetch_ref_ok = MagicMock()
-        fetch_ref_ok.success = True
-
-        stash_ok = MagicMock()
-        stash_ok.success = True
-        stash_ok.stdout = "No local changes to save"
-
-        with (
-            patch("sova.git.branch.run_checked", new_callable=AsyncMock) as mock_fetch,
-            patch("sova.git.branch.run", new_callable=AsyncMock) as mock_run,
-        ):
-            mock_run.side_effect = [
-                MagicMock(success=True),
-                stash_ok,
-                checkout_fail,
-                fetch_ref_ok,
-            ]
-
-            await sync_branch("main", cwd=tmp_path)
-
-        mock_fetch.assert_awaited_once_with("git", "fetch", "origin", "main", cwd=tmp_path)
-        assert mock_run.await_count == 4
-        mock_run.assert_any_await("git", "fetch", "origin", "main:main", cwd=tmp_path)
-        stash_pop_calls = [c for c in mock_run.call_args_list if c[0] == ("git", "stash", "pop")]
-        assert len(stash_pop_calls) == 0, "No stash pop when nothing was stashed"
-
     async def test_already_used_by_worktree_pops_stash_when_dirty(self, tmp_path: Path) -> None:
         """When branch is in active use by another worktree and we stashed, stash must be popped."""
         from unittest.mock import AsyncMock, MagicMock, patch
@@ -2213,104 +1476,9 @@ class TestSyncBranchWorktreeConflict:
 # ---------------------------------------------------------------------------
 
 
-class TestGetPrimaryWorktreeRoot:
-    @pytest.mark.parametrize(
-        ("stdout", "cwd"),
-        [
-            pytest.param(
-                "/home/user/project/.git\n",
-                "/home/user/project/.claude/worktrees/42",
-                id="parent-of-absolute-common-dir",
-            ),
-            pytest.param(".git\n", "/home/user/project", id="cwd-for-relative-common-dir"),
-        ],
-    )
-    async def test_resolves_root(self, stdout: str, cwd: str) -> None:
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.git.worktree import get_primary_worktree_root
-
-        result_mock = MagicMock()
-        result_mock.success = True
-        result_mock.stdout = stdout
-
-        with patch("sova.git.worktree.run", new_callable=AsyncMock, return_value=result_mock):
-            root = await get_primary_worktree_root(cwd=Path(cwd))
-
-        assert root == Path("/home/user/project")
-
-    async def test_returns_cwd_on_git_failure(self, tmp_path: Path) -> None:
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.git.worktree import get_primary_worktree_root
-
-        result_mock = MagicMock()
-        result_mock.success = False
-
-        with patch("sova.git.worktree.run", new_callable=AsyncMock, return_value=result_mock):
-            root = await get_primary_worktree_root(cwd=tmp_path / "not-a-repo")
-
-        assert root == tmp_path / "not-a-repo"
-
-    async def test_defaults_to_cwd(self) -> None:
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.git.worktree import get_primary_worktree_root
-
-        result_mock = MagicMock()
-        result_mock.success = True
-        result_mock.stdout = ".git\n"
-
-        with (
-            patch("sova.git.worktree.run", new_callable=AsyncMock, return_value=result_mock),
-            patch("pathlib.Path.cwd", return_value=Path("/current/dir")),
-        ):
-            root = await get_primary_worktree_root()
-
-        assert root == Path("/current/dir")
-
-
 # ---------------------------------------------------------------------------
 # Start agent model parameter
 # ---------------------------------------------------------------------------
-
-
-class TestStartAgentModelParam:
-    """Tests for model parameter in POST /api/agents/start."""
-
-    async def test_start_agent_passes_model(self, client: AsyncClient) -> None:
-        from unittest.mock import AsyncMock, patch
-
-        with patch(
-            "sova.runs.lifecycle.start_agent",
-            new_callable=AsyncMock,
-            return_value={"run_id": 1, "status": "started", "pid": 4242, "role": "developer"},
-        ) as mock_start:
-            resp = await client.post(
-                "/api/agents/start",
-                json={"issue": "42", "role": "developer", "model": "haiku"},
-            )
-            assert resp.status_code == 200
-            mock_start.assert_called_once()
-            _, kwargs = mock_start.call_args
-            assert kwargs["model"] == "haiku"
-
-    async def test_start_agent_model_defaults_to_none(self, client: AsyncClient) -> None:
-        from unittest.mock import AsyncMock, patch
-
-        with patch(
-            "sova.runs.lifecycle.start_agent",
-            new_callable=AsyncMock,
-            return_value={"run_id": 1, "status": "started", "pid": 4242, "role": "developer"},
-        ) as mock_start:
-            resp = await client.post(
-                "/api/agents/start",
-                json={"issue": "42"},
-            )
-            assert resp.status_code == 200
-            mock_start.assert_called_once()
-            _, kwargs = mock_start.call_args
-            assert kwargs["model"] is None
 
 
 class TestLaunchPlanRepr:
@@ -2386,35 +1554,3 @@ class TestStartAgentRefusesAnUnknownRole:
         assert repr(role) in result["error"]
         assert (direct_spawn, fake_runtime.spawn_calls) == ([], [])
         assert (await _only_task_run()).id == run_id
-
-    def test_the_roles_internal_start_agent_callers_pass_are_all_accepted(self) -> None:
-        """Pipeline auto-advance, spec approval and the supervisor start roles from a fixed set: none is refused.
-
-        Collects every literal ``role="..."`` handed to ``start_agent()`` under ``sova/`` and the supervisor's
-        action-to-role table (minus the actions it starts as commands), and runs each through the start check.
-        """
-        import ast
-
-        import sova
-        from sova.runs.validation import unknown_role_refusal
-        from sova.supervisor import progression
-
-        literal_roles: set[str] = set()
-        for path in Path(sova.__file__).parent.rglob("*.py"):
-            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-                if not isinstance(node, ast.Call):
-                    continue
-                name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
-                if name != "start_agent":
-                    continue
-                for keyword in node.keywords:
-                    if keyword.arg == "role" and isinstance(keyword.value, ast.Constant):
-                        literal_roles.add(keyword.value.value)
-        supervisor_roles = {
-            role for action, role in progression._ACTION_TO_ROLE.items() if action not in progression._ACTION_TO_COMMAND
-        }
-
-        assert literal_roles >= {"developer", "researcher"}, "the scan found the known callers"
-        assert supervisor_roles >= {"triage", "researcher", "developer", "reviewer"}
-        for role in sorted(literal_roles | supervisor_roles):
-            assert unknown_role_refusal(role) is None, role

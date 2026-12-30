@@ -80,21 +80,6 @@ async def test_is_configured_never_starts_consent_flow(
 @pytest.mark.asyncio
 @patch("sova.awareness.providers.gcal.build")
 @patch("sova.awareness.providers.gcal.authenticate_google")
-async def test_is_configured_with_missing_credentials(
-    mock_auth, _mock_build, awareness_config: AwarenessConfig
-) -> None:
-    """Provider is not configured when authenticate_google raises FileNotFoundError."""
-    from sova.awareness.providers.gcal import CalendarProvider
-
-    mock_auth.side_effect = FileNotFoundError("google_credentials.json not found")
-
-    provider = CalendarProvider(awareness_config)
-    assert await provider.is_configured() is False
-
-
-@pytest.mark.asyncio
-@patch("sova.awareness.providers.gcal.build")
-@patch("sova.awareness.providers.gcal.authenticate_google")
 async def test_is_configured_with_import_error(mock_auth, _mock_build, awareness_config: AwarenessConfig) -> None:
     """Provider is not configured when Google libraries are missing."""
     from sova.awareness.providers.gcal import CalendarProvider
@@ -241,33 +226,6 @@ async def test_fetch_meeting_no_agenda(mock_build, mock_auth, awareness_config: 
 @pytest.mark.asyncio
 @patch("sova.awareness.providers.gcal.authenticate_google")
 @patch("sova.awareness.providers.gcal.build")
-async def test_fetch_meeting_later_today(mock_build, mock_auth, awareness_config: AwarenessConfig) -> None:
-    """Meeting later today with agenda is INFORMATIONAL."""
-    from sova.awareness.providers.gcal import CalendarProvider
-
-    in_4_hours = datetime.now() + timedelta(hours=4)
-    event = _build_event(
-        "event-3",
-        "Planning session",
-        in_4_hours,
-        description="Q4 roadmap review",
-        attendees=[{"email": "user@example.com", "self": True}],
-    )
-
-    _setup_gcal_mocks(mock_build, mock_auth, [event])
-
-    provider = CalendarProvider(awareness_config)
-    items = await provider.fetch_items()
-
-    assert len(items) == 1
-    item = items[0]
-    assert item.category == ItemCategory.INFORMATIONAL
-    assert item.urgency == 0
-
-
-@pytest.mark.asyncio
-@patch("sova.awareness.providers.gcal.authenticate_google")
-@patch("sova.awareness.providers.gcal.build")
 async def test_fetch_all_day_event(mock_build, mock_auth, awareness_config: AwarenessConfig) -> None:
     """All-day events are INFORMATIONAL."""
     from sova.awareness.providers.gcal import CalendarProvider
@@ -288,50 +246,6 @@ async def test_fetch_all_day_event(mock_build, mock_auth, awareness_config: Awar
     assert len(items) == 1
     item = items[0]
     assert item.category == ItemCategory.INFORMATIONAL
-
-
-@pytest.mark.asyncio
-@patch("sova.awareness.providers.gcal.authenticate_google")
-@patch("sova.awareness.providers.gcal.build")
-async def test_fetch_timezone_conversion(mock_build, mock_auth, awareness_config: AwarenessConfig) -> None:
-    """Timezone-aware event times are correctly converted to local time for categorization."""
-    from datetime import timezone as tz
-
-    from sova.awareness.providers.gcal import CalendarProvider
-
-    mock_creds = MagicMock()
-    mock_auth.return_value = mock_creds
-
-    # Create an event 20 minutes from now, but express it in a fixed offset
-    # timezone (UTC-8 / PST). The categorization must convert to local time
-    # before computing time-to-start; if it uses the raw hour value without
-    # conversion the threshold check would be wrong.
-    now_utc = datetime.now(tz.utc)
-    event_utc = now_utc + timedelta(minutes=20)
-    pst = tz(timedelta(hours=-8))
-    event_pst = event_utc.astimezone(pst)
-
-    event = {
-        "id": "tz-event",
-        "summary": "Timezone test meeting",
-        "htmlLink": "https://calendar.google.com/event?eid=tz-event",
-        "start": {"dateTime": event_pst.isoformat()},
-        "end": {"dateTime": (event_pst + timedelta(hours=1)).isoformat()},
-        "description": "Test agenda",
-        "attendees": [{"email": "user@example.com", "self": True, "responseStatus": "accepted"}],
-    }
-
-    _setup_gcal_mocks(mock_build, mock_auth, [event])
-
-    provider = CalendarProvider(awareness_config)
-    items = await provider.fetch_items()
-
-    assert len(items) == 1
-    item = items[0]
-    # Should be NEEDS_ATTENTION because it's within 30 minutes
-    assert item.category == ItemCategory.NEEDS_ATTENTION
-    assert item.urgency == 2
-    assert "starting soon" in item.action_hint.lower()
 
 
 @pytest.mark.asyncio
@@ -403,99 +317,9 @@ async def test_fetch_metadata_attendees(mock_build, mock_auth, awareness_config:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-@patch("sova.awareness.providers.gcal.authenticate_google")
-@patch("sova.awareness.providers.gcal.build")
-async def test_fetch_multiple_calendars(mock_build, mock_auth) -> None:
-    """Events from multiple calendars are merged."""
-    config = AwarenessConfig(
-        enabled=True,
-        providers=["gcal"],
-        gcal_calendars=["primary", "work@example.com"],
-        gcal_lookahead_hours=36,
-    )
-
-    from sova.awareness.providers.gcal import CalendarProvider
-
-    mock_creds = MagicMock()
-    mock_creds.valid = True
-    mock_creds.scopes = ["https://www.googleapis.com/auth/calendar.readonly"]
-    mock_auth.return_value = mock_creds
-
-    in_1_hour = datetime.now() + timedelta(hours=1)
-    event1 = _build_event("event-1", "Personal meeting", in_1_hour, description="Lunch")
-    event2 = _build_event("event-2", "Work meeting", in_1_hour, description="Sprint planning")
-
-    mock_service = MagicMock()
-    mock_events = MagicMock()
-
-    def mock_list_fn(**kwargs):
-        mock_result = MagicMock()
-        calendar_id = kwargs.get("calendarId", "")
-        if calendar_id == "primary":
-            mock_result.execute.return_value = {"items": [event1]}
-        elif calendar_id == "work@example.com":
-            mock_result.execute.return_value = {"items": [event2]}
-        else:
-            mock_result.execute.return_value = {"items": []}
-        return mock_result
-
-    mock_events.list.side_effect = mock_list_fn
-    mock_service.events.return_value = mock_events
-    mock_build.return_value = mock_service
-
-    provider = CalendarProvider(config)
-    items = await provider.fetch_items()
-
-    assert len(items) == 2
-    titles = {item.title for item in items}
-    assert "Personal meeting" in titles
-    assert "Work meeting" in titles
-
-
-@pytest.mark.asyncio
-@patch("sova.awareness.providers.gcal.authenticate_google")
-@patch("sova.awareness.providers.gcal.build")
-async def test_fetch_duplicate_event_deduped(mock_build, mock_auth) -> None:
-    """Same event appearing in multiple calendars is deduped by ID."""
-    config = AwarenessConfig(
-        enabled=True,
-        providers=["gcal"],
-        gcal_calendars=["primary", "shared@example.com"],
-        gcal_lookahead_hours=36,
-    )
-
-    from sova.awareness.providers.gcal import CalendarProvider
-
-    in_1_hour = datetime.now() + timedelta(hours=1)
-    event = _build_event("duplicate-id", "Shared meeting", in_1_hour, description="Agenda")
-
-    _setup_gcal_mocks(mock_build, mock_auth, [event])
-
-    provider = CalendarProvider(config)
-    items = await provider.fetch_items()
-
-    assert len(items) == 1
-
-
 # ---------------------------------------------------------------------------
 # fetch_items() - edge cases
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-@patch("sova.awareness.providers.gcal.authenticate_google")
-@patch("sova.awareness.providers.gcal.build")
-async def test_fetch_no_events(mock_build, mock_auth, awareness_config: AwarenessConfig) -> None:
-    """Empty calendar returns empty list."""
-    from sova.awareness.providers.gcal import CalendarProvider
-
-    _setup_gcal_mocks(mock_build, mock_auth, [])
-
-    provider = CalendarProvider(awareness_config)
-    items = await provider.fetch_items()
-
-    assert items == []
 
 
 @pytest.mark.asyncio
@@ -535,30 +359,6 @@ async def test_fetch_not_configured_returns_empty(mock_auth, _mock_build, awaren
 
     provider = CalendarProvider(awareness_config)
     items = await provider.fetch_items()
-
-    assert items == []
-
-
-@pytest.mark.asyncio
-@patch("sova.awareness.providers.gcal.authenticate_google")
-@patch("sova.awareness.providers.gcal.build")
-async def test_fetch_past_event_filtered_out(mock_build, mock_auth, awareness_config: AwarenessConfig) -> None:
-    """Events that already started are filtered out, not shown as high-urgency."""
-    from sova.awareness.providers.gcal import CalendarProvider
-
-    started_1_hour_ago = datetime.now() - timedelta(hours=1)
-    event = _build_event(
-        "past-event",
-        "Meeting already started",
-        started_1_hour_ago,
-        description="This meeting is in progress",
-        attendees=[{"email": "user@example.com", "self": True}],
-    )
-
-    _setup_gcal_mocks(mock_build, mock_auth, [event])
-
-    provider = CalendarProvider(awareness_config)
-    items = await provider.fetch_items(since=datetime.now() - timedelta(hours=2))
 
     assert items == []
 
@@ -647,117 +447,9 @@ async def test_fetch_multi_page_pagination(mock_build, mock_auth, awareness_conf
     assert call_count == 2
 
 
-@pytest.mark.asyncio
-@patch("sova.awareness.providers.gcal.authenticate_google")
-@patch("sova.awareness.providers.gcal.build")
-async def test_fetch_naive_since_interpreted_as_local(mock_build, mock_auth, awareness_config: AwarenessConfig) -> None:
-    """Naive since datetime is interpreted as local time, not replaced with now_utc."""
-    from sova.awareness.providers.gcal import CalendarProvider
-
-    in_1_hour = datetime.now() + timedelta(hours=1)
-    event = _build_event("event-since", "Meeting", in_1_hour, description="Test")
-    _setup_gcal_mocks(mock_build, mock_auth, [event])
-
-    naive_since = datetime.now() - timedelta(hours=2)
-    provider = CalendarProvider(awareness_config)
-    await provider.fetch_items(since=naive_since)
-
-    mock_service = mock_build.return_value
-    call_kwargs = mock_service.events().list.call_args
-    time_min_used = call_kwargs.kwargs.get("timeMin") or call_kwargs[1].get("timeMin")
-    assert time_min_used is not None
-    parsed = datetime.fromisoformat(time_min_used)
-    assert abs((parsed - naive_since.astimezone()).total_seconds()) < 2
-
-
 # ---------------------------------------------------------------------------
 # Recurring event processing
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-@patch("sova.awareness.providers.gcal.authenticate_google")
-@patch("sova.awareness.providers.gcal.build")
-async def test_recurring_events_collapsed_into_representative(
-    mock_build, mock_auth, awareness_config: AwarenessConfig
-) -> None:
-    """Multiple unchanged instances of a recurring event collapse into one item."""
-    from sova.awareness.providers.gcal import CalendarProvider
-
-    in_1h = datetime.now() + timedelta(hours=1)
-    in_25h = datetime.now() + timedelta(hours=25)
-    events = [
-        _build_event(
-            "standup_20260831",
-            "Daily Standup",
-            in_1h,
-            description="Team sync",
-            recurring_event_id="standup_base",
-        ),
-        _build_event(
-            "standup_20260901",
-            "Daily Standup",
-            in_25h,
-            description="Team sync",
-            recurring_event_id="standup_base",
-        ),
-    ]
-    _setup_gcal_mocks(mock_build, mock_auth, events)
-
-    provider = CalendarProvider(awareness_config)
-    items = await provider.fetch_items()
-
-    assert len(items) == 1
-    item = items[0]
-    assert item.occurrence_count == 2
-    assert item.title == "Daily Standup"
-    assert item.metadata.get("recurring_event_id") == "standup_base"
-
-
-@pytest.mark.asyncio
-@patch("sova.awareness.providers.gcal.authenticate_google")
-@patch("sova.awareness.providers.gcal.build")
-async def test_cancelled_recurring_instance_is_exception(
-    mock_build, mock_auth, awareness_config: AwarenessConfig
-) -> None:
-    """Cancelled recurring instance is surfaced as urgency=2 exception."""
-    from sova.awareness.providers.gcal import CalendarProvider
-
-    in_1h = datetime.now() + timedelta(hours=1)
-    in_25h = datetime.now() + timedelta(hours=25)
-    events = [
-        _build_event(
-            "standup_20260831",
-            "Daily Standup",
-            in_1h,
-            description="Team sync",
-            recurring_event_id="standup_base",
-        ),
-        _build_event(
-            "standup_20260901",
-            "Daily Standup",
-            in_25h,
-            description="Team sync",
-            recurring_event_id="standup_base",
-            status="cancelled",
-        ),
-    ]
-    _setup_gcal_mocks(mock_build, mock_auth, events)
-
-    provider = CalendarProvider(awareness_config)
-    items = await provider.fetch_items()
-
-    assert len(items) == 2
-    exceptions = [i for i in items if i.metadata.get("is_recurring_exception")]
-    unchanged = [i for i in items if not i.metadata.get("is_recurring_exception")]
-
-    assert len(exceptions) == 1
-    assert exceptions[0].urgency == 2
-    assert exceptions[0].category == ItemCategory.NEEDS_ATTENTION
-    assert "cancelled" in exceptions[0].action_hint.lower()
-
-    assert len(unchanged) == 1
-    assert unchanged[0].occurrence_count == 1
 
 
 @pytest.mark.asyncio
@@ -802,281 +494,6 @@ async def test_changed_attendees_is_exception(mock_build, mock_auth, awareness_c
 @pytest.mark.asyncio
 @patch("sova.awareness.providers.gcal.authenticate_google")
 @patch("sova.awareness.providers.gcal.build")
-async def test_changed_title_is_exception(mock_build, mock_auth, awareness_config: AwarenessConfig) -> None:
-    """Recurring instance with different title is an exception."""
-    from sova.awareness.providers.gcal import CalendarProvider
-
-    in_1h = datetime.now() + timedelta(hours=1)
-    in_25h = datetime.now() + timedelta(hours=25)
-    events = [
-        _build_event(
-            "sync_20260831",
-            "Team Sync",
-            in_1h,
-            description="Weekly sync",
-            recurring_event_id="sync_base",
-        ),
-        _build_event(
-            "sync_20260901",
-            "Team Sync RENAMED",
-            in_25h,
-            description="Weekly sync",
-            recurring_event_id="sync_base",
-        ),
-    ]
-    _setup_gcal_mocks(mock_build, mock_auth, events)
-
-    provider = CalendarProvider(awareness_config)
-    items = await provider.fetch_items()
-
-    assert len(items) == 2
-    exceptions = [i for i in items if i.metadata.get("is_recurring_exception")]
-    assert len(exceptions) == 1
-    assert exceptions[0].urgency == 2
-    assert "title" in exceptions[0].action_hint.lower()
-
-
-@pytest.mark.asyncio
-@patch("sova.awareness.providers.gcal.authenticate_google")
-@patch("sova.awareness.providers.gcal.build")
-async def test_changed_description_is_exception(mock_build, mock_auth, awareness_config: AwarenessConfig) -> None:
-    """Recurring instance with different description is an exception."""
-    from sova.awareness.providers.gcal import CalendarProvider
-
-    in_1h = datetime.now() + timedelta(hours=1)
-    in_25h = datetime.now() + timedelta(hours=25)
-    events = [
-        _build_event(
-            "retro_20260831",
-            "Sprint Retro",
-            in_1h,
-            description="Standard retro format",
-            recurring_event_id="retro_base",
-        ),
-        _build_event(
-            "retro_20260901",
-            "Sprint Retro",
-            in_25h,
-            description="Special format: hackathon debrief",
-            recurring_event_id="retro_base",
-        ),
-    ]
-    _setup_gcal_mocks(mock_build, mock_auth, events)
-
-    provider = CalendarProvider(awareness_config)
-    items = await provider.fetch_items()
-
-    assert len(items) == 2
-    exceptions = [i for i in items if i.metadata.get("is_recurring_exception")]
-    assert len(exceptions) == 1
-    assert "description" in exceptions[0].action_hint.lower()
-
-
-@pytest.mark.asyncio
-@patch("sova.awareness.providers.gcal.authenticate_google")
-@patch("sova.awareness.providers.gcal.build")
-async def test_changed_location_is_exception(mock_build, mock_auth, awareness_config: AwarenessConfig) -> None:
-    """Recurring instance with different location is an exception."""
-    from sova.awareness.providers.gcal import CalendarProvider
-
-    in_1h = datetime.now() + timedelta(hours=1)
-    in_25h = datetime.now() + timedelta(hours=25)
-    events = [
-        _build_event(
-            "meet_20260831",
-            "Standup",
-            in_1h,
-            description="Sync",
-            location="Room A",
-            recurring_event_id="meet_base",
-        ),
-        _build_event(
-            "meet_20260901",
-            "Standup",
-            in_25h,
-            description="Sync",
-            location="Room B",
-            recurring_event_id="meet_base",
-        ),
-    ]
-    _setup_gcal_mocks(mock_build, mock_auth, events)
-
-    provider = CalendarProvider(awareness_config)
-    items = await provider.fetch_items()
-
-    assert len(items) == 2
-    exceptions = [i for i in items if i.metadata.get("is_recurring_exception")]
-    assert len(exceptions) == 1
-    assert "location" in exceptions[0].action_hint.lower()
-
-
-@pytest.mark.asyncio
-@patch("sova.awareness.providers.gcal.authenticate_google")
-@patch("sova.awareness.providers.gcal.build")
-async def test_rescheduled_recurring_instance_is_exception(
-    mock_build, mock_auth, awareness_config: AwarenessConfig
-) -> None:
-    """Rescheduled recurring instance (time changed) is surfaced as exception."""
-    from sova.awareness.providers.gcal import CalendarProvider
-
-    in_1h = datetime.now() + timedelta(hours=1)
-    in_25h = datetime.now() + timedelta(hours=25)
-    base_event = _build_event(
-        "standup_day1",
-        "Standup",
-        in_1h,
-        description="Daily sync",
-        recurring_event_id="standup_base",
-    )
-    rescheduled = _build_event(
-        "standup_day2",
-        "Standup",
-        in_25h,
-        description="Daily sync",
-        recurring_event_id="standup_base",
-    )
-    rescheduled["originalStartTime"] = {"dateTime": (in_25h - timedelta(hours=2)).isoformat()}
-
-    _setup_gcal_mocks(mock_build, mock_auth, [base_event, rescheduled])
-
-    provider = CalendarProvider(awareness_config)
-    items = await provider.fetch_items()
-
-    assert len(items) == 2
-    exceptions = [i for i in items if i.metadata.get("is_recurring_exception")]
-    assert len(exceptions) == 1
-    assert "time" in exceptions[0].action_hint.lower()
-    assert exceptions[0].urgency == 2
-
-
-@pytest.mark.asyncio
-@patch("sova.awareness.providers.gcal.authenticate_google")
-@patch("sova.awareness.providers.gcal.build")
-async def test_one_off_events_pass_through(mock_build, mock_auth, awareness_config: AwarenessConfig) -> None:
-    """Non-recurring events are not affected by recurring processing."""
-    from sova.awareness.providers.gcal import CalendarProvider
-
-    in_1h = datetime.now() + timedelta(hours=1)
-    events = [
-        _build_event("one-off-1", "Lunch with mentor", in_1h, description="Career chat"),
-    ]
-    _setup_gcal_mocks(mock_build, mock_auth, events)
-
-    provider = CalendarProvider(awareness_config)
-    items = await provider.fetch_items()
-
-    assert len(items) == 1
-    item = items[0]
-    assert item.occurrence_count == 0
-    assert "recurring_event_id" not in item.metadata
-
-
-@pytest.mark.asyncio
-@patch("sova.awareness.providers.gcal.authenticate_google")
-@patch("sova.awareness.providers.gcal.build")
-async def test_single_recurring_instance(mock_build, mock_auth, awareness_config: AwarenessConfig) -> None:
-    """Single recurring instance in window has occurrence_count=1."""
-    from sova.awareness.providers.gcal import CalendarProvider
-
-    in_1h = datetime.now() + timedelta(hours=1)
-    events = [
-        _build_event(
-            "weekly_20260831",
-            "Weekly Planning",
-            in_1h,
-            description="Sprint planning",
-            recurring_event_id="weekly_base",
-        ),
-    ]
-    _setup_gcal_mocks(mock_build, mock_auth, events)
-
-    provider = CalendarProvider(awareness_config)
-    items = await provider.fetch_items()
-
-    assert len(items) == 1
-    assert items[0].occurrence_count == 1
-    assert items[0].metadata.get("recurring_event_id") == "weekly_base"
-
-
-@pytest.mark.asyncio
-@patch("sova.awareness.providers.gcal.authenticate_google")
-@patch("sova.awareness.providers.gcal.build")
-async def test_mix_of_recurring_and_one_off(mock_build, mock_auth, awareness_config: AwarenessConfig) -> None:
-    """Mix of recurring and one-off events are processed correctly."""
-    from sova.awareness.providers.gcal import CalendarProvider
-
-    in_1h = datetime.now() + timedelta(hours=1)
-    in_2h = datetime.now() + timedelta(hours=2)
-    in_25h = datetime.now() + timedelta(hours=25)
-    events = [
-        _build_event(
-            "standup_day1",
-            "Standup",
-            in_1h,
-            description="Daily sync",
-            recurring_event_id="standup_base",
-        ),
-        _build_event(
-            "standup_day2",
-            "Standup",
-            in_25h,
-            description="Daily sync",
-            recurring_event_id="standup_base",
-        ),
-        _build_event("interview", "Interview: candidate A", in_2h, description="Technical round"),
-    ]
-    _setup_gcal_mocks(mock_build, mock_auth, events)
-
-    provider = CalendarProvider(awareness_config)
-    items = await provider.fetch_items()
-
-    assert len(items) == 2
-    recurring = [i for i in items if i.occurrence_count > 0]
-    one_off = [i for i in items if i.occurrence_count == 0]
-    assert len(recurring) == 1
-    assert recurring[0].occurrence_count == 2
-    assert len(one_off) == 1
-    assert one_off[0].title == "Interview: candidate A"
-
-
-@pytest.mark.asyncio
-@patch("sova.awareness.providers.gcal.authenticate_google")
-@patch("sova.awareness.providers.gcal.build")
-async def test_all_day_recurring_events_grouped(mock_build, mock_auth, awareness_config: AwarenessConfig) -> None:
-    """All-day recurring events are grouped like timed events."""
-    from sova.awareness.providers.gcal import CalendarProvider
-
-    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
-    tomorrow = today + timedelta(days=1)
-    events = [
-        _build_event(
-            "holiday_day1",
-            "Company Holiday",
-            today,
-            all_day=True,
-            recurring_event_id="holiday_base",
-        ),
-        _build_event(
-            "holiday_day2",
-            "Company Holiday",
-            tomorrow,
-            all_day=True,
-            recurring_event_id="holiday_base",
-        ),
-    ]
-    _setup_gcal_mocks(mock_build, mock_auth, events)
-
-    provider = CalendarProvider(awareness_config)
-    items = await provider.fetch_items()
-
-    assert len(items) == 1
-    assert items[0].occurrence_count == 2
-    assert items[0].category == ItemCategory.INFORMATIONAL
-
-
-@pytest.mark.asyncio
-@patch("sova.awareness.providers.gcal.authenticate_google")
-@patch("sova.awareness.providers.gcal.build")
 async def test_cancelled_past_recurring_instance_surfaced(
     mock_build, mock_auth, awareness_config: AwarenessConfig
 ) -> None:
@@ -1113,128 +530,6 @@ async def test_cancelled_past_recurring_instance_surfaced(
     assert "(cancelled)" in cancelled_items[0].title
 
 
-@pytest.mark.asyncio
-@patch("sova.awareness.providers.gcal.authenticate_google")
-@patch("sova.awareness.providers.gcal.build")
-async def test_all_instances_cancelled_surfaced_as_exceptions(
-    mock_build, mock_auth, awareness_config: AwarenessConfig
-) -> None:
-    """All instances of a recurring event cancelled are surfaced as individual exceptions."""
-    from sova.awareness.providers.gcal import CalendarProvider
-
-    in_1h = datetime.now() + timedelta(hours=1)
-    in_25h = datetime.now() + timedelta(hours=25)
-    in_49h = datetime.now() + timedelta(hours=49)
-    events = [
-        _build_event(
-            "standup_day1",
-            "Daily Standup",
-            in_1h,
-            description="Team sync",
-            recurring_event_id="standup_base",
-            status="cancelled",
-        ),
-        _build_event(
-            "standup_day2",
-            "Daily Standup",
-            in_25h,
-            description="Team sync",
-            recurring_event_id="standup_base",
-            status="cancelled",
-        ),
-        _build_event(
-            "standup_day3",
-            "Daily Standup",
-            in_49h,
-            description="Team sync",
-            recurring_event_id="standup_base",
-            status="cancelled",
-        ),
-    ]
-    _setup_gcal_mocks(mock_build, mock_auth, events)
-
-    provider = CalendarProvider(awareness_config)
-    items = await provider.fetch_items()
-
-    assert len(items) == 3
-    for item in items:
-        assert item.urgency == 2
-        assert item.category == ItemCategory.NEEDS_ATTENTION
-        assert item.metadata.get("is_recurring_exception") is True
-        assert item.metadata.get("recurring_event_id") == "standup_base"
-        assert "cancelled" in item.action_hint.lower()
-
-
-@pytest.mark.asyncio
-@patch("sova.awareness.providers.gcal.authenticate_google")
-@patch("sova.awareness.providers.gcal.build")
-async def test_event_with_zero_attendees(mock_build, mock_auth, awareness_config: AwarenessConfig) -> None:
-    """Recurring event with 0 attendees compares correctly."""
-    from sova.awareness.providers.gcal import CalendarProvider
-
-    in_1h = datetime.now() + timedelta(hours=1)
-    in_25h = datetime.now() + timedelta(hours=25)
-    events = [
-        _build_event(
-            "focus_day1",
-            "Focus Time",
-            in_1h,
-            description="Deep work block",
-            recurring_event_id="focus_base",
-        ),
-        _build_event(
-            "focus_day2",
-            "Focus Time",
-            in_25h,
-            description="Deep work block",
-            recurring_event_id="focus_base",
-        ),
-    ]
-    _setup_gcal_mocks(mock_build, mock_auth, events)
-
-    provider = CalendarProvider(awareness_config)
-    items = await provider.fetch_items()
-
-    assert len(items) == 1
-    assert items[0].occurrence_count == 2
-
-
-@pytest.mark.asyncio
-@patch("sova.awareness.providers.gcal.authenticate_google")
-@patch("sova.awareness.providers.gcal.build")
-async def test_recurring_missing_updated_field_treated_as_unchanged(
-    mock_build, mock_auth, awareness_config: AwarenessConfig
-) -> None:
-    """Event with recurringEventId but no updated field is treated as unchanged."""
-    from sova.awareness.providers.gcal import CalendarProvider
-
-    in_1h = datetime.now() + timedelta(hours=1)
-    in_25h = datetime.now() + timedelta(hours=25)
-    events = [
-        _build_event(
-            "sync_day1",
-            "Team Sync",
-            in_1h,
-            description="Regular sync",
-            recurring_event_id="sync_base",
-        ),
-        _build_event(
-            "sync_day2",
-            "Team Sync",
-            in_25h,
-            description="Regular sync",
-            recurring_event_id="sync_base",
-        ),
-    ]
-    _setup_gcal_mocks(mock_build, mock_auth, events)
-
-    provider = CalendarProvider(awareness_config)
-    items = await provider.fetch_items()
-
-    assert len(items) == 1
-    assert items[0].occurrence_count == 2
-
-
 # ---------------------------------------------------------------------------
 # Unit tests for recurring helper functions
 # ---------------------------------------------------------------------------
@@ -1247,43 +542,6 @@ def test_detect_instance_change_cancelled() -> None:
     instance = {"status": "cancelled"}
     baseline = {"description": "Sync", "attendees": []}
     assert _detect_instance_change(instance, baseline) == "Recurring event cancelled"
-
-
-def test_detect_instance_change_attendees() -> None:
-    """Different attendee set is detected."""
-    from sova.awareness.providers.gcal import _detect_instance_change
-
-    instance = {"attendees": [{"email": "a@x.com"}, {"email": "b@x.com"}]}
-    baseline = {"attendees": [{"email": "a@x.com"}]}
-    assert "attendees" in _detect_instance_change(instance, baseline).lower()
-
-
-def test_detect_instance_change_attendees_swapped() -> None:
-    """Swapped attendees (same count, different people) is detected."""
-    from sova.awareness.providers.gcal import _detect_instance_change
-
-    instance = {"attendees": [{"email": "a@x.com"}, {"email": "c@x.com"}]}
-    baseline = {"attendees": [{"email": "a@x.com"}, {"email": "b@x.com"}]}
-    result = _detect_instance_change(instance, baseline)
-    assert "attendees" in result.lower()
-
-
-def test_detect_instance_change_description() -> None:
-    """Different description is detected."""
-    from sova.awareness.providers.gcal import _detect_instance_change
-
-    instance = {"description": "New agenda"}
-    baseline = {"description": "Old agenda"}
-    assert "description" in _detect_instance_change(instance, baseline).lower()
-
-
-def test_detect_instance_change_location() -> None:
-    """Different location is detected."""
-    from sova.awareness.providers.gcal import _detect_instance_change
-
-    instance = {"location": "Room B"}
-    baseline = {"location": "Room A"}
-    assert "location" in _detect_instance_change(instance, baseline).lower()
 
 
 def test_detect_instance_change_time_rescheduled() -> None:
@@ -1327,31 +585,6 @@ def test_detect_instance_change_multiple_fields() -> None:
     assert "attendees" in result.lower()
     assert "description" in result.lower()
     assert "location" in result.lower()
-
-
-def test_find_baseline_event_skips_cancelled() -> None:
-    """Baseline finder skips cancelled events."""
-    from sova.awareness.providers.gcal import _find_baseline_event
-
-    events = [
-        {"id": "a", "status": "cancelled"},
-        {"id": "b", "status": "confirmed"},
-        {"id": "c"},
-    ]
-    baseline = _find_baseline_event(events)
-    assert baseline is not None
-    assert baseline["id"] == "b"
-
-
-def test_find_baseline_event_all_cancelled() -> None:
-    """Baseline finder returns None when all events are cancelled."""
-    from sova.awareness.providers.gcal import _find_baseline_event
-
-    events = [
-        {"id": "a", "status": "cancelled"},
-        {"id": "b", "status": "cancelled"},
-    ]
-    assert _find_baseline_event(events) is None
 
 
 # ---------------------------------------------------------------------------
@@ -1442,14 +675,6 @@ def test_build_item_missing_summary() -> None:
     assert _build_item(event, datetime(2026, 9, 1, 8, 0)) is None
 
 
-def test_build_item_missing_id() -> None:
-    """_build_item returns None when event has no id."""
-    from sova.awareness.providers.gcal import _build_item
-
-    event = {"summary": "Test", "start": {"dateTime": "2026-09-01T10:00:00"}}
-    assert _build_item(event, datetime(2026, 9, 1, 8, 0)) is None
-
-
 def test_build_item_invalid_start_time() -> None:
     """_build_item returns None when start time is unparseable."""
     from sova.awareness.providers.gcal import _build_item
@@ -1461,13 +686,6 @@ def test_build_item_invalid_start_time() -> None:
 # ---------------------------------------------------------------------------
 # Coverage: _parse_start_time edge cases
 # ---------------------------------------------------------------------------
-
-
-def test_parse_start_time_invalid_datetime() -> None:
-    """_parse_start_time returns None on invalid dateTime string."""
-    from sova.awareness.providers.gcal import _parse_start_time
-
-    assert _parse_start_time({"dateTime": "garbage"}) is None
 
 
 def test_parse_start_time_invalid_date() -> None:

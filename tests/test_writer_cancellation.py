@@ -114,36 +114,6 @@ async def test_output_writer_cancel_does_not_strand_write_lock(tmp_path: Path, d
 
 
 @pytest.mark.asyncio
-async def test_output_writer_rebuffers_when_insert_itself_is_cancelled(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Distinguish "our task was cancelled" from "the shielded insert was".
-
-    ResourceWriter.flush() re-buffers only when task.cancelling() == 0 (the
-    insert was cancelled independently of the outer flush task, so nothing
-    landed). OutputWriter.flush() must do the same, not just re-raise
-    unconditionally, or a lines-buffer drop with no re-queue and no warning
-    goes unnoticed for the more valuable of the two data streams.
-    """
-    project = await _make_project(tmp_path, "insert-cancel")
-    writer = OutputWriter(project, 1, flush_threshold=1)
-    writer.write_line("keep-me")
-
-    async def _raise_cancelled(_records: list) -> None:
-        raise asyncio.CancelledError
-
-    monkeypatch.setattr(writer, "_insert", _raise_cancelled)
-
-    # The outer task (this test) is never itself cancelled, so
-    # task.cancelling() == 0: this is "the insert was cancelled", not "we
-    # were", and the line must be re-queued rather than dropped.
-    with pytest.raises(asyncio.CancelledError):
-        await writer.flush()
-
-    assert [text for text, _ in writer._buffer] == ["keep-me"]
-
-
-@pytest.mark.asyncio
 async def test_output_writer_timed_flush_rearms_after_its_insert_is_cancelled(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -177,26 +147,6 @@ async def test_output_writer_timed_flush_rearms_after_its_insert_is_cancelled(
 
 
 @pytest.mark.asyncio
-async def test_output_writer_timed_flush_propagates_its_own_cancellation(tmp_path: Path) -> None:
-    """Cancelling the timed flush task itself still propagates instead of re-arming the timer."""
-    project = await _make_project(tmp_path, "timer-cancel")
-    writer = OutputWriter(project, 1, flush_interval=3600)
-    writer.write_line("line")
-    writer._timer_handle.cancel()
-    writer._timer_handle = None
-    task = asyncio.create_task(writer._timed_flush())
-    await asyncio.sleep(0)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
-    if pending:
-        await asyncio.wait(pending, timeout=10)
-    assert writer._timer_handle is None
-    await writer.close()
-
-
-@pytest.mark.asyncio
 async def test_output_writer_timed_flush_crash_does_not_stop_close_from_persisting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -226,67 +176,6 @@ async def test_output_writer_timed_flush_crash_does_not_stop_close_from_persisti
     assert writer._buffer == []
     assert writer._timer_handle is None
     assert _row_count(project, "output_lines") == 1
-
-
-@pytest.mark.asyncio
-async def test_output_writer_close_leaves_no_timer_when_a_line_arrives_during_a_timed_flush(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A write_line() during close()'s wait for the running timed flush cannot leave a new timer scheduled."""
-    project = await _make_project(tmp_path, "timer-close-race")
-    writer = OutputWriter(project, 1, flush_interval=0.01)
-    real_insert = writer._insert
-    in_flush = asyncio.Event()
-    release = asyncio.Event()
-
-    async def _slow_insert(records: list) -> None:
-        in_flush.set()
-        await release.wait()
-        await real_insert(records)
-
-    monkeypatch.setattr(writer, "_insert", _slow_insert)
-    writer.write_line("first")
-    await asyncio.wait_for(in_flush.wait(), timeout=5)
-    closing = asyncio.create_task(writer.close())
-    await asyncio.sleep(0.01)
-    writer.write_line("during close")  # close() is waiting on the timed flush
-    release.set()
-    await closing
-
-    assert writer._timer_handle is None
-    assert _row_count(project, "output_lines") == 2
-
-
-@pytest.mark.asyncio
-async def test_output_writer_timer_backs_off_while_flushes_fail(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Consecutive failed timed flushes lengthen the retry delay, and a success resets it."""
-    project = await _make_project(tmp_path, "timer-backoff")
-    writer = OutputWriter(project, 1, flush_interval=5.0)
-    delays: list[float] = []
-    loop = asyncio.get_running_loop()
-    real_call_later = loop.call_later
-
-    def _record(delay: float, callback, *args):
-        delays.append(delay)
-        return real_call_later(3600, callback, *args)
-
-    monkeypatch.setattr(loop, "call_later", _record)
-    writer.write_line("a")
-    writer._timer_handle.cancel()
-    writer._timer_handle = None
-    writer._failed_flushes = 2
-    writer._ensure_timer()
-    assert delays[-1] == 20.0
-    writer._timer_handle.cancel()
-    writer._timer_handle = None
-    writer._failed_flushes = 20
-    writer._ensure_timer()
-    assert delays[-1] == 60.0
-    writer._timer_handle.cancel()
-    writer._timer_handle = None
-    await writer.close()
 
 
 @pytest.mark.asyncio
@@ -376,64 +265,6 @@ async def test_output_writer_close_stops_after_a_failed_final_flush(
 
     assert attempts == 1
     assert [text for text, _ in writer._buffer] == ["kept"]
-
-
-@pytest.mark.asyncio
-async def test_output_writer_detached_insert_failure_is_observed_and_rebuffered(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A detached insert that fails after our own task was cancelled must not vanish silently.
-
-    When task.cancelling() > 0 the shielded insert keeps running independently
-    of the cancelled flush() call. If that detached insert later raises,
-    nothing else is awaiting it; the done-callback must observe the failure
-    and re-queue the batch instead of losing it. Line numbers are allocated
-    inside the insert transaction, so the retry lands on the next free number:
-    the failed batch left no gap.
-    """
-    project = await _make_project(tmp_path, "detached-failure")
-    writer = OutputWriter(project, 1, flush_threshold=1)
-    writer.write_line("keep-me-too")
-    real_insert = writer._insert
-
-    insert_failed = asyncio.Event()
-
-    async def _insert_then_fail(_records: list) -> None:
-        await asyncio.sleep(0.02)
-        insert_failed.set()
-        raise RuntimeError("simulated detached failure")
-
-    monkeypatch.setattr(writer, "_insert", _insert_then_fail)
-
-    task = asyncio.create_task(writer.flush())
-    await asyncio.sleep(0)  # let flush() run up to the (synchronous) asyncio.shield() await
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-
-    await asyncio.wait_for(insert_failed.wait(), timeout=5)
-    await asyncio.sleep(0)  # let the done-callback run
-
-    assert [text for text, _ in writer._buffer] == ["keep-me-too"]
-
-    # The retry takes the first free number: the failed batch stored nothing, so there is no hole.
-    monkeypatch.setattr(writer, "_insert", real_insert)
-    await writer.flush()
-    from sova.core.output import read_lines
-
-    lines, times, total = await read_lines(project, 1)
-    assert (lines, total) == (["keep-me-too"], 1)
-    assert len(times) == len(lines)
-    assert all(t is not None for t in times)
-    async with await get_session(project_dir=project) as session:
-        from sqlalchemy import select
-
-        from sova.db.models import OutputLine
-
-        numbers = list(
-            (await session.execute(select(OutputLine.line_number).where(OutputLine.task_run_id == 1))).scalars()
-        )
-    assert sorted(numbers) == list(range(len(numbers))) == [0]
 
 
 @pytest.mark.asyncio

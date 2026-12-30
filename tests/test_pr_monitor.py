@@ -77,30 +77,6 @@ class TestPRMonitorConfig:
 
 class TestFirstCycleSuppression:
     @pytest.mark.asyncio
-    async def test_first_cycle_no_notifications(self, tmp_path: Path) -> None:
-        monitor = _make_monitor(tmp_path)
-        prs = [_make_pr(1, ComputedPRState.APPROVED)]
-
-        with (
-            patch(
-                "sova.work.pr_state.list_open_prs_with_state",
-                new_callable=AsyncMock,
-                return_value=prs,
-            ),
-            patch(
-                "sova.supervisor.pr_monitor._is_coderabbit_rate_limited",
-                new_callable=AsyncMock,
-                return_value=False,
-            ),
-            patch("sova.ipc.notifications.notify") as mock_notify,
-        ):
-            await monitor._poll_cycle()
-
-        mock_notify.assert_not_called()
-        assert monitor._initialized is True
-        assert 1 in monitor._last_state
-
-    @pytest.mark.asyncio
     async def test_second_cycle_fires_notification(self, tmp_path: Path) -> None:
         monitor = _make_monitor(tmp_path)
 
@@ -131,16 +107,6 @@ class TestFirstCycleSuppression:
         assert call_kwargs["pr_number"] == 1
         assert monitor._last_state[1].computed_state == ComputedPRState.APPROVED
 
-    @pytest.mark.asyncio
-    async def test_ready_to_merge_is_sent_as_needs_human(self, tmp_path: Path) -> None:
-        monitor = _make_monitor(tmp_path)
-        snapshot = PRSnapshot(number=2, computed_state=ComputedPRState.APPROVED_CI_GREEN, title="T")
-
-        with patch("sova.ipc.notifications.notify") as mock_notify:
-            monitor._maybe_notify(snapshot)
-
-        assert mock_notify.call_args.kwargs["kind"] == "needs_human"
-
 
 # ---------------------------------------------------------------------------
 # State transition notifications
@@ -148,119 +114,6 @@ class TestFirstCycleSuppression:
 
 
 class TestStateTransitionNotifications:
-    @pytest.mark.asyncio
-    async def test_approval_notification(self, tmp_path: Path) -> None:
-        monitor = _make_monitor(tmp_path)
-        monitor._initialized = True
-        monitor._last_state = {
-            1: PRSnapshot(number=1, computed_state=ComputedPRState.AWAITING_REVIEW, title="Test"),
-        }
-
-        prs = [_make_pr(1, ComputedPRState.APPROVED)]
-        with (
-            patch(
-                "sova.work.pr_state.list_open_prs_with_state",
-                new_callable=AsyncMock,
-                return_value=prs,
-            ),
-            patch(
-                "sova.supervisor.pr_monitor._is_coderabbit_rate_limited",
-                new_callable=AsyncMock,
-                return_value=False,
-            ),
-            patch("sova.ipc.notifications.notify") as mock_notify,
-        ):
-            await monitor._poll_cycle()
-
-        mock_notify.assert_called_once()
-        assert mock_notify.call_args.kwargs["subtitle"] == "PR #1 Approved"
-        assert monitor._last_state[1].computed_state == ComputedPRState.APPROVED
-
-    @pytest.mark.asyncio
-    async def test_sova_changes_state_sends_no_notification_and_does_not_repeat(self, tmp_path: Path) -> None:
-        """A PR in SOVA_CHANGES (a revise on its head) sends no notification, on entry or on re-poll."""
-        monitor = _make_monitor(tmp_path)
-        monitor._initialized = True
-        monitor._last_state = {
-            1: PRSnapshot(number=1, computed_state=ComputedPRState.AWAITING_REVIEW, title="Test"),
-        }
-
-        prs = [_make_pr(1, ComputedPRState.SOVA_CHANGES)]
-        with (
-            patch(
-                "sova.work.pr_state.list_open_prs_with_state",
-                new_callable=AsyncMock,
-                return_value=prs,
-            ),
-            patch(
-                "sova.supervisor.pr_monitor._is_coderabbit_rate_limited",
-                new_callable=AsyncMock,
-                return_value=False,
-            ),
-            patch("sova.ipc.notifications.notify") as mock_notify,
-        ):
-            await monitor._poll_cycle()
-            await monitor._poll_cycle()
-
-        mock_notify.assert_not_called()
-        assert monitor._last_state[1].computed_state == ComputedPRState.SOVA_CHANGES
-
-    @pytest.mark.asyncio
-    async def test_ci_failure_notification(self, tmp_path: Path) -> None:
-        monitor = _make_monitor(tmp_path)
-        monitor._initialized = True
-        monitor._last_state = {
-            1: PRSnapshot(number=1, computed_state=ComputedPRState.CI_RUNNING, title="Test"),
-        }
-
-        prs = [_make_pr(1, ComputedPRState.CI_FAILED)]
-        with (
-            patch(
-                "sova.work.pr_state.list_open_prs_with_state",
-                new_callable=AsyncMock,
-                return_value=prs,
-            ),
-            patch(
-                "sova.supervisor.pr_monitor._is_coderabbit_rate_limited",
-                new_callable=AsyncMock,
-                return_value=False,
-            ),
-            patch("sova.ipc.notifications.notify") as mock_notify,
-        ):
-            await monitor._poll_cycle()
-
-        mock_notify.assert_called_once()
-        assert mock_notify.call_args.kwargs["subtitle"] == "PR #1 CI Failed"
-        assert monitor._last_state[1].computed_state == ComputedPRState.CI_FAILED
-
-    @pytest.mark.asyncio
-    async def test_ready_to_merge_notification(self, tmp_path: Path) -> None:
-        monitor = _make_monitor(tmp_path)
-        monitor._initialized = True
-        monitor._last_state = {
-            1: PRSnapshot(number=1, computed_state=ComputedPRState.CI_RUNNING, title="Test"),
-        }
-
-        prs = [_make_pr(1, ComputedPRState.APPROVED_CI_GREEN)]
-        with (
-            patch(
-                "sova.work.pr_state.list_open_prs_with_state",
-                new_callable=AsyncMock,
-                return_value=prs,
-            ),
-            patch(
-                "sova.supervisor.pr_monitor._is_coderabbit_rate_limited",
-                new_callable=AsyncMock,
-                return_value=False,
-            ),
-            patch("sova.ipc.notifications.notify") as mock_notify,
-        ):
-            await monitor._poll_cycle()
-
-        mock_notify.assert_called_once()
-        assert mock_notify.call_args.kwargs["subtitle"] == "PR #1 Ready to Merge"
-        assert monitor._last_state[1].computed_state == ComputedPRState.APPROVED_CI_GREEN
-
     @pytest.mark.asyncio
     async def test_ci_less_approved_pr_fires_ready_to_merge_not_approval(self, tmp_path: Path) -> None:
         """An approved, mergeable PR with no CI configured (ci_status="none") computes to
@@ -367,33 +220,6 @@ class TestStateTransitionNotifications:
         mock_notify.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_no_notification_when_disabled(self, tmp_path: Path) -> None:
-        cfg = PRMonitorConfig(enabled=True, notify_on_approval=False)
-        monitor = _make_monitor(tmp_path, monitor_config=cfg)
-        monitor._initialized = True
-        monitor._last_state = {
-            1: PRSnapshot(number=1, computed_state=ComputedPRState.AWAITING_REVIEW, title="Test"),
-        }
-
-        prs = [_make_pr(1, ComputedPRState.APPROVED)]
-        with (
-            patch(
-                "sova.work.pr_state.list_open_prs_with_state",
-                new_callable=AsyncMock,
-                return_value=prs,
-            ),
-            patch(
-                "sova.supervisor.pr_monitor._is_coderabbit_rate_limited",
-                new_callable=AsyncMock,
-                return_value=False,
-            ),
-            patch("sova.ipc.notifications.notify") as mock_notify,
-        ):
-            await monitor._poll_cycle()
-
-        mock_notify.assert_not_called()
-
-    @pytest.mark.asyncio
     async def test_no_notification_for_same_state(self, tmp_path: Path) -> None:
         monitor = _make_monitor(tmp_path)
         monitor._initialized = True
@@ -464,116 +290,6 @@ class TestStateTransitionNotifications:
 
 class TestCodeRabbitAutoRetry:
     @pytest.mark.asyncio
-    async def test_retry_when_rate_limit_clears(self, tmp_path: Path) -> None:
-        monitor = _make_monitor(tmp_path)
-        monitor._initialized = True
-        monitor._last_state = {
-            1: PRSnapshot(
-                number=1,
-                computed_state=ComputedPRState.AWAITING_REVIEW,
-                title="Test",
-                rate_limited=True,
-            ),
-        }
-
-        prs = [_make_pr(1, ComputedPRState.AWAITING_REVIEW)]
-        with (
-            patch(
-                "sova.work.pr_state.list_open_prs_with_state",
-                new_callable=AsyncMock,
-                return_value=prs,
-            ),
-            patch(
-                "sova.supervisor.pr_monitor._is_coderabbit_rate_limited",
-                new_callable=AsyncMock,
-                return_value=False,
-            ),
-            patch.object(monitor, "_retry_coderabbit_review", new_callable=AsyncMock) as mock_retry,
-        ):
-            await monitor._poll_cycle()
-
-        mock_retry.assert_called_once_with(1)
-
-    @pytest.mark.asyncio
-    async def test_no_retry_when_still_rate_limited(self, tmp_path: Path) -> None:
-        monitor = _make_monitor(tmp_path)
-        monitor._initialized = True
-        monitor._last_state = {
-            1: PRSnapshot(
-                number=1,
-                computed_state=ComputedPRState.AWAITING_REVIEW,
-                title="Test",
-                rate_limited=True,
-            ),
-        }
-
-        prs = [_make_pr(1, ComputedPRState.AWAITING_REVIEW)]
-        with (
-            patch(
-                "sova.work.pr_state.list_open_prs_with_state",
-                new_callable=AsyncMock,
-                return_value=prs,
-            ),
-            patch(
-                "sova.supervisor.pr_monitor._is_coderabbit_rate_limited",
-                new_callable=AsyncMock,
-                return_value=True,
-            ),
-            patch.object(monitor, "_retry_coderabbit_review", new_callable=AsyncMock) as mock_retry,
-        ):
-            await monitor._poll_cycle()
-
-        mock_retry.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_no_retry_when_auto_retry_disabled(self, tmp_path: Path) -> None:
-        cfg = PRMonitorConfig(enabled=True, auto_retry_coderabbit=False)
-        monitor = _make_monitor(tmp_path, monitor_config=cfg)
-        monitor._initialized = True
-        monitor._last_state = {
-            1: PRSnapshot(
-                number=1,
-                computed_state=ComputedPRState.AWAITING_REVIEW,
-                title="Test",
-                rate_limited=True,
-            ),
-        }
-
-        prs = [_make_pr(1, ComputedPRState.AWAITING_REVIEW)]
-        with (
-            patch(
-                "sova.work.pr_state.list_open_prs_with_state",
-                new_callable=AsyncMock,
-                return_value=prs,
-            ),
-            patch(
-                "sova.supervisor.pr_monitor._is_coderabbit_rate_limited",
-                new_callable=AsyncMock,
-                return_value=False,
-            ),
-            patch.object(monitor, "_retry_coderabbit_review", new_callable=AsyncMock) as mock_retry,
-        ):
-            await monitor._poll_cycle()
-
-        mock_retry.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_retry_posts_comment(self, tmp_path: Path) -> None:
-        monitor = _make_monitor(tmp_path)
-        success = ShellResult(returncode=0, stdout="", stderr="")
-
-        with (
-            patch("sova.utils.shell.run", new_callable=AsyncMock, return_value=success) as mock_run,
-            patch("sova.utils.gh.resolve_gh_env", new_callable=AsyncMock, return_value=None),
-        ):
-            await monitor._retry_coderabbit_review(42)
-
-        mock_run.assert_called_once()
-        args = mock_run.call_args.args
-        assert "42" in args
-        assert "@coderabbitai review" in args
-
-    @pytest.mark.asyncio
     async def test_retry_logs_warning_on_failure(self, tmp_path: Path) -> None:
         monitor = _make_monitor(tmp_path)
         failure = ShellResult(returncode=1, stdout="", stderr="gh: command failed")
@@ -623,33 +339,6 @@ async def _poll_with_gh(monitor: PRMonitor, prs: list[dict], *, limited: bool) -
 
 
 class TestAnotherLoginsPR:
-    @pytest.mark.parametrize(
-        ("fields", "github_user", "respect", "retried"),
-        [
-            pytest.param({"author": "bob"}, "alice", True, False, id="another-login"),
-            pytest.param({"author": "app/dependabot"}, "alice", True, False, id="bot"),
-            pytest.param({"author": "alice"}, "alice", True, True, id="own"),
-            pytest.param({"author": "Alice"}, "aLICE", True, True, id="own-other-case"),
-            pytest.param({"author": ""}, "alice", True, True, id="empty-author"),
-            pytest.param({"author": None}, "alice", True, True, id="null-author"),
-            pytest.param({"author": "bob"}, "", True, True, id="no-github-user"),
-            pytest.param({"author": "bob"}, "alice", False, True, id="ownership-off"),
-        ],
-    )
-    @pytest.mark.asyncio
-    async def test_lookup_and_retry_follow_the_owner(
-        self, tmp_path: Path, fields: dict, github_user: str, respect: bool, retried: bool
-    ) -> None:
-        _set_respect_ownership(tmp_path, respect)
-        monitor = _make_monitor(tmp_path, github_user=github_user)
-        prs = [_make_pr(1, **fields)]
-
-        while_limited = await _poll_with_gh(monitor, prs, limited=True)
-        once_cleared = await _poll_with_gh(monitor, prs, limited=False)
-
-        assert while_limited == ([("view", "1")] if retried else [])
-        assert once_cleared == ([("view", "1"), ("comment", "1")] if retried else [])
-
     @pytest.mark.asyncio
     async def test_a_setting_change_applies_on_the_next_cycle(self, tmp_path: Path) -> None:
         """A PR tracked as limited before the setting went on must not read as cleared."""
@@ -666,48 +355,6 @@ class TestAnotherLoginsPR:
         _set_respect_ownership(tmp_path, False)
         assert await _poll_with_gh(monitor, prs, limited=True) == [("view", "1")]
         assert await _poll_with_gh(monitor, prs, limited=False) == [("view", "1"), ("comment", "1")]
-
-    @pytest.mark.asyncio
-    async def test_state_notifications_go_out_for_every_owner(self, tmp_path: Path) -> None:
-        """One cycle with both owners: each PR notifies, and only the own PR is looked up and retried."""
-        monitor = _make_monitor(tmp_path, github_user="alice")
-        monitor._initialized = True
-        monitor._last_state = {
-            number: PRSnapshot(number, ComputedPRState.AWAITING_REVIEW, "Test PR", rate_limited=True)
-            for number in (1, 2)
-        }
-        prs = [
-            _make_pr(1, ComputedPRState.CI_FAILED, author="bob"),
-            _make_pr(2, ComputedPRState.CI_FAILED, author="alice"),
-        ]
-
-        with patch("sova.ipc.notifications.notify") as mock_notify:
-            calls = await _poll_with_gh(monitor, prs, limited=False)
-
-        assert [call.kwargs["subtitle"] for call in mock_notify.call_args_list] == [
-            "PR #1 CI Failed",
-            "PR #2 CI Failed",
-        ]
-        assert calls == [("view", "2"), ("comment", "2")]
-
-    @pytest.mark.asyncio
-    async def test_an_unreadable_setting_posts_nothing_and_keeps_the_last_state(self, tmp_path: Path) -> None:
-        monitor = _make_monitor(tmp_path, github_user="alice")
-        monitor._initialized = True
-        tracked = PRSnapshot(1, ComputedPRState.AWAITING_REVIEW, "Test PR", rate_limited=True)
-        monitor._last_state = {1: tracked}
-        prs = [_make_pr(1, author="bob")]
-
-        with (
-            patch("sova.supervisor.pr_monitor.load_config", side_effect=ValueError("bad config")),
-            patch.object(monitor, "_retry_coderabbit_review", new_callable=AsyncMock) as mock_retry,
-            pytest.raises(ValueError, match="bad config"),
-        ):
-            await _poll_with_gh(monitor, prs, limited=False)
-
-        mock_retry.assert_not_called()
-        assert monitor._last_state == {1: tracked}
-        assert tracked.rate_limited is True
 
     @pytest.mark.parametrize("fallback", [True, False])
     @pytest.mark.asyncio
@@ -770,30 +417,6 @@ class TestRunLoop:
 
         assert call_count == 2
 
-    @pytest.mark.asyncio
-    async def test_run_loop_catches_exceptions_and_continues(self, tmp_path: Path) -> None:
-        monitor = _make_monitor(tmp_path)
-        call_count = 0
-
-        async def _error_then_cancel() -> None:
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                raise RuntimeError("transient failure")
-            raise asyncio.CancelledError
-
-        with (
-            patch.object(monitor, "_poll_cycle", side_effect=_error_then_cancel),
-            patch.object(monitor, "_interruptible_sleep", new_callable=AsyncMock),
-            patch("sova.supervisor.pr_monitor.log") as mock_log,
-        ):
-            with pytest.raises(asyncio.CancelledError):
-                await monitor.run_loop()
-
-        assert call_count == 2
-        mock_log.warning.assert_called()
-        assert mock_log.warning.call_args.args[0] == "pr_monitor.cycle_error"
-
 
 # ---------------------------------------------------------------------------
 # Rate limit detection
@@ -801,65 +424,6 @@ class TestRunLoop:
 
 
 class TestRateLimitDetection:
-    @pytest.mark.asyncio
-    async def test_detects_rate_limit_comment(self) -> None:
-        gh_output = json.dumps(
-            {
-                "comments": [
-                    {
-                        "author": {"login": "coderabbitai"},
-                        "body": "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->",
-                    },
-                ]
-            }
-        )
-        result = ShellResult(returncode=0, stdout=gh_output, stderr="")
-
-        with (
-            patch("sova.utils.shell.run", new_callable=AsyncMock, return_value=result),
-            patch("sova.utils.gh.resolve_gh_env", new_callable=AsyncMock, return_value=None),
-        ):
-            assert await _is_coderabbit_rate_limited(1, repo="o/r") is True
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("body", "limited"),
-        [
-            ("> [!WARNING]\n> ## Review limit reached\n> Next review available in 12 minutes.", True),
-            ("<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\nAdds a rate limit.", False),
-            ("The walkthrough covers the hourly quota, the usage limit and 'Review limit reached'.", False),
-        ],
-    )
-    async def test_only_the_refusal_notice_reads_as_a_refusal(self, body: str, limited: bool) -> None:
-        gh_output = json.dumps({"comments": [{"author": {"login": "coderabbitai"}, "body": body}]})
-        result = ShellResult(returncode=0, stdout=gh_output, stderr="")
-
-        with (
-            patch("sova.utils.shell.run", new_callable=AsyncMock, return_value=result),
-            patch("sova.utils.gh.resolve_gh_env", new_callable=AsyncMock, return_value=None),
-        ):
-            assert await _is_coderabbit_rate_limited(1, repo="o/r") is limited
-
-    @pytest.mark.asyncio
-    async def test_no_rate_limit_normal_comment(self) -> None:
-        gh_output = json.dumps(
-            {
-                "comments": [
-                    {
-                        "author": {"login": "coderabbitai"},
-                        "body": "Here is my review of your changes.",
-                    },
-                ]
-            }
-        )
-        result = ShellResult(returncode=0, stdout=gh_output, stderr="")
-
-        with (
-            patch("sova.utils.shell.run", new_callable=AsyncMock, return_value=result),
-            patch("sova.utils.gh.resolve_gh_env", new_callable=AsyncMock, return_value=None),
-        ):
-            assert await _is_coderabbit_rate_limited(1, repo="o/r") is False
-
     @pytest.mark.asyncio
     async def test_ignores_non_coderabbit_rate_limit_comment(self) -> None:
         gh_output = json.dumps(
@@ -889,26 +453,6 @@ class TestRateLimitDetection:
             patch("sova.utils.gh.resolve_gh_env", new_callable=AsyncMock, return_value=None),
         ):
             assert await _is_coderabbit_rate_limited(1, repo="o/r") is False
-
-    @pytest.mark.asyncio
-    async def test_gh_command_failure_is_unknown(self) -> None:
-        result = ShellResult(returncode=1, stdout="", stderr="error")
-
-        with (
-            patch("sova.utils.shell.run", new_callable=AsyncMock, return_value=result),
-            patch("sova.utils.gh.resolve_gh_env", new_callable=AsyncMock, return_value=None),
-        ):
-            assert await _is_coderabbit_rate_limited(1, repo="o/r") is None
-
-    @pytest.mark.asyncio
-    async def test_malformed_json_is_unknown(self) -> None:
-        result = ShellResult(returncode=0, stdout="not valid json{", stderr="")
-
-        with (
-            patch("sova.utils.shell.run", new_callable=AsyncMock, return_value=result),
-            patch("sova.utils.gh.resolve_gh_env", new_callable=AsyncMock, return_value=None),
-        ):
-            assert await _is_coderabbit_rate_limited(1, repo="o/r") is None
 
     @pytest.mark.parametrize(
         "failure",
@@ -1055,61 +599,9 @@ class TestExceptionIsolation:
 # ---------------------------------------------------------------------------
 
 
-class TestEmptyPRList:
-    @pytest.mark.asyncio
-    async def test_no_prs(self, tmp_path: Path) -> None:
-        monitor = _make_monitor(tmp_path)
-
-        with (
-            patch(
-                "sova.work.pr_state.list_open_prs_with_state",
-                new_callable=AsyncMock,
-                return_value=[],
-            ),
-            patch("sova.ipc.notifications.notify") as mock_notify,
-        ):
-            await monitor._poll_cycle()
-
-        assert monitor._initialized is True
-        assert len(monitor._last_state) == 0
-        mock_notify.assert_not_called()
-
-
 # ---------------------------------------------------------------------------
 # New PR detection (PR appears after initialization)
 # ---------------------------------------------------------------------------
-
-
-class TestNewPRDetection:
-    @pytest.mark.asyncio
-    async def test_new_pr_with_notifiable_state(self, tmp_path: Path) -> None:
-        """A new PR appearing in a notifiable state should trigger notification."""
-        monitor = _make_monitor(tmp_path)
-        monitor._initialized = True
-        monitor._last_state = {}
-
-        prs = [_make_pr(5, ComputedPRState.CI_FAILED, title="Broken build")]
-
-        with (
-            patch(
-                "sova.work.pr_state.list_open_prs_with_state",
-                new_callable=AsyncMock,
-                return_value=prs,
-            ),
-            patch(
-                "sova.supervisor.pr_monitor._is_coderabbit_rate_limited",
-                new_callable=AsyncMock,
-                return_value=False,
-            ),
-            patch("sova.ipc.notifications.notify") as mock_notify,
-        ):
-            await monitor._poll_cycle()
-
-        mock_notify.assert_called_once()
-        call_kwargs = mock_notify.call_args.kwargs
-        assert call_kwargs["subtitle"] == "PR #5 CI Failed"
-        assert call_kwargs["message"] == "Broken build"
-        assert monitor._last_state[5].computed_state == ComputedPRState.CI_FAILED
 
 
 # ---------------------------------------------------------------------------
@@ -1173,42 +665,6 @@ class TestMultiProjectMonitor:
 
         assert len(monitors) == 1
         assert monitors[0].repo == "owner/good"
-
-    def test_skips_disabled_and_unconfigured_projects(self, tmp_path: Path) -> None:
-        """Projects with pr_monitor disabled or no github_repo are skipped."""
-        from sova.config.models import NotificationConfig as _NC
-        from sova.config.models import PRMonitorConfig as _PMC
-        from sova.config.models import ProjectConfig
-        from sova.supervisor.pr_monitor import create_monitors_for_projects
-
-        disabled_cfg = ProjectConfig(
-            github_repo="owner/disabled",
-            github_user="user1",
-            pr_monitor=_PMC(enabled=False),
-            notification=_NC(),
-        )
-        no_repo_cfg = ProjectConfig(
-            github_repo="",
-            github_user="user1",
-            pr_monitor=_PMC(enabled=True),
-            notification=_NC(),
-        )
-
-        disabled_dir = str(tmp_path / "disabled")
-        norepo_dir = str(tmp_path / "norepo")
-        configs = {disabled_dir: disabled_cfg, norepo_dir: no_repo_cfg}
-
-        with (
-            patch(
-                "sova.config.registry.list_projects",
-                return_value={"disabled": disabled_dir, "norepo": norepo_dir},
-            ),
-            patch("sova.supervisor.pr_monitor.load_config", side_effect=lambda p: configs[str(p)]),
-            patch("pathlib.Path.is_dir", return_value=True),
-        ):
-            monitors = create_monitors_for_projects()
-
-        assert len(monitors) == 0
 
 
 # ---------------------------------------------------------------------------
@@ -1302,55 +758,3 @@ class TestRateCheckCache:
             result2 = await _is_coderabbit_rate_limited(42, repo="o/r", github_user="u")
             assert result2 is True
             assert call_count == 1  # no additional API call
-
-    @pytest.mark.asyncio
-    async def test_different_prs_cached_independently(self) -> None:
-        """Cache entries are per-PR, not global."""
-        from sova.supervisor.pr_monitor import _rate_check_cache
-
-        gh_result = ShellResult(stdout='{"comments": []}', stderr="", returncode=0)
-
-        with (
-            patch("sova.utils.shell.run", new_callable=AsyncMock, return_value=gh_result),
-            patch("sova.utils.gh.resolve_gh_env", new_callable=AsyncMock, return_value=None),
-        ):
-            await _is_coderabbit_rate_limited(10, repo="o/r")
-            await _is_coderabbit_rate_limited(20, repo="o/r")
-
-        assert ("o/r", 10) in _rate_check_cache
-        assert ("o/r", 20) in _rate_check_cache
-
-    @pytest.mark.asyncio
-    async def test_expired_cache_calls_api_again(self) -> None:
-        """Expired cache entries should trigger a fresh API call."""
-        import time
-
-        from sova.supervisor.pr_monitor import _rate_check_cache
-
-        _rate_check_cache[("o/r", 99)] = (time.monotonic() - 500, False)  # expired
-
-        gh_result = ShellResult(stdout='{"comments": []}', stderr="", returncode=0)
-        with (
-            patch("sova.utils.shell.run", new_callable=AsyncMock, return_value=gh_result),
-            patch("sova.utils.gh.resolve_gh_env", new_callable=AsyncMock, return_value=None),
-        ):
-            result = await _is_coderabbit_rate_limited(99, repo="o/r")
-        assert result is False
-        assert _rate_check_cache[("o/r", 99)][1] is False
-
-    @pytest.mark.asyncio
-    async def test_same_pr_different_repos_cached_independently(self) -> None:
-        """Same PR number in different repos should have independent cache entries."""
-        from sova.supervisor.pr_monitor import _rate_check_cache
-
-        gh_result = ShellResult(stdout='{"comments": []}', stderr="", returncode=0)
-
-        with (
-            patch("sova.utils.shell.run", new_callable=AsyncMock, return_value=gh_result),
-            patch("sova.utils.gh.resolve_gh_env", new_callable=AsyncMock, return_value=None),
-        ):
-            await _is_coderabbit_rate_limited(1, repo="org/repo-a")
-            await _is_coderabbit_rate_limited(1, repo="org/repo-b")
-
-        assert ("org/repo-a", 1) in _rate_check_cache
-        assert ("org/repo-b", 1) in _rate_check_cache

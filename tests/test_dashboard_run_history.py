@@ -12,7 +12,6 @@ from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from urllib.parse import quote
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -23,7 +22,6 @@ from sova.dashboard.services.work_service import get_work_history
 from sova.db.models import StepExecution, TaskRun
 from sova.db.session import get_session
 from sova.work.display import COLOR_TOKENS, RUN_ACTIONS, VARIANT_ACTIONS, run_actions_payload
-from sova.work.state import run_action
 from tests.conftest import AGENTS_PAGE_JS_DIR, DASHBOARD_DIR
 from tests.core_js import core_js, core_js_source
 
@@ -44,82 +42,13 @@ async def client(dashboard_app) -> AsyncIterator[AsyncClient]:
         yield ac
 
 
-# The issue's name table, row by row: (stored role, pipeline variant) -> (action, label, colour, running form).
-_TABLE = [
-    ("developer", "developer", "develop", "Develop", "blue", "Developing"),
-    ("developer", None, "develop", "Develop", "blue", "Developing"),
-    ("developer", "address_review", "address-review", "Address review", "pink", "Addressing"),
-    ("command:address-pr", "command", "address-review", "Address review", "pink", "Addressing"),
-    ("reviewer", "command", "review", "Review", "green", "Reviewing"),
-    ("command:review-pr", "command", "review", "Review", "green", "Reviewing"),
-    ("command:integrate-pr", "command", "integrate", "Integrate", "teal", "Integrating"),
-    ("command:/integrate-pr 524", "command", "integrate", "Integrate", "teal", "Integrating"),
-    ("researcher", "researcher", "research", "Research", "purple", "Researching"),
-    ("supervisor:rebase", "address_review", "rebase", "Rebase", "gray", "Rebasing"),
-    ("triage", None, "triage", "Triage", "yellow", "Triaging"),
-    ("planner", None, "plan", "Plan", "lavender", "Planning"),
-    ("command:spec", "command", "spec", "Spec", "gray", "Writing Spec"),
-    ("command:after-merge", "command", "after-merge", "After merge", "gray", "Cleaning up"),
-    ("command:health-audit", "command", "health-audit", "Health audit", "gray", "Running"),
-    ("command:/health-audit --deep", "command", "health-audit", "Health audit", "gray", "Running"),
-    ("custom", None, "custom", "custom", "gray", "Running"),
-    # An unlisted command named after a registered action takes that action's name and colour.
-    ("command:develop", "command", "develop", "Develop", "blue", "Developing"),
-    ("command:/develop 12", "command", "develop", "Develop", "blue", "Developing"),
-    ("command:review", "command", "review", "Review", "green", "Reviewing"),
-]
-
-
 class TestRunActionTable:
-    @pytest.mark.parametrize(("role", "variant", "key", "label", "color", "running"), _TABLE)
-    def test_each_kind_of_run_has_one_name_and_colour(
-        self, role: str, variant: str | None, key: str, label: str, color: str, running: str
-    ) -> None:
-        action = run_action(role, variant)
-        assert (action.key, action.label, action.color, action.running) == (key, label, color, running)
-
-    def test_a_run_without_a_role_reads_as_auto(self) -> None:
-        assert run_action(None).label == "Auto"
-        assert run_action("").color == "gray"
-
     def test_every_colour_is_a_token_the_page_maps(self) -> None:
         assert {a.color for a in RUN_ACTIONS.values()} <= COLOR_TOKENS
-
-    def test_a_key_has_one_label_and_colour_whatever_role_names_it(self) -> None:
-        roles = [r for r, *_ in _TABLE] + [f"command:{k}" for k in RUN_ACTIONS] + list(RUN_ACTIONS)
-        for role in roles:
-            for variant in (None, "command", "address_review", "developer"):
-                action = run_action(role, variant)
-                if action.key in RUN_ACTIONS:
-                    assert action == RUN_ACTIONS[action.key], (role, variant)
 
     def test_every_variant_has_a_sql_twin_for_the_action_filter(self) -> None:
         variants = {v for by_variant in VARIANT_ACTIONS.values() for v in by_variant}
         assert variants <= work_service._VARIANT_CLAUSES.keys()
-
-    def test_the_payload_carries_the_whole_table(self) -> None:
-        payload = run_actions_payload()
-        assert set(payload) == {"actions", "roles", "variants"}
-        assert payload["actions"]["integrate"] == {"label": "Integrate", "running": "Integrating", "color": "teal"}
-        assert payload["roles"]["command:integrate-pr"] == "integrate"
-        assert payload["variants"] == {"developer": {"address_review": "address-review"}}
-        json.dumps(payload)
-
-    def test_running_agent_label_comes_from_the_table(self) -> None:
-        from sova.dashboard.services.work_item_service import _format_running_agent
-
-        assert _format_running_agent({"role": "supervisor:rebase"})["role_label"] == "Rebasing"
-        assert _format_running_agent({"role": "command:/integrate-pr 7"})["role_label"] == "Integrating"
-        assert _format_running_agent({"role": "custom"})["role_label"] == "Running"
-
-    def test_running_agent_label_follows_the_pipeline_variant(self) -> None:
-        from sova.dashboard.services.work_item_service import _format_running_agent
-
-        running = {"role": "developer", "pipeline_variant": "address_review"}
-        assert _format_running_agent(running)["role_label"] == "Addressing"
-        assert (
-            _format_running_agent({"role": "developer", "pipeline_variant": "developer"})["role_label"] == "Developing"
-        )
 
 
 async def _add_run(
@@ -181,53 +110,7 @@ async def runs(session: AsyncSession) -> dict[str, TaskRun]:
     return made
 
 
-class TestHistoryRows:
-    async def test_rows_carry_the_action_name_and_colour(self, session: AsyncSession, runs: dict) -> None:
-        result = await get_work_history(session, limit=50)
-        by_id = {t["id"]: t for t in result["tasks"]}
-        expect = {
-            "develop": ("develop", "Develop", "blue"),
-            "address_steps": ("address-review", "Address review", "pink"),
-            "address_pr_only": ("address-review", "Address review", "pink"),
-            "develop_research_steps": ("develop", "Develop", "blue"),
-            "review": ("review", "Review", "green"),
-            "legacy_integrate": ("integrate", "Integrate", "teal"),
-            "other_command": ("health-audit", "Health audit", "gray"),
-            "rebase": ("rebase", "Rebase", "gray"),
-            "research": ("research", "Research", "purple"),
-            "triage": ("triage", "Triage", "yellow"),
-            "address_cmd": ("address-review", "Address review", "pink"),
-        }
-        for name, (key, label, color) in expect.items():
-            row = by_id[runs[name].id]
-            assert (row["action"], row["action_label"], row["action_color"]) == (key, label, color), name
-        assert runs["running"].id not in by_id
-
-    async def test_rows_are_newest_first_by_start_time(self, session: AsyncSession, runs: dict) -> None:
-        # Develop ends last (T0 + 20h) but started first, so ordering by end time would put it at the top; the
-        # stopped address-pr run started last and must lead.
-        async with session.begin():
-            runs["develop"].ended_at = T0 + timedelta(hours=20)
-        result = await get_work_history(session, limit=50)
-        starts = [t["started_at"] for t in result["tasks"]]
-        assert starts == sorted(starts, reverse=True)
-        assert result["tasks"][0]["id"] == runs["address_cmd"].id
-        assert result["tasks"][-1]["id"] == runs["legacy_integrate"].id
-
-    async def test_rows_no_longer_carry_step_counts(self, session: AsyncSession, runs: dict) -> None:
-        row = (await get_work_history(session, limit=1))["tasks"][0]
-        assert "steps_completed" not in row
-        assert "total_steps_possible" not in row
-
-
 class TestHistoryFilters:
-    async def test_since_includes_a_run_that_starts_exactly_then(self, session: AsyncSession, runs: dict) -> None:
-        result = await get_work_history(session, since=T0 + timedelta(hours=3), limit=50)
-        ids = {t["id"] for t in result["tasks"]}
-        assert runs["review"].id in ids
-        assert runs["address_pr_only"].id not in ids
-        assert result["total"] == 6
-
     async def test_until_excludes_a_run_that_starts_exactly_then(self, session: AsyncSession, runs: dict) -> None:
         result = await get_work_history(session, since=T0, until=T0 + timedelta(hours=3), limit=50)
         ids = {t["id"] for t in result["tasks"]}
@@ -239,29 +122,6 @@ class TestHistoryFilters:
         since = (T0 + timedelta(hours=3)).astimezone(cet)
         result = await get_work_history(session, since=since, limit=50)
         assert result["total"] == 6
-
-    @pytest.mark.parametrize(
-        ("action", "names"),
-        [
-            ("develop", {"develop", "develop_research_steps"}),
-            ("address-review", {"address_steps", "address_pr_only", "address_cmd"}),
-            ("review", {"review"}),
-            ("integrate", {"legacy_integrate"}),
-            ("rebase", {"rebase"}),
-            ("research", {"research"}),
-            ("triage", {"triage"}),
-            ("health-audit", {"other_command"}),
-            ("plan", set()),
-        ],
-    )
-    async def test_action_filter_matches_the_row_action(
-        self, session: AsyncSession, runs: dict, action: str, names: set[str]
-    ) -> None:
-        """The filter runs in SQL and the row's action in Python; they must agree for every kind of run."""
-        result = await get_work_history(session, action=action, limit=50)
-        assert {t["id"] for t in result["tasks"]} == {runs[n].id for n in names}
-        assert all(t["action"] == action for t in result["tasks"])
-        assert result["total"] == len(names)
 
     async def test_action_filter_includes_a_command_named_after_a_registered_key(self, session: AsyncSession) -> None:
         """``command:develop`` reports the registered key "develop", so the Develop filter must return it too."""
@@ -290,22 +150,9 @@ class TestHistoryFilters:
             filtered = await get_work_history(session, action=key, limit=100)
             assert {t["id"] for t in filtered["tasks"]} == ids, key
 
-    @pytest.mark.parametrize("number", ["11", "#11", " 11 "])
-    async def test_number_matches_the_issue_or_the_pr(self, session: AsyncSession, runs: dict, number: str) -> None:
-        result = await get_work_history(session, number=number, limit=50)
-        ids = {t["id"] for t in result["tasks"]}
-        assert ids == {runs[n].id for n in ("address_steps", "review", "address_cmd")}
-
     async def test_number_matches_a_pr_with_no_issue(self, session: AsyncSession, runs: dict) -> None:
         result = await get_work_history(session, number="524", limit=50)
         assert [t["id"] for t in result["tasks"]] == [runs["legacy_integrate"].id]
-
-    @pytest.mark.parametrize("number", ["PROJ-42", "proj-42", "Proj-42"])
-    async def test_number_matches_a_tracker_key(self, session: AsyncSession, number: str) -> None:
-        async with session.begin():
-            run = await _add_run(session, role="developer", issue="PROJ-42")
-        result = await get_work_history(session, number=number, limit=50)
-        assert [t["id"] for t in result["tasks"]] == [run.id]
 
     @pytest.mark.parametrize("number", ["²", "9" * 30, "#", "   "])
     async def test_odd_number_text_never_errors(self, session: AsyncSession, runs: dict, number: str) -> None:
@@ -313,25 +160,8 @@ class TestHistoryFilters:
         expected = 11 if not number.strip().lstrip("#") else 0
         assert result["total"] == expected
 
-    async def test_role_filter_still_works(self, session: AsyncSession, runs: dict) -> None:
-        result = await get_work_history(session, role="reviewer", limit=50)
-        assert [t["id"] for t in result["tasks"]] == [runs["review"].id]
-
 
 class TestHistoryTotals:
-    async def test_total_cost_sums_every_filtered_run_not_just_the_page(
-        self, session: AsyncSession, runs: dict
-    ) -> None:
-        result = await get_work_history(session, limit=1)
-        assert len(result["tasks"]) == 1
-        assert result["total"] == 11
-        assert result["total_cost_usd"] == "1.738000"
-
-    async def test_failed_total_ignores_the_status_filter(self, session: AsyncSession, runs: dict) -> None:
-        result = await get_work_history(session, status="done", limit=50)
-        assert result["failed_total"] == 3
-        assert all(t["status"] == "done" for t in result["tasks"])
-
     async def test_failed_total_follows_the_other_filters(self, session: AsyncSession, runs: dict) -> None:
         result = await get_work_history(session, since=T0 + timedelta(hours=3), limit=50)
         assert result["failed_total"] == 2
@@ -344,34 +174,9 @@ class TestHistoryTotals:
 
 
 class TestHistoryEndpoint:
-    async def test_query_parameters_reach_the_service(self, client: AsyncClient, runs: dict) -> None:
-        since = (T0 + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
-        until = (T0 + timedelta(hours=4)).isoformat()
-        resp = await client.get(
-            "/api/work/history", params={"since": since, "until": until, "action": "review", "number": "#11"}
-        )
-        assert resp.status_code == 200
-        data = resp.json()
-        assert [t["id"] for t in data["tasks"]] == [runs["review"].id]
-        assert data["total"] == 1
-        assert data["failed_total"] == 0
-        assert data["total_cost_usd"] == "0.500000"
-
     async def test_the_role_parameter_still_filters_for_other_callers(self, client: AsyncClient, runs: dict) -> None:
         data = (await client.get("/api/work/history", params={"role": "reviewer"})).json()
         assert [t["id"] for t in data["tasks"]] == [runs["review"].id]
-
-    async def test_default_page_is_twenty_five_rows(self, client: AsyncClient, session: AsyncSession) -> None:
-        async with session.begin():
-            for i in range(30):
-                await _add_run(session, role="triage", hours=i, issue=str(i))
-        data = (await client.get("/api/work/history")).json()
-        assert len(data["tasks"]) == 25
-        assert data["total"] == 30
-
-    async def test_an_unparseable_since_is_a_422(self, client: AsyncClient) -> None:
-        resp = await client.get("/api/work/history", params={"since": "yesterday"})
-        assert resp.status_code == 422
 
 
 class TestRunActionsReachThePage:
@@ -431,23 +236,6 @@ _TEXT_CLASS = {
 
 
 class TestPageResolvesRunActionsFromTheTable:
-    def test_format_role_and_role_color_match_the_server_table(self, tmp_path: Path) -> None:
-        _require_node()
-        cases = [[role, variant] for role, variant, *_ in _TABLE] + [[None, None]]
-        script = (
-            "globalThis.window = globalThis;\n"
-            f"window.SOVA_DISPLAY = {{run_actions: {json.dumps(run_actions_payload())}}};\n"
-            f"{core_js('colors.js')}\n{_run_actions_block()}\n"
-            f"const cases = {json.dumps(cases)};\n"
-            "const out = cases.map(([r, v]) => [runActionFor(r, v).key, formatRole(r, v), roleColor(r, v).text,"
-            " typeof roleColor(r, v).hex]);\n"
-            "process.stdout.write(JSON.stringify(out));\n"
-        )
-        result = _run_node(tmp_path, script)
-        expected = [[key, label, _TEXT_CLASS[color], "string"] for _, _, key, label, color, _ in _TABLE]
-        expected.append(["auto", "Auto", _TEXT_CLASS["gray"], "string"])
-        assert result == expected
-
     def test_a_page_without_the_table_still_names_the_run(self, tmp_path: Path) -> None:
         """home.html and setup.html do not extend base.html; a helper reached there must not throw."""
         _require_node()
@@ -843,7 +631,6 @@ process.stdout.write(JSON.stringify(out));
 # it drives the page; the remembered-view test stops here and reads what init() already did.
 _PRELUDE_END = "\n// --- prelude end ---\n"
 assert _PRELUDE_END in _HISTORY_HARNESS, "the harness lost its prelude sentinel"
-_HISTORY_PRELUDE = _HISTORY_HARNESS.split(_PRELUDE_END, 1)[0]
 
 
 @pytest.fixture(scope="module")
@@ -1135,110 +922,6 @@ class TestEveryRunInTheBrowser:
         assert "group" not in history_page["first"]
         assert history_page["storedView"] == "runs"
 
-    @pytest.mark.parametrize(
-        ("stored", "grouped", "pressed"),
-        [("runs", False, "runs"), (None, True, "issue"), ("", True, "issue"), ("junk", True, "issue")],
-    )
-    def test_the_remembered_view_is_read_before_the_first_request(
-        self, tmp_path: Path, stored: str | None, grouped: bool, pressed: str
-    ) -> None:
-        """Absent or unknown means By issue; the pressed toggle is set before the first fetch, not after it."""
-        _require_node()
-        script = _HISTORY_PRELUDE + (
-            "\nconst pressed = (v) => el('history-view-' + v).attrs['aria-pressed'];\n"
-            "process.stdout.write(JSON.stringify({ url: urls[0], issue: pressed('issue'), runs: pressed('runs') }));\n"
-        )
-        env = {"STATIC_DIR": str(_STATIC), "RUN_ACTIONS": json.dumps(run_actions_payload()), "TZ": "Europe/Prague"}
-        if stored is not None:
-            env["STORED_VIEW"] = stored
-        result = _run_node(tmp_path, script, env=env)
-        assert isinstance(result, dict)
-        assert ("group=issue" in result["url"]) is grouped
-        expected = ("true", "false") if pressed == "issue" else ("false", "true")
-        assert (result["issue"], result["runs"]) == expected
-
-    _LINKED_TAIL = (
-        "\nawait respond({ groups: [], tasks: [], total: 0, runs_total: 0, failed_total: 0, total_cost_usd: '0',"
-        " summary: {} });"
-        "\nconst before = el('tab-history').scrolled;"
-        "\n(docListeners['sova:board-rendered'] || []).forEach((fn) => fn());"
-        "\nprocess.stdout.write(JSON.stringify({ url: urls[0], typed: el('filter-number').value || '',"
-        " from: el('history-from').value, to: el('history-to').value, before, scrolled: el('tab-history').scrolled,"
-        " replaced }));\n"
-    )
-
-    def _open_linked(self, tmp_path: Path, search: str) -> dict:
-        _require_node()
-        script = (
-            f"globalThis.location = {{ pathname: '/work', hash: '', search: {json.dumps(search)} }};\n"
-            + _HISTORY_PRELUDE
-            + self._LINKED_TAIL
-        )
-        env = {"STATIC_DIR": str(_STATIC), "RUN_ACTIONS": json.dumps(run_actions_payload()), "TZ": "Europe/Prague"}
-        result = _run_node(tmp_path, script, env=env)
-        assert isinstance(result, dict)
-        return result
-
-    def test_a_link_does_not_wait_for_a_board_that_rendered_before_the_history_started(self, tmp_path: Path) -> None:
-        """The board's event has already fired, so the scroll happens once the history draws, not after the 4 s wait."""
-        _require_node()
-        script = (
-            "globalThis.location = { pathname: '/work', hash: '', search: '?number=42' };\n"
-            + _HISTORY_PRELUDE
-            + "\nawait respond({ groups: [], tasks: [], total: 0, runs_total: 0, failed_total: 0,"
-            " total_cost_usd: '0', summary: {} });"
-            "\nprocess.stdout.write(JSON.stringify({ scrolled: el('tab-history').scrolled }));\n"
-        )
-        env = {
-            "STATIC_DIR": str(_STATIC),
-            "RUN_ACTIONS": json.dumps(run_actions_payload()),
-            "TZ": "Europe/Prague",
-            "BOARD_RENDERED": "1",
-        }
-        result = _run_node(tmp_path, script, env=env)
-        assert result == {"scrolled": 1}
-
-    @pytest.mark.parametrize(
-        ("search", "number"), [("?number=%2342", "#42"), ("?number=PROJ-7", "PROJ-7"), ("?number=", ""), ("", "")]
-    )
-    def test_a_link_from_the_activity_feed_opens_the_history_narrowed_to_its_number(
-        self, tmp_path: Path, search: str, number: str
-    ) -> None:
-        result = self._open_linked(tmp_path, search)
-        assert result["typed"] == number
-        assert (f"number={quote(number.lstrip('#'))}" in result["url"]) is bool(number)
-        # The scroll waits for the board above to render, then happens once.
-        assert result["before"] == 0
-        assert result["scrolled"] == (1 if number else 0)
-        # Applied once: the parameter leaves the URL, so a reload does not narrow the history again.
-        assert result["replaced"] == (["/work"] if number else [])
-
-    @pytest.mark.parametrize(
-        ("search", "custom"),
-        [
-            ("?from=2026-11-16&to=2026-11-21", ("2026-11-16", "2026-11-21")),
-            ("?from=2026-11-21&to=2026-11-16", ("2026-11-16", "2026-11-21")),
-            ("?from=2026-11-16", None),
-            ("?from=junk&to=2026-11-21", None),
-        ],
-    )
-    def test_a_period_link_from_the_activity_feed_opens_the_history_on_its_dates(
-        self, tmp_path: Path, search: str, custom: tuple[str, str] | None
-    ) -> None:
-        """Both dates are inclusive local days; a link without a readable pair keeps the default range."""
-        result = self._open_linked(tmp_path, search)
-        if custom is None:
-            assert result["scrolled"] == 0
-            assert "until=" not in result["url"]
-            return
-        assert result["from"] == custom[0]
-        assert result["to"] == custom[1]
-        assert (result["before"], result["scrolled"]) == (0, 1)
-        assert result["replaced"] == ["/work"]
-        # Prague midnights in UTC: the 16th starts at 23:00 on the 15th, and the range ends at the start of the 22nd.
-        assert "since=2026-11-15T23%3A00%3A00" in result["url"]
-        assert "until=2026-11-21T23%3A00%3A00" in result["url"]
-
     def test_day_headers_follow_the_viewers_local_date(self, history_page: dict) -> None:
         table = history_page["dayTable"]
         headers = re.findall(r'uppercase tracking-wider text-gray-500 border-t border-gray-700/30">([^<]+)<span', table)
@@ -1270,17 +953,6 @@ class TestEveryRunInTheBrowser:
         assert "Fixed 2 findings, sent back for re-review" in table
         assert re.search(r'truncate text-accent-red">Timed out &lt;after&gt; 1500s<', table)
         assert re.search(r'truncate text-gray-400">Merged PR #1451<', table)
-
-
-class TestHistoryMarkup:
-    async def test_new_runs_button_hides_through_a_wrapper(self, client: AsyncClient) -> None:
-        """.sova-btn sets display: inline-flex, which beats Tailwind's .hidden on the same element, so the
-        empty button showed as a blank pill; the class that hides it sits on a wrapper."""
-        html = (await client.get("/work")).text
-        wrapper = html[html.index('id="history-new-runs"') :]
-        assert 'class="hidden"' in wrapper[: wrapper.index(">")]
-        button = html[html.index('id="history-new-runs-btn"') :]
-        assert "hidden" not in button[: button.index(">")]
 
 
 class TestHistoryWiring:

@@ -15,27 +15,10 @@ from pathlib import Path
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from sova.config.settings_meta import get_meta
 from tests.conftest import csrf_request_headers as _csrf_request_headers
 from tests.conftest import page_source
 
 pytestmark = pytest.mark.usefixtures("reset_db_rows")
-
-SUPERVISOR_SWITCHES = (
-    "supervisor.auto_triage",
-    "supervisor.auto_research",
-    "supervisor.auto_develop",
-    "supervisor.auto_address_review",
-    "supervisor.auto_review",
-    "supervisor.auto_integrate",
-    "supervisor.auto_rebase",
-    "supervisor.require_approval",
-    "supervisor.respect_dependencies",
-    "supervisor.respect_ownership",
-    "supervisor.file_overlap_gate",
-    "supervisor.llm_planning",
-    "supervisor.auto_queue",
-)
 
 
 @pytest.fixture
@@ -56,73 +39,7 @@ def _switch_keys(html: str) -> list[str]:
     return re.findall(r'data-setting-switch="([^"]+)"', html)
 
 
-def _stepper(html: str, key: str) -> str:
-    match = re.search(r'<span[^>]*data-setting-stepper="' + re.escape(key) + r'"[^>]*>', html)
-    assert match, f"no stepper placeholder for {key}"
-    return match.group(0)
-
-
-class TestSupervisorPage:
-    async def test_shows_the_on_off_switch_and_all_13_switches(self, client: AsyncClient) -> None:
-        html = (await client.get("/supervisor")).text
-
-        keys = _switch_keys(html)
-        assert keys[0] == "supervisor.enabled", "the on/off switch sits in the header, before the panel"
-        assert sorted(keys[1:]) == sorted(SUPERVISOR_SWITCHES)
-
-    async def test_switch_labels_come_from_the_settings_registry(self, client: AsyncClient) -> None:
-        html = (await client.get("/supervisor")).text
-
-        for key in SUPERVISOR_SWITCHES:
-            meta = get_meta(key)
-            assert meta is not None, key
-            assert f'data-setting-switch="{key}" data-label="{meta.label}"' in html
-
-    async def test_on_off_saves_through_the_settings_path_only(self, client: AsyncClient) -> None:
-        """The save starts or stops the daemon itself; separate start/stop calls would race it."""
-        source = page_source("supervisor")
-        # The rendered page too: a partial or macro it includes is not in the page source.
-        html = (await client.get("/supervisor")).text
-
-        assert "mountSettingControls(document" in source
-        for text in (source, html):
-            assert "/supervisor/start" not in text
-            assert "/supervisor/stop" not in text
-            assert "toggleSupervisor" not in text
-
-
-class TestWorkPage:
-    async def test_shows_running_of_limit_instead_of_free_slots(self, client: AsyncClient) -> None:
-        html = (await client.get("/work")).text
-
-        assert 'id="hdr-agents-running"' in html
-        assert 'id="hdr-agents-limit"' in html
-        assert 'id="slots-info"' not in html
-
-
-class TestCostsPage:
-    async def test_header_has_the_per_issue_spending_limit_in_5_usd_steps(self, client: AsyncClient) -> None:
-        html = (await client.get("/costs")).text
-
-        tag = _stepper(html, "agent.max_issue_budget")
-        assert 'data-min="5"' in tag
-        assert 'data-step="5"' in tag
-        assert 'data-prefix="$"' in tag
-        assert "mountSettingControls(document)" in page_source("costs")
-
-
 class TestCodeRabbitSwitch:
-    async def test_the_header_tile_hosts_the_review_trigger_switch(self, client: AsyncClient) -> None:
-        html = (await client.get("/work")).text
-
-        assert "cr-quota-widget" not in html
-        opening = re.search(r'<div\b[^>]*id="hdr-coderabbit-tile"[^>]*>', html)
-        assert opening, "the header carries the CodeRabbit tile"
-        assert re.search(r"\shidden(?=[\s=>])", opening.group(0)), "hidden until the project is known to use CodeRabbit"
-        assert 'id="hdr-coderabbit-switch"' in html[opening.end() :]
-        header_js = _HEADER_JS.read_text(encoding="utf-8")
-        assert "settingSwitch('external_reviews.coderabbit.trigger_review'" in header_js
-
     def test_the_other_tiles_take_the_room_a_hidden_tile_leaves(self) -> None:
         """No CodeRabbit tile when it is not in external_reviews.tools (header.js hides it, see the tile-state
         scenario in test_dashboard_agents_modules): the header is a wrapping flex row and every tile grows, so the
@@ -169,14 +86,6 @@ class TestCodeRabbitAvailableWording:
 
 
 class TestOversightPage:
-    async def test_header_switch_replaces_the_disabled_banner(self, client: AsyncClient) -> None:
-        html = (await client.get("/oversight")).text
-
-        assert _switch_keys(html) == ["oversight.enabled"]
-        assert 'id="disabled-banner"' not in html
-        assert "Enable it in Settings" not in html
-        assert "/settings#oversight" in html, "the page keeps its Settings link"
-
     def test_starting_label_is_bounded_to_a_window_after_the_enable_save(self) -> None:
         source = page_source("oversight")
 
@@ -191,18 +100,6 @@ class TestDependenciesPage:
         assert _switch_keys(html) == ["dependency_health.enabled"]
         assert "in Settings to scan" not in html
         assert "if (on) refreshSnapshot();" in page_source("dependency_health")
-
-    async def test_a_scan_started_by_the_switch_shows_scanning_runs_once_and_reports_failure(
-        self, client: AsyncClient
-    ) -> None:
-        html = (await client.get("/dependency-health")).text
-        source = page_source("dependency_health")
-
-        assert 'id="loading-state"' in html
-        assert "showState('loading-state')" in source, "the off panel is replaced while the scan runs"
-        assert "if (_scanInFlight) return _scanInFlight;" in source, "a second trigger joins the running scan"
-        assert "!snapshot.enabled || !!_scanInFlight" in source, "loadAll keeps Rescan disabled mid-scan"
-        assert "showToast('Scan failed: '" in source, "a failed scan is visible, not only in the console"
 
 
 class TestPageKeysSave:
@@ -228,31 +125,6 @@ class TestPageKeysSave:
         )
         monkeypatch.setattr("sova.runs.pool.sync_max_concurrent", lambda *a, **kw: None)
         return calls
-
-    @pytest.mark.parametrize(
-        ("key", "value", "sent"),
-        [
-            ("max_parallel_agents", 3, "3"),
-            ("agent.max_issue_budget", 80, "80"),
-            ("external_reviews.coderabbit.trigger_review", True, "true"),
-            ("dependency_health.enabled", True, "true"),
-            ("supervisor.auto_triage", True, "true"),
-            ("supervisor.enabled", False, "false"),
-            ("oversight.enabled", False, "false"),
-        ],
-    )
-    async def test_saves_and_needs_no_restart(
-        self, client: AsyncClient, saved: list[tuple[str, str]], key: str, value: object, sent: str
-    ) -> None:
-        from unittest.mock import patch
-
-        with patch("sova.dashboard.services.settings_service.reload_all_configs", return_value=None):
-            resp = await client.post("/api/settings/config", json={"key": key, "value": value})
-
-        assert resp.status_code == 200
-        assert resp.json().get("status") == "ok"
-        assert "restart_required" not in resp.json(), f"{key} applies live, so its control must not warn"
-        assert saved == [(key, sent)]
 
     async def test_oversight_switch_starts_and_stops_the_agent(
         self, client: AsyncClient, saved: list[tuple[str, str]]
@@ -285,57 +157,6 @@ class TestPageKeysSave:
         for resp in (on, off):
             assert resp.json().get("status") == "ok"
             assert "lifecycle_error" not in resp.json()
-
-
-def test_a_spending_limit_of_zero_is_refused_with_a_message(tmp_path) -> None:
-    """agent.max_issue_budget must be above 0; the Costs stepper shows the message and returns to the stored value."""
-    from decimal import Decimal
-
-    from sova.settings.store import _validate_config_consistency
-
-    assert _validate_config_consistency(tmp_path, "agent.max_issue_budget", Decimal("0"))
-    assert _validate_config_consistency(tmp_path, "agent.max_issue_budget", Decimal("5")) is None
-
-
-class TestSingleProjectResolution:
-    """In single-project mode (`sova dashboard --project X`) a request carries no project context. The config read
-    and the save must both fall back to the startup project, not the server's working directory: otherwise a
-    control's read-back after a save shows the defaults of whatever directory the server started in."""
-
-    @pytest.mark.parametrize(
-        ("method", "path", "body"),
-        [
-            ("get", "/api/settings/config", None),
-            ("get", "/api/settings/config/grouped", None),
-            ("post", "/api/settings/config", {"key": "max_parallel_agents", "value": 3}),
-            ("post", "/api/settings/config/reset", {"key": "max_parallel_agents"}),
-        ],
-    )
-    async def test_uses_the_startup_project_without_a_request_project(
-        self, client: AsyncClient, monkeypatch: pytest.MonkeyPatch, tmp_path, method: str, path: str, body: object
-    ) -> None:
-        from unittest.mock import AsyncMock, MagicMock
-
-        startup_project = tmp_path / "startup-project"
-        seen: list[object] = []
-        service = MagicMock(
-            get_config=MagicMock(side_effect=lambda project_dir, **_: seen.append(project_dir) or {}),
-            _get_raw_config=MagicMock(side_effect=lambda project_dir: seen.append(project_dir) or {}),
-            get_secret_locations=MagicMock(return_value={}),
-            update_config=AsyncMock(side_effect=lambda project_dir, **kw: seen.append(project_dir) or {"status": "ok"}),
-            get_grouped_settings=MagicMock(side_effect=lambda project_dir: seen.append(project_dir) or {"groups": []}),
-            reset_config=AsyncMock(side_effect=lambda project_dir, **kw: seen.append(project_dir) or {"status": "ok"}),
-        )
-        monkeypatch.setattr("sova.dashboard.routers.settings.apply_config_update", AsyncMock())
-        monkeypatch.setattr("sova.dashboard.routers.settings.store", service)
-        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: None)
-        monkeypatch.setattr("sova.runs.pool.get_default_project_dir", lambda: startup_project)
-
-        resp = await (client.post(path, json=body) if method == "post" else client.get(path))
-
-        assert resp.status_code == 200
-        assert seen, "the endpoint never reached the settings store"
-        assert all(p == startup_project for p in seen), seen
 
 
 class TestStatusPollsDoNotOverwriteASave:

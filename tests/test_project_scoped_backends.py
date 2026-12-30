@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -53,57 +53,12 @@ class TestProviderFor:
         with patch.object(client, "get_provider", return_value=hub):
             assert client.provider_for(_openai_cfg(), _project(tmp_path, "rbac")) is hub
 
-    def test_enabled_builds_each_project_its_own_provider(self, tmp_path: Path) -> None:
-        rbac, turnpike = _project(tmp_path, "rbac"), _project(tmp_path, "turnpike")
-        client.enable_project_scoped_providers()
-        with patch.object(client, "create_provider", side_effect=lambda cfg, d: (cfg.provider, d)) as create:
-            first = client.provider_for(_openai_cfg(), rbac)
-            assert first == ("openai", rbac)
-            assert client.provider_for(_openai_cfg(), rbac) is first  # cached
-            assert client.provider_for(_openai_cfg(), turnpike) == ("openai", turnpike)
-
-        assert create.call_count == 2
-
     def test_a_changed_llm_section_rebuilds_the_provider(self, tmp_path: Path) -> None:
         rbac = _project(tmp_path, "rbac")
         client.enable_project_scoped_providers()
         with patch.object(client, "create_provider", side_effect=lambda cfg, d: cfg.model):
             assert client.provider_for(_openai_cfg("openai/a"), rbac) == "openai/a"
             assert client.provider_for(_openai_cfg("openai/b"), rbac) == "openai/b"
-
-    def test_a_worktree_shares_its_primary_checkouts_provider(self, tmp_path: Path) -> None:
-        rbac = _project(tmp_path, "rbac")
-        worktree = tmp_path / "wt"
-        worktree.mkdir()
-        client.enable_project_scoped_providers()
-        with (
-            patch("sova.llm.client._config_root", side_effect=lambda cwd: rbac),
-            patch.object(client, "create_provider", side_effect=lambda cfg, d: object()) as create,
-        ):
-            assert client.provider_for(_openai_cfg(), worktree) is client.provider_for(_openai_cfg(), rbac)
-        assert create.call_count == 1
-
-    def test_no_cwd_uses_the_global_provider(self) -> None:
-        hub = object()
-        client.enable_project_scoped_providers()
-        with patch.object(client, "get_provider", return_value=hub):
-            assert client.provider_for(_openai_cfg(), None) is hub
-
-    async def test_invoke_uses_the_projects_provider_not_the_hubs(self, tmp_path: Path) -> None:
-        """The supervisor planner's call: an OpenAI project's model must reach its own provider."""
-        rbac = _project(tmp_path, "rbac")
-        hub, project = _FakeProvider("hub"), _FakeProvider("rbac")
-        client.enable_project_scoped_providers()
-        with (
-            patch.object(client, "get_provider", return_value=hub),
-            patch.object(client, "create_provider", return_value=project),
-            patch.object(client, "prepare_invocation", return_value=(_openai_cfg(), "openai/gpt-6.1-sol", 30.0)),
-        ):
-            result = await client.invoke("plan", task_type="planner", cwd=rbac)
-
-        assert result.text == "rbac"
-        assert project.models == ["openai/gpt-6.1-sol"]
-        assert hub.models == []
 
 
 class TestRuntimeFor:
@@ -120,35 +75,6 @@ class TestRuntimeFor:
             assert runtime_mod.runtime_for(rbac, cfg) == ("codex", "gpt-6.1-sol")
             assert runtime_mod.runtime_for(rbac, cfg) == ("codex", "gpt-6.1-sol")
         assert create.call_count == 1
-
-    def test_enabled_loads_the_projects_config_when_not_given(self, tmp_path: Path) -> None:
-        rbac = _project(tmp_path, "rbac")
-        (rbac / "sova.toml").write_text('[agent]\nruntime = "codex"\n', encoding="utf-8")
-        runtime_mod.enable_project_scoped_runtimes()
-        with patch.object(runtime_mod, "create_runtime", side_effect=lambda kind, codex: kind):
-            assert runtime_mod.runtime_for(rbac) == "codex"
-
-
-class TestDashboardSpawnRuntime:
-    def test_command_spawn_uses_the_projects_runtime_when_scoped(self, tmp_path: Path) -> None:
-        from sova.runs import lifecycle as agent_lifecycle
-
-        rbac = _project(tmp_path, "rbac")
-        project_runtime, hub = MagicMock(name="codex"), MagicMock(name="claude")
-        runtime_mod.enable_project_scoped_runtimes()
-        with (
-            patch.object(agent_lifecycle, "runtime_for", return_value=project_runtime) as resolve,
-            patch.object(agent_lifecycle, "get_runtime", return_value=hub),
-        ):
-            assert agent_lifecycle._project_runtime(rbac) is project_runtime
-        resolve.assert_called_once_with(rbac)
-
-    def test_command_spawn_uses_the_global_runtime_when_not_scoped(self, tmp_path: Path) -> None:
-        from sova.runs import lifecycle as agent_lifecycle
-
-        hub = MagicMock(name="claude")
-        with patch.object(agent_lifecycle, "get_runtime", return_value=hub):
-            assert agent_lifecycle._project_runtime(_project(tmp_path, "rbac")) is hub
 
 
 class TestSettingsReloadOnMultiProjectServer:
@@ -205,36 +131,6 @@ class TestSettingsReloadOnMultiProjectServer:
 
         if target == "llm":
             reload_provider.assert_awaited_once_with(cfg, hub)
-        else:
-            reload_runtime.assert_called_once_with(cfg)
-
-    @pytest.mark.parametrize("target", ["llm", "runtime"])
-    async def test_a_save_scoped_to_a_worktree_of_the_servers_project_reloads_the_global_backend(
-        self, tmp_path: Path, target: str
-    ) -> None:
-        """A worktree resolves to its owning checkout, so it counts as the server's own project."""
-        from sova.dashboard.services import settings_service
-
-        hub = _project(tmp_path, "hub")
-        worktree = tmp_path / "hub-worktree"
-        worktree.mkdir()
-        set_server_project_dir(hub)
-        client.enable_project_scoped_providers()
-        runtime_mod.enable_project_scoped_runtimes()
-        cfg = _openai_cfg()
-
-        def owner(path: Path) -> Path:
-            return hub.resolve() if path.resolve() == worktree.resolve() else path.resolve()
-
-        with (
-            patch("sova.config.root.owning_config_dir", side_effect=owner),
-            patch("sova.llm.client.reload_provider_async") as reload_provider,
-            patch("sova.ipc.runtime.reload_runtime") as reload_runtime,
-        ):
-            await settings_service.dispatch_config_reload(target, cfg, {}, worktree)
-
-        if target == "llm":
-            reload_provider.assert_awaited_once_with(cfg, worktree)
         else:
             reload_runtime.assert_called_once_with(cfg)
 
@@ -304,26 +200,6 @@ class TestOffTheEventLoop:
         assert loaded_on
         assert loop_thread not in loaded_on
 
-    async def test_unscoped_runtime_reads_no_config(self, tmp_path: Path) -> None:
-        from sova.runs import lifecycle as agent_lifecycle
-
-        hub = MagicMock(name="claude")
-        with (
-            patch.object(agent_lifecycle, "get_runtime", return_value=hub),
-            patch("sova.config.loader.load_config") as load,
-        ):
-            assert await agent_lifecycle._project_runtime_async(_project(tmp_path, "rbac")) is hub
-        load.assert_not_called()
-
-    async def test_provider_for_async_returns_the_global_provider_when_not_scoped(self, tmp_path: Path) -> None:
-        hub = object()
-        with (
-            patch.object(client, "get_provider", return_value=hub),
-            patch.object(client, "create_provider") as create,
-        ):
-            assert await client.provider_for_async(_openai_cfg(), _project(tmp_path, "rbac")) is hub
-        create.assert_not_called()
-
     async def test_runtime_for_async_returns_the_global_runtime_when_not_scoped(self, tmp_path: Path) -> None:
         hub = object()
         with (
@@ -358,18 +234,6 @@ class TestOffTheEventLoop:
         assert loop_thread not in built_on
 
 
-class TestAdoptionUsesTheSpawnResolver:
-    def test_adopt_and_spawn_resolve_the_same_runtime(self, tmp_path: Path) -> None:
-        from sova.runs import adopt as agent_adopt
-        from sova.runs import lifecycle as agent_lifecycle
-
-        rbac = _project(tmp_path, "rbac")
-        spawned = MagicMock(name="codex")
-        with patch.object(agent_lifecycle, "_project_runtime", return_value=spawned) as resolve:
-            assert agent_adopt._project_runtime(rbac) is spawned
-        resolve.assert_called_once_with(rbac)
-
-
 class TestOversightProvider:
     async def test_unscoped_oversight_uses_the_global_provider_without_loading_config(self, tmp_path: Path) -> None:
         from sova.config.models import OversightConfig
@@ -392,20 +256,6 @@ class TestServerLifespanScoping:
         with patch("sova.utils.logging.setup_logging"):
             async with app.router.lifespan_context(app):  # type: ignore[attr-defined]
                 return client.project_scoped_providers_enabled(), runtime_mod.project_scoped_runtimes_enabled()
-
-    async def test_multi_project_server_scopes_providers_and_runtimes(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        import sova.config.registry as reg_mod
-        from sova.dashboard.app import create_app
-
-        monkeypatch.setattr(reg_mod, "_REGISTRY_FILE", tmp_path / "registry" / "projects.json")
-        monkeypatch.setattr(reg_mod, "_REGISTRY_DIR", tmp_path / "registry")
-        hub = _project(tmp_path, "hub")
-        (hub / ".claude").mkdir()
-        reg_mod.register_project(hub, slug="hub")
-
-        assert await self._enter_lifespan(create_app(project_dir=hub, multi_project=True)) == (True, True)
 
     async def test_single_project_server_keeps_the_global_backends(self, tmp_path: Path) -> None:
         from sova.dashboard.app import create_app

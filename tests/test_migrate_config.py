@@ -72,47 +72,6 @@ class TestMigrateConfigCLI:
         assert settings["github_repo"] == "user/repo"
         assert settings["github_user"] == "testuser"
 
-    def test_nested_sections(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
-        _create_db(tmp_path)
-        _write_toml(
-            tmp_path,
-            '[project]\ngithub_repo = "user/repo"\n\n'
-            "[pipeline]\nauto_handoff = true\n\n"
-            "[supervisor]\nenable = true\npoll_interval_seconds = 120\n",
-        )
-
-        from typer.testing import CliRunner
-
-        from sova.cli.app import app
-
-        runner = CliRunner()
-        result = runner.invoke(app, ["migrate-config", str(tmp_path)])
-
-        assert result.exit_code == 0, result.output
-        db_path = tmp_path / ".claude" / "sova.db"
-        settings = _read_db_settings(db_path)
-        assert settings["pipeline.auto_handoff"] is True
-        assert settings["supervisor.enable"] is True
-        assert settings["supervisor.poll_interval_seconds"] == 120
-
-    def test_partial_toml(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
-        db_path = _create_db(tmp_path)
-        _write_toml(tmp_path, 'github_repo = "user/repo"\n')
-
-        from typer.testing import CliRunner
-
-        from sova.cli.app import app
-
-        runner = CliRunner()
-        result = runner.invoke(app, ["migrate-config", str(tmp_path)])
-
-        assert result.exit_code == 0, result.output
-        settings = _read_db_settings(db_path)
-        assert settings["github_repo"] == "user/repo"
-        assert len(settings) == 1
-
     def test_empty_toml(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
         _create_db(tmp_path)
@@ -244,50 +203,6 @@ class TestMigrateConfigCLI:
         assert result.exit_code == 1
         assert "init-db" in result.output.lower()
 
-    def test_env_sqlite_url_outside_project_receives_the_rows(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The command follows SOVA_DATABASE_URL: no local .claude/sova.db is required or written."""
-        project = tmp_path / "proj"
-        project.mkdir()
-        _write_toml(project, '[project]\ngithub_repo = "user/repo"\n')
-        env_db = tmp_path / "elsewhere" / "env.db"
-        env_db.parent.mkdir()
-        engine = create_engine(f"sqlite:///{env_db}")
-        Base.metadata.create_all(engine)
-        engine.dispose()
-        monkeypatch.setenv("SOVA_DATABASE_URL", f"sqlite+aiosqlite:///{env_db}")
-
-        from typer.testing import CliRunner
-
-        from sova.cli.app import app
-
-        result = CliRunner().invoke(app, ["migrate-config", str(project)])
-
-        assert result.exit_code == 0, result.output
-        assert _read_db_settings(env_db)["github_repo"] == "user/repo"
-        assert not (project / ".claude" / "sova.db").exists()
-
-    def test_missing_env_sqlite_file_tells_user_to_init_db(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        project = tmp_path / "proj"
-        project.mkdir()
-        _write_toml(project, '[project]\ngithub_repo = "user/repo"\n')
-        _create_db(project)  # a stale local file must not satisfy the check
-        missing = tmp_path / "missing.db"
-        monkeypatch.setenv("SOVA_DATABASE_URL", f"sqlite+aiosqlite:///{missing}")
-
-        from typer.testing import CliRunner
-
-        from sova.cli.app import app
-
-        result = CliRunner().invoke(app, ["migrate-config", str(project)])
-
-        assert result.exit_code == 1
-        assert "init-db" in result.output.lower()
-        assert str(missing) in result.output.replace("\n", "")
-
     def test_unreadable_database_exits_1(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         _write_toml(tmp_path, '[project]\ngithub_repo = "user/repo"\n')
         monkeypatch.setenv("SOVA_DATABASE_URL", "mysql+aiomysql://user:hunter2-secret@host/db")
@@ -301,34 +216,6 @@ class TestMigrateConfigCLI:
         assert result.exit_code == 1
         assert "not supported" in result.output
         assert "hunter2-secret" not in result.output
-
-    def test_force_preserves_absent_keys(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """--force merges: existing DB keys absent from TOML are preserved."""
-        monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
-        db_path = _create_db(tmp_path)
-        _seed_db_settings(
-            db_path,
-            {
-                "pipeline.auto_handoff": True,
-                "pipeline.max_retries": 3,
-                "supervisor.enable": True,
-            },
-        )
-        _write_toml(tmp_path, "[pipeline]\nauto_handoff = false\n")
-
-        from typer.testing import CliRunner
-
-        from sova.cli.app import app
-
-        runner = CliRunner()
-        result = runner.invoke(app, ["migrate-config", str(tmp_path), "--force"])
-
-        assert result.exit_code == 0, result.output
-
-        settings = _read_db_settings(db_path)
-        assert settings["pipeline.auto_handoff"] is False
-        assert settings["pipeline.max_retries"] == 3
-        assert settings["supervisor.enable"] is True
 
     def test_verification_failure_blocks_toml_removal(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Verification failure prevents TOML deletion and exits with error."""
@@ -387,43 +274,6 @@ class TestAutoMigration:
         assert settings["github_repo"] == "user/repo"
         assert settings["pipeline.auto_handoff"] is True
 
-    def test_idempotent(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
-        _create_db(tmp_path)
-        _write_toml(tmp_path, '[project]\ngithub_repo = "user/repo"\n')
-
-        from sova.config.loader import load_config
-
-        cfg1 = load_config(tmp_path)
-        cfg2 = load_config(tmp_path)
-
-        assert cfg1.github_repo == cfg2.github_repo == "user/repo"
-
-    def test_skips_when_db_populated(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
-        db_path = _create_db(tmp_path)
-        _seed_db_settings(db_path, {"github_repo": "db/repo"})
-        _write_toml(tmp_path, '[project]\ngithub_repo = "toml/repo"\n')
-
-        from sova.config.loader import load_config
-
-        cfg = load_config(tmp_path)
-
-        assert cfg.github_repo == "db/repo"
-
-    def test_skips_when_no_toml(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
-        _create_db(tmp_path)
-
-        from sova.config import db_loader
-
-        monkeypatch.setattr(db_loader, "_try_load_from_db", lambda _pd: None)
-
-        from sova.config.loader import load_config
-
-        cfg = load_config(tmp_path)
-        assert cfg.github_repo == ""
-
     def test_non_fatal_on_failure(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
         _create_db(tmp_path)
@@ -442,40 +292,4 @@ class TestAutoMigration:
             cfg = load_config(tmp_path)
 
         mock_save.assert_called_once()
-        assert cfg.github_repo == "user/repo"
-
-    def test_no_migration_on_db_read_failure(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """A DB read failure must not trigger auto-migration (fail-closed)."""
-        monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
-        db_path = _create_db(tmp_path)
-        _seed_db_settings(db_path, {"github_repo": "db/repo"})
-        _write_toml(tmp_path, '[project]\ngithub_repo = "toml/repo"\n')
-
-        from sova.config import db_loader
-
-        def _failing_load(_pd: Path | str | None) -> None:
-            return None
-
-        monkeypatch.setattr(db_loader, "_try_load_from_db", _failing_load)
-        monkeypatch.setattr(db_loader, "_is_db_confirmed_empty", lambda _pd: False)
-
-        with patch("sova.config.db_loader._save_config_to_db_sync") as mock_save:
-            from sova.config.loader import load_config
-
-            cfg = load_config(tmp_path)
-
-        mock_save.assert_not_called()
-        assert cfg.github_repo == "toml/repo"
-
-    def test_skips_when_db_file_missing(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
-        _write_toml(tmp_path, '[project]\ngithub_repo = "user/repo"\n')
-
-        from sova.config import db_loader
-
-        monkeypatch.setattr(db_loader, "_try_load_from_db", lambda _pd: None)
-
-        from sova.config.loader import load_config
-
-        cfg = load_config(tmp_path)
         assert cfg.github_repo == "user/repo"

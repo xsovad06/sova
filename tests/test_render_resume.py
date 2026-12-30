@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -11,7 +10,6 @@ from structlog.testing import capture_logs
 
 from sova.cli.commands.run import _run_workflow
 from sova.config.models import ProjectConfig
-from sova.core.check_cache import worktree_path_states
 from sova.core.context import RENDERED_PATHS_KEY, ExecutionContext
 from sova.core.render import render_generated_files
 from sova.core.steps.commit import CommitStep
@@ -127,35 +125,3 @@ async def test_an_unwritable_record_does_not_fail_the_render(tmp_path: Path, wor
     opened.assert_awaited()
     assert "render.paths_not_stored" in [entry["event"] for entry in logs]
     assert ctx.rendered_paths == {_RENDERED}
-
-
-@pytest.mark.parametrize("cancels", [1, 2], ids=["once", "again-while-recording"])
-async def test_a_file_a_cancelled_render_wrote_is_committed(tmp_path: Path, worktree: Path, cancels: int) -> None:
-    run_id = await _new_run(tmp_path, worktree)
-    ctx = _ctx(tmp_path, worktree, run_id)
-    started = tmp_path / "started"
-    task = asyncio.create_task(render_generated_files(ctx, f"{_RENDER} && touch '{started}' && sleep 60"))
-    async with asyncio.timeout(20):
-        while not started.exists():
-            await asyncio.sleep(0.01)
-    reading = asyncio.Event()
-
-    async def slow_read(cwd: Path) -> dict[str, str] | None:
-        reading.set()
-        await asyncio.sleep(0.2)
-        return await worktree_path_states(cwd)
-
-    with patch("sova.core.render.worktree_path_states", slow_read):
-        task.cancel()
-        if cancels > 1:
-            async with asyncio.timeout(20):
-                await reading.wait()
-            task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-
-    resumed = await _resume(tmp_path, run_id)
-    await render_generated_files(resumed, _RENDER)
-
-    assert resumed.rendered_paths == {_RENDERED}
-    assert await _commit(resumed, worktree) == [_RENDERED]

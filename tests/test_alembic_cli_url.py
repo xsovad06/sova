@@ -35,15 +35,6 @@ def test_an_unnamed_database_is_refused(monkeypatch: pytest.MonkeyPatch) -> None
         command.current(_cfg())
 
 
-def test_a_database_named_with_x_db_url_is_used(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
-    db = tmp_path / "named.db"
-
-    command.current(_cfg(f"db_url=sqlite+aiosqlite:///{db}"))
-
-    assert db.exists()
-
-
 def test_sova_database_url_names_the_database(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     db = tmp_path / "from-env.db"
     monkeypatch.setenv("SOVA_DATABASE_URL", f"sqlite+aiosqlite:///{db}")

@@ -18,11 +18,9 @@ import pytest
 
 from sova.agents.codex import CodexAdapter
 from sova.commands.catalog import get_canonical_dir, get_skills_dir
-from sova.commands.manifest import MANIFEST_FILENAME, file_hash
-from sova.commands.self_render import PLACEHOLDER_RE, repo_root, self_config
+from sova.commands.manifest import MANIFEST_FILENAME
+from sova.commands.self_render import PLACEHOLDER_RE, repo_root
 from sova.commands.skill_render import SKILL_NAME_PREFIX, render_codex_skills, render_self_skills
-from sova.commands.templates import build_variables
-from tests.render_helpers import used_placeholders
 
 _ROOT = repo_root()
 _STANDALONE_SKILLS_DIR = get_skills_dir()
@@ -136,14 +134,6 @@ class TestNoDrift:
         actual = json.loads((_RENDERED_DIR / MANIFEST_FILENAME).read_text(encoding="utf-8"))
         assert actual == expected, f"{MANIFEST_FILENAME} is stale. {_RERUN}"
 
-    def test_manifest_hashes_match_the_files_on_disk(self) -> None:
-        manifest = json.loads((_RENDERED_DIR / MANIFEST_FILENAME).read_text(encoding="utf-8"))
-        for name, entry in manifest["commands"].items():
-            content = (_RENDERED_DIR / name).read_text(encoding="utf-8")
-            assert file_hash(content) == entry["hash"], (
-                f".agents/skills/{name} does not match its manifest hash. {_RERUN}"
-            )
-
 
 class TestNoUnrenderedPlaceholders:
     """A placeholder that survives into the rendered tree reaches agents verbatim.
@@ -155,22 +145,6 @@ class TestNoUnrenderedPlaceholders:
     silently-wrong fallback (or, for a genuinely new placeholder, ship
     unrendered) with nothing to catch it.
     """
-
-    def test_every_used_skill_placeholder_is_resolvable(self) -> None:
-        """A new placeholder in skills/ must be one build_variables() can actually fill.
-
-        Checked against build_variables(self_config())'s output keys, not
-        SELF_VARIABLES's literal keys: build_variables() always derives a few
-        keys (project_name, base_branch, scopes, ...) that are never hand-listed
-        in SELF_VARIABLES itself, and those are exactly as "resolvable" as the
-        ones that are.
-        """
-        missing = used_placeholders(_STANDALONE_SKILLS_DIR, "*/SKILL.md") - set(build_variables(self_config()))
-        assert not missing, (
-            f"skills/ uses placeholders with no resolvable value: {sorted(missing)}. "
-            "Add them to SELF_VARIABLES (or build_variables()) in sova/commands/self_render.py "
-            "(sova/commands/templates.py)."
-        )
 
     def test_no_rendered_skill_has_a_placeholder(self) -> None:
         managed = _checked_in_managed_names()

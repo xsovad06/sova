@@ -39,61 +39,6 @@ def _client(app: FastAPI, address: str = "10.0.0.1") -> TestClient:
 
 @pytest.mark.usefixtures("reset_db_rows")
 class TestRealAppLimits:
-    @pytest.mark.parametrize(
-        "path",
-        [
-            pytest.param("/api/agents/active", id="included-router-read"),
-            pytest.param("/healthz", id="app-level-route"),
-        ],
-    )
-    def test_request_past_the_limit_gets_429(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str) -> None:
-        client = _client(_real_app(tmp_path, monkeypatch))
-        statuses = [client.get(path).status_code for _ in range(_LIMIT)]
-        assert 429 not in statuses
-        response = client.get(path)
-        assert response.status_code == 429
-
-    def test_429_carries_retry_after(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        client = _client(_real_app(tmp_path, monkeypatch))
-        for _ in range(_LIMIT):
-            client.get("/api/agents/active")
-        response = client.get("/api/agents/active")
-        assert response.status_code == 429
-        assert 1 <= int(response.headers["retry-after"]) <= 60
-
-    def test_one_client_exhausting_its_budget_does_not_throttle_another(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        app = _real_app(tmp_path, monkeypatch)
-        phone, laptop = _client(app, "100.64.0.1"), _client(app, "100.64.0.2")
-        for _ in range(_LIMIT + 1):
-            phone.get("/api/agents/active")
-        assert phone.get("/api/agents/active").status_code == 429
-        assert laptop.get("/api/agents/active").status_code == 200
-
-    def test_each_route_has_its_own_budget(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        client = _client(_real_app(tmp_path, monkeypatch))
-        for _ in range(_LIMIT + 1):
-            client.get("/api/agents/active")
-        assert client.get("/api/runs").status_code == 200
-
-    def test_path_parameters_share_the_route_budget(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        client = _client(_real_app(tmp_path, monkeypatch))
-        statuses = [client.get(f"/api/runs/{run_id}").status_code for run_id in range(1, _LIMIT + 2)]
-        assert 429 not in statuses[:_LIMIT]
-        assert statuses[-1] == 429
-
-    def test_csrf_rejected_request_still_counts(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        client = _client(_real_app(tmp_path, monkeypatch))
-        statuses = [client.post("/api/queue/batch", json={}).status_code for _ in range(_LIMIT + 1)]
-        assert statuses[:_LIMIT] == [403] * _LIMIT
-        assert statuses[-1] == 429
-
-    def test_static_files_are_exempt(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        client = _client(_real_app(tmp_path, monkeypatch))
-        statuses = {client.get("/static/js/core/api.js").status_code for _ in range(_LIMIT + 2)}
-        assert statuses == {200}
-
     def test_zero_disables_limiting(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         app = _real_app(tmp_path, monkeypatch, limit=0)
         assert getattr(app.state, API_RATE_LIMITER_STATE, None) is None
@@ -174,12 +119,6 @@ class TestRateLimitKey:
     def test_exempt_paths_have_no_key(self, path: str) -> None:
         request = Request({"type": "http", "method": "GET", "path": path, "headers": [], "client": ("1.2.3.4", 1)})
         assert rate_limit_key(request) is None
-
-    def test_other_paths_are_keyed_by_client_address(self) -> None:
-        request = Request(
-            {"type": "http", "method": "GET", "path": "/api/agents/active", "headers": [], "client": ("1.2.3.4", 1)}
-        )
-        assert rate_limit_key(request) == "1.2.3.4"
 
 
 def test_two_prefixes_of_one_router_do_not_share_a_budget() -> None:

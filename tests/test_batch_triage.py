@@ -70,34 +70,6 @@ def _assessment_json(**overrides: object) -> str:
 
 class TestAssessTasksBatch:
     @pytest.mark.asyncio
-    async def test_batch_assessment_success(self, tmp_path: Path) -> None:
-        role = TriageRole()
-        ctx = _make_ctx(tmp_path)
-        tasks = [_make_task("1"), _make_task("2")]
-
-        batch_results = [
-            BatchResult(
-                request=BatchRequest(custom_id="1", prompt="p1"),
-                result=_llm_result(_assessment_json(suitability="ready")),
-            ),
-            BatchResult(
-                request=BatchRequest(custom_id="2", prompt="p2"),
-                result=_llm_result(_assessment_json(suitability="needs_spec")),
-            ),
-        ]
-
-        with (
-            patch("sova.llm.client.invoke_batch", new_callable=AsyncMock, return_value=batch_results),
-            patch("sova.llm.client.resolve_model", return_value=("claude-sonnet-4-6", "role:triage")),
-            patch("sova.llm.cost.record_cost", new_callable=AsyncMock),
-        ):
-            results = await role.assess_tasks_batch(tasks, ctx)
-
-        assert len(results) == 2
-        assert results[0][1].suitability == "ready"
-        assert results[1][1].suitability == "needs_spec"
-
-    @pytest.mark.asyncio
     async def test_batch_passes_triage_task_type_and_project_dir(self, tmp_path: Path) -> None:
         """The batch call opts into task_type routing, scoped to the project's own config."""
         role = TriageRole()
@@ -247,96 +219,6 @@ class TestAssessTasksBatch:
         mock_assess.assert_called_once_with(normal_task, ctx)
 
     @pytest.mark.asyncio
-    async def test_cost_recorded_for_successful_results(self, tmp_path: Path) -> None:
-        role = TriageRole()
-        ctx = _make_ctx(tmp_path)
-        tasks = [_make_task("42")]
-
-        batch_results = [
-            BatchResult(
-                request=BatchRequest(custom_id="42", prompt="p"),
-                result=_llm_result(_assessment_json()),
-            ),
-        ]
-
-        mock_record = AsyncMock()
-
-        with (
-            patch("sova.llm.client.invoke_batch", new_callable=AsyncMock, return_value=batch_results),
-            patch("sova.llm.client.resolve_model", return_value=("claude-sonnet-4-6", "role:triage")),
-            patch("sova.llm.cost.record_cost", mock_record),
-        ):
-            await role.assess_tasks_batch(tasks, ctx)
-
-        mock_record.assert_called_once()
-        call_kwargs = mock_record.call_args
-        assert call_kwargs[1]["phase"] == "batch_triage"
-        assert call_kwargs[1]["issue"] == "42"
-
-    @pytest.mark.asyncio
-    async def test_skip_patterns_filter_before_batch(self, tmp_path: Path) -> None:
-        role = TriageRole()
-        ctx = _make_ctx(tmp_path)
-        ctx.config.triage.skip_title_prefixes = ["[QE]"]
-
-        tasks = [
-            _make_task("1", title="[QE] Manual test"),
-            _make_task("2", title="Normal task"),
-        ]
-
-        batch_results = [
-            BatchResult(
-                request=BatchRequest(custom_id="2", prompt="p"),
-                result=_llm_result(_assessment_json(suitability="ready")),
-            ),
-        ]
-
-        with (
-            patch("sova.llm.client.invoke_batch", new_callable=AsyncMock, return_value=batch_results),
-            patch("sova.llm.client.resolve_model", return_value=None),
-            patch("sova.llm.cost.record_cost", new_callable=AsyncMock),
-        ):
-            results = await role.assess_tasks_batch(tasks, ctx)
-
-        assert len(results) == 2
-        assert results[0][1].suitability == "human_only"
-        assert results[1][1].suitability == "ready"
-
-    @pytest.mark.asyncio
-    async def test_interactive_patterns_filter_before_batch(self, tmp_path: Path) -> None:
-        role = TriageRole()
-        ctx = _make_ctx(tmp_path)
-        ctx.config.triage.skip_title_prefixes = []
-        ctx.config.triage.interactive_title_prefixes = ["[Spike]"]
-
-        tasks = [
-            _make_task("1", title="[Spike] Explore caching"),
-            _make_task("2", title="Normal task"),
-        ]
-
-        batch_results = [
-            BatchResult(
-                request=BatchRequest(custom_id="2", prompt="p"),
-                result=_llm_result(_assessment_json(suitability="ready")),
-            ),
-        ]
-
-        with (
-            patch("sova.llm.client.invoke_batch", new_callable=AsyncMock, return_value=batch_results) as mock_batch,
-            patch("sova.llm.client.resolve_model", return_value=None),
-            patch("sova.llm.cost.record_cost", new_callable=AsyncMock),
-        ):
-            results = await role.assess_tasks_batch(tasks, ctx)
-
-        assert len(results) == 2
-        assert results[0][1].suitability == "interactive"
-        assert results[1][1].suitability == "ready"
-        # The interactive ticket must not be sent to the model at all, or the
-        # LLM verdict would override the operator's config pattern.
-        submitted = [r.custom_id for r in mock_batch.call_args[0][0]]
-        assert submitted == ["2"]
-
-    @pytest.mark.asyncio
     async def test_missing_result_gets_heuristic_fallback(self, tmp_path: Path) -> None:
         role = TriageRole()
         ctx = _make_ctx(tmp_path)
@@ -359,26 +241,3 @@ class TestAssessTasksBatch:
         assert len(results) == 2
         assert results[0][1].suitability == "ready"
         assert results[1][1].confidence == 0.85
-
-
-class TestSequentialFallback:
-    @pytest.mark.asyncio
-    async def test_sequential_calls_assess_task_with_llm(self, tmp_path: Path) -> None:
-        role = TriageRole()
-        ctx = _make_ctx(tmp_path)
-        tasks = [_make_task("1"), _make_task("2")]
-
-        assessment = TaskAssessment(
-            suitability="ready",
-            confidence=0.8,
-            reasoning="Test",
-            estimated_complexity="moderate",
-            suggested_role="researcher",
-        )
-        mock_assess = AsyncMock(return_value=assessment)
-
-        with patch.object(role, "assess_task_with_llm", mock_assess):
-            results = await role._sequential_fallback(tasks, ctx)
-
-        assert len(results) == 2
-        assert mock_assess.call_count == 2

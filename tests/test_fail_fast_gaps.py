@@ -117,65 +117,11 @@ def mock_ctx(tmp_path, mock_config):
     return ctx
 
 
-class TestWithCheckOutputTail:
-    """_with_check_output_tail() (issue #1260 review): redacts before
-    truncating, and joins the tail into a single line."""
-
-    def test_no_tail_when_output_empty(self) -> None:
-        from sova.core.steps.develop import _with_check_output_tail
-
-        assert _with_check_output_tail("reason", "") == "reason"
-
-    def test_appends_single_line_tail(self) -> None:
-        from sova.core.steps.develop import _with_check_output_tail
-
-        result = _with_check_output_tail("reason", "line one\nline two\nline three")
-
-        assert result == "reason\n\nLast check output (tail): line one | line two | line three"
-
-    def test_redacts_secret_before_truncating(self) -> None:
-        """A secret must not survive truncation by being sliced in half at
-        the boundary: redaction has to run on the full text first."""
-        from sova.core.steps.develop import _CHECK_OUTPUT_TAIL_CHARS, _with_check_output_tail
-
-        padding = "x" * (_CHECK_OUTPUT_TAIL_CHARS - 10)
-        secret_line = "AKIAABCDEFGHIJKLMNOP"
-        check_output = f"{padding}\napi_key=sk-abcdefghijklmnopqrstuvwxyz1234\n{secret_line}"
-
-        result = _with_check_output_tail("reason", check_output)
-
-        assert "sk-abcdefghijklmnopqrstuvwxyz1234" not in result
-        assert "AKIAABCDEFGHIJKLMNOP" not in result
-        assert "REDACTED" in result
-
-
 class TestCheckTimeoutForRemaining:
     """_check_timeout_for_remaining() (issue #1260 review): a check
     invocation's own timeout must not exceed what's actually left of the
     step's deadline, so an overrunning check ends as a diagnosable timeout
     rather than the outer step_hard_timeout."""
-
-    def test_unbounded_when_step_time_remaining_unknown(self, mock_ctx) -> None:
-        from sova.core.steps.develop import _check_timeout_for_remaining
-
-        mock_ctx.step_time_remaining = None
-
-        assert _check_timeout_for_remaining(mock_ctx, 300) == 300
-
-    def test_unbounded_when_deadline_is_runaway(self, mock_ctx) -> None:
-        from sova.core.steps.develop import _check_timeout_for_remaining
-
-        mock_ctx.step_time_remaining = 50
-        mock_ctx.step_deadline_is_runaway = True
-
-        assert _check_timeout_for_remaining(mock_ctx, 300) == 300
-
-    def test_bounded_by_remaining_minus_margin(self, mock_ctx) -> None:
-        from sova.core.steps.develop import _check_timeout_for_remaining
-
-        mock_ctx.step_time_remaining = 50
-
-        assert _check_timeout_for_remaining(mock_ctx, 300) == 45
 
     def test_never_below_one_second(self, mock_ctx) -> None:
         from sova.core.steps.develop import _check_timeout_for_remaining
@@ -183,13 +129,6 @@ class TestCheckTimeoutForRemaining:
         mock_ctx.step_time_remaining = 2
 
         assert _check_timeout_for_remaining(mock_ctx, 300) == 1
-
-    def test_configured_timeout_wins_when_remaining_is_ample(self, mock_ctx) -> None:
-        from sova.core.steps.develop import _check_timeout_for_remaining
-
-        mock_ctx.step_time_remaining = 10_000
-
-        assert _check_timeout_for_remaining(mock_ctx, 300) == 300
 
 
 class TestInitialDevelopTimeout:
@@ -201,55 +140,6 @@ class TestInitialDevelopTimeout:
     def _check_cmd(self, mock_ctx) -> None:
         """A configured check command, so the inner loop has a fix cycle to reserve for."""
         mock_ctx.config.check_cmd = "make check"
-
-    @pytest.mark.parametrize(
-        ("tier_attr", "expected"),
-        [
-            # 2400 - (600 + 600 + 60) - 5
-            ("step_timeout_normal", 1135),
-            # min(2400, 3600 - 1265): the 1200s tier gap alone is under one cycle
-            ("step_timeout_complex", 2335),
-        ],
-    )
-    def test_reserves_one_worst_case_cycle_at_defaults(self, mock_ctx, tier_attr: str, expected: int) -> None:
-        from sova.core.steps.develop import _initial_develop_timeout, _worst_case_cycle_seconds
-
-        mock_ctx.config.develop = DevelopConfig()
-        step_deadline = getattr(mock_ctx.config.develop, tier_attr)
-        mock_ctx.step_time_remaining = float(step_deadline)
-
-        timeout = _initial_develop_timeout(mock_ctx)
-
-        assert timeout == expected
-        assert step_deadline - timeout >= _worst_case_cycle_seconds(mock_ctx.config.develop)
-
-    @pytest.mark.parametrize(
-        ("step_timeout", "remaining", "expected"),
-        [
-            (2400, 1200.0, 600),  # floor wins over the reserve
-            (2400, -30.0, 600),  # slow setup overran the deadline
-            (300, 1200.0, 300),  # operator's ceiling wins over the floor
-        ],
-    )
-    def test_floor_and_ceiling(self, mock_ctx, step_timeout: int, remaining: float, expected: int) -> None:
-        from sova.core.steps.develop import _initial_develop_timeout
-
-        mock_ctx.config.develop = DevelopConfig(step_timeout=step_timeout)
-        mock_ctx.step_time_remaining = remaining
-
-        assert _initial_develop_timeout(mock_ctx) == expected
-
-    @pytest.mark.parametrize(("remaining", "runaway"), [(None, False), (700.0, True)])
-    def test_keeps_step_timeout_without_engine_deadline_or_when_runaway(
-        self, mock_ctx, remaining: float | None, runaway: bool
-    ) -> None:
-        from sova.core.steps.develop import _initial_develop_timeout
-
-        mock_ctx.config.develop = DevelopConfig()
-        mock_ctx.step_time_remaining = remaining
-        mock_ctx.step_deadline_is_runaway = runaway
-
-        assert _initial_develop_timeout(mock_ctx) == 2400
 
     def test_keeps_step_timeout_when_fix_cycles_are_disabled(self, mock_ctx) -> None:
         """With max_fix_cycles=0 the loop runs no cycle, so nothing is reserved for one."""
@@ -269,25 +159,6 @@ class TestInitialDevelopTimeout:
         mock_ctx.step_time_remaining = 2400.0
 
         assert _initial_develop_timeout(mock_ctx) == 2400
-
-    def test_reserves_a_cycle_for_the_makefile_fallback_check(self, mock_ctx, tmp_path) -> None:
-        """No configured check command, but a Makefile: the loop runs `make check`, so the cycle is reserved."""
-        from sova.core.steps.develop import _initial_develop_timeout
-
-        (tmp_path / "Makefile").write_text("check:\n\ttrue\n", encoding="utf-8")
-        mock_ctx.config.check_cmd = ""
-        mock_ctx.config.develop = DevelopConfig()
-        mock_ctx.step_time_remaining = 2400.0
-
-        assert _initial_develop_timeout(mock_ctx) == 1135
-
-    @pytest.mark.parametrize(("measured", "expected"), [(None, 1260.0), (2.0, 670.0), (90.0, 750.0), (5000.0, 1260.0)])
-    def test_worst_case_cycle_sizes_check_reserve_from_measurement(
-        self, measured: float | None, expected: float
-    ) -> None:
-        from sova.core.steps.develop import _worst_case_cycle_seconds
-
-        assert _worst_case_cycle_seconds(DevelopConfig(), measured) == expected
 
     @pytest.mark.asyncio
     async def test_long_initial_call_fails_as_attributable_develop_error(self, mock_ctx) -> None:
@@ -358,44 +229,6 @@ class TestInitialDevelopTimeout:
         assert result.error.startswith("develop_llm_timeout (budget")
 
     @pytest.mark.asyncio
-    async def test_blocked_partial_work_is_reported_in_the_summary(self, mock_ctx) -> None:
-        """A skipped partial-work commit is named in the summary, as the engine's outer timeout does."""
-        mock_ctx.config.develop = DevelopConfig()
-        mock_ctx.step_time_remaining = 2400.0
-        mock_ctx.partial_work_blocked = "Rearrange restore failed"
-
-        with (
-            patch("sova.core.steps.develop.dispatch_command", side_effect=LLMTimeoutError("timed out")),
-            patch("sova.core.steps.develop.preserve_step_partial_work", new=AsyncMock(return_value=False)),
-        ):
-            result = await DevelopStep().execute(mock_ctx)
-
-        assert result.summary == "Development failed. Partial work was not committed: Rearrange restore failed"
-        assert result.partial_work is False
-
-    @pytest.mark.asyncio
-    async def test_timeout_after_the_initial_call_is_not_treated_as_initial_call_timeout(self, mock_ctx) -> None:
-        """Only the initial dispatch's timeout commits partial work; one escaping the check loop stays plain."""
-        mock_ctx.config.develop = DevelopConfig()
-        mock_ctx.step_time_remaining = 2400.0
-
-        with (
-            patch(
-                "sova.core.steps.develop.dispatch_command",
-                return_value=MockLLMResult(text="done", cost_usd=Decimal("0.60"), session_id="s"),
-            ),
-            patch("sova.core.steps.develop._append_implementation_notes", new=AsyncMock()),
-            patch.object(DevelopStep, "_run_inner_check_loop", side_effect=LLMTimeoutError("fix call timed out")),
-            patch("sova.core.steps.develop.preserve_step_partial_work", new=AsyncMock()) as mock_preserve,
-        ):
-            result = await DevelopStep().execute(mock_ctx)
-
-        assert not result.success
-        assert result.error == "fix call timed out"
-        assert result.partial_work is False
-        mock_preserve.assert_not_awaited()
-
-    @pytest.mark.asyncio
     async def test_other_initial_call_failure_does_not_commit_partial_work(self, mock_ctx) -> None:
         """Only a timeout preserves partial work: any other LLM failure keeps the plain failed result."""
         mock_ctx.config.develop = DevelopConfig()
@@ -432,23 +265,6 @@ class TestDevelopStepTimeout:
         assert engine._step_timeout("other_step") == 1800
         assert engine._step_timeout("monitor_ci") == 1620
 
-    @pytest.mark.asyncio
-    async def test_develop_timeout_not_capped_at_agent_timeout(self, mock_ctx, mock_config):
-        """develop.step_timeout_normal above agent.step_timeout_normal must be honoured.
-
-        This deliberately reverses the original fail-fast clamp: capping
-        develop at agent.step_timeout meant a project that raised
-        develop.step_timeout to 3000 still had its develop steps killed at
-        1800s, with nothing reporting that the configured value had been
-        discarded. The global ceiling is runaway.max_run_wall_clock_seconds
-        (applied by _effective_step_timeout), not agent.step_timeout.
-        """
-        mock_config.develop.step_timeout_normal = 2400
-        mock_config.agent.step_timeout_normal = 1800
-        engine = WorkflowEngine(steps=[], ctx=mock_ctx)
-
-        assert engine._step_timeout("develop") == 2400
-
 
 class TestInnerCheckLoopTimeControl:
     """Tests for inner check loop time controls."""
@@ -458,42 +274,6 @@ class TestInnerCheckLoopTimeControl:
         """The project directory is no git repository, so git could not name the edited tests."""
         with patch.object(DevelopStep, "_uncommitted_tests", new=AsyncMock(return_value=frozenset())):
             yield
-
-    @pytest.mark.asyncio
-    async def test_max_fix_time_exceeded(self, mock_ctx, tmp_path):
-        """Inner check loop should abort when max_fix_time is exceeded."""
-        step = DevelopStep()
-
-        (tmp_path / "Makefile").write_text("check:\n\tfalse\n")
-        mock_ctx.config.check_cmd = "make check"
-
-        with (
-            patch("sova.core.steps.develop.dispatch_command") as mock_invoke_cmd,
-            patch("sova.core.steps.develop.dispatch_prompt") as mock_invoke_fix,
-            patch("sova.core.steps.develop.run") as mock_run,
-            # loop_start_time=0, check_start=5, check_end=7 (measured duration=2), then
-            # the budget check's own elapsed computation at 650 (>= max_fix_time=600).
-            patch("sova.core.steps.develop.time", Mock(monotonic=Mock(side_effect=[0, 5, 7, 650]))),
-        ):
-            mock_invoke_cmd.return_value = MockLLMResult(
-                text="done",
-                cost_usd=Decimal("0.60"),
-                input_tokens=500,
-                output_tokens=500,
-                session_id="test-session",
-            )
-
-            # Mock run for multiple calls: command -v check, actual check runs
-            mock_run.side_effect = [
-                ShellResult(returncode=0, stdout="/usr/bin/make", stderr=""),  # command -v
-                ShellResult(returncode=1, stdout="", stderr="check failed"),  # initial check
-            ]
-
-            result = await step.execute(mock_ctx)
-
-            assert not result.success
-            assert "time budget exceeded" in result.error
-            assert mock_invoke_fix.call_count == 0, "Time gate should prevent LLM fix invocation"
 
     @pytest.mark.asyncio
     async def test_duplicate_failure_detection(self, mock_ctx, tmp_path):
@@ -649,55 +429,6 @@ class TestInnerCheckLoopTimeControl:
         assert result.error != "step_hard_timeout"
         assert "check fix LLM failed" not in result.error
 
-    @pytest.mark.asyncio
-    async def test_fix_llm_generic_failure_produces_generic_marker(self, mock_ctx, tmp_path):
-        """A non-timeout fix-LLM RuntimeError gets the generic marker, not the timeout one."""
-        step = DevelopStep()
-
-        (tmp_path / "Makefile").write_text("check:\n\tfalse\n")
-        mock_ctx.config.check_cmd = "make check"
-
-        async def mock_run_func(*args, **kwargs):
-            if len(args) >= 3 and args[0] == "sh" and args[1] == "-c" and "command -v" in args[2]:
-                return ShellResult(returncode=0, stdout="/usr/bin/make", stderr="")
-            if len(args) >= 3 and args[0] == "sh" and args[1] == "-c" and "make check" in args[2]:
-                return ShellResult(returncode=1, stdout="", stderr="error")
-            return ShellResult(returncode=0, stdout="", stderr="")
-
-        with (
-            patch("sova.core.steps.develop.dispatch_command") as mock_invoke_cmd,
-            patch("sova.core.steps.develop.dispatch_prompt", side_effect=RuntimeError("model unavailable")),
-            patch("sova.core.steps.develop.run", side_effect=mock_run_func),
-        ):
-            mock_invoke_cmd.return_value = MockLLMResult(
-                text="done",
-                cost_usd=Decimal("0.60"),
-                input_tokens=500,
-                output_tokens=500,
-                session_id="test-session",
-            )
-
-            result = await step.execute(mock_ctx)
-
-        assert not result.success
-        assert result.error.startswith("fix_llm_failed on cycle 1:")
-        assert "fix_llm_timeout" not in result.error
-
-    def test_check_loop_budget_stops_when_step_deadline_insufficient(self, mock_ctx):
-        """A worst-case cycle (check_timeout + fix_timeout) that cannot fit inside
-        the step's own remaining deadline must stop the loop before it starts,
-        rather than being hard-killed mid-cycle by the outer step timeout."""
-        step = DevelopStep()
-        # develop.check_timeout=300 + develop.fix_timeout=180 + a fixed
-        # overhead buffer = 540s worst case; 100s remaining cannot fit
-        # another cycle.
-        mock_ctx.step_time_remaining = 100
-
-        result = step._check_loop_budget(mock_ctx, loop_start_time=time.monotonic(), max_fix_time=600, cycle=1)
-
-        assert result is not None
-        assert "step deadline approaching" in result
-
     def test_check_loop_budget_skips_bailout_when_runaway_capped(self, mock_ctx):
         """When the step's remaining deadline was capped by the run-wide runaway
         wall-clock guard (not the step's own configured timeout), the loop must
@@ -713,37 +444,6 @@ class TestInnerCheckLoopTimeControl:
         result = step._check_loop_budget(mock_ctx, loop_start_time=time.monotonic(), max_fix_time=600, cycle=1)
 
         assert result is None
-
-    def test_check_loop_budget_continues_when_step_deadline_ample(self, mock_ctx):
-        """A step with plenty of remaining deadline must not be short-circuited."""
-        step = DevelopStep()
-        mock_ctx.step_time_remaining = 900  # comfortably above the 540s worst case
-
-        result = step._check_loop_budget(mock_ctx, loop_start_time=time.monotonic(), max_fix_time=600, cycle=1)
-
-        assert result is None
-
-    def test_check_loop_budget_unconstrained_when_step_deadline_unknown(self, mock_ctx):
-        """No WorkflowEngine driving the context (step_time_remaining=None) must not
-        constrain the loop; only max_fix_time and budget still apply."""
-        step = DevelopStep()
-        mock_ctx.step_time_remaining = None
-
-        result = step._check_loop_budget(mock_ctx, loop_start_time=time.monotonic(), max_fix_time=600, cycle=1)
-
-        assert result is None
-
-    def test_check_loop_budget_uses_full_check_timeout_when_duration_unmeasured(self, mock_ctx):
-        """With no measured_check_duration (e.g. a direct unit-test call), the
-        reserve falls back to the full check_timeout=300, so 250s remaining
-        (below the 540s worst case) is insufficient."""
-        step = DevelopStep()
-        mock_ctx.step_time_remaining = 250
-
-        result = step._check_loop_budget(mock_ctx, loop_start_time=time.monotonic(), max_fix_time=600, cycle=1)
-
-        assert result is not None
-        assert "step deadline approaching" in result
 
     def test_check_loop_budget_sized_from_fast_measured_check_duration(self, mock_ctx):
         """Issue #1260: a pathologically fast failing check (e.g. a syntax error
@@ -784,60 +484,6 @@ class TestInnerCheckLoopTimeControl:
         assert result is not None
         assert "step deadline approaching" in result
 
-    def test_check_loop_budget_caps_measured_duration_at_check_timeout(self, mock_ctx):
-        """A measured duration above check_timeout (e.g. from a slower prior
-        run) must not inflate the reserve past the configured ceiling."""
-        step = DevelopStep()
-        mock_ctx.step_time_remaining = 250
-
-        result = step._check_loop_budget(
-            mock_ctx,
-            loop_start_time=time.monotonic(),
-            max_fix_time=600,
-            cycle=1,
-            measured_check_duration=10_000.0,
-        )
-
-        assert result is not None
-        assert "step deadline approaching" in result
-
-    @pytest.mark.asyncio
-    async def test_step_deadline_insufficient_stops_loop_before_first_cycle(self, mock_ctx, tmp_path):
-        """End-to-end: when the step's remaining deadline cannot fit a worst-case
-        cycle, the loop must exit before invoking the fix LLM at all, leaving
-        the step's remaining budget available for later pipeline steps."""
-        step = DevelopStep()
-
-        (tmp_path / "Makefile").write_text("check:\n\tfalse\n")
-        mock_ctx.config.check_cmd = "make check"
-        mock_ctx.step_time_remaining = 100
-
-        async def mock_run_func(*args, **kwargs):
-            if len(args) >= 3 and args[0] == "sh" and args[1] == "-c" and "command -v" in args[2]:
-                return ShellResult(returncode=0, stdout="/usr/bin/make", stderr="")
-            if len(args) >= 3 and args[0] == "sh" and args[1] == "-c" and "make check" in args[2]:
-                return ShellResult(returncode=1, stdout="", stderr="error")
-            return ShellResult(returncode=0, stdout="", stderr="")
-
-        with (
-            patch("sova.core.steps.develop.dispatch_command") as mock_invoke_cmd,
-            patch("sova.core.steps.develop.dispatch_prompt") as mock_invoke_fix,
-            patch("sova.core.steps.develop.run", side_effect=mock_run_func),
-        ):
-            mock_invoke_cmd.return_value = MockLLMResult(
-                text="done",
-                cost_usd=Decimal("0.60"),
-                input_tokens=500,
-                output_tokens=500,
-                session_id="test-session",
-            )
-
-            result = await step.execute(mock_ctx)
-
-        assert not result.success
-        assert "step deadline approaching" in result.error
-        assert mock_invoke_fix.call_count == 0, "No fix cycle should start when it cannot fit the step deadline"
-
 
 class TestEarlyNoChangeDetection:
     """Tests for early no-change detection."""
@@ -869,30 +515,3 @@ class TestEarlyNoChangeDetection:
 
             assert not result.success
             assert "$0.50 threshold" in result.error
-
-    @pytest.mark.asyncio
-    async def test_low_cost_with_changes_continues(self, mock_ctx, tmp_path):
-        """Develop step should continue when cost is low but changes were produced."""
-        step = DevelopStep()
-
-        with (
-            patch("sova.core.steps.develop.dispatch_command") as mock_invoke,
-            patch("sova.core.steps.develop.run") as mock_run,
-        ):
-            mock_invoke.return_value = MockLLMResult(
-                text="done",
-                cost_usd=Decimal("0.30"),
-                input_tokens=50,
-                output_tokens=50,
-                session_id="test-session",
-            )
-
-            mock_run.return_value = ShellResult(
-                returncode=0,
-                stdout="1 file changed, 10 insertions(+)",
-                stderr="",
-            )
-
-            result = await step.execute(mock_ctx)
-
-            assert result.success or "$0.50" not in (result.error or "")

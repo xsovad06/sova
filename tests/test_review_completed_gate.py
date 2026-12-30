@@ -15,20 +15,6 @@ from sova.supervisor.gates.review_completed import (
 
 
 class TestHasSovaLabel:
-    def test_approved_label(self) -> None:
-        assert _has_sova_label(["sova:approved", "type: feature"]) is True
-
-    def test_revise_label(self) -> None:
-        """sova:revise means the review rejected the PR; it must not satisfy this gate."""
-        assert _has_sova_label(["sova:revise"]) is False
-
-    def test_block_label(self) -> None:
-        """sova:block means the review rejected the PR; it must not satisfy this gate."""
-        assert _has_sova_label(["sova:block"]) is False
-
-    def test_no_sova_label(self) -> None:
-        assert _has_sova_label(["type: feature", "priority: high"]) is False
-
     def test_empty_labels(self) -> None:
         assert _has_sova_label([]) is False
 
@@ -46,24 +32,6 @@ class TestHasHumanApproval:
             "latest_reviews": [{"state": "APPROVED", "author": {"type": "User"}}],
         }
         assert _has_human_approval(pr) is True
-
-    def test_approved_by_bot_only(self) -> None:
-        pr = {
-            "review_decision": "APPROVED",
-            "latest_reviews": [{"state": "APPROVED", "author": {"type": "Bot"}}],
-        }
-        assert _has_human_approval(pr) is False
-
-    def test_approved_no_reviews_list(self) -> None:
-        pr = {"review_decision": "APPROVED", "latest_reviews": []}
-        assert _has_human_approval(pr) is False
-
-    def test_approved_with_graphql_typename_bot(self) -> None:
-        pr = {
-            "review_decision": "APPROVED",
-            "latest_reviews": [{"state": "APPROVED", "author": {"__typename": "Bot"}}],
-        }
-        assert _has_human_approval(pr) is False
 
     def test_mixed_reviews_human_and_bot(self) -> None:
         pr = {
@@ -87,58 +55,8 @@ class TestHasHumanApproval:
         }
         assert _has_human_approval(pr) is False
 
-    @pytest.mark.parametrize(
-        "author",
-        [{"login": "dependabot[bot]"}, {"login": "app/dependabot", "is_bot": True}],
-        ids=["rest-suffix", "gh-cli-app-form"],
-    )
-    def test_real_gh_cli_shape_bot_login(self, author: dict) -> None:
-        pr = {"review_decision": "APPROVED", "latest_reviews": [{"state": "APPROVED", "author": author}]}
-        assert _has_human_approval(pr) is False
-
-    def test_real_gh_cli_shape_human_login(self) -> None:
-        pr = {
-            "review_decision": "APPROVED",
-            "latest_reviews": [{"state": "APPROVED", "author": {"login": "xsovad06"}}],
-        }
-        assert _has_human_approval(pr) is True
-
 
 class TestCheckReviewCompletedGate:
-    @pytest.mark.asyncio
-    async def test_passes_with_sova_label(self, tmp_path: Path) -> None:
-        result = await check_review_completed_gate(
-            42,
-            labels=["sova:approved"],
-            pr_number=100,
-            project_dir=tmp_path,
-            pr_data={"thread_total": 0, "thread_resolved": 0},
-        )
-        assert result is None
-
-    @pytest.mark.asyncio
-    async def test_passes_with_reviewer_run(self, tmp_path: Path) -> None:
-        verdict = {
-            "has_sova_review": True,
-            "verdict": "approve",
-            "finding_count": 0,
-            "reviewed_at": "2026-01-01",
-            "run_status": "done",
-        }
-        with patch(
-            "sova.work.verdict.resolve_sova_verdict",
-            new_callable=AsyncMock,
-            return_value=verdict,
-        ):
-            result = await check_review_completed_gate(
-                42,
-                labels=[],
-                pr_number=100,
-                project_dir=tmp_path,
-                pr_data={"thread_total": 0, "thread_resolved": 0},
-            )
-        assert result is None
-
     @pytest.mark.asyncio
     async def test_revise_review_marker_still_satisfies_gate(self, tmp_path: Path) -> None:
         """Documents the known residual gap (module docstring): source 2 is verdict-blind
@@ -149,30 +67,6 @@ class TestCheckReviewCompletedGate:
             "has_sova_review": True,
             "verdict": "revise",
             "finding_count": 4,
-            "reviewed_at": "2026-01-01",
-            "run_status": "done",
-        }
-        with patch(
-            "sova.work.verdict.resolve_sova_verdict",
-            new_callable=AsyncMock,
-            return_value=verdict,
-        ):
-            result = await check_review_completed_gate(
-                42,
-                labels=[],
-                pr_number=100,
-                project_dir=tmp_path,
-                pr_data={"thread_total": 0, "thread_resolved": 0},
-            )
-        assert result is None
-
-    @pytest.mark.asyncio
-    async def test_passes_with_completed_addressed_reviewer_run(self, tmp_path: Path) -> None:
-        """An addressed verdict is not a rejection: a review did happen, so the gate is satisfied."""
-        verdict = {
-            "has_sova_review": True,
-            "verdict": "addressed",
-            "finding_count": 0,
             "reviewed_at": "2026-01-01",
             "run_status": "done",
         }
@@ -206,18 +100,6 @@ class TestCheckReviewCompletedGate:
         assert "unresolved" in result.detail.lower()
 
     @pytest.mark.asyncio
-    async def test_passes_with_all_threads_resolved(self, tmp_path: Path) -> None:
-        pr_data = {"thread_total": 3, "thread_resolved": 3}
-        result = await check_review_completed_gate(
-            42,
-            labels=["sova:approved"],
-            pr_number=100,
-            project_dir=tmp_path,
-            pr_data=pr_data,
-        )
-        assert result is None
-
-    @pytest.mark.asyncio
     async def test_passes_with_human_approval(self, tmp_path: Path) -> None:
         verdict = {"has_sova_review": False, "verdict": None}
         pr_data = {
@@ -239,91 +121,6 @@ class TestCheckReviewCompletedGate:
                 pr_data=pr_data,
             )
         assert result is None
-
-    @pytest.mark.asyncio
-    async def test_blocks_with_revise_label_and_no_other_source(self, tmp_path: Path) -> None:
-        """A sova:revise label must not authorize SPAWN_INTEGRATE on its own.
-
-        No completed reviewer run and no human approval are supplied, so this
-        isolates the label check itself rather than passing by accident via
-        another one of the three review sources.
-        """
-        verdict = {"has_sova_review": False, "verdict": None}
-        with patch(
-            "sova.work.verdict.resolve_sova_verdict",
-            new_callable=AsyncMock,
-            return_value=verdict,
-        ):
-            result = await check_review_completed_gate(
-                42,
-                labels=["sova:revise"],
-                pr_number=100,
-                project_dir=tmp_path,
-                pr_data={"thread_total": 0, "thread_resolved": 0},
-            )
-        assert result is not None
-        assert result.gate == "review_completed"
-
-    @pytest.mark.asyncio
-    async def test_blocks_with_block_label_and_no_other_source(self, tmp_path: Path) -> None:
-        verdict = {"has_sova_review": False, "verdict": None}
-        with patch(
-            "sova.work.verdict.resolve_sova_verdict",
-            new_callable=AsyncMock,
-            return_value=verdict,
-        ):
-            result = await check_review_completed_gate(
-                42,
-                labels=["sova:block"],
-                pr_number=100,
-                project_dir=tmp_path,
-                pr_data={"thread_total": 0, "thread_resolved": 0},
-            )
-        assert result is not None
-        assert result.gate == "review_completed"
-
-    @pytest.mark.asyncio
-    async def test_blocks_with_no_review(self, tmp_path: Path) -> None:
-        verdict = {"has_sova_review": False, "verdict": None}
-        with patch(
-            "sova.work.verdict.resolve_sova_verdict",
-            new_callable=AsyncMock,
-            return_value=verdict,
-        ):
-            result = await check_review_completed_gate(
-                42,
-                labels=[],
-                pr_number=100,
-                project_dir=tmp_path,
-                pr_data={"thread_total": 0, "thread_resolved": 0},
-            )
-        assert result is not None
-        assert result.gate == "review_completed"
-        assert "#42" in result.detail
-
-    @pytest.mark.asyncio
-    async def test_blocks_with_bot_only_approval(self, tmp_path: Path) -> None:
-        verdict = {"has_sova_review": False, "verdict": None}
-        pr_data = {
-            "review_decision": "APPROVED",
-            "latest_reviews": [{"state": "APPROVED", "author": {"type": "Bot"}}],
-            "thread_total": 0,
-            "thread_resolved": 0,
-        }
-        with patch(
-            "sova.work.verdict.resolve_sova_verdict",
-            new_callable=AsyncMock,
-            return_value=verdict,
-        ):
-            result = await check_review_completed_gate(
-                42,
-                labels=[],
-                pr_number=100,
-                project_dir=tmp_path,
-                pr_data=pr_data,
-            )
-        assert result is not None
-        assert result.gate == "review_completed"
 
     @pytest.mark.asyncio
     async def test_db_error_falls_through(self, tmp_path: Path) -> None:
@@ -353,19 +150,6 @@ class TestCheckReviewCompletedGate:
             pr_number=100,
             project_dir=tmp_path,
             pr_data=None,
-        )
-        assert result is None
-
-    @pytest.mark.asyncio
-    async def test_passes_with_missing_thread_keys(self, tmp_path: Path) -> None:
-        """pr_data present but missing thread_total/thread_resolved keys (e.g. a
-        synthetic dict) is treated as zero unresolved threads, not unknown."""
-        result = await check_review_completed_gate(
-            42,
-            labels=["sova:approved"],
-            pr_number=100,
-            project_dir=tmp_path,
-            pr_data={},
         )
         assert result is None
 

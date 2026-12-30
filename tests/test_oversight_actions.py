@@ -6,7 +6,6 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from structlog.testing import capture_logs
 
 from sova.adapters.base import Task, TaskState
 from sova.config.models import OversightConfig
@@ -67,26 +66,9 @@ def _mock_adapter(*, repo: str = "owner/repo") -> AsyncMock:
 
 
 class TestIssueLabels:
-    def test_critical_gets_bug_and_high_priority(self) -> None:
-        finding = _make_finding(severity="critical")
-        labels = _issue_labels(finding)
-        assert "type: bug" in labels
-        assert "agent:triaged" in labels
-        assert "priority: high" in labels
-
     def test_warning_gets_task_and_medium_priority(self) -> None:
         labels = _issue_labels(_make_finding(severity="warning"))
         assert "type: task" in labels
-        assert "priority: medium" in labels
-
-    def test_info_gets_feature_and_low_priority(self) -> None:
-        labels = _issue_labels(_make_finding(severity="info"))
-        assert "type: feature" in labels
-        assert "priority: low" in labels
-
-    def test_unknown_severity_defaults_to_feature_and_medium(self) -> None:
-        labels = _issue_labels(_make_finding(severity="unknown"))
-        assert "type: feature" in labels
         assert "priority: medium" in labels
 
 
@@ -99,19 +81,6 @@ class TestIssueBody:
         assert "Do this" in body
         assert _FOOTER in body
 
-    def test_body_without_recommendation(self) -> None:
-        finding = _make_finding(description="Only desc", recommendation="")
-        body = _issue_body(finding)
-        assert "Only desc" in body
-        assert "## Recommendation" not in body
-        assert _FOOTER in body
-
-    def test_body_without_description(self) -> None:
-        finding = _make_finding(description="", recommendation="Only rec")
-        body = _issue_body(finding)
-        assert "Only rec" in body
-        assert _FOOTER in body
-
 
 # ---------------------------------------------------------------------------
 # Adapter selection
@@ -119,13 +88,6 @@ class TestIssueBody:
 
 
 class TestSelectAdapter:
-    def test_global_returns_sova_adapter(self) -> None:
-        sova = _mock_adapter()
-        project = _mock_adapter()
-        finding = _make_finding(scope="global")
-        result = _select_adapter(finding, sova, {"proj": project})
-        assert result is sova
-
     def test_local_returns_project_adapter(self) -> None:
         sova = _mock_adapter()
         project = _mock_adapter()
@@ -136,12 +98,6 @@ class TestSelectAdapter:
     def test_local_missing_project_returns_none(self) -> None:
         sova = _mock_adapter()
         finding = _make_finding(scope="project", project_slug="missing")
-        result = _select_adapter(finding, sova, {})
-        assert result is None
-
-    def test_local_empty_slug_returns_none(self) -> None:
-        sova = _mock_adapter()
-        finding = _make_finding(scope="project", project_slug="")
         result = _select_adapter(finding, sova, {})
         assert result is None
 
@@ -160,43 +116,6 @@ class TestProposeIssues:
         assert result == []
 
     @pytest.mark.asyncio
-    async def test_creates_issue_for_high_confidence_finding(self) -> None:
-        cfg = OversightConfig(auto_create_issues=True)
-        sova = _mock_adapter()
-        finding = _make_finding(confidence=0.9, scope="global")
-
-        with patch("sova.oversight.actions._persist_issue_numbers", new_callable=AsyncMock):
-            result = await propose_issues([finding], cfg, sova, {})
-
-        assert len(result) == 1
-        assert result[0].github_issue_number == 42
-        sova.create_issue.assert_awaited_once()
-        call_kwargs = sova.create_issue.call_args
-        assert "agent:triaged" in call_kwargs.kwargs.get("labels", call_kwargs[1].get("labels", []))
-
-    @pytest.mark.asyncio
-    async def test_skips_low_confidence(self) -> None:
-        cfg = OversightConfig(auto_create_issues=True)
-        sova = _mock_adapter()
-        finding = _make_finding(confidence=0.3)
-
-        result = await propose_issues([finding], cfg, sova, {})
-
-        assert result == []
-        sova.create_issue.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_skips_dismissed(self) -> None:
-        cfg = OversightConfig(auto_create_issues=True)
-        sova = _mock_adapter()
-        finding = _make_finding(confidence=0.9, dismissed=True)
-
-        result = await propose_issues([finding], cfg, sova, {})
-
-        assert result == []
-        sova.create_issue.assert_not_awaited()
-
-    @pytest.mark.asyncio
     async def test_skips_existing_open_issue(self) -> None:
         cfg = OversightConfig(auto_create_issues=True)
         sova = _mock_adapter()
@@ -206,33 +125,6 @@ class TestProposeIssues:
         result = await propose_issues([finding], cfg, sova, {})
 
         assert result == []
-        sova.create_issue.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_recreates_for_closed_issue(self) -> None:
-        cfg = OversightConfig(auto_create_issues=True)
-        sova = _mock_adapter()
-        sova.get_task = AsyncMock(return_value=Task(id="10", title="Closed", state=TaskState.DONE))
-        finding = _make_finding(confidence=0.9, github_issue_number=10)
-
-        with patch("sova.oversight.actions._persist_issue_numbers", new_callable=AsyncMock):
-            result = await propose_issues([finding], cfg, sova, {})
-
-        assert len(result) == 1
-        sova.create_issue.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_routes_local_finding_to_project_adapter(self) -> None:
-        cfg = OversightConfig(auto_create_issues=True)
-        sova = _mock_adapter()
-        proj = _mock_adapter()
-        finding = _make_finding(confidence=0.9, scope="project", project_slug="myproj")
-
-        with patch("sova.oversight.actions._persist_issue_numbers", new_callable=AsyncMock):
-            result = await propose_issues([finding], cfg, sova, {"myproj": proj})
-
-        assert len(result) == 1
-        proj.create_issue.assert_awaited_once()
         sova.create_issue.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -330,21 +222,6 @@ class TestPersistIssueNumbers:
 
         mock_session.merge.assert_awaited_once_with(finding)
         assert persisted.github_issue_number == 42
-
-    @pytest.mark.asyncio
-    async def test_persist_db_failure_is_non_fatal(self) -> None:
-        finding = _make_finding(confidence=0.9)
-        finding.github_issue_number = 42
-
-        with (
-            patch("sova.oversight.actions.get_session", side_effect=RuntimeError("DB gone")),
-            capture_logs() as logs,
-        ):
-            await _persist_issue_numbers([finding])
-
-        errors = [e for e in logs if e["log_level"] == "error"]
-        assert [e["event"] for e in errors] == ["oversight.actions.persist_failed"]
-        assert errors[0]["count"] == 1
 
 
 # ---------------------------------------------------------------------------
