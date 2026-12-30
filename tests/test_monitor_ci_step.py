@@ -1317,6 +1317,7 @@ class TestMonitorCIFixLoop:
                     new_callable=AsyncMock,
                     return_value="/hooks/pre-push",
                 ),
+                patch("sova.core.steps.validate.build_pre_push_stdin", AsyncMock(return_value="ref sha ref sha\n")),
                 patch("sova.git.operations.push", new_callable=AsyncMock) as mock_push,
                 patch("sova.core.steps.monitor_ci.dispatch_prompt", new_callable=AsyncMock) as mock_invoke,
                 patch("sova.utils.shell.run", new_callable=AsyncMock) as mock_run,
@@ -1334,6 +1335,38 @@ class TestMonitorCIFixLoop:
         assert not result.success
         assert "local validation" in result.summary.lower()
         mock_push.assert_not_awaited()
+
+    async def test_ci_fix_hook_gets_the_ref_line_and_the_configured_timeout(self, tmp_path: Path) -> None:
+        from sova.core.steps.monitor_ci import MonitorCIStep
+        from sova.utils.shell import run, run_checked
+
+        async def git(*args: str) -> None:
+            await run_checked("git", *args, cwd=tmp_path)
+
+        await git("init", "-q", "-b", "feat/test")
+        await git("config", "user.email", "test@example.com")
+        await git("config", "user.name", "Test User")
+        await git("commit", "-q", "--allow-empty", "-m", "pushed")
+        await git("update-ref", "refs/remotes/origin/feat/test", "HEAD")
+        await git("commit", "-q", "--allow-empty", "-m", "the CI fix")
+        await git("config", "core.hooksPath", ".githooks")
+        hook = tmp_path / ".githooks" / "pre-push"
+        hook.parent.mkdir()
+        hook.write_text("#!/usr/bin/env bash\nread -r _ || { echo 'no ref line'; exit 1; }\n", encoding="utf-8")
+        hook.chmod(0o755)
+
+        config = ProjectConfig()
+        config.validation.hook_timeout = 300
+        ctx = _make_ctx(tmp_path, pr_number=10, branch_name="feat/test", worktree_dir=tmp_path, config=config)
+        step = MonitorCIStep()
+        runner = AsyncMock(side_effect=run)
+
+        with patch.object(step, "_ensure_committed", AsyncMock(return_value=True)):
+            skip, error = await step._validate_fix(ctx, 1, 1, runner)
+
+        assert (skip, error) == (False, None)
+        hook_call = next(c for c in runner.await_args_list if c.args[0] == ".githooks/pre-push")
+        assert hook_call.kwargs["timeout"] == 300
 
 
 # ---------------------------------------------------------------------------

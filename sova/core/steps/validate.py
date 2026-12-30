@@ -54,8 +54,8 @@ async def build_pre_push_stdin(cwd: Path | None, branch: str) -> str:
 
     Git's contract is argv=(remote_name, remote_url) plus one
     '<local_ref> <local_sha> <remote_ref> <remote_sha>' line per pushed ref.
-    Hooks routinely loop over these lines, so a hook run without them blocks
-    on read until the step timeout kills it, with no output to diagnose.
+    Hooks routinely loop over these lines, so a hook run without them can find
+    nothing pushed and exit 0 with no check run: pass this wherever one is started.
     """
     if not branch:
         branch = await get_current_branch(cwd)

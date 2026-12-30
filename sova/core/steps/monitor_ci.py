@@ -935,7 +935,7 @@ class MonitorCIStep(BaseStep):
 
         Returns (should_skip, error_result).
         """
-        from sova.core.steps.validate import find_pre_push_hook
+        from sova.core.steps.validate import build_pre_push_stdin, find_pre_push_hook
 
         commit_result = await self._ensure_committed(ctx, run)
         if commit_result is None:
@@ -951,7 +951,13 @@ class MonitorCIStep(BaseStep):
         hook = await find_pre_push_hook(ctx.working_dir)
         if hook:
             hook_result = await run(
-                hook, "origin", "unused", cwd=ctx.working_dir, timeout=120, env=scrub_check_env(config=ctx.config)
+                hook,
+                "origin",
+                "unused",
+                cwd=ctx.working_dir,
+                timeout=ctx.config.validation.hook_timeout,
+                stdin=await build_pre_push_stdin(ctx.working_dir, ctx.branch_name),
+                env=scrub_check_env(config=ctx.config),
             )
             if not hook_result.success:
                 hook_output = (hook_result.stdout + "\n" + hook_result.stderr).strip()
