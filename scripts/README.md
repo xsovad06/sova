@@ -80,6 +80,22 @@ After Fix:  13 runs, 2 failed (15.4%)
 - Issue #710: SOVA project failure rate audit
 - Issues #687, #699: Timeout fix that resolved the systemic issue
 
+## Screenshots
+
+### `screenshots/capture.py`
+
+Takes the pictures in `assets/screenshots/` that `README.md` and `docs/dashboard.md` show (#1587). Needs Google Chrome or Chromium, and takes well under a minute:
+
+```bash
+python3 scripts/screenshots/capture.py               # Retake all four pictures, each under 300 KB
+python3 scripts/screenshots/capture.py --only work   # One of them
+python3 scripts/screenshots/capture.py --serve       # Keep the demo dashboard open to look around
+```
+
+It installs SOVA into a new project in a temporary folder and starts a dashboard for it on a free port. HOME points into that folder too, so your project registry, settings, databases and running server are never touched. The issues, pull requests, runs and costs are invented (`demo_data.py`), and `gh` is a stand-in that answers from them (`fake_gh.py`), so nothing reaches GitHub. The sidebar shows the version `make next-version` prints; `--version` sets another.
+
+When a page starts to read something new from GitHub, the script prints the calls the stand-in does not answer. Look at every picture before you commit it.
+
 ## Releases
 
 ### `changelog.py`
