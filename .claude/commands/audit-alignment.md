@@ -63,7 +63,7 @@ Collect current counts to cross-reference against documentation:
 
 ```bash
 # Test count
-find tests/ -name "test_*.py" -exec grep -c "def test_" {} + | awk -F: '{sum+=$2} END {print sum}'
+find tests/ -name "test_*.py" -exec grep -c "def test_" {} + | awk -F: '{sum+=$NF} END {print sum}'
 
 # Command count
 ls commands/*.md | wc -l

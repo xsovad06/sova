@@ -72,7 +72,7 @@ BASE=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^o
 BASE=${BASE:-main}
 git fetch origin || { echo "Fetch failed: STOP, origin/$BASE may be stale" >&2; exit 1; }
 git diff --stat --diff-filter=RD "origin/$BASE"...HEAD
-git diff --numstat "origin/$BASE"...HEAD | awk '$2 >= 20'
+git diff --numstat "origin/$BASE"...HEAD | awk '$(2) >= 20'
 git diff --stat --diff-filter=RD HEAD
 ```
 

@@ -282,7 +282,7 @@ export EVENT=REQUEST_CHANGES
 . "${ARTIFACT_PREFIX}-thresholds.sh"
 
 build_payload() {
-  EVENT="$1" REVISE_AT="$REVISE_AT" BLOCK_AT="$BLOCK_AT" python3 -c "
+  REVISE_AT="$REVISE_AT" BLOCK_AT="$BLOCK_AT" python3 -c "
 import os, sys
 from sova.roles._review_comments import build_review_payload_from_json
 R = dict(encoding='utf-8', errors='replace')
@@ -295,7 +295,7 @@ sys.stdout.write(build_review_payload_from_json(
 
 # A failed or empty build stops here with the Python error and posts nothing.
 P="${ARTIFACT_PREFIX}-payload.json"
-if ! build_payload "$EVENT" || [ ! -s "$P" ]; then
+if ! build_payload || [ ! -s "$P" ]; then
   echo "build_payload failed: nothing posted" >&2
   exit 1
 fi
@@ -315,15 +315,16 @@ rather than relying on anything surviving from the main attempt.
 
 1. **Self-review** (422 mentioning "your own pull request"): GitHub rejects
    `APPROVE` and `REQUEST_CHANGES` on your own PR. This path is not a rare
-   corner case: it fires on every self-review. Rebuild with `build_payload
-   COMMENT` and retry. Do not append any explanation of the downgrade to the
+   corner case: it fires on every self-review. Rebuild with `EVENT=COMMENT`
+   and retry. Do not append any explanation of the downgrade to the
    body: the `### Verdict` line already carries the verdict, and the Reviewer
    role posts every review as `COMMENT` the same way:
    ```bash
    ARTIFACT_PREFIX="<the exact value computed in Step 1>"
+   export EVENT=COMMENT
    . "${ARTIFACT_PREFIX}-thresholds.sh"
    build_payload() {
-     EVENT="$1" REVISE_AT="$REVISE_AT" BLOCK_AT="$BLOCK_AT" python3 -c "
+     REVISE_AT="$REVISE_AT" BLOCK_AT="$BLOCK_AT" python3 -c "
 import os, sys
 from sova.roles._review_comments import build_review_payload_from_json
 R = dict(encoding='utf-8', errors='replace')
@@ -334,7 +335,7 @@ sys.stdout.write(build_review_payload_from_json(
        > "${ARTIFACT_PREFIX}-payload.json"
    }
    P="${ARTIFACT_PREFIX}-payload.json"
-   if ! build_payload COMMENT || [ ! -s "$P" ]; then
+   if ! build_payload || [ ! -s "$P" ]; then
      echo "build_payload failed: nothing posted" >&2
      exit 1
    fi
