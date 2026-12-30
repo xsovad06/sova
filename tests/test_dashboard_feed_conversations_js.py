@@ -263,7 +263,8 @@ def test_a_marked_upgrade_asks_for_the_token_contract_to_be_checked_again() -> N
     head = (DASHBOARD_DIR / "templates" / "_head.html").read_text(encoding="utf-8")
     pinned = re.search(r"/marked@([\d.]+)/", head)
     relied_on = re.search(r"tokens of marked ([\d.]+) ", _MARKDOWN_JS.read_text(encoding="utf-8"))
-    assert pinned and relied_on
+    assert pinned
+    assert relied_on
     assert pinned[1] == relied_on[1], "check _htmlTokenAsText() against the new marked, then update its comment"
 
 
