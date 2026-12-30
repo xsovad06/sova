@@ -8,6 +8,7 @@ no LLM calls. Configurable via the ``[egress]`` section of SOVA config.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -35,6 +36,22 @@ class EgressScanResult:
 _PatternEntry = tuple[re.Pattern[str], str, str]
 
 _SENSITIVE_PATTERNS: list[_PatternEntry] = [
+    # Private key blocks, first: a generic key=value pattern would consume the BEGIN marker and leave the body
+    (
+        # The whole block when a matching END marker (same key type) follows within a key's length and no other
+        # BEGIN marker intervenes. Otherwise the BEGIN marker and the lines that look like key material, so an
+        # over-long or unterminated key is withheld and an unrelated END marker later cannot swallow ordinary text.
+        re.compile(
+            r"-----BEGIN (?P<ktype>(?:[A-Z0-9]+ )*)PRIVATE KEY(?P<block> BLOCK)?-----"
+            r"(?:(?:(?!-----BEGIN ).){0,10000}?-----END (?P=ktype)PRIVATE KEY(?(block) BLOCK)-----"
+            r"|(?:\\[rn]|[A-Za-z0-9+/=])*"
+            r"(?:\r?\n[ \t]*(?:(?:Proc-Type|DEK-Info|Version|Comment|Charset):[^\n]*|[A-Za-z0-9+/=]*)[ \t]*"
+            r"(?=\r?\n|\Z))*)",
+            re.DOTALL,
+        ),
+        "private_key",
+        "[REDACTED:private_key]",
+    ),
     # AWS access keys (AKIA...)
     (
         re.compile(r"(?<![A-Z0-9])AKIA[0-9A-Z]{16}(?![A-Z0-9])"),
@@ -59,7 +76,7 @@ _SENSITIVE_PATTERNS: list[_PatternEntry] = [
     ),
     # OpenAI / Anthropic sk- prefixed keys
     (
-        re.compile(r"\b(sk-[A-Za-z0-9]{20,})\b"),
+        re.compile(r"\b(sk-(?:(?:proj|ant|svcacct|admin)-[A-Za-z0-9_\-]{20,}|[A-Za-z0-9]{20,}\b))"),
         "sk_api_key",
         "[REDACTED:sk_key]",
     ),
@@ -106,27 +123,19 @@ _SENSITIVE_PATTERNS: list[_PatternEntry] = [
     ),
     # Connection string credentials (postgresql://user:pass@host)
     # Replacement string unused: _redact_connection_string callback handles this category
+    # The password stops at the next scheme, so a long run of repeated prefixes is scanned once, not once per prefix.
     (
-        re.compile(r"((?:postgresql|mysql|mongodb|redis|amqp|mssql)://)[^\s:]+:([^\s@]+)@"),
+        re.compile(
+            r"((?:postgresql|mysql|mongodb|redis|amqp|mssql)://)[^\s:]+:"
+            r"(?:(?!(?:postgresql|mysql|mongodb|redis|amqp|mssql)://)[^\s@])+@"
+        ),
         "connection_string",
         "",
     ),
-    # Private key blocks
-    (
-        # The whole block when a matching END marker (same key type) follows within a key's length and no other
-        # BEGIN marker intervenes, else just the BEGIN marker, so an unrelated END marker later in the text
-        # cannot swallow what lies between.
-        re.compile(
-            r"-----BEGIN (?P<ktype>(?:RSA |EC |DSA |OPENSSH )?)PRIVATE KEY-----"
-            r"(?:(?:(?!-----BEGIN ).){0,10000}?-----END (?P=ktype)PRIVATE KEY-----)?",
-            re.DOTALL,
-        ),
-        "private_key",
-        "[REDACTED:private_key]",
-    ),
     # JWT tokens (three base64url segments separated by dots)
     (
-        re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_\-+/=]{10,}\b"),
+        # The header is bounded: every "-eyJ" in a long run is another start.
+        re.compile(r"\beyJ[A-Za-z0-9_-]{10,4096}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_\-+/=]{10,}\b"),
         "jwt",
         "[REDACTED:jwt]",
     ),
@@ -139,8 +148,21 @@ def _redact_connection_string(match: re.Match[str]) -> str:
     return f"{scheme}[REDACTED]@"
 
 
-def scan_and_redact(text: str) -> EgressScanResult:
+def _keeping_lines(replacement: str | Callable[[re.Match[str]], str]) -> Callable[[re.Match[str]], str]:
+    """*replacement* followed by as many newlines as the match held."""
+
+    def replace(match: re.Match[str]) -> str:
+        marker = match.expand(replacement) if isinstance(replacement, str) else replacement(match)
+        return marker + "\n" * match.group(0).count("\n")
+
+    return replace
+
+
+def scan_and_redact(text: str, *, keep_lines: bool = False) -> EgressScanResult:
     """Scan text for sensitive patterns and return a redacted version.
+
+    With *keep_lines*, a redacted value that spans lines leaves that many line breaks behind its marker, so every
+    later line keeps its number.
 
     Returns an EgressScanResult with:
     - clean: True if no sensitive patterns were found
@@ -154,10 +176,8 @@ def scan_and_redact(text: str) -> EgressScanResult:
     redacted = text
 
     for pattern, category, replacement in _SENSITIVE_PATTERNS:
-        if category == "connection_string":
-            new_text = pattern.sub(_redact_connection_string, redacted)
-        else:
-            new_text = pattern.sub(replacement, redacted)
+        replace = _redact_connection_string if category == "connection_string" else replacement
+        new_text = pattern.sub(_keeping_lines(replace) if keep_lines else replace, redacted)
         if new_text != redacted:
             if category not in flags:
                 flags.append(category)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+import time
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -9,6 +11,7 @@ from pydantic import ValidationError
 
 from sova.adapters.base import Task, TaskAdapter, _get_egress_mode
 from sova.config.models import EgressConfig
+from sova.llm import egress
 from sova.llm.egress import scan_and_redact
 
 # ---------------------------------------------------------------------------
@@ -26,6 +29,8 @@ class TestScanAndRedactPatterns:
             ("aws_secret_key", "aws_secret = {}", "wJalrXUtnFEMI/K7MDENG" + "/bPxRfiCYabcdefghij"),
             ("api_key", "api_key={}", "abcd1234" + "efgh"),
             ("sk_api_key", "use {}", "sk-" + "a1B2c3D4e5" * 2),
+            ("sk_api_key", "use {}", "sk-" + "proj-a1B2c3D4e5_f6-" + "a1B2c3D4e5"),
+            ("sk_api_key", "use {}", "sk-" + "ant-api03-a1B2c3D4e5_f6-g7H8i9J0"),
             ("github_token", "use {}", "ghp_" + "a1B2" * 9),
             ("slack_token", "use {}", "xoxb-" + "123456789012-abcdefghij"),
             ("slack_app_token", "use {}", "xapp-" + "1-A111-222-abcdef"),
@@ -42,6 +47,12 @@ class TestScanAndRedactPatterns:
         assert result.flags == [category]
         assert secret not in result.redacted_text
 
+    @pytest.mark.parametrize("unit", ["redis://", "-eyJ"])
+    def test_a_long_run_of_one_prefix_is_scanned_quickly(self, unit: str) -> None:
+        started = time.perf_counter()
+        assert scan_and_redact(unit * (320_000 // len(unit))).clean
+        assert time.perf_counter() - started < 10
+
     def test_private_key_block(self) -> None:
         text = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA..."
         result = scan_and_redact(text)
@@ -53,6 +64,41 @@ class TestScanAndRedactPatterns:
     def test_private_key_full_block_is_redacted_whole(self) -> None:
         result = scan_and_redact(f"before\n{self._RSA_BLOCK}\nafter")
         assert result.redacted_text == "before\n[REDACTED:private_key]\nafter"
+
+    @pytest.mark.parametrize(
+        ("text", "redacted"),
+        [
+            (f"before\n{_RSA_BLOCK}\nafter", "before\n[REDACTED:private_key]\n\n\n\nafter"),
+            ("password:\n  hunter22\nafter", "[REDACTED:password]\n\nafter"),
+            ("redis://user:hunter22@db\nafter", "redis://[REDACTED]@db\nafter"),
+            (f"secret: {_RSA_BLOCK}\nafter", "secret: [REDACTED:private_key]\n\n\n\nafter"),
+            (f'password = """{_RSA_BLOCK}"""\nafter', '[REDACTED:password]\n\n\n"""\nafter'),
+            (
+                "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIFHDBOBgkq\nab==\n-----END ENCRYPTED PRIVATE KEY-----\nafter",
+                "[REDACTED:private_key]\n\n\n\nafter",
+            ),
+            (
+                "-----BEGIN RSA PRIVATE KEY-----\n" + "MIIEpAIBAAKCAQEA\n" * 700 + "after it",
+                "[REDACTED:private_key]" + "\n" * 701 + "after it",
+            ),
+        ],
+        ids=[
+            "key block",
+            "value on the next line",
+            "one line",
+            "key block behind secret",
+            "key block behind password",
+            "encrypted key",
+            "over-long key",
+        ],
+    )
+    def test_keep_lines_leaves_every_later_line_its_number(self, text: str, redacted: str) -> None:
+        assert scan_and_redact(text, keep_lines=True).redacted_text == redacted
+
+    def test_keep_lines_expands_group_references(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(egress, "_SENSITIVE_PATTERNS", [(re.compile(r"(id)=\d+"), "id", r"\1=[REDACTED]")])
+
+        assert scan_and_redact("id=42", keep_lines=True).redacted_text == "id=[REDACTED]"
 
 
 # ---------------------------------------------------------------------------

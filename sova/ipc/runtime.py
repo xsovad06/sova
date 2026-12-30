@@ -251,7 +251,15 @@ async def _spawn_agent_process(
 # The only tools a conversation turn (the feed panel's conversation tabs) may call: the read tools of
 # ``sova mcp serve --read-only --conversation <id>`` plus sova_propose_action, which stores a proposal for the user
 # to confirm and executes nothing; the server registers nothing else (sova.mcp.server.create_server(read_only=True)).
-CONVERSATION_MCP_TOOLS: tuple[str, ...] = ("sova_status", "sova_pending", "sova_explain_issue", "sova_propose_action")
+CONVERSATION_MCP_TOOLS: tuple[str, ...] = (
+    "sova_status",
+    "sova_pending",
+    "sova_explain_issue",
+    "sova_list_files",
+    "sova_search_files",
+    "sova_read_file",
+    "sova_propose_action",
+)
 CONVERSATION_MCP_SERVER = "sova"
 
 

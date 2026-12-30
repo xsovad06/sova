@@ -2,9 +2,10 @@
 
 The seven tools in ``sova.mcp.tools`` (six blocking command tools plus ``sova_read_project``) run
 in the MCP process, so they cannot see or steer the agents a running server already owns.
-The tools registered here are the other direction (a conversation turn gets only the three read tools and
-``sova_propose_action``, bound to its own conversation): each is a thin loopback HTTP client of the server's own
-dashboard routes, so every check those routes make (CSRF, suitability, duplicate and budget guards) keeps applying.
+The tools defined here are the other direction (a conversation turn gets only the three read tools and
+``sova_propose_action``, bound to its own conversation, beside the repository tools of ``sova.mcp.repo``): each is a
+thin loopback HTTP client of the server's own dashboard routes, so every check those routes make (CSRF, suitability,
+duplicate and budget guards) keeps applying.
 This module never imports ``sova.runs`` or ``invoke_command``: an in-process call would bypass the running
 server's agent pool and its in-memory duplicate state.
 
@@ -41,6 +42,7 @@ from mcp.types import ToolAnnotations
 from pydantic import ValidationError
 
 from sova.config.loader import load_config
+from sova.mcp.repo import register_repo_tools
 from sova.mcp.tools import _resolve_caller_dir
 from sova.utils.formatting import normalize_issue_key
 from sova.utils.logging import get_logger
@@ -549,16 +551,17 @@ def register_operator_tools(
     read_only: bool = False,
     conversation_id: int | None = None,
 ) -> None:
-    """Register the nine operator tools on ``server``, or only the three read tools when *read_only* (plus
-    ``sova_propose_action`` when *conversation_id* is given).
+    """Register the nine operator tools on ``server``, or only the three read tools and the three repository tools
+    when *read_only* (plus ``sova_propose_action`` when *conversation_id* is given).
 
     Args:
         server: The MCPServer to register tools on.
         project_dir: If provided, tools act on this project and the ``project_dir`` parameter is checked against
             it as the allowed root, as for the other SOVA tools.
         transport: An httpx transport to use instead of a real socket (tests target the dashboard app with it).
-        read_only: Register only ``sova_status``, ``sova_pending`` and ``sova_explain_issue``: the registration a
-            conversation turn gets (``sova mcp serve --read-only``), so no mutating tool exists to be called.
+        read_only: Register only ``sova_status``, ``sova_pending``, ``sova_explain_issue`` and the repository tools
+            (``sova.mcp.repo``): the registration a conversation turn gets (``sova mcp serve --read-only``), so no
+            mutating tool exists to be called.
         conversation_id: With *read_only*, also register ``sova_propose_action``, which stores a proposal on this
             conversation and executes nothing. Bound here, never a tool argument, so a turn cannot reach another
             conversation.
@@ -624,6 +627,7 @@ def register_operator_tools(
     if conversation_id is not None:
         _register_propose(server, conversation_id, lambda: client_for(""))
     if read_only:
+        register_repo_tools(server, project_dir=bound_dir)
         return
 
     @server.tool(

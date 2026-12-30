@@ -33,6 +33,7 @@ All configurable timeouts cascade from SOVA config or env vars (`SOVA_` prefix).
 | MCP operator tools connect timeout | 3s | `CONNECT_TIMEOUT_S` | `sova/mcp/operator.py` |
 | MCP operator tools read timeout | 30s | `READ_TIMEOUT_S` | `sova/mcp/operator.py` |
 | MCP operator read tools overall deadline | 30s | `READ_TOOL_DEADLINE_S` | `sova/mcp/operator.py` |
+| Conversation file tools overall deadline | 30s | `DEADLINE_S` | `sova/git/tracked.py` |
 | Watch veto window | 30s | `watch.veto_seconds` | `sova/config/models.py` |
 
 ### Per-tier step timeouts

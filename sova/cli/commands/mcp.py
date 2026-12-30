@@ -49,7 +49,8 @@ def serve(
         typer.Option(
             "--read-only",
             help=(
-                "Register only the read tools (sova_status, sova_pending, sova_explain_issue); "
+                "Register only the read tools (sova_status, sova_pending, sova_explain_issue, sova_list_files, "
+                "sova_search_files, sova_read_file); "
                 "with --conversation, also sova_propose_action."
             ),
         ),
