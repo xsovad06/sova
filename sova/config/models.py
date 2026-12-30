@@ -1587,6 +1587,8 @@ class ProjectConfig(BaseSettings):
 
     # Persona
     persona_map: str = ""
+    # Each explicit type is a file in sova/commands/data/guidelines/tech/ (tests/test_tech_guidance.py).
+    project_type: Literal["auto", "none", "django", "fastapi"] = "auto"
 
     max_parallel_agents: int = 2
 

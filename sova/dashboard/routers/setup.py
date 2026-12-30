@@ -243,6 +243,31 @@ async def install_project(req: InstallRequest) -> dict:
     return {"status": "ok", "slug": slug}
 
 
+def _guidance_warning(changed: bool | None) -> str:
+    """The response's warning for what :func:`_sync_guidance_into` returned."""
+    from sova.commands.tech_guidance import UNDETERMINED_NOTE
+
+    return UNDETERMINED_NOTE if changed is None else ""
+
+
+def _sync_guidance_into(
+    enabled: bool, result: UpdateResult, project_dir: Path, cfg: ProjectConfig, filenames: list[str] | None
+) -> bool | None:
+    """Sync the technology guidance file into *result*: whether a file changed, or None for an unknown type."""
+    from sova.commands.tech_guidance import guidance_managed, sync_tech_guidance
+
+    if not enabled or not guidance_managed(project_dir):
+        return False
+    tech = sync_tech_guidance(project_dir, cfg, force=filenames is not None, filenames=filenames)
+    if tech is None:
+        return None
+    result.updated += tech.updated
+    result.skipped += tech.skipped
+    result.conflicts += tech.conflicts
+    result.removed += tech.removed
+    return bool(tech.updated or tech.removed)
+
+
 @router.post(
     "/configure",
     responses={
@@ -441,9 +466,14 @@ async def sync_commands(project_dir: ActiveProject, req: SyncCommandsRequest | N
     else:
         guide_result = UpdateResult()
 
+    # The technology guidance file counts as a guideline here: its name can never equal a topic guideline's.
+    guidance_changed = await asyncio.to_thread(
+        _sync_guidance_into, sync_guidelines, guide_result, project_dir, cfg, guideline_filenames
+    )
+
     # The sync wrote only the primary checkout; bring idle worktrees' rendered copies up to it. An explicit
     # empty selection wrote nothing, so there is nothing to carry over.
-    refresh_worktrees = should_sync_commands and (cmd_filenames is None or bool(cmd_filenames))
+    refresh_worktrees = guidance_changed or (should_sync_commands and (cmd_filenames is None or bool(cmd_filenames)))
     worktrees = (await refresh_worktree_artifacts(project_dir)).payload() if refresh_worktrees else None
 
     log.info(
@@ -480,7 +510,8 @@ async def sync_commands(project_dir: ActiveProject, req: SyncCommandsRequest | N
             "conflicts": guide_result.conflicts,
             "removed": guide_result.removed,
         },
-        # None when the request synced no commands; see WorktreeRefresh for the fields.
+        "guidance_warning": _guidance_warning(guidance_changed),
+        # None when the request synced no command and changed no guidance file; see WorktreeRefresh for the fields.
         "worktrees": worktrees,
     }
 

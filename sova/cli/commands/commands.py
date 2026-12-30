@@ -16,10 +16,12 @@ from sova.agents.sync import report_runtime_skills_sync, sync_runtime_skills, wa
 from sova.cli._project import resolve_cli_project
 from sova.commands.catalog import get_canonical_dir, get_guidelines_dir, get_skills_dir
 from sova.commands.distribution import (
+    DiffResult,
     ReverseDiffResult,
     UpdateResult,
     canonical_command_names,
     diff_commands,
+    diff_guidelines,
     diff_skills,
     find_skill_debris,
     list_commands,
@@ -28,6 +30,15 @@ from sova.commands.distribution import (
     reverse_diff_skills,
     update_commands,
     update_skills,
+)
+from sova.commands.manifest import read_manifest
+from sova.commands.tech_guidance import (
+    GUIDANCE_SUBDIR,
+    UNDETERMINED_NOTE,
+    diff_tech_guidance,
+    get_tech_guidelines_dir,
+    guidance_managed,
+    reverse_diff_tech_guidance,
 )
 from sova.commands.templates import build_variables, reverse_render
 from sova.config.loader import load_config, persist_commit_lists
@@ -46,6 +57,7 @@ console = Console(stderr=True)
 log = get_logger(component="cli.commands")
 
 _COMMANDS_SUBDIR = Path(".claude") / "commands"
+_RULES_SUBDIR = Path(".claude") / "rules"
 
 
 @app.command(name="list")
@@ -75,32 +87,52 @@ def list_cmd(
 def diff_cmd(
     project: Annotated[Optional[Path], typer.Option("--project", "-p", help="Project directory.")] = None,
 ) -> None:
-    """Show what changed since last install."""
+    """Show which commands and guidelines changed since last install."""
     project_dir = resolve_cli_project(project)
-    target_dir = project_dir / _COMMANDS_SUBDIR
     cfg = load_config(project_dir)
-    canonical_dir = get_canonical_dir()
 
-    result = diff_commands(canonical_dir, target_dir, cfg)
+    commands = diff_commands(get_canonical_dir(), project_dir / _COMMANDS_SUBDIR, cfg)
+    _print_diff("commands", commands, apply_with="sova commands update")
 
+    # A project without a guidelines manifest never took them, so nothing there is out of date.
+    rules_dir = project_dir / _RULES_SUBDIR
+    if read_manifest(rules_dir) is not None:
+        guidelines = diff_guidelines(get_guidelines_dir(), rules_dir, cfg)
+        _print_diff("guidelines", guidelines, apply_with="sova install --update")
+    if guidance_managed(project_dir):
+        guidance = diff_tech_guidance(project_dir, cfg)
+        if guidance is None:
+            console.print(f"[yellow]{UNDETERMINED_NOTE}[/yellow]")
+        elif guidance.changed or guidance.new or guidance.removed:
+            _print_diff(
+                "technology guidance", guidance, apply_with="sova install --update", removed_title="No longer used"
+            )
+
+
+def _print_diff(
+    kind: str, result: DiffResult, *, apply_with: str, removed_title: str = "Removed from canonical"
+) -> None:
+    """Print the pending changes of one kind of installed file and the command that applies them."""
     if not result.changed and not result.new and not result.removed:
-        console.print("[green]All commands are up to date.[/green]")
+        console.print(f"[green]All {kind} are up to date.[/green]")
         return
 
     if result.new:
-        console.print("[bold]New commands available:[/bold]")
+        console.print(f"[bold]New {kind} available:[/bold]")
         for name in result.new:
             console.print(f"  + {name}", style="green")
 
     if result.changed:
-        console.print("[bold]Changed commands:[/bold]")
+        console.print(f"[bold]Changed {kind}:[/bold]")
         for name in result.changed:
             console.print(f"  ~ {name}", style="yellow")
 
     if result.removed:
-        console.print("[bold]Removed from canonical:[/bold]")
+        console.print(f"[bold]{removed_title}:[/bold]")
         for name in result.removed:
             console.print(f"  - {name}", style="red")
+
+    console.print(f"[dim]Apply with: {apply_with}[/dim]")
 
 
 @app.command(name="update")
@@ -150,7 +182,7 @@ def update_cmd(
 
 
 def _refresh_worktrees_and_report(project_dir: Path, *, prefix: str = "") -> None:
-    """Bring idle worktrees' rendered commands and skills up to the just-synced primary checkout, and report it."""
+    """Bring idle worktrees' rendered files up to the just-synced primary checkout, and report it."""
     refresh = asyncio.run(refresh_worktree_artifacts(project_dir))
     if not refresh.summary():
         return  # no worktrees
@@ -390,9 +422,6 @@ def skills_sync_cmd(
     )
 
 
-_RULES_SUBDIR = Path(".claude") / "rules"
-
-
 def _print_drift_section(title: str, result: ReverseDiffResult, *, show_diff: bool) -> bool:
     """Print a drift section for commands, guidelines, or skills. Returns True if any drift found."""
     if not result.modified and not result.deleted and not result.unmanaged:
@@ -466,6 +495,12 @@ def drift_cmd(
         if _print_drift_section("Guidelines", result, show_diff=show_diff):
             has_drift = True
 
+    guidance = reverse_diff_tech_guidance(project_dir, cfg)
+    if guidance is None:
+        console.print(f"[yellow]{UNDETERMINED_NOTE}[/yellow]")
+    elif _print_drift_section("Technology guidance", guidance, show_diff=show_diff):
+        has_drift = True
+
     if skills:
         skills_target = project_dir / _SKILLS_SUBDIR
         if skills_target.is_dir():
@@ -495,6 +530,9 @@ def backport_cmd(
     if kind == "commands":
         source_dir = project_dir / _COMMANDS_SUBDIR
         canonical_dir = get_canonical_dir()
+    elif kind == "guidelines" and (get_tech_guidelines_dir() / filename).is_file():
+        source_dir = project_dir / GUIDANCE_SUBDIR
+        canonical_dir = get_tech_guidelines_dir()
     elif kind == "guidelines":
         source_dir = project_dir / _RULES_SUBDIR
         canonical_dir = get_guidelines_dir()

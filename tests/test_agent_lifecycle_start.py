@@ -870,6 +870,27 @@ class TestStartCommandWorktreeResolution:
         assert run.role == "command:address-pr"
         assert run.status == "running"
 
+    @pytest.mark.parametrize("command", ["address-pr", "integrate-pr"])
+    @pytest.mark.usefixtures("pr_branch", "project_agents")
+    async def test_only_address_pr_is_sent_to_the_technology_guidance(
+        self, command: str, fake_runtime: FakeAgentRuntime, fake_gh: FakeGh, git_project: Path
+    ) -> None:
+        worktree = add_issue_worktree(git_project, "42", "feat/issue-42")
+        guidance = worktree / ".claude" / "guidance" / "django.md"
+        guidance.parent.mkdir(parents=True)
+        guidance.write_text("rules\n", encoding="utf-8")
+        (git_project / "manage.py").write_text("", encoding="utf-8")
+        (git_project / "requirements.txt").write_text("django\n", encoding="utf-8")
+        fake_gh.respond("headRefOid", stdout="abc123\n")
+
+        result = await start_command(command, {"issue": "42", "pr": 10})
+
+        assert result["status"] == "started"
+        *_, last_line = fake_runtime.last_spawn["prompt"].splitlines()
+        assert last_line.startswith("Before changing code, read `.claude/guidance/django.md`") == (
+            command == "address-pr"
+        )
+
     @pytest.mark.usefixtures("pr_branch")
     async def test_a_command_agent_is_leased_for_its_lifetime(
         self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, fake_gh: FakeGh, git_project: Path

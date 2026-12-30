@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 
 from sqlalchemy.exc import SQLAlchemyError
 
+from sova.commands.manifest import file_hash, read_manifest
 from sova.config.loader import load_config
 from sova.db.session import get_session
 from sova.git.artifact_exclusions import RUNTIME_ARTIFACT_PREFIXES
@@ -25,6 +26,7 @@ from sova.git.untracked_collisions import (
     staged_moves_into_note_paths,
 )
 from sova.utils.env import scrub_check_env
+from sova.utils.files import read_text_or_none
 from sova.utils.gh import resolve_gh_env
 from sova.utils.logging import get_logger
 from sova.utils.process import is_process_alive
@@ -695,12 +697,12 @@ def _ensure_compose_project_name(project_dir: Path, worktree_path: Path) -> None
         log.info("worktree.compose_project_name", project_name=project_name)
 
 
-_CLAUDE_DIRS = ("commands", "rules", "agent-memory", "skills")
+_CLAUDE_DIRS = ("commands", "rules", "guidance", "agent-memory", "skills")
 # The subset SOVA renders from its own templates, which goes out of date when
 # SOVA (and the primary checkout's sync) moves on. Refreshed on every reuse;
 # rules, agent-memory and settings are not, because an agent or a person may
 # have written to the worktree's copy and a refresh would overwrite it.
-_SOVA_RENDERED_CLAUDE_DIRS = ("commands", "skills")
+_SOVA_RENDERED_CLAUDE_DIRS = ("commands", "guidance", "skills")
 # CLAUDE.md lives at the project root, not under .claude/, and is handled
 # separately (root_claude_md) in both ensure_claude_artifacts() and
 # missing_claude_artifacts(); this tuple only covers files under .claude/.
@@ -712,7 +714,7 @@ _NOT_A_REPO_RE = re.compile(r"not a git repository", re.IGNORECASE)
 # ``ensure_worktree_usable``). Everything else missing after a repopulate attempt
 # is logged but does not discard an otherwise-usable worktree: most projects don't
 # populate every optional directory, and an agent can still function without
-# ``rules``/``skills``/``agent-memory``/``CLAUDE.md``/settings files, but not
+# ``rules``/``guidance``/``skills``/``agent-memory``/``CLAUDE.md``/settings files, but not
 # without slash commands.
 _CRITICAL_CLAUDE_ARTIFACTS = frozenset({".claude/commands"})
 
@@ -777,6 +779,26 @@ def git_tracked_paths(worktree_path: Path, pathspec: str = ".claude") -> set[str
     return {entry for entry in result.stdout.split("\0") if entry}
 
 
+def _drop_retired_guidance(project_dir: Path, worktree_path: Path, tracked: Collection[str]) -> None:
+    """Delete a worktree's untouched, untracked guidance file that the primary checkout's last sync removed."""
+    source = project_dir / ".claude" / "guidance"
+    target = worktree_path / ".claude" / "guidance"
+    manifest = read_manifest(target)
+    if manifest is None or read_manifest(source) is None:
+        return
+    for name, entry in manifest.commands.items():
+        path = target / name
+        if not entry.managed or (source / name).exists() or f".claude/guidance/{name}" in tracked:
+            continue
+        content = read_text_or_none(path)
+        if content is None or file_hash(content) != entry.hash:
+            continue
+        try:
+            path.unlink()
+        except OSError:
+            log.warning("worktree.retired_guidance_not_removed", path=str(path), exc_info=True)
+
+
 def ensure_claude_artifacts(
     project_dir: Path,
     worktree_path: Path,
@@ -827,6 +849,9 @@ def ensure_claude_artifacts(
     claude_dst.mkdir(exist_ok=True)
 
     tracked = tracked_paths(worktree_path)
+    if "guidance" in dirs:
+        # Before the copy, which replaces the manifest that says what SOVA put here.
+        _drop_retired_guidance(project_dir, worktree_path, tracked)
 
     def _ignore_tracked(directory: str, names: list[str]) -> set[str]:
         """copytree ignore callback: skip entries the worktree tracks AND still has.
@@ -1107,7 +1132,7 @@ async def ensure_worktree_usable(
     Only a missing-and-unrepairable ``.claude/commands`` (see
     :data:`_CRITICAL_CLAUDE_ARTIFACTS`) makes the worktree unusable outright:
     an agent cannot run without slash commands, but can still function
-    without ``rules``/``skills``/``agent-memory``/``CLAUDE.md``/settings
+    without ``rules``/``guidance``/``skills``/``agent-memory``/``CLAUDE.md``/settings
     files, so those are logged and otherwise ignored.
 
     Returns the usable worktree path (unchanged, or freshly recreated), or
@@ -1189,7 +1214,7 @@ async def ensure_worktree_usable(
     try:
         # Runs the shutil-based copy off the event loop: repopulating
         # several artifacts can mean a non-trivial shutil.copytree over
-        # .claude/{commands,rules,agent-memory,skills}, and this function
+        # .claude/{commands,rules,guidance,agent-memory,skills}, and this function
         # runs on the dashboard's single event loop while a caller may be
         # holding a spawn-serializing lock, so blocking it here would
         # stall every other agent's output polling and API requests.

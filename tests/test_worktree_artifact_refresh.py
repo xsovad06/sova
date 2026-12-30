@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from sova.commands.manifest import create_manifest, file_hash
 from sova.git.artifact_refresh import WorktreeRefresh, refresh_worktree_artifacts
 
 
@@ -55,6 +56,26 @@ def no_agents() -> object:
 
 @pytest.mark.usefixtures("no_agents")
 class TestRefreshWorktreeArtifacts:
+    async def test_an_idle_worktree_gets_the_synced_technology_guidance(self, primary: Path) -> None:
+        worktree = _add_worktree(primary, "1", "feat/a")
+        _write(primary / ".claude" / "guidance" / "django.md", "synced\n")
+
+        result = await refresh_worktree_artifacts(primary)
+
+        assert result.refreshed == ["feat/a"]
+        assert (worktree / ".claude" / "guidance" / "django.md").read_text(encoding="utf-8") == "synced\n"
+
+        # The type changes: the worktree loses the file the primary checkout's sync removed.
+        source = primary / ".claude" / "guidance"
+        create_manifest(source, {"django.md": file_hash("synced\n")})
+        await refresh_worktree_artifacts(primary)
+        (source / "django.md").unlink()
+        _write(source / "fastapi.md", "other\n")
+        create_manifest(source, {"fastapi.md": file_hash("other\n")})
+        await refresh_worktree_artifacts(primary)
+
+        assert [path.name for path in (worktree / ".claude" / "guidance").glob("*.md")] == ["fastapi.md"]
+
     async def test_tracked_copy_is_left_byte_identical_and_its_branch_named(self, primary: Path) -> None:
         _write(primary / ".claude" / "commands" / "pr.md", "committed recipe\n")
         _git(primary, "add", ".claude/commands/pr.md")

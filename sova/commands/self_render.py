@@ -1,5 +1,7 @@
 """Render the canonical ``sova/commands/data/commands/`` templates into this repo's ``.claude/commands/``.
 
+``make commands-render`` also renders the technology guidance file into ``.claude/guidance/``.
+
 This repository is both the canonical source of the distributable slash commands
 and a sync target for them. ``sova/commands/data/commands/*.md`` carry ``{{ var }}`` placeholders
 that :func:`~sova.commands.templates.render_command` substitutes at install
@@ -29,7 +31,8 @@ import re
 from pathlib import Path
 
 from sova.commands.catalog import get_canonical_dir
-from sova.commands.distribution import InstallResult, install_commands
+from sova.commands.distribution import InstallResult, UpdateResult, install_commands
+from sova.commands.tech_guidance import GUIDANCE_SUBDIR, sync_tech_guidance
 from sova.config.models import ProjectConfig
 from sova.utils.logging import get_logger
 
@@ -66,6 +69,9 @@ SELF_VARIABLES: dict[str, str] = {
 # design.md are correctly left alone.
 PLACEHOLDER_RE = re.compile(r"\{\{\s*(\w+)\s*\}\}")
 
+# Pinned like SELF_VARIABLES, so a change to the detector cannot swap the checked-in file.
+SELF_PROJECT_TYPE = "fastapi"
+
 CANONICAL_SUBDIR = "commands"
 RENDERED_SUBDIR = ".claude/commands"
 
@@ -100,10 +106,24 @@ def render_self(root: Path | None = None, target_dir: Path | None = None) -> Ins
     return result
 
 
+def render_self_guidance(root: Path | None = None) -> UpdateResult:
+    """Bring ``.claude/guidance/`` under *root* (default: this repository) up to the packaged file for SOVA's own type.
+
+    Checked in because nothing installs guidelines into this repository, so its agents would never get one.
+    """
+    base = root if root is not None else repo_root()
+    result = sync_tech_guidance(base, self_config().model_copy(update={"project_type": SELF_PROJECT_TYPE}), force=True)
+    if result is None:
+        raise OSError(f"Could not read the technology guidance under {base}")
+    return result
+
+
 def main() -> None:
     """Entry point for ``make commands-render``."""
     result = render_self()
     print(f"Rendered {result.installed} commands into {RENDERED_SUBDIR}/")
+    render_self_guidance()
+    print(f"Rendered {SELF_PROJECT_TYPE} guidance into {GUIDANCE_SUBDIR.as_posix()}/")
 
 
 if __name__ == "__main__":

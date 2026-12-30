@@ -63,6 +63,7 @@ sova/
     commands/                      # Command + guideline distribution (catalog, templates, manifest, distribution)
       data/commands/               # 29 canonical commands (markdown with category frontmatter); packaged here (not repo-root) so a wheel install ships them, resolved via sova.commands.catalog.get_canonical_dir()
       data/guidelines/             # Distributable guideline templates (installed to .claude/rules/)
+      data/guidelines/tech/        # One guidance file per technology; the matching one is installed to .claude/guidance/
       data/skills/                 # Distributable skill templates (installed to .claude/skills/, and rendered into .agents/skills/ for Codex)
     config/                        # Pydantic Settings + TOML config + project registry + request context + settings metadata registry
     settings/                      # Validated setting reads and writes (CLI and dashboard), secrets, routing, model profile and catalog
