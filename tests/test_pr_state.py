@@ -697,12 +697,10 @@ class TestEnrichPr:
 class TestGetPrReviewData:
     """Tests for get_pr_review_data in git/pr.py."""
 
-    @pytest.mark.asyncio
     async def test_empty_list_returns_empty(self) -> None:
         result = await get_pr_review_data([], repo="owner/repo")
         assert result == {}
 
-    @pytest.mark.asyncio
     async def test_parses_thread_counts(self, monkeypatch) -> None:
         graphql_response = {
             "data": {
@@ -736,7 +734,6 @@ class TestGetPrReviewData:
         assert (result[10].thread_total, result[10].thread_resolved) == (3, 2)
         assert (result[20].thread_total, result[20].thread_resolved) == (1, 0)
 
-    @pytest.mark.asyncio
     async def test_returns_none_per_pr_on_failure(self, monkeypatch) -> None:
         mock_run = AsyncMock()
         mock_run.return_value.success = False
@@ -747,7 +744,6 @@ class TestGetPrReviewData:
         result = await get_pr_review_data([10], repo="owner/repo")
         assert result == {10: None}
 
-    @pytest.mark.asyncio
     async def test_returns_none_per_pr_on_bad_json(self, monkeypatch) -> None:
         mock_run = AsyncMock()
         mock_run.return_value.success = True
@@ -758,7 +754,6 @@ class TestGetPrReviewData:
         result = await get_pr_review_data([10], repo="owner/repo")
         assert result == {10: None}
 
-    @pytest.mark.asyncio
     async def test_handles_data_null_response(self, monkeypatch) -> None:
         """A full-response GraphQL error (data: null) is unknown for every requested PR."""
         graphql_response = {"data": None, "errors": [{"message": "something went wrong"}]}
@@ -771,7 +766,6 @@ class TestGetPrReviewData:
         result = await get_pr_review_data([10], repo="owner/repo")
         assert result[10] is None
 
-    @pytest.mark.asyncio
     async def test_detects_bot_review_superseded_by_new_commit(self, monkeypatch) -> None:
         """get_pr_review_data surfaces head SHA and the bot CR review's commit SHA."""
         graphql_response = {
@@ -805,7 +799,6 @@ class TestGetPrReviewData:
         assert result[10].bot_cr_commit_sha == "old-sha"
         assert result[10].thread_total == 0
 
-    @pytest.mark.asyncio
     async def test_review_history_truncation_is_surfaced(self, monkeypatch) -> None:
         """A last-30 window missing older reviews must set review_history_truncated."""
         graphql_response = {
@@ -832,7 +825,6 @@ class TestGetPrReviewData:
         result = await get_pr_review_data([10], repo="owner/repo")
         assert result[10].review_history_truncated is True
 
-    @pytest.mark.asyncio
     async def test_detects_classic_coderabbit_login_without_bot_suffix(self, monkeypatch) -> None:
         """CodeRabbit's classic login ('coderabbitai', no [bot] suffix) must still
         populate bot_cr_commit_sha, matching DEFAULT_CODERABBIT_AUTHORS."""
@@ -865,7 +857,6 @@ class TestGetPrReviewData:
         result = await get_pr_review_data([10], repo="owner/repo")
         assert result[10].bot_cr_commit_sha == "old-sha"
 
-    @pytest.mark.asyncio
     async def test_get_pr_review_data_detects_graphql_bot_by_typename(self, monkeypatch) -> None:
         """#1322: GraphQL spells a bot login with no '[bot]' suffix ('renovate'), so __typename 'Bot'
         (requested by the query) decides, and its CHANGES_REQUESTED review populates bot_cr_commit_sha."""
@@ -900,7 +891,6 @@ class TestGetPrReviewData:
         assert result[10].bot_cr_superseded is True
         assert "author { login __typename }" in mock_run.call_args.args[-1]
 
-    @pytest.mark.asyncio
     async def test_truncated_reviews_page_blocks_supersession(self, monkeypatch) -> None:
         """A truncated reviews window (hasPreviousPage=True) may have pushed an
         older bot's outstanding CR review out of the last-10 slice, so
@@ -944,7 +934,6 @@ class TestGetPrReviewData:
         monkeypatch.setattr("sova.git.pr.run", mock_run)
         monkeypatch.setattr("sova.git.pr.resolve_gh_env", AsyncMock(return_value=None))
 
-    @pytest.mark.asyncio
     async def test_standing_cr_reviews_lists_every_author_with_a_standing_change_request(self, monkeypatch) -> None:
         """Bot and human change requests are kept; an author whose latest opinion is an approval is left out."""
         bot_cr = {
@@ -977,7 +966,6 @@ class TestGetPrReviewData:
         result = await get_pr_review_data([10], repo="owner/repo")
         assert result[10].standing_cr_reviews == [bot_cr, human_cr]
 
-    @pytest.mark.asyncio
     async def test_truncated_window_keeps_the_change_requests_it_did_see(self, monkeypatch) -> None:
         """Truncation means the list may be incomplete, not that a visible change request stopped standing."""
         human_cr = {"state": "CHANGES_REQUESTED", "author": {"login": "alice", "__typename": "User"}}
@@ -1225,7 +1213,6 @@ class TestStaleBotReviewState:
 class TestListOpenPrsWithState:
     """Test list_open_prs_with_state exception paths and background tasks."""
 
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(("source", "expected"), [("github", None), ("jira", 77)])
     async def test_task_source_decides_whether_a_jira_key_links_the_issue(
         self, monkeypatch, tmp_path, source: str, expected: int | None
@@ -1244,7 +1231,6 @@ class TestListOpenPrsWithState:
 
         assert [pr["linked_issue"] for pr in result] == [expected]
 
-    @pytest.mark.asyncio
     async def test_returns_empty_on_config_load_exception(self, monkeypatch, tmp_path) -> None:
         """Test lines 472-474: config load exception returns empty list."""
         # list_open_prs_with_state() imports get_project_dir inside the function, so patching the
@@ -1262,7 +1248,6 @@ class TestListOpenPrsWithState:
         assert result == []
         assert seen_dirs == [tmp_path]
 
-    @pytest.mark.asyncio
     async def test_uses_unknown_thread_counts_on_exception(self, monkeypatch, tmp_path) -> None:
         """Thread/review-data fetch exceptions leave counts unknown (None), not (0, 0)."""
         monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
@@ -1286,7 +1271,6 @@ class TestListOpenPrsWithState:
         assert len(result) == 1
         assert result[0]["_thread_counts"] is None
 
-    @pytest.mark.asyncio
     async def test_local_handoff_verdict_reaches_pr_state_when_github_has_none(self, monkeypatch, tmp_path) -> None:
         """A revise only the local handoff recorded (its post failed) keeps the listed PR out of approved."""
         monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
@@ -1305,7 +1289,6 @@ class TestListOpenPrsWithState:
 
         assert result[0]["_sova_verdict"] == "revise"
 
-    @pytest.mark.asyncio
     async def test_executes_without_exception_when_enriching_prs(self, monkeypatch, tmp_path) -> None:
         """Test lines 503-505: background task setup doesn't raise exceptions."""
         monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
@@ -1336,7 +1319,6 @@ class TestListOpenPrsWithState:
 class TestRecordStateTransitions:
     """Test _record_state_transitions early returns and event write logic."""
 
-    @pytest.mark.asyncio
     async def test_skips_prs_with_same_state(self, monkeypatch, tmp_path: Path) -> None:
         """Test lines 525-526: early continue when state == prev."""
         # Set previous state
@@ -1349,7 +1331,6 @@ class TestRecordStateTransitions:
 
         sessions.assert_not_called()
 
-    @pytest.mark.asyncio
     async def test_handles_session_exception_gracefully(self, monkeypatch, tmp_path) -> None:
         """Test outer exception handler catches session errors."""
 

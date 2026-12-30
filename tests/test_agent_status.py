@@ -65,7 +65,6 @@ async def _status_for(run_id: int, **kwargs: object) -> object | None:
 # no status of their own to check.
 
 
-@pytest.mark.asyncio
 async def test_running_run(session: AsyncSession):
     """Running run returns correct progress and timing."""
     run = TaskRun(
@@ -133,7 +132,6 @@ async def test_running_run(session: AsyncSession):
     assert status.error_message is None
 
 
-@pytest.mark.asyncio
 async def test_stuck_detection_false(session: AsyncSession):
     """Run within threshold is not stuck."""
     run = TaskRun(
@@ -161,7 +159,6 @@ async def test_stuck_detection_false(session: AsyncSession):
     assert status.is_stuck is False
 
 
-@pytest.mark.asyncio
 async def test_estimation_with_history(session: AsyncSession):
     """Estimation returns positive value when sufficient history exists."""
     # Create 2 completed historical runs with step durations
@@ -274,7 +271,6 @@ async def test_estimation_with_history(session: AsyncSession):
     assert abs(status.estimated_remaining_ms - expected) < 1000
 
 
-@pytest.mark.asyncio
 async def test_a_failed_averages_query_costs_the_estimate_not_the_run(session: AsyncSession):
     """A database failure while fetching the history averages leaves the run listed, with no estimate."""
     run = TaskRun(
@@ -296,7 +292,6 @@ async def test_a_failed_averages_query_costs_the_estimate_not_the_run(session: A
     assert not status.estimated_remaining_ms
 
 
-@pytest.mark.asyncio
 async def test_unknown_step(session: AsyncSession):
     """Unknown current_step (agent sentinel) yields step_index=0 and 0% progress."""
     run = TaskRun(
@@ -318,7 +313,6 @@ async def test_unknown_step(session: AsyncSession):
 # Bulk fetch tests --------------------------------------------------------
 
 
-@pytest.mark.asyncio
 async def test_researcher_pipeline(session: AsyncSession):
     """Researcher role is detected correctly."""
     run = TaskRun(
@@ -348,7 +342,6 @@ async def test_researcher_pipeline(session: AsyncSession):
     assert len(status.completed_steps) == 1
 
 
-@pytest.mark.asyncio
 async def test_address_review_pipeline(session: AsyncSession):
     """Address-review variant is detected from pr_number + agent sentinel."""
     run = TaskRun(
@@ -368,7 +361,6 @@ async def test_address_review_pipeline(session: AsyncSession):
     assert status.total_steps == 12
 
 
-@pytest.mark.asyncio
 async def test_last_output_age_is_from_the_newest_stored_line(session: AsyncSession):
     """Each run's age comes from its own newest output line; a run with none reports None."""
     # The current time, not the module's NOW: on a slow runner this test can start a minute after import.
@@ -407,7 +399,6 @@ def test_decimal_to_json_none_defaults_to_zero_string():
     assert decimal_to_json(None) == "0.00"
 
 
-@pytest.mark.asyncio
 async def test_rest_parity_external_source_for_alive_untracked_pid(session: AsyncSession, monkeypatch):
     """A run with a live PID the dashboard pool doesn't know about is CLI/externally-spawned."""
     monkeypatch.setattr("sova.runs.pool.list_all_pools", lambda: {})
@@ -431,7 +422,6 @@ async def test_rest_parity_external_source_for_alive_untracked_pid(session: Asyn
     assert status.memory_rss_bytes is None
 
 
-@pytest.mark.asyncio
 async def test_get_all_agent_statuses_skips_run_that_raises(session: AsyncSession, monkeypatch):
     """One run's status computation raising does not abort the whole listing."""
     monkeypatch.setattr("sova.runs.pool.list_all_pools", lambda: {})
@@ -471,7 +461,6 @@ async def test_get_all_agent_statuses_skips_run_that_raises(session: AsyncSessio
     assert len(statuses) == 1
 
 
-@pytest.mark.asyncio
 async def test_get_unified_agents_bounds_external_runs_by_limit_and_since(session: AsyncSession, monkeypatch):
     monkeypatch.setattr("sova.runs.pool.list_all_pools", lambda: {})
     monkeypatch.setattr("sova.runs.recovery._is_process_alive", lambda pid: True)
@@ -494,7 +483,6 @@ async def test_get_unified_agents_bounds_external_runs_by_limit_and_since(sessio
     assert sorted(a["issue"] for a in recent["agents"]) == ["121", "122"]
 
 
-@pytest.mark.asyncio
 async def test_live_external_runs_reads_dead_rows_in_pages_not_one_per_query(session: AsyncSession, monkeypatch):
     """A small limit over many dead rows costs a few queries, not one per row: the page size is not the limit."""
     monkeypatch.setattr("sova.runs.recovery._is_process_alive", lambda pid: pid == 1)
@@ -530,7 +518,6 @@ async def test_live_external_runs_reads_dead_rows_in_pages_not_one_per_query(ses
     assert len(executed) == 3  # two full pages of dead rows, then the short page holding the live run
 
 
-@pytest.mark.asyncio
 async def test_get_unified_agents_limit_counts_only_external_runs(session: AsyncSession, monkeypatch, tmp_path: Path):
     """The pool's own run is never one of the ``limit`` external rows, so a newer pool run cannot hide a CLI run."""
     external = TaskRun(issue_number="130", role="developer", status="running", pid=54501, started_at=NOW)
@@ -556,7 +543,6 @@ async def test_get_unified_agents_limit_counts_only_external_runs(session: Async
     assert {(a["issue"], a["source"]) for a in agents} == {("131", "dashboard"), ("130", "external")}
 
 
-@pytest.mark.asyncio
 async def test_get_unified_agents_is_strict_subset_of_agent_status(session: AsyncSession, monkeypatch):
     """Mechanically verify the module docstring's claim: every field in a single
     get_unified_agents() agent dict (the /agents/active REST shape) must also appear on the
@@ -601,7 +587,6 @@ async def test_get_unified_agents_is_strict_subset_of_agent_status(session: Asyn
         assert type(value) is type(status_dict[key]), key
 
 
-@pytest.mark.asyncio
 async def test_get_unified_agents_dashboard_pool_branch_is_strict_subset_of_agent_status(
     session: AsyncSession, monkeypatch, tmp_path: Path
 ):
@@ -702,13 +687,11 @@ def test_compute_time_in_step_no_steps_no_started_at():
     assert _compute_time_in_step(run, []) == (0, False)
 
 
-@pytest.mark.asyncio
 async def test_fetch_step_averages_empty_pipeline_steps(session: AsyncSession):
     """No pipeline steps to average means an empty result, no query issued."""
     assert await _fetch_step_averages([]) == {}
 
 
-@pytest.mark.asyncio
 async def test_fetch_step_averages_no_positive_duration_rows(session: AsyncSession):
     """Enough qualifying historical runs exist, but all matching durations are 0."""
     pipeline_steps = ["fetch_task", "research", "spec"]

@@ -133,7 +133,6 @@ def _make_mock_process(
 
 
 class TestResourceCollector:
-    @pytest.mark.asyncio
     async def test_pid_reuse_detection(self) -> None:
         mock_proc = _make_mock_process(create_time=1000.0)
         # After first sample, create_time changes (PID reuse)
@@ -156,7 +155,6 @@ class TestResourceCollector:
 
             assert summary.sample_count == 1
 
-    @pytest.mark.asyncio
     async def test_access_denied_on_child(self) -> None:
         child = MagicMock()
         child.pid = 456
@@ -175,7 +173,6 @@ class TestResourceCollector:
             # Should still have samples from the parent
             assert summary.sample_count >= 1
 
-    @pytest.mark.asyncio
     async def test_io_access_denied_sets_none(self) -> None:
         mock_proc = _make_mock_process(io_read=None, io_write=None)
 
@@ -188,7 +185,6 @@ class TestResourceCollector:
             assert summary.sample_count >= 1
             assert collector.samples[0].io_read_bytes is None
 
-    @pytest.mark.asyncio
     async def test_children_aggregated(self) -> None:
         child_mem = MagicMock()
         child_mem.rss = 512
@@ -221,7 +217,6 @@ class TestResourceCollector:
             assert sample.io_read_bytes == 0
             assert sample.io_write_bytes == 0
 
-    @pytest.mark.asyncio
     async def test_double_start_is_noop(self) -> None:
         mock_proc = _make_mock_process()
         with patch("sova.monitoring.collector.psutil.Process", return_value=mock_proc):
@@ -232,7 +227,6 @@ class TestResourceCollector:
             assert collector._task is task1
             await collector.stop()
 
-    @pytest.mark.asyncio
     async def test_sample_loop_process_exit_during_sample(self) -> None:
         """Cover the NoSuchProcess except branch in _sample_loop."""
         mock_proc = _make_mock_process()
@@ -280,7 +274,6 @@ class TestResourceCollector:
         assert s2.io_read_bytes == 200  # 300 - 100
         assert s2.io_write_bytes == 300  # 500 - 200
 
-    @pytest.mark.asyncio
     async def test_start_access_denied(self) -> None:
         """AccessDenied during start() is handled gracefully."""
         with patch(
@@ -449,7 +442,6 @@ async def _create_run(session: AsyncSession, run_id: int, **kwargs) -> None:
 
 
 class TestResourceWriter:
-    @pytest.mark.asyncio
     async def test_should_flush_threshold(self) -> None:
         writer = ResourceWriter(project_dir=None, run_id=1, flush_threshold=3)
         assert not writer.should_flush()
@@ -467,7 +459,6 @@ class TestResourceWriter:
             )
         assert writer.should_flush()
 
-    @pytest.mark.asyncio
     async def test_a_sample_without_a_cpu_reading_is_stored_with_a_null_cpu(self, session: AsyncSession) -> None:
         """The first sample has no CPU baseline but valid memory: it is stored with NULL CPU, not dropped or 0.0."""
         await _create_run(session, 6)
@@ -484,7 +475,6 @@ class TestResourceWriter:
         assert row.cpu_percent is None
         assert row.memory_rss_bytes == 123_456
 
-    @pytest.mark.asyncio
     async def test_close_is_idempotent(self, session: AsyncSession) -> None:
         await _create_run(session, 2)
         writer = ResourceWriter(project_dir=None, run_id=2)
@@ -511,7 +501,6 @@ class TestResourceWriter:
                 )
         assert len(rows) == 1
 
-    @pytest.mark.asyncio
     async def test_add_sample_after_close_ignored(self) -> None:
         writer = ResourceWriter(project_dir=None, run_id=1)
         await writer.close()
@@ -528,7 +517,6 @@ class TestResourceWriter:
         )
         assert len(writer._buffer) == 0
 
-    @pytest.mark.asyncio
     async def test_a_summary_without_a_cpu_reading_is_stored_with_null_cpu_and_the_true_count(
         self, session: AsyncSession
     ) -> None:
@@ -566,7 +554,6 @@ class TestResourceWriter:
 
 
 class TestResourceCleanup:
-    @pytest.mark.asyncio
     async def test_cleanup_deletes_old_samples_and_summaries(self, session: AsyncSession) -> None:
         old_time = datetime.now(timezone.utc) - timedelta(days=60)
         await _create_run(session, 10, ended_at=old_time)
@@ -613,7 +600,6 @@ class TestResourceCleanup:
         assert remaining_samples == 1  # run 11's sample
         assert remaining_summaries == 0  # run 11 had no summary
 
-    @pytest.mark.asyncio
     async def test_cleanup_no_old_runs(self, session: AsyncSession) -> None:
         deleted = await cleanup_old_resources(project_dir=None, retention_days=30)
         assert deleted == 0
@@ -636,7 +622,6 @@ class TestLifecycleResourceIntegration:
         assert "resource_writer" in agent
         assert "resource_flush_task" in agent
 
-    @pytest.mark.asyncio
     async def test_start_resource_monitoring_disabled(self, tmp_path: Path) -> None:
         """When monitoring is disabled, no collector is started."""
         mock_process = MagicMock()
@@ -650,7 +635,6 @@ class TestLifecycleResourceIntegration:
         assert agent.resource_collector is None
         assert agent.resource_writer is None
 
-    @pytest.mark.asyncio
     async def test_finalize_resource_monitoring_full(self, session: AsyncSession) -> None:
         """Finalize stops collector, flushes, writes summary."""
         await _create_run(session, 30)
@@ -715,7 +699,6 @@ class TestLifecycleResourceIntegration:
         assert [e["event"] for e in logs if e["log_level"] == "warning"] == ["collector.sampling_stopped"]
         assert await get_resource_summary(session, 32) == {"run_id": 32, "summary": None}
 
-    @pytest.mark.asyncio
     async def test_finalize_resource_monitoring_cancels_flush_task(self) -> None:
         """Finalize cancels and awaits the flush task, catching its CancelledError."""
         mock_process = MagicMock()
@@ -734,7 +717,6 @@ class TestLifecycleResourceIntegration:
         await _finalize_resource_monitoring(agent)
         assert flush_task.cancelled()
 
-    @pytest.mark.asyncio
     async def test_resource_flush_loop_reraises_cancelled(self) -> None:
         """_resource_flush_loop re-raises CancelledError for proper task cleanup."""
         mock_process = MagicMock()
@@ -747,7 +729,6 @@ class TestLifecycleResourceIntegration:
         with pytest.raises(asyncio.CancelledError):
             await task
 
-    @pytest.mark.asyncio
     async def test_resource_flush_loop_exception_logged(self) -> None:
         """_resource_flush_loop catches non-cancellation exceptions gracefully."""
         mock_process = MagicMock()
@@ -771,7 +752,6 @@ class TestLifecycleResourceIntegration:
 
         assert [e["event"] for e in logs if e["log_level"] == "debug"] == ["resource_flush_loop.failed"]
 
-    @pytest.mark.asyncio
     async def test_start_resource_monitoring_enabled(self, tmp_path: Path) -> None:
         """When monitoring is enabled, collector, writer, and flush task are created."""
         mock_process = MagicMock()
@@ -805,7 +785,6 @@ class TestLifecycleResourceIntegration:
         agent.resource_flush_task.cancel()
         await asyncio.gather(agent.resource_flush_task, return_exceptions=True)
 
-    @pytest.mark.asyncio
     async def test_start_resource_monitoring_import_error(self, tmp_path: Path) -> None:
         """When collector import fails, no collector is created (graceful degradation)."""
         mock_process = MagicMock()
@@ -825,7 +804,6 @@ class TestLifecycleResourceIntegration:
 
         assert agent.resource_collector is None
 
-    @pytest.mark.asyncio
     async def test_finalize_resource_monitoring_drains_remaining_samples(self, session: AsyncSession) -> None:
         """Finalize drains leftover samples from the collector deque."""
         await _create_run(session, 31)
@@ -868,7 +846,6 @@ class TestLifecycleResourceIntegration:
 
         assert len(remaining) == 0  # all drained
 
-    @pytest.mark.asyncio
     async def test_finalize_resource_monitoring_exception_caught(self) -> None:
         """Finalize catches exceptions and does not propagate them."""
         mock_process = MagicMock()
@@ -886,7 +863,6 @@ class TestLifecycleResourceIntegration:
 
         assert [e["event"] for e in logs if e["log_level"] == "warning"] == ["resource_monitoring.finalize_failed"]
 
-    @pytest.mark.asyncio
     async def test_resource_flush_loop_drains_and_flushes(self) -> None:
         """_resource_flush_loop drains samples from collector and flushes writer."""
         mock_process = MagicMock()
@@ -956,7 +932,6 @@ class TestResourceWriterErrorPaths:
             )
         assert len(writer._buffer) == _MAX_BUFFER_SIZE
 
-    @pytest.mark.asyncio
     async def test_flush_failure_requeues_samples(self) -> None:
         """When DB insert fails, samples are re-added to the buffer for retry."""
         writer = ResourceWriter(project_dir=None, run_id=1)
@@ -977,7 +952,6 @@ class TestResourceWriterErrorPaths:
         # Sample should be re-added to buffer
         assert len(writer._buffer) == 1
 
-    @pytest.mark.asyncio
     async def test_write_summary_failure_caught(self) -> None:
         """write_summary catches DB errors gracefully."""
         writer = ResourceWriter(project_dir=None, run_id=1)
@@ -989,7 +963,6 @@ class TestResourceWriterErrorPaths:
 
         assert [e["event"] for e in logs if e["log_level"] == "warning"] == ["resource_writer.summary_failed"]
 
-    @pytest.mark.asyncio
     async def test_cleanup_failure_returns_none(self) -> None:
         """cleanup_old_resources returns None on exception, never a count a caller would take as success."""
         with patch("sova.monitoring.writer.get_session", side_effect=RuntimeError("db down")):
@@ -997,7 +970,6 @@ class TestResourceWriterErrorPaths:
 
         assert result is None
 
-    @pytest.mark.asyncio
     async def test_flush_cancellation_requeues_samples(self) -> None:
         """CancelledError during DB write re-queues samples instead of dropping them."""
         writer = ResourceWriter(project_dir=None, run_id=1)

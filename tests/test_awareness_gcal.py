@@ -51,7 +51,6 @@ def _setup_gcal_mocks(mock_build, mock_auth, events: list[dict]) -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
 @patch("sova.awareness.providers.gcal.build")
 @patch("sova.awareness.providers.gcal.authenticate_google")
 async def test_is_configured_with_valid_credentials(mock_auth, _mock_build, awareness_config: AwarenessConfig) -> None:
@@ -65,7 +64,6 @@ async def test_is_configured_with_valid_credentials(mock_auth, _mock_build, awar
     assert await provider.is_configured() is True
 
 
-@pytest.mark.asyncio
 @patch("sova.awareness.providers.gcal.build")
 @patch("sova.awareness.providers.gcal.authenticate_google")
 async def test_is_configured_never_starts_consent_flow(
@@ -82,7 +80,6 @@ async def test_is_configured_never_starts_consent_flow(
     assert mock_auth.call_args.kwargs["interactive"] is False
 
 
-@pytest.mark.asyncio
 @patch("sova.awareness.providers.gcal.build")
 @patch("sova.awareness.providers.gcal.authenticate_google")
 async def test_is_configured_with_import_error(mock_auth, _mock_build, awareness_config: AwarenessConfig) -> None:
@@ -93,7 +90,6 @@ async def test_is_configured_with_import_error(mock_auth, _mock_build, awareness
     assert await provider.is_configured() is False
 
 
-@pytest.mark.asyncio
 @patch("sova.awareness.providers.gcal.build")
 @patch("sova.awareness.providers.gcal.authenticate_google")
 async def test_is_configured_missing_calendar_scope(mock_auth, _mock_build, awareness_config: AwarenessConfig) -> None:
@@ -166,7 +162,6 @@ def _build_event(
     return event
 
 
-@pytest.mark.asyncio
 @patch("sova.awareness.providers.gcal.authenticate_google")
 @patch("sova.awareness.providers.gcal.build")
 async def test_fetch_imminent_meeting(mock_build, mock_auth, awareness_config: AwarenessConfig) -> None:
@@ -194,7 +189,6 @@ async def test_fetch_imminent_meeting(mock_build, mock_auth, awareness_config: A
     assert "https://meet.google.com" in item.metadata.get("location", "")
 
 
-@pytest.mark.asyncio
 @patch("sova.awareness.providers.gcal.authenticate_google")
 @patch("sova.awareness.providers.gcal.build")
 async def test_fetch_meeting_no_agenda(mock_build, mock_auth, awareness_config: AwarenessConfig) -> None:
@@ -220,7 +214,6 @@ async def test_fetch_meeting_no_agenda(mock_build, mock_auth, awareness_config: 
     assert "no agenda" in item.action_hint.lower()
 
 
-@pytest.mark.asyncio
 @patch("sova.awareness.providers.gcal.authenticate_google")
 @patch("sova.awareness.providers.gcal.build")
 async def test_fetch_all_day_event(mock_build, mock_auth, awareness_config: AwarenessConfig) -> None:
@@ -243,7 +236,6 @@ async def test_fetch_all_day_event(mock_build, mock_auth, awareness_config: Awar
     assert item.category == ItemCategory.INFORMATIONAL
 
 
-@pytest.mark.asyncio
 @patch("sova.awareness.providers.gcal.authenticate_google")
 @patch("sova.awareness.providers.gcal.build")
 async def test_fetch_declined_event_excluded(mock_build, mock_auth, awareness_config: AwarenessConfig) -> None:
@@ -270,7 +262,6 @@ async def test_fetch_declined_event_excluded(mock_build, mock_auth, awareness_co
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
 @patch("sova.awareness.providers.gcal.authenticate_google")
 @patch("sova.awareness.providers.gcal.build")
 async def test_fetch_metadata_attendees(mock_build, mock_auth, awareness_config: AwarenessConfig) -> None:
@@ -313,7 +304,6 @@ async def test_fetch_metadata_attendees(mock_build, mock_auth, awareness_config:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
 @patch("sova.awareness.providers.gcal.authenticate_google")
 @patch("sova.awareness.providers.gcal.build")
 async def test_fetch_api_error_returns_empty(mock_build, mock_auth, awareness_config: AwarenessConfig) -> None:
@@ -337,7 +327,6 @@ async def test_fetch_api_error_returns_empty(mock_build, mock_auth, awareness_co
     assert items == []
 
 
-@pytest.mark.asyncio
 @patch("sova.awareness.providers.gcal.build")
 @patch("sova.awareness.providers.gcal.authenticate_google")
 async def test_fetch_not_configured_returns_empty(mock_auth, _mock_build, awareness_config: AwarenessConfig) -> None:
@@ -350,7 +339,6 @@ async def test_fetch_not_configured_returns_empty(mock_auth, _mock_build, awaren
     assert items == []
 
 
-@pytest.mark.asyncio
 @patch("sova.awareness.providers.gcal.authenticate_google")
 @patch("sova.awareness.providers.gcal.build")
 async def test_fetch_timezone_conversion_explicit_offset(
@@ -386,7 +374,6 @@ async def test_fetch_timezone_conversion_explicit_offset(
     assert item.urgency == 2
 
 
-@pytest.mark.asyncio
 @patch("sova.awareness.providers.gcal.authenticate_google")
 @patch("sova.awareness.providers.gcal.build")
 async def test_fetch_multi_page_pagination(mock_build, mock_auth, awareness_config: AwarenessConfig) -> None:
@@ -433,7 +420,6 @@ async def test_fetch_multi_page_pagination(mock_build, mock_auth, awareness_conf
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
 @patch("sova.awareness.providers.gcal.authenticate_google")
 @patch("sova.awareness.providers.gcal.build")
 async def test_changed_attendees_is_exception(mock_build, mock_auth, awareness_config: AwarenessConfig) -> None:
@@ -470,7 +456,6 @@ async def test_changed_attendees_is_exception(mock_build, mock_auth, awareness_c
     assert "attendees" in exceptions[0].action_hint.lower()
 
 
-@pytest.mark.asyncio
 @patch("sova.awareness.providers.gcal.authenticate_google")
 @patch("sova.awareness.providers.gcal.build")
 async def test_cancelled_past_recurring_instance_surfaced(
@@ -559,7 +544,6 @@ def test_detect_instance_change_multiple_fields() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
 async def test_is_configured_returns_false_when_build_is_none(awareness_config: AwarenessConfig) -> None:
     """is_configured returns False when google libraries failed to import."""
     provider = CalendarProvider(awareness_config)
@@ -570,7 +554,6 @@ async def test_is_configured_returns_false_when_build_is_none(awareness_config: 
         assert await provider.is_configured() is False
 
 
-@pytest.mark.asyncio
 async def test_fetch_items_returns_empty_when_build_is_none(awareness_config: AwarenessConfig) -> None:
     """fetch_items returns [] when google libraries failed to import."""
     provider = CalendarProvider(awareness_config)
@@ -582,7 +565,6 @@ async def test_fetch_items_returns_empty_when_build_is_none(awareness_config: Aw
         assert items == []
 
 
-@pytest.mark.asyncio
 async def test_is_configured_invalid_credentials(awareness_config: AwarenessConfig) -> None:
     """is_configured returns False when credentials are not valid."""
     provider = CalendarProvider(awareness_config)
@@ -595,7 +577,6 @@ async def test_is_configured_invalid_credentials(awareness_config: AwarenessConf
         assert await provider.is_configured() is False
 
 
-@pytest.mark.asyncio
 async def test_is_configured_generic_exception(awareness_config: AwarenessConfig) -> None:
     """is_configured returns False on unexpected exceptions."""
     provider = CalendarProvider(awareness_config)
@@ -606,7 +587,6 @@ async def test_is_configured_generic_exception(awareness_config: AwarenessConfig
         assert await provider.is_configured() is False
 
 
-@pytest.mark.asyncio
 @patch("sova.awareness.providers.gcal.authenticate_google")
 @patch("sova.awareness.providers.gcal.build")
 async def test_fetch_items_service_build_failure(mock_build, mock_auth, awareness_config: AwarenessConfig) -> None:

@@ -46,7 +46,6 @@ async def db_session():
 
 
 class TestGetSetting:
-    @pytest.mark.asyncio
     async def test_get_invalid_json(self, db_session: AsyncSession) -> None:
         db_session.add(ProjectSetting(key="bad", value="not json"))
         await db_session.flush()
@@ -54,7 +53,6 @@ class TestGetSetting:
         val = await get_setting(db_session, "bad")
         assert val is None
 
-    @pytest.mark.asyncio
     async def test_get_on_missing_table(self) -> None:
         engine = create_async_engine("sqlite+aiosqlite:///:memory:")
         factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)

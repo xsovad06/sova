@@ -65,7 +65,6 @@ async def _seed_run(
     return run_id
 
 
-@pytest.mark.asyncio
 class TestPushTelemetry:
     async def test_push_sends_payload(self) -> None:
         run_id = await _seed_run(
@@ -154,7 +153,6 @@ class TestPushTelemetry:
         assert [e["event"] for e in logs if e["log_level"] == "debug"] == ["push_telemetry.no_run"]
 
 
-@pytest.mark.asyncio
 class TestMachineIdDerivation:
     async def test_configured_machine_id_used(self) -> None:
         assert _derive_machine_id("my-machine-01") == "my-machine-01"
@@ -165,7 +163,6 @@ class TestMachineIdDerivation:
         assert all(c in "0123456789abcdef" for c in result)
 
 
-@pytest.mark.asyncio
 class TestProjectSlugFallback:
     async def test_empty_project_slug_uses_dir_name(self, tmp_path: Path) -> None:
         run_id = await _seed_run(project_slug="")

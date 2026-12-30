@@ -138,7 +138,6 @@ def _history(*rows: tuple[str, int, str, str]) -> dict:
 
 
 class TestReviewerLoadsDeclines:
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("body", "closes"),
         [("## Issue\nPart of #42", False), ("## Issue\nCloses #42", True)],
@@ -159,7 +158,6 @@ class TestReviewerLoadsDeclines:
             {"description": f"`y.py:3`: {_CRITERION}", "reason": _REASON, "declined": True, "closes_issue": closes}
         ]
 
-    @pytest.mark.asyncio
     async def test_what_the_last_cycle_left_for_the_operator_is_not_raised_again(self, tmp_path: Path) -> None:
         """PR #1715: each re-review raised the undecided criterion as a new thread. Only the newest summary counts."""
 
@@ -181,7 +179,6 @@ class TestReviewerLoadsDeclines:
 
         assert loaded == [{"description": f"docs/x.md:201: {_CRITERION}", "reason": "Widen it?", "waiting": True}]
 
-    @pytest.mark.asyncio
     async def test_an_unread_pr_body_keeps_unmet_criteria_reportable(self, tmp_path: Path) -> None:
         with (
             patch(
@@ -193,7 +190,6 @@ class TestReviewerLoadsDeclines:
 
         assert [d["closes_issue"] for d in declined] == [True]
 
-    @pytest.mark.asyncio
     async def test_the_review_prompt_lists_the_declines(self, tmp_path: Path) -> None:
         ctx = _ctx(tmp_path)
         # As the other end-to-end reviewer tests: no configured login, so no gh token is read for it.

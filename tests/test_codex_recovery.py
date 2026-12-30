@@ -653,17 +653,6 @@ class TestEngineSettlesSessionWrites:
         assert [(r.input_tokens, r.output_tokens) for r in recovered] == [(250, 30)]
 
 
-class _SpawningStep(DummyStep):
-    """Records two Codex sessions on its own StepExecution; only the first reached a terminal result."""
-
-    async def execute(self, ctx):  # noqa: ANN001, ANN201 (test double)
-        await record_codex_session(ctx.project_dir, ctx.step_exec_id, SID)
-        await record_codex_session(ctx.project_dir, ctx.step_exec_id, SID_2)
-        ctx.codex_sessions_started.update({SID, SID_2})
-        ctx.codex_sessions_billed.add(SID)
-        return StepResult(success=True, summary="ok")
-
-
 async def test_a_resumed_run_is_reconciled_before_it_continues(tmp_path: Path, monkeypatch) -> None:
     from sova.cli.commands.run import _run_workflow
     from sova.config.models import ProjectConfig
@@ -957,18 +946,6 @@ class TestLateReconcileCost:
 
         assert result.cost_usd == Decimal("0.1")
         assert engine._ctx.cost_usd == Decimal("0.6")
-
-
-class _BilledMeteredStep(DummyStep):
-    """A metered Codex spawn whose stream reached its terminal result, billed into ctx like a real dispatch."""
-
-    async def execute(self, ctx):  # noqa: ANN001, ANN201 (test double)
-        await record_codex_session(ctx.project_dir, ctx.step_exec_id, SID, cost_source=CostSource.ESTIMATED)
-        ctx.codex_sessions_started.add(SID)
-        ctx.codex_sessions_billed.add(SID)
-        ctx.codex_sessions_counted.add(SID)
-        ctx.add_cost(_RECOVERED_COST)
-        return StepResult(success=True, summary="ok")
 
 
 async def _lifecycle_total(lifecycle_id: int) -> Decimal:

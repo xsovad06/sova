@@ -81,7 +81,6 @@ class TestComparePrPatches:
         assert _CHANGED.near_change("mod.py", line) is near
         assert _CHANGED.near_change("other.py", None) is False
 
-    @pytest.mark.asyncio
     async def test_a_block_moved_within_its_file_is_a_change(self, repo: Path) -> None:
         def added_after(line: int) -> str:
             lines = _BODY.splitlines(keepends=True)
@@ -97,7 +96,6 @@ class TestComparePrPatches:
         assert isinstance(changes, PatchChanges)
         assert (changes.files, changes.line_count) == ({"mod.py"}, 2)
 
-    @pytest.mark.asyncio
     async def test_a_block_moved_by_a_rebase_is_a_change(self, repo: Path) -> None:
         def added_after(line: int) -> str:
             lines = _BODY.splitlines(keepends=True)
@@ -145,7 +143,6 @@ class TestComparePrPatches:
 
         assert (lowered, findings[0].severity) == (0, 5)
 
-    @pytest.mark.asyncio
     async def test_a_missing_commit_is_unreadable_not_unchanged(self, repo: Path) -> None:
         head = git(repo, "rev-parse", "HEAD").strip()
 
@@ -154,7 +151,6 @@ class TestComparePrPatches:
         assert isinstance(changes, PatchUnreadable)
         assert "not in the checkout" in changes.reason
 
-    @pytest.mark.asyncio
     async def test_a_changed_binary_is_a_change_of_unknown_size(self, repo: Path) -> None:
         (repo / "a b.bin").write_bytes(b"\0one")
         old = _commit(repo, "add a binary")
@@ -166,7 +162,6 @@ class TestComparePrPatches:
         assert isinstance(changes, PatchChanges)
         assert (changes.files, changes.line_count) == ({"a b.bin"}, None)
 
-    @pytest.mark.asyncio
     async def test_a_line_that_looks_like_a_diff_header_is_content(self, repo: Path) -> None:
         old = git(repo, "rev-parse", "HEAD").strip()
         _write(repo, "++ x\n-- y\n", "pr.patch")
@@ -187,7 +182,6 @@ _CHANGED = PatchChanges(files=_MOD, lines={"mod.py": frozenset({30})}, line_coun
 
 
 class TestRemovedLinesAreNear:
-    @pytest.mark.asyncio
     async def test_a_finding_inside_a_deleted_file_is_near(self, repo: Path) -> None:
         old = git(repo, "rev-parse", "HEAD").strip()
         (repo / "mod.py").unlink()
@@ -268,7 +262,6 @@ def _ctx(root: Path, **review: object) -> ExecutionContext:
 
 
 class TestReviewerRereviewScope:
-    @pytest.mark.asyncio
     async def test_the_rereview_lowers_against_the_previous_reviewed_commit(self, repo: Path) -> None:
         old = git(repo, "rev-parse", "HEAD").strip()
         _write(repo, _edit(_edit(_BODY, 5, "pr change"), 30, "fixed"))
@@ -281,7 +274,6 @@ class TestReviewerRereviewScope:
 
         assert [f.severity for f in review.findings] == [4, 5]
 
-    @pytest.mark.asyncio
     async def test_the_prompt_gets_function_context_only_when_safe(self, repo: Path) -> None:
         function = "def f():\n" + "".join(f"    v{i} = {i}\n" for i in range(1, 41))
         git(repo, "checkout", "-q", "main")
@@ -304,7 +296,6 @@ class TestReviewerRereviewScope:
         with patch("sova.core.review.run._chunk_diff", side_effect=lambda d, *_: [d] * (1 if d is gh_diff else 2)):
             assert await prompt_diff(ctx, gh_diff, head) is gh_diff
 
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("kind", "severity", "lowered_event"), [("first", 5, 0), ("rereview", 4, 1), ("panel", 5, 0)]
     )
@@ -509,7 +500,6 @@ class TestReviewerFinalPass:
         review.final_pass = True
         assert _review_next_action(review, []) == "address_review"
 
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("history", "due"),
         [
@@ -526,7 +516,6 @@ class TestReviewerFinalPass:
         with patch.object(ReviewerRole, "_review_history", AsyncMock(return_value=history)):
             assert await ReviewerRole()._final_pass_due(ctx, review) is due
 
-    @pytest.mark.asyncio
     async def test_off_or_without_advisory_findings_no_pass(self, tmp_path: Path) -> None:
         history = AsyncMock(return_value={"final_pass_used": False, "address_cycles": 0})
         with patch.object(ReviewerRole, "_review_history", history):
@@ -539,7 +528,6 @@ class TestReviewerFinalPass:
 
 
 class TestHandoffAfterFinalPass:
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("lines", "head", "action"),
         # The last case: a CI fix pushed after the summary, so the head is no longer the pass's own.
@@ -564,7 +552,6 @@ class TestHandoffAfterFinalPass:
         spec = write.await_args.args[1]
         assert [a.id for a in spec.actions] == [action]
 
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("pr", "actions"),
         [

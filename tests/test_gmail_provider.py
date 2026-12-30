@@ -102,13 +102,11 @@ def _make_message(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
 @patch("sova.awareness.providers.gmail._HAS_GOOGLE", False)
 async def test_is_configured_no_google_libs(gmail_provider: GmailProvider) -> None:
     assert await gmail_provider.is_configured() is False
 
 
-@pytest.mark.asyncio
 @patch("sova.awareness.providers.gmail._HAS_GOOGLE", True)
 @patch("sova.awareness.providers.gmail.authenticate_google")
 async def test_is_configured_valid_creds(mock_auth: MagicMock, gmail_provider: GmailProvider) -> None:
@@ -116,14 +114,12 @@ async def test_is_configured_valid_creds(mock_auth: MagicMock, gmail_provider: G
     assert await gmail_provider.is_configured() is True
 
 
-@pytest.mark.asyncio
 @patch("sova.awareness.providers.gmail._HAS_GOOGLE", True)
 @patch("sova.awareness.providers.gmail.authenticate_google", side_effect=FileNotFoundError("no creds"))
 async def test_is_configured_auth_fails(mock_auth: MagicMock, gmail_provider: GmailProvider) -> None:
     assert await gmail_provider.is_configured() is False
 
 
-@pytest.mark.asyncio
 @patch("sova.awareness.providers.gmail._HAS_GOOGLE", True)
 @patch("sova.awareness.providers.gmail.authenticate_google")
 async def test_is_configured_never_starts_consent_flow(mock_auth: MagicMock, gmail_provider: GmailProvider) -> None:
@@ -140,14 +136,12 @@ async def test_is_configured_never_starts_consent_flow(mock_auth: MagicMock, gma
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
 @patch("sova.awareness.providers.gmail._HAS_GOOGLE", False)
 async def test_fetch_no_google_libs(gmail_provider: GmailProvider) -> None:
     items = await gmail_provider.fetch_items()
     assert items == []
 
 
-@pytest.mark.asyncio
 @patch("sova.awareness.providers.gmail._HAS_GOOGLE", True)
 @patch("sova.awareness.providers.gmail.authenticate_google", side_effect=Exception("auth fail"))
 async def test_fetch_auth_failure(mock_auth: MagicMock, gmail_provider: GmailProvider) -> None:
@@ -155,7 +149,6 @@ async def test_fetch_auth_failure(mock_auth: MagicMock, gmail_provider: GmailPro
     assert items == []
 
 
-@pytest.mark.asyncio
 @patch("sova.awareness.providers.gmail._HAS_GOOGLE", True)
 @patch("sova.awareness.providers.gmail.build_service")
 @patch("sova.awareness.providers.gmail.authenticate_google")
@@ -178,7 +171,6 @@ async def test_fetch_read_email_is_dismissed(
     assert items[0].metadata["is_unread"] is False
 
 
-@pytest.mark.asyncio
 @patch("sova.awareness.providers.gmail._HAS_GOOGLE", True)
 @patch("sova.awareness.providers.gmail.build_service")
 @patch("sova.awareness.providers.gmail.authenticate_google")
@@ -214,7 +206,6 @@ async def test_fetch_thread_dedup(mock_auth: MagicMock, mock_build: MagicMock, g
     assert len(items) == 2
 
 
-@pytest.mark.asyncio
 @patch("sova.awareness.providers.gmail._HAS_GOOGLE", True)
 @patch("sova.awareness.providers.gmail.build_service")
 @patch("sova.awareness.providers.gmail.authenticate_google")
@@ -233,7 +224,6 @@ async def test_fetch_message_error_skipped(
     assert items == []
 
 
-@pytest.mark.asyncio
 @patch("sova.awareness.providers.gmail._HAS_GOOGLE", True)
 @patch("sova.awareness.providers.gmail.build_service")
 @patch("sova.awareness.providers.gmail.authenticate_google")

@@ -71,7 +71,6 @@ def _make_entry(**overrides: object) -> dict:
 
 
 class TestCreateMergeQueueEntry:
-    @pytest.mark.asyncio
     async def test_duplicate_returns_none(self, project_dir: Path) -> None:
         first = await create_merge_queue_entry(
             pr_number=42,
@@ -90,7 +89,6 @@ class TestCreateMergeQueueEntry:
         entries = await _load_queued_entries(project_dir)
         assert len(entries) == 1
 
-    @pytest.mark.asyncio
     async def test_different_pr_creates_separate_entries(self, project_dir: Path) -> None:
         await create_merge_queue_entry(pr_number=42, repo="owner/repo", project_dir=project_dir)
         await create_merge_queue_entry(pr_number=43, repo="owner/repo", project_dir=project_dir)
@@ -105,7 +103,6 @@ class TestCreateMergeQueueEntry:
 
 
 class TestLoadAndUpdateEntries:
-    @pytest.mark.asyncio
     async def test_update_status_changes_entry(self, project_dir: Path) -> None:
         entry_id = await create_merge_queue_entry(
             pr_number=42,
@@ -135,7 +132,6 @@ class TestLoadAndUpdateEntries:
 
 
 class TestPollCycle:
-    @pytest.mark.asyncio
     async def test_skips_when_rate_limited(self, project_dir: Path) -> None:
         monitor = _make_monitor(project_dir)
 
@@ -237,7 +233,6 @@ class TestCheckEntry:
 
         write.assert_awaited_once()
 
-    @pytest.mark.asyncio
     async def test_not_queued_merged_directly(self, project_dir: Path) -> None:
         monitor = _make_monitor(project_dir)
         entry = _make_entry()
@@ -254,7 +249,6 @@ class TestCheckEntry:
         mock_merged.assert_called_once_with(entry)
         mock_ejected.assert_not_called()
 
-    @pytest.mark.asyncio
     async def test_not_queued_not_merged_triggers_ejected(self, project_dir: Path) -> None:
         monitor = _make_monitor(project_dir)
         entry = _make_entry()
@@ -278,7 +272,6 @@ class TestCheckEntry:
 
 
 class TestHandleMerged:
-    @pytest.mark.asyncio
     async def test_deletes_branch_and_transitions_issue(self, project_dir: Path) -> None:
         entry_id = await create_merge_queue_entry(
             pr_number=42,
@@ -312,7 +305,6 @@ class TestHandleMerged:
         resolved_entries = await _load_queued_entries(project_dir)
         assert len(resolved_entries) == 0
 
-    @pytest.mark.asyncio
     async def test_adapter_construction_failure_still_marks_merged(self, project_dir: Path) -> None:
         """A ValueError from create_adapter() must not abort cleanup or leave the entry queued."""
         entry_id = await create_merge_queue_entry(
@@ -351,7 +343,6 @@ class TestHandleMerged:
 
 
 class TestHandleEjected:
-    @pytest.mark.asyncio
     async def test_updates_status_and_emits(self, project_dir: Path) -> None:
         await create_merge_queue_entry(
             pr_number=42,
@@ -384,7 +375,6 @@ class TestHandleEjected:
 
 
 class TestHandleTimeout:
-    @pytest.mark.asyncio
     async def test_updates_status_and_emits(self, project_dir: Path) -> None:
         await create_merge_queue_entry(
             pr_number=42,
@@ -415,7 +405,6 @@ class TestHandleTimeout:
 
 
 class TestCleanupLocalWorktree:
-    @pytest.mark.asyncio
     async def test_removes_worktree_if_exists(self, project_dir: Path) -> None:
         worktree_path = project_dir / ".claude" / "worktrees" / "10"
         worktree_path.mkdir(parents=True)
@@ -431,7 +420,6 @@ class TestCleanupLocalWorktree:
 
         mock_cleanup.assert_called_once_with(worktree_path, cwd=project_dir)
 
-    @pytest.mark.asyncio
     async def test_noop_if_no_issue(self, project_dir: Path) -> None:
         monitor = _make_monitor(project_dir)
         entry = {"issue_number": None}
@@ -451,7 +439,6 @@ class TestCleanupLocalWorktree:
 
 
 class TestRunLoop:
-    @pytest.mark.asyncio
     async def test_stops_on_event(self, project_dir: Path) -> None:
         monitor = _make_monitor(project_dir)
 
@@ -500,7 +487,6 @@ class TestNotify:
 
 
 class TestCheckMergeQueueMarkerFile:
-    @pytest.mark.asyncio
     async def test_creates_entry_from_marker(self, project_dir: Path) -> None:
         agent_control = project_dir / ".claude" / "agent-control"
         agent_control.mkdir(parents=True)
@@ -542,7 +528,6 @@ class TestCheckMergeQueueMarkerFile:
         )
         assert not marker.exists()
 
-    @pytest.mark.asyncio
     async def test_noop_when_no_cwd(self) -> None:
         agent = MagicMock()
         agent.cwd = None
@@ -556,7 +541,6 @@ class TestCheckMergeQueueMarkerFile:
 
         mock_create.assert_not_called()
 
-    @pytest.mark.asyncio
     async def test_noop_when_missing_pr_number(self, project_dir: Path) -> None:
         agent_control = project_dir / ".claude" / "agent-control"
         agent_control.mkdir(parents=True)
@@ -582,7 +566,6 @@ class TestCheckMergeQueueMarkerFile:
 
 
 class TestCheckMergeQueueOnFailure:
-    @pytest.mark.asyncio
     async def test_creates_entry_when_in_queue(self, project_dir: Path) -> None:
         agent = MagicMock()
         agent.project_dir = project_dir
@@ -622,7 +605,6 @@ class TestCheckMergeQueueOnFailure:
         assert status == "done"
         assert exit_code == 0
 
-    @pytest.mark.asyncio
     async def test_returns_unchanged_when_not_in_queue(self, project_dir: Path) -> None:
         agent = MagicMock()
         agent.project_dir = project_dir
@@ -650,7 +632,6 @@ class TestCheckMergeQueueOnFailure:
         assert status == "failed"
         assert exit_code == 1
 
-    @pytest.mark.asyncio
     async def test_returns_unchanged_when_no_repo(self, project_dir: Path) -> None:
         agent = MagicMock()
         agent.project_dir = project_dir
@@ -678,7 +659,6 @@ class TestCheckMergeQueueOnFailure:
 
 
 class TestMergeQueueEntryModel:
-    @pytest.mark.asyncio
     async def test_model_fields(self, tmp_path: Path) -> None:
         entry = MergeQueueEntry(
             pr_number=42,
@@ -729,7 +709,6 @@ class TestCreateMonitorsForMergeQueue:
 class TestTransitionIssueState:
     """Only the issues the merged PR body closes move to post_merge_state (#1340)."""
 
-    @pytest.mark.asyncio
     async def test_jira_calls_handle_post_merge_state_for_the_entry_ticket(self, project_dir: Path) -> None:
         """A Jira PR body carries no GitHub closing keyword, so the entry's ticket is the one moved.
 
@@ -767,7 +746,6 @@ class TestTransitionIssueState:
         cfg.task_source.type = task_source
         return cfg
 
-    @pytest.mark.asyncio
     async def test_github_reports_a_workflow_label_left_on_a_closed_issue(self, project_dir: Path) -> None:
         """The feed event names the label the strip could not remove (#1425)."""
         monitor = _make_monitor(project_dir)
@@ -781,7 +759,6 @@ class TestTransitionIssueState:
 
         assert actions == ["issue #10 moved to done", "issue #10 still labeled agent:in-review: remove by hand"]
 
-    @pytest.mark.asyncio
     async def test_github_unreadable_body_is_reported(self, project_dir: Path) -> None:
         monitor = _make_monitor(project_dir)
         with (
@@ -793,7 +770,6 @@ class TestTransitionIssueState:
 
         assert actions == ["issues not updated: the body of PR #42 could not be read"]
 
-    @pytest.mark.asyncio
     async def test_jira_without_a_ticket_does_nothing(self, project_dir: Path) -> None:
         monitor = _make_monitor(project_dir)
         with (
@@ -812,7 +788,6 @@ class TestTransitionIssueState:
 
 
 class TestCheckPrMergedDirectly:
-    @pytest.mark.asyncio
     async def test_returns_true_when_merged(self, project_dir: Path) -> None:
         monitor = _make_monitor(project_dir)
 
@@ -824,7 +799,6 @@ class TestCheckPrMergedDirectly:
 
         assert result is True
 
-    @pytest.mark.asyncio
     async def test_returns_false_on_error(self, project_dir: Path) -> None:
         monitor = _make_monitor(project_dir)
 
@@ -859,7 +833,6 @@ class TestRecoveryHelpers:
 
 
 class TestCheckEntryEdgeCases:
-    @pytest.mark.asyncio
     async def test_uses_entry_github_user_over_monitor_default(self, project_dir: Path) -> None:
         monitor = _make_monitor(project_dir)
         entry = _make_entry(github_user="entry-user")
@@ -892,7 +865,6 @@ class TestCheckEntryEdgeCases:
 
 
 class TestCleanupErrorHandling:
-    @pytest.mark.asyncio
     async def test_worktree_cleanup_handles_exception(self, project_dir: Path) -> None:
         worktree_path = project_dir / ".claude" / "worktrees" / "10"
         worktree_path.mkdir(parents=True)
@@ -914,7 +886,6 @@ class TestCleanupErrorHandling:
         assert [e["event"] for e in warnings] == ["merge_queue_monitor.worktree_cleanup_failed"]
         assert warnings[0]["path"] == str(worktree_path)
 
-    @pytest.mark.asyncio
     async def test_branch_delete_failure_does_not_block_merge(self, project_dir: Path) -> None:
         entry_id = await create_merge_queue_entry(
             pr_number=42,

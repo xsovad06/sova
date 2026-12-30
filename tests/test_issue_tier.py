@@ -88,7 +88,6 @@ class TestSpecComplexity:
 
 class TestTierIsRecordedOnTheRun:
     @pytest.mark.usefixtures("reset_db_rows")
-    @pytest.mark.asyncio
     async def test_engine_persists_the_tier_and_its_source_in_assessment_json(self, tmp_path: Path) -> None:
         """So a run's cost and review rounds can later be compared by the tier it was routed by."""
 

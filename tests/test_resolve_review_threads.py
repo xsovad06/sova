@@ -219,20 +219,17 @@ def _body(ctx: ExecutionContext) -> str:
 
 
 class TestHeadMoved:
-    @pytest.mark.asyncio
     async def test_head_equal_to_base_is_not_a_move(self, tmp_path: Path) -> None:
         ctx = _ctx(tmp_path)
         ctx.address_cycle_base_head = _HEAD
         with patch(f"{_MOD}.run", new=_git()):
             assert await _head_moved(ctx, _HEAD) is False
 
-    @pytest.mark.asyncio
     async def test_failed_tree_comparison_is_not_a_move(self, tmp_path: Path) -> None:
         ctx = _ctx(tmp_path)
         with patch(f"{_MOD}.run", new=_git(diff_rc=128)):
             assert await _head_moved(ctx, _HEAD) is False
 
-    @pytest.mark.asyncio
     async def test_remote_lookup_failure_is_not_a_move(self, tmp_path: Path) -> None:
         ctx = _ctx(tmp_path)
         with patch(f"{_MOD}.run", new=_git(remote=None)):
@@ -240,7 +237,6 @@ class TestHeadMoved:
 
 
 class TestLocalHeadAndRemoteTip:
-    @pytest.mark.asyncio
     async def test_remote_tip_without_branch_name_is_unknown(self, tmp_path: Path) -> None:
         ctx = _ctx(tmp_path)
         ctx.branch_name = ""
@@ -249,7 +245,6 @@ class TestLocalHeadAndRemoteTip:
             assert await _remote_tip(ctx) is None
         run_mock.assert_not_awaited()
 
-    @pytest.mark.asyncio
     async def test_remote_tip_falls_back_to_ambient_env_when_gh_is_missing(self, tmp_path: Path) -> None:
         ctx = _ctx(tmp_path)
         with (
@@ -265,7 +260,6 @@ class TestAlreadyReplied:
 
 
 class TestStepAppliesDecisions:
-    @pytest.mark.asyncio
     async def test_a_pushed_fix_closes_only_the_thread_its_decision_names(self, tmp_path: Path) -> None:
         """A and B touch the same file; only A has a verified decision, so B stays open."""
         t1, t2 = _thread("T1"), _thread("T2", body="another bug")
@@ -289,7 +283,6 @@ class TestStepAppliesDecisions:
         assert ctx.address_outcome["unprocessed"] == [{"ref": "thread:T2", "reason": "unprocessed"}]
         assert ctx.address_outcome["declined"] == ctx.address_outcome["pending"] == []
 
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("status", "reply_ok", "sent"),
         [("needs_input", True, True), ("declined", True, False), ("needs_input", False, False)],
@@ -309,7 +302,6 @@ class TestStepAppliesDecisions:
             assert notify.call_args.kwargs["kind"] == "needs_human"
             assert "PR #1063: 1 finding waits for your decision" in notify.call_args.args[2]
 
-    @pytest.mark.asyncio
     async def test_a_declined_thread_is_answered_and_resolved_and_needs_input_stays_open(self, tmp_path: Path) -> None:
         """The false-positive date finding is declined with its reason; the exporter finding awaits staging evidence.
 
@@ -347,7 +339,6 @@ class TestStepAppliesDecisions:
             "GitHub: 1 declined thread answered and resolved, 1 finding left open (1 needing input)" in result.summary
         )
 
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("github", "anchor"),
         [
@@ -383,7 +374,6 @@ class TestStepAppliesDecisions:
         assert ctx.address_outcome["github"] == "failed"
         assert ctx.address_outcome["counted"] is True
 
-    @pytest.mark.asyncio
     async def test_a_retried_failed_read_posts_its_marker_once(self, tmp_path: Path) -> None:
         ctx = _ctx(tmp_path, [_decision(_thread("T1"))])
         ctx.adapter.get_pr_reviews = AsyncMock(
@@ -398,7 +388,6 @@ class TestStepAppliesDecisions:
         ctx.adapter.post_pr_review.assert_not_awaited()
         assert ctx.address_outcome["counted"] is True
 
-    @pytest.mark.asyncio
     async def test_an_unreadable_review_list_posts_no_blind_marker(self, tmp_path: Path) -> None:
         ctx = _ctx(tmp_path, [_decision(_thread("T1"))])
         ctx.adapter.get_pr_reviews = AsyncMock(side_effect=RuntimeError("GitHub unavailable"))
@@ -409,7 +398,6 @@ class TestStepAppliesDecisions:
         assert "the cycle was not counted" in result.summary
         ctx.adapter.post_pr_review.assert_not_awaited()
 
-    @pytest.mark.asyncio
     async def test_a_lagging_api_head_is_read_again_until_it_shows_the_push(self, tmp_path: Path) -> None:
         thread = _thread("T1")
         ctx = _ctx(tmp_path, [_decision(thread)])
@@ -420,7 +408,6 @@ class TestStepAppliesDecisions:
         gh.resolve.assert_awaited_once()
         assert "Open:" not in _body(ctx)
 
-    @pytest.mark.asyncio
     async def test_an_api_head_that_never_shows_the_push_is_a_retryable_failure(self, tmp_path: Path) -> None:
         """Never a successful run that records every verified decision as stale."""
         thread = _thread("T1")
@@ -434,7 +421,6 @@ class TestStepAppliesDecisions:
         gh.resolve.assert_not_awaited()
         assert f"sova-addressed: sha={_HEAD}" in _body(ctx)
 
-    @pytest.mark.asyncio
     async def test_a_failed_resolve_fails_the_write_and_a_rerun_retries_only_it(self, tmp_path: Path) -> None:
         """The code fix landed; the GitHub write did not. A rerun resolves without a second reply or summary."""
         thread = _thread("T1")
@@ -463,7 +449,6 @@ class TestStepAppliesDecisions:
         resumed.adapter.post_pr_review.assert_not_awaited()
         assert "reviews/9" in " ".join(rerun.update.await_args.args)
 
-    @pytest.mark.asyncio
     async def test_a_repeated_completed_run_writes_nothing_new(self, tmp_path: Path) -> None:
         thread = _thread("T1", resolved=True, last_body=format_thread_reply(_HEAD))
         ctx = _ctx(tmp_path, [_decision(thread)])
@@ -479,7 +464,6 @@ class TestStepAppliesDecisions:
         # The rewritten summary keeps the pushed head's CI line.
         assert "CI on" in " ".join(gh.update.await_args.args)
 
-    @pytest.mark.asyncio
     async def test_rejected_decisions_are_reported(self, tmp_path: Path) -> None:
         ctx = _ctx(tmp_path, [])
         ctx.address_decision_errors = ["finding thread:T1 has more than one decision"]
@@ -488,7 +472,6 @@ class TestStepAppliesDecisions:
 
         assert "1 invalid decision" in result.summary
 
-    @pytest.mark.asyncio
     async def test_round_counts_only_sovas_own_earlier_summaries(self, tmp_path: Path) -> None:
         ctx = _ctx(tmp_path, [])
         reviews = [_summary_review(_BASE), _summary_review(_HEAD, login="someone", review_id=10)]
@@ -498,7 +481,6 @@ class TestStepAppliesDecisions:
         ctx.adapter.post_pr_review.assert_awaited_once()
         assert "## Address Review: Round 2" in _body(ctx)
 
-    @pytest.mark.asyncio
     async def test_missing_working_dir_resolves_nothing(self, tmp_path: Path) -> None:
         """A pruned worktree makes the spawn raise: no head is verified, so no decision holds."""
         thread = _thread("T1")
@@ -511,7 +493,6 @@ class TestStepAppliesDecisions:
         gh.reply.assert_not_awaited()
         assert "Open: the local head could not be read: re-assess." in _body(ctx)
 
-    @pytest.mark.asyncio
     async def test_no_cycle_recorded_does_nothing(self, tmp_path: Path) -> None:
         """A resume past address_review with nothing persisted must not post an empty summary."""
         ctx = _ctx(tmp_path)
@@ -522,7 +503,6 @@ class TestStepAppliesDecisions:
         assert result.success is True
         ctx.adapter.post_pr_review.assert_not_awaited()
 
-    @pytest.mark.asyncio
     async def test_nothing_posted_outside_address_review_pipeline(self, tmp_path: Path) -> None:
         """A custom configured pipeline including this step outside address-review must not post."""
         ctx = _ctx(tmp_path, [_decision(_thread("T1"))])
@@ -534,7 +514,6 @@ class TestStepAppliesDecisions:
         gh.reply.assert_not_awaited()
         ctx.adapter.post_pr_review.assert_not_awaited()
 
-    @pytest.mark.asyncio
     async def test_nothing_posted_without_a_pr(self, tmp_path: Path) -> None:
         ctx = _ctx(tmp_path)
         ctx.pr_number = None
@@ -543,7 +522,6 @@ class TestStepAppliesDecisions:
         assert result.success is True
         ctx.adapter.post_pr_review.assert_not_awaited()
 
-    @pytest.mark.asyncio
     async def test_can_skip_and_gate(self, tmp_path: Path) -> None:
         step = ResolveReviewThreadsStep()
         ctx = _ctx(tmp_path)
@@ -602,7 +580,6 @@ def _unrecorded(tmp_path: Path) -> ExecutionContext:
 class TestOverrideWithoutTheStep:
     """A persisted ``[pipelines] address_review`` list that predates the step still posts the marker once."""
 
-    @pytest.mark.asyncio
     async def test_resolve_external_reviews_posts_the_marker_exactly_once(self, tmp_path: Path) -> None:
         ctx = _unrecorded(tmp_path)
         engine = WorkflowEngine(steps=[_FakeAddress(), ResolveExternalReviewsStep()], ctx=ctx)
@@ -618,7 +595,6 @@ class TestOverrideWithoutTheStep:
         assert _body(ctx).startswith("<!-- sova-addressed")
         gh.resolve.assert_awaited_once()
 
-    @pytest.mark.asyncio
     async def test_fallback_fails_when_summary_post_fails(self, tmp_path: Path) -> None:
         ctx = _ctx(tmp_path)
         ctx.adapter.post_pr_review = AsyncMock(side_effect=RuntimeError("GitHub unavailable"))
@@ -631,7 +607,6 @@ class TestOverrideWithoutTheStep:
 
 
 class TestCodeResultAndLegacyRecords:
-    @pytest.mark.asyncio
     async def test_a_rerun_after_the_branch_moved_on_still_reports_the_push(self, tmp_path: Path) -> None:
         """An earlier attempt pushed, then failed; a person pushed on top before the rerun. SOVA's fix did reach the
         branch, so the code result stays pushed, while every decision is re-assessed at the new head."""
@@ -649,7 +624,6 @@ class TestCodeResultAndLegacyRecords:
         gh.resolve.assert_not_awaited()
         assert f"Open: the PR head moved to {_OTHER[:7]} after the decision: re-assess." in _body(ctx)
 
-    @pytest.mark.asyncio
     async def test_a_record_from_before_the_cycle_id_is_still_counted_once(self, tmp_path: Path) -> None:
         """A resume of a record with no cycle id whose read fails: the marker is still posted, under a new id."""
         ctx = _ctx(tmp_path, [_decision(_thread("T1"))])
@@ -673,7 +647,6 @@ class TestStampFoldResolveOnARealRepository:
     """AddressReviewStep stamps the pre-fold HEAD and the tree the fold commits; the pushed head is a new commit
     over that tree, and the verified decision still closes its thread."""
 
-    @pytest.mark.asyncio
     # Issue #1721: a force-added spec under an ignored folder once left the checked tree empty and the thread open.
     @pytest.mark.parametrize("fixed", ["README.md", ".claude/specs/1-spec.md"])
     async def test_a_verified_fix_closes_its_thread_after_the_fold(self, tmp_path: Path, fixed: str) -> None:
@@ -718,7 +691,6 @@ class TestStampFoldResolveOnARealRepository:
         # A thread left open: the round states no size, so it is never taken for a small final pass.
         assert "sova-addressed-lines" not in _body(ctx)
 
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(("rebase_edit", "lines"), [(False, 0), (True, 2)])
     async def test_the_summary_states_the_change_since_the_reviewed_commit(
         self, tmp_path: Path, rebase_edit: bool, lines: int
@@ -754,7 +726,6 @@ class TestALaterStepChangingOtherFilesOnARealRepository:
     """PR #1685 round 2: the validate step's pre-push fix changed the tree after the decisions were checked, and
     every finding was left open to re-assess. Only a decision whose file the step changed is set aside now."""
 
-    @pytest.mark.asyncio
     async def test_a_decline_on_a_file_the_step_left_alone_is_still_answered(self, tmp_path: Path) -> None:
         root = init_git_project(tmp_path / "project")
         add_origin(root, tmp_path / "origin.git")
@@ -793,7 +764,6 @@ class TestALaterStepChangingOtherFilesOnARealRepository:
 
 
 class TestTreeChangeNote:
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("variant", "tree", "expected"),
         [

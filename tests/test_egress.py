@@ -82,19 +82,16 @@ class TestAdapterEgressIntegration:
         adapter.create_issue = TaskAdapter.create_issue.__get__(adapter)
         return adapter
 
-    @pytest.mark.asyncio()
     async def test_post_comment_blocks_in_block_mode(self, mock_adapter: AsyncMock) -> None:
         with patch("sova.adapters.base._get_egress_mode", return_value="block"):
             await mock_adapter.post_comment("42", "api_key=sk-abcdef1234567890")
             mock_adapter._do_post_comment.assert_not_called()
 
-    @pytest.mark.asyncio()
     async def test_post_comment_passes_in_off_mode(self, mock_adapter: AsyncMock) -> None:
         with patch("sova.adapters.base._get_egress_mode", return_value="off"):
             await mock_adapter.post_comment("42", "api_key=sk-abcdef1234567890")
             mock_adapter._do_post_comment.assert_called_once_with("42", "api_key=sk-abcdef1234567890")
 
-    @pytest.mark.asyncio()
     async def test_post_pr_review_filters_inline_comments(self, mock_adapter: AsyncMock) -> None:
         comments = [
             {"path": "main.py", "line": 10, "body": "Fix: password=hunter2abc"},
@@ -107,32 +104,27 @@ class TestAdapterEgressIntegration:
             assert "hunter2abc" not in call_comments[0]["body"]
             assert call_comments[1]["body"] == "This looks fine"
 
-    @pytest.mark.asyncio()
     async def test_post_pr_review_blocks_if_comment_has_secret(self, mock_adapter: AsyncMock) -> None:
         comments = [{"path": "main.py", "line": 10, "body": "password=hunter2abc"}]
         with patch("sova.adapters.base._get_egress_mode", return_value="block"):
             assert await mock_adapter.post_pr_review(1, "Clean body", "COMMENT", comments) is False
             mock_adapter._do_post_pr_review.assert_not_called()
 
-    @pytest.mark.asyncio()
     async def test_post_pr_comment_blocks_in_block_mode(self, mock_adapter: AsyncMock) -> None:
         with patch("sova.adapters.base._get_egress_mode", return_value="block"):
             await mock_adapter.post_pr_comment(1, "api_key=sk-abcdef1234567890")
             mock_adapter._do_post_pr_comment.assert_not_called()
 
-    @pytest.mark.asyncio()
     async def test_post_pr_review_blocks_if_body_has_secret(self, mock_adapter: AsyncMock) -> None:
         with patch("sova.adapters.base._get_egress_mode", return_value="block"):
             assert await mock_adapter.post_pr_review(1, "password=hunter2abc", "COMMENT", []) is False
             mock_adapter._do_post_pr_review.assert_not_called()
 
-    @pytest.mark.asyncio()
     async def test_edit_body_blocks_in_block_mode(self, mock_adapter: AsyncMock) -> None:
         with patch("sova.adapters.base._get_egress_mode", return_value="block"):
             await mock_adapter.edit_body("42", "password=mysecretvalue")
             mock_adapter._do_edit_body.assert_not_called()
 
-    @pytest.mark.asyncio()
     async def test_create_issue_filters_body(self, mock_adapter: AsyncMock) -> None:
         mock_adapter._do_create_issue.return_value = Task(id="1", title="Test")
         with patch("sova.adapters.base._get_egress_mode", return_value="warn"):
@@ -140,13 +132,11 @@ class TestAdapterEgressIntegration:
             call_body = mock_adapter._do_create_issue.call_args[0][1]
             assert "secret123" not in call_body
 
-    @pytest.mark.asyncio()
     async def test_create_issue_blocks_title_raises(self, mock_adapter: AsyncMock) -> None:
         with patch("sova.adapters.base._get_egress_mode", return_value="block"):
             with pytest.raises(RuntimeError, match="Egress filter blocked issue title"):
                 await mock_adapter.create_issue("api_key=sk-abcdef1234567890", body="clean body")
 
-    @pytest.mark.asyncio()
     async def test_create_issue_blocked_body_raises(self, mock_adapter: AsyncMock) -> None:
         with patch("sova.adapters.base._get_egress_mode", return_value="block"):
             with pytest.raises(RuntimeError, match="Egress filter blocked issue body"):

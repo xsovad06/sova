@@ -45,7 +45,6 @@ def _github_cfg() -> MagicMock:
     return cfg
 
 
-@pytest.mark.asyncio
 async def test_multi_project_cache_isolation():
     task = _make_task("1")
     mock_adapter = AsyncMock()
@@ -65,7 +64,6 @@ async def test_multi_project_cache_isolation():
     assert str(Path("/proj-b")) in queue_service._queue_cache
 
 
-@pytest.mark.asyncio
 async def test_queue_passes_paginate_true():
     task = _make_task("1")
     mock_adapter = AsyncMock()
@@ -85,7 +83,6 @@ async def test_queue_passes_paginate_true():
     assert filters_arg.paginate is True
 
 
-@pytest.mark.asyncio
 async def test_last_run_refreshed_while_task_list_cached():
     """A run reaching awaiting_approval must show on the next call, not after the TTL (#1149)."""
     task = _make_task("1148", "triaged")
@@ -111,7 +108,6 @@ async def test_last_run_refreshed_while_task_list_cached():
     assert second[0]["last_run"]["status"] == "awaiting_approval"
 
 
-@pytest.mark.asyncio
 async def test_spec_status_reenriched_on_every_call():
     task = _make_task("1", "researched")
     mock_adapter = AsyncMock()
@@ -147,7 +143,6 @@ class TestInvalidateQueueCache:
         assert other in queue_service._queue_cache
 
 
-@pytest.mark.asyncio
 async def test_unreadable_run_history_marks_every_item_runs_unknown():
     """A failed history read is None, not {}: each item says the history is unknown, never "no runs" (#1425)."""
     task = _make_task("1")

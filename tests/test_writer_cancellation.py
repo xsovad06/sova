@@ -93,7 +93,6 @@ async def _cancel_mid_flush(flush_coro_factory, delay: float) -> None:
         await asyncio.wait(pending, timeout=10)
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("delay", _CANCEL_DELAYS)
 async def test_output_writer_cancel_does_not_strand_write_lock(tmp_path: Path, delay: float) -> None:
     project = await _make_project(tmp_path, f"out{delay}")
@@ -113,7 +112,6 @@ async def test_output_writer_cancel_does_not_strand_write_lock(tmp_path: Path, d
     assert _row_count(project, "output_lines") in (0, 1500)
 
 
-@pytest.mark.asyncio
 async def test_output_writer_timed_flush_rearms_after_its_insert_is_cancelled(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -146,7 +144,6 @@ async def test_output_writer_timed_flush_rearms_after_its_insert_is_cancelled(
     await writer.close()
 
 
-@pytest.mark.asyncio
 async def test_output_writer_timed_flush_crash_does_not_stop_close_from_persisting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -178,7 +175,6 @@ async def test_output_writer_timed_flush_crash_does_not_stop_close_from_persisti
     assert _row_count(project, "output_lines") == 1
 
 
-@pytest.mark.asyncio
 async def test_output_writer_two_writers_on_one_run_store_unique_contiguous_line_numbers(tmp_path: Path) -> None:
     """The engine and the dashboard both persist a pipeline run's output; their flushes must not collide."""
     project = await _make_project(tmp_path, "two-writers")
@@ -206,7 +202,6 @@ async def test_output_writer_two_writers_on_one_run_store_unique_contiguous_line
     assert len({text for _, text in rows}) == 12
 
 
-@pytest.mark.asyncio
 async def test_output_writer_explicit_flush_success_resets_the_backoff(tmp_path: Path) -> None:
     """A successful flush from any caller (not only the timer) ends the failure streak."""
     project = await _make_project(tmp_path, "backoff-reset")
@@ -223,7 +218,6 @@ async def test_output_writer_explicit_flush_success_resets_the_backoff(tmp_path:
     await writer.close()
 
 
-@pytest.mark.asyncio
 async def test_output_writer_close_persists_every_accepted_line(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -245,7 +239,6 @@ async def test_output_writer_close_persists_every_accepted_line(
     assert _row_count(project, "output_lines") == 1
 
 
-@pytest.mark.asyncio
 async def test_output_writer_close_stops_after_a_failed_final_flush(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -267,7 +260,6 @@ async def test_output_writer_close_stops_after_a_failed_final_flush(
     assert [text for text, _ in writer._buffer] == ["kept"]
 
 
-@pytest.mark.asyncio
 async def test_output_writer_detached_failure_does_not_reuse_committed_line_numbers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -322,7 +314,6 @@ async def test_output_writer_detached_failure_does_not_reuse_committed_line_numb
     assert times[1] <= times[0]
 
 
-@pytest.mark.asyncio
 async def test_output_writer_cancelled_close_keeps_the_timer_armable(tmp_path: Path) -> None:
     """A close() cancelled while it waits for a running timed flush leaves the writer open and still timed."""
     project = await _make_project(tmp_path, "close-cancel")
@@ -352,7 +343,6 @@ async def test_output_writer_cancelled_close_keeps_the_timer_armable(tmp_path: P
     await writer.close()
 
 
-@pytest.mark.asyncio
 async def test_resource_writer_detached_flush_failure_is_observed_and_rebuffered(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -392,7 +382,6 @@ async def test_resource_writer_detached_flush_failure_is_observed_and_rebuffered
     assert writer._buffer == [sample]
 
 
-@pytest.mark.asyncio
 async def test_resource_writer_detached_summary_failure_is_logged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -434,7 +423,6 @@ async def test_resource_writer_detached_summary_failure_is_logged(
     )
 
 
-@pytest.mark.asyncio
 async def test_resource_writer_summary_cancel_does_not_strand_write_lock(tmp_path: Path) -> None:
     """write_summary runs on the same cancellable agent-exit path as flush.
 
@@ -469,7 +457,6 @@ async def test_resource_writer_summary_cancel_does_not_strand_write_lock(tmp_pat
     assert _write_lock_available(project), "cancelling write_summary() left the SQLite write lock held"
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("delay", _CANCEL_DELAYS)
 async def test_resource_writer_cancel_does_not_strand_write_lock(tmp_path: Path, delay: float) -> None:
     project = await _make_project(tmp_path, f"res{delay}")

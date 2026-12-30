@@ -112,7 +112,6 @@ class TestSettingsMeta:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
 class TestFleetServiceMissingDB:
     async def test_db_missing_skips_project(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Project dir exists but no sova.db: project added to skipped list."""
@@ -130,7 +129,6 @@ class TestFleetServiceMissingDB:
         assert result.projects_skipped == ["proj-a"]
 
 
-@pytest.mark.asyncio
 class TestFleetServiceSingleProject:
     async def test_single_project_basic(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Single project with runs, steps, failures, costs."""
@@ -195,7 +193,6 @@ class TestFleetServiceSingleProject:
         assert result.cost_by_project[0].avg_cost_per_run == round(Decimal("2.50") / 3, 6)
 
 
-@pytest.mark.asyncio
 class TestFleetServiceIncompatibleDB:
     async def test_missing_tables_skips(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """DB exists but has no SOVA tables: added to skipped."""
@@ -226,7 +223,6 @@ class TestFleetServiceIncompatibleDB:
         assert result.total_runs == 0
 
 
-@pytest.mark.asyncio
 class TestFleetServiceCaching:
     async def test_cache_returns_same_result(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Cached result is returned within TTL."""
@@ -263,7 +259,6 @@ class TestFleetServiceCaching:
         assert scan_count == 1  # Only one scan happened
 
 
-@pytest.mark.asyncio
 class TestFleetServiceRetries:
     async def test_retry_success_rate(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Runs with resumed_from_id are counted for retry success rate."""
@@ -320,7 +315,6 @@ async def _create_minimal_db(db_path: Path, extra_sql: str = "") -> None:
     await engine.dispose()
 
 
-@pytest.mark.asyncio
 class TestFleetServiceQueryTimeout:
     async def test_timeout_skips_project(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Project whose query times out is added to skipped."""
@@ -346,7 +340,6 @@ class TestFleetServiceQueryTimeout:
         assert "slow" in result.projects_skipped
 
 
-@pytest.mark.asyncio
 class TestFleetServiceQueryStepsFailed:
     async def test_query_steps_exception_returns_empty(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """_query_steps exception returns empty list when table is missing."""

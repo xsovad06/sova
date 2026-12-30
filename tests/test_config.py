@@ -341,7 +341,6 @@ async def _load_all_settings(session: object) -> dict[str, object] | None:
     return _rows_to_nested(result.scalars().all())
 
 
-@pytest.mark.asyncio
 @pytest.mark.usefixtures("reset_db_rows")
 class TestSaveConfigToDbAsync:
     async def test_jira_to_github_removes_stale_keys_async(self) -> None:

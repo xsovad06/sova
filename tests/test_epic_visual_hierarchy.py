@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, Mock, patch
 
-import pytest
-
 from sova.adapters.base import Task, TaskState
 from sova.adapters.priority import Priority
 from sova.supervisor.dependency_graph import DependencyGraph
@@ -33,7 +31,6 @@ def _task(
 class TestEpicAutoClose:
     """Test that epics are auto-closed when all children are done."""
 
-    @pytest.mark.asyncio
     async def test_epic_not_closed_when_child_open(self) -> None:
         """Epic remains open when any child is not DONE."""
         tasks = [
@@ -59,7 +56,6 @@ class TestEpicAutoClose:
         assert len(results) == 0
         mock_adapter.transition_state.assert_not_called()
 
-    @pytest.mark.asyncio
     async def test_epic_without_children_not_closed(self) -> None:
         """Epic with no children is never auto-closed."""
         tasks = [_task(1, labels=["type: epic"], state=TaskState.TRIAGED, body="")]
@@ -81,7 +77,6 @@ class TestEpicAutoClose:
         assert len(results) == 0
         mock_adapter.transition_state.assert_not_called()
 
-    @pytest.mark.asyncio
     async def test_already_closed_epic_skipped(self) -> None:
         """Epic that is already DONE is not re-closed."""
         tasks = [
@@ -106,7 +101,6 @@ class TestEpicAutoClose:
         assert len(results) == 0
         mock_adapter.transition_state.assert_not_called()
 
-    @pytest.mark.asyncio
     async def test_epic_closed_with_unmilestoned_children(self) -> None:
         """Epic is closed when all unmilestoned children are DONE.
 
@@ -143,7 +137,6 @@ class TestEpicAutoClose:
         assert results[0]["closed"] is True
         mock_adapter.transition_state.assert_called_once_with("1", TaskState.DONE)
 
-    @pytest.mark.asyncio
     async def test_epic_close_transition_failure(self) -> None:
         """Epic transition failure is logged but doesn't raise."""
         tasks = [
@@ -170,7 +163,6 @@ class TestEpicAutoClose:
         assert results[0]["closed"] is False
         mock_adapter.transition_state.assert_called_once()
 
-    @pytest.mark.asyncio
     async def test_epic_graph_build_failure_returns_empty(self) -> None:
         """Graph build failure fails open with empty result list."""
         mock_adapter = AsyncMock()

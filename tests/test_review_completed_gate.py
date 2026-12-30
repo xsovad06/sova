@@ -5,8 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-import pytest
-
 from sova.supervisor.gates.review_completed import (
     _has_human_approval,
     _has_sova_label,
@@ -57,7 +55,6 @@ class TestHasHumanApproval:
 
 
 class TestCheckReviewCompletedGate:
-    @pytest.mark.asyncio
     async def test_revise_review_marker_still_satisfies_gate(self, tmp_path: Path) -> None:
         """Documents the known residual gap (module docstring): source 2 is verdict-blind
         by design (issue #993 scope excludes reworking _has_review_marker(), overlaps #991),
@@ -84,7 +81,6 @@ class TestCheckReviewCompletedGate:
             )
         assert result is None
 
-    @pytest.mark.asyncio
     async def test_blocks_with_unresolved_threads_despite_sova_label(self, tmp_path: Path) -> None:
         """Unresolved review threads block integration even with an approved label."""
         pr_data = {"thread_total": 3, "thread_resolved": 1}
@@ -99,7 +95,6 @@ class TestCheckReviewCompletedGate:
         assert result.gate == "review_completed"
         assert "unresolved" in result.detail.lower()
 
-    @pytest.mark.asyncio
     async def test_passes_with_human_approval(self, tmp_path: Path) -> None:
         verdict = {"has_sova_review": False, "verdict": None}
         pr_data = {
@@ -122,7 +117,6 @@ class TestCheckReviewCompletedGate:
             )
         assert result is None
 
-    @pytest.mark.asyncio
     async def test_db_error_falls_through(self, tmp_path: Path) -> None:
         with patch(
             "sova.work.verdict.resolve_sova_verdict",
@@ -139,7 +133,6 @@ class TestCheckReviewCompletedGate:
         assert result is not None
         assert result.gate == "review_completed"
 
-    @pytest.mark.asyncio
     async def test_passes_with_no_pr_data_fetched(self, tmp_path: Path) -> None:
         """No pr_data at all (e.g. a transient enrichment failure) is treated as
         zero unresolved threads and falls through to the other review sources,
@@ -153,7 +146,6 @@ class TestCheckReviewCompletedGate:
         )
         assert result is None
 
-    @pytest.mark.asyncio
     async def test_blocks_with_unresolvable_thread_counts(self, tmp_path: Path) -> None:
         """pr_data present but thread_total/thread_resolved explicitly None (API
         fetch succeeded but data is unusable) is genuinely unknown and must fail

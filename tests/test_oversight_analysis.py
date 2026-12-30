@@ -188,7 +188,6 @@ class TestFindingFromDict:
 
 
 class TestAnalyzeSnapshot:
-    @pytest.mark.asyncio
     async def test_invalid_json_returns_error(self, db_session) -> None:
         provider = _make_provider("this is not json")
 
@@ -201,7 +200,6 @@ class TestAnalyzeSnapshot:
         assert error is not None
         assert "partial" in error
 
-    @pytest.mark.asyncio
     async def test_deduplication(self, db_session) -> None:
         # Pre-seed a finding with the same title
         async with db_session() as session:
@@ -249,7 +247,6 @@ class TestAnalyzeSnapshot:
             titles = {f.title for f in all_findings}
             assert titles == {"Existing finding", "New finding"}
 
-    @pytest.mark.asyncio
     async def test_llm_exception_returns_error(self, db_session) -> None:
         provider = AsyncMock()
         provider.invoke = AsyncMock(side_effect=RuntimeError("LLM down"))
@@ -263,7 +260,6 @@ class TestAnalyzeSnapshot:
         assert error is not None
         assert "partial" in error
 
-    @pytest.mark.asyncio
     async def test_skips_invalid_entries(self, db_session) -> None:
         findings_json = json.dumps(
             [
@@ -385,7 +381,6 @@ class TestFindingFromDictEdgeCases:
 
 
 class TestPersistFindings:
-    @pytest.mark.asyncio
     async def test_persist_failure_returns_zero(self) -> None:
         finding = OversightFinding(
             run_id="run-x",
@@ -407,7 +402,6 @@ class TestPersistFindings:
 
 
 class TestAnalyzeSnapshotEdgeCases:
-    @pytest.mark.asyncio
     async def test_dedup_query_failure_still_works(self, db_session) -> None:
         """When dedup query fails, analysis proceeds without dedup."""
         findings_json = json.dumps([{"title": "Finding", "scope": "global"}])
@@ -427,7 +421,6 @@ class TestAnalyzeSnapshotEdgeCases:
         assert error is None
         assert len(result) == 1
 
-    @pytest.mark.asyncio
     async def test_persistence_failure_returns_partial(self, db_session) -> None:
         """When findings exist but persistence fails, return partial error."""
         findings_json = json.dumps([{"title": "Persist fail", "scope": "global"}])
@@ -473,7 +466,6 @@ class TestOversightAgentUnit:
         assert "Be strict about failures" in prompt
         assert "Operations Persona" in prompt
 
-    @pytest.mark.asyncio
     async def test_record_error_safe_swallows_exception(self) -> None:
         agent = OversightAgent(config=OversightConfig())
 
@@ -531,7 +523,6 @@ class TestConfigReload:
 class TestFingerprintCrossCheck:
     """Tests for _find_existing_issue_by_fingerprint in actions."""
 
-    @pytest.mark.asyncio
     async def test_returns_none_when_no_match(self) -> None:
         mock_session = AsyncMock()
         mock_result = MagicMock()

@@ -72,13 +72,11 @@ class TestCheckPushPermission:
         yield
         _push_permission_cache.clear()
 
-    @pytest.mark.asyncio
     async def test_returns_unknown_when_no_repo(self) -> None:
         result = await check_push_permission("")
         assert result.permission is PushPermission.UNKNOWN
         assert result.checked_as is None
 
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("returncode", "stdout", "stderr", "expected"),
         [
@@ -103,7 +101,6 @@ class TestCheckPushPermission:
         result = await check_push_permission("owner/repo")
         assert result.permission is PushPermission[expected]
 
-    @pytest.mark.asyncio
     @patch("sova.utils.gh.run", new_callable=AsyncMock)
     async def test_returns_unknown_when_gh_not_installed(self, mock_run: AsyncMock) -> None:
         mock_run.side_effect = FileNotFoundError("gh not found")
@@ -111,7 +108,6 @@ class TestCheckPushPermission:
         result = await check_push_permission("owner/repo")
         assert result.permission is PushPermission.UNKNOWN
 
-    @pytest.mark.asyncio
     @patch("sova.utils.gh.run", new_callable=AsyncMock)
     async def test_skips_api_call_for_ssh_remote(self, mock_run: AsyncMock, tmp_path: Path) -> None:
         """check_push_permission() verifies a GitHub REST API token, which has no
@@ -130,7 +126,6 @@ class TestCheckPushPermission:
         assert result.permission is PushPermission.UNKNOWN
         mock_run.assert_called_once()
 
-    @pytest.mark.asyncio
     @patch("sova.utils.gh.run", new_callable=AsyncMock)
     async def test_checks_api_for_https_remote(self, mock_run: AsyncMock, tmp_path: Path) -> None:
         def fake_run(*args: str, **kwargs: object) -> ShellResult:
@@ -145,7 +140,6 @@ class TestCheckPushPermission:
         assert result.permission is PushPermission.ALLOWED
         assert mock_run.call_count == 2
 
-    @pytest.mark.asyncio
     @patch("sova.utils.gh.resolve_gh_env", new_callable=AsyncMock)
     @patch("sova.utils.gh.run", new_callable=AsyncMock)
     async def test_caches_confirmed_result_across_calls(self, mock_run: AsyncMock, mock_env: AsyncMock) -> None:
@@ -162,7 +156,6 @@ class TestCheckPushPermission:
         assert second.permission is PushPermission.DENIED
         mock_run.assert_called_once()
 
-    @pytest.mark.asyncio
     @patch("sova.utils.gh.run", new_callable=AsyncMock)
     async def test_does_not_cache_ambient_result(self, mock_run: AsyncMock) -> None:
         """CodeRabbit: when checked_as is None (no user configured, or a
@@ -181,7 +174,6 @@ class TestCheckPushPermission:
         assert second.permission is PushPermission.DENIED
         assert mock_run.call_count == 2
 
-    @pytest.mark.asyncio
     @patch("sova.utils.gh.resolve_gh_env", new_callable=AsyncMock)
     async def test_returns_unknown_when_gh_not_installed_for_configured_user(self, mock_env: AsyncMock) -> None:
         """resolve_gh_env(github_user) itself raises OSError (gh binary
@@ -195,7 +187,6 @@ class TestCheckPushPermission:
         assert result.permission is PushPermission.UNKNOWN
         assert result.checked_as is None
 
-    @pytest.mark.asyncio
     @patch("sova.supervisor.github_quota.track_rate_limit")
     @patch("sova.utils.gh.resolve_gh_env", new_callable=AsyncMock)
     @patch("sova.utils.gh.run", new_callable=AsyncMock)
@@ -222,7 +213,6 @@ class TestCheckPushPermission:
 
 
 class TestCheckGitIdentity:
-    @pytest.mark.asyncio
     @patch("sova.utils.shell.run", new_callable=AsyncMock)
     async def test_both_configured(self, mock_run: AsyncMock) -> None:
         mock_run.side_effect = [
@@ -235,7 +225,6 @@ class TestCheckGitIdentity:
         assert result.email == "test@example.com"
         assert result.missing_fields == []
 
-    @pytest.mark.asyncio
     @patch("sova.utils.shell.run", new_callable=AsyncMock)
     async def test_oserror_returns_empty_identity(self, mock_run: AsyncMock) -> None:
         mock_run.side_effect = OSError("No such file or directory")

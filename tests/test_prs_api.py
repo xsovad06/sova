@@ -29,7 +29,6 @@ pytestmark = pytest.mark.usefixtures("reset_db_rows")
 class TestResolveIssueFromPr:
     """Tests for _resolve_issue_from_pr in agent_lifecycle."""
 
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("pr_number", "pr_body", "branch", "refs", "is_issue", "expected"),
         [
@@ -95,7 +94,6 @@ class TestResolveIssueFromPr:
         result = await _resolve_issue_from_pr(pr_number, tmp_path)
         assert result == expected
 
-    @pytest.mark.asyncio
     async def test_skips_pr_ref_returns_second_valid_issue(self, tmp_path, monkeypatch) -> None:
         """When the first reference is a PR, evaluate subsequent matches and return the first valid issue."""
         mock_result = AsyncMock()
@@ -108,7 +106,6 @@ class TestResolveIssueFromPr:
         result = await _resolve_issue_from_pr(341, tmp_path)
         assert result == "42"
 
-    @pytest.mark.asyncio
     async def test_falls_back_to_title_when_body_and_branch_name_no_issue(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -122,7 +119,6 @@ class TestResolveIssueFromPr:
 
         assert await _resolve_issue_from_pr(99, tmp_path) == "31"
 
-    @pytest.mark.asyncio
     @pytest.mark.parametrize("stdout", ["not json", "[1, 2]", "null"])
     async def test_returns_empty_on_malformed_payload(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stdout: str

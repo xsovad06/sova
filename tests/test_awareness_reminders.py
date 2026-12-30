@@ -36,14 +36,12 @@ def reminders_provider(awareness_config: AwarenessConfig) -> RemindersProvider:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
 @patch("sys.platform", "darwin")
 @patch("shutil.which", return_value=None)
 async def test_is_configured_macos_without_osascript(mock_which, reminders_provider: RemindersProvider) -> None:
     assert await reminders_provider.is_configured() is False
 
 
-@pytest.mark.asyncio
 @patch("sys.platform", "linux")
 async def test_is_configured_non_macos(reminders_provider: RemindersProvider) -> None:
     assert await reminders_provider.is_configured() is False
@@ -59,7 +57,6 @@ def _build_jxa_output(reminders: list[dict]) -> str:
     return json.dumps(reminders)
 
 
-@pytest.mark.asyncio
 @patch("sys.platform", "darwin")
 @patch("shutil.which", return_value="/usr/bin/osascript")
 @patch("sova.awareness.providers.reminders.run")
@@ -94,7 +91,6 @@ async def test_fetch_overdue_reminder(mock_run: AsyncMock, _mock_which, reminder
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
 @patch("sys.platform", "darwin")
 @patch("shutil.which", return_value="/usr/bin/osascript")
 @patch("sova.awareness.providers.reminders.run")
@@ -104,7 +100,6 @@ async def test_fetch_malformed_json(mock_run: AsyncMock, _mock_which, reminders_
     assert items == []
 
 
-@pytest.mark.asyncio
 @patch("sys.platform", "darwin")
 @patch("shutil.which", return_value="/usr/bin/osascript")
 @patch("sova.awareness.providers.reminders.run")
@@ -114,7 +109,6 @@ async def test_fetch_osascript_failure(mock_run: AsyncMock, _mock_which, reminde
     assert items == []
 
 
-@pytest.mark.asyncio
 @patch("sys.platform", "darwin")
 @patch("shutil.which", return_value="/usr/bin/osascript")
 @patch("sova.awareness.providers.reminders.run")
@@ -136,7 +130,6 @@ async def test_fetch_reminder_no_due_date(
     assert items[0].title == "Has due date"
 
 
-@pytest.mark.asyncio
 @patch("sys.platform", "darwin")
 @patch("shutil.which", return_value="/usr/bin/osascript")
 @patch("sova.awareness.providers.reminders.run")
@@ -155,7 +148,6 @@ async def test_fetch_reminder_invalid_due_date(
     assert items == []
 
 
-@pytest.mark.asyncio
 @patch("sys.platform", "darwin")
 @patch("shutil.which", return_value="/usr/bin/osascript")
 @patch("sova.awareness.providers.reminders.run")
@@ -187,7 +179,6 @@ async def test_fetch_multiple_lists(mock_run: AsyncMock, _mock_which) -> None:
     assert '"Work"' in script_arg and '"Personal"' in script_arg
 
 
-@pytest.mark.asyncio
 @patch("sys.platform", "darwin")
 @patch("shutil.which", return_value="/usr/bin/osascript")
 @patch("sova.awareness.providers.reminders.run")
@@ -209,7 +200,6 @@ async def test_fetch_utc_z_suffix_converts_to_local(
     assert items[0].urgency == 1
 
 
-@pytest.mark.asyncio
 @patch("sys.platform", "darwin")
 @patch("shutil.which", return_value="/usr/bin/osascript")
 @patch("sova.awareness.providers.reminders.run")
@@ -223,7 +213,6 @@ async def test_fetch_run_exception_returns_empty(
     assert items == []
 
 
-@pytest.mark.asyncio
 @patch("sys.platform", "darwin")
 @patch("shutil.which", return_value="/usr/bin/osascript")
 @patch("sova.awareness.providers.reminders.run")
@@ -237,7 +226,6 @@ async def test_fetch_non_list_json_returns_empty(
     assert items == []
 
 
-@pytest.mark.asyncio
 @patch("sys.platform", "linux")
 @patch("sova.awareness.providers.reminders.run")
 async def test_fetch_on_non_macos_returns_empty(mock_run: AsyncMock, reminders_provider: RemindersProvider) -> None:

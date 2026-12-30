@@ -108,7 +108,6 @@ def _status_context(state: str) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("github_user", "expected"),
     [pytest.param("testuser", True, id="user-set"), pytest.param("", False, id="false-when-empty")],
@@ -124,7 +123,6 @@ async def test_is_configured(github_user: str, expected: bool) -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
 async def test_fetch_items_empty_when_no_user() -> None:
     cfg = AwarenessConfig(pr_github_user="")
     provider = PRStatusProvider(cfg)
@@ -132,7 +130,6 @@ async def test_fetch_items_empty_when_no_user() -> None:
     assert items == []
 
 
-@pytest.mark.asyncio
 async def test_fetch_items_empty_when_no_projects(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("sova.awareness.providers.pr_status.list_projects", lambda: {})
     cfg = AwarenessConfig(pr_github_user="testuser")
@@ -141,7 +138,6 @@ async def test_fetch_items_empty_when_no_projects(monkeypatch: pytest.MonkeyPatc
     assert items == []
 
 
-@pytest.mark.asyncio
 async def test_fetch_items_skips_non_github_projects(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     project_dir = tmp_path / "proj"
     project_dir.mkdir()
@@ -360,7 +356,6 @@ class TestParseGhTimestamp:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
 async def test_fetch_items_integration(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     """End-to-end test with mocked shell and config."""
     project_dir = tmp_path / "myproject"
@@ -422,7 +417,6 @@ async def test_fetch_items_integration(monkeypatch: pytest.MonkeyPatch, tmp_path
     assert merged.metadata["merged"] is True
 
 
-@pytest.mark.asyncio
 async def test_fetch_items_multiple_projects(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     """Items from multiple projects are aggregated."""
     for name in ("alpha", "beta"):
@@ -541,7 +535,6 @@ class TestResolveTargets:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
 async def test_safe_fetch_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     """Timeout returns empty list."""
 
@@ -557,7 +550,6 @@ async def test_safe_fetch_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     assert result == []
 
 
-@pytest.mark.asyncio
 async def test_safe_fetch_exception(monkeypatch: pytest.MonkeyPatch) -> None:
     """Unexpected exception returns empty list."""
 
@@ -576,7 +568,6 @@ async def test_safe_fetch_exception(monkeypatch: pytest.MonkeyPatch) -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
 async def test_fetch_open_prs_parse_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     """Invalid JSON from gh pr list returns empty list."""
 
@@ -588,7 +579,6 @@ async def test_fetch_open_prs_parse_failure(monkeypatch: pytest.MonkeyPatch) -> 
     assert result == []
 
 
-@pytest.mark.asyncio
 async def test_fetch_review_requested_parse_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     """Invalid JSON from search returns empty set."""
 
@@ -600,7 +590,6 @@ async def test_fetch_review_requested_parse_failure(monkeypatch: pytest.MonkeyPa
     assert result == set()
 
 
-@pytest.mark.asyncio
 async def test_fetch_review_requested_command_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     """Failed search command returns empty set."""
 
@@ -612,7 +601,6 @@ async def test_fetch_review_requested_command_failure(monkeypatch: pytest.Monkey
     assert result == set()
 
 
-@pytest.mark.asyncio
 async def test_fetch_merged_prs_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     """Failed merged PR fetch returns empty list."""
 
@@ -624,7 +612,6 @@ async def test_fetch_merged_prs_failure(monkeypatch: pytest.MonkeyPatch) -> None
     assert result == []
 
 
-@pytest.mark.asyncio
 async def test_fetch_merged_prs_parse_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     """Invalid JSON from merged PR list returns empty list."""
 
@@ -636,7 +623,6 @@ async def test_fetch_merged_prs_parse_failure(monkeypatch: pytest.MonkeyPatch) -
     assert result == []
 
 
-@pytest.mark.asyncio
 async def test_fetch_open_prs_command_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     """Failed open PR list returns empty list."""
 

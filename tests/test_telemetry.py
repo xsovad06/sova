@@ -56,7 +56,6 @@ def _make_payload(**overrides) -> dict:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
 class TestTelemetryAuth:
     async def test_no_token_configured_returns_503(self, dashboard_app, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv("SOVA_TELEMETRY_TOKEN", raising=False)
@@ -123,7 +122,6 @@ class TestTelemetryAuth:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
 class TestTelemetryRateLimit:
     async def test_rate_limit_retry_after_header(
         self, dashboard_app, telemetry_token: str, monkeypatch: pytest.MonkeyPatch
@@ -147,7 +145,6 @@ class TestTelemetryRateLimit:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
 class TestFleetServiceTelemetryMerge:
     async def _insert_telemetry_events(self, events: list[TelemetryEvent]) -> None:
         async with await get_session() as session:

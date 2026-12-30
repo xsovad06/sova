@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import pytest
-
 from sova.adapters.base import AdapterError
 from sova.roles.reviewer import (
     ReviewerRole,
@@ -47,7 +45,6 @@ class TestReviewResultPostFailed:
 class TestPostReviewReturnsBool:
     """_post_review returns True on success and False when all posting attempts fail."""
 
-    @pytest.mark.asyncio
     async def test_post_review_returns_false_on_non_runtime_adapter_error(self) -> None:
         """The adapter layer raises AdapterError and json ValueError, not just RuntimeError.
 
@@ -66,7 +63,6 @@ class TestPostReviewReturnsBool:
         assert result is False
         assert mock_ctx.adapter.post_pr_comment.await_count == 2  # the chain is retried once
 
-    @pytest.mark.asyncio
     async def test_inline_failure_retries_body_only_and_succeeds(self) -> None:
         """When inline post_pr_review fails, the retry without inline comments succeeds."""
         role = ReviewerRole()
@@ -88,7 +84,6 @@ class TestPostReviewReturnsBool:
         assert mock_ctx.adapter.post_pr_review.await_count == 2, "must try inline then body-only"
         mock_ctx.adapter.post_pr_comment.assert_not_awaited()
 
-    @pytest.mark.asyncio
     async def test_inline_and_body_only_both_fail_falls_back_to_comment(self) -> None:
         """When both post_pr_review attempts fail, the comment fallback is used."""
         role = ReviewerRole()

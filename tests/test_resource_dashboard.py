@@ -137,7 +137,6 @@ async def seed_run_without_resources(session: AsyncSession):
 
 
 class TestResourceService:
-    @pytest.mark.asyncio
     async def test_get_resource_summary_with_data(self, session: AsyncSession, seed_run_with_resources) -> None:
         result = await get_resource_summary(session, seed_run_with_resources.id)
         assert result is not None
@@ -150,18 +149,15 @@ class TestResourceService:
         assert s["sample_count"] == 10
         assert s["total_io_read_bytes"] == 20000
 
-    @pytest.mark.asyncio
     async def test_get_resource_summary_no_data(self, session: AsyncSession, seed_run_without_resources) -> None:
         result = await get_resource_summary(session, seed_run_without_resources.id)
         assert result is not None
         assert result["summary"] is None
 
-    @pytest.mark.asyncio
     async def test_get_resource_summary_nonexistent_run(self, session: AsyncSession) -> None:
         result = await get_resource_summary(session, 99999)
         assert result is None
 
-    @pytest.mark.asyncio
     async def test_get_resource_samples(self, session: AsyncSession, seed_run_with_resources) -> None:
         result = await get_resource_samples(session, seed_run_with_resources.id)
         assert result is not None
@@ -173,14 +169,12 @@ class TestResourceService:
         assert "cpu_percent" in sample
         assert "memory_rss_bytes" in sample
 
-    @pytest.mark.asyncio
     async def test_get_resource_samples_downsampling(self, session: AsyncSession, seed_run_with_resources) -> None:
         result = await get_resource_samples(session, seed_run_with_resources.id, limit=5)
         assert result is not None
         assert result["total_count"] == 10
         assert result["returned_count"] == 5
 
-    @pytest.mark.asyncio
     async def test_get_resource_samples_nonexistent_run(self, session: AsyncSession) -> None:
         result = await get_resource_samples(session, 99999)
         assert result is None
@@ -197,12 +191,10 @@ class TestWithAgentVariants:
     def teardown_method(self) -> None:
         resource_service._variant_cache.clear()
 
-    @pytest.mark.asyncio
     async def test_with_agent_variants_no_agents_returns_metrics_unchanged(self) -> None:
         metrics = {"cpu_percent": 3.0, "agents": []}
         assert await with_agent_variants(metrics) is metrics
 
-    @pytest.mark.asyncio
     async def test_with_agent_variants_reuses_a_fresh_lookup(self) -> None:
         """Every open page polls the metrics; the same run set within the TTL costs one lookup, a new set another."""
         lookup = AsyncMock(return_value={5: "developer"})
@@ -214,7 +206,6 @@ class TestWithAgentVariants:
         assert first["agents"] == second["agents"] == [{"run_id": 5, "pipeline_variant": "developer"}]
         assert lookup.await_count == 2
 
-    @pytest.mark.asyncio
     async def test_with_agent_variants_does_not_cache_a_failed_lookup(self) -> None:
         lookup = AsyncMock(side_effect=[RuntimeError("db down"), {5: "developer"}])
         with patch("sova.dashboard.services.work_service.get_run_variants", lookup):
@@ -284,7 +275,6 @@ class TestNoCpuReadingYet:
 
 
 class TestResourceRouter:
-    @pytest.mark.asyncio
     async def test_summary_endpoint(self, client, seed_run_with_resources) -> None:
         resp = await client.get(f"/api/resources/{seed_run_with_resources.id}/summary")
         assert resp.status_code == 200
@@ -292,12 +282,10 @@ class TestResourceRouter:
         assert data["run_id"] == seed_run_with_resources.id
         assert data["summary"]["peak_cpu_percent"] == 55.0
 
-    @pytest.mark.asyncio
     async def test_summary_endpoint_404(self, client: AsyncClient) -> None:
         resp = await client.get("/api/resources/99999/summary")
         assert resp.status_code == 404
 
-    @pytest.mark.asyncio
     async def test_samples_endpoint(self, client, seed_run_with_resources) -> None:
         resp = await client.get(f"/api/resources/{seed_run_with_resources.id}/samples")
         assert resp.status_code == 200
@@ -305,12 +293,10 @@ class TestResourceRouter:
         assert data["total_count"] == 10
         assert len(data["samples"]) == 10
 
-    @pytest.mark.asyncio
     async def test_samples_endpoint_404(self, client: AsyncClient) -> None:
         resp = await client.get("/api/resources/99999/samples")
         assert resp.status_code == 404
 
-    @pytest.mark.asyncio
     async def test_live_metrics_endpoint_no_agent(self, client: AsyncClient) -> None:
         resp = await client.get("/api/resources/live/99999")
         assert resp.status_code == 200
@@ -318,7 +304,6 @@ class TestResourceRouter:
         assert data["cpu_percent"] is None
         assert data["memory_rss_bytes"] is None
 
-    @pytest.mark.asyncio
     async def test_live_metrics_endpoint_with_agent(self, client: AsyncClient) -> None:
         pa = get_project_agents()
         mock_process = MagicMock()
@@ -347,7 +332,6 @@ class TestResourceRouter:
         finally:
             del pa.agents[850]
 
-    @pytest.mark.asyncio
     async def test_system_info_endpoint(self, client: AsyncClient) -> None:
         resp = await client.get("/api/resources/system")
         assert resp.status_code == 200
@@ -367,7 +351,6 @@ class TestWorkHistoryHelpers:
 
 
 class TestRunToDict:
-    @pytest.mark.asyncio
     async def test_run_to_dict_skips_an_unloaded_summary_without_lazy_loading(
         self, session: AsyncSession, seed_run_with_resources
     ) -> None:
@@ -383,7 +366,6 @@ class TestRunToDict:
         assert "peak_cpu_percent" not in run_dict
         assert "peak_memory_rss_bytes" not in run_dict
 
-    @pytest.mark.asyncio
     async def test_run_to_dict_keeps_a_missing_peak_cpu_as_none(
         self, session: AsyncSession, seed_run_without_resources
     ) -> None:
@@ -404,7 +386,6 @@ class TestRunToDict:
         assert run_dict["peak_cpu_percent"] is None
         assert run_dict["peak_memory_rss_bytes"] == 42
 
-    @pytest.mark.asyncio
     async def test_get_work_detail_includes_the_summary_of_a_held_run(
         self, session: AsyncSession, seed_run_with_resources
     ) -> None:
@@ -414,7 +395,6 @@ class TestRunToDict:
         assert detail["run"]["peak_cpu_percent"] == 55.0
         assert detail["run"]["peak_memory_rss_bytes"] == 190_000_000
 
-    @pytest.mark.asyncio
     async def test_get_work_detail_returns_none_for_unknown_run(self, session: AsyncSession) -> None:
         assert await get_work_detail(session, 999_999) is None
 
@@ -476,7 +456,6 @@ class TestSystemMetricsRouter:
     def setup_method(self) -> None:
         rs._metrics_cache.clear()
 
-    @pytest.mark.asyncio
     async def test_system_metrics_endpoint(self, client: AsyncClient) -> None:
         with patch("psutil.swap_memory", side_effect=OSError("vm.swapusage")):
             resp = await client.get("/api/resources/system/metrics")
@@ -489,7 +468,6 @@ class TestSystemMetricsRouter:
         assert (system["memory_pressure"], system["memory_pressure_reason"]) == ("ok", "none")
         assert (system["kernel_pressure"], system["swap_used_bytes"]) == ("unknown", None), "unreadable swap is null"
 
-    @pytest.mark.asyncio
     async def test_agent_rows_carry_the_pipeline_variant(self, client: AsyncClient, session: AsyncSession) -> None:
         async with session.begin():
             # At monitor_ci, a step both pipelines share: only the step history tells the address-review run apart.
@@ -557,7 +535,6 @@ class TestSystemMetricsHistory:
         rs.get_system_metrics("stamp-beta")
         assert rs._metrics_cache["stamp-beta"][0] == rs._metrics_cache[rs._MACHINE_CACHE_KEY][0]
 
-    @pytest.mark.asyncio
     async def test_history_endpoint_500(self, client: AsyncClient) -> None:
         target = "sova.monitoring.system_metrics.get_system_metrics_history"
         with patch(target, side_effect=RuntimeError("oops")):
@@ -566,7 +543,6 @@ class TestSystemMetricsHistory:
 
 
 class TestCapacityEndpoint:
-    @pytest.mark.asyncio
     async def test_capacity_returns_recommendation(self, client: AsyncClient, seed_run_with_resources) -> None:
         resp = await client.get("/api/resources/capacity")
         assert resp.status_code == 200
@@ -578,7 +554,6 @@ class TestCapacityEndpoint:
 
 
 class TestEnergyTotalEndpoint:
-    @pytest.mark.asyncio
     async def test_energy_total_returns_data(self, client: AsyncClient) -> None:
         resp = await client.get("/api/resources/energy/total")
         assert resp.status_code == 200
@@ -588,7 +563,6 @@ class TestEnergyTotalEndpoint:
 
 
 class TestComputeAndStoreEnergy:
-    @pytest.mark.asyncio
     async def test_computes_and_stores(self, session: AsyncSession) -> None:
         """End-to-end: _compute_and_store_energy updates ResourceSummaryRecord."""
         now = datetime.now(timezone.utc)
@@ -651,7 +625,6 @@ class TestComputeAndStoreEnergy:
             assert rec.chip_name == "Apple M2"
             assert float(rec.tdp_watts) == 10.0
 
-    @pytest.mark.asyncio
     async def test_no_task_run_noop(self) -> None:
         """Missing TaskRun is a no-op."""
         summary = ResourceSummary(
@@ -668,7 +641,6 @@ class TestComputeAndStoreEnergy:
             await _compute_and_store_energy(99999, summary, None)
             mock_est.assert_not_called()
 
-    @pytest.mark.asyncio
     async def test_zero_duration_noop(self, session: AsyncSession) -> None:
         """Zero-duration estimate returns None, no DB update."""
         now = datetime.now(timezone.utc)
@@ -718,7 +690,6 @@ class TestComputeAndStoreEnergy:
 
 
 class TestSummaryToDictEnergy:
-    @pytest.mark.asyncio
     async def test_includes_energy_fields(self, session: AsyncSession) -> None:
         now = datetime.now(timezone.utc)
         run = TaskRun(
@@ -758,7 +729,6 @@ class TestSummaryToDictEnergy:
 
 
 class TestCrossProjectRouter:
-    @pytest.mark.asyncio
     async def test_cross_project_endpoint(self, client: AsyncClient) -> None:
         resp = await client.get("/api/resources/cross-project")
         assert resp.status_code == 200
