@@ -6,8 +6,6 @@ engine), the shape a hub runs in, so a request that lands in the wrong database 
 
 from __future__ import annotations
 
-import asyncio
-import shutil
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,12 +13,11 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
 
 import sova.config.registry as reg_mod
 import sova.db.session as session_module
 from sova.dashboard.app import create_app
-from sova.db.models import TaskRun, TelemetryEvent
+from sova.db.models import TaskRun
 from sova.db.session import get_session
 from sova.runs import mcp_token
 from sova.runs import pool as agent_pool
@@ -28,7 +25,6 @@ from tests.conftest import csrf_request_headers
 
 pytestmark = pytest.mark.usefixtures("_dispose_project_engines", "migrated_db_from_template")
 
-_TOKEN = "hub-telemetry-token"
 _TOML = '[project]\ngithub_repo = "test/repo"\ngithub_user = "testuser"\n\n[a2a]\nenabled = true\n'
 
 
@@ -49,7 +45,6 @@ def projects(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "home" / ".config"))
-    monkeypatch.setenv("SOVA_TELEMETRY_TOKEN", _TOKEN)
 
     dirs = {}
     for slug in ("alpha", "beta"):
@@ -75,61 +70,12 @@ def _no_default_database(projects: dict[str, Path]) -> bool:
     return not (home / ".config" / "sova" / "sova.db").exists() and not home.exists()
 
 
-def _event(slug: str, run_id: str) -> dict:
-    return {
-        "machine_id": "machine-1",
-        "run_id": run_id,
-        "project_slug": slug,
-        "role": "developer",
-        "status": "done",
-        "run_at": "2026-11-30T10:00:00Z",
-    }
-
-
-async def _ingest(client: AsyncClient, slug: str, run_id: str):
-    return await client.post(
-        "/api/telemetry/ingest", json=_event(slug, run_id), headers={"Authorization": f"Bearer {_TOKEN}"}
-    )
-
-
-async def _telemetry_run_ids(project: Path) -> set[str]:
-    async with await get_session(project) as session:
-        return set((await session.execute(select(TelemetryEvent.run_id))).scalars())
-
-
 async def _add_run(project: Path, status: str = "developing", issue_number: str = "7") -> int:
     async with await get_session(project) as session:
         run = TaskRun(issue_number=issue_number, role="developer", status=status, started_at=datetime.now(timezone.utc))
         session.add(run)
         await session.commit()
         return run.id
-
-
-async def test_telemetry_lands_in_the_database_of_the_payload_slug(
-    client: AsyncClient, projects: dict[str, Path]
-) -> None:
-    responses = await asyncio.gather(_ingest(client, "alpha", "run-a"), _ingest(client, "beta", "run-b"))
-    duplicate = await _ingest(client, "alpha", "run-a")
-
-    assert [r.status_code for r in responses] == [201, 201]
-    assert duplicate.status_code == 200
-    assert duplicate.json()["status"] == "duplicate"
-    assert await _telemetry_run_ids(projects["alpha"]) == {"run-a"}
-    assert await _telemetry_run_ids(projects["beta"]) == {"run-b"}
-    assert _no_default_database(projects)
-
-
-async def test_telemetry_for_an_unusable_slug_is_rejected_without_creating_a_database(
-    client: AsyncClient, projects: dict[str, Path]
-) -> None:
-    shutil.rmtree(projects["beta"])
-
-    unknown = await _ingest(client, "gamma", "run-g")
-    missing_dir = await _ingest(client, "beta", "run-b")
-
-    assert (unknown.status_code, missing_dir.status_code) == (404, 404)
-    assert not projects["beta"].exists()
-    assert _no_default_database(projects)
 
 
 async def test_a2a_reads_and_cancels_in_the_project_of_the_url(client: AsyncClient, projects: dict[str, Path]) -> None:

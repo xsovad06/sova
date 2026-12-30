@@ -25,8 +25,8 @@ def _capped_commit_list(dropped: list[str]) -> list[str]:
     """Cap a dropped-commit list before it reaches a log line or feed event.
 
     A significantly diverged branch can produce an unbounded commit list;
-    this mirrors the truncation convention used elsewhere for log/telemetry
-    payloads (e.g. agent output tail capping).
+    this mirrors the truncation convention used elsewhere for log payloads
+    (e.g. agent output tail capping).
     """
     if len(dropped) <= _MAX_LOGGED_DROPPED_COMMITS:
         return dropped

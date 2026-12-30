@@ -33,6 +33,11 @@ from sova.utils.logging import get_logger
 
 log = get_logger(component="config.db_loader")
 
+# The hub telemetry's settings, matched as migration 053 matches the rows it deletes; until a database has run it,
+# they read as absent.
+_RETIRED_KEY_PREFIX = "telemetry."
+_RETIRED_KEY = "fleet.telemetry_window_days"
+
 # The failures load_config() is expected to raise, its database read included; anything else is a bug and goes to
 # the dashboard's catch-all handler. A caller that handles a load failure itself catches this tuple, never a bare
 # ``Exception``. It lives here rather than in ``loader`` so importing the loader does not load SQLAlchemy.
@@ -803,7 +808,7 @@ def _is_db_confirmed_empty(project_dir: Path | str | None) -> bool:
 
 
 def _read_setting_rows(project_dir: Path | str | None, *, flag_failure: bool) -> list[Any] | None:
-    """Every ``project_settings`` row, or None when they could not be read.
+    """Every ``project_settings`` row but the retired ones, or None when they could not be read.
 
     A missing database file and a pre-migration database without the table hold no rows (``[]``). None is an
     unsupported dialect (logged once) or a read error, which *flag_failure* also records for ``db_read_failed()``.
@@ -829,7 +834,11 @@ def _read_setting_rows(project_dir: Path | str | None, *, flag_failure: bool) ->
                 if not inspect(conn).has_table(ProjectSetting.__tablename__):
                     return []
 
-                return list(conn.execute(sa_select(ProjectSetting.__table__).order_by(ProjectSetting.__table__.c.key)))
+                key = ProjectSetting.__table__.c.key
+                statement = sa_select(ProjectSetting.__table__).where(
+                    ~key.startswith(_RETIRED_KEY_PREFIX), key != _RETIRED_KEY
+                )
+                return list(conn.execute(statement.order_by(key)))
         finally:
             engine.dispose()
     except Exception:  # noqa: BLE001 (fallback to file-based config on any DB failure; flagged for the cache)

@@ -90,11 +90,11 @@ def _build_exit_failure_message(exit_code: int, output_lines: Sequence[str], cur
     cells and log lines) and length-bounded, so concatenating an already-truncated output tail
     with the step name can never bloat the row. The output tail is raw agent stdout/stderr, so
     it is redacted before truncation (a secret could otherwise straddle the truncation boundary
-    and survive redaction as a mangled fragment): this field is displayed on the dashboard and
-    pushed to an external telemetry hub (see telemetry_push.py), unlike the full per-line output
-    which never leaves the local DB/log viewer. Each raw line is bounded before joining so a
-    single oversized line (e.g. a large stream-json text block) cannot make the redaction scan
-    arbitrarily expensive while this function runs inside _finalize_task_run()'s DB transaction.
+    and survive redaction as a mangled fragment): this field is displayed across the dashboard and
+    returned by the MCP tools (see mcp_service.py), not only in the log viewer. Each raw line is
+    bounded before joining so a single oversized line (e.g. a large stream-json text block) cannot
+    make the redaction scan arbitrarily expensive while this function runs inside
+    _finalize_task_run()'s DB transaction.
     """
     import itertools
 

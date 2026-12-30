@@ -800,22 +800,6 @@ async def _notify_exit(
     )
 
 
-def _schedule_telemetry_push(agent: AgentState) -> None:
-    """Send the run to the telemetry hub in the background, if one is configured."""
-    try:
-        from sova.runs.resource import _background_tasks
-
-        cfg = load_config(agent.project_dir)
-        if cfg.telemetry.hub_url and agent.run_id:
-            from sova.runs.telemetry_push import push_telemetry
-
-            task = asyncio.create_task(push_telemetry(agent.run_id, agent.project_dir, cfg))
-            _background_tasks.add(task)
-            task.add_done_callback(_background_tasks.discard)
-    except Exception:  # noqa: BLE001 (telemetry scheduling is best-effort and must not block finalization)
-        log.debug("telemetry.schedule_failed", run_id=agent.run_id, exc_info=True)
-
-
 async def _wait_and_finalize(pa: ProjectAgents, agent: AgentState) -> None:
     """Wait for the process to exit, then finalize the DB record."""
     from sova.runs.handoff import _process_auto_handoff
@@ -885,7 +869,6 @@ async def _wait_and_finalize(pa: ProjectAgents, agent: AgentState) -> None:
         log.debug("notify.failed", run_id=run_id, exc_info=True)
 
     log.info("agent.completed", run_id=run_id, issue=agent.issue, status=status, cost=cost)
-    _schedule_telemetry_push(agent)
 
     if exit_code == 0:
         await _process_auto_handoff(agent, pa)

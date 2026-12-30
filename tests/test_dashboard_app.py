@@ -311,8 +311,7 @@ class TestRouterLevelCsrfCoverage:
     routes with require_same_origin_csrf by construction (#1204): the previous
     per-route opt-in is exactly how most of them went unguarded. mcp.router is
     the sole exemption (its own bearer-token scheme already authenticates every
-    call); /api/telemetry/ingest is exempt structurally, since it is registered
-    by a separate call and never passes through this function at all.
+    call).
     """
 
     _MUTATING = frozenset({"POST", "PUT", "PATCH", "DELETE"})
@@ -353,8 +352,6 @@ class TestRouterLevelCsrfCoverage:
         return unguarded
 
     def test_exemption_set_is_exactly_mcp(self) -> None:
-        """/api/telemetry/ingest never reaches this function's routes at all
-        (registered separately), so the one real exemption here is /mcp."""
         from fastapi import FastAPI
 
         from sova.dashboard.app import _register_api_routers
@@ -367,8 +364,26 @@ class TestRouterLevelCsrfCoverage:
         """A multi-project server's global /api routes (the Fleet Manager, the setup wizard and the ad-hoc
         /api/projects/*) are not registered via _register_api_routers, so they need their own check."""
         app = create_app(multi_project=True)
+        walked = {route.path for route in self._effective_routes(app) if self._MUTATING & (route.methods or set())}
+        # One route of each: the empty list below proves nothing about a router the walk does not reach.
+        assert {
+            "/api/fleet-manager/projects/{slug}/slots",
+            "/api/setup/install",
+            "/api/projects/register",
+        } <= walked
         unguarded = [path for path in self._unguarded_mutating_routes(app) if path.startswith("/api/")]
-        assert unguarded == ["/api/telemetry/ingest"]
+        assert unguarded == []
+
+
+@pytest.mark.parametrize("multi_project", [False, True], ids=["single-project", "multi-project"])
+async def test_the_removed_hub_ingest_route_is_a_404(multi_project: bool) -> None:
+    app = create_app(multi_project=multi_project)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        # In parts, so a search for the removed path finds no live use of it.
+        resp = await client.post(
+            "/".join(["", "api", "telemetry", "ingest"]), json={}, headers=_csrf_request_headers(client)
+        )
+    assert resp.status_code == 404
 
 
 def test_every_router_declares_its_prefix() -> None:
@@ -395,7 +410,7 @@ def test_every_router_declares_its_prefix() -> None:
                 modules.add(module_info.name)
 
     # Router modules, the quantity docs/api-contracts-guidelines.md states (a module may define several routers).
-    assert len(modules) == 33
+    assert len(modules) == 32
     assert [name for name, prefix in routers.values() if not prefix] == []
 
 

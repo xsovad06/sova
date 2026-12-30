@@ -678,7 +678,6 @@ class TestWaitAndFinalizeGraphBroadcast:
         project = project_agents.project_dir
         cfg = MagicMock()
         cfg.github_repo = "owner/repo"
-        cfg.telemetry.hub_url = ""
 
         with (
             patch("sova.runs.finalize.load_config", return_value=cfg),

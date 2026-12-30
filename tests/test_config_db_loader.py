@@ -134,6 +134,47 @@ class TestTryLoadFromDBSyncBridge:
         assert not hasattr(config.commit, "owner_only_patterns")
         assert not hasattr(config.commit, "ci_gated_patterns")
 
+    def test_retired_hub_settings_stored_before_migration_053_are_read_as_absent(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """No warning on any load, not even for a malformed value, and nothing for the Settings page to show."""
+        from sqlalchemy import create_engine
+        from structlog.testing import capture_logs
+
+        from sova.config.loader import invalidate_config_cache, load_config
+        from sova.settings.store import get_grouped_settings
+
+        monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
+        claude_dir = tmp_path / ".claude"
+        claude_dir.mkdir()
+        engine = create_engine(f"sqlite:///{claude_dir / 'sova.db'}")
+        Base.metadata.create_all(engine)
+        with engine.begin() as conn:
+            conn.execute(
+                ProjectSetting.__table__.insert(),
+                [
+                    {"key": "fleet.cache_ttl_seconds", "value": "60"},
+                    {"key": "fleet.telemetry_window_days", "value": "0"},
+                    {"key": "telemetry.hub_url", "value": "https://hub.example.com"},
+                    {"key": "telemetry.hub_token", "value": '"secret"'},
+                    {"key": "telemetry.machine_id", "value": '"m1"'},
+                    # Never a registered setting: migration 053 deletes the whole section, so the reader skips it all.
+                    {"key": "telemetry.unlisted", "value": "not json"},
+                ],
+            )
+        engine.dispose()
+
+        with capture_logs() as logs:
+            for _ in range(2):
+                invalidate_config_cache(tmp_path)
+                assert load_config(tmp_path).fleet.cache_ttl_seconds == 60
+        payload = get_grouped_settings(tmp_path)
+
+        assert [entry for entry in logs if entry["log_level"] in ("warning", "error")] == []
+        shown = [setting["key"] for group in payload["groups"] for setting in group["settings"]]
+        shown += [row["key"] for row in payload["leftover"]]
+        assert [key for key in shown if "telemetry" in key] == []
+
 
 class TestFlattenTomlResourcesMigration:
     def test_migrates_resources_to_memory_guard(self) -> None:
@@ -196,6 +237,17 @@ class TestMigrateDeprecatedKeys:
         flat: dict[str, Any] = {"pipeline": {"max_retries": 3, "retry_delay_seconds": 10, "auto_handoff": False}}
         _migrate_deprecated_keys(flat)
         assert flat == {"pipeline": {"auto_handoff": False}}
+
+    def test_hub_telemetry_settings_in_toml_are_dropped(self, tmp_path: Path) -> None:
+        """Otherwise the first load would store them in a new database, after migration 053 has already run there."""
+        from sova.config.loader import toml_layer
+
+        (tmp_path / "sova.toml").write_text(
+            '[telemetry]\nhub_url = "https://hub.example.com"\n\n'
+            "[fleet]\ntelemetry_window_days = 30\ncache_ttl_seconds = 60\n",
+            encoding="utf-8",
+        )
+        assert toml_layer(tmp_path) == {"fleet": {"cache_ttl_seconds": 60}}
 
 
 class TestSaveTaskQueueInvalidation:

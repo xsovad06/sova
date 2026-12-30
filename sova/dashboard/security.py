@@ -234,15 +234,14 @@ class ProxyIdentityMiddleware:
 
 # Reachable on a fail-closed bind (`create_app()`'s `refuse_when_fail_closed`): status probes that
 # render no project data, the agent cards (static capability documents), and the machine-to-machine
-# endpoints that carry their own authentication and sit outside the CSRF guard by design (telemetry
-# ingest's token, MCP's and A2A cancel's run-scoped bearer token). The A2A task reads
-# (`/a2a/tasks`, `/a2a/tasks/<id>`) carry no authentication, so they stay refused.
+# endpoints that carry their own authentication and sit outside the CSRF guard by design (MCP's and
+# A2A cancel's run-scoped bearer token). The A2A task reads (`/a2a/tasks`, `/a2a/tasks/<id>`) carry
+# no authentication, so they stay refused.
 _FAIL_CLOSED_EXEMPT_PATHS = frozenset(
     {
         "/healthz",
         "/api/health",
         "/api/health/connectivity",
-        "/api/telemetry/ingest",
         "/api/mcp",
         "/.well-known/agent.json",
     }

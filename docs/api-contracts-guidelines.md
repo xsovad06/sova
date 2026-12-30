@@ -6,21 +6,19 @@ API contract patterns, request/response models, and integration conventions used
 
 ### Router Organization
 
-33 router modules in `sova/dashboard/routers/`. Every `APIRouter` declares its resource stem as `prefix=` (`/work`,
+32 router modules in `sova/dashboard/routers/`. Every `APIRouter` declares its resource stem as `prefix=` (`/work`,
 `/settings`, ...; `test_every_router_declares_its_prefix` checks it), so a route's URL reads off its module. Two
 modules carry a second router for a second stem: `auth.connections_router` (`/connections`) and `agents.ws_router`
 (`/ws/agents`), and `setup` splits its `/setup` routes over two: `setup.router` (each route names its directory in the
 request body) and `setup.project_router` (`/setup/commands/sync`, which acts on the request's own project).
 Where they are mounted depends on the server mode (`sova/dashboard/app.py`):
 
-- **Single-project**: `_register_api_routers()` mounts the project-scoped routers under `/api`; telemetry is at
-  `/api/telemetry` and A2A at `/a2a`.
+- **Single-project**: `_register_api_routers()` mounts the project-scoped routers under `/api`; A2A is at `/a2a`.
 - **Multi-project (hub)**: the project-scoped routers exist only under `/p/{slug}/api`, and A2A only under
   `/p/{slug}/a2a`. There is no unprefixed `/api` copy, since with no project in the URL it would have to guess one.
   The global routers stay under `/api`: `fleet_manager`, `setup.router` (the wizard installs into a directory named
-  in its body; `setup.project_router` is project-scoped, so a hub serves command sync only under `/p/{slug}/api`),
-  `telemetry` (it picks the project from the payload's `project_slug` and answers 404 for a slug that names
-  no registered project), and the `/api/projects` routes `app.py` declares itself.
+  in its body; `setup.project_router` is project-scoped, so a hub serves command sync only under `/p/{slug}/api`)
+  and the `/api/projects` routes `app.py` declares itself.
 - Every project-scoped route names its project with one dependency, `project_dir: ActiveProject`
   (`sova/dashboard/project.py`): the `/p/{slug}/` project on a hub (only the request's contextvar: never the startup
   project or the single-entry daemon registry, even when set), else the single-project server's startup project. It
@@ -75,13 +73,12 @@ Where they are mounted depends on the server mode (`sova/dashboard/app.py`):
 | spec | Read, approve, revise, skip, reject specs |
 | supervisor | Status, manual poll trigger, decision log queries, approval plan, and persona |
 | tasks | Open issues from the task source |
-| telemetry | Receives run summaries from remote SOVA instances |
 | work | Unified active tasks, run history, the Work board, and hidden issues |
 
 ### Version Policy
 
 The dashboard API is unversioned: there is no `/v1` segment, and the dashboard's own pages are its only supported
-client (plus the machine endpoints: telemetry, A2A and MCP). A change keeps old clients working where that is cheap
+client (plus the machine endpoints: A2A and MCP). A change keeps old clients working where that is cheap
 and announces itself where it is not:
 
 - Adding a route, an optional request field or a response key needs nothing.
