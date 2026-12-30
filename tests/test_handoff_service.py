@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from sova.ipc import handoff as ipc_handoff
+from sova.ipc.handoff import UnreadableHandoffError
 from sova.runs import handoff_store, hooks
 from sova.runs.handoff_store import ActionOutcome
 from sova.utils.dedup_log import warn_key
@@ -525,6 +526,77 @@ class TestArchiveHandoffNeedsAKey:
         assert len(list((control / "handoff-archive").glob("*.json"))) == 1
 
 
+class TestPrHandoffs:
+    def test_an_issue_and_a_pr_together_are_refused(self, tmp_path: Path) -> None:
+        control = _control_dir(tmp_path)
+        files = [_write(control, "handoff-1.json", issue="1"), _write(control, "handoff-pr-7.json", pr_number=7)]
+
+        with pytest.raises(ValueError, match="not both"):
+            handoff_store.clear_handoff(tmp_path, issue="1", pr_number=7)
+        with pytest.raises(ValueError, match="not both"):
+            handoff_store.get_target_handoffs(tmp_path, issue="1", pr_number=7)
+
+        assert all(f.exists() for f in files)
+
+    @pytest.mark.parametrize("content", ["{not json", "[]"])
+    def test_an_unreadable_file_of_the_pr_is_reported_and_kept(self, tmp_path: Path, content: str) -> None:
+        hf = _control_dir(tmp_path) / "handoff-pr-7.json"
+        hf.write_text(content, encoding="utf-8")
+
+        with pytest.raises(UnreadableHandoffError, match="handoff-pr-7.json"):
+            handoff_store.get_target_handoffs(tmp_path, pr_number=7)
+        with pytest.raises(UnreadableHandoffError, match="handoff-pr-7.json"):
+            handoff_store.clear_handoff(tmp_path, pr_number=7)
+        assert hf.exists()
+
+    @pytest.mark.parametrize("content", ['{"issue": "pr-7", "pr_number": 7}', '{"pr_number": 8}'])
+    def test_a_file_is_matched_by_what_it_holds_not_by_its_name(self, tmp_path: Path, content: str) -> None:
+        hf = _control_dir(tmp_path) / "handoff-pr-7.json"
+        hf.write_text(content, encoding="utf-8")
+
+        assert handoff_store.get_target_handoffs(tmp_path, pr_number=7) == []
+        assert handoff_store.clear_handoff(tmp_path, pr_number=7) is False
+        assert hf.exists()
+
+    @pytest.mark.parametrize("as_read", [False, True])
+    @pytest.mark.parametrize(
+        ("own", "held", "target"),
+        [
+            ("handoff-pr-7.json", {"pr_number": "7"}, {"pr_number": 7}),
+            ("handoff-42.json", {"issue": "#42", "pr_number": 7}, {"issue": "42"}),
+        ],
+    )
+    def test_both_files_of_a_target_are_read_and_cleared(
+        self, tmp_path: Path, own: str, held: dict, target: dict, as_read: bool
+    ) -> None:
+        control = _control_dir(tmp_path)
+        _write(control, own, summary="own", **held)
+        _write(control, "handoff.json", summary="legacy", **held)
+
+        read = handoff_store.get_target_handoffs(tmp_path, **target)
+        assert [h["summary"] for h in read] == ["own", "legacy"]
+        assert handoff_store.clear_handoff(tmp_path, **target, expected=read if as_read else None) is True
+
+        assert handoff_store.get_all_handoffs(tmp_path) == []
+        assert len(list((control / "handoff-archive").glob("*.json"))) == 2
+
+    def test_a_file_rewritten_since_the_read_stays_while_the_other_is_cleared(self, tmp_path: Path) -> None:
+        control = _control_dir(tmp_path)
+        own = _write(control, "handoff-pr-7.json", pr_number=7, summary="own")
+        legacy = _write(control, "handoff.json", pr_number=7, summary="legacy")
+        read = handoff_store.get_target_handoffs(tmp_path, pr_number=7)
+        _write(control, "handoff.json", pr_number=7, summary="rewritten")
+
+        assert handoff_store.clear_handoff(tmp_path, pr_number=7, expected=read) is True
+        assert (own.exists(), legacy.exists()) == (False, True)
+        assert [h["summary"] for h in handoff_store.get_target_handoffs(tmp_path, pr_number=7)] == ["rewritten"]
+
+    @pytest.mark.parametrize("issue", ["", None, "#"])
+    def test_no_target_reads_nothing(self, tmp_path: Path, issue: str | None) -> None:
+        _write(_control_dir(tmp_path), "handoff.json", pr_number=7)
+        assert handoff_store.get_target_handoffs(tmp_path, issue=issue) == []
+
+
 class TestClearIssuelessHandoff:
     def test_clears_only_the_pr_only_file(self, tmp_path: Path) -> None:
         control = _control_dir(tmp_path)
@@ -582,6 +654,33 @@ class TestExecuteAction:
         assert result.payload["action"] == "Go"
         assert not legacy.exists()
         assert sorted(h["issue"] for h in handoff_store.get_all_handoffs()) == ["1", "2"]
+
+    @pytest.mark.parametrize(
+        ("own", "held", "ref"),
+        [("handoff-pr-7.json", {"pr_number": 7}, "pr:7"), ("handoff-42.json", {"issue": "42", "pr_number": 7}, "42")],
+    )
+    @pytest.mark.parametrize("rewritten", [False, True])
+    async def test_a_started_action_clears_both_files_as_they_were_before_the_start(
+        self, tmp_path: Path, own: str, held: dict, ref: str, rewritten: bool
+    ) -> None:
+        from sova.runs import lifecycle as agent_lifecycle
+
+        control = _control_dir(tmp_path)
+        _write(control, own, summary="own", next_actions=[_AGENT_ACTION], **held)
+        _write(control, "handoff.json", summary="legacy", next_actions=[_AGENT_ACTION], **held)
+        _write(control, "handoff-1.json", issue="1", summary="other", next_actions=[_AGENT_ACTION])
+
+        async def start(*_args: object, **_kwargs: object) -> dict:
+            if rewritten:
+                _write(control, "handoff.json", summary="newer", **held)
+            return {"status": "started"}
+
+        with patch.object(agent_lifecycle, "start_agent", start):
+            result = await handoff_store.execute_action("go", ref)
+
+        assert result.outcome is ActionOutcome.STARTED
+        pending = {h["summary"] for h in handoff_store.get_all_handoffs()}
+        assert pending == ({"other", "newer"} if rewritten else {"other"})
 
     @pytest.mark.parametrize(
         "refusal",
@@ -676,6 +775,48 @@ class TestExecuteAction:
         assert result.outcome is outcome
         assert result.detail == start_result["error"]
         assert hf.exists()
+
+    async def test_a_started_action_leaves_another_prs_handoff_of_the_same_issue(self, tmp_path: Path) -> None:
+        from unittest.mock import AsyncMock
+
+        from sova.runs import lifecycle as agent_lifecycle
+
+        control = _control_dir(tmp_path)
+        own = _write(control, "handoff-42.json", issue="42", pr_number=7, next_actions=[_AGENT_ACTION])
+        other = _write(control, "handoff.json", issue="42", pr_number=8, next_actions=[_AGENT_ACTION])
+
+        with patch.object(agent_lifecycle, "start_agent", AsyncMock(return_value={"status": "started"})):
+            await handoff_store.execute_action("go", "42")
+
+        assert (own.exists(), other.exists()) == (False, True)
+
+    async def test_an_action_keeps_the_targets_other_file_that_does_not_offer_it(self, tmp_path: Path) -> None:
+        from unittest.mock import AsyncMock
+
+        from sova.runs import lifecycle as agent_lifecycle
+
+        control = _control_dir(tmp_path)
+        own = _write(control, "handoff-pr-7.json", pr_number=7, next_actions=[_AGENT_ACTION])
+        newer = _write(control, "handoff.json", pr_number=7, next_actions=[{**_AGENT_ACTION, "id": "x", "label": "X"}])
+
+        with patch.object(agent_lifecycle, "start_agent", AsyncMock(return_value={"status": "started"})):
+            await handoff_store.execute_action("go", "pr:7")
+
+        assert (own.exists(), newer.exists()) == (False, True)
+
+    async def test_an_action_of_a_prs_own_file_clears_that_file(self, tmp_path: Path) -> None:
+        from unittest.mock import AsyncMock
+
+        from sova.runs import lifecycle as agent_lifecycle
+
+        control = _control_dir(tmp_path)
+        own = _write(control, "handoff-pr-7.json", pr_number=7, next_actions=[_AGENT_ACTION])
+        other = _write(control, "handoff.json", pr_number=8, next_actions=[_AGENT_ACTION])
+
+        with patch.object(agent_lifecycle, "start_agent", AsyncMock(return_value={"status": "started"})):
+            await handoff_store.execute_action("go", "pr:7")
+
+        assert (own.exists(), other.exists()) == (False, True)
 
     @pytest.mark.parametrize(
         ("name", "ref", "fields"),

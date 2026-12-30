@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 
 import pytest
+from structlog.testing import capture_logs
 from typer.testing import CliRunner
 
 from sova.cli.app import app
@@ -200,6 +201,123 @@ def test_integrate_records_whether_it_merged(tmp_path: Path) -> None:
     assert _load(path)["details"]["merged"] is False
     _record(tmp_path, "integrate-pr", "42", 7, "Merged PR #7", merged=True)
     assert _load(path)["details"]["merged"] is True
+
+
+_WAITING = {
+    "source": "reviewer",
+    "status": "awaiting_action",
+    "created_at": "2026-01-01T00:00:00Z",
+    "summary": "approved",
+    "next_actions": [{"id": "integrate", "label": "Integrate"}],
+}
+
+
+def _write(tmp_path: Path, name: str, **data: object) -> Path:
+    control = _control(tmp_path)
+    control.mkdir(parents=True, exist_ok=True)
+    path = control / name
+    path.write_text(json.dumps({**_WAITING, **data}), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize(("name", "issue"), [("handoff-42.json", "42"), ("handoff-pr-7.json", "")])
+@pytest.mark.parametrize(
+    ("merged", "status", "actions"),
+    [
+        (True, "completed", []),
+        (False, "awaiting_action", _WAITING["next_actions"]),
+        (None, "awaiting_action", _WAITING["next_actions"]),
+    ],
+)
+def test_only_a_merge_completes_the_handoff(
+    tmp_path: Path, name: str, issue: str, merged: bool | None, status: str, actions: list
+) -> None:
+    path = _write(tmp_path, name, issue=issue, pr_number=7)
+    assert _record(tmp_path, "integrate-pr", issue, 7, "Result of PR #7", merged=merged) == path
+    data = _load(path)
+    assert (data["status"], data["next_actions"], data["summary"]) == (status, actions, "Result of PR #7")
+
+
+@pytest.mark.parametrize("later", [True, False, None])
+def test_a_later_summary_never_reopens_a_merged_handoff(tmp_path: Path, later: bool | None) -> None:
+    """The file is one an older version left: merged, yet still awaiting action."""
+    path = _write(tmp_path, "handoff-pr-7.json", pr_number=7, details={"merged": True})
+    _record(tmp_path, "integrate-pr", "", 7, "Already merged", merged=later)
+    assert (_load(path)["status"], _load(path)["next_actions"]) == ("completed", [])
+
+
+@pytest.mark.parametrize(
+    ("issue", "legacy", "completed"),
+    [
+        pytest.param("", {"pr_number": 7}, True, id="same PR"),
+        pytest.param("42", {"issue": "42"}, True, id="same issue"),
+        pytest.param("", {"pr_number": 8}, False, id="another PR"),
+        pytest.param("", {}, False, id="names neither"),
+        pytest.param("", {"issue": "42", "pr_number": 7}, False, id="an issue's"),
+        pytest.param("42", {"issue": "42", "pr_number": 8}, False, id="another PR of the issue"),
+        pytest.param("", {"pr_number": "7"}, True, id="same PR as text"),
+        pytest.param("42", {"issue": "#42", "pr_number": "7"}, True, id="same issue with a hash, PR as text"),
+        pytest.param("", {"issue": " # ", "pr_number": 7}, True, id="same PR, an issue that names none"),
+    ],
+)
+def test_a_merge_completes_the_legacy_file_only_when_it_is_that_prs(
+    tmp_path: Path, issue: str, legacy: dict, completed: bool
+) -> None:
+    """The keyed file starts as a copy of the legacy one, which would otherwise stay listed as waiting."""
+    path = _write(tmp_path, "handoff.json", **legacy)
+    _record(tmp_path, "integrate-pr", issue, 7, "Merged PR #7", merged=True)
+    assert _load(path)["status"] == ("completed" if completed else "awaiting_action")
+    # A run with no issue reads the newest file as its result, so that must stay the one holding the summary.
+    newest = read_handoff_file(tmp_path)
+    assert newest is not None
+    assert newest.details["summary"] == "Merged PR #7"
+
+
+@pytest.mark.parametrize(
+    ("name", "issue", "held"),
+    [
+        ("handoff-42.json", "42", {"issue": "#42", "pr_number": "7"}),
+        ("handoff-pr-7.json", "", {"pr_number": "7"}),
+    ],
+)
+def test_a_merge_completes_a_loosely_shaped_file_of_its_own(tmp_path: Path, name: str, issue: str, held: dict) -> None:
+    path = _write(tmp_path, name, **held)
+    assert _record(tmp_path, "integrate-pr", issue, 7, "Merged PR #7", merged=True) == path
+    assert _load(path)["status"] == "completed"
+
+
+@pytest.mark.parametrize("name", ["handoff-42.json", "handoff.json"])
+def test_a_merge_leaves_another_prs_handoff_of_the_same_issue_pending(tmp_path: Path, name: str) -> None:
+    held = {"status": "awaiting_action", "issue": "42", "pr_number": 8, "next_actions": [{"id": "go"}]}
+    _control(tmp_path).mkdir(parents=True)
+    (_control(tmp_path) / name).write_text(json.dumps(held), encoding="utf-8")
+
+    path = _record(tmp_path, "integrate-pr", "42", 7, "merged PR 7", True)
+
+    other = _load(_control(tmp_path) / name)
+    assert (other["status"], other["next_actions"]) == ("awaiting_action", [{"id": "go"}])
+    assert "merged" not in other.get("details", {})
+    assert _load(path)["details"]["summary"] == "merged PR 7"
+
+
+def test_another_prs_handoff_keeps_its_summary_and_the_merge_is_logged(tmp_path: Path) -> None:
+    path = _write(tmp_path, "handoff-42.json", issue="42", pr_number=8, summary="PR 8 approved")
+
+    with capture_logs() as logs:
+        _record(tmp_path, "integrate-pr", "42", 7, "Merged PR #7", merged=True)
+
+    assert (_load(path)["summary"], _load(path)["details"]["summary"]) == ("PR 8 approved", "Merged PR #7")
+    warned = [e for e in logs if e["event"] == "handoff_file.other_pr_kept"]
+    assert [(e["pr_number"], e["named_pr"], e["log_level"]) for e in warned] == [(7, "8", "warning")]
+
+
+def test_a_legacy_file_naming_neither_is_not_adopted_by_a_pr_without_an_issue(tmp_path: Path) -> None:
+    legacy = _write(tmp_path, "handoff.json")
+
+    path = _record(tmp_path, "integrate-pr", "", 7, "Stopped", merged=False)
+
+    assert _load(path)["pr_number"] == 7
+    assert _load(legacy)["status"] == "awaiting_action"
 
 
 def test_address_pr_leaves_the_merged_marker_alone(tmp_path: Path) -> None:

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Self
 
 from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, model_validator
 
 from sova.dashboard.services import handoff_snapshot
+from sova.ipc.handoff import UnreadableHandoffError, normalize_issue
 from sova.runs import handoff_store
 from sova.runs.handoff_store import HandoffResponse
 
@@ -21,6 +22,13 @@ class ExecuteActionRequest(BaseModel):
 
 class ClearHandoffRequest(BaseModel):
     issue: str | None = None
+    pr_number: Annotated[int, Field(gt=0, strict=True)] | None = None
+
+    @model_validator(mode="after")
+    def _one_target(self) -> Self:
+        if self.pr_number is not None and normalize_issue(self.issue):
+            raise ValueError("Give an issue or a PR number, not both")
+        return self
 
 
 @router.get("")
@@ -62,17 +70,22 @@ async def execute_handoff_action(req: ExecuteActionRequest) -> dict:
     return result.payload
 
 
-@router.post("/clear")
+@router.post("/clear", responses={409: {"description": "The PR's handoff file is unreadable and was kept"}})
 async def clear_handoff(req: ClearHandoffRequest | None = None) -> dict:
     """Archive and clear handoff file(s).
 
-    With {"issue": "N"}: clears only that issue's handoff.
-    Without a body, or with a body that has no ``issue`` key: clears all handoffs. An ``issue`` that is present
-    but empty (``null``, ``""``, ``"#"``) clears nothing, so a client that computed no issue cannot wipe them all.
+    With {"issue": "N"}: clears only that issue's handoff. With {"pr_number": N}: clears only the handoff of that PR
+    that names no issue. Both at once is a 422.
+    Without a body, or with a body that has neither key: clears all handoffs. A key that is present but empty (an
+    ``issue`` of ``null``, ``""`` or ``"#"``, a ``pr_number`` of ``null``) clears nothing, so a client that computed
+    no target cannot wipe them all.
     """
-    if req is None or "issue" not in req.model_fields_set:
+    if req is None or not req.model_fields_set & {"issue", "pr_number"}:
         cleared = handoff_store.clear_all_handoffs()
     else:
-        cleared = handoff_store.clear_handoff(issue=req.issue)
+        try:
+            cleared = handoff_store.clear_handoff(issue=req.issue, pr_number=req.pr_number)
+        except UnreadableHandoffError as exc:
+            raise HTTPException(status_code=409, detail="The PR's handoff file is unreadable and was kept") from exc
     handoff_snapshot.invalidate_handoff_snapshot()
     return {"cleared": cleared}

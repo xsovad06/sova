@@ -20,7 +20,16 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
 from sova.config.context import resolve_project_dir
-from sova.ipc.handoff import handoff_filename, is_schema_valid, prune_unreadable_warnings, read_handoff_json
+from sova.ipc.handoff import (
+    UnreadableHandoffError,
+    handoff_filename,
+    is_handoff_of,
+    is_schema_valid,
+    normalize_issue,
+    pr_handoff_filename,
+    prune_unreadable_warnings,
+    read_handoff_json,
+)
 from sova.runs import hooks
 from sova.runs.recovery import get_synthesized_handoff, invalidate_synthesis_cache
 from sova.utils.files import remove_stale_temp_files, write_text_atomic
@@ -175,14 +184,10 @@ def _read_cached_path(hf: Path, ck: str) -> dict | None:
     return data
 
 
-def _normalize_issue(issue: object) -> str:
-    return str(issue or "").lstrip("#").strip()
-
-
 def _legacy_matches(legacy: Path, issue: str) -> bool:
     """Whether the legacy shared ``handoff.json`` holds the handoff of *issue* (an empty one included)."""
     data = read_handoff_json(legacy)
-    return data is not None and _normalize_issue(data.get("issue")) == issue
+    return data is not None and normalize_issue(data.get("issue")) == issue
 
 
 def _issue_files(cdir: Path, issue: str) -> list[Path]:
@@ -197,6 +202,43 @@ def _issue_files(cdir: Path, issue: str) -> list[Path]:
     if legacy.exists() and _legacy_matches(legacy, issue):
         files.append(legacy)
     return files
+
+
+def _pr_files(cdir: Path, pr_number: int) -> list[Path]:
+    """The files that hold a handoff of *pr_number* naming no issue: the PR's own file and the legacy one.
+
+    A file is matched by what it holds, never by its name alone. When none matches and the PR's own file is there
+    but unreadable, raises ``UnreadableHandoffError``: that must not read as "no handoff".
+    """
+    own = cdir / pr_handoff_filename(pr_number)
+    files = [
+        path
+        for path in (own, cdir / "handoff.json")
+        if (data := read_handoff_json(path)) is not None and is_handoff_of(data, issue="", pr_number=pr_number)
+    ]
+    if not files and read_handoff_json(own) is None and own.exists():
+        raise UnreadableHandoffError(f"Unreadable handoff file {own.name}")
+    return files
+
+
+def _target_files(cdir: Path, issue: str, pr_number: int | None) -> list[Path]:
+    """The files of one issue, or of one PR that has none; none for neither, ``ValueError`` for both."""
+    if issue and pr_number is not None:
+        raise ValueError("Give an issue or a PR number, not both")
+    if pr_number is not None:
+        return _pr_files(cdir, pr_number)
+    return _issue_files(cdir, issue) if issue else []
+
+
+def get_target_handoffs(
+    project_dir: Path | None = None, issue: str | None = None, *, pr_number: int | None = None
+) -> list[dict]:
+    """Every readable handoff ``clear_handoff()`` clears for the same target, its own file before the legacy one.
+
+    There can be two, and both are listed: a closing summary starts the target's own file as a copy of the legacy one.
+    """
+    files = _target_files(_control_dir(project_dir), normalize_issue(issue), pr_number)
+    return [data for path in files if (data := read_handoff_json(path)) is not None]
 
 
 def _all_files(cdir: Path) -> list[Path]:
@@ -255,7 +297,7 @@ def archive_handoff(project_dir: Path | None = None, issue: str | None = None) -
     Like ``clear_handoff()``, an empty or ``None`` issue (or one that is only ``#`` and whitespace) archives
     nothing and returns ``None``; ``archive_all_handoffs()`` is the one way to archive every file.
     """
-    key = _normalize_issue(issue)
+    key = normalize_issue(issue)
     if not key:
         return None
     cdir = _control_dir(project_dir)
@@ -269,7 +311,7 @@ def archive_read_handoff(project_dir: Path | None, issue: str | None, *, expecte
     (``write_handoff_file()``), so the version it replaces is archived as a clear would have archived it.
     """
     cdir = _control_dir(project_dir)
-    key = _normalize_issue(issue)
+    key = normalize_issue(issue)
     if key:
         files = _issue_files(cdir, key)
     else:
@@ -329,34 +371,48 @@ def _same_version(data: dict | None, expected: dict) -> bool:
     return data is not None and all(k in expected and expected[k] == v for k, v in data.items())
 
 
-def _holding(files: list[Path], expected: dict | None) -> list[Path]:
-    """The *files* that still hold the *expected* handoff, or all of them when no version is expected.
+def _holding(files: list[Path], expected: dict | list[dict] | None) -> list[Path]:
+    """The *files* that still hold an *expected* handoff, or all of them when no version is expected.
 
     A caller that read a handoff, then awaited a start, passes what it read: a file rewritten in the meantime
     holds a newer handoff, which stays pending instead of being archived and removed unrun.
     """
     if expected is None:
         return files
-    held = [hf for hf in files if _same_version(read_handoff_json(hf), expected)]
+    versions = [expected] if isinstance(expected, dict) else expected
+    held = []
+    for hf in files:
+        data = read_handoff_json(hf)
+        if any(_same_version(data, version) for version in versions):
+            held.append(hf)
     if files and not held:
-        log.info("handoff.clear_skipped_replaced", files=[hf.name for hf in files], issue=expected.get("issue"))
+        issue = versions[0].get("issue") if versions else None
+        log.info("handoff.clear_skipped_replaced", files=[hf.name for hf in files], issue=issue)
     return held
 
 
-def clear_handoff(project_dir: Path | None = None, issue: str | None = None, *, expected: dict | None = None) -> bool:
-    """Archive and remove the handoff of one issue; returns whether a file was removed.
+def clear_handoff(
+    project_dir: Path | None = None,
+    issue: str | None = None,
+    *,
+    pr_number: int | None = None,
+    expected: dict | list[dict] | None = None,
+) -> bool:
+    """Archive and remove the handoff of one issue, or of one PR that has none; returns whether a file was removed.
 
-    An empty or ``None`` issue (or one that is only ``#`` and whitespace) clears nothing: a caller whose
-    issue did not resolve must not wipe every other issue's pending handoff. ``clear_all_handoffs()`` is the
-    one way to clear everything. With *expected*, only a file whose contents still equal it is cleared.
+    An empty or ``None`` issue (or one that is only ``#`` and whitespace) with no *pr_number* clears nothing: a
+    caller whose issue did not resolve must not wipe every other issue's pending handoff. ``clear_all_handoffs()``
+    is the one way to clear everything. *pr_number* never clears a handoff that names an issue, and giving both
+    raises ``ValueError``. With *expected*, only a file whose contents still equal it is cleared; a target can have
+    two files, so a caller that read both (``get_target_handoffs()``) passes both.
     """
-    key = _normalize_issue(issue)
-    if not key:
+    key = normalize_issue(issue)
+    if not key and pr_number is None:
         log.debug("handoff.clear_skipped_empty_issue", issue=issue)
         return False
 
     cdir = _control_dir(project_dir)
-    files = _holding(_issue_files(cdir, key), expected)
+    files = _holding(_target_files(cdir, key, pr_number), expected)
     _archive_files(cdir, files, project_dir)
     cleared = _remove_files(files)
     for ck in {_cache_key(project_dir, key), _cache_key(project_dir, issue), _cache_key(project_dir, None)}:
@@ -364,11 +420,11 @@ def clear_handoff(project_dir: Path | None = None, issue: str | None = None, *, 
     return cleared
 
 
-def clear_issueless_handoff(project_dir: Path | None = None, *, expected: dict | None = None) -> bool:
-    """Archive and remove the handoff that names no issue (a PR-only one), leaving every issue's handoff in place.
+def clear_issueless_handoff(project_dir: Path | None = None, *, expected: dict | list[dict] | None = None) -> bool:
+    """Archive and remove the legacy shared ``handoff.json`` while it names no issue, whatever PR it names.
 
-    Such a handoff can only live in the legacy shared ``handoff.json`` (``handoff_filename(None)``), so that file
-    is removed, and only while it still names no issue (and, with *expected*, still holds that handoff).
+    With *expected*, only while it still holds that handoff. ``clear_handoff(pr_number=...)`` clears one PR's handoff,
+    its own ``handoff-pr-<n>.json`` included.
     """
     cdir = _control_dir(project_dir)
     legacy = cdir / "handoff.json"
@@ -564,24 +620,26 @@ async def _execute_spec_action(action_id: str, issue: str) -> ActionResult | Non
     return ActionResult(ActionOutcome.STARTED, payload=result)
 
 
-def _clear_executed_handoff(handoff: dict) -> None:
+def _clear_executed_handoff(handoff: dict, versions: list[dict]) -> None:
     """Clear the handoff an action was started from, after the start succeeded.
 
-    A file-backed handoff is cleared by its own file: its issue's, or the issue-less ``handoff.json`` of a
-    PR-only handoff, so no other issue's pending handoff is touched, and only while the file still holds it. A
-    synthesized one has no file, and only its synthesis cache is dropped. A failed clear is logged, not raised:
-    the run is already underway.
+    A file-backed handoff is cleared by its own key: its issue, or the PR of a PR-only handoff, so no other
+    pending handoff is touched. *versions* are the handoffs of that key as they were read before the start: each of
+    its files goes only while it still holds one of them. A synthesized one has no file, and only its synthesis
+    cache is dropped. A failed clear is logged, not raised: the run is already underway.
     """
-    issue = _normalize_issue(handoff.get("issue"))
+    issue = normalize_issue(handoff.get("issue"))
+    pr = handoff.get("pr_number")
     try:
         if handoff.get("source") == "pr-review-state":
-            pr = handoff.get("pr_number")
             if issue and pr is not None:
                 invalidate_synthesis_cache(issue, pr)
         elif issue:
-            clear_handoff(issue=issue, expected=handoff)
+            clear_handoff(issue=issue, expected=versions)
+        elif pr is not None:
+            clear_handoff(pr_number=pr, expected=versions)
         else:
-            clear_issueless_handoff(expected=handoff)
+            clear_issueless_handoff(expected=versions)
     except Exception:  # noqa: BLE001 (best effort; the action already started so a failed clear must not fail it)
         log.warning("handoff.clear_after_start_failed", issue=issue, exc_info=True)
     hooks.handoff_changed()
@@ -589,7 +647,7 @@ def _clear_executed_handoff(handoff: dict) -> None:
 
 def _parse_ref(issue: str | None) -> tuple[str, str] | None:
     """Split an ``execute_action()`` ref into ``(issue, pr)``; ``None`` for a ``pr:`` ref with a malformed number."""
-    norm_issue = _normalize_issue(issue)
+    norm_issue = normalize_issue(issue)
     if not norm_issue.startswith("pr:"):
         return norm_issue, ""
     norm_pr = norm_issue.removeprefix("pr:")
@@ -599,21 +657,37 @@ def _parse_ref(issue: str | None) -> tuple[str, str] | None:
     return "", norm_pr
 
 
+def _target_ref(handoff: dict) -> str:
+    """The identity of *handoff*: its issue, or ``pr:N`` for a PR-only one."""
+    return normalize_issue(handoff.get("issue")) or f"pr:{handoff.get('pr_number') or ''}"
+
+
+def _same_target(handoff: dict, other: dict) -> bool:
+    """Whether *other* is a second copy of *handoff*: the same target, and no other PR named."""
+    prs = {str(h.get("pr_number") or "") for h in (handoff, other)} - {""}
+    return _target_ref(handoff) == _target_ref(other) and len(prs) < 2
+
+
 def _ref_selects(h: dict, norm_issue: str, norm_pr: str) -> bool:
-    h_issue = _normalize_issue(h.get("issue"))
+    h_issue = normalize_issue(h.get("issue"))
     h_pr = str(h.get("pr_number") or "")
     return (not norm_issue or h_issue == norm_issue) and (not norm_pr or h_pr == norm_pr)
 
 
-async def _select_action(action_id: str, norm_issue: str, norm_pr: str) -> tuple[dict, dict] | None:
-    """The first ``(handoff, action)`` the ref selects: file-backed handoffs first, then the synthesized one."""
-    for h in get_all_handoffs():
+async def _select_action(action_id: str, norm_issue: str, norm_pr: str) -> tuple[dict, dict, list[dict]] | None:
+    """The first handoff and action the ref selects: file-backed handoffs first, then the synthesized one.
+
+    The third item is every handoff of the same issue or PR in that one read that offers the action, the selected one
+    included: starting the action answers each of them, and one offering something else stays pending.
+    """
+    handoffs = get_all_handoffs()
+    for h in handoffs:
         if _ref_selects(h, norm_issue, norm_pr) and (match := _find_action(h, action_id)):
-            return h, match
+            return h, match, [o for o in handoffs if _same_target(h, o) and _find_action(o, action_id)]
     synthesized = await get_synthesized_handoff()
     if synthesized and _ref_selects(synthesized, norm_issue, norm_pr):
         if match := _find_action(synthesized, action_id):
-            return synthesized, match
+            return synthesized, match, [synthesized]
     return None
 
 
@@ -645,9 +719,7 @@ _in_flight: set[tuple[str, str]] = set()
 
 
 def _in_flight_key(handoff: dict) -> tuple[str, str]:
-    """The project and identity of *handoff*: its issue, or ``pr:N`` for a PR-only one."""
-    issue = _normalize_issue(handoff.get("issue"))
-    return str(current_project_dir()), issue or f"pr:{handoff.get('pr_number') or ''}"
+    return str(current_project_dir()), _target_ref(handoff)
 
 
 async def execute_action(action_id: str, issue: str | None = None) -> ActionResult:
@@ -676,7 +748,7 @@ async def execute_action(action_id: str, issue: str | None = None) -> ActionResu
             if spec_result is not None:
                 return spec_result
         return not_found
-    handoff, action = selected
+    handoff, action, versions = selected
 
     # The handoff stays listed until the start succeeded, so a second request (another tab, the phone page, the
     # MCP tool) would find it during the start and run it again. Claiming it here, with no await since the
@@ -694,7 +766,7 @@ async def execute_action(action_id: str, issue: str | None = None) -> ActionResu
             log.info("handoff.action_refused", action_id=action_id, issue=handoff.get("issue"))
             return _failure_outcome(result)
 
-        _clear_executed_handoff(handoff)
+        _clear_executed_handoff(handoff, versions)
     finally:
         _in_flight.discard(key)
     result["action"] = action.get("label", action_id)

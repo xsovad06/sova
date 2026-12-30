@@ -573,6 +573,14 @@ class TestMutatingTools:
                 "sova_handoff_dismiss", {"issue": "5"}, "POST", "/api/handoff/clear", {"issue": "5"}, id="dismiss"
             ),
             pytest.param(
+                "sova_handoff_dismiss",
+                {"pr_number": 12},
+                "POST",
+                "/api/handoff/clear",
+                {"issue": "", "pr_number": 12},
+                id="dismiss by PR",
+            ),
+            pytest.param(
                 "sova_handoff_action",
                 {"issue": "5", "action_id": "review"},
                 "POST",
@@ -680,6 +688,14 @@ class TestMutatingTools:
                 id="dismiss without a handoff",
             ),
             pytest.param(
+                "sova_handoff_dismiss",
+                {"pr_number": 12},
+                "/api/handoff/clear",
+                {"cleared": False},
+                "No handoff file for PR #12",
+                id="dismiss a PR without a handoff",
+            ),
+            pytest.param(
                 "sova_plan_decision",
                 {"decision": "approve", "issue": 9},
                 "/api/supervisor/plan/approve",
@@ -712,6 +728,9 @@ class TestMutatingTools:
             pytest.param("sova_stop_run", {"run_id": -1}, "Must be positive", id="stop run"),
             pytest.param("sova_resume_run", {"run_id": 0}, "Must be positive", id="resume run"),
             pytest.param("sova_handoff_dismiss", {"issue": " "}, "issue is required", id="dismiss issue"),
+            pytest.param("sova_handoff_dismiss", {}, "issue is required", id="dismiss nothing"),
+            pytest.param("sova_handoff_dismiss", {"pr_number": -1}, "Must be positive", id="dismiss PR"),
+            pytest.param("sova_handoff_dismiss", {"issue": "5", "pr_number": 12}, "not both", id="dismiss both"),
             pytest.param("sova_handoff_action", {"issue": "5", "action_id": ""}, "action_id is required", id="action"),
             pytest.param("sova_plan_decision", {"decision": "skip"}, "skip requires", id="skip without issue"),
             pytest.param("sova_plan_decision", {"decision": "maybe", "issue": 1}, "Invalid decision", id="decision"),
@@ -928,6 +947,23 @@ class TestAgainstDashboardApp:
 
         assert result.structured_content == {"cleared": True}
         assert not (control_dir / "handoff-123.json").exists()
+
+    async def test_a_merged_pr_handoff_is_not_pending_and_is_dismissed_by_its_pr(
+        self, served_app: Any, project: Path
+    ) -> None:
+        control_dir = project / ".claude" / "agent-control"
+        control_dir.mkdir(parents=True)
+        merged = {"status": "awaiting_action", "pr_number": 12, "details": {"merged": True}}
+        (control_dir / "handoff-pr-12.json").write_text(json.dumps(merged), encoding="utf-8")
+        other = {"status": "awaiting_action", "issue": "12"}
+        (control_dir / "handoff-12.json").write_text(json.dumps(other), encoding="utf-8")
+        server = _real_tools(served_app, project)
+
+        pending = (await server.call_tool("sova_pending", {})).structured_content
+        assert pending["handoffs"] == [other]
+
+        await server.call_tool("sova_handoff_dismiss", {"pr_number": 12})
+        assert [p.name for p in control_dir.glob("*.json")] == ["handoff-12.json"]
 
     async def test_an_unknown_action_on_an_existing_handoff_is_the_servers_404(
         self, served_app: Any, project: Path

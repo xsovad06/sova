@@ -537,8 +537,12 @@ def _validate_handoff(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def _validate_handoff_dismiss(params: dict[str, Any]) -> dict[str, Any]:
-    _only(params, {"issue"})
-    return {"issue": _issue_ref(params)}
+    _only(params, {"issue", "pr_number"})
+    if params.get("pr_number") is None:
+        return {"issue": _issue_ref(params)}
+    if params.get("issue") not in (None, ""):
+        raise ProposalRejected("Give an issue or a pr_number, not both")
+    return {"pr_number": _positive_int(params, "pr_number")}
 
 
 _HANDOFF_ACTION_KEYS = ("id", "action", "command", "label")
@@ -564,8 +568,8 @@ def _selected_handoff_action(handoff: dict | None, action_id: str) -> dict | Non
     return next((a for a in _handoff_actions(handoff) if action_id in _action_names(a)), None)
 
 
-def _handoff_digest(handoff: dict | None) -> str:
-    return hashlib.sha256(json.dumps(handoff, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+def _handoff_digest(handoffs: list[dict]) -> str:
+    return hashlib.sha256(json.dumps(handoffs, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 
 async def _read_handoff(ctx: ActionContext, issue: str) -> dict | None:
@@ -602,29 +606,50 @@ async def _execute_handoff(proposal: Proposal, ctx: ActionContext, draft: _Draft
     return result.payload
 
 
+async def _read_dismissed_handoffs(proposal: Proposal, ctx: ActionContext) -> list[dict]:
+    """Every handoff a dismissal clears: those of its issue, or those of its PR that name no issue."""
+    from sova.ipc.handoff import UnreadableHandoffError
+    from sova.runs.handoff_store import get_target_handoffs
+
+    # The validated params are the target's own arguments: issue or pr_number, never both.
+    try:
+        return await asyncio.to_thread(get_target_handoffs, ctx.project_dir, **proposal.params)
+    except UnreadableHandoffError as exc:
+        raise ActionFailed(str(exc)) from exc
+
+
 async def _preview_handoff_dismiss(proposal: Proposal, ctx: ActionContext) -> _Draft:
-    issue = proposal.params["issue"]
-    handoff = await _read_handoff(ctx, issue)
-    exists = handoff is not None
-    blocked = "" if exists else f"{_ref(issue)} has no pending handoff"
-    lines = (f"Archive and clear the handoff of {_ref(issue)} only",)
-    # The digest binds the dismissal to the handoff the user reviewed: a replacement changes the fingerprint.
-    facts = {"exists": exists, "handoff": _handoff_digest(handoff) if exists else ""}
-    return _Draft(f"Dismiss the handoff of {_ref(issue)}", lines, blocked, facts)
+    params = proposal.params
+    target = _ref(f"pr:{params['pr_number']}" if "pr_number" in params else params["issue"])
+    try:
+        handoffs = await _read_dismissed_handoffs(proposal, ctx)
+        missing = f"{target} has no pending handoff"
+    except ActionFailed as exc:
+        handoffs, missing = [], str(exc)
+    exists = bool(handoffs)
+    blocked = "" if exists else missing
+    what = f"{len(handoffs)} handoffs" if len(handoffs) > 1 else "handoff"
+    lines = (f"Archive and clear the {what} of {target} only",)
+    # The digest binds the dismissal to every handoff the user reviewed: a replacement changes the fingerprint.
+    facts = {"exists": exists, "handoff": _handoff_digest(handoffs) if exists else ""}
+    return _Draft(f"Dismiss the handoff of {target}", lines, blocked, facts)
 
 
 async def _execute_handoff_dismiss(proposal: Proposal, ctx: ActionContext, draft: _Draft) -> dict[str, Any]:
     from sova.dashboard.services import handoff_snapshot
     from sova.runs import handoff_store
 
-    issue = proposal.params["issue"]
-    handoff = await _read_handoff(ctx, issue)
-    if handoff is None or _handoff_digest(handoff) != draft.facts["handoff"]:
+    handoffs = await _read_dismissed_handoffs(proposal, ctx)
+    if not handoffs or _handoff_digest(handoffs) != draft.facts["handoff"]:
         raise ActionFailed("The handoff changed or is gone; nothing was cleared")
-    cleared = await asyncio.to_thread(handoff_store.clear_handoff, ctx.project_dir, issue, expected=handoff)
+    cleared = await asyncio.to_thread(
+        handoff_store.clear_handoff, ctx.project_dir, **proposal.params, expected=handoffs
+    )
     if not cleared:
         raise ActionFailed("The handoff changed or is gone; nothing was cleared")
     handoff_snapshot.invalidate_handoff_snapshot()
+    if await _read_dismissed_handoffs(proposal, ctx):
+        raise ActionFailed("Only part was cleared: a handoff that changed since the review is still pending")
     return {"cleared": True}
 
 

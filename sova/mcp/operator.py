@@ -82,7 +82,8 @@ _PROPOSE_DESCRIPTION = (
     "by hand) and resumes from the next step; reset_stuck_issue {issue} rolls back an issue left in progress with no "
     "agent and no open PR; start_run {issue, role?} starts an agent (role defaults to developer); stop_run {run_id}; "
     "resume_run {run_id} resumes a run awaiting approval; handoff_action {issue, action_id} runs one next action of "
-    "a pending handoff; handoff_dismiss {issue} clears a pending handoff; file_issue {title, body, labels, "
+    "a pending handoff; handoff_dismiss {issue} or {pr_number} clears a pending handoff (the PR number is for a "
+    "handoff that has no issue; never give both); file_issue {title, body, labels, "
     "comment_on?} drafts an issue in the project's issue template (Objective, Detailed Description, Acceptance "
     "Criteria, Files / Modules to Change, Out of Scope / Constraints, References) or, with comment_on, adds the body "
     "to that open issue as a comment. Each proposal names its own targets; there is no force, bulk or all option."
@@ -442,12 +443,24 @@ async def _stop_run(client: OperatorClient, run_id: int) -> dict[str, Any]:
     return result
 
 
-async def _handoff_dismiss(client: OperatorClient, issue: str) -> dict[str, Any]:
-    body = {"issue": issue}
+def _dismiss_target(issue: str, pr_number: int) -> tuple[dict[str, Any], str]:
+    """The clear request's body and its target's name, or a ``ToolError`` unless exactly one target is given."""
+    cleaned = issue.strip()
+    if not pr_number:
+        if not cleaned:
+            raise ToolError("An issue is required, or the pr_number of a handoff that has no issue")
+        return {"issue": cleaned}, f"issue {cleaned!r}"
+    if cleaned:
+        raise ToolError("Give an issue or a pr_number, not both")
+    # The empty issue is for a running server older than pr_number: without it, that server would clear every handoff.
+    return {"issue": "", "pr_number": _positive(pr_number, "PR number")}, f"PR #{pr_number}"
+
+
+async def _handoff_dismiss(client: OperatorClient, body: dict[str, Any], target: str) -> dict[str, Any]:
     result = _require_dict(await client.request("POST", "/handoff/clear", body=body), "dismiss")
-    # The route answers 200 with {"cleared": false} when the issue has no handoff file.
+    # The route answers 200 with {"cleared": false} when the target has no handoff file.
     if not result.get("cleared"):
-        raise ToolError(f"No handoff file for issue {body['issue']!r} was found to dismiss")
+        raise ToolError(f"No handoff file for {target} was found to dismiss")
     return result
 
 
@@ -654,14 +667,18 @@ def register_operator_tools(
 
     @server.tool(
         name="sova_handoff_dismiss",
-        description="Archive and clear the handoff of one issue (the issue is required, never all handoffs).",
+        description=(
+            "Archive and clear one handoff: give its issue, or its pr_number when it has no issue. Exactly one of the "
+            "two is required; there is no way to clear all handoffs."
+        ),
     )
     async def handoff_dismiss(
-        issue: Annotated[str, "Issue the handoff belongs to, as listed by sova_pending"],
+        issue: Annotated[str, "Issue the handoff belongs to, as listed by sova_pending; empty with pr_number"] = "",
+        pr_number: Annotated[int, "PR number of a handoff listed with no issue (0 when issue is given)"] = 0,
         project_dir: Annotated[str, "Path to the project directory"] = "",
     ) -> dict[str, Any]:
-        cleaned = _nonempty(issue, "issue")
-        return await _handoff_dismiss(client_for(project_dir), cleaned)
+        body, target = _dismiss_target(issue, pr_number)
+        return await _handoff_dismiss(client_for(project_dir), body, target)
 
     @server.tool(
         name="sova_handoff_action",
