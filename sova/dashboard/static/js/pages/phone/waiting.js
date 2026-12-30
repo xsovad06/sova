@@ -8,8 +8,9 @@
 // newer load has already overtaken. Handoff files the server could not read, or that the pipeline
 // ignores, are reported above the list so "nothing waiting" is never shown while one may be hiding.
 //
-// Writes always name their item: /handoff/execute and /handoff/clear carry the issue (a missing one would clear
-// every handoff) and /supervisor/plan/approve carries issue_numbers (an empty list approves the whole plan).
+// Writes always name their item: /handoff/execute and /handoff/clear carry the issue, or the PR of a handoff with no
+// issue (a clear that names neither would clear every handoff), and /supervisor/plan/approve carries issue_numbers
+// (an empty list approves the whole plan).
 
 import { registerActions } from '../../components/actions.js';
 import { postJson, setSectionError, setSectionHtml } from './api.js';
@@ -71,10 +72,9 @@ function _handoffRow(h) {
       buttons += _button(a.label || a.id, variant, busy, 'phone-handoff-run', [ref, a.id, a.label || a.id, confirm]);
     });
   }
-  // Only a handoff file with an issue is dismissable: clearing with no issue would clear every handoff, and the
-  // handoff synthesized from a PR's review state has no file, so clearing it would report success and change nothing.
-  var issue = ref.indexOf('pr:') === 0 || h.source === 'pr-review-state' ? '' : ref;
-  if (issue) buttons += _button('Dismiss', 'ghost', busy, 'phone-handoff-dismiss', [issue]);
+  // Only a handoff file is dismissable: the handoff synthesized from a PR's review state has none, so clearing it
+  // would change nothing. One with neither an issue nor a PR has no key to clear it by.
+  if (ref && h.source !== 'pr-review-state') buttons += _button('Dismiss', 'ghost', busy, 'phone-handoff-dismiss', [ref]);
   var pr = ref.indexOf('pr:') === 0 ? ref.slice(3) : null;
   var title = titleOf(pr ? null : ref, pr);
   var age = h.created_at ? timeAgo(h.created_at, '') : '';
@@ -220,16 +220,19 @@ async function _handoffRun(el, e, ref, actionId, label, confirm) {
   await _afterWrite('phone-h:' + ref, _refLabel(ref), result);
 }
 
-async function _handoffDismiss(el, e, issue) {
-  if (!(await sovaConfirm('Dismiss the handoff for #' + issue + '? It is archived.', {
+async function _handoffDismiss(el, e, ref) {
+  var name = _refLabel(ref);
+  // The empty issue is for a running server older than pr_number: without it, that server would clear every handoff.
+  var target = ref.indexOf('pr:') === 0 ? { issue: '', pr_number: Number(ref.slice(3)) } : { issue: ref };
+  if (!(await sovaConfirm('Dismiss the handoff for ' + name + '? It is archived.', {
     title: 'Dismiss', confirmText: 'Dismiss', confirmClass: 'danger',
   }))) return;
-  var result = await runTrackedAction('phone-h:' + issue, 'Dismissing', async function() {
-    var res = await postJson('/handoff/clear', { issue: issue }, 'Could not dismiss #' + issue);
+  var result = await runTrackedAction('phone-h:' + ref, 'Dismissing', async function() {
+    var res = await postJson('/handoff/clear', target, 'Could not dismiss ' + name);
     // Nothing cleared: the handoff was already dismissed or executed elsewhere, and the reload drops the row.
     return res.cleared === false ? 'Already gone' : 'Dismissed';
   });
-  await _afterWrite('phone-h:' + issue, '#' + issue, result);
+  await _afterWrite('phone-h:' + ref, name, result);
 }
 
 async function _planApprove(el, e, issue, action) {

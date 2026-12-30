@@ -427,7 +427,9 @@ Two Pydantic models for inter-agent state (`sova/ipc/handoff.py`):
 - `source`, `status` (`awaiting_action|completed|failed`), `issue`, `pr_number`
 - `summary`, `next_actions` (list of HandoffAction)
 
-Written to `handoff-{issue}.json` per issue for parallel isolation.
+Written to `handoff-{issue}.json` per issue for parallel isolation. A PR with no issue shares `handoff.json`, and a command's closing summary for it goes to `handoff-pr-{n}.json`.
+
+`POST /handoff/clear` takes `{issue}` or `{pr_number}` (a positive integer; clears only that PR's handoff that names no issue) and returns `{cleared}`, false when nothing matched. Both at once, or a `pr_number` that is not a positive integer, is a 422. No body, or a body with neither key, clears every handoff; a present but empty key (`null`, `""`) clears nothing. A `pr_number` whose own handoff file is unreadable, with no other match, is a 409 and the file is kept.
 
 ## Conversation Action Proposals
 
@@ -445,5 +447,5 @@ Written to `handoff-{issue}.json` per issue for parallel isolation.
 | `start_run` | `issue`, optional `role` (defaults to `developer`, which the preview names and the start uses) |
 | `stop_run`, `resume_run` | `run_id` |
 | `handoff_action` | `issue`, `action_id` |
-| `handoff_dismiss` | `issue` (clears only the handoff the preview showed) |
+| `handoff_dismiss` | `issue`, or `pr_number` for a handoff that has no issue (never both; clears only the handoff the preview showed) |
 | `file_issue` | `title`, `body`, `labels`, optional `comment_on` (post the body to that open issue instead of filing) |

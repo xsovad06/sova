@@ -5,6 +5,7 @@ Split from tests/test_dashboard.py; see docs/testing-guidelines.md, "Test File L
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Callable
 from pathlib import Path
@@ -438,6 +439,108 @@ class TestHandoffAPI:
 
         assert resp.json()["cleared"] is cleared
         assert [f.exists() for f in files] == [not cleared, not cleared]
+
+    @staticmethod
+    def _write_four_handoffs(tmp_path: Path) -> Path:
+        control_dir = tmp_path / ".claude" / "agent-control"
+        control_dir.mkdir(parents=True)
+        for name, data in {
+            "handoff-pr-12.json": {"pr_number": 12},
+            "handoff-pr-120.json": {"pr_number": 120},
+            "handoff-12.json": {"issue": "12", "pr_number": 12},
+            "handoff.json": {"issue": "", "pr_number": 7},
+        }.items():
+            (control_dir / name).write_text(json.dumps({"status": "awaiting_action", **data}), encoding="utf-8")
+        return control_dir
+
+    @pytest.mark.parametrize(
+        ("body", "gone"),
+        [
+            pytest.param({"pr_number": 12}, {"handoff-pr-12.json"}, id="its own file"),
+            pytest.param({"issue": "", "pr_number": 12}, {"handoff-pr-12.json"}, id="with an empty issue"),
+            pytest.param({"pr_number": 7}, {"handoff.json"}, id="the shared file naming the PR"),
+            pytest.param({"issue": "12", "pr_number": None}, {"handoff-12.json"}, id="an issue and a null PR"),
+            pytest.param({"pr_number": 99}, set(), id="no such PR"),
+            pytest.param({"pr_number": None}, set(), id="null PR"),
+            pytest.param({"issue": "", "pr_number": None}, set(), id="empty issue and null PR"),
+        ],
+    )
+    async def test_a_pr_number_clears_only_that_prs_issueless_handoff(
+        self, client: AsyncClient, tmp_path, body: dict, gone: set[str]
+    ) -> None:
+        control_dir = self._write_four_handoffs(tmp_path)
+        before = {p.name for p in control_dir.glob("*.json")}
+
+        resp = await client.post("/api/handoff/clear", json=body)
+
+        assert (resp.status_code, resp.json()) == (200, {"cleared": bool(gone)})
+        assert before - {p.name for p in control_dir.glob("*.json")} == gone
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"pr_number": 0},
+            {"pr_number": -12},
+            {"pr_number": True},
+            {"pr_number": "x"},
+            {"issue": "12", "pr_number": 12},
+        ],
+    )
+    async def test_an_invalid_or_ambiguous_clear_is_rejected_and_clears_nothing(
+        self, client: AsyncClient, tmp_path, body: dict
+    ) -> None:
+        control_dir = self._write_four_handoffs(tmp_path)
+
+        resp = await client.post("/api/handoff/clear", json=body)
+
+        assert resp.status_code == 422
+        assert len(list(control_dir.glob("*.json"))) == 4
+
+    async def test_a_pr_clear_of_an_unreadable_file_is_a_conflict(self, client: AsyncClient, tmp_path) -> None:
+        hf = self._write_four_handoffs(tmp_path) / "handoff-pr-99.json"
+        hf.write_text("{not json", encoding="utf-8")
+
+        resp = await client.post("/api/handoff/clear", json={"pr_number": 99})
+
+        assert (resp.status_code, resp.json()["detail"]) == (409, "The PR's handoff file is unreadable and was kept")
+        assert hf.exists()
+
+    async def test_an_issue_that_names_none_is_not_a_second_target(self, client: AsyncClient, tmp_path) -> None:
+        self._write_four_handoffs(tmp_path)
+
+        resp = await client.post("/api/handoff/clear", json={"issue": " #", "pr_number": 12})
+
+        assert (resp.status_code, resp.json()) == (200, {"cleared": True})
+
+    @pytest.mark.parametrize(
+        ("details", "status", "listed"),
+        [
+            pytest.param({"merged": True}, "awaiting_action", ("completed", []), id="merged"),
+            pytest.param({"merged": True}, "failed", ("failed", [{"id": "go"}]), id="merged but failed"),
+            pytest.param({"merged": False}, "awaiting_action", ("awaiting_action", [{"id": "go"}]), id="not merged"),
+            pytest.param({"merged": "true"}, "awaiting_action", ("awaiting_action", [{"id": "go"}]), id="text"),
+            pytest.param(["merged"], "awaiting_action", ("awaiting_action", [{"id": "go"}]), id="not an object"),
+        ],
+    )
+    async def test_a_merged_handoff_still_awaiting_action_is_listed_as_completed(
+        self, client: AsyncClient, tmp_path, monkeypatch, details: object, status: str, listed: tuple[str, list]
+    ) -> None:
+        from unittest.mock import AsyncMock
+
+        control_dir = tmp_path / ".claude" / "agent-control"
+        control_dir.mkdir(parents=True)
+        stored = {"status": status, "pr_number": 9, "details": details, "next_actions": [{"id": "go"}]}
+        path = control_dir / "handoff-pr-9.json"
+        path.write_text(json.dumps(stored), encoding="utf-8")
+        synthesized = AsyncMock(return_value={"source": "pr-review-state", "status": "awaiting_action"})
+        monkeypatch.setattr("sova.runs.handoff_store.get_synthesized_handoff", synthesized)
+
+        handoffs = (await client.get("/api/handoff")).json()["handoffs"]
+
+        assert [(h["status"], h["next_actions"]) for h in handoffs] == [listed]
+        # Nothing takes the completed handoff's place, and listing writes nothing.
+        synthesized.assert_not_awaited()
+        assert json.loads(path.read_text(encoding="utf-8")) == stored
 
     async def test_execute_no_handoff(self, client: AsyncClient) -> None:
         resp = await client.post(

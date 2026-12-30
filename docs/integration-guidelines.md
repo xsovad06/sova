@@ -164,7 +164,7 @@ Lifecycle: SIGTERM with configurable wait, then SIGKILL. `ProcessTracker` maps `
 
 ## Handoff File I/O (`sova/ipc/handoff.py`)
 
-Per-issue files at `.claude/agent-control/handoff-{issue}.json` with legacy `handoff.json` fallback. Issue identifiers sanitized via regex (`^[A-Za-z0-9_-]+$`).
+Per-issue files at `.claude/agent-control/handoff-{issue}.json` with legacy `handoff.json` fallback; the closing summary of a PR with no issue goes to `handoff-pr-{n}.json`. Issue identifiers sanitized via regex (`^[A-Za-z0-9_-]+$`).
 
 - `write_handoff_file()` / `read_handoff_file(issue=N)` for dashboard polling
 - `write_handoff()` / `read_handoff()` for DB persistence (`TaskRun.handoff_json`)

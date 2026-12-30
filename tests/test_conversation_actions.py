@@ -87,6 +87,9 @@ class TestValidateProposal:
             pytest.param("file_issue", {"title": "t", "body": "b", "labels": "bug"}, "why", "labels must be a list",
                          id="labels-not-list"),
             pytest.param("cleanup_after_run", {"issue": 42}, "  ", "reason is required", id="no-reason"),
+            pytest.param("handoff_dismiss", {}, "why", "issue must be an issue number", id="dismiss-nothing"),
+            pytest.param("handoff_dismiss", {"pr_number": 0}, "why", "pr_number must be a positive", id="dismiss-pr-0"),
+            pytest.param("handoff_dismiss", {"issue": 42, "pr_number": 7}, "why", "not both", id="dismiss-both"),
         ],
     )  # fmt: skip
     def test_rejected_with_a_reason(self, kind: str, params: object, reason: str, message: str) -> None:
@@ -721,8 +724,9 @@ class TestHandoffActions:
 
     async def test_dismiss_clears_only_the_reviewed_handoff(self, ctx: ActionContext) -> None:
         clear = patch("sova.runs.handoff_store.clear_handoff", return_value=True)
+        reads = [[_HANDOFF], [_HANDOFF], [_HANDOFF], []]  # preview, confirm, execute, after the clear
         with (
-            patch("sova.runs.handoff_store.get_handoff", return_value=_HANDOFF),
+            patch("sova.runs.handoff_store.get_target_handoffs", side_effect=reads),
             clear as cleared,
             patch("sova.dashboard.services.handoff_snapshot.invalidate_handoff_snapshot"),
             patch(f"{_MODULE}.emit_safe"),
@@ -730,12 +734,82 @@ class TestHandoffActions:
             proposal, preview = await propose_action("handoff_dismiss", {"issue": 42}, "r", ctx)
             result = await confirm_action(proposal, preview.fingerprint, ctx)
         assert result.status == "executed", result.reason
-        assert cleared.call_args.kwargs == {"expected": _HANDOFF}
+        assert cleared.call_args.kwargs == {"issue": "42", "expected": [_HANDOFF]}
+
+    async def test_a_pr_number_dismisses_only_that_prs_issueless_handoff(self, ctx: ActionContext) -> None:
+        control = ctx.project_dir / ".claude" / "agent-control"
+        control.mkdir(parents=True)
+        own, issues = control / "handoff-pr-7.json", control / "handoff-42.json"
+        own.write_text(json.dumps({**_HANDOFF, "pr_number": 7}), encoding="utf-8")
+        issues.write_text(json.dumps({**_HANDOFF, "issue": "42", "pr_number": 8}), encoding="utf-8")
+        with patch(f"{_MODULE}.emit_safe"):
+            proposal, preview = await propose_action("handoff_dismiss", {"pr_number": "#7"}, "merged", ctx)
+            result = await confirm_action(proposal, preview.fingerprint, ctx)
+            _p, of_an_issue = await propose_action("handoff_dismiss", {"pr_number": 8}, "r", ctx)
+
+        assert proposal.params == {"pr_number": 7}
+        assert (preview.summary, preview.lines) == (
+            "Dismiss the handoff of PR #7",
+            ("Archive and clear the handoff of PR #7 only",),
+        )
+        assert result.status == "executed", result.reason
+        assert (own.exists(), issues.exists()) == (False, True)
+        assert of_an_issue.blocked == "PR #8 has no pending handoff"
+
+    @pytest.mark.parametrize(
+        ("own", "held", "params", "target"),
+        [
+            ("handoff-pr-7.json", {"pr_number": 7}, {"pr_number": 7}, "PR #7"),
+            ("handoff-42.json", {"issue": "42", "pr_number": 7}, {"issue": 42}, "#42"),
+        ],
+    )
+    async def test_dismiss_leaves_neither_of_two_files_waiting(
+        self, ctx: ActionContext, own: str, held: dict, params: dict, target: str
+    ) -> None:
+        from sova.runs.handoff_store import get_all_handoffs
+
+        control = ctx.project_dir / ".claude" / "agent-control"
+        control.mkdir(parents=True)
+        waiting = {**_HANDOFF, "status": "awaiting_action", **held}
+        (control / own).write_text(json.dumps({**waiting, "summary": "Stopped: CI failing"}), encoding="utf-8")
+        legacy = control / "handoff.json"
+        legacy.write_text(json.dumps({**waiting, "summary": "approved"}), encoding="utf-8")
+        with patch(f"{_MODULE}.emit_safe"):
+            proposal, preview = await propose_action("handoff_dismiss", params, "merged", ctx)
+            legacy.write_text(json.dumps({**waiting, "summary": "approved again"}), encoding="utf-8")
+            stale = await confirm_action(proposal, preview.fingerprint, ctx)
+            assert len(get_all_handoffs(ctx.project_dir)) == 2
+            _proposal, preview = await propose_action("handoff_dismiss", params, "merged", ctx)
+            result = await confirm_action(proposal, preview.fingerprint, ctx)
+
+        assert preview.lines == (f"Archive and clear the 2 handoffs of {target} only",)
+        assert stale.status == "changed"
+        assert result.status == "executed", result.reason
+        assert get_all_handoffs(ctx.project_dir) == []
+
+    async def test_dismiss_reports_a_handoff_rewritten_during_the_clear(self, ctx: ActionContext) -> None:
+        proposal = validate_proposal("handoff_dismiss", {"issue": 42}, "r")
+        draft = actions._Draft("s", (), "", {"exists": True, "handoff": actions._handoff_digest([_HANDOFF])})
+        with (
+            patch("sova.runs.handoff_store.get_target_handoffs", side_effect=[[_HANDOFF], [{"issue": "42"}]]),
+            patch("sova.runs.handoff_store.clear_handoff", return_value=True),
+        ):
+            with pytest.raises(ActionFailed, match="still pending"):
+                await actions._execute_handoff_dismiss(proposal, ctx, draft)
+
+    async def test_dismiss_of_an_unreadable_file_says_so(self, ctx: ActionContext) -> None:
+        control = ctx.project_dir / ".claude" / "agent-control"
+        control.mkdir(parents=True, exist_ok=True)
+        (control / "handoff-pr-7.json").write_text("{not json", encoding="utf-8")
+
+        _proposal, preview = await propose_action("handoff_dismiss", {"pr_number": 7}, "r", ctx)
+
+        assert "Unreadable handoff file handoff-pr-7.json" in str(preview)
 
     async def test_dismiss_of_a_replaced_handoff_clears_nothing(self, ctx: ActionContext) -> None:
         replaced = {"next_actions": [{"id": "develop"}]}
         with (
-            patch("sova.runs.handoff_store.get_handoff", side_effect=[_HANDOFF, replaced]),
+            patch("sova.runs.handoff_store.get_target_handoffs", side_effect=[[_HANDOFF], [replaced]]),
             patch("sova.runs.handoff_store.clear_handoff") as cleared,
         ):
             proposal, preview = await propose_action("handoff_dismiss", {"issue": 42}, "r", ctx)
@@ -743,14 +817,14 @@ class TestHandoffActions:
         assert result.status == "changed"
         cleared.assert_not_called()
 
-    @pytest.mark.parametrize(("current", "clears"), [(None, True), (_HANDOFF, False)])
+    @pytest.mark.parametrize(("current", "clears"), [([], True), ([_HANDOFF], False)])
     async def test_dismiss_execute_refuses_a_handoff_gone_or_changed_on_disk(
-        self, ctx: ActionContext, current: dict | None, clears: bool
+        self, ctx: ActionContext, current: list[dict], clears: bool
     ) -> None:
         proposal = validate_proposal("handoff_dismiss", {"issue": 42}, "r")
-        draft = actions._Draft("s", (), "", {"exists": True, "handoff": actions._handoff_digest(_HANDOFF)})
+        draft = actions._Draft("s", (), "", {"exists": True, "handoff": actions._handoff_digest([_HANDOFF])})
         with (
-            patch("sova.runs.handoff_store.get_handoff", return_value=current),
+            patch("sova.runs.handoff_store.get_target_handoffs", return_value=current),
             patch("sova.runs.handoff_store.clear_handoff", return_value=clears),
         ):
             with pytest.raises(ActionFailed, match="changed or is gone"):

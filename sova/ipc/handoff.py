@@ -98,6 +98,33 @@ def handoff_filename(issue: str | None) -> str:
     return "handoff.json"
 
 
+def pr_handoff_filename(pr_number: int) -> str:
+    """The file a command's closing summary goes to for a PR with no issue."""
+    return f"handoff-pr-{pr_number}.json"
+
+
+def normalize_issue(issue: object) -> str:
+    """An issue ref as handoffs are matched by it, without its ``#`` and surrounding space; "" for none."""
+    return str(issue or "").strip().lstrip("#").strip()
+
+
+def _named_pr(data: dict[str, Any]) -> str:
+    """The PR a handoff names, as text (an older file may hold ``"7"`` instead of ``7``); "" for none."""
+    return str(data.get("pr_number") or "")
+
+
+def is_handoff_of(data: dict[str, Any], *, issue: str, pr_number: int) -> bool:
+    """Whether *data* is *issue*'s handoff for PR *pr_number* or, with an empty issue, that PR's naming no issue.
+
+    With an issue, a handoff naming no PR matches too. Without one only the PR says whose it is, because every
+    issue-less handoff may share the legacy file.
+    """
+    if normalize_issue(data.get("issue")) != normalize_issue(issue):
+        return False
+    named = _named_pr(data)
+    return named == str(pr_number) or bool(normalize_issue(issue) and not named)
+
+
 def _control_dir(project_dir: Path) -> Path:
     return project_dir / ".claude" / "agent-control"
 
@@ -221,13 +248,13 @@ def read_owned_handoff(
     pending.
     """
     cdir = _control_dir(project_dir)
-    key = (issue or "").lstrip("#").strip()
+    key = normalize_issue(issue)
     own = cdir / handoff_filename(key or None)
     if key and own.name != "handoff.json" and own.exists():
         return _parse_handoff_with_data(own)
     legacy = cdir / "handoff.json"
     parsed = _parse_handoff_with_data(legacy) if legacy.exists() else None
-    if parsed is None or (parsed[0].issue or "").lstrip("#").strip() != key:
+    if parsed is None or normalize_issue(parsed[0].issue) != key:
         return None
     if not key and parsed[0].pr_number != pr_number:
         return None
@@ -250,7 +277,7 @@ def _closing_handoff_path(cdir: Path, issue: str, pr_number: int) -> Path:
     A PR with no issue (a Dependabot merge) gets its own ``handoff-pr-<n>.json``: the shared legacy file would hold
     whichever PR wrote it last, and every later no-issue PR would be refused for it.
     """
-    return cdir / (handoff_filename(issue) if issue else f"handoff-pr-{pr_number}.json")
+    return cdir / (handoff_filename(issue) if issue else pr_handoff_filename(pr_number))
 
 
 def _closing_handoff_data(cdir: Path, path: Path, source: str, issue: str, pr_number: int) -> dict:
@@ -260,10 +287,26 @@ def _closing_handoff_data(cdir: Path, path: Path, source: str, issue: str, pr_nu
         return data
     # A handoff written before the keyed file existed: keep its next actions when it is this run's.
     legacy = _read_json_object(cdir / "handoff.json")
-    if legacy is not None and str(legacy.get("issue") or "") == issue:
-        if issue or legacy.get("pr_number") in (None, pr_number):
-            return legacy
+    if legacy is not None and is_handoff_of(legacy, issue=issue, pr_number=pr_number):
+        return legacy
     return {"source": source, "status": "completed", "issue": issue, "pr_number": pr_number}
+
+
+def _mark_completed(data: dict[str, Any]) -> None:
+    data["status"] = "completed"
+    data["next_actions"] = []
+
+
+def _complete_legacy_handoff(cdir: Path, issue: str, pr_number: int) -> None:
+    """Complete the merged PR's handoff in the legacy file: the keyed file starts as a copy, so both are listed."""
+    path = cdir / "handoff.json"
+    legacy = _read_json_object(path)
+    if legacy is None or legacy.get("status") != "awaiting_action":
+        return
+    if not is_handoff_of(legacy, issue=issue, pr_number=pr_number):
+        return
+    _mark_completed(legacy)
+    write_text_atomic(path, json.dumps(legacy, indent=2))
 
 
 def record_closing_summary(
@@ -278,12 +321,14 @@ def record_closing_summary(
     """Merge a command's closing one-line ``summary`` into its handoff file, creating one when there is none.
 
     The run history shows ``details.summary`` as the run's result, and ``details.merged`` (when given) says whether
-    an Integrate run merged. The merge keeps everything else the file holds (``next_actions``, ``status``, the
-    reviewer's findings), so a next action already there survives. A per-issue file may start from the legacy
-    ``handoff.json`` when that is this issue's; a PR with no issue starts from the legacy file only when it is
-    this PR's. Raises ``ClosingSummaryError`` for a bad argument or a file that belongs to another issue or PR.
+    an Integrate run merged. The file keeps everything else it holds (``next_actions``, ``status``, the reviewer's
+    findings), so a next action already there survives, unless *merged* is true: nothing is left to act on then, so
+    the handoff becomes ``completed`` with no next actions, unless the issue's file names another PR: that one
+    takes ``details.summary`` only, keeps its own top-level ``summary``, and a warning is logged. A keyed file may
+    start from the legacy ``handoff.json`` when ``is_handoff_of()`` this target. Raises
+    ``ClosingSummaryError`` for a bad argument or a file that belongs to another issue or PR.
     """
-    issue = issue.lstrip("#").strip()
+    issue = normalize_issue(issue)
     if issue and not _SAFE_ISSUE_RE.fullmatch(issue):
         raise ClosingSummaryError(f"Closing summary not recorded: {issue!r} is not an issue number or key")
     if pr_number <= 0:
@@ -295,17 +340,28 @@ def record_closing_summary(
     cdir = _control_dir(project_dir)
     path = _closing_handoff_path(cdir, issue, pr_number)
     data = _closing_handoff_data(cdir, path, source, issue, pr_number)
-    if str(data.get("issue") or "") != issue:
+    if normalize_issue(data.get("issue")) != issue:
         raise ClosingSummaryError("Closing summary not recorded: the handoff file belongs to another issue")
-    if data.get("pr_number") not in (None, pr_number) and not issue:
+    other_pr = _named_pr(data) not in ("", str(pr_number))
+    if other_pr and not issue:
         raise ClosingSummaryError("Closing summary not recorded: the handoff file belongs to another PR")
 
     earlier = data.get("details")
     details = {**(earlier if isinstance(earlier, dict) else {}), "summary": summary, SUMMARY_SOURCE_KEY: source}
-    if merged is not None:
+    # An issue's file may name a later PR of that issue: its actions stay pending, and no merged marker goes on it.
+    if merged is not None and not other_pr:
         details["merged"] = merged
-    data["summary"] = summary
+    # The waiting list shows the top-level summary, which stays the other PR's; the run history reads details.
+    if not other_pr:
+        data["summary"] = summary
+    elif merged is not None:
+        log.warning("handoff_file.other_pr_kept", pr_number=pr_number, named_pr=_named_pr(data), merged=merged)
     data["details"] = details
+    if merged:
+        if not other_pr:
+            _mark_completed(data)
+        # Before the keyed file: a run with no issue reads the newest file as its result.
+        _complete_legacy_handoff(cdir, issue, pr_number)
     cdir.mkdir(parents=True, exist_ok=True)
     write_text_atomic(path, json.dumps(data, indent=2))
     log.info("handoff_file.closing_summary", path=str(path), source=source, issue=issue, pr_number=pr_number)
@@ -377,6 +433,9 @@ def _read_json_object(path: Path) -> dict[str, Any] | None:
     auto-handoff clears a handoff before it spawns the next agent, so that race is normal.
     It returns None without a warning, and callers that list unreadable paths check
     ``path.exists()`` before reporting one.
+
+    A merged PR's handoff that still awaits action (an older version's closing summary kept the status) is returned
+    as ``completed`` with no next actions, for every reader alike; the file is not rewritten.
     """
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -388,6 +447,9 @@ def _read_json_object(path: Path) -> dict[str, Any] | None:
     if not isinstance(data, dict):
         _note_unreadable(path, reason=f"top-level JSON value is {type(data).__name__}, not an object")
         return None
+    details = data.get("details")
+    if data.get("status") == "awaiting_action" and isinstance(details, dict) and details.get("merged") is True:
+        _mark_completed(data)
     return data
 
 

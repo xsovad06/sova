@@ -516,7 +516,26 @@ class TestWaiting:
         assert out["confirms"] == []
         _assert_csrf_on_writes_only(out["requests"])
 
-    def test_a_pr_only_handoff_is_addressed_by_pr_and_has_no_dismiss(self) -> None:
+    @pytest.mark.parametrize(
+        ("fields", "expected"),
+        [
+            pytest.param({"issue": ""}, [["Run", ["pr:7", "go", "Run", False]], ["Dismiss", ["pr:7"]]], id="a PR"),
+            pytest.param({"issue": None, "pr_number": None}, [], id="neither issue nor PR"),
+        ],
+    )
+    def test_a_handoff_file_without_an_issue_is_dismissable_only_by_its_pr(self, fields: dict, expected: list) -> None:
+        action = {"id": "go", "label": "Run", "mode": "agent"}
+        out = _run(
+            """
+            await phone.waiting.loadWaiting();
+            return { html: html('phone-waiting'), buttons: buttons('phone-waiting').map((b) => [b.label, b.args]) };
+            """,
+            _waiting_routes([_handoff(next_actions=[action], **fields)]),
+        )["result"]
+        assert "PR opened, review it" in out["html"]
+        assert out["buttons"] == expected
+
+    def test_a_synthesized_pr_only_handoff_is_addressed_by_pr_and_has_no_dismiss(self) -> None:
         out = _run(
             """
             await phone.waiting.loadWaiting();
@@ -555,18 +574,29 @@ class TestWaiting:
         assert any(r["path"] == "/handoff/execute" for r in out["requests"]) is confirmed
 
     @pytest.mark.parametrize(("cleared", "shown"), [(True, "Dismissed"), (False, "Already gone")])
-    def test_dismiss_clears_only_its_own_issue(self, cleared: bool, shown: str) -> None:
+    @pytest.mark.parametrize(
+        ("issue", "ref", "name", "body"),
+        [
+            pytest.param("42", "42", "#42", {"issue": "42"}, id="issue"),
+            # The empty issue keeps a server older than pr_number from clearing every handoff.
+            pytest.param("", "pr:7", "PR #7", {"issue": "", "pr_number": 7}, id="PR"),
+        ],
+    )
+    def test_dismiss_clears_only_its_own_handoff(
+        self, issue: str, ref: str, name: str, body: dict, cleared: bool, shown: str
+    ) -> None:
         out = _run(
-            """
+            f"""
             phone.page.init();
             await settle();
             requests.length = 0;
-            await tap('phone-handoff-dismiss', ['42']);
+            await tap('phone-handoff-dismiss', ['{ref}']);
             return html('phone-waiting');
             """,
-            {**_waiting_routes([_handoff()]), "POST /handoff/clear": {"body": {"cleared": cleared}}},
+            {**_waiting_routes([_handoff(issue=issue)]), "POST /handoff/clear": {"body": {"cleared": cleared}}},
         )
-        assert [r["body"] for r in out["requests"] if r["path"] == "/handoff/clear"] == [{"issue": "42"}]
+        assert [r["body"] for r in out["requests"] if r["path"] == "/handoff/clear"] == [body]
+        assert f"Dismiss the handoff for {name}?" in str(out["confirms"])
         assert shown in out["result"]
 
     def test_a_failed_action_shows_the_server_text_on_its_row(self) -> None:
