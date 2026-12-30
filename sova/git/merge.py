@@ -11,7 +11,8 @@ from urllib.parse import quote
 
 from sova.adapters.base import IN_REVIEW_FROM, TaskState
 from sova.config.models import IntegrationConfig
-from sova.utils.gh import IssueLinks, parse_issue_links, resolve_gh_env
+from sova.git.pr import list_open_prs
+from sova.utils.gh import BRANCH_ISSUE_RE, IssueLinks, parse_issue_links, resolve_gh_env
 from sova.utils.logging import get_logger
 from sova.utils.shell import run
 
@@ -588,16 +589,20 @@ async def _move_to_post_merge_state(
 
 
 # Workflow labels that no longer apply once a merged PR has finished an issue. Suitability and hold labels
-# (agent:ready, agent:on-hold, sova:approved) are a person's call and stay; agent:on-qa is the on_qa state itself.
-# This is the only list of them: a "Part of" issue is left alone (its old strip set went with "Part of" handling),
-# and TestMergedStripLabelsProse pins the commands' prose to this tuple.
+# (agent:ready, agent:on-hold) are a person's call and stay, sova:approved as a finished issue's record;
+# agent:on-qa is the on_qa state itself.
+# TestMergedStripLabelsProse pins the commands' prose to this tuple.
 _MERGED_STRIP_LABELS = ("agent:in-review", "agent:in-progress", "sova:revise", "sova:block")
+# The merged PR's review verdict, which a "Part of" issue must not carry into its next PR: sova:approved alone
+# satisfies the supervisor's review_completed gate. The next PR's own verdict is on its review marker.
+_VERDICT_LABELS = ("sova:approved", "sova:revise", "sova:block")
 
 
 @dataclass
 class MergedIssues:
-    """What :func:`handle_merged_pr_issues` did to each issue a merged PR body closes.
+    """What :func:`handle_merged_pr_issues` did to each issue a merged PR body closes or is part of.
 
+    ``returned`` holds the "Part of" issues taken out of review, ``part_of`` those left in their state.
     ``labels_left`` maps a moved issue whose workflow labels were not all removed to the labels still on it,
     or to None when its labels could not be read. Either is a failure (:attr:`has_failures`).
     """
@@ -605,6 +610,7 @@ class MergedIssues:
     transitioned: list[str] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
     part_of: list[str] = field(default_factory=list)
+    returned: list[str] = field(default_factory=list)
     labels_left: dict[str, tuple[str, ...] | None] = field(default_factory=dict)
 
     @property
@@ -618,7 +624,8 @@ class MergedIssues:
             [f"issue #{n} moved to {post_merge_state}" for n in self.transitioned]
             + [f"issue #{n} not updated (see log)" for n in self.failed]
             + [_describe_labels_left(n, left) for n, left in self.labels_left.items()]
-            + [f"issue #{n} left open (Part of): unchanged" for n in self.part_of]
+            + [f"issue #{n} left open (Part of): back to {TaskState.TRIAGED.value}" for n in self.returned]
+            + [f"issue #{n} left open (Part of): state unchanged" for n in self.part_of]
         )
 
 
@@ -628,8 +635,10 @@ def _describe_labels_left(issue: str, left: tuple[str, ...] | None) -> str:
     return f"issue #{issue} still labeled {', '.join(left)}: remove by hand"
 
 
-async def _strip_workflow_labels(issue: str, *, repo: str, env: dict[str, str] | None) -> tuple[str, ...] | None:
-    """Remove the :data:`_MERGED_STRIP_LABELS` the issue carries. Returns the ones left, or None if unreadable.
+async def _strip_workflow_labels(
+    issue: str, labels: tuple[str, ...], *, repo: str, env: dict[str, str] | None
+) -> tuple[str, ...] | None:
+    """Remove those of *labels* the issue carries. Returns the ones left, or None if unreadable.
 
     Only carried labels are removed, so a repository that never created one (``sova:block``) is no error, and a
     label already gone by the time of the delete ("Label does not exist") counts as removed. A removal that fails
@@ -646,7 +655,7 @@ async def _strip_workflow_labels(issue: str, *, repo: str, env: dict[str, str] |
         log.warning("git.merge.labels_unparseable", issue=issue)
         return None
     left: list[str] = []
-    for label in _MERGED_STRIP_LABELS:
+    for label in labels:
         if label not in carried:
             continue
         if not await _remove_label(issue, label, repo=repo, env=env):
@@ -697,18 +706,78 @@ async def read_issue_links(pr_number: int, *, repo: str, env: dict[str, str] | N
 
 
 async def _strip_moved_issue_labels(
-    issue: str, *, pr_number: int, repo: str, env: dict[str, str] | None
+    issue: str, labels: tuple[str, ...], *, pr_number: int, repo: str, env: dict[str, str] | None
 ) -> tuple[str, ...] | None:
     """:func:`_strip_workflow_labels` for an issue already moved, where an error reads as unreadable labels.
 
     A removal's own error is already a label left (:func:`_remove_label`), so what reaches this catch is the
-    label read. The issue is already moved, so that failure must not abort the other issues the PR closes.
+    label read. The issue is already moved, so that failure must not abort the other issues the PR links.
     """
     try:
-        return await _strip_workflow_labels(issue, repo=repo, env=env)
+        return await _strip_workflow_labels(issue, labels, repo=repo, env=env)
     except Exception:  # noqa: BLE001 (the issue is already moved; a label failure must not abort the rest)
         log.warning("git.merge.label_strip_failed", issue=issue, pr=pr_number, exc_info=True)
         return None
+
+
+async def _issues_of_other_open_prs(pr_number: int, *, repo: str, github_user: str) -> set[str] | None:
+    """The issues an open PR other than *pr_number* links or is named after. None when the PRs cannot be listed."""
+    issues: set[str] = set()
+    try:
+        for pr in await list_open_prs(repo=repo, github_user=github_user, raise_on_error=True):
+            if pr.get("number") == pr_number:
+                continue
+            links = parse_issue_links(pr.get("body") or "")
+            issues.update(links.closes, links.part_of)
+            if branch := BRANCH_ISSUE_RE.search(pr.get("headRefName") or ""):
+                issues.add(branch.group(1))
+    except Exception:  # noqa: BLE001 (the issues the PR closes are already handled; their result must not be lost)
+        log.warning("git.merge.open_prs_unreadable", pr=pr_number, exc_info=True)
+        return None
+    return issues
+
+
+async def _return_part_of_issues(
+    outcome: MergedIssues,
+    *,
+    pr_number: int,
+    repo: str,
+    github_user: str,
+    env: dict[str, str] | None,
+    adapter: TaskAdapter,
+) -> None:
+    """Move each "Part of" issue still in review back to TRIAGED: its PR is merged and work remains.
+
+    An issue another open PR links stays in review, and any other state is not this merge's to change. An issue in
+    review loses the merged PR's verdict labels either way. The labels that decide who may work on the issue
+    (``agent:ready``, ``agent:interactive-recommended``) are not touched, so only an issue SOVA was allowed to start
+    becomes startable again.
+    """
+    in_open_prs = await _issues_of_other_open_prs(pr_number, repo=repo, github_user=github_user)
+    linked, outcome.part_of = outcome.part_of, []
+    for issue in linked:
+        try:
+            task, moved = await adapter.transition_state_if(
+                issue,
+                TaskState.TRIAGED,
+                lambda task, issue=issue: (
+                    task.state is TaskState.IN_REVIEW and in_open_prs is not None and issue not in in_open_prs
+                ),
+            )
+        except Exception:  # noqa: BLE001 (one issue's failure must not abort the other issues)
+            log.warning("git.merge.part_of_return_failed", issue=issue, pr=pr_number, exc_info=True)
+            outcome.failed.append(issue)
+            continue
+        stays_in_review = not moved and task.state is TaskState.IN_REVIEW
+        if stays_in_review and in_open_prs is None:
+            log.warning("git.merge.part_of_open_prs_unknown", issue=issue, pr=pr_number)
+            outcome.failed.append(issue)
+            continue
+        (outcome.returned if moved else outcome.part_of).append(issue)
+        if moved or stays_in_review:
+            left = await _strip_moved_issue_labels(issue, _VERDICT_LABELS, pr_number=pr_number, repo=repo, env=env)
+            if left is None or left:
+                outcome.labels_left[issue] = left
 
 
 async def handle_merged_pr_issues(
@@ -720,11 +789,12 @@ async def handle_merged_pr_issues(
     adapter: TaskAdapter | None = None,
     project_dir: Path | None = None,
 ) -> MergedIssues | None:
-    """Apply *post_merge_state* to the issues a merged GitHub PR closes, and to no other.
+    """Apply *post_merge_state* to the issues a merged GitHub PR closes, and take its "Part of" issues out of review.
 
     The merged PR's body decides, through :func:`parse_issue_links`: an issue a closing keyword
-    names moves to *post_merge_state*. A ``Part of #N`` issue (a hand-written or older PR body) and a
-    bare ``#N`` are left untouched, with no comment and no label change. Which issue the caller
+    names moves to *post_merge_state*. A ``Part of #N`` issue (a hand-written or older PR body) stays open;
+    with an *adapter*, one still in review goes back (:func:`_return_part_of_issues`), since
+    :func:`mark_pr_issues_in_review` moved it there. A bare ``#N`` is left untouched. Which issue the caller
     associates with the PR plays no part (#1340). Returns None when the PR body cannot be read, so
     "could not tell" never reads as "nothing linked".
 
@@ -755,14 +825,19 @@ async def handle_merged_pr_issues(
         (outcome.transitioned if moved else outcome.failed).append(issue)
         # Only a move to a finishing state reports moved (_post_merge_target), so a moved issue is finished.
         if moved:
-            left = await _strip_moved_issue_labels(issue, pr_number=pr_number, repo=repo, env=env)
+            left = await _strip_moved_issue_labels(issue, _MERGED_STRIP_LABELS, pr_number=pr_number, repo=repo, env=env)
             if left is None or left:
                 outcome.labels_left[issue] = left
+    if outcome.part_of and adapter is not None:
+        await _return_part_of_issues(
+            outcome, pr_number=pr_number, repo=repo, github_user=github_user, env=env, adapter=adapter
+        )
     log.info(
         "git.merge.merged_pr_issues_handled",
         pr=pr_number,
         transitioned=outcome.transitioned,
         part_of_ignored=outcome.part_of,
+        part_of_returned=outcome.returned,
         failed=outcome.failed,
         labels_left=outcome.labels_left,
     )

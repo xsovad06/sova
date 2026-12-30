@@ -172,7 +172,8 @@ def linked_issues(
         typer.Option(
             "--apply",
             help="After the merge: move each issue the PR closes to integration.post_merge_state; "
-            "an issue it is only part of is left unchanged.",
+            "an issue it is only part of stays open and goes from in_review back to triaged, "
+            "unless another open PR links it.",
         ),
     ] = False,
     mark_in_review: Annotated[

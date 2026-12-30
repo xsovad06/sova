@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from sova.adapters.base import TaskState
+from sova.adapters.base import Task, TaskState
 from sova.config.models import IntegrationConfig
 from sova.git.merge import (
     _MERGED_STRIP_LABELS,
@@ -31,6 +31,7 @@ from sova.git.merge import (
     should_use_merge_queue,
     squash_is_sole_merge_method,
 )
+from sova.git.pr import PRLookupError
 from sova.utils.shell import ShellResult
 
 
@@ -436,23 +437,95 @@ def _removed_labels(calls: list[tuple[str, ...]]) -> list[tuple[str, str]]:
     return removed
 
 
-async def _handle(fake_run: _FakeRun, *, post_merge_state: str = "done") -> MergedIssues | None:
+def _state_adapter(states: dict[str, TaskState]) -> AsyncMock:
+    """An adapter whose transition_state_if() judges *states* (an issue it lacks raises) and records its moves."""
+    adapter = AsyncMock()
+    adapter.moves = []
+
+    async def move(issue: str, new_state: TaskState, eligible: Callable[[Task], bool]) -> tuple[Task, bool]:
+        task = Task(id=issue, title="", state=states[issue])
+        moved = eligible(task)
+        if moved:
+            adapter.moves.append((issue, new_state))
+        return task, moved
+
+    adapter.transition_state_if.side_effect = move
+    return adapter
+
+
+async def _handle(
+    fake_run: _FakeRun, *, post_merge_state: str = "done", adapter: AsyncMock | None = None
+) -> MergedIssues | None:
     with (
         patch("sova.git.merge.run", new=fake_run),
         patch("sova.git.merge.resolve_gh_env", new_callable=AsyncMock, return_value={}),
     ):
-        return await handle_merged_pr_issues(884, post_merge_state=post_merge_state, repo="o/r")
+        return await handle_merged_pr_issues(884, post_merge_state=post_merge_state, repo="o/r", adapter=adapter)
 
 
 class TestHandleMergedPrIssues:
-    async def test_part_of_is_left_alone(self) -> None:
-        """The #1340 incident, and its replacement: a "Part of" body (hand-written or older) merges with
-        no comment, no label change and no close, so the only gh call is the body read."""
+    async def test_part_of_is_left_alone_without_an_adapter(self) -> None:
+        """The #1340 incident: a "Part of" body never closes its issue. The only gh call is the body read."""
         fake_run, calls = _fake_gh("## Issue\nPart of #779\n\nNot done in this PR:\n- host checks")
         outcome = await _handle(fake_run)
 
         assert outcome == MergedIssues(part_of=["779"])
         assert calls == [("gh", "pr", "view", "884", "--repo", "o/r", "--json", "body")]
+
+    @pytest.mark.parametrize(
+        ("state", "open_prs", "expected", "verdict_goes"),
+        [
+            pytest.param(TaskState.IN_REVIEW, [], "returned", True, id="no-open-pr"),
+            pytest.param(
+                TaskState.IN_REVIEW,
+                [{"number": 884, "body": "Part of #779"}],
+                "returned",
+                True,
+                id="merged-pr-still-listed",
+            ),
+            pytest.param(
+                TaskState.IN_REVIEW, [{"number": 900, "body": "Part of #779"}], "part_of", True, id="another-open-pr"
+            ),
+            pytest.param(
+                TaskState.IN_REVIEW,
+                [{"number": 900, "body": None, "headRefName": "feat/issue-779"}],
+                "part_of",
+                True,
+                id="another-open-pr-by-branch",
+            ),
+            pytest.param(TaskState.IN_REVIEW, PRLookupError("gh down"), "failed", False, id="open-prs-unknown"),
+            pytest.param(TaskState.HUMAN_ONLY, {"message": "?"}, "part_of", False, id="open-prs-malformed-not-needed"),
+            pytest.param(TaskState.HUMAN_ONLY, [], "part_of", False, id="a-persons-call"),
+            pytest.param(TaskState.DONE, [], "part_of", False, id="closed"),
+        ],
+    )
+    async def test_a_part_of_issue_leaves_review_when_no_open_pr_is_left(
+        self, state: TaskState, open_prs: list[dict] | dict | Exception, expected: str, verdict_goes: bool
+    ) -> None:
+        """#1816 read as in review with no open PR. The labels that say who may start it stay; the verdict goes
+        for any issue in review, because sova:approved alone would pass its next PR's review gate."""
+        fake_run, calls = _fake_gh(
+            "## Issue\nPart of #779", labels={"779": ["agent:interactive-recommended", "sova:approved"]}
+        )
+        adapter = _state_adapter({"779": state})
+        with patch("sova.git.merge.list_open_prs", new=AsyncMock(side_effect=[open_prs])):
+            outcome = await _handle(fake_run, adapter=adapter)
+
+        assert outcome == MergedIssues(**{expected: ["779"]})
+        assert adapter.moves == ([("779", TaskState.TRIAGED)] if expected == "returned" else [])
+        assert _removed_labels(calls) == ([("779", "sova:approved")] if verdict_goes else [])
+
+    async def test_a_part_of_failure_is_reported_and_the_next_issue_still_returns(self) -> None:
+        fake_run, _ = _fake_gh(
+            "Part of #1, part of #2",
+            labels={"2": ["sova:approved"]},
+            delete_errors={"sova%3Aapproved": "gh: Not Found (HTTP 404)"},
+        )
+        adapter = _state_adapter({"2": TaskState.IN_REVIEW})
+        with patch("sova.git.merge.list_open_prs", new=AsyncMock(return_value=[])):
+            outcome = await _handle(fake_run, adapter=adapter)
+
+        assert outcome == MergedIssues(failed=["1"], returned=["2"], labels_left={"2": ("sova:approved",)})
 
     async def test_on_qa_applies_to_closing_issues_only(self) -> None:
         fake_run, calls = _fake_gh("Fixes #5\n\n## Issue\nPart of #6")
@@ -477,7 +550,11 @@ class TestHandleMergedPrIssues:
 
     def test_describe_lists_every_outcome(self) -> None:
         outcome = MergedIssues(
-            transitioned=["1", "2", "4"], failed=["3"], part_of=["7"], labels_left={"2": ("sova:block",), "4": None}
+            transitioned=["1", "2", "4"],
+            failed=["3"],
+            part_of=["7"],
+            returned=["8"],
+            labels_left={"2": ("sova:block",), "4": None},
         )
         assert outcome.describe("done") == [
             "issue #1 moved to done",
@@ -486,7 +563,8 @@ class TestHandleMergedPrIssues:
             "issue #3 not updated (see log)",
             "issue #2 still labeled sova:block: remove by hand",
             "issue #4 labels unreadable: workflow labels may remain, remove them by hand",
-            "issue #7 left open (Part of): unchanged",
+            "issue #8 left open (Part of): back to triaged",
+            "issue #7 left open (Part of): state unchanged",
         ]
         assert outcome.has_failures
 
