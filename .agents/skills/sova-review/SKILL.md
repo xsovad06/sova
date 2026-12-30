@@ -82,10 +82,10 @@ git diff --stat --diff-filter=RD HEAD
 - Unnecessary or duplicate work?
 
 ### Test Coverage (Medium)
-- New code paths, edge cases and error paths tested?
+- Outside the acceptance criteria and the recorded mistakes and rules, report a missing test when, and only when, you can name the input and the result no test checks (search the tests first) for behavior the diff adds or changes
 - Do tests assert meaningful behavior (not just status codes)?
 - A new test with no evidence that its expected assertion failed against broken code (a `Test Failure Evidence` block, PR body, commit, review reply, test comment or recorded run; a passing run or any other error is none) is a finding
-- Over about 3 test lines per production line (`git diff --numstat`; test-only exempt)? Report each as Medium: cases that belong in one test, tests asserting only a mock call, phrase checks on prose
+- Over about 3 test lines per production line (`git diff --numstat`; test-only exempt)? Report each as Medium: cases that belong in one test, tests asserting only a mock call (assert the result, or what it was called with when the call is the contract), phrase checks on prose no code parses
 
 ### Code Quality (Medium)
 - Consistent with existing codebase patterns and conventions?

@@ -134,7 +134,7 @@ All tests live in `tests/` as flat modules, with one subdirectory: `tests/runtim
 
 Plus: `test_batch_service.py`, `test_commands.py`, `test_db.py`, `test_external_reviews.py`, `test_harden.py`, `test_jira_adapter.py`, `test_personas.py`, `test_lifecycle.py`, `test_llm.py`, `test_mcp.py`, `test_scheduler.py`, `test_settings_meta.py`, `test_spec.py`, `test_utils.py`.
 
-Tests use classes to group related assertions. Fixtures are defined per-file, not in conftest, except for the shared ones listed above (the autouse isolation fixtures, `reset_db_rows`, `dashboard_app` and its clients, and the process-boundary fakes).
+Tests use classes to group related assertions. A fixture several files use goes in `tests/conftest.py`; a non-fixture helper they share goes in a helper module and is imported. One a single file uses stays in that file, and none is copied.
 
 ## Faking the Process Boundary
 
@@ -280,7 +280,7 @@ Exception: when the code under test imports inside the function body (`from x im
 
 ### ShellResult helpers
 
-Each test file defines its own factory:
+A file that builds several results keeps one factory (move it to a helper module once a second file needs it):
 
 ```python
 def _shell_result(stdout="", stderr="", returncode=0):
@@ -297,6 +297,8 @@ mock_run.side_effect = [
 ```
 
 ### Context factory: `_make_ctx`
+
+Import it from `tests/core_helpers.py`; define a local one only when a file needs other defaults.
 
 Take `tmp_path` as the first parameter rather than defaulting `project_dir` to a
 literal `/tmp/...` path: a shared literal collides across parallel test workers
@@ -417,14 +419,21 @@ Give each case a `pytest.param(..., id="...")` when the values alone do not say 
 
 ## Before Adding a Test
 
-Test code grew by about 1.7 lines per product line from May 2026, and by 2.7 in early November (#1383). The `develop` command, the `testing-patterns` skill and `/review` carry these rules:
+Test code grew by about 1.7 lines per product line from May 2026, and by 2.7 in early November (#1383). The `testing-patterns` skill carries all seven rules below, and the `develop` command (Step 2 and its self-check) the first six; `/review` and `/review-pr` check the second, fourth and fifth, `debug` carries the second, and the distributed `testing.md` guideline sums up the first, second, fourth and fifth in three lines. A Claude Code pipeline step starts without skills (`tool_turn_start()` in `sova/llm/cli_args.py`), so the `develop` command is the copy a pipeline develop agent reads; the seventh reaches a pipeline agent through the coverage prompts (`coverage_test_rules()`, below):
 
-- **One test per behavior**: add a test only for something no existing test already proves
-- **Extend before adding**: a case that differs from an existing test only in its inputs and expected result becomes a case of that test (parametrize it if it is not yet), not a new function
-- **No mock-call-only tests**: a test whose only assertion is that a mock was called proves the wiring, not the behavior; keep one only when that call is the contract (the side effect is what the code exists to produce)
+- **One test per behavior**: list the scenarios the change must handle (success, failure, edge case) before writing a test; each gets one test, or one case of a parametrized test, and only when no existing test already proves it
+- **Extend before adding**: scenarios that share a set-up, several failures of the same call (a case per failure, not a function per `except` branch) and a test that differs only in its values from an existing test, or from another one written in the same change, are cases of one parametrized test (parametrize the existing one if it is not yet), never a function each
+- **Removed behavior takes its tests with it**: a change that removes or replaces behavior deletes the old tests, or turns them into the tests of the new behavior, in the same change and in the first `develop` call: the check-fix loop that follows treats a deleted test file, or an edit to a test file the step had not touched, as weakening and restores it (`develop.guard_test_weakening`). No test is deleted only to make a failing check pass. The agent lists what it deleted as `Deleted tests:` at the start of `## Test Failure Evidence` (the section is cut after 12,000 characters), which reaches the PR body
+- **No mock-call-only tests**: a test whose only assertion is that a mock was called proves the wiring, not the behavior: assert the result. When the call is the contract (a write, a send, a spawn the code exists to produce), assert what it was called with (`assert_called_once_with`), so the test fails when the code skips the side effect
 - **No phrase tests on prose**: do not assert that a sentence exists in documentation or other prose unless another component parses that phrase (a heading `compute_quality_score()` scores, a marker a workflow matches on); do not assert only that an attribute or import exists
+- **Imports at the top of the file**: a new test imports at the top of its file; import inside a test only when the import must happen there (it has to follow a `monkeypatch`, or the import itself is under test), and say why in a comment. Moving the in-body imports of existing tests is not a scout fix
+- **A coverage gate is met with cases**: SonarCloud requires 80% of a PR's new lines covered (`external_reviews.sonarcloud.coverage_threshold`) and `make check` 94% of the whole tree. A change below a gate gets cases on the tests that already set up the uncovered path; a function every other test mocks gets direct tests of its behavior, not one per branch, and the failures of one call are one parametrized test. Each case asserts the result, never only that a line ran
 
-`/review` flags a diff whose added test lines far exceed its added production lines.
+Reviews apply these rules from both sides (the shared review's checklist, the panel's `test_coverage` focus, `/review` and `/review-pr`): a missing test is a finding only when the reviewer can name the input and the result that no test checks, and copies of one test with other values, mock-call-only tests and phrase checks on prose are findings too, which `/review` reports only for a diff whose added test lines far exceed its added production lines (`docs/architecture-deep-dive.md`, "The reviewer's rule on tests is two-sided").
+
+A fix round carries **Extend before adding** as well: the fix prompts (the address-review step, the new-code check, the external-findings and coverage prompts) state it as `EXTEND_EXISTING_TEST` (`sova/utils/prompt_rules.py`), and `/address-pr` step 7 words it for the command.
+
+An uncovered line alone is not a reason for a test: a figure below a gate is. In a SOVA run `check_new_code` measures the share of new lines covered before the first push, and after CI SOVA asks for tests only when SonarCloud reports a `new_coverage` figure below `external_reviews.sonarcloud.coverage_threshold`: no figure (a PR with nothing to cover) or an unreadable one is unknown, never 0%. Both prompts carry `coverage_test_rules()` (`sova/adapters/external_reviews.py`): stop once the gate is met, add cases to the test that already sets up the path, and leave a line nobody would notice failing uncovered when the gate is met without it. Neither prompt knows the whole-tree floor (94% here), which `make check` and CI still enforce.
 
 ## Redundancy Report
 
@@ -469,7 +478,7 @@ A line starting "Incomplete" means that a test crashed its worker process, which
 3a. **Module-level caches and lock dicts**: a PR that adds one to `sova/` also adds an autouse fixture that `.clear()`s it before and after each test. An `asyncio.Lock` is bound to the event loop that first used it.
 3b. **A regression test must fail with the fix reverted**: revert the fix locally and confirm the test fails before trusting it. A concurrency test whose mocks never suspend (no `await asyncio.sleep(0)` or `asyncio.Event` barrier) runs sequentially and proves nothing.
 3c. **Seeding fixture ordering**: `reset_db_rows` is requested via `pytest.mark.usefixtures`, not `autouse=True`, so pytest resolves it *after* any autouse fixture in the same module or class. A file-specific fixture that inserts rows and is itself written as `@pytest.fixture(autouse=True)` therefore runs first and has its rows silently deleted before the test body sees them, no error, no failure, just a test that passes vacuously. Take `reset_db_rows` as an explicit parameter on that seeding fixture, even when it is autouse (`async def seed_rows(reset_db_rows): ...`), to force the correct order.
-4. **No per-file-only helpers in conftest.py**: helpers used by a single file (`_make_ctx`, `_shell_result`) are defined per-file. Copy the pattern. `tests/conftest.py` is reserved for autouse isolation fixtures and helpers genuinely shared across multiple test modules.
+4. **No per-file-only helpers in conftest.py**: a helper only one file uses stays in that file; one several files need lives in a helper module under `tests/` (`core_helpers.py` holds `_make_ctx`) and is imported, never copied (see "Test File Layout"). `tests/conftest.py` is reserved for autouse isolation fixtures and helpers genuinely shared across multiple test modules.
 5. **Ambient `SOVA_*` env vars**: a dev shell running SOVA agents may export `SOVA_MCP_TOKEN`, `SOVA_AGENT_RUN`, etc. `tests/conftest.py`'s autouse `_isolate_sova_env` fixture strips all `SOVA_*` vars except `SOVA_DATABASE_URL` before each test so Pydantic Settings config construction is deterministic. If a test needs a specific `SOVA_*` var, set it explicitly via `monkeypatch.setenv` inside the test.
 6. **Never write to a hard-coded `/tmp/...` path**: use the `tmp_path`/`tmp_path_factory` fixtures. A fixed path is a real, shared location on disk that collides across `pytest-xdist` workers and survives between runs. `tests/conftest.py`'s autouse `_isolate_cwd` fixture already chdirs each test into a fresh temp directory (so `load_config(None)`'s `Path.cwd()` fallback can't read the developer's real `.claude/sova.db`), and the sibling autouse `_isolate_home_config` fixture monkeypatches `Path.home()` (plus `sova.config.registry._REGISTRY_DIR`/`_REGISTRY_FILE` directly, since those module constants are bound to the real `Path.home()` at import time) to a fresh temp directory, so `sova/db/session.py:_get_database_url()`'s no-project-dir fallback and the project registry can never resolve under the developer's real `~/.config/sova/`. These two fixtures cover the ambient fallback paths; they do not protect an explicit `Path("/tmp/...")` literal passed as `project_dir` or similar, which must be replaced with `tmp_path` at each call site. `tests/conftest.py`'s `pytest_sessionstart`/`pytest_sessionfinish` hooks record and compare the mtime of three specific paths known to have been hardcoded this way historically (`/tmp/test`, `/tmp/test-project`, `/tmp/worktree`), plus the mtime of every path beneath each of them, and fail the session if any of those changed, appeared, or disappeared, catching a future literal reintroduced on a path a mocked collaborator happens to share (#1209). The descendants matter as much as the roots: writing `/tmp/test/existing.txt` inside a pre-existing `/tmp/test` directory leaves that directory's own mtime untouched, so a root-only snapshot would miss it.
 7. **Warnings are promoted to errors**: `pyproject.toml`'s `filterwarnings = ["error", ...]` turns any warning not explicitly allowlisted there into a test failure, so a new warning is caught immediately instead of scrolling by unnoticed. Each allowlist entry is scoped as narrowly as the warning category (and, where practical, message) allows; fix the underlying cause (e.g. an `AsyncMock` coroutine a test's own early-return path never awaits) rather than widening an entry, and never allowlist `PytestUnraisableExceptionWarning` as a shortcut around a task whose exception is genuinely never retrieved. The only "coroutine was never awaited" entry covers `AsyncMock`'s own coroutine, so any other unawaited coroutine fails the suite: a mocked `asyncio.run`, `asyncio.wait_for` or `asyncio.create_task` must close the coroutine it is handed, which `side_effect=closing_stand_in(result)` or `closing_stand_in(raises=TimeoutError)` (from `tests/conftest.py`) does. pytest reports a leaked coroutine on whichever test the garbage collector next runs during, so bisect from the test before the one that failed.

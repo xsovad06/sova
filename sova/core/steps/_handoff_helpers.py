@@ -45,10 +45,19 @@ class HandoffSpec:
     awaiting_approval: bool = False
 
 
+def addressed_review_findings(ctx: ExecutionContext) -> list[dict]:
+    """The review findings the fix round acted on: not a row left for the operator, declined or needing input."""
+    unfixed = {d.get("ref") for d in ctx.address_decisions if d.get("status") in ("declined", "needs_input")}
+    return [
+        f
+        for f in ctx.addressed_review_findings
+        if not f.get("needs_assessment") and str(f.get("ref") or "") not in unfixed
+    ]
+
+
 async def write_step_handoff(ctx: ExecutionContext, spec: HandoffSpec) -> StepResult:
     """Write both DB and file handoffs, send notification, return StepResult."""
-    # An open row that only asks for the operator's assessment was not addressed.
-    addressed_review = [f for f in ctx.addressed_review_findings if not f.get("needs_assessment")]
+    addressed_review = addressed_review_findings(ctx)
     pre_push = ctx.pre_push_review.addressed if ctx.pre_push_review is not None else []
     addressed_findings = [*ctx.addressed_external_findings, *addressed_review, *pre_push]
     agent_handoff = AgentHandoff(

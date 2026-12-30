@@ -2,7 +2,7 @@
   "version": 1,
   "commands": {
     "address-pr.md": {
-      "hash": "384893c0ad7878a5",
+      "hash": "052d066942f2ff8d",
       "managed": true
     },
     "after-merge.md": {
@@ -18,7 +18,7 @@
       "managed": true
     },
     "debug.md": {
-      "hash": "de73b844862aa9c7",
+      "hash": "a8c97223a8140652",
       "managed": true
     },
     "decisions.md": {
@@ -30,11 +30,11 @@
       "managed": true
     },
     "develop-full.md": {
-      "hash": "506f924dd3e3bead",
+      "hash": "0f96f17fc8912596",
       "managed": true
     },
     "develop.md": {
-      "hash": "77ef7e6aac26acc8",
+      "hash": "b84dc869e7336a4d",
       "managed": true
     },
     "extract-knowledge.md": {
@@ -50,7 +50,7 @@
       "managed": true
     },
     "ingest-review.md": {
-      "hash": "3300e66a4a45bcbe",
+      "hash": "51e7a6a3151cf1f3",
       "managed": true
     },
     "integrate-pr.md": {
@@ -86,11 +86,11 @@
       "managed": true
     },
     "review-pr.md": {
-      "hash": "e1db1f5fbb5b444f",
+      "hash": "442cb0807cffb3fd",
       "managed": true
     },
     "review.md": {
-      "hash": "4c4bef5b840c8fe0",
+      "hash": "a1a376b00382abbb",
       "managed": true
     },
     "simplify.md": {

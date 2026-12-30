@@ -25,14 +25,16 @@ When writing or modifying test files, follow these conventions.
 
 ## Before Adding a Test
 
-- One test per behavior: add a test only for something no existing test already proves
-- A case that differs from an existing test only in inputs and expected result becomes a case of that test (parametrize it if it is not yet), not a new function
-- No test whose only assertion is that a mock was called, unless that call is the contract (the side effect is what the code exists to produce)
+- List the scenarios the change must handle (success, failure, edge case) before writing a test: each gets one test, or one case of a parametrized test, and only when no existing test already proves it
+- Scenarios that share a set-up, several failures of the same call, and a test that differs only in its values from an existing test or from another one you are writing are cases of one parametrized test (parametrize the existing one if it is not yet), never a function each
+- When the change removes or replaces behavior, remove the tests of the old behavior in the same change: delete them, or turn them into the tests of the new behavior instead of adding a second set. Never delete a test only to make a failing check pass
+- Do not write a test whose only assertion is that a mock was called: assert the result. When the call is the contract (a write, a send, a spawn the code exists to produce), assert what it was called with (`assert_called_once_with`), so the test fails when the code skips the side effect
 - No test asserting that a phrase exists in documentation or other prose, unless another component parses that phrase; no test asserting only that an attribute or import exists
+- To meet a coverage gate, add cases to the tests that already set up the uncovered path, and assert the result, never only that a line ran
 
 ## Fixture Patterns
 
-- Put fixtures used by several test files in the nearest shared fixture module (for example `conftest.py`); keep single-file fixtures local
+- A fixture several test files use goes in the nearest `conftest.py`; a helper they share goes in one module they import. Keep single-file ones local, and never copy one into another file
 - Use `autouse=True` fixtures sparingly: only for setup/teardown that every test needs
 - Name fixtures descriptively: `mock_api_client` not `client`
 
@@ -40,13 +42,12 @@ When writing or modifying test files, follow these conventions.
 
 - Patch at the import site, not the definition site
 - Always use `patch.object()` for methods on instances
-- A mock standing in for a side effect (a write, a send, a spawn) asserts it was called and with what (`assert_called_once_with`), so the test fails when the code skips the side effect
 
 ## Test Organization
 
 - Group related tests with classes
-- Use parametrize for testing multiple inputs with the same logic
 - Keep test files focused on one module or feature
+- New tests import at the top of the file; import inside a test only when the test needs the import to happen there, and say why in a comment
 
 ## Negative Control
 

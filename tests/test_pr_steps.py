@@ -438,7 +438,10 @@ class TestHandoffToReviewerRereview:
         ctx = _make_ctx(tmp_path, adapter=adapter, pr_number=42)
         ctx.task_run_id = 1
         ctx.pipeline_variant = "address_review"
-        ctx.addressed_review_findings = [{"file": "a.py", "line": 1, "severity": 5, "description": "x"}]
+        fixed = {"file": "a.py", "line": 1, "severity": 5, "description": "x"}
+        declined = {"ref": "t2", "file": "a.py", "line": 2, "severity": 5, "description": "y"}
+        ctx.addressed_review_findings = [fixed, declined]
+        ctx.address_decisions = [{"ref": "t2", "status": "declined"}]
         step = HandoffToReviewerStep()
 
         with (
@@ -453,8 +456,9 @@ class TestHandoffToReviewerRereview:
         agent_handoff = mock_db.call_args[0][1]
         assert agent_handoff.phase == "address_review"
         assert agent_handoff.next_action == "review"
-        assert agent_handoff.addressed_findings == ctx.addressed_review_findings
+        assert agent_handoff.addressed_findings == [fixed]
         handoff = mock_file.call_args[0][1]
+        assert "findings addressed (1)" in handoff.summary
         assert [a.id for a in handoff.next_actions] == ["review"]
         assert handoff.next_actions[0].auto_execute is True
         assert handoff.next_actions[0].args["role"] == "reviewer"

@@ -14,7 +14,7 @@ approval and changed at most review.final_fix_pass_max_lines lines hands off to 
 from __future__ import annotations
 
 from sova.core.context import ExecutionContext
-from sova.core.steps._handoff_helpers import HandoffSpec, write_step_handoff
+from sova.core.steps._handoff_helpers import HandoffSpec, addressed_review_findings, write_step_handoff
 from sova.core.steps.base import BaseStep, StepResult
 from sova.ipc.handoff import HandoffAction
 from sova.utils.logging import get_logger
@@ -100,7 +100,7 @@ class HandoffToReviewerStep(BaseStep):
                 return await _bot_hold_handoff(ctx, label)
 
         if rereview:
-            addressed = sum(1 for f in ctx.addressed_review_findings if not f.get("needs_assessment"))
+            addressed = len(addressed_review_findings(ctx))
             phase = "address_review"
             summary = f"PR #{ctx.pr_number} findings addressed ({addressed}), handing to Reviewer for re-review"
             agent_summary = f"Review findings addressed for {label}, PR #{ctx.pr_number} ready for re-review"

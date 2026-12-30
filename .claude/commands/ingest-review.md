@@ -82,7 +82,7 @@ Parse structured review findings from TaskRun records and update agent memory.
    - **Severity 1-6 with "style" or "naming" category**: "style preference"
    - **Severity 4-6 with "bug" category**: "review pattern" worth codifying
    - **Repeated patterns across findings**: "review pattern" worth codifying
-   - **Test-related findings**: "test coverage gap"
+   - **Test-related findings**: "test finding (missing or redundant)"
 
 7. Read the existing memory: `.claude/agent-memory/common-mistakes.md` if present, and the cookbook (the relevant domain files of `.claude/agent-memory/cookbook/` when that directory exists, otherwise `.claude/agent-memory/cookbook.md`).
 

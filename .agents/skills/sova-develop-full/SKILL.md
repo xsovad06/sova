@@ -60,7 +60,7 @@ Follow the `sova-review` skill workflow:
 1. Review your own diff: `git diff`
 2. Check for:
    - Bugs, edge cases, off-by-one errors
-   - Missing test coverage
+   - Missing tests and too many tests
    - Security concerns
    - Code style consistency with the rest of the module
    - Unnecessary changes or leftover debug code

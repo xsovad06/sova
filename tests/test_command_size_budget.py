@@ -77,7 +77,7 @@ _COMMAND_CAPS: dict[str, int] = {
     # Issue Acceptance Criteria block, which the self-review step now sends so it grades like the reviewer.
     # Issue #1716 raised this by 150 for the scope bullet on the Autonomous Run Limits block the self-review
     # step sends, which keeps a timed review from running a full browser suite.
-    "review.md": 13_000,  # Issue #1742 raised this by 200 for the comment and docstring standard.
+    "review.md": 13_300,  # #1742 raised this by 200 (comment standard), #1816 by 300 (two-sided rule on tests)
     # Issue #1361 raised this by 500 for the review-summary clause on the most-repeated-rules pass and the
     # double-dash check that runs before the review is posted.
     # Issue #1418 raised this by 1,200 for the per-criterion acceptance check that replaced the PR body's
@@ -85,7 +85,7 @@ _COMMAND_CAPS: dict[str, int] = {
     # Issue #1439 raised this by 1,200 for reading the diff, findings and body with errors="replace", for the
     # guards that post nothing when build_payload fails, the inline strip fails or the helper is importable,
     # and for the double-dash check on the helper-unavailable fallback's body.
-    "review-pr.md": 24_900,
+    "review-pr.md": 25_350,  # #1816 raised this by 450 for the two-sided rule on tests (missing and redundant)
 }
 # Skill directory name -> cap for its SKILL.md. Only skills over _DEFAULT_SKILL_CAP belong here.
 _SKILL_CAPS: dict[str, int] = {
