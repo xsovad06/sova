@@ -1061,8 +1061,20 @@ async def _run_gh_read(*args: str, env: dict[str, str] | None = None) -> ShellRe
     return result
 
 
+class PRDiffTooLargeError(RuntimeError):
+    """GitHub refused to serve a PR's diff for its size (HTTP 406 ``too_large``), counted in lines or in files."""
+
+
+def _diff_read_error(what: str, pr_number: int, stderr: str) -> RuntimeError:
+    """The error for a failed ``gh pr diff``. The size refusal is told by its status and error code, not its wording."""
+    failed = f"Failed to get {what} for PR #{pr_number}"
+    if re.search(r"\bHTTP 406\b", stderr) and re.search(r"\btoo_large\b", stderr):
+        return PRDiffTooLargeError(f"{failed}: {' '.join(stderr.split())}")
+    return RuntimeError(f"{failed}: {stderr[:200]}")
+
+
 async def get_pr_diff(pr_number: int, *, repo: str, github_user: str = "") -> str:
-    """Fetch the full diff of a pull request via gh CLI."""
+    """Fetch the full diff of a pull request via gh CLI. Raises :class:`PRDiffTooLargeError` when it is too large."""
     env = await resolve_gh_env(github_user)
     result = await _run_gh_read(
         "gh",
@@ -1075,12 +1087,12 @@ async def get_pr_diff(pr_number: int, *, repo: str, github_user: str = "") -> st
     )
     _track_gh_rate_limit(result, github_user)
     if not result.success:
-        raise RuntimeError(f"Failed to get diff for PR #{pr_number}: {result.stderr[:200]}")
+        raise _diff_read_error("diff", pr_number, result.stderr)
     return result.stdout
 
 
 async def get_pr_files(pr_number: int, *, repo: str, github_user: str = "") -> list[str]:
-    """Fetch the list of changed file paths in a pull request."""
+    """Fetch the list of changed file paths in a pull request. Raises as :func:`get_pr_diff` does."""
     env = await resolve_gh_env(github_user)
     result = await _run_gh_read(
         "gh",
@@ -1094,7 +1106,7 @@ async def get_pr_files(pr_number: int, *, repo: str, github_user: str = "") -> l
     )
     _track_gh_rate_limit(result, github_user)
     if not result.success:
-        raise RuntimeError(f"Failed to get files for PR #{pr_number}: {result.stderr[:200]}")
+        raise _diff_read_error("files", pr_number, result.stderr)
     # Lines are not trimmed: a filename may start or end with a space.
     return [f for f in result.stdout.splitlines() if f.strip()]
 

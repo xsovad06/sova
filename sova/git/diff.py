@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
 import re
 from dataclasses import dataclass
+from enum import StrEnum
+from functools import partial
 from pathlib import Path
 
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
@@ -27,7 +31,8 @@ def parse_diff_lines(diff: str) -> dict[str, set[int]]:
             continue
 
         if raw_line.startswith("+++ b/"):
-            current_file = raw_line[6:]
+            # Git ends a path that holds a space with a TAB.
+            current_file = raw_line[6:].rstrip("\t")
             result.setdefault(current_file, set())
             continue
 
@@ -362,9 +367,15 @@ async def _merge_base(cwd: Path, base_ref: str, sha: str) -> str | None:
     return (await _git_out(cwd, "merge-base", base_ref, sha) or "").strip() or None
 
 
-async def _pr_patch(cwd: Path, merge_base: str | None, sha: str, *extra: str) -> str | None:
-    """The PR's own patch at ``sha``: ``sha`` against its ``merge_base``, or None when unreadable."""
-    return await _git_out(cwd, "diff", *_DIFF_ARGS, *extra, merge_base, sha) if merge_base else None
+async def _pr_patch(
+    cwd: Path, merge_base: str | None, sha: str, *extra: str, settings: tuple[str, ...] = ()
+) -> str | None:
+    """The PR's own patch at ``sha``: ``sha`` against its ``merge_base``, or None when unreadable.
+
+    ``settings`` are git settings (``name=value``) that override the user's for this one read.
+    """
+    overrides = [arg for setting in settings for arg in ("-c", setting)]
+    return await _git_out(cwd, *overrides, "diff", *_DIFF_ARGS, *extra, merge_base, sha) if merge_base else None
 
 
 async def _moved_hunks(
@@ -431,7 +442,7 @@ async def compare_pr_patches(cwd: Path, base_ref: str, old_sha: str, new_sha: st
 async def pr_patch(cwd: Path, base_ref: str, head_sha: str) -> str | None:
     """The branch's patch at ``head_sha`` against its merge base, renames detected, or None when unreadable."""
     merge_base = await _merge_base(cwd, base_ref, head_sha)
-    return await _pr_patch(cwd, merge_base, head_sha, "--find-renames")
+    return await _pr_patch(cwd, merge_base, head_sha, *_FIND_RENAMES)
 
 
 async def function_context_diff(cwd: Path, base_ref: str, head_sha: str) -> str | None:
@@ -442,4 +453,118 @@ async def function_context_diff(cwd: Path, base_ref: str, head_sha: str) -> str 
     if not head_sha or await _git_out(cwd, "cat-file", "-e", f"{head_sha}^{{commit}}") is None:
         return None
     merge_base = await _merge_base(cwd, base_ref, head_sha)
-    return await _pr_patch(cwd, merge_base, head_sha, "--find-renames", "--function-context")
+    return await _pr_patch(cwd, merge_base, head_sha, *_FIND_RENAMES, "--function-context")
+
+
+class LocalDiffFailure(StrEnum):
+    """Why :func:`read_local_pr_diff` has no diff to give."""
+
+    HEAD_UNKNOWN = "head_unknown"
+    BASE_UNKNOWN = "base_unknown"
+    FETCH_FAILED = "fetch_failed"
+    HEAD_ABSENT = "head_absent"
+    NO_MERGE_BASE = "no_merge_base"
+    DIFF_FAILED = "diff_failed"
+    EMPTY_DIFF = "empty_diff"
+
+
+@dataclass(frozen=True)
+class LocalPRDiff:
+    """A PR's patch and changed files (a renamed one under its new path), both from one merge base and head."""
+
+    patch: str
+    files: list[str]
+
+
+@dataclass(frozen=True)
+class LocalDiffUnreadable:
+    """The PR's diff could not be read from local git: never an empty diff, which would read as a clean review."""
+
+    failure: LocalDiffFailure
+    reason: str
+
+
+# A large PR brings many objects, so its fetch gets longer than a local read.
+_PR_FETCH_TIMEOUT_SECONDS = 180
+# An explicit limit: under a low ``diff.renameLimit`` a rename would read as a delete plus an add.
+_FIND_RENAMES = ("--find-renames", "-l7000")
+
+# Another agent's fetch of the same base moves the same ref, and git fails the slower one. Its wording differs by git
+# version, so any failed fetch gets a second try, except one that used up its timeout.
+_PR_FETCH_RETRY_DELAY_SECONDS = 1.0
+
+# GitHub refuses an inline comment outside its own three context lines, and parse_diff_lines() reads unquoted paths.
+_COMMENTABLE_SETTINGS = ("diff.context=3", "core.quotePath=false")
+
+
+async def _fetch_pr_head_and_base(cwd: Path, pr_number: int, base_branch: str) -> str | None:
+    """Fetch a PR's head commit and its base branch from ``origin``. None on success, else what went wrong.
+
+    Only the base's remote-tracking ref moves. ``FETCH_HEAD`` stays untouched, since agents share the repository, and
+    the empty ``--refmap`` keeps a configured refspec from giving the PR head a ref.
+    """
+    from sova.utils.shell import run
+
+    fetch = partial(
+        run,
+        "git",
+        "fetch",
+        "--no-write-fetch-head",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "--refmap=",
+        "origin",
+        f"refs/pull/{pr_number}/head",
+        f"+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}",
+        cwd=cwd,
+        timeout=_PR_FETCH_TIMEOUT_SECONDS,
+        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+    )
+    try:
+        result = await fetch()
+        if not result.success and not result.timed_out:
+            await asyncio.sleep(_PR_FETCH_RETRY_DELAY_SECONDS)
+            result = await fetch()
+    except OSError as exc:
+        return str(exc)
+    if result.success:
+        return None
+    return " ".join(result.stderr.split())[:300] or f"git exited with {result.returncode}"
+
+
+async def read_local_pr_diff(
+    cwd: Path, pr_number: int, base_branch: str, head_sha: str
+) -> LocalPRDiff | LocalDiffUnreadable:
+    """The diff of a PR at ``head_sha`` from local git, for a PR whose diff GitHub refuses to serve.
+
+    Fetches the PR's head and its base branch first and changes no file, index or local branch. A failed fetch fails
+    the read even when an older ``origin/<base>`` exists: a stale base would show other people's changes as the PR's.
+    """
+    if not head_sha:
+        return LocalDiffUnreadable(LocalDiffFailure.HEAD_UNKNOWN, "the PR's head commit is unknown")
+    if not base_branch:
+        return LocalDiffUnreadable(LocalDiffFailure.BASE_UNKNOWN, "the PR's base branch is unknown")
+    fetch_error = await _fetch_pr_head_and_base(cwd, pr_number, base_branch)
+    if fetch_error is not None:
+        return LocalDiffUnreadable(LocalDiffFailure.FETCH_FAILED, f"git fetch failed: {fetch_error}")
+    if await _git_out(cwd, "cat-file", "-e", f"{head_sha}^{{commit}}") is None:
+        return LocalDiffUnreadable(
+            LocalDiffFailure.HEAD_ABSENT, f"commit {head_sha[:7]} is not in the repository after the fetch"
+        )
+    merge_base = await _merge_base(cwd, f"refs/remotes/origin/{base_branch}", head_sha)
+    if merge_base is None:
+        return LocalDiffUnreadable(
+            LocalDiffFailure.NO_MERGE_BASE, f"no merge base of origin/{base_branch} and {head_sha[:7]}"
+        )
+    patch = await _pr_patch(cwd, merge_base, head_sha, *_FIND_RENAMES, settings=_COMMENTABLE_SETTINGS)
+    names = await _pr_patch(cwd, merge_base, head_sha, *_FIND_RENAMES, "--name-only", "-z")
+    if patch is None or names is None:
+        return LocalDiffUnreadable(
+            LocalDiffFailure.DIFF_FAILED, f"git diff of {merge_base[:7]} and {head_sha[:7]} failed"
+        )
+    files = [name for name in names.split("\0") if name]
+    if not patch.strip() or not files:
+        return LocalDiffUnreadable(
+            LocalDiffFailure.EMPTY_DIFF, f"{head_sha[:7]} changes nothing against origin/{base_branch}"
+        )
+    return LocalPRDiff(patch=patch, files=files)

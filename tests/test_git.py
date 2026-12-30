@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import time
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -20,6 +20,7 @@ from sova.git.operations import (
     CheckStatus,
     CICheck,
     DivergenceStatus,
+    PRDiffTooLargeError,
     PRInfo,
     PRStatus,
     UnknownCommitError,
@@ -1958,6 +1959,13 @@ diff --git a/foo.py b/foo.py
 """
 
 
+def _too_large(limit: str) -> str:
+    return (
+        f"could not find pull request diff: HTTP 406: Sorry, the diff exceeded the {limit} "
+        "(https://api.github.com/repos/user/repo/pulls/42)\nPullRequest.diff too_large\n"
+    )
+
+
 class TestGetPrDiff:
     async def test_returns_diff(self) -> None:
         with (
@@ -1973,11 +1981,31 @@ class TestGetPrDiff:
         assert "diff" in args
         assert "42" in args
 
-    async def test_raises_on_failure(self) -> None:
-        with patch("sova.git.pr.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _shell_fail(stderr="not found")
-            with pytest.raises(RuntimeError, match="Failed to get diff"):
-                await get_pr_diff(42, repo="user/repo")
+
+class TestPrDiffRefusal:
+    @pytest.mark.parametrize(("read", "what"), [(get_pr_diff, "diff"), (get_pr_files, "files")])
+    @pytest.mark.parametrize(
+        ("stderr", "error"),
+        [
+            (_too_large("maximum number of lines (20000)"), PRDiffTooLargeError),
+            (
+                _too_large("maximum number of files (300). Consider using 'List pull requests files' API"),
+                PRDiffTooLargeError,
+            ),
+            ("could not find pull request diff: HTTP 406: Not Acceptable", RuntimeError),
+            ("HTTP 422: Validation Failed\nPullRequest.diff too_large", RuntimeError),
+            ("not found", RuntimeError),
+        ],
+    )
+    async def test_only_the_406_too_large_answer_is_the_size_refusal(
+        self, read: Callable[..., Awaitable[object]], what: str, stderr: str, error: type[RuntimeError]
+    ) -> None:
+        with patch("sova.git.pr.run", new_callable=AsyncMock, return_value=_shell_fail(stderr=stderr)):
+            with pytest.raises(RuntimeError) as raised:
+                await read(42, repo="user/repo")
+
+        assert type(raised.value) is error
+        assert str(raised.value).startswith(f"Failed to get {what} for PR #42: {stderr.splitlines()[0]}")
 
 
 class TestGetPrFiles:

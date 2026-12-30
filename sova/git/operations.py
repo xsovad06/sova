@@ -79,6 +79,9 @@ from sova.git.pr import (
     CICheck as CICheck,
 )
 from sova.git.pr import (
+    PRDiffTooLargeError as PRDiffTooLargeError,
+)
+from sova.git.pr import (
     PRInfo as PRInfo,
 )
 from sova.git.pr import (
@@ -104,6 +107,9 @@ from sova.git.pr import (
 )
 from sova.git.pr import (
     get_ci_failure_logs as get_ci_failure_logs,
+)
+from sova.git.pr import (
+    get_pr_base_branch as get_pr_base_branch,
 )
 from sova.git.pr import (
     get_pr_body as get_pr_body,

@@ -25,12 +25,16 @@ from sova.core.context import ExecutionContext
 from sova.db.models import TaskRun
 from sova.db.session import get_session
 from sova.git.diff import (
+    LocalDiffUnreadable,
     PatchUnreadable,
     compare_pr_patches,
     parse_diff_lines,
+    read_local_pr_diff,
 )
 from sova.git.operations import (
+    PRDiffTooLargeError,
     find_pr_for_issue,
+    get_pr_base_branch,
     get_pr_branch_and_head_sha,
     get_pr_diff,
     get_pr_files,
@@ -221,8 +225,7 @@ class ReviewerRole(AgentRole):
                 head_sha = ""
 
         try:
-            diff = await get_pr_diff(ctx.pr_number, repo=ctx.repo, github_user=ctx.config.github_user)
-            files = await get_pr_files(ctx.pr_number, repo=ctx.repo, github_user=ctx.config.github_user)
+            diff, files = await self._read_pr_diff(ctx, head_sha)
         except (RuntimeError, OSError) as exc:
             log.warning("reviewer.pr_fetch_failed", issue=ctx.issue_number, pr=ctx.pr_number, exc_info=True)
             return RoleResult(
@@ -324,6 +327,27 @@ class ReviewerRole(AgentRole):
             output_state=TaskState.IN_REVIEW,
             findings=findings,
         )
+
+    async def _read_pr_diff(self, ctx: ExecutionContext, head_sha: str) -> tuple[str, list[str]]:
+        """The PR's diff and changed files: GitHub's own, or local git's at ``head_sha`` when it is too large to serve.
+
+        Both come from one source, also when GitHub refuses only the second read. Raises on every other failure.
+        """
+        try:
+            diff = await get_pr_diff(ctx.pr_number, repo=ctx.repo, github_user=ctx.config.github_user)
+            return diff, await get_pr_files(ctx.pr_number, repo=ctx.repo, github_user=ctx.config.github_user)
+        except PRDiffTooLargeError as refusal:
+            base = await get_pr_base_branch(ctx.pr_number, repo=ctx.repo, github_user=ctx.config.github_user)
+            local = await read_local_pr_diff(ctx.project_dir, ctx.pr_number, base, head_sha)
+            seen = {"pr": ctx.pr_number, "head_sha": head_sha, "base": base, "refusal": str(refusal)}
+            if isinstance(local, LocalDiffUnreadable):
+                log.warning("reviewer.local_diff_failed", **seen, failure=local.failure, reason=local.reason)
+                raise RuntimeError(
+                    f"GitHub refused the diff of PR #{ctx.pr_number} as too large and the local copy could not be "
+                    f"read: {local.reason}"
+                ) from refusal
+            log.warning("reviewer.diff_read_from_local_git", **seen, files=len(local.files))
+            return local.patch, local.files
 
     async def _resolve_task(self, ctx: ExecutionContext) -> Task | RoleResult:
         """Resolve the task under review, or the failed result that stops the run.
