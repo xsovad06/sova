@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from sova.config.loader import load_config
 from sova.core.state import TaskStatus
+from sova.core.steps.validate import build_pre_push_stdin
 from sova.db.models import TaskRun
 from sova.git.pr import PRLookupError, find_pr_for_issue_checked
 from sova.git.rebase import RebaseFailure, rebase_with_conflict_resolution
@@ -423,7 +424,7 @@ async def _run_rebase_and_push(
             "recovery_branch": result.recovery_branch,
         }
 
-    hook_result = await ops.run_pre_push_hook(worktree_path, project_dir=project_dir)
+    hook_result = await ops.run_pre_push_hook(worktree_path, branch, project_dir=project_dir)
     if not hook_result["passed"]:
         log.warning("auto_rebase.pre_push_failed", issue=issue_number, pr=pr_number, output=hook_result["output"][:500])
         await ops.finalize_run(task_run.id, "failed", "Pre-push hook failed", head_sha, session_factory)
@@ -690,8 +691,8 @@ async def _finalize_run(
             await session.commit()
 
 
-async def _run_pre_push_hook(worktree_path: Path, project_dir: Path | None = None) -> dict[str, Any]:
-    """Run the pre-push hook in the worktree. Returns {passed, output}.
+async def _run_pre_push_hook(worktree_path: Path, branch: str, project_dir: Path | None = None) -> dict[str, Any]:
+    """Run the pre-push hook in the worktree, as git does for a push of *branch*. Returns {passed, output}.
 
     *project_dir* picks the config the pytest worker cap comes from; the server's cwd may be another project.
     """
@@ -700,7 +701,13 @@ async def _run_pre_push_hook(worktree_path: Path, project_dir: Path | None = Non
         return {"passed": True, "output": ""}
 
     result = await run(
-        str(hook_path), cwd=worktree_path, timeout=PRE_PUSH_HOOK_TIMEOUT, env=scrub_check_env(project_dir=project_dir)
+        str(hook_path),
+        "origin",
+        "unused",
+        cwd=worktree_path,
+        timeout=PRE_PUSH_HOOK_TIMEOUT,
+        stdin=await build_pre_push_stdin(worktree_path, branch),
+        env=scrub_check_env(project_dir=project_dir),
     )
     return {"passed": result.success, "output": (result.stdout or "") + (result.stderr or "")}
 
