@@ -1200,7 +1200,7 @@ REGISTRY: list[SettingMeta] = [
     SettingMeta(
         "roles.planner_model",
         "Planner model",
-        "Model for the supervisor planner",
+        "Model for the supervisor planner and the Planner role",
         "roles",
         options_source="llm",
     ),

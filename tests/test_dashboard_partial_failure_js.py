@@ -1,7 +1,7 @@
 """Behavior of the two dashboard callers of a partially failed batch (#1212), run under node.
 
 ``POST /agents/planner/create-issues`` and ``POST /supervisor/plan/approve`` answer a partial failure with a 502
-whose ``detail`` is ``{message, results}``. These tests run the shipped JavaScript (``agent-cards.js`` as an ES
+whose ``detail`` is ``{message, results}``. These tests run the shipped JavaScript (``plan-card.js`` as an ES
 module with its sibling modules stubbed, and ``_approvalFailure()`` cut out of ``pages/supervisor/plan.js``) against a
 fake DOM and fetch, so they check what the page does, not how its source is written.
 """
@@ -17,16 +17,15 @@ from pathlib import Path
 import pytest
 
 _DASHBOARD = Path(__file__).parent.parent / "sova" / "dashboard"
-_CARDS_JS = _DASHBOARD / "static" / "js" / "pages" / "agents" / "agent-cards.js"
+_CARDS_JS = _DASHBOARD / "static" / "js" / "pages" / "agents" / "plan-card.js"
 _SUPERVISOR_PLAN_JS = _DASHBOARD / "static" / "js" / "pages" / "supervisor" / "plan.js"
 _SETTINGS_WIDGETS_JS = _DASHBOARD / "static" / "js" / "pages" / "settings" / "widgets.js"
 
 pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node is a dev requirement for dashboard JS tests")
 
-# Drives agent-cards.js with one planner run and the proposals in scenario.tasks. Each entry of scenario.answers is
-# the fetch answer for the next POST to create-issues; the runner submits every proposal still drawn, waits for the
-# redraw that follows, and reports what was sent, which proposals are drawn afterwards and how often the handoff
-# was fetched.
+# Drives plan-card.js with a stored plan holding the proposals in scenario.tasks. Each entry of scenario.answers is
+# the fetch answer for the next POST to create-issues; the runner submits every proposal still offered and reports
+# what was sent, which proposals are offered afterwards and how often the plan was fetched.
 _CARDS_RUNNER = r"""
 import { pathToFileURL } from 'node:url';
 const [modDir, scenarioJson] = process.argv.slice(2);
@@ -38,58 +37,56 @@ function node(id) {
   return nodes.get(id);
 }
 function drawn() {
-  return [...node('planner-extra-7').innerHTML.matchAll(/data-idx="(\d+)"/g)].map((m) => m[1]);
+  return [...node('planner-plan-body').innerHTML.matchAll(/data-idx="(\d+)"/g)].map((m) => m[1]);
 }
 globalThis.document = {
-  getElementById: (id) => (id === 'planner-task-list-7'
+  getElementById: (id) => (id === 'planner-proposals'
     ? { querySelectorAll: () => drawn().map((i) => ({ checked: true, getAttribute: () => i })) }
     : node(id)),
 };
 globalThis.window = {};
 globalThis.apiUrl = (p) => p;
-globalThis.pageUrl = (p) => p;
-globalThis.roleColor = () => ({ bg: '', text: '' });
 globalThis.liveElapsed = () => '1s';
-globalThis.issueOrPrLink = () => '';
-globalThis.prLink = () => '';
+globalThis.issueLink = (n) => '#' + n;
+globalThis.prLink = (n) => 'PR #' + n;
 globalThis.escapeHtml = (s) => String(s);
-globalThis.formatRole = (r) => r;
-globalThis.renderStatusBadge = () => '';
-globalThis.runStatusColors = () => ({ bg: '', text: '', dot: '', border: '', ring: '', badge: '', hex: '' });
 globalThis.priorityIconUrl = () => '';
-globalThis.dismissHandoff = () => {};
 globalThis.getErrorDetail = async () => 'error';
 globalThis.showToast = () => {};
-const handoff = {
-  issue: 'planner',
-  status: 'awaiting_action',
-  details: { planned_tasks: scenario.tasks.map((t) => ({ title: t })) },
+const plan = {
+  run_id: 7, started_at: '2026-12-30T10:00:00+00:00', goal: 'g', summary: 's',
+  sova_track: [], operator_track: [], waiting: [], corrections: [],
+  proposals: scenario.tasks.map((t) => ({ title: t, description: 'd', priority: 'low', created_issue: '' })),
 };
-let handoffFetches = 0;
+let planFetches = 0;
 const posts = [];
 const reply = (status, body) => ({ ok: status < 400, status, json: async () => body, clone() { return this; } });
 const answers = scenario.answers.map((a) => reply(a.status, a.json));
 globalThis.fetch = async (url, opts) => {
-  if (String(url).startsWith('/handoff')) { handoffFetches++; return reply(200, { handoff }); }
-  posts.push(JSON.parse(opts.body).tasks.map((t) => t.title));
+  if (String(url) === '/agents/planner/plan') { planFetches++; return reply(200, { plan }); }
+  posts.push(JSON.parse(opts.body));
   return answers.shift();
 };
-globalThis.fetchAPI = async () => ({
-  agents: [],
-  completed: [{ role: 'planner', run_id: 7, status: 'done', completed_seconds_ago: 5 }],
-});
-const cards = await import(pathToFileURL(`${modDir}/agents/agent-cards.js`).href);
+const card = await import(pathToFileURL(`${modDir}/agents/plan-card.js`).href);
 const stubs = await import(pathToFileURL(`${modDir}/agents/actions.js`).href);
-cards.init();
+card.init();
 const settle = () => new Promise((r) => setTimeout(r, 30));
 await settle();
 const out = { steps: [] };
 for (let i = 0; i < scenario.answers.length; i++) {
-  stubs.actions['submit-planner-issues'](null, null, 7, 'planner');
+  const button = { disabled: false };
+  stubs.actions['submit-planner-issues'](button);
+  // A second click while the first request is out sends nothing.
+  stubs.actions['submit-planner-issues'](button);
   await settle();
-  out.steps.push({ sent: posts[i], drawnAfter: drawn().map(Number) });
+  out.steps.push({
+    run: posts[i].plan_run_id,
+    sent: posts[i].tasks.map((t) => [t.title, t.proposal]),
+    drawnAfter: drawn().map(Number),
+  });
 }
-out.handoffFetches = handoffFetches;
+out.posts = posts.length;
+out.planFetches = planFetches;
 console.log(JSON.stringify(out));
 process.exit(0);
 """
@@ -133,17 +130,16 @@ def _run_node(runner: str, args: list[str], cwd: Path) -> dict:
 
 
 def _write_cards_modules(root: Path) -> None:
-    """agent-cards.js as shipped, next to stubs for the three modules it imports."""
+    """plan-card.js as shipped, next to stubs for the two modules it imports."""
     (root / "agents").mkdir(parents=True)
     (root / "work").mkdir()
-    (root / "agents" / "agent-cards.js").write_text(_CARDS_JS.read_text(encoding="utf-8"), encoding="utf-8")
+    (root / "agents" / "plan-card.js").write_text(_CARDS_JS.read_text(encoding="utf-8"), encoding="utf-8")
     (root / "agents" / "actions.js").write_text(
         "export const actions = {};\n"
         "export function registerActions(map) { Object.assign(actions, map); }\n"
         "export function actionAttrs() { return ''; }\n",
         encoding="utf-8",
     )
-    (root / "agents" / "log-viewer.js").write_text("export function updateLogTabs() {}\n", encoding="utf-8")
     (root / "work" / "board.js").write_text("export async function loadBoard() {}\n", encoding="utf-8")
 
 
@@ -177,10 +173,10 @@ class TestPlannerRetryAfterAPartialFailure:
         out = _run_node(_CARDS_RUNNER, [str(modules), json.dumps(scenario)], tmp_path)
 
         first, second = out["steps"]
-        assert first["sent"] == ["A", "B", "C"]
-        assert first["drawnAfter"] == [0], "only the failed proposal is still offered"
-        assert second["sent"] == ["B"], "the retry never re-submits a created task"
-        assert out["handoffFetches"] == 1, "the redraw keeps the trimmed cache instead of refetching the proposals"
+        assert first == {"run": 7, "sent": [["A", 0], ["B", 1], ["C", 2]], "drawnAfter": [1]}
+        assert second["sent"] == [["B", 1]], "the retry never re-submits a created task"
+        assert out["posts"] == 2, "a click during a request sends nothing"
+        assert out["planFetches"] == 1, "the redraw needs no second read of the plan"
 
 
 class TestSupervisorApprovalFailure:

@@ -8,7 +8,7 @@ import pytest
 
 from sova.db.models import TaskRun
 from sova.supervisor.file_overlap import (
-    _CROSS_CUTTING_FILES,
+    CROSS_CUTTING_FILES,
     BranchFileSet,
     OverlapResult,
     _extract_files_from_body,
@@ -71,7 +71,7 @@ class TestPredictCandidateFiles:
         )
         assert "sova/core/steps/foo.py" in result
         assert "sova/dashboard/" not in result
-        for f in _CROSS_CUTTING_FILES:
+        for f in CROSS_CUTTING_FILES:
             assert f in result
 
     def test_area_label_maps_to_dirs(self) -> None:

@@ -90,7 +90,6 @@ class TestStepAreaMap:
             "develop",
             "ensure_worktree",
             "fetch_task",
-            "generate_tasks",
             "handoff_to_reviewer",
             "handoff_to_user",
             "monitor_ci",
@@ -104,11 +103,9 @@ class TestStepAreaMap:
             "resolve_review_threads",
             "revalidate",
             "review",
-            "scan_project",
             "spec",
             "sync",
             "validate",
-            "validate_tasks",
             "wait_for_external_reviews",
         }
         assert set(STEP_AREA_MAP.keys()) == known_steps

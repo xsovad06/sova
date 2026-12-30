@@ -1,11 +1,12 @@
 // The Work page's entry: starts the Agents page modules it still hosts (the launch modal, PR tracker, agent cards,
-// history, log viewer and live status) and the board's own modules. The shared click dispatcher goes first, since
+// the plan, history, log viewer and live status) and the board's own modules. The shared click dispatcher goes first, since
 // the others register their handlers into it.
 
 import { init as initActions } from '../../components/actions.js';
 import { init as initLaunchModal } from '../agents/launch-modal.js';
 import { init as initPrTracker } from '../agents/pr-tracker.js';
 import { init as initAgentCards } from '../agents/agent-cards.js';
+import { init as initPlanCard } from '../agents/plan-card.js';
 import { init as initHistory } from '../agents/history.js';
 import { init as initLogViewer } from '../agents/log-viewer.js';
 import { init as initLiveStatus } from '../agents/live-status.js';
@@ -22,6 +23,7 @@ initPageModules('work', [
   ['launch-modal', initLaunchModal],
   ['pr-tracker', initPrTracker],
   ['agent-cards', initAgentCards],
+  ['plan-card', initPlanCard],
   ['history', initHistory],
   ['log-viewer', initLogViewer],
   ['live-status', initLiveStatus],

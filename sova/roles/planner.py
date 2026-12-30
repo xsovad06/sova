@@ -1,117 +1,190 @@
-"""Planner role: analyze project state and propose new tasks.
+"""Planner role: order every open issue for SOVA and the operator, and propose new ones for a stated goal.
 
-Works without an existing issue number, enabling issueless planning
-agent runs. Gathers project context (open issues, vision, config),
-invokes the LLM to propose tasks, and writes handoff with proposals.
+One model call over facts gathered above this layer (``ExecutionContext.planner_facts``). The answer is checked and
+corrected (``sova.roles.plan``) before it is stored in the planner handoff.
 """
 
 from __future__ import annotations
 
-import json
-from typing import Literal
+import asyncio
+from collections.abc import Iterable, Sequence
 
-from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
 from sova.adapters.base import Task, TaskState
 from sova.adapters.label_catalog import AREA_CHOICES
-from sova.config.models import ProjectConfig
+from sova.config.models import DEFAULT_SONNET_MODEL, ProjectConfig
 from sova.core.context import ExecutionContext
-from sova.core.planning import PLANNER_PRIORITY_CHOICES
-from sova.ipc.handoff import (
-    AgentHandoff,
-    DashboardHandoff,
-    HandoffAction,
-    write_handoff,
-    write_handoff_file,
-)
-from sova.llm.client import runs_as_role
+from sova.core.planning import PLANNER_PRIORITY_CHOICES, PLANNER_TYPE_CHOICES, IssueFacts, PlannerFacts
+from sova.ipc.handoff import AgentHandoff, write_handoff
+from sova.llm.client import resolve_model, runs_as_role
+from sova.llm.models import LLMResult
 from sova.roles.base import AgentRole, RoleResult, TaskAssessment
-from sova.utils.json import extract_json
+from sova.roles.plan import Plan, PlanAnswer, PlanAnswerError, build_plan, parse_answer, plan_headline, store_plan
+from sova.utils.aio import uninterrupted
 from sova.utils.logging import get_logger
 from sova.utils.prompt_quoting import TRACKER_TEXT_NOTE, quote_block
 
 log = get_logger(component="role.planner")
 
-
-class PlannedTask(BaseModel):
-    """A single task proposed by the planner."""
-
-    title: str
-    description: str
-    priority: Literal[PLANNER_PRIORITY_CHOICES]
-    complexity: Literal["trivial", "simple", "moderate", "complex"]
-    component: str
-    rationale: str
-    dependencies: list[str] = Field(default_factory=list)
-
+# The key in the run's own handoff that says it stored its plan, which a newer run's plan may have replaced since.
+PLAN_STORED_KEY = "plan_stored"
 
 _VISION_UNREADABLE = "(docs/VISION.md exists but could not be read, so the project vision is unknown)"
 
+# Enough for a line with a reason on each issue of a backlog of some 200; the default cuts the answer off well below.
+_MAX_ANSWER_TOKENS = 16_000
+# A goal run also writes a full issue body for each proposal, on top of the lines.
+_MAX_PROPOSALS = 8
+_MAX_PROPOSAL_TOKENS = 1_500
+_MAX_LISTED = 8
+
 _PLANNING_PROMPT = """\
-You are a project planning assistant. Analyze the project state and propose \
-new tasks that would advance the project toward its goals.
+You plan the open work of a software project for one operator who works next to SOVA, a system that runs coding \
+agents on issues. Put every open issue in exactly one of three places:
+
+- the SOVA track: issues an agent takes, in the order to start them
+- the operator track: issues the operator works on, in the order to start them
+- the waiting list: issues nobody should start yet
 
 ## Project
 Repository: {repo}
-Base branch: {base_branch}
-Task source: {task_source}
+Supervisor queue now: {queue}
 
-## Open Issues
-{open_issues}
+{note}
 
-## Project Vision
-{vision}
+## Open issues
+One line per issue: its number, the facts SOVA read about it, its title.
+{issues}
 
-## Instructions
+## Open pull requests
+{pull_requests}
+{goal}
+## Rules
 
-Based on the open issues and project vision, propose new tasks that:
-1. Fill gaps not covered by existing issues
-2. Address technical debt or maintenance needs
-3. Advance the project toward its stated goals
-4. Are concrete and actionable (not vague epics)
+1. Every open issue number appears exactly once, in one of the three lists.
+2. An issue in the "human" or "interactive" lane never goes in the SOVA track.
+3. An issue with an open pull request, a running agent or a run waiting for approval, or marked "held", \
+goes in the waiting list.
+4. An issue never comes before one it depends on. When a dependency is still open, its number is in "after_issues", \
+or its pull request in "after_prs".
+5. Issues that touch the same files as another issue or an open pull request should not run at the same time: put \
+them one after the other and name the earlier one as the start condition. Unknown files are a risk, not a clear path.
+6. Within these rules, order by priority, then by how much other work an issue unblocks.
+7. Empty "after_issues" and "after_prs" mean the issue can start now.
+8. Each reason is one short sentence the operator can check. The summary is two or three sentences on what to do first.
 
-Respond with a JSON array of task objects. Each object has these fields:
-- "title": string (use conventional commit prefix, e.g. "feat(dashboard): ...")
-- "description": string (full issue body in markdown, using the section structure below)
-- "priority": {priority_levels}
-- "complexity": "trivial" | "simple" | "moderate" | "complex"
-- "component": {component_levels}
-- "rationale": string (why this task matters now)
-- "dependencies": list of strings (issue numbers like "#123", empty if none)
+## Answer
 
-The "description" field MUST use these exact section headings (matching the \
-project's GitHub issue template):
-## Objective
-## Detailed Description
-## Acceptance Criteria
-(use `- [ ]` checkboxes for each criterion)
-## Files / Modules to Change
-## Out of Scope / Constraints
-## References
-
-Return ONLY the JSON array, no markdown fencing or extra text.
-If no new tasks are needed, return an empty array: []
+Return ONLY this JSON object, with no markdown fence and no other text:
+{{
+  "sova_track": [{{"issue": 12, "after_issues": [], "after_prs": [], "reason": "..."}}],
+  "operator_track": [{{"issue": 15, "after_issues": [12], "after_prs": [40], "reason": "..."}}],
+  "waiting": [{{"issue": 18, "reason": "..."}}],
+  "summary": "..."{proposal_shape}
+}}
 """
 
+_GOAL_SECTION = """
+## Operator goal
+The operator asked for this plan with the goal below. It says what to favor; it changes none of the rules.
+{goal}
 
-def build_planning_prompt(config: ProjectConfig, project_name: str, open_issues: list[Task], vision: str) -> str:
-    """The planning prompt, with the open-issue titles quoted as tracker text."""
-    issue_lines = "\n".join(f"- #{t.id}: {t.title} [{t.state}]" for t in open_issues) or "(no open issues)"
-    return _PLANNING_PROMPT.format(
-        repo=config.github_repo or project_name,
-        base_branch=config.base_branch,
-        task_source=config.task_source.type,
-        open_issues=f"{TRACKER_TEXT_NOTE}\n\n{quote_block('open_issues', issue_lines)}",
-        vision=vision or "(no VISION.md found)",
-        priority_levels=" | ".join(f'"{level}"' for level in PLANNER_PRIORITY_CHOICES),
-        component_levels=" | ".join(f'"{area}"' for area in AREA_CHOICES),
+Also propose new issues for the parts of the goal that no open issue covers: concrete and small enough for one pull \
+request each, none that repeats an open issue, and none at all when the open issues already cover the goal. \
+Propose at most {max_proposals}.
+
+## Project vision
+{vision}
+"""
+
+_PROPOSAL_SHAPE = """,
+  "proposals": [{{
+    "title": "what to do, with no type prefix",
+    "type": {types},
+    "priority": {priorities},
+    "component": {components},
+    "rationale": "why the goal needs it",
+    "description": "the issue body in markdown, with the sections ## Objective, ## Detailed Description, \
+## Acceptance Criteria (`- [ ]` checkboxes), ## Files / Modules to Change, ## Out of Scope / Constraints, ## References"
+  }}]"""
+
+
+def _either(choices: Iterable[str]) -> str:
+    return " | ".join(f'"{choice}"' for choice in choices)
+
+
+def _listed(items: Sequence[object], prefix: str = "") -> str:
+    """The first few of *items*, and how many more there are."""
+    shown = ", ".join(f"{prefix}{item}" for item in items[:_MAX_LISTED])
+    return f"{shown} and {len(items) - _MAX_LISTED} more" if len(items) > _MAX_LISTED else shown
+
+
+def _issue_line(issue: IssueFacts) -> str:
+    facts = [f"lane: {issue.lane or 'none'}", f"priority: {issue.priority}"]
+    if issue.agent:
+        facts.append(f"running agent: {issue.agent}")
+    if issue.awaiting_approval:
+        facts.append(f"waiting for your approval: {issue.awaiting_approval}")
+    if issue.open_prs:
+        facts.append(f"open PR: {_listed(issue.open_prs, '#')}")
+    if issue.held:
+        facts.append(f"held: {issue.held}")
+    # Never shortened: each one is a rule the plan is checked against.
+    depends_on = [*(f"#{n}" for n in issue.open_dependencies), *(f"PR #{n}" for n in issue.pr_dependencies)]
+    if depends_on:
+        facts.append(f"depends on: {', '.join(depends_on)}")
+    if issue.expected_files is None:
+        facts.append("files: unknown, overlap: unknown")
+    else:
+        facts.append(f"files: {_listed(issue.expected_files)}")
+    if issue.overlaps:
+        facts.append(f"same files as: {_listed(issue.overlaps, '#')}")
+    if issue.pr_overlaps:
+        facts.append(f"same files as PR: {_listed(issue.pr_overlaps, '#')}")
+    return f"- #{issue.number} [{'; '.join(facts)}] {issue.title}"
+
+
+def build_planning_prompt(
+    config: ProjectConfig, project_name: str, facts: PlannerFacts, *, goal: str = "", vision: str = ""
+) -> tuple[str, tuple[str, ...]]:
+    """The planning prompt, and the blocks of tracker text in it that the injection guard scans as data."""
+    issues = quote_block("open_issues", "\n".join(_issue_line(issue) for issue in facts.issues) or "(none)")
+    pull_requests = quote_block(
+        "open_pull_requests",
+        "\n".join(
+            f"- PR #{pr.number}{'' if pr.files_known else ' [changed files: unknown]'} {pr.title}"
+            for pr in facts.pull_requests
+        )
+        or "(none)",
     )
+    goal_section = proposal_shape = ""
+    if goal:
+        goal_section = _GOAL_SECTION.format(
+            goal=quote_block("operator_goal", goal),
+            max_proposals=_MAX_PROPOSALS,
+            vision=vision or "(no VISION.md found)",
+        )
+        proposal_shape = _PROPOSAL_SHAPE.format(
+            types=_either(PLANNER_TYPE_CHOICES),
+            priorities=_either(PLANNER_PRIORITY_CHOICES),
+            components=_either(AREA_CHOICES),
+        )
+    prompt = _PLANNING_PROMPT.format(
+        repo=config.github_repo or project_name,
+        queue=", ".join(f"#{number}" for number in facts.queue) or "empty",
+        note=TRACKER_TEXT_NOTE,
+        issues=issues,
+        pull_requests=pull_requests,
+        goal=goal_section,
+        proposal_shape=proposal_shape,
+    )
+    return prompt, (issues, pull_requests)
 
 
 class PlannerRole(AgentRole):
     name = "planner"
-    description = "Analyze project and propose new tasks"
+    description = "Order the open issues for SOVA and the operator"
     allowed_input_states: frozenset[TaskState] = frozenset()
     output_state: TaskState | None = None
 
@@ -129,61 +202,87 @@ class PlannerRole(AgentRole):
 
     @runs_as_role("planner")
     async def execute(self, ctx: ExecutionContext) -> RoleResult:
-        log.info("planner.start", project=ctx.project_dir.name)
+        facts, goal = ctx.planner_facts, ctx.planner_goal
+        if facts is None:
+            return RoleResult(
+                success=False,
+                summary="Planner failed: nothing to plan from",
+                error="The open issues were not gathered for this run",
+            )
+        log.info("planner.start", project=ctx.project_dir.name, issues=len(facts.issues), has_goal=bool(goal))
 
-        # Gather context
-        open_issues = await self._gather_open_issues(ctx)
-        vision = self._read_vision(ctx)
+        if facts.issues or goal:
+            try:
+                answer = await self._ask(ctx, facts, goal)
+            except PlanAnswerError as exc:
+                log.warning("planner.answer_rejected", error=str(exc))
+                return RoleResult(
+                    success=False,
+                    summary="Planner failed: the plan was rejected",
+                    error=f"The model's answer is not a valid plan ({exc}). The previous plan is kept.",
+                )
+            except Exception as exc:  # noqa: BLE001 (LLM failure is reported as a failed RoleResult instead of a crash)
+                log.error("planner.llm_failed", error=str(exc), exc_info=True)
+                return RoleResult(success=False, summary="Planner failed: LLM invocation error", error=str(exc))
+        else:
+            answer = PlanAnswer(sova_track=[], operator_track=[], waiting=[], summary="There are no open issues.")
 
-        valid_issues = [t for t in open_issues if hasattr(t, "id") and hasattr(t, "title") and hasattr(t, "state")]
-        prompt = build_planning_prompt(ctx.config, ctx.project_dir.name, valid_issues, vision)
-
-        # Invoke LLM (no explicit timeout: inherits cfg.llm.cli_timeout via _resolve_timeout())
+        plan = build_plan(answer, facts, run_id=ctx.task_run_id, goal=goal)
         try:
-            from sova.llm.client import invoke
-
-            result = await invoke(
-                prompt,
-                task_type="planner",
-                cwd=ctx.project_dir,
-                max_budget_usd=ctx.config.agent.max_budget / 10,
-            )
-            ctx.add_cost(result.cost_usd)
-        except Exception as exc:  # noqa: BLE001 (LLM failure is reported as a failed RoleResult, not a crash)
-            log.error("planner.llm_failed", error=str(exc), exc_info=True)
+            newer = await asyncio.to_thread(store_plan, ctx.project_dir, plan)
+        except OSError as exc:
+            log.error("planner.store_failed", error=str(exc), exc_info=True)
+            return RoleResult(success=False, summary="Planner failed: the plan was not stored", error=str(exc))
+        if newer is not None:
             return RoleResult(
                 success=False,
-                summary="Planner failed: LLM invocation error",
-                error=str(exc),
+                summary="Planner failed: a newer plan is already stored",
+                error=f"Run #{newer.run_id} started later and stored its plan first, so this one was not stored",
             )
-
-        # Parse response
-        tasks = self._parse_response(result.text)
-        if tasks is None:
-            return RoleResult(
-                success=False,
-                summary="Planner failed: could not parse LLM response as task list",
-                error="JSON parse failure",
-            )
-
-        # Write handoffs
-        findings = [f"{t.priority}: {t.title}" for t in tasks]
-        await self._write_handoff(ctx, tasks)
-
-        summary = f"Proposed {len(tasks)} tasks" if tasks else "No tasks proposed"
-        log.info("planner.done", task_count=len(tasks))
+        await self._record_handoff(ctx, plan)
+        log.info("planner.done", corrections=len(plan.corrections), proposals=len(plan.proposals))
         return RoleResult(
-            success=True,
-            summary=summary,
-            findings=findings,
+            success=True, summary=plan_headline(plan), findings=[str(correction) for correction in plan.corrections]
         )
 
-    async def _gather_open_issues(self, ctx: ExecutionContext) -> list[Task]:
+    async def _ask(self, ctx: ExecutionContext, facts: PlannerFacts, goal: str) -> PlanAnswer:
+        from sova.llm.client import invoke
+
+        vision = self._read_vision(ctx) if goal else ""
+        prompt, tracker_blocks = build_planning_prompt(
+            ctx.config, ctx.project_dir.name, facts, goal=goal, vision=vision
+        )
+        model, reason = resolve_model("planner", ctx.config.roles) or (DEFAULT_SONNET_MODEL, "planner:default")
+        # No explicit timeout: it inherits cfg.llm.cli_timeout.
+        result = await invoke(
+            prompt,
+            model=model,
+            task_type="planner",
+            cwd=ctx.project_dir,
+            max_budget_usd=ctx.config.agent.max_budget / 10,
+            max_tokens=_MAX_ANSWER_TOKENS + (_MAX_PROPOSALS * _MAX_PROPOSAL_TOKENS if goal else 0),
+            untrusted_segments=tracker_blocks,
+        )
+        # Before the answer is read: a rejected plan was paid for too.
+        ctx.add_cost(result.cost_usd)
+        await uninterrupted(self._record_cost(ctx, result, reason))
+        return parse_answer(result.text, with_proposals=bool(goal))
+
+    async def _record_cost(self, ctx: ExecutionContext, result: LLMResult, reason: str) -> None:
+        """Write the call's CostRecord: this role has no WorkflowEngine to do it. Non-fatal."""
+        from sova.llm.cost import record_cost
+
         try:
-            return await ctx.adapter.list_tasks()
-        except Exception as exc:  # noqa: BLE001 (adapter raises AdapterError/ValueError too; stay fail-open)
-            log.warning("planner.list_tasks_failed", error=str(exc), exc_info=True)
-            return []
+            await record_cost(
+                result,
+                phase="planner",
+                issue=ctx.issue_number,
+                task_run_id=ctx.task_run_id,
+                model_selection_reason=reason,
+                project_dir=ctx.project_dir,
+            )
+        except (OSError, RuntimeError, SQLAlchemyError):
+            log.warning("planner.cost_record_failed", model=result.model, exc_info=True)
 
     def _read_vision(self, ctx: ExecutionContext) -> str:
         vision_path = ctx.project_dir / "docs" / "VISION.md"
@@ -197,84 +296,20 @@ class PlannerRole(AgentRole):
                 return _VISION_UNREADABLE
         return ""
 
-    def _parse_response(self, text: str) -> list[PlannedTask] | None:
-        raw = extract_json(text)
-        if not raw:
-            return []
-
-        try:
-            data = json.loads(raw)
-        except (ValueError, KeyError) as exc:
-            log.warning("planner.parse_failed", error=str(exc), exc_info=True)
-            return None
-
-        # Unwrap {"tasks": [...]} or similar single-key wrappers (consistent
-        # with _parse_tasks in generate_tasks.py)
-        if isinstance(data, dict):
-            for key in ("tasks", "proposed_tasks", "items", "results"):
-                if key in data and isinstance(data[key], list):
-                    data = data[key]
-                    break
-            else:
-                log.warning("planner.parse_not_list")
-                return None
-
-        if not isinstance(data, list):
-            log.warning("planner.parse_not_list")
-            return None
-
-        results: list[PlannedTask] = []
-        for item in data:
-            try:
-                results.append(PlannedTask.model_validate(item))
-            except ValidationError:
-                log.warning("planner.skip_item", title=item.get("title", "?"))
-                continue
-        return results
-
-    async def _write_handoff(self, ctx: ExecutionContext, tasks: list[PlannedTask]) -> None:
-        task_dicts = [t.model_dump() for t in tasks]
-
-        # File-based handoff for dashboard
-        # Planners are issueless; use "planner" as the issue identifier
-        # so the file is named handoff-planner.json (not the shared legacy
-        # handoff.json), preserving per-issue isolation for parallel agents.
-        next_actions: list[HandoffAction] = []
-        if tasks:
-            next_actions.append(
-                HandoffAction(
-                    id="create-issues",
-                    label="Create Issues",
-                    description=f"Create {len(tasks)} proposed issues on the tracker",
-                    style="approve",
-                    mode="dashboard-only",
-                    command="",
-                )
-            )
-
-        dashboard_handoff = DashboardHandoff(
-            source="planner",
-            status="awaiting_action" if tasks else "completed",
-            issue="planner",
-            summary=f"Proposed {len(tasks)} tasks",
-            details={"planned_tasks": task_dicts},
-            next_actions=next_actions,
+    async def _record_handoff(self, ctx: ExecutionContext, plan: Plan) -> None:
+        """Note on the run's own record that its plan was stored, for the exit check and the history. Non-fatal."""
+        if not ctx.task_run_id:
+            return
+        handoff = AgentHandoff(
+            role="planner",
+            phase="planning",
+            summary=plan_headline(plan),
+            key_decisions=[str(correction) for correction in plan.corrections],
+            next_action="review_proposals" if plan.proposals else "review_plan",
+            branch_name="",
+            metadata={PLAN_STORED_KEY: True},
         )
         try:
-            write_handoff_file(ctx.project_dir, dashboard_handoff)
-        except (OSError, ValueError) as exc:
-            log.warning("planner.file_handoff_failed", error=str(exc), exc_info=True)
-
-        # DB-backed handoff for history
-        if ctx.task_run_id:
-            agent_handoff = AgentHandoff(
-                role="planner",
-                phase="planning",
-                summary=f"Proposed {len(tasks)} tasks",
-                next_action="review_proposals",
-                branch_name="",
-            )
-            try:
-                await write_handoff(ctx.task_run_id, agent_handoff)
-            except (OSError, RuntimeError, SQLAlchemyError) as exc:
-                log.warning("planner.db_handoff_failed", error=str(exc), exc_info=True)
+            await write_handoff(ctx.task_run_id, handoff)
+        except (OSError, RuntimeError, SQLAlchemyError) as exc:
+            log.warning("planner.db_handoff_failed", error=str(exc), exc_info=True)

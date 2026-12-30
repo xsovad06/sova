@@ -142,7 +142,7 @@ _ROLE_BLOCKS: tuple[tuple[str, str, str, str, tuple[_Step, ...]], ...] = (
     (
         "planner",
         "Planner",
-        "Plans each supervisor cycle and proposes new issues",
+        "Plans each supervisor cycle and orders the open issues",
         "roles.planner_model",
         (
             _Step(
@@ -150,9 +150,8 @@ _ROLE_BLOCKS: tuple[tuple[str, str, str, str, tuple[_Step, ...]], ...] = (
                 "Decide what the supervisor starts next",
                 "supervisor_planner",
                 "planner",
-                note="The Planner role's issue proposal uses this route too; without it, the provider default.",
+                note="The Planner role's plan of the open issues uses this route and model too.",
             ),
-            _Step("generate_tasks", "Propose new issues from a project scan", "provider_default", "planner"),
         ),
     ),
 )

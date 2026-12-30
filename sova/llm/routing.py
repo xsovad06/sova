@@ -59,7 +59,6 @@ TASK_TYPE_KEYS: frozenset[str] = frozenset(
         "research",
         "spec",
         "harden",
-        "generate_tasks",
         "planner",
     }
 )

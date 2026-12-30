@@ -124,6 +124,8 @@ log = get_logger(component="dashboard.control")
 
 # The error code of a start refused because every agent slot is taken: the Work page queues the issue instead.
 NO_FREE_SLOT = "no_free_slot"
+# A goal sent with a role other than the planner.
+GOAL_NEEDS_PLANNER = "goal_needs_planner"
 # Codes of a start that failed rather than being refused: the request was valid, but the run record or the spawn
 # broke. handoff_store.execute_action() reports them as FAILED (HTTP 500), not as a 409 refusal.
 RUN_RECORD_FAILED = "run_record_failed"
@@ -742,6 +744,7 @@ class _LaunchPlan:
     autonomous: bool
     model: str | None
     llm_model_override: str | None
+    planner_goal: str
     skip_handoff_clear: bool
 
     effective_role: str | None = None
@@ -1064,8 +1067,10 @@ async def _record_launch(plan: _LaunchPlan) -> dict | None:
     if plan.budget_exceeded:
         await _record_budget_override(plan.issue, run_id, plan.budget_exceeded, plan.project_dir)
 
-    if not plan.skip_handoff_clear:
-        handoff_key = plan.issue or plan.effective_role
+    handoff_key = plan.issue or plan.effective_role
+    # The planner's handoff is the plan the Work page shows: it stays until a new plan replaces it, so a run that
+    # fails or is stopped leaves the previous one.
+    if not plan.skip_handoff_clear and handoff_key != "planner":
         try:
             from sova.runs import handoff_store
 
@@ -1094,6 +1099,10 @@ def _run_command(plan: _LaunchPlan) -> list[str]:
         cmd_parts.append("--override-suitability")
     if plan.pr_number:
         cmd_parts.extend(["--pr", str(plan.pr_number)])
+    if plan.planner_goal:
+        # One argument of an exec with no shell, so it is not quoted; joined with "=", a goal that starts with a
+        # dash is not read as an option.
+        cmd_parts.append(f"--goal={plan.planner_goal}")
     return cmd_parts
 
 
@@ -1187,6 +1196,15 @@ def _watch_started_agent(plan: _LaunchPlan) -> None:
         transition_task.add_done_callback(_background_tasks.discard)
 
 
+def _role_request_refusal(role: str | None, planner_goal: str, cfg: ProjectConfig) -> dict | None:
+    """The refusal for a role SOVA does not have, or for a goal given to a role other than the planner, else None."""
+    if role is not None and (refusal := unknown_role_refusal(canonical_role(role, cfg))):
+        return refusal
+    if planner_goal and canonical_role(role, cfg) != "planner":
+        return {"error": "A goal can only be given to the planner role", "code": GOAL_NEEDS_PLANNER}
+    return None
+
+
 async def start_agent(
     issue: str,
     *,
@@ -1200,6 +1218,7 @@ async def start_agent(
     pr_number: int | None = None,
     model: str | None = None,
     llm_model_override: str | None = None,
+    planner_goal: str = "",
     autonomous: bool = True,
     _skip_handoff_clear: bool = False,
 ) -> dict:
@@ -1217,6 +1236,8 @@ async def start_agent(
     written to config or the DB. Callers validate the model ID against
     discovery first (see the ``/agents/start`` router); the role check is
     repeated here so no caller can launch a run whose override is ignored.
+
+    *planner_goal* is what the operator wants a planner run to favor; with any other role the start is refused.
 
     *enforce_suitability* is set by callers where a user picked the issue: an epic or human-only issue then
     returns a ``suitability_blocked`` error unless *override_suitability* is set, or a person's start on the issue's
@@ -1244,7 +1265,7 @@ async def start_agent(
         notify_restart_required_once(cfg, project_dir)
         return held
 
-    if role is not None and (role_refusal := unknown_role_refusal(canonical_role(role, cfg))):
+    if role_refusal := _role_request_refusal(role, planner_goal, cfg):
         return role_refusal
 
     plan = _LaunchPlan(
@@ -1261,6 +1282,7 @@ async def start_agent(
         autonomous=autonomous,
         model=model,
         llm_model_override=llm_model_override,
+        planner_goal=planner_goal,
         skip_handoff_clear=_skip_handoff_clear,
     )
     if refusal := await _resolve_launch_plan(plan):

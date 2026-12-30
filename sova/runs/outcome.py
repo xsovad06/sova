@@ -831,7 +831,7 @@ _COMMAND_VALIDATORS = {
     "pr": _validate_squash_command,
 }
 
-_PIPELINE_ROLES = frozenset({"developer", "researcher", "planner"})
+_PIPELINE_ROLES = frozenset({"developer", "researcher"})
 
 
 async def _validate_command_outcome(run_id: int, agent: AgentState) -> OutcomeValidation:
@@ -1038,8 +1038,38 @@ async def _validate_triage_outcome(run_id: int, agent: AgentState) -> OutcomeVal
     return _VALID
 
 
+async def _check_planner_run(run_id: int, project_dir: Path) -> str | None:
+    """A planner run runs no steps: it did its work when it stored its plan."""
+    from sova.db.models import TaskRun
+    from sova.ipc.handoff import UnreadableHandoffError
+    from sova.roles.plan import read_plan
+    from sova.roles.planner import PLAN_STORED_KEY
+
+    try:
+        plan = await asyncio.to_thread(read_plan, project_dir)
+    except (OSError, UnreadableHandoffError):
+        log.warning("validate_planner.plan_unreadable", run_id=run_id, exc_info=True)
+        plan = None
+    if plan is not None and plan.run_id == run_id:
+        return None
+    # A newer run may have replaced the plan between this run's exit and this check.
+    async with await get_session(project_dir=project_dir) as session:
+        task_run = await session.get(TaskRun, run_id)
+    handoff = task_run.handoff_json if task_run is not None else None
+    if isinstance(handoff, dict) and (handoff.get("metadata") or {}).get(PLAN_STORED_KEY):
+        return None
+    return "The planner run ended without storing a plan"
+
+
 async def _validate_pipeline_outcome(run_id: int, agent: AgentState) -> str | None:
-    """Return a failure reason for a bypassed workflow."""
+    """Return a failure reason for a bypassed workflow, or for a planner run that stored no plan."""
+    if agent.role == "planner":
+        try:
+            return await _check_planner_run(run_id, agent.project_dir)
+        except (OSError, RuntimeError, SQLAlchemyError):
+            # The stored plan is not this run's by now, so nothing else says that it stored one.
+            log.warning("validate_planner.failed", run_id=run_id, exc_info=True)
+            return "Could not verify that the planner run stored its plan"
     if not agent.role or agent.role not in _PIPELINE_ROLES:
         return None
 

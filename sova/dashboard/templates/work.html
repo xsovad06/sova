@@ -11,8 +11,8 @@
     {% set triage_label %}Triage all <span id="triage-all-count" class="sova-inline-count tabular-nums">--</span>{% endset %}
     {{ btn(triage_label, variant="warning", size="md", id="triage-all-btn", disabled=True,
            tooltip="Triage every issue in the backlog", attrs={"data-tooltip-pos": "bottom"}) }}
-    {{ btn("Run Planner", variant="purple", size="md", id="run-planner-btn", tooltip="Analyze project and propose new tasks",
-           attrs={"data-action": "start-planner", "aria-label": "Analyze project and propose new tasks", "data-tooltip-pos": "left"}) }}
+    {{ btn("Run Planner", variant="purple", size="md", id="run-planner-btn", tooltip="Order the open issues for SOVA and for you",
+           attrs={"data-action": "start-planner", "aria-label": "Order the open issues for SOVA and for you", "data-tooltip-pos": "left"}) }}
   </div>
 </div>
 
@@ -118,7 +118,16 @@
   {%- endfor %}
 </template>
 
-<!-- Finished planner runs and the issues they propose (static/js/pages/agents/agent-cards.js) -->
+<!-- The latest stored plan and the issues it proposes (static/js/pages/agents/plan-card.js) -->
+<section id="planner-plan" class="hidden sova-card mb-6" aria-labelledby="planner-plan-title">
+  <div class="sova-card-header justify-start gap-3">
+    <h3 id="planner-plan-title" class="text-sm font-semibold text-gray-200">Plan</h3>
+    <span id="planner-plan-meta" class="text-xs text-gray-500"></span>
+  </div>
+  <div id="planner-plan-body" class="sova-card-body space-y-3"></div>
+</section>
+
+<!-- A planner run that just ended without a plan (static/js/pages/agents/agent-cards.js) -->
 <div id="planner-results" class="hidden grid grid-cols-1 lg:grid-cols-2 gap-4 mb-6"></div>
 
 <!-- PR Tracker -->
@@ -240,6 +249,12 @@
         <div class="flex items-center justify-between">
           <span class="text-xs text-gray-500 uppercase tracking-wider">Complexity</span>
           <span id="launch-complexity" class="sova-badge bg-gray-600/30 text-gray-400"></span>
+        </div>
+        <!-- Shown for the planner only (launch-modal.js) -->
+        <div id="launch-goal-field" class="hidden">
+          <label for="launch-goal" class="text-xs text-gray-500 uppercase tracking-wider block mb-1.5">Goal (optional)</label>
+          <textarea id="launch-goal" class="sova-input text-sm" rows="3" maxlength="2000" aria-describedby="launch-goal-help"></textarea>
+          <p id="launch-goal-help" class="text-xs text-gray-500 mt-1.5">What the plan should favor. With a goal, the planner also proposes new issues for what no open issue covers.</p>
         </div>
         <div id="launch-model-field">
           <label for="launch-model" class="text-xs text-gray-500 uppercase tracking-wider block mb-1.5">Model</label>

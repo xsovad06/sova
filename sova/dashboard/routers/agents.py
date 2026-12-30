@@ -8,17 +8,18 @@ import json
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Self
 
 from fastapi import APIRouter, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.requests import Request
 from starlette.responses import StreamingResponse
 
 from sova.config.context import set_project_context
 from sova.config.models import RUNTIME_MODEL_PIN_ROLES
+from sova.core.planning import normalize_goal
 from sova.core.state import TASK_RUN_TERMINAL
 from sova.dashboard.project import ActiveProject
 from sova.dashboard.security import validate_websocket_origin
@@ -47,13 +48,16 @@ from sova.dashboard.services.work_refresh_service import (
 from sova.db.limits import LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX, PANEL_LIMIT_DEFAULT
 from sova.db.models import TaskRun
 from sova.db.session import ProjectNotResolvedError, get_session
+from sova.ipc.handoff import UnreadableHandoffError
 from sova.llm.backends import TIER_NAMES
+from sova.roles.plan import Plan, read_plan
 from sova.runs import approval as agent_approval
 from sova.runs import lifecycle as agent_lifecycle
 from sova.runs import output as agent_output
 from sova.runs import progress as agent_progress
 from sova.runs.lifecycle import (
     COMMAND_INPUT_ERRORS,
+    GOAL_NEEDS_PLANNER,
     LLM_MODEL_OVERRIDE_ROLES,
     NO_FREE_SLOT,
     ActiveAgentsResponse,
@@ -563,6 +567,13 @@ class StartAgentRequest(BaseModel):
     # GET /api/models/available?layer=llm. Validated against that discovery at
     # submit time in start_agent() below, never persisted.
     llm_model_override: str | None = Field(default=None, max_length=200)
+    # What the operator wants the plan to favor. Only a planner run takes one.
+    goal: str = ""
+
+    @field_validator("goal")
+    @classmethod
+    def validate_goal(cls, v: str) -> str:
+        return normalize_goal(v)
 
     @field_validator("llm_model_override")
     @classmethod
@@ -620,10 +631,30 @@ class PlannedTaskRequest(BaseModel):
     description: str = ""
     component: str = ""
     priority: str = ""
+    # The task's position in the stored plan's proposals, for a request that names the plan's run.
+    proposal: int | None = Field(default=None, ge=0)
 
 
 class CreateIssuesRequest(BaseModel):
     tasks: list[PlannedTaskRequest] = Field(max_length=50)
+    # The run whose stored plan proposed the tasks: each created issue is recorded on its proposal there.
+    plan_run_id: int | None = None
+
+    @model_validator(mode="after")
+    def validate_proposals(self) -> Self:
+        """A task that names no proposal, or another task's, would escape the plan's record of what was created."""
+        if self.plan_run_id is not None:
+            named = [task.proposal for task in self.tasks]
+            if None in named or len(set(named)) != len(named):
+                raise ValueError("with plan_run_id, every task must name a proposal of its own")
+        return self
+
+
+class PlannerPlanResponse(BaseModel):
+    plan: Plan | None
+
+
+_PLAN_UNREADABLE = "The stored plan cannot be read. Run the planner again."
 
 
 class DismissInterruptedRequest(BaseModel):
@@ -631,27 +662,64 @@ class DismissInterruptedRequest(BaseModel):
     superseded_by_relaunch: bool = False
 
 
+@router.get(
+    "/planner/plan",
+    responses={500: {"description": "The stored plan file is there but cannot be read"}},
+)
+async def get_planner_plan(project_dir: ActiveProject) -> PlannerPlanResponse:
+    """The project's latest stored plan; ``plan`` is null when no planner run has stored one."""
+    try:
+        plan = await asyncio.to_thread(read_plan, project_dir)
+    except (OSError, UnreadableHandoffError) as exc:
+        log.warning("agents.plan_unreadable", project_dir=str(project_dir), exc_info=True)
+        raise HTTPException(status_code=500, detail=_PLAN_UNREADABLE) from exc
+    return PlannerPlanResponse(plan=plan)
+
+
 @router.post(
     "/planner/create-issues",
-    responses={502: {"description": "Some issues could not be created on the tracker"}},
+    responses={
+        400: {"description": "A task names a proposal the plan does not have"},
+        409: {"description": "A proposal already became an issue, or a newer plan replaced this one; reload the plan"},
+        500: {"description": "The stored plan file is there but cannot be read"},
+        502: {"description": "Some issues could not be created on the tracker"},
+    },
 )
-async def create_planner_issues(req: CreateIssuesRequest) -> CreatePlannerIssuesResponse:
+async def create_planner_issues(req: CreateIssuesRequest, project_dir: ActiveProject) -> CreatePlannerIssuesResponse:
     """Create GitHub issues from planner-proposed tasks.
 
     A 502 here may carry side effects: ``detail.results`` lists every task in request order, the created ones with
-    their ``number`` and ``url``, so a caller reconciles instead of re-submitting the whole batch.
+    their ``number`` and ``url``, so a caller reconciles instead of re-submitting the whole batch. ``recorded`` false,
+    in either answer, means the stored plan does not name the created issues and would offer them again.
     """
-    results = await planner_issue_service.create_planner_issues(req.tasks)
-    if any(not r["ok"] for r in results):
+    try:
+        outcome = await planner_issue_service.create_planner_issues(req.tasks, project_dir, plan_run_id=req.plan_run_id)
+    except planner_issue_service.AlreadyCreatedError as exc:
+        raise HTTPException(status_code=409, detail="A selected proposal already became an issue") from exc
+    except planner_issue_service.PlanReplacedError as exc:
+        raise HTTPException(
+            status_code=409, detail="This plan is no longer the stored one. Reload it and select again."
+        ) from exc
+    except planner_issue_service.UnknownProposalError as exc:
+        raise HTTPException(status_code=400, detail="A selected proposal is not in the stored plan") from exc
+    except UnreadableHandoffError as exc:
+        log.warning("agents.plan_unreadable", project_dir=str(project_dir), exc_info=True)
+        raise HTTPException(status_code=500, detail=_PLAN_UNREADABLE) from exc
+    if any(not r["ok"] for r in outcome.results):
         raise HTTPException(
             status_code=502,
-            detail={"message": "Some issues could not be created on the tracker", "results": results},
+            detail={
+                "message": "Some issues could not be created on the tracker",
+                "results": outcome.results,
+                "recorded": outcome.recorded,
+            },
         )
     return {
         "created": [
             {"number": r["number"], "url": r["url"], "title": r["title"], "dropped_labels": r["dropped_labels"]}
-            for r in results
+            for r in outcome.results
         ],
+        "recorded": outcome.recorded,
     }
 
 
@@ -837,8 +905,8 @@ async def _check_run_terminal(run_id: int) -> bool:
     responses={
         400: {
             "description": (
-                "Invalid request, an unknown role (the detail lists the valid ones), or a model or internal LLM "
-                "model override the run cannot honor"
+                "Invalid request, an unknown role (the detail lists the valid ones), a goal for a role other than the "
+                "planner, or a model or internal LLM model override the run cannot honor"
             )
         },
         409: {"description": "Agent already running for this issue, budget exceeded, or issue not meant for an agent"},
@@ -872,13 +940,15 @@ async def start_agent(req: StartAgentRequest, project_dir: ActiveProject) -> Sta
             pr_number=req.pr_number,
             model=req.model,
             llm_model_override=req.llm_model_override,
+            planner_goal=req.goal,
             autonomous=False,
         )
         if isinstance(result, dict) and ("error" in result or result.get("status") == "error"):
             # The board queues the issue on a full pool and says so; a failure on its card would contradict that.
             action.forget = result.get("code") == NO_FREE_SLOT
-            # An unknown role is a bad request; any other refusal is a conflict with the current state.
-            status_code = 400 if result.get("code") == UNKNOWN_ROLE else 409
+            # An unknown role or a misplaced goal is a bad request; any other refusal is a conflict with the current
+            # state.
+            status_code = 400 if result.get("code") in (UNKNOWN_ROLE, GOAL_NEEDS_PLANNER) else 409
             raise HTTPException(status_code=status_code, detail=_start_error_detail(result))
         action.message = f"Started the {result.get('role', role)} agent"
         if result.get("notice"):

@@ -44,7 +44,7 @@ _AREA_LABEL_DIRS: dict[str, list[str]] = {
     "personas": ["sova/supervisor/persona.py", "sova/oversight/persona.py", "sova/knowledge/personas.py"],
 }
 
-_CROSS_CUTTING_FILES = [
+CROSS_CUTTING_FILES = [
     "sova/config/models.py",
     "sova/config/loader.py",
     "sova/config/settings_meta.py",
@@ -179,7 +179,7 @@ def predict_candidate_files(
     """
     body_files = _extract_files_from_body(body)
     if body_files:
-        body_files.update(_CROSS_CUTTING_FILES)
+        body_files.update(CROSS_CUTTING_FILES)
         return body_files
 
     files: set[str] = set()

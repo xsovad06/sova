@@ -11,7 +11,7 @@ _ROLE_DESCRIPTIONS: dict[str, str] = {
     "researcher": "Investigate issues, analyze codebase context, and produce structured specifications",
     "developer": "Implement features and fixes using TDD, self-review, and automated CI validation",
     "reviewer": "Review pull requests for correctness, security, design, and test coverage",
-    "planner": "Scan the project and generate structured task breakdowns for epics",
+    "planner": "Order the open issues for agents and the operator, and propose new ones for a stated goal",
 }
 
 

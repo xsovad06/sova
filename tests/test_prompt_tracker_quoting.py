@@ -5,7 +5,7 @@ with marker text as the title, body and open-issue list, and the marker must app
 nonce-delimited block. ``TestEveryBuilderIsCovered`` then scans ``sova/`` for a module that both calls a
 model and reads a ``.title`` or ``.body``: each must name the builder cases that cover it here, or the
 reason it needs none, so a new prompt builder cannot skip the check by never being listed. The scan
-cannot follow text that one module gathers and another sends (the planner scan summary): ``INDIRECT``
+cannot follow text that one module gathers and another sends: ``INDIRECT``
 lists those by hand.
 """
 
@@ -23,7 +23,7 @@ import pytest
 from sova.adapters.base import Task
 from sova.cli.commands.harden import _build_harden_prompt, _format_issues_summary
 from sova.config.models import ProjectConfig
-from sova.core.planning import ProjectScanResult
+from sova.core.planning import IssueFacts, PlannerFacts, PullRequestFacts
 from sova.core.review.comments import _build_review_prompt
 from sova.core.review.panel import _context_block
 from sova.core.steps._affected_files import fit_files_block, unmentioned_entries
@@ -31,7 +31,6 @@ from sova.core.steps._pr_body import build_prompt
 from sova.core.steps.confidence_score import build_confidence_prompt
 from sova.core.steps.monitor_ci import MonitorCIStep
 from sova.core.steps.research import build_runtime_research_prompt
-from sova.core.steps.scan_project import _build_raw_summary
 from sova.core.steps.spec import _build_spec_prompt
 from sova.roles.planner import build_planning_prompt
 from sova.roles.triage import build_assess_and_enrich_prompt, build_assessment_prompt
@@ -80,7 +79,12 @@ def _spec() -> str:
 
 
 def _planner() -> str:
-    return build_planning_prompt(ProjectConfig(), "repo", [Task(id="9", title=OTHER_TITLE)], "")
+    facts = PlannerFacts(
+        started_at="2026-12-30T10:00:00+00:00",
+        issues=(IssueFacts(number=9, title=OTHER_TITLE),),
+        pull_requests=(PullRequestFacts(number=7, title=TITLE),),
+    )
+    return build_planning_prompt(ProjectConfig(), "repo", facts, goal=BODY)[0]
 
 
 def _pr_body_github() -> str:
@@ -108,10 +112,6 @@ def _panel_review() -> str:
     return _context_block(_task(), "diff", ["a.py"], None, None)
 
 
-def _planner_scan() -> str:
-    return _build_raw_summary(ProjectScanResult(open_issues=[{"number": 9, "title": OTHER_TITLE}]))
-
-
 def _research() -> str:
     return build_runtime_research_prompt("42", TITLE, BODY)
 
@@ -126,7 +126,6 @@ BUILDERS: dict[str, Callable[[], str]] = {
     "harden": _harden,
     "spec": _spec,
     "planner": _planner,
-    "planner_scan": _planner_scan,
     "pr_body_github": _pr_body_github,
     "pr_body_without_issue": _pr_body_without_issue,
     "confidence": _confidence,
@@ -173,7 +172,6 @@ COVERAGE: dict[str, tuple[str, ...] | str] = {
 
 # Tracker text gathered in one module and sent to a model from another, which the module scan cannot see.
 INDIRECT: dict[str, tuple[str, ...]] = {
-    "sova/core/steps/scan_project.py": ("planner_scan",),  # its summary is generate_tasks.py's prompt input
     "sova/core/steps/_affected_files.py": ("develop_affected_files",),  # part of develop.py's spec context
 }
 

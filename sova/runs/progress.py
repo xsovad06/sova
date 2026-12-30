@@ -14,7 +14,6 @@ from sova.config.loader import load_config
 from sova.core.steps import (
     get_address_review_step_names,
     get_developer_step_names,
-    get_planner_step_names,
     get_researcher_step_names,
     without_retired_steps,
 )
@@ -25,13 +24,11 @@ log = get_logger(component="dashboard.agent_progress")
 DEVELOPER_PIPELINE = get_developer_step_names()
 ADDRESS_REVIEW_PIPELINE = get_address_review_step_names()
 RESEARCHER_PIPELINE = get_researcher_step_names()
-PLANNER_PIPELINE = get_planner_step_names()
 
 _BUILTIN_PIPELINES: dict[str, list[str]] = {
     "developer": DEVELOPER_PIPELINE,
     "address_review": ADDRESS_REVIEW_PIPELINE,
     "researcher": RESEARCHER_PIPELINE,
-    "planner": PLANNER_PIPELINE,
 }
 
 # Projects may override step pipelines via [pipelines] in sova.toml, so the
@@ -108,9 +105,8 @@ def on_address_review(current_step: str | None, pr_number: int | None) -> bool:
     return current_step in _ADDRESS_REVIEW_ONLY or (current_step == "address_review" and pr_number is not None)
 
 
-_STANDALONE_ROLES = frozenset({"reviewer"})
+_STANDALONE_ROLES = frozenset({"reviewer", "planner"})
 _RESEARCHER_ONLY = frozenset({"fetch_task", "research"})
-_PLANNER_ONLY = frozenset({"scan_project", "generate_tasks", "validate_tasks"})
 
 
 def _detect_pipeline(
@@ -126,8 +122,6 @@ def _detect_pipeline(
     history) settles a step the developer and address-review pipelines share.
     """
     pipelines = pipelines or _BUILTIN_PIPELINES
-    if role == "planner" or (current_step is not None and current_step in _PLANNER_ONLY):
-        return pipelines["planner"], "planner"
     if role == "researcher" or (current_step is not None and current_step in _RESEARCHER_ONLY):
         return pipelines["researcher"], "researcher"
 
