@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from sova.adapters.base import TaskFilters, TaskState
 from sova.dashboard.services import queue_service
 
 
@@ -21,8 +22,6 @@ def _clear_cache():
 
 
 def _make_task(id_: str, state_val: str = "backlog") -> MagicMock:
-    from sova.adapters.base import TaskState
-
     t = MagicMock()
     t.id = id_
     t.title = f"Task {id_}"
@@ -68,8 +67,6 @@ async def test_multi_project_cache_isolation():
 
 @pytest.mark.asyncio
 async def test_queue_passes_paginate_true():
-    from sova.adapters.base import TaskFilters
-
     task = _make_task("1")
     mock_adapter = AsyncMock()
     mock_adapter.list_tasks = AsyncMock(return_value=[task])

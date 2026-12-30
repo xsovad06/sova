@@ -2,17 +2,31 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import HTTPException
+from pydantic import ValidationError
 from structlog.testing import capture_logs
 
 from sova.adapters.base import Task, TaskState
+from sova.config.loader import _NESTED_SECTIONS
 from sova.config.models import ProjectConfig, RolesConfig, SpecConfig
+from sova.config.settings_meta import GROUP_ORDER, GROUPS
+from sova.core import spec_utils
 from sova.core.context import ExecutionContext
-from sova.core.spec_utils import compute_issue_revision_hash, find_spec_file
+from sova.core.spec_utils import (
+    _extract_section,
+    compute_issue_revision_hash,
+    extract_open_questions,
+    find_spec_file,
+    read_spec,
+)
+from sova.core.steps import spec as spec_module
+from sova.core.steps.fetch_task import FetchTaskStep
 from sova.core.steps.spec import (
     _SPEC_PROMPT_TEMPLATE,
     SpecStep,
@@ -27,6 +41,17 @@ from sova.core.steps.spec import (
     _stamp_issue_revision,
     _text_has_open_questions,
 )
+from sova.dashboard.routers.spec import ApproveRequest, get_spec, list_pending, revise_spec, skip_spec
+from sova.dashboard.services import spec_service
+from sova.dashboard.services.spec_service import list_all_specs, list_pending_specs, write_answers
+from sova.db.models import TaskRun
+from sova.db.session import get_session
+from sova.llm.models import LLMResult
+from sova.roles.researcher import ResearcherRole
+from sova.runs import approval as agent_approval
+from sova.runs import handoff_store
+from sova.runs import lifecycle as agent_lifecycle
+from sova.runs.approval import complete_awaiting_approval_by_issue
 
 # Every test in this module runs against the shared per-worker in-memory DB
 # (see ``tests/conftest.py:reset_db_rows``).
@@ -36,10 +61,6 @@ pytestmark = pytest.mark.usefixtures("reset_db_rows")
 @pytest.fixture(autouse=True)
 def _no_active_agent_on_the_issue():
     """/revise peeks at the process-wide agent registry, which an earlier test's agent can still occupy."""
-    from unittest.mock import AsyncMock, patch
-
-    from sova.runs import lifecycle as agent_lifecycle
-
     with patch.object(agent_lifecycle, "issue_conflict", new=AsyncMock(return_value=None)):
         yield
 
@@ -244,8 +265,6 @@ class TestSpecStep:
 
     async def test_execute_stamps_issue_revision_hash(self, tmp_path: Path) -> None:
         """Written spec carries an **Issue revision** line matching the issue's title/body."""
-        from sova.llm.models import LLMResult
-
         (tmp_path / ".claude" / "agent-control").mkdir(parents=True, exist_ok=True)
 
         adapter = _mock_adapter()
@@ -276,8 +295,6 @@ class TestSpecStep:
 
     async def test_execute_honors_researcher_model(self, tmp_path: Path) -> None:
         """roles.researcher_model drives this step, matching ResearchStep (#1129)."""
-        from sova.llm.models import LLMResult
-
         (tmp_path / ".claude" / "agent-control").mkdir(parents=True, exist_ok=True)
 
         adapter = _mock_adapter()
@@ -307,8 +324,6 @@ class TestSpecStep:
         assert mock_invoke.call_args.kwargs["model"] == "custom-researcher-model"
 
     async def test_execute_success_auto_approve(self, tmp_path: Path) -> None:
-        from sova.llm.models import LLMResult
-
         (tmp_path / ".claude" / "agent-control").mkdir(parents=True, exist_ok=True)
 
         adapter = _mock_adapter()
@@ -348,8 +363,6 @@ class TestSpecStep:
 
     async def test_execute_auto_approve_no_status_line(self, tmp_path: Path) -> None:
         """Auto-approve fails when spec has no Status line at all."""
-        from sova.llm.models import LLMResult
-
         adapter = _mock_adapter()
         adapter.get_task.return_value = Task(
             id="42", title="Test", body="body\n\n**Complexity**: simple", state=TaskState.TRIAGED
@@ -373,9 +386,6 @@ class TestSpecStep:
 
     async def test_execute_auto_approve_status_write_fails(self, tmp_path: Path) -> None:
         """Auto-approve reports failure when rewriting the Status line raises OSError."""
-        from sova.core.steps import spec as spec_module
-        from sova.llm.models import LLMResult
-
         adapter = _mock_adapter()
         adapter.get_task.return_value = Task(
             id="42", title="Test", body="body\n\n**Complexity**: simple", state=TaskState.TRIAGED
@@ -436,8 +446,6 @@ class TestSpecStep:
 
     async def test_execute_includes_task_body_in_prompt(self, tmp_path: Path) -> None:
         """Step passes the issue body to the LLM prompt."""
-        from sova.llm.models import LLMResult
-
         (tmp_path / ".claude" / "agent-control").mkdir(parents=True, exist_ok=True)
 
         adapter = _mock_adapter()
@@ -467,8 +475,6 @@ class TestSpecStep:
 
     async def test_execute_empty_llm_response(self, tmp_path: Path) -> None:
         """Step fails gracefully when LLM returns empty text."""
-        from sova.llm.models import LLMResult
-
         adapter = _mock_adapter()
         adapter.get_task.return_value = Task(id="42", title="Test", body="body", state=TaskState.TRIAGED)
         ctx = _make_ctx(tmp_path, adapter=adapter)
@@ -483,8 +489,6 @@ class TestSpecStep:
 
     async def test_execute_write_spec_ioerror(self, tmp_path: Path) -> None:
         """IOError during spec file write returns graceful failure with cost."""
-        from sova.llm.models import LLMResult
-
         adapter = _mock_adapter()
         adapter.get_task.return_value = Task(
             id="42", title="Test", body="body\n\n**Complexity**: simple", state=TaskState.TRIAGED
@@ -529,8 +533,6 @@ class TestSpecStep:
 
 class TestSpecService:
     def test_read_spec(self, tmp_path: Path) -> None:
-        from sova.core.spec_utils import read_spec
-
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
         (specs_dir / "42-test-feature.md").write_text(
@@ -571,8 +573,6 @@ class TestSpecService:
         assert "**Status**: rejected" in spec.read_text()
 
     def test_list_all_specs_sort_within_status(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.spec_service import list_all_specs
-
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
         (specs_dir / "10-old.md").write_text("# Spec\n\n**Status**: draft\n**Created**: 2026-06-10\n")
@@ -603,8 +603,6 @@ class TestSpecService:
         assert "cannot reject" in result["error"]
 
     def test_iter_all_specs_skips_non_md_files(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.spec_service import list_all_specs
-
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
         (specs_dir / "42-draft.md").write_text("# Spec\n\n**Status**: draft\n")
@@ -614,8 +612,6 @@ class TestSpecService:
         assert len(results) == 1
 
     def test_iter_all_specs_skips_no_issue_prefix(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.spec_service import list_all_specs
-
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
         (specs_dir / "no-issue-number.md").write_text("# Spec\n\n**Status**: draft\n")
@@ -624,8 +620,6 @@ class TestSpecService:
         assert results == []
 
     def test_iter_all_specs_handles_parse_error(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.spec_service import list_all_specs
-
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
         (specs_dir / "42-good.md").write_text("# Spec\n\n**Status**: draft\n")
@@ -635,8 +629,6 @@ class TestSpecService:
         assert results == []
 
     def test_write_answers_no_spec_file(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.spec_service import write_answers
-
         with capture_logs() as logs:
             result = write_answers("99", {"0": "answer"}, project_dir=tmp_path)
 
@@ -654,8 +646,6 @@ class TestSpecService:
         ids=["no-section", "empty-section", "none"],
     )
     def test_write_answers_no_questions(self, tmp_path: Path, original: str) -> None:
-        from sova.dashboard.services.spec_service import write_answers
-
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
         spec = specs_dir / "42-test.md"
@@ -680,8 +670,6 @@ class TestSpecService:
     def test_write_answers_refuses_answers_that_no_longer_fit(
         self, tmp_path: Path, answers: dict[str, str], question_count: int | None
     ) -> None:
-        from sova.dashboard.services.spec_service import write_answers
-
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
         spec = specs_dir / "42-test.md"
@@ -719,9 +707,6 @@ class TestSpecService:
         ],
     )
     def test_multi_line_answer_round_trips(self, tmp_path: Path, submitted: str, stored: str) -> None:
-        from sova.core.spec_utils import extract_open_questions
-        from sova.dashboard.services.spec_service import write_answers
-
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
         spec = specs_dir / "42-test.md"
@@ -737,9 +722,6 @@ class TestSpecService:
         assert text.endswith("\n## Design Decisions\n\nD\n")
 
     def test_an_unclosed_fence_in_an_answer_does_not_swallow_later_sections(self, tmp_path: Path) -> None:
-        from sova.core.spec_utils import _extract_section, extract_open_questions
-        from sova.dashboard.services.spec_service import write_answers
-
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
         spec = specs_dir / "42-test.md"
@@ -759,9 +741,6 @@ class TestSpecService:
     def test_an_answer_starting_with_a_fence_round_trips_and_keeps_later_sections(
         self, tmp_path: Path, answer: str
     ) -> None:
-        from sova.core.spec_utils import _extract_section, extract_open_questions
-        from sova.dashboard.services.spec_service import write_answers
-
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
         spec = specs_dir / "42-test.md"
@@ -779,9 +758,6 @@ class TestSpecService:
         assert spec.read_text() == text
 
     def test_a_question_with_sub_points_keeps_them_when_answered(self, tmp_path: Path) -> None:
-        from sova.core.spec_utils import extract_open_questions
-        from sova.dashboard.services.spec_service import write_answers
-
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
         spec = specs_dir / "42-test.md"
@@ -803,9 +779,6 @@ class TestSpecService:
         assert [q["answer"] for q in questions] == ["SQLite\n- simpler", ""]
 
     def test_answering_a_question_with_lettered_options_keeps_them_in_the_question(self, tmp_path: Path) -> None:
-        from sova.core.spec_utils import extract_open_questions
-        from sova.dashboard.services.spec_service import write_answers
-
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
         spec = specs_dir / "42-test.md"
@@ -829,9 +802,6 @@ class TestSpecService:
         ]
 
     def test_notes_in_the_section_survive_a_rewrite(self, tmp_path: Path) -> None:
-        from sova.core.spec_utils import extract_open_questions
-        from sova.dashboard.services.spec_service import write_answers
-
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
         spec = specs_dir / "42-test.md"
@@ -863,9 +833,6 @@ class TestSpecService:
         ]
 
     def test_a_crlf_spec_keeps_its_line_endings(self, tmp_path: Path) -> None:
-        from sova.core.spec_utils import extract_open_questions
-        from sova.dashboard.services.spec_service import write_answers
-
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
         spec = specs_dir / "42-test.md"
@@ -880,8 +847,6 @@ class TestSpecService:
         assert [q["answer"] for q in extract_open_questions(spec.read_text())] == ["Yes\nbecause", ""]
 
     def test_extract_open_questions_skips_paren_lines(self) -> None:
-        from sova.core.spec_utils import extract_open_questions
-
         text = "## Open Questions\n\n(this is a note)\n- Real question?\n"
         questions = extract_open_questions(text)
         assert len(questions) == 1
@@ -890,8 +855,6 @@ class TestSpecService:
 
     def test_extract_open_questions_qa_format_with_complex_answer(self) -> None:
         """Non-greedy split on first ' A: ' preserves complex answers with parentheses."""
-        from sova.core.spec_utils import extract_open_questions
-
         text = "## Open Questions\n\n- Q: Which approach? A: Option 1 (sounddevice + POST to /transcribe)\n"
         questions = extract_open_questions(text)
         assert len(questions) == 1
@@ -907,8 +870,6 @@ class TestSpecService:
         both, so the regex never matched and the whole line was kept as
         the question text with no answer extracted.
         """
-        from sova.core.spec_utils import extract_open_questions
-
         text = "## Open Questions\n\n- Q: A: some answer\n"
         questions = extract_open_questions(text)
         assert len(questions) == 1
@@ -969,8 +930,6 @@ class TestSpecService:
         assert "Failed to write" in result["error"]
 
     def test_write_answers_read_failure(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.spec_service import write_answers
-
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
         spec = specs_dir / "42-test.md"
@@ -986,8 +945,6 @@ class TestSpecService:
 
     def test_write_answers_keeps_unanswered_items_and_structure_byte_identical(self, tmp_path: Path) -> None:
         """Answering one question never renumbers, strips or rewraps the other lines of the section."""
-        from sova.dashboard.services.spec_service import write_answers
-
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
         spec = specs_dir / "42-test.md"
@@ -1032,20 +989,14 @@ class TestSpecConfig:
             assert config.threshold == value
 
     def test_invalid_threshold_raises(self) -> None:
-        from pydantic import ValidationError
-
         with pytest.raises(ValidationError):
             SpecConfig(threshold="invalid")
 
     def test_settings_group_exists(self) -> None:
-        from sova.config.settings_meta import GROUP_ORDER, GROUPS
-
         assert "spec" in GROUPS
         assert "spec" in GROUP_ORDER
 
     def test_loader_includes_spec(self) -> None:
-        from sova.config.loader import _NESTED_SECTIONS
-
         assert "spec" in _NESTED_SECTIONS
 
 
@@ -1118,20 +1069,14 @@ class TestSpecRouter:
         mock_write.assert_called_once_with("42", {"0": "Use X"}, _spec_dir.parent.parent, question_count=2)
 
     def test_answers_without_a_question_count_are_refused(self) -> None:
-        from pydantic import ValidationError
-
-        from sova.dashboard.routers.spec import ApproveRequest
-
         with pytest.raises(ValidationError, match="question_count is required"):
             ApproveRequest(answers={"0": "Use X"})
         assert ApproveRequest().question_count is None
         assert ApproveRequest(answers={"0": "Use X"}, question_count=1).question_count == 1
 
     async def test_approve_refuses_when_the_spec_write_fails(self, _spec_dir: Path) -> None:
-        from fastapi import HTTPException
 
         from sova.dashboard.routers.spec import ApproveRequest, approve_spec
-        from sova.runs import lifecycle as agent_lifecycle
 
         spec = _spec_dir / "42-test.md"
         original = "# Spec\n\n**Status**: draft\n\n## Open Questions\n\n- Q1?\n"
@@ -1154,11 +1099,8 @@ class TestSpecRouter:
         start.assert_not_called()
 
     async def test_reject_spec_not_found(self, tmp_path: Path) -> None:
-        from fastapi import HTTPException
 
         from sova.dashboard.routers.spec import reject_spec
-        from sova.dashboard.services import spec_service
-        from sova.runs import handoff_store
 
         with (
             patch.object(spec_service, "reject_spec", return_value={"error": "Not found"}),
@@ -1170,9 +1112,6 @@ class TestSpecRouter:
         mock_clear.assert_not_called()
 
     async def test_list_pending_endpoint(self, tmp_path: Path) -> None:
-        from sova.dashboard.routers.spec import list_pending
-        from sova.dashboard.services import spec_service
-
         with patch.object(
             spec_service,
             "list_pending_specs",
@@ -1184,10 +1123,6 @@ class TestSpecRouter:
         assert result["specs"][0]["status"] == "draft"
 
     async def test_get_spec_endpoint(self, tmp_path: Path) -> None:
-        from sova.core import spec_utils
-        from sova.dashboard.routers.spec import get_spec
-        from sova.dashboard.services import spec_service
-
         project = tmp_path / "project"
         drift = {"status": "drifted", "files": ["src/app/models.py"]}
         with (
@@ -1207,21 +1142,14 @@ class TestSpecRouter:
         mock_drift.assert_awaited_once_with("SPEC", "draft", project_dir=project, issue_number="42")
 
     async def test_get_spec_not_found(self, tmp_path: Path) -> None:
-        from fastapi import HTTPException
-
-        from sova.core import spec_utils
-        from sova.dashboard.routers.spec import get_spec
-
         with patch.object(spec_utils, "read_spec", return_value=None):
             with pytest.raises(HTTPException) as exc_info:
                 await get_spec("99", tmp_path)
         assert exc_info.value.status_code == 404
 
     async def test_approve_spec_not_found(self, tmp_path: Path) -> None:
-        from fastapi import HTTPException
 
         from sova.dashboard.routers.spec import approve_spec
-        from sova.dashboard.services import spec_service
 
         with patch.object(spec_service, "approve_spec", return_value={"error": "Not found"}):
             with pytest.raises(HTTPException) as exc_info:
@@ -1230,12 +1158,6 @@ class TestSpecRouter:
 
     async def test_skip_blocks_agent_on_transition_failure(self, tmp_path: Path) -> None:
         """skip_spec answers 502 and does not spawn developer when transition fails."""
-        from fastapi import HTTPException
-
-        from sova.dashboard.routers.spec import skip_spec
-        from sova.runs import handoff_store
-        from sova.runs import lifecycle as agent_lifecycle
-
         mock_adapter = AsyncMock()
         mock_adapter.transition_state.side_effect = RuntimeError("API error")
 
@@ -1254,10 +1176,6 @@ class TestSpecRouter:
         mock_start.assert_not_called()
 
     async def test_skip_spec_success(self, tmp_path: Path) -> None:
-        from sova.dashboard.routers.spec import skip_spec
-        from sova.runs import handoff_store
-        from sova.runs import lifecycle as agent_lifecycle
-
         with (
             patch("sova.dashboard.routers.spec._transition_issue", new_callable=AsyncMock, return_value=True),
             patch.object(
@@ -1276,8 +1194,6 @@ class TestSpecRouter:
 
     async def test_reject_spec_success_clears_handoff(self, tmp_path: Path) -> None:
         from sova.dashboard.routers.spec import reject_spec
-        from sova.dashboard.services import spec_service
-        from sova.runs import handoff_store
 
         with (
             patch.object(
@@ -1297,8 +1213,6 @@ class TestSpecsDirNoneGuard:
     """specs_dir returns None when no project dir is available."""
 
     def test_list_pending_specs_none_project_dir(self) -> None:
-        from sova.dashboard.services.spec_service import list_pending_specs
-
         with patch("sova.core.spec_utils.get_project_dir", return_value=None):
             assert list_pending_specs(project_dir=None) == []
 
@@ -1312,9 +1226,6 @@ class TestCompleteAwaitingApprovalByIssue:
     """Tests for the function that transitions awaiting_approval TaskRuns."""
 
     async def _create_awaiting_run(self, issue: str, role: str = "researcher") -> int:
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session
-
         async with await get_session() as session, session.begin():
             run = TaskRun(issue_number=issue, role=role, status="awaiting_approval", current_step="spec")
             session.add(run)
@@ -1322,10 +1233,6 @@ class TestCompleteAwaitingApprovalByIssue:
             return run.id
 
     async def test_strips_hash_prefix(self) -> None:
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session
-        from sova.runs.approval import complete_awaiting_approval_by_issue
-
         run_id = await self._create_awaiting_run("42")
 
         result = await complete_awaiting_approval_by_issue("#42", "done")
@@ -1336,8 +1243,6 @@ class TestCompleteAwaitingApprovalByIssue:
             assert run.status == "done"
 
     async def test_nonfatal_on_db_error(self) -> None:
-        from sova.runs.approval import complete_awaiting_approval_by_issue
-
         with patch("sova.runs.approval.get_session", side_effect=RuntimeError("DB down")):
             result = await complete_awaiting_approval_by_issue("42", "done")
 
@@ -1353,9 +1258,6 @@ class TestSpecRouterTaskRunTransition:
     """Tests that spec router endpoints transition the awaiting_approval TaskRun."""
 
     async def _create_awaiting_run(self, issue: str) -> int:
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session
-
         async with await get_session() as session, session.begin():
             run = TaskRun(issue_number=issue, role="researcher", status="awaiting_approval", current_step="spec")
             session.add(run)
@@ -1364,11 +1266,6 @@ class TestSpecRouterTaskRunTransition:
 
     async def test_approve_transitions_taskrun_to_done(self, tmp_path: Path) -> None:
         from sova.dashboard.routers.spec import approve_spec
-        from sova.dashboard.services import spec_service
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session
-        from sova.runs import handoff_store
-        from sova.runs import lifecycle as agent_lifecycle
 
         run_id = await self._create_awaiting_run("42")
 
@@ -1387,10 +1284,6 @@ class TestSpecRouterTaskRunTransition:
 
     async def test_reject_transitions_taskrun_to_rejected(self, tmp_path: Path) -> None:
         from sova.dashboard.routers.spec import reject_spec
-        from sova.dashboard.services import spec_service
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session
-        from sova.runs import handoff_store
 
         run_id = await self._create_awaiting_run("42")
 
@@ -1405,12 +1298,6 @@ class TestSpecRouterTaskRunTransition:
             assert run.status == "rejected"
 
     async def test_skip_transitions_taskrun_to_done(self, tmp_path: Path) -> None:
-        from sova.dashboard.routers.spec import skip_spec
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session
-        from sova.runs import handoff_store
-        from sova.runs import lifecycle as agent_lifecycle
-
         run_id = await self._create_awaiting_run("42")
 
         with (
@@ -1425,12 +1312,6 @@ class TestSpecRouterTaskRunTransition:
             assert run.status == "done"
 
     async def test_revise_transitions_taskrun_to_rejected(self, tmp_path: Path) -> None:
-        from sova.dashboard.routers.spec import revise_spec
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session
-        from sova.runs import handoff_store
-        from sova.runs import lifecycle as agent_lifecycle
-
         run_id = await self._create_awaiting_run("42")
 
         with (
@@ -1448,9 +1329,6 @@ class TestSpecRouterTaskRunTransition:
     async def test_approve_succeeds_without_awaiting_run(self, tmp_path: Path) -> None:
         """Approve works even if no awaiting_approval TaskRun exists (non-fatal)."""
         from sova.dashboard.routers.spec import approve_spec
-        from sova.dashboard.services import spec_service
-        from sova.runs import handoff_store
-        from sova.runs import lifecycle as agent_lifecycle
 
         with (
             patch.object(spec_service, "approve_spec", return_value={"status": "approved"}),
@@ -1494,13 +1372,6 @@ class TestReviseReturnsIssueToTriaged:
     """
 
     def _patches(self, tracker: _Tracker, start: AsyncMock, *, conflict: dict | None = None):
-        from contextlib import ExitStack
-        from unittest.mock import MagicMock
-
-        from sova.runs import approval as agent_approval
-        from sova.runs import handoff_store
-        from sova.runs import lifecycle as agent_lifecycle
-
         stack = ExitStack()
         stack.enter_context(patch("sova.dashboard.routers.spec.load_config", return_value=MagicMock()))
         stack.enter_context(patch("sova.adapters.create_adapter", return_value=tracker))
@@ -1512,8 +1383,6 @@ class TestReviseReturnsIssueToTriaged:
         return stack, clear
 
     async def test_moves_a_researched_issue_to_triaged_before_starting_the_researcher(self, tmp_path: Path) -> None:
-        from sova.dashboard.routers.spec import revise_spec
-
         calls: list[str] = []
         tracker = _Tracker(TaskState.RESEARCHED, calls)
         start = AsyncMock(side_effect=lambda *a, **kw: calls.append("start_agent") or {"pid": 1})
@@ -1528,10 +1397,6 @@ class TestReviseReturnsIssueToTriaged:
         assert tracker.state == TaskState.TRIAGED
 
     async def test_a_failed_start_restores_the_prior_state_and_answers_409(self, tmp_path: Path) -> None:
-        from fastapi import HTTPException
-
-        from sova.dashboard.routers.spec import revise_spec
-
         calls: list[str] = []
         tracker = _Tracker(TaskState.RESEARCHED, calls)
         start = AsyncMock(return_value={"error": "Issue #42 already has an active agent (run 9)"})
@@ -1548,8 +1413,6 @@ class TestReviseReturnsIssueToTriaged:
         self.complete.assert_not_called()
 
     async def test_a_start_that_raises_restores_the_prior_state(self, tmp_path: Path) -> None:
-        from sova.dashboard.routers.spec import revise_spec
-
         tracker = _Tracker(TaskState.RESEARCHED, [])
         stack, clear = self._patches(tracker, AsyncMock(side_effect=RuntimeError("No slots")))
         with stack, pytest.raises(RuntimeError, match="No slots"):
@@ -1559,10 +1422,6 @@ class TestReviseReturnsIssueToTriaged:
         clear.assert_not_called()
 
     async def test_a_running_agent_is_refused_before_any_state_is_written(self, tmp_path: Path) -> None:
-        from fastapi import HTTPException
-
-        from sova.dashboard.routers.spec import revise_spec
-
         calls: list[str] = []
         tracker = _Tracker(TaskState.IN_PROGRESS, calls)
         start = AsyncMock()
@@ -1579,10 +1438,6 @@ class TestReviseReturnsIssueToTriaged:
         self.complete.assert_not_called()
 
     async def test_a_failed_restore_is_logged_and_the_original_409_still_raised(self, tmp_path: Path) -> None:
-        from fastapi import HTTPException
-
-        from sova.dashboard.routers.spec import revise_spec
-
         tracker = _Tracker(TaskState.RESEARCHED, [], fail_on=frozenset({TaskState.RESEARCHED}))
         start = AsyncMock(return_value={"error": "No slots"})
         stack, _ = self._patches(tracker, start)
@@ -1600,10 +1455,6 @@ class TestReviseReturnsIssueToTriaged:
         assert restore_logs[0].kwargs["exc_info"] is True
 
     async def test_an_unreadable_state_leaves_the_awaiting_approval_run_untouched(self, tmp_path: Path) -> None:
-        from fastapi import HTTPException
-
-        from sova.dashboard.routers.spec import revise_spec
-
         tracker = _Tracker(TaskState.RESEARCHED, [])
         tracker.get_state = AsyncMock(side_effect=RuntimeError("gh: rate limited"))  # type: ignore[method-assign]
         stack, _ = self._patches(tracker, AsyncMock())
@@ -1614,10 +1465,6 @@ class TestReviseReturnsIssueToTriaged:
 
     async def test_the_researcher_precondition_rejects_the_issue_until_revise_moves_it(self, tmp_path: Path) -> None:
         """The regression: run the researcher's real state check instead of a stubbed start_agent."""
-        from sova.core.steps.fetch_task import FetchTaskStep
-        from sova.dashboard.routers.spec import revise_spec
-        from sova.roles.researcher import ResearcherRole
-
         tracker = _Tracker(TaskState.RESEARCHED, [])
 
         async def _researcher_fetch() -> tuple[bool, str]:

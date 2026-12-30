@@ -24,8 +24,9 @@ from sova.adapters.external_reviews import (
     unresolve_review_thread,
 )
 from sova.adapters.review_threads import ReviewFinding, ReviewSnapshot, build_findings, claim_fingerprint
+from sova.cli.commands.run import _run_workflow
 from sova.config.models import ProjectConfig
-from sova.core.context import ExecutionContext
+from sova.core.context import ADDRESS_CYCLE_KEY, ExecutionContext
 from sova.core.steps import STEP_REGISTRY
 from sova.core.steps.address_review import (
     AddressReviewStep,
@@ -35,8 +36,10 @@ from sova.core.steps.address_review import (
     _load_inline_review_comments,
     _thread_ids_for_comments,
 )
+from sova.core.steps.resolve_review_threads import ResolveReviewThreadsStep
 from sova.git.head_ci import PENDING, HeadCiState
 from sova.llm.models import LLMResult
+from sova.roles.base import RoleResult
 from sova.utils.shell import ShellResult
 
 # The address-review step reads the PR head before it collects the findings.
@@ -478,11 +481,6 @@ class TestResumeRestoresTheCycle:
 
     @pytest.mark.asyncio
     async def test_restored_record_resolves_the_recorded_threads(self, tmp_path: Path) -> None:
-        from sova.cli.commands.run import _run_workflow
-        from sova.core.context import ADDRESS_CYCLE_KEY
-        from sova.core.steps.resolve_review_threads import ResolveReviewThreadsStep
-        from sova.roles.base import RoleResult
-
         head = "892372e3512475e42638ffe7cab9a14d0734a2b5"
         base = "1111111111111111111111111111111111111111"
         worktree = tmp_path / "wt"

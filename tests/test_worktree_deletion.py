@@ -8,10 +8,12 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from sova.config.loader import load_config
 from sova.config.models import ProjectConfig
 from sova.core.context import ExecutionContext
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
 from sova.core.workflow import WorkflowEngine
+from sova.utils.shell import run
 
 
 @pytest.fixture
@@ -24,9 +26,6 @@ def mock_adapter() -> MagicMock:
 
 async def _setup_git_repo(tmp_path: Path) -> ProjectConfig:
     """Initialize a git repo with minimal config and return loaded config."""
-    from sova.config.loader import load_config
-    from sova.utils.shell import run
-
     await run("git", "init", cwd=tmp_path)
     await run("git", "config", "user.email", "test@example.com", cwd=tmp_path)
     await run("git", "config", "user.name", "Test User", cwd=tmp_path)

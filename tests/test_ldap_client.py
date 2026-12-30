@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import subprocess
 import sys
@@ -12,7 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from sova.adapters import ldap_client as lc
-from sova.config.models import LdapConfig
+from sova.config.models import LDAP_PROFILE_FIELDS, LdapConfig
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -90,10 +91,6 @@ class TestLdapConfigDefaults:
 
     def test_profile_fields_are_all_person_fields(self) -> None:
         """The validator's field list and the Person dataclass must not drift apart."""
-        import dataclasses
-
-        from sova.config.models import LDAP_PROFILE_FIELDS
-
         person_fields = {f.name for f in dataclasses.fields(lc.Person)}
         assert set(LDAP_PROFILE_FIELDS) <= person_fields
 

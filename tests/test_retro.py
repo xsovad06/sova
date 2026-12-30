@@ -19,6 +19,7 @@ from typer.testing import CliRunner
 
 from sova.cli.commands.retro import _backfill, _report
 from sova.cli.commands.retro import app as retro_app
+from sova.db import session as db_session
 from sova.db.models import PrRetro, TaskRun
 from sova.db.session import get_session
 from sova.knowledge.retro import (
@@ -507,8 +508,6 @@ class TestRetroNoRuleInForceCli:
         quiet_logs: None,
         _dispose_project_engines: None,
     ):
-        from sova.db import session as db_session
-
         # The command's init_db() rebinds these module globals to this test's engine. Restore them afterwards, so a
         # later test is not handed a disposed engine whose next checkout opens a connection nothing ever closes.
         monkeypatch.setattr(db_session, "_engine", db_session._engine)
@@ -533,8 +532,6 @@ class TestRetroNoRuleInForceCli:
         A pooled aiosqlite connection left for a later loop is garbage collected unclosed, which surfaces as an
         unraisable warning in whichever test runs next.
         """
-        from sova.db import session as db_session
-
         for url in [u for u in db_session._engines if str(self.project.parent) in str(u)]:
             engine, _factory = db_session._engines.pop(url)
             await engine.dispose()

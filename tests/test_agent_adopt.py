@@ -2,18 +2,35 @@
 
 from __future__ import annotations
 
+import asyncio
 import errno
+import fcntl
 import os
-from datetime import datetime, timezone
+import subprocess
+import sys
+import time
+from contextlib import ExitStack
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import psutil
 import pytest
 
-from sova.ipc.control import EXIT_OUTCOME_UNKNOWN, FileAgentProcess
+from sova.config.context import clear_project_context, set_project_context
+from sova.ipc.codex import CodexStreamParser
+from sova.ipc.control import EXIT_OUTCOME_UNKNOWN, AdoptedProcess, FileAgentProcess
+from sova.ipc.handoff import DashboardHandoff, HandoffAction, write_handoff_file
+from sova.llm.models import CostSource
 from sova.runs import adopt as agent_adopt
+from sova.runs import db as agent_db
+from sova.runs import finalize as agent_finalize
+from sova.runs import lifecycle as agent_lifecycle
+from sova.runs import pool as agent_pool
+from sova.runs.db import _classify_exit_status
 from sova.runs.outcome import OutcomeValidation
-from sova.runs.pool import ProjectAgents
+from sova.runs.pool import AgentState, ProjectAgents, get_project_agents
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``).
@@ -72,9 +89,6 @@ class TestAdoptOrphanedRun:
         background["monitoring"].assert_called_once()
 
     async def test_elapsed_time_counts_from_the_run_start_not_the_adoption(self, tmp_path: Path, background) -> None:
-        import time
-        from datetime import timedelta
-
         pa = ProjectAgents(project_dir=tmp_path)
         run = _run()
         run.started_at = datetime.now(timezone.utc) - timedelta(hours=2)
@@ -106,8 +120,6 @@ class TestAdoptOrphanedRun:
 class TestDeriveExitCode:
     @staticmethod
     def _patched(status: str | None, handoff: dict | None = None):
-        from contextlib import ExitStack
-
         stack = ExitStack()
         stack.enter_context(patch("sova.runs.db._get_task_run_status", new=AsyncMock(return_value=status)))
         stack.enter_context(patch("sova.runs.recovery._find_completion_handoff", return_value=handoff))
@@ -154,8 +166,6 @@ class TestDeriveExitCodeFromRuntimeAndPr:
     """Adopted runs whose end is not a Claude `result` line or an issue handoff."""
 
     async def test_a_codex_turn_failed_tail_is_a_failure(self, tmp_path: Path) -> None:
-        from sova.ipc.codex import CodexStreamParser
-
         stdout = tmp_path / "1.stdout"
         stdout.write_text('{"type":"turn.failed","error":{"message":"boom"}}\n', encoding="utf-8")
         with (
@@ -165,8 +175,6 @@ class TestDeriveExitCodeFromRuntimeAndPr:
             assert await agent_adopt._derive_exit_code(1, None, None, tmp_path, stdout, role="command:/x") == 1
 
     async def test_an_issue_less_reviewer_run_is_finished_by_its_pr_handoff(self, tmp_path: Path) -> None:
-        from sova.ipc.handoff import DashboardHandoff, write_handoff_file
-
         started = datetime.now(timezone.utc).replace(microsecond=0)
         write_handoff_file(
             tmp_path, DashboardHandoff(source="reviewer", status="awaiting_action", pr_number=42, summary="reviewed")
@@ -187,15 +195,6 @@ class TestDeriveExitCodeFromRuntimeAndPr:
 
 class TestAdoptedLiveness:
     async def test_an_exited_unreaped_child_is_not_alive_and_wait_returns(self) -> None:
-        import asyncio
-        import subprocess
-        import sys
-        import time
-
-        import psutil
-
-        from sova.ipc.control import AdoptedProcess
-
         child = subprocess.Popen([sys.executable, "-c", "pass"])  # noqa: S603 (fixed argv)
         try:
             deadline = time.monotonic() + 10
@@ -215,17 +214,11 @@ class TestAdoptedLiveness:
             child.poll()
 
     def test_a_running_process_is_alive(self) -> None:
-        import os
-
-        import psutil
-
         started = datetime.fromtimestamp(psutil.Process().create_time(), tz=timezone.utc)
         assert agent_adopt._is_adopted_alive(os.getpid(), started) is True
 
     def test_a_process_with_no_recorded_start_time_is_never_alive(self) -> None:
         """Without a creation time a recycled PID cannot be told apart, so it must never be signalled."""
-        import os
-
         assert agent_adopt._is_adopted_alive(os.getpid(), None) is False
 
 
@@ -309,8 +302,6 @@ class TestStreamParserOnAdoption:
     @pytest.mark.parametrize(("cost_source", "warmed"), [("estimated", True), ("subscription", False), (None, False)])
     def test_a_metered_codex_parser_warms_pricing_off_the_loop(self, cost_source: str | None, warmed: bool) -> None:
         """An adopted run skips CodexRuntime.spawn(), so the setup (a worker thread) loads the price table."""
-        from sova.llm.models import CostSource
-
         parser = MagicMock()
         parser.cost_source = CostSource(cost_source) if cost_source else None
         runtime = MagicMock()
@@ -353,8 +344,6 @@ class TestAdoptionClaim:
         background["finalize"].assert_called_once()
 
     async def test_the_claim_is_released_when_the_wait_task_ends(self, tmp_path: Path, background) -> None:
-        import asyncio
-
         pa = ProjectAgents(project_dir=tmp_path)
         with patch.object(agent_adopt, "_pool_for", return_value=pa):
             await agent_adopt.adopt_orphaned_run(_run(), tmp_path)
@@ -377,8 +366,6 @@ class TestAdoptionClaim:
 
     async def test_a_claim_held_by_a_live_spawner_blocks_adoption(self, tmp_path: Path, background) -> None:
         """The lock is real: another open file description (a second process) holds it, so nobody adopts."""
-        import fcntl
-
         lock = tmp_path / ".claude" / "agent-output" / "11.adopt.lock"
         lock.parent.mkdir(parents=True)
         fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o644)
@@ -402,8 +389,6 @@ class TestAdoptionClaim:
         assert 11 in pa.agents
 
     async def test_a_spawner_holds_the_claim_until_its_run_ends(self, tmp_path: Path) -> None:
-        import asyncio
-
         done = asyncio.Event()
 
         async def _run_until_done() -> None:
@@ -428,20 +413,11 @@ class TestAdoptionClaim:
 
 class TestUnknownOutcomeFinalization:
     def test_classified_as_interrupted_not_failed(self) -> None:
-        from sova.ipc.control import EXIT_OUTCOME_UNKNOWN
-        from sova.runs.db import _classify_exit_status
-
         agent = MagicMock()
         agent.process.termination_record = None
         assert _classify_exit_status(EXIT_OUTCOME_UNKNOWN, agent) == ("interrupted", "outcome_unknown")
 
     async def test_finalize_neither_notifies_a_failure_nor_fails_the_lifecycle_phase(self, tmp_path: Path) -> None:
-        import asyncio
-
-        from sova.ipc.control import EXIT_OUTCOME_UNKNOWN
-        from sova.runs import finalize as agent_finalize
-        from sova.runs.pool import AgentState
-
         process = MagicMock()
         process.wait = AsyncMock(return_value=EXIT_OUTCOME_UNKNOWN)
         agent = AgentState(run_id=5, issue="77", role="developer", process=process, project_dir=tmp_path)
@@ -467,11 +443,6 @@ class TestUnknownOutcomeFinalization:
         handoff.assert_not_called()
 
     def test_the_feed_detail_hides_the_sentinel(self) -> None:
-        from decimal import Decimal
-
-        from sova.ipc.control import EXIT_OUTCOME_UNKNOWN
-        from sova.runs import db as agent_db
-
         agent = MagicMock()
         agent.issue = "77"
         agent.role = "developer"
@@ -482,12 +453,6 @@ class TestUnknownOutcomeFinalization:
         assert emit.call_args.kwargs["detail"] == "Outcome unknown (adopted run)"
 
     async def test_a_merge_role_with_unknown_outcome_but_a_merged_pr_notifies_success(self, tmp_path: Path) -> None:
-        import asyncio
-
-        from sova.ipc.control import EXIT_OUTCOME_UNKNOWN
-        from sova.runs import finalize as agent_finalize
-        from sova.runs.pool import AgentState
-
         process = MagicMock()
         agent = AgentState(
             run_id=5, issue="", role="command:/integrate-pr", process=process, project_dir=tmp_path, pr_number=9
@@ -545,8 +510,6 @@ class TestShutdownLeavesFileBackedAgentsRunning:
     async def test_cancel_does_not_signal_a_file_backed_agent_under_a_service_manager(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        import asyncio
-
         monkeypatch.setenv("NOTIFY_SOCKET", "/run/systemd/notify")
         from types import SimpleNamespace
 
@@ -574,15 +537,6 @@ class TestAdoptedRunFollowUpPool:
     async def test_the_follow_up_lands_in_the_finished_runs_project_pool(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        import asyncio
-
-        from sova.config.context import clear_project_context, set_project_context
-        from sova.ipc.handoff import DashboardHandoff, HandoffAction, write_handoff_file
-        from sova.runs import finalize as agent_finalize
-        from sova.runs import lifecycle as agent_lifecycle
-        from sova.runs import pool as agent_pool
-        from sova.runs.pool import AgentState, get_project_agents
-
         alpha, beta = tmp_path / "alpha", tmp_path / "beta"
         for d in (alpha, beta):
             d.mkdir()

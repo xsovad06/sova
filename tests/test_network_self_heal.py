@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from sova.config.models import NetworkGuardConfig
 from sova.db.models import StepExecution, TaskRun
 from sova.db.session import get_session
 from sova.runs import recovery as agent_recovery
@@ -43,8 +44,6 @@ def healthy_network():
 
 @pytest.fixture
 def guard_config():
-    from sova.config.models import NetworkGuardConfig
-
     cfg = type("Cfg", (), {"network_guard": NetworkGuardConfig()})()
     with patch("sova.runs.recovery.load_config", return_value=cfg):
         yield cfg
@@ -196,8 +195,6 @@ class TestGuards:
         assert await attempt_network_self_heal(tmp_path / "project") == []
 
     async def test_disabled_by_config(self, healthy_network, spawner, tmp_path: Path) -> None:
-        from sova.config.models import NetworkGuardConfig
-
         await _add(_run(issue="664", status="failed"))
         cfg = type("Cfg", (), {"network_guard": NetworkGuardConfig(auto_resume=False)})()
         with patch("sova.runs.recovery.load_config", return_value=cfg):

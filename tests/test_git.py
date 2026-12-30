@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from collections.abc import Iterator
 from decimal import Decimal
 from pathlib import Path
@@ -12,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from structlog.testing import capture_logs
 
+from sova.git import pr
 from sova.git.diff import parse_diff_lines
 from sova.git.operations import (
     CheckConclusion,
@@ -46,7 +48,7 @@ from sova.git.operations import (
     sha_has_workflow_runs,
     sync_branch,
 )
-from sova.git.pr import _parse_run_id
+from sova.git.pr import _parse_run_id, list_open_prs
 from sova.git.rebase import RebaseFailure
 from sova.git.worktree import (
     WorktreeInfo,
@@ -56,10 +58,14 @@ from sova.git.worktree import (
     create_worktree,
     get_primary_worktree_root,
     list_worktrees,
+    preserve_partial_work,
     resolve_worktree_conflict,
 )
+from sova.llm.models import LLMResult
+from sova.supervisor import github_quota
 from sova.utils.env import PYTEST_WORKERS_ENV_KEY, WORKER_CAP_SOURCE_ENV_KEY, scrub_check_env
-from sova.utils.shell import ShellResult
+from sova.utils.gh import CLOSES_RE, closing_pattern_for, resolve_linked_issue
+from sova.utils.shell import ShellResult, run, run_checked
 from tests.conftest import InvariantRepo
 
 # ---------------------------------------------------------------------------
@@ -244,8 +250,6 @@ class TestRebase:
 @pytest.mark.usefixtures("stub_collision_cleanup")
 class TestRebaseWithConflictResolution:
     async def test_max_commits_cap_aborts(self) -> None:
-        from sova.llm.models import LLMResult
-
         with (
             patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run,
             patch("sova.core.agent_dispatch.dispatch_runtime_prompt", new_callable=AsyncMock) as mock_llm,
@@ -278,8 +282,6 @@ class TestRebaseWithConflictResolution:
 
     async def test_continue_fails_when_no_conflicts_breaks(self) -> None:
         """When no conflicted files remain but rebase --continue fails, loop breaks and aborts."""
-        from sova.llm.models import LLMResult
-
         with (
             patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run,
             patch("sova.core.agent_dispatch.dispatch_runtime_prompt", new_callable=AsyncMock) as mock_llm,
@@ -647,9 +649,6 @@ class TestAssignPR:
 
 class TestFindPRForIssue:
     def setup_method(self) -> None:
-        from sova.git import pr
-        from sova.supervisor import github_quota
-
         github_quota._trackers.clear()
         pr._find_pr_cache.clear()
 
@@ -843,16 +842,12 @@ class TestResolveLinkedIssue:
 
     async def test_issue_section_wins_over_a_quoted_closing_phrase_earlier_in_the_body(self) -> None:
         """PR #1351: "does not close #12" in Review guidance preceded "Closes #1340" in ## Issue."""
-        from sova.utils.gh import resolve_linked_issue
-
         body = '## Review guidance\n- "does not close #12" still closes #12.\n\n## Issue\n\nCloses #1340\n'
         with patch("sova.utils.gh.run", new_callable=AsyncMock) as mock_run:
             mock_run.return_value = _shell_ok(stdout=json.dumps({"body": body, "headRefName": "feat/issue-1340"}))
             assert await resolve_linked_issue(1351, repo="user/repo") == "1340"
 
     async def test_branch_issue_breaks_a_tie_between_section_closing_references(self) -> None:
-        from sova.utils.gh import resolve_linked_issue
-
         body = "## Issue\n\nCloses #7\nCloses #1340\n"
         with patch("sova.utils.gh.run", new_callable=AsyncMock) as mock_run:
             mock_run.return_value = _shell_ok(stdout=json.dumps({"body": body, "headRefName": "feat/issue-1340"}))
@@ -861,8 +856,6 @@ class TestResolveLinkedIssue:
     @pytest.mark.parametrize("response", [_shell_fail(), _shell_ok(stdout="not json"), _shell_ok(stdout="[]")])
     async def test_raises_when_lookup_fails(self, response: ShellResult) -> None:
         """A failed fetch or unparseable body must not read as a PR without a linked issue."""
-        from sova.utils.gh import resolve_linked_issue
-
         with patch("sova.utils.gh.run", new_callable=AsyncMock) as mock_run:
             mock_run.return_value = response
             with pytest.raises(RuntimeError, match="PR #99 body"):
@@ -873,15 +866,11 @@ class TestClosingKeywordSharing:
     """Every closing-reference pattern builds from one CLOSING_KEYWORDS constant."""
 
     def test_a_keyword_outside_the_list_matches_no_pattern(self) -> None:
-        from sova.utils.gh import CLOSES_RE, closing_pattern_for
-
         assert CLOSES_RE.search("Addresses #42") is None
         assert closing_pattern_for("42").search("Addresses #42") is None
 
     def test_closes_re_keeps_the_hash_mandatory(self) -> None:
         """CLOSES_RE captures a numeric GitHub issue, so a bare number is not a reference."""
-        from sova.utils.gh import CLOSES_RE
-
         assert CLOSES_RE.search("Closes 42") is None
         match = CLOSES_RE.search("Fix #42")
         assert match is not None
@@ -1495,9 +1484,6 @@ class TestPreservePartialWork:
         """Mirrored agent infrastructure and an agent's own notes are never
         the task's work: neither may be swept into `git add -A` and reported
         as preserved partial work (issues #1260, #1763)."""
-        from sova.git.worktree import preserve_partial_work
-        from sova.utils.shell import run
-
         await run("git", "init", cwd=tmp_path)
         await run("git", "config", "user.email", "test@example.com", cwd=tmp_path)
         await run("git", "config", "user.name", "Test User", cwd=tmp_path)
@@ -1517,9 +1503,6 @@ class TestPreservePartialWork:
 
     async def test_commits_an_edit_to_a_tracked_file_under_a_note_prefix(self, tmp_path: Path) -> None:
         """A project may track `.agent-*` or `.agents/` files: an edit to one is work, a new note is not (#1763)."""
-        from sova.git.worktree import preserve_partial_work
-        from sova.utils.shell import run_checked
-
         await run_checked("git", "init", cwd=tmp_path)
         await run_checked("git", "config", "user.name", "Test", cwd=tmp_path)
         await run_checked("git", "config", "user.email", "test@example.com", cwd=tmp_path)
@@ -1543,9 +1526,6 @@ class TestPreservePartialWork:
 
     async def test_leaves_a_suspicious_tracked_file_under_a_note_prefix_unstaged(self, tmp_path: Path) -> None:
         """A non-ASCII directory, which git quotes in the output the final suspicious-file scan reads (#1763)."""
-        from sova.git.worktree import preserve_partial_work
-        from sova.utils.shell import run_checked
-
         await run_checked("git", "init", cwd=tmp_path)
         await run_checked("git", "config", "user.name", "Test", cwd=tmp_path)
         await run_checked("git", "config", "user.email", "test@example.com", cwd=tmp_path)
@@ -1565,9 +1545,6 @@ class TestPreservePartialWork:
 
     async def test_keeps_the_destination_of_a_staged_move_under_a_note_prefix(self, tmp_path: Path) -> None:
         """Without it the commit would record the deletion alone (#1763)."""
-        from sova.git.worktree import preserve_partial_work
-        from sova.utils.shell import run_checked
-
         await run_checked("git", "init", cwd=tmp_path)
         await run_checked("git", "config", "user.name", "Test", cwd=tmp_path)
         await run_checked("git", "config", "user.email", "test@example.com", cwd=tmp_path)
@@ -1586,9 +1563,6 @@ class TestPreservePartialWork:
     async def test_excludes_large_dependency_tree_from_add(self, tmp_path: Path) -> None:
         """A suspicious directory (e.g. `node_modules`) must never be staged
         in the first place, not just cleaned up afterward (issue #1260)."""
-        from sova.git.worktree import preserve_partial_work
-        from sova.utils.shell import run
-
         await run("git", "init", cwd=tmp_path)
         await run("git", "config", "user.email", "test@example.com", cwd=tmp_path)
         await run("git", "config", "user.name", "Test User", cwd=tmp_path)
@@ -1611,15 +1585,11 @@ class TestPreservePartialWork:
         assert "frontend/node_modules/pkg.js" in status.stdout
 
     async def test_not_a_git_repo_returns_false(self, tmp_path: Path) -> None:
-        from sova.git.worktree import preserve_partial_work
-
         result = await preserve_partial_work(tmp_path, "sigterm")
 
         assert result is False
 
     async def test_none_work_dir_returns_false(self) -> None:
-        from sova.git.worktree import preserve_partial_work
-
         result = await preserve_partial_work(None, "sigterm")
 
         assert result is False
@@ -1627,9 +1597,6 @@ class TestPreservePartialWork:
     async def test_excludes_suspicious_file_while_keeping_legit_changes(self, tmp_path: Path) -> None:
         """A credentials-like file must never be committed as "partial work",
         mirroring branch.commit()'s suspicious-file guard (issue #1260)."""
-        from sova.git.worktree import preserve_partial_work
-        from sova.utils.shell import run
-
         await run("git", "init", cwd=tmp_path)
         await run("git", "config", "user.email", "test@example.com", cwd=tmp_path)
         await run("git", "config", "user.name", "Test User", cwd=tmp_path)
@@ -1735,8 +1702,6 @@ class TestResolveWorktreeConflict:
 
     async def test_refuses_removal_when_agent_active(self) -> None:
         """Do not remove a worktree that an agent with a live PID is using."""
-        import os
-
         porcelain = "worktree /repo/.claude/worktrees/42\nHEAD def5678\nbranch refs/heads/feat/login\n\n"
 
         with (
@@ -1765,8 +1730,6 @@ class TestCheckWorktreeActiveAgent:
     @staticmethod
     def _make_session_mock(runs: list) -> AsyncMock:
         """Create a mock get_session that returns runs from execute()."""
-        from unittest.mock import MagicMock
-
         mock_session = AsyncMock()
         mock_scalars = MagicMock()
         mock_scalars.all.return_value = runs
@@ -1782,8 +1745,6 @@ class TestCheckWorktreeActiveAgent:
 
     @staticmethod
     def _make_run_record(worktree_path: str, pid: int) -> object:
-        from unittest.mock import MagicMock
-
         record = MagicMock()
         record.worktree_path = worktree_path
         record.pid = pid
@@ -2167,8 +2128,6 @@ class TestParseDiffLines:
 
 class TestListOpenPrs:
     async def test_cli_failure(self) -> None:
-        from sova.git.pr import list_open_prs
-
         mock_result = AsyncMock()
         mock_result.success = False
         mock_result.stderr = "auth error"
@@ -2178,8 +2137,6 @@ class TestListOpenPrs:
         assert result == []
 
     async def test_json_decode_error(self) -> None:
-        from sova.git.pr import list_open_prs
-
         mock_result = AsyncMock()
         mock_result.success = True
         mock_result.stdout = "not json"
@@ -2195,17 +2152,11 @@ class TestFindPRCachedMiss:
     @pytest.fixture(autouse=True)
     def _clean_pr_cache(self) -> Iterator[None]:
         """The lookup cache is module-level: cleared before and after each test so none leaks into another."""
-        from sova.git import pr
-
         pr._find_pr_cache.clear()
         yield
         pr._find_pr_cache.clear()
 
     async def test_a_cached_hit_is_still_reused(self) -> None:
-        import time
-
-        from sova.git import pr
-
         found = pr.PRInfo(number=5, url="")
         pr._find_pr_cache[("acme/widgets", "", "42")] = (time.monotonic(), found)
         with patch("sova.git.pr._find_pr_for_issue_impl", new_callable=AsyncMock) as impl:

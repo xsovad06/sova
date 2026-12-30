@@ -19,11 +19,17 @@ from sqlalchemy import select
 from sova.adapters.base import Task, TaskState
 from sova.config.models import ProjectConfig
 from sova.core.context import ExecutionContext
+from sova.core.review.comments import ReviewResult
+from sova.core.review.panel import _PanelState
 from sova.db.models import CostRecord, TaskRun
 from sova.db.session import get_session
 from sova.llm.models import CostSource, LLMResult
+from sova.roles import dispatcher
 from sova.roles.base import AgentRole, RoleResult, TaskAssessment
 from sova.roles.dispatcher import dispatch
+from sova.roles.planner import PlannerRole
+from sova.roles.reviewer import ReviewerRole
+from sova.roles.triage import TriageRole
 
 pytestmark = pytest.mark.usefixtures("reset_db_rows")
 
@@ -109,8 +115,6 @@ class TestDispatchOpensTaskRun:
 
     async def test_finalization_completes_when_the_dispatching_task_is_cancelled(self, tmp_path: Path) -> None:
         """SIGTERM landing during the finalizing write must not leave a finished run as running."""
-        from sova.roles import dispatcher
-
         ctx = _ctx(tmp_path)
         real = dispatcher._finalize_task_run
         started = asyncio.Event()
@@ -133,8 +137,6 @@ class TestDispatchOpensTaskRun:
 
     async def test_row_creation_completes_when_the_dispatching_task_is_cancelled(self, tmp_path: Path) -> None:
         """SIGTERM landing during the creating write must still assign ctx.task_run_id to the committed row."""
-        from sova.roles import dispatcher
-
         ctx = _ctx(tmp_path)
         real = dispatcher._create_task_run
         started = asyncio.Event()
@@ -166,10 +168,6 @@ class TestDispatchOpensTaskRun:
         assert await _runs() == []
 
     def test_only_the_engine_roles_record_their_own_run(self) -> None:
-        from sova.roles.planner import PlannerRole
-        from sova.roles.reviewer import ReviewerRole
-        from sova.roles.triage import TriageRole
-
         assert not any(role.creates_own_task_run for role in (ReviewerRole, TriageRole, PlannerRole))
 
 
@@ -213,9 +211,6 @@ class TestTerminalReviewerRunIsRecorded:
 
 class TestPanelReviewKeepsItsCalls:
     def test_record_call_keeps_the_result_for_its_cost_record(self) -> None:
-        from sova.core.review.comments import ReviewResult
-        from sova.core.review.panel import _PanelState
-
         state = _PanelState(result=ReviewResult(), budget_remaining=Decimal("1.00"))
         call = LLMResult(text="{}", model="gpt-6.1-sol", cost_usd=Decimal("0.25"))
 

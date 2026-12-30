@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import get_args
 
 import pytest
 
 from sova.agents.base import RuntimeAdapter
 from sova.agents.claude_code import ClaudeCodeAdapter
 from sova.agents.codex import CodexAdapter
-from sova.agents.registry import artifact_exclusion_prefixes, create_runtime_adapter
+from sova.agents.registry import ADAPTERS, artifact_exclusion_prefixes, create_runtime_adapter
 from sova.agents.sync import sync_runtime_skills, warn_orphaned_runtime_artifacts
 from sova.commands.catalog import CommandEntry
 from sova.commands.manifest import MANIFEST_FILENAME
-from sova.config.models import ProjectConfig
+from sova.commands.self_render import repo_root
+from sova.config.models import AgentConfig, ProjectConfig
 
 
 class TestArtifactExclusionPrefixes:
@@ -165,8 +167,6 @@ class TestWarnOrphanedRuntimeArtifacts:
 
     def test_no_warning_for_this_repos_own_self_rendered_skills(self) -> None:
         """The checked-in .agents/skills/sova-*/ tree is permanent build output, never an orphaned mirror."""
-        from sova.commands.self_render import repo_root
-
         assert warn_orphaned_runtime_artifacts(repo_root(), ProjectConfig()) == []
 
     def test_warns_about_legacy_codex_skills_directory(self, tmp_path: Path) -> None:
@@ -196,10 +196,5 @@ def test_adapter_registry_keys_are_valid_agent_runtime_values() -> None:
     in ADAPTERS would sit there forever with no config value ever able to
     select it.
     """
-    from typing import get_args
-
-    from sova.agents.registry import ADAPTERS
-    from sova.config.models import AgentConfig
-
     literal_values = set(get_args(AgentConfig.model_fields["runtime"].annotation))
     assert set(ADAPTERS) <= literal_values

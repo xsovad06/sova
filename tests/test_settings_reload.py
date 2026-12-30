@@ -16,6 +16,21 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from sova.config.settings_meta import RESTART_REQUIRED_PREFIXES, key_requires_restart, match_reload_target
+from sova.dashboard.services import daemon_registry as sup_mod
+from sova.dashboard.services import settings_service
+from sova.dashboard.services.daemon_registry import reload_daemon_config
+from sova.dashboard.services.merge_queue_monitor import MergeQueueMonitor
+from sova.dashboard.services.settings_service import dispatch_config_reload, reload_all_configs
+from sova.db.session import close_db, init_db
+from sova.oversight.agent import OversightAgent
+from sova.settings import store
+from sova.settings.store import config_value_to_str
+from sova.supervisor.daemon import SupervisorDaemon
+from sova.supervisor.pr_monitor import PRMonitor
+from sova.supervisor.review_requests import ReviewRequestLoop
+from sova.supervisor.watchdog import AgentWatchdog
+
 _T = TypeVar("_T")
 
 # Far longer than the wake-up bound below, so a sleep that is never interrupted
@@ -50,8 +65,6 @@ class TestDaemonEnabledGuard:
 
     @pytest.mark.asyncio
     async def test_poll_skips_when_disabled(self, tmp_path: Path) -> None:
-        from sova.supervisor.daemon import SupervisorDaemon
-
         cfg = MagicMock()
         cfg.supervisor.enabled = False
         cfg.supervisor.poll_interval_seconds = 60
@@ -73,8 +86,6 @@ class TestOversightLoopExit:
 
     @pytest.mark.asyncio
     async def test_loop_runs_cycle_when_enabled(self, tmp_path: Path) -> None:
-        from sova.oversight.agent import OversightAgent
-
         call_count = 0
 
         cfg_enabled = MagicMock()
@@ -112,9 +123,6 @@ class TestReloadDaemonConfigLifecycle:
 
     @pytest.mark.asyncio
     async def test_hot_reloads_when_enabled_and_running(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import daemon_registry as sup_mod
-        from sova.dashboard.services.daemon_registry import reload_daemon_config
-
         daemon = MagicMock()
         daemon.running = True
 
@@ -132,8 +140,6 @@ class TestReloadDaemonConfigLifecycle:
     @pytest.mark.asyncio
     async def test_no_project_leaves_the_sole_daemon_running_when_disabled(self, tmp_path: Path) -> None:
         """A save that names no project (the root config) decides nothing about a project's daemon."""
-        from sova.dashboard.services import daemon_registry as sup_mod
-
         daemon = MagicMock()
         daemon.running = True
         daemon.stop = AsyncMock()
@@ -155,8 +161,6 @@ class TestReloadDaemonConfigLifecycle:
             sup_mod._daemon_registry = orig_registry
 
     def test_lifecycle_locks_are_keyed_on_the_resolved_path_and_cleared(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import daemon_registry as sup_mod
-
         sup_mod.clear_registries()
         first = sup_mod.get_lifecycle_lock(tmp_path)
         assert sup_mod.get_lifecycle_lock(tmp_path / ".." / tmp_path.name) is first
@@ -168,45 +172,31 @@ class TestRestartRequiredFlag:
     """Settings update returns restart_required for non-hot-reloadable keys."""
 
     def test_server_key_returns_restart_required(self) -> None:
-        from sova.config.settings_meta import RESTART_REQUIRED_PREFIXES
-
         assert any("server." == p or "server.".startswith(p) for p in RESTART_REQUIRED_PREFIXES)
 
     def test_supervisor_key_no_restart_required(self) -> None:
-        from sova.config.settings_meta import RESTART_REQUIRED_PREFIXES
-
         key = "supervisor.enabled"
         assert not any(key == p or key.startswith(p) for p in RESTART_REQUIRED_PREFIXES)
 
     def test_llm_provider_key_no_restart_required(self) -> None:
         """llm.provider is now live-reloadable, not restart-required."""
-        from sova.config.settings_meta import RESTART_REQUIRED_PREFIXES
-
         key = "llm.provider"
         assert not any(key == p or key.startswith(p) for p in RESTART_REQUIRED_PREFIXES)
 
     def test_watch_key_returns_restart_required(self) -> None:
-        from sova.config.settings_meta import RESTART_REQUIRED_PREFIXES
-
         key = "watch.poll_interval"
         assert any(key == p or key.startswith(p) for p in RESTART_REQUIRED_PREFIXES)
 
     def test_database_url_returns_restart_required(self) -> None:
-        from sova.config.settings_meta import RESTART_REQUIRED_PREFIXES
-
         key = "database_url"
         assert any(key == p or key.startswith(p) for p in RESTART_REQUIRED_PREFIXES)
 
     def test_key_requires_restart_from_setting_meta(self) -> None:
-        from sova.config.settings_meta import key_requires_restart
-
         assert key_requires_restart("watch.interval_active") is True
 
     def test_supervisor_enabled_applies_without_restart(self) -> None:
         """Saving supervisor.enabled starts or stops the daemon at once (reload_daemon_config), so the
         save must not answer restart_required: the page switches would show a false warning (#1461)."""
-        from sova.config.settings_meta import key_requires_restart, match_reload_target
-
         assert match_reload_target("supervisor.enabled") == "supervisor"
         assert key_requires_restart("supervisor.enabled") is False
 
@@ -219,8 +209,6 @@ class TestConfigValueToStr:
         [(True, "true"), (False, "false"), (3, "3"), (2.5, "2.5"), ("main", "main")],
     )
     def test_config_value_to_str(self, raw: object, expected: str) -> None:
-        from sova.settings.store import config_value_to_str
-
         assert config_value_to_str(raw) == expected
 
 
@@ -228,8 +216,6 @@ class TestApplyConfigUpdate:
     """A saved setting propagates to running components and annotates the result."""
 
     async def test_apply_config_update_syncs_pool_and_flags_restart(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import settings_service
-
         result: dict = {"status": "ok"}
         with (
             patch("sova.runs.pool.sync_max_concurrent") as sync,
@@ -243,8 +229,6 @@ class TestApplyConfigUpdate:
         assert result == {"status": "ok", "restart_required": True}
 
     async def test_apply_config_update_records_lifecycle_error(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import settings_service
-
         result: dict = {"status": "ok"}
         with (
             patch("sova.runs.pool.sync_max_concurrent") as sync,
@@ -261,9 +245,6 @@ class TestLifecycleErrorPropagation:
 
     @pytest.mark.asyncio
     async def test_daemon_stop_failure_raises(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import daemon_registry as sup_mod
-        from sova.dashboard.services.daemon_registry import reload_daemon_config
-
         daemon = MagicMock()
         daemon.running = True
         daemon.stop = AsyncMock(side_effect=RuntimeError("stop failed"))
@@ -292,8 +273,6 @@ class TestWatchdogReloadConfig:
 
     @pytest.mark.asyncio
     async def test_interruptible_sleep_wakes_on_reload(self, tmp_path: Path) -> None:
-        from sova.supervisor.watchdog import AgentWatchdog
-
         cfg = MagicMock()
         cfg.check_interval_seconds = 30
 
@@ -308,8 +287,6 @@ class TestPRMonitorReloadConfig:
 
     @pytest.mark.asyncio
     async def test_interruptible_sleep_wakes_on_reload(self, tmp_path: Path) -> None:
-        from sova.supervisor.pr_monitor import PRMonitor
-
         cfg = MagicMock()
         cfg.poll_interval = 60
         ncfg = MagicMock()
@@ -331,8 +308,6 @@ class TestMergeQueueMonitorReloadConfig:
 
     @pytest.mark.asyncio
     async def test_interruptible_sleep_wakes_on_reload_not_stop(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.merge_queue_monitor import MergeQueueMonitor
-
         cfg = MagicMock()
         cfg.merge_queue_poll_interval = 120
 
@@ -348,8 +323,6 @@ class TestMergeQueueMonitorReloadConfig:
 
     @pytest.mark.asyncio
     async def test_interruptible_sleep_exits_on_stop(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.merge_queue_monitor import MergeQueueMonitor
-
         cfg = MagicMock()
         cfg.merge_queue_poll_interval = 120
 
@@ -369,8 +342,6 @@ class TestReviewRequestLoopWake:
 
     @pytest.mark.asyncio
     async def test_wake_ends_the_sleep_early(self, tmp_path: Path) -> None:
-        from sova.supervisor.review_requests import ReviewRequestLoop
-
         loop_instance = ReviewRequestLoop(tmp_path)
         await _assert_wakes_early(loop_instance._interruptible_sleep(_LONG_SLEEP), loop_instance.wake)
         assert not loop_instance._wake_event.is_set()
@@ -380,8 +351,6 @@ class TestOversightAgentReloadConfig:
     """OversightAgent.reload_config accepts ProjectConfig and wakes sleep."""
 
     def test_reload_without_config_falls_back_to_disk(self, tmp_path: Path) -> None:
-        from sova.oversight.agent import OversightAgent
-
         agent = OversightAgent(config=MagicMock(), project_dir=str(tmp_path))
         with patch.object(agent, "_reload_config") as mock_disk:
             agent.reload_config()
@@ -389,8 +358,6 @@ class TestOversightAgentReloadConfig:
 
     @pytest.mark.asyncio
     async def test_interruptible_sleep_wakes_on_reload(self, tmp_path: Path) -> None:
-        from sova.oversight.agent import OversightAgent
-
         agent = OversightAgent(config=MagicMock(), project_dir=str(tmp_path))
 
         project_cfg = MagicMock()
@@ -404,8 +371,6 @@ class TestInterruptibleSleepTimeout:
 
     @pytest.mark.asyncio
     async def test_watchdog_sleep_timeout_path(self, tmp_path: Path) -> None:
-        from sova.supervisor.watchdog import AgentWatchdog
-
         wd = AgentWatchdog(config=MagicMock(), project_dir=tmp_path)
         import time
 
@@ -416,8 +381,6 @@ class TestInterruptibleSleepTimeout:
 
     @pytest.mark.asyncio
     async def test_pr_monitor_sleep_timeout_path(self, tmp_path: Path) -> None:
-        from sova.supervisor.pr_monitor import PRMonitor
-
         mon = PRMonitor(
             project_dir=tmp_path,
             monitor_config=MagicMock(poll_interval=60),
@@ -437,8 +400,6 @@ class TestMergeQueueReloadWithNotification:
     """MergeQueueMonitor.reload_config passes notification_config when provided."""
 
     def test_reload_sets_notification_config(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.merge_queue_monitor import MergeQueueMonitor
-
         ncfg = MagicMock()
         mon = MergeQueueMonitor(
             project_dir=tmp_path,
@@ -458,8 +419,6 @@ class TestDispatchConfigReload:
     @pytest.mark.asyncio
     async def test_quota_change_starts_a_loop_when_none_is_registered(self, tmp_path: Path) -> None:
         """Enabling the quota after server start must start a loop; there is none to reload."""
-        from sova.dashboard.services.settings_service import dispatch_config_reload
-
         cfg = MagicMock()
         with patch("sova.dashboard.services.daemon_registry.ensure_review_request_loop") as ensure:
             await dispatch_config_reload("coderabbit_quota", cfg, {}, tmp_path)
@@ -467,8 +426,6 @@ class TestDispatchConfigReload:
 
     @pytest.mark.asyncio
     async def test_quota_change_wakes_a_registered_loop(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.settings_service import dispatch_config_reload
-
         loop = MagicMock()
         with patch("sova.dashboard.services.daemon_registry.ensure_review_request_loop") as ensure:
             await dispatch_config_reload("coderabbit_quota", MagicMock(), {"review_requests": loop}, tmp_path)
@@ -481,8 +438,6 @@ class TestReloadAllConfigs:
 
     @pytest.mark.asyncio
     async def test_pr_monitor_key_dispatches_to_monitors(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.settings_service import reload_all_configs
-
         cfg = MagicMock()
         mon = MagicMock()
 
@@ -512,10 +467,6 @@ class TestReloadAllConfigs:
         on purpose: a reload that fell back to `load_config(project_dir)` would read the working
         directory's store, find `enabled=False`, and start no loop.
         """
-        from sova.dashboard.services.settings_service import reload_all_configs
-        from sova.db.session import close_db, init_db
-        from sova.settings import store
-
         app_project = tmp_path / "app-project"
         app_project.mkdir()
         elsewhere = tmp_path / "elsewhere"
@@ -542,8 +493,6 @@ class TestReloadAllConfigs:
 
     @pytest.mark.asyncio
     async def test_integration_key_dispatches_to_merge_queue(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.settings_service import reload_all_configs
-
         cfg = MagicMock()
         mqm = MagicMock()
 
@@ -564,8 +513,6 @@ class TestReloadAllConfigs:
 
     @pytest.mark.asyncio
     async def test_llm_key_reloads_provider(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.settings_service import reload_all_configs
-
         cfg = MagicMock()
 
         project_dir = tmp_path
@@ -582,8 +529,6 @@ class TestReloadAllConfigs:
 
     @pytest.mark.asyncio
     async def test_supervisor_key_dispatches_to_daemon_config(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.settings_service import reload_all_configs
-
         cfg = MagicMock()
         project_dir = tmp_path
 
@@ -601,8 +546,6 @@ class TestReloadAllConfigs:
 
     @pytest.mark.asyncio
     async def test_reload_failure_returns_error_message(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.settings_service import reload_all_configs
-
         cfg = MagicMock()
         wd = MagicMock()
         wd.reload_config.side_effect = RuntimeError("boom")

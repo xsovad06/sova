@@ -5,9 +5,12 @@ Split from tests/test_core.py; see docs/testing-guidelines.md, "Test File Layout
 
 from __future__ import annotations
 
+import asyncio
 import os
 import shlex
+import subprocess
 from collections.abc import Callable
+from contextlib import ExitStack
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -16,8 +19,20 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 import pytest
 
 from sova.adapters.base import Task
-from sova.config.models import ProjectConfig, TaskSourceConfig
+from sova.config.models import AgentConfig, CommitConfig, LLMConfig, ProjectConfig, TaskSourceConfig
+from sova.core.steps import rearrange_commits
+from sova.core.steps.commit import CommitStep
+from sova.core.steps.monitor_ci import MonitorCIStep
+from sova.core.steps.push import PushStep
+from sova.core.steps.rearrange_commits import RearrangeCommitsStep, _Restore
+from sova.core.steps.validate import ValidateStep, _truncate_hook_output, find_pre_push_hook
+from sova.git.branch import DivergenceCheck, DivergenceStatus
+from sova.llm.errors import LLMTimeoutError
+from sova.llm.models import LLMResult
+from sova.utils.shell import run
+from sova.work.feed import FeedEventSeverity
 from tests.core_helpers import _make_ctx
+from tests.process_fakes import git, init_git_project
 
 # Every test in this module runs against the shared per-worker in-memory DB
 # (see ``tests/conftest.py:reset_db_rows``).
@@ -38,9 +53,6 @@ class TestCommitStep:
     async def test_subject_proposal_prompt_carries_the_changed_paths(self, tmp_path: Path) -> None:
         """Type and scope follow from the changed paths, so the prompt must
         carry them: a title-only prompt can only echo the issue's wording."""
-        from sova.core.steps.commit import CommitStep
-        from sova.llm.models import LLMResult
-
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
         ctx.task = Task(id="73", title="Retire stale documentation")
         step = CommitStep()
@@ -67,9 +79,6 @@ class TestCommitStep:
         assert "docs/new-note.md (new file)" in prompt
 
     async def test_uses_a_valid_llm_proposed_subject_verbatim(self, tmp_path: Path) -> None:
-        from sova.core.steps.commit import CommitStep
-        from sova.llm.models import LLMResult
-
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
         ctx.task = Task(id="73", title="LLM provider abstraction")
         step = CommitStep()
@@ -98,9 +107,6 @@ class TestCommitStep:
         assert "Refs #42" in msg
 
     async def test_falls_back_to_deterministic_subject_when_llm_proposal_invalid(self, tmp_path: Path) -> None:
-        from sova.core.steps.commit import CommitStep
-        from sova.llm.models import LLMResult
-
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
         ctx.task = Task(id="73", title="validate commit messages")
         step = CommitStep()
@@ -136,9 +142,6 @@ class TestCommitStep:
         configuration exists to stop. The scope itself comes from the
         changed path: "app/billing.py" names the configured "billing" scope
         via its filename, not the first entry in the configured list."""
-        from sova.config.models import CommitConfig
-        from sova.core.steps.commit import CommitStep
-
         ctx = _make_ctx(
             tmp_path,
             worktree_dir=tmp_path / "worktree",
@@ -168,9 +171,6 @@ class TestCommitStep:
     async def test_deterministic_fallback_strips_a_configured_non_sova_type_prefix(self, tmp_path: Path) -> None:
         """An issue title already prefixed with a project's own configured
         type must be stripped, not stapled with a second prefix."""
-        from sova.config.models import CommitConfig
-        from sova.core.steps.commit import CommitStep
-
         ctx = _make_ctx(
             tmp_path,
             worktree_dir=tmp_path / "worktree",
@@ -200,9 +200,6 @@ class TestCommitStep:
 
     async def test_skips_hooks_when_budget_critically_low(self, tmp_path: Path) -> None:
         """Below the 8% threshold, commit passes no_verify=True to preserve work."""
-        from sova.config.models import AgentConfig
-        from sova.core.steps.commit import CommitStep
-
         config = ProjectConfig(agent=AgentConfig(max_budget=Decimal("10.00")))
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree", config=config)
         ctx.cost_usd = Decimal("9.50")  # 5% remaining, below 8% threshold
@@ -228,8 +225,6 @@ class TestCommitStep:
 
     async def test_normalizes_double_prefixed_task_title(self, tmp_path: Path) -> None:
         """Generated commit messages should not contain duplicate conventional prefixes."""
-        from sova.core.steps.commit import CommitStep
-
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
         ctx.task = Task(id="73", title="feat(core): validate commit messages")
         step = CommitStep()
@@ -255,8 +250,6 @@ class TestCommitStep:
         assert "Refs #42" in msg
 
     async def test_fails_when_no_changes_and_no_commits(self, tmp_path: Path) -> None:
-        from sova.core.steps.commit import CommitStep
-
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
         step = CommitStep()
 
@@ -278,8 +271,6 @@ class TestCommitStep:
         StepResult, not crash the step: AGENTS.md's "failure must not look
         like success" cuts both ways, it also must not look like an
         unhandled exception that aborts the whole pipeline."""
-        from sova.core.steps.commit import CommitStep
-
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
         step = CommitStep()
 
@@ -300,8 +291,6 @@ class TestCommitStep:
         assert "boom" in result.error
 
     async def test_gate_requires_commits_ahead(self, tmp_path: Path) -> None:
-        from sova.core.steps.commit import CommitStep
-
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
         step = CommitStep()
 
@@ -312,8 +301,6 @@ class TestCommitStep:
         assert not gate.passed
 
     async def test_gate_passes_with_commits(self, tmp_path: Path) -> None:
-        from sova.core.steps.commit import CommitStep
-
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
         step = CommitStep()
 
@@ -336,8 +323,6 @@ class TestValidateStep:
             yield
 
     async def test_skips_when_no_hook(self, tmp_path: Path) -> None:
-        from sova.core.steps.validate import ValidateStep
-
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
         step = ValidateStep()
 
@@ -353,8 +338,6 @@ class TestValidateStep:
         assert "no pre-push hook" in result.summary.lower()
 
     async def test_passes_when_hook_succeeds(self, tmp_path: Path) -> None:
-        from sova.core.steps.validate import ValidateStep
-
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
         step = ValidateStep()
 
@@ -371,9 +354,6 @@ class TestValidateStep:
         assert step._fix_loop_ran is False
 
     async def test_invokes_llm_on_hook_failure(self, tmp_path: Path) -> None:
-        from sova.core.steps.validate import ValidateStep
-        from sova.llm.models import LLMResult
-
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
         step = ValidateStep()
 
@@ -413,9 +393,6 @@ class TestValidateStep:
         uncommitted; an agent that commits it normally anyway must still
         have it folded into the branch commit, not left as a separate,
         non-conventional commit `fold_fix_into_branch()` never looks at."""
-        from sova.core.steps.validate import ValidateStep
-        from sova.utils.shell import run
-
         await run("git", "init", "-q", "-b", "main", cwd=tmp_path)
         await run("git", "config", "user.email", "test@example.com", cwd=tmp_path)
         await run("git", "config", "user.name", "Test User", cwd=tmp_path)
@@ -442,9 +419,6 @@ class TestValidateStep:
         """A commit the agent made on purpose via `--fixup=reword:<sha>`
         (an `amend!` marker) must not be unwound: `fold_fix_into_branch()`
         is what handles it, via autosquash."""
-        from sova.core.steps.validate import ValidateStep
-        from sova.utils.shell import run
-
         await run("git", "init", "-q", "-b", "main", cwd=tmp_path)
         await run("git", "config", "user.email", "test@example.com", cwd=tmp_path)
         await run("git", "config", "user.name", "Test User", cwd=tmp_path)
@@ -468,9 +442,6 @@ class TestValidateStep:
         """`git commit --amend` is the natural way an agent rewords a commit's
         message: pre_dispatch_head is no longer an ancestor of the new HEAD
         afterward, and the reword must survive, not be reset away."""
-        from sova.core.steps.validate import ValidateStep
-        from sova.utils.shell import run
-
         await run("git", "init", "-q", "-b", "main", cwd=tmp_path)
         await run("git", "config", "user.email", "test@example.com", cwd=tmp_path)
         await run("git", "config", "user.name", "Test User", cwd=tmp_path)
@@ -498,9 +469,6 @@ class TestValidateStep:
         """When the fold genuinely fails and the fix is still sitting
         uncommitted, the hook passing against that worktree content must not
         be reported as success: the fix never reached the branch."""
-        from sova.core.steps.validate import ValidateStep
-        from sova.llm.models import LLMResult
-
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
         step = ValidateStep()
 
@@ -530,9 +498,6 @@ class TestValidateStep:
         """A fold that leaves a fixup!/squash!/amend! marker commit on the
         branch must fail the attempt rather than retry the hook on a branch
         that is not pushable."""
-        from sova.core.steps.validate import ValidateStep
-        from sova.llm.models import LLMResult
-
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
         step = ValidateStep()
 
@@ -557,9 +522,6 @@ class TestValidateStep:
         mock_invoke.assert_awaited_once()
 
     async def test_fails_after_max_attempts(self, tmp_path: Path) -> None:
-        from sova.core.steps.validate import ValidateStep
-        from sova.llm.models import LLMResult
-
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
         step = ValidateStep()
 
@@ -593,10 +555,6 @@ class TestValidateStep:
         """Issue #780: attempt 1 uses llm.routing["validate"]; a failed attempt 1
         escalates every remaining attempt to the step's dev model directly,
         bypassing task-type routing, and records why on the step-scoped reason."""
-        from sova.config.models import LLMConfig, ProjectConfig
-        from sova.core.steps.validate import ValidateStep
-        from sova.llm.models import LLMResult
-
         ctx = _make_ctx(
             tmp_path,
             worktree_dir=tmp_path / "worktree",
@@ -642,10 +600,6 @@ class TestValidateStep:
     async def test_fix_loop_buckets_the_routed_attempt_spend_under_the_model_that_ran(self, tmp_path: Path) -> None:
         """Issue #780 review: attempt 1's routed spend lands in routed_spend under the
         model that ran; attempt 2 on the dev model stays on the step's provider totals."""
-        from sova.config.models import LLMConfig, ProjectConfig
-        from sova.core.steps.validate import ValidateStep
-        from sova.llm.models import LLMResult
-
         ctx = _make_ctx(
             tmp_path,
             worktree_dir=tmp_path / "worktree",
@@ -690,9 +644,6 @@ class TestValidateStep:
     async def test_llm_timeout_produces_distinct_marker(self, tmp_path: Path) -> None:
         """A fix-LLM timeout must be tagged distinctly from a generic RuntimeError
         and from the unrelated step_hard_timeout string (issue #977)."""
-        from sova.core.steps.validate import ValidateStep
-        from sova.llm.errors import LLMTimeoutError
-
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
         step = ValidateStep()
 
@@ -717,8 +668,6 @@ class TestValidateStep:
         assert result.error != "step_hard_timeout"
 
     async def test_gate_requires_commits(self, tmp_path: Path) -> None:
-        from sova.core.steps.validate import ValidateStep
-
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
         step = ValidateStep()
 
@@ -729,8 +678,6 @@ class TestValidateStep:
         assert not gate.passed
 
     async def test_gate_passes_with_commits(self, tmp_path: Path) -> None:
-        from sova.core.steps.validate import ValidateStep
-
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
         step = ValidateStep()
 
@@ -748,8 +695,6 @@ class TestValidateStep:
     async def test_gate_fails_on_untracked_files_once_the_fix_loop_ran(self, tmp_path: Path) -> None:
         """Once the hook failed and the fix loop ran, a leftover untracked
         file is still a genuine gate failure."""
-        from sova.core.steps.validate import ValidateStep
-
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
         step = ValidateStep()
         step._fix_loop_ran = True
@@ -767,8 +712,6 @@ class TestValidateStep:
         assert "Untracked" in gate.reason
 
     async def test_auto_detects_githooks_directory(self, tmp_path: Path) -> None:
-        from sova.core.steps.validate import find_pre_push_hook
-
         hooks_dir = tmp_path / ".githooks"
         hooks_dir.mkdir()
         hook_file = hooks_dir / "pre-push"
@@ -790,15 +733,11 @@ class TestValidateStep:
         assert config_call[0] == ("git", "config", "core.hooksPath", ".githooks")
 
     def test_truncate_hook_output_empty(self) -> None:
-        from sova.core.steps.validate import _truncate_hook_output
-
         assert _truncate_hook_output("") == ""
 
 
 class TestPushStep:
     async def test_gate_check_requires_commits_ahead(self, tmp_path: Path) -> None:
-        from sova.core.steps.push import PushStep
-
         ctx = _make_ctx(tmp_path, branch_name="feat/test", worktree_dir=tmp_path / "worktree")
         step = PushStep()
 
@@ -811,8 +750,6 @@ class TestPushStep:
 
 class TestRearrangeCommitsStep:
     async def test_execute_invokes_rearrange_command(self, tmp_path: Path) -> None:
-        from sova.core.steps.rearrange_commits import RearrangeCommitsStep
-
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
         step = RearrangeCommitsStep()
 
@@ -838,8 +775,6 @@ class TestRearrangeCommitsStep:
         )
 
     async def test_execute_returns_failure_on_error(self, tmp_path: Path) -> None:
-        from sova.core.steps.rearrange_commits import RearrangeCommitsStep
-
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
         step = RearrangeCommitsStep()
 
@@ -854,8 +789,6 @@ class TestRearrangeCommitsStep:
         assert "failed" in result.summary
 
     async def test_codex_amends_nothing_when_the_agent_folders_cannot_be_listed(self, tmp_path: Path) -> None:
-        from sova.core.steps.rearrange_commits import RearrangeCommitsStep
-
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
         ctx.config.agent.runtime = "codex"
         with (
@@ -871,7 +804,6 @@ class TestRearrangeCommitsStep:
     @staticmethod
     def _feature_repo(repo: Path) -> Callable[..., str]:
         """A repo on `feature`, one commit ahead of `main`, with an uncommitted edit and a new file."""
-        import subprocess
 
         def git(*args: str) -> str:
             return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
@@ -895,10 +827,6 @@ class TestRearrangeCommitsStep:
     @staticmethod
     def _known_position() -> Any:
         """Stand in for a worktree that does not exist on disk: a known position and no operation running."""
-        from contextlib import ExitStack
-
-        from sova.core.steps.rearrange_commits import RearrangeCommitsStep
-
         stack = ExitStack()
         stack.enter_context(
             patch.object(
@@ -931,8 +859,6 @@ class TestRearrangeCommitsStep:
         """An agent that dies between the command's WIP snapshot and its recommits must not
         leave the branch on the base commit: every later address-pr run then sees a branch
         that diverged from its remote and refuses to push (PR #1539, run 1813)."""
-        from sova.core.steps.rearrange_commits import RearrangeCommitsStep
-
         repo = tmp_path / "worktree"
         git = self._feature_repo(repo)
         start_head = git("rev-parse", "HEAD")
@@ -953,8 +879,6 @@ class TestRearrangeCommitsStep:
         assert git("branch", "--list", "backup/rearrange-test")
 
     async def test_agent_exiting_cleanly_after_reset_fails_and_restores(self, tmp_path: Path) -> None:
-        from sova.core.steps.rearrange_commits import RearrangeCommitsStep
-
         repo = tmp_path / "worktree"
         git = self._feature_repo(repo)
         start_head = git("rev-parse", "HEAD")
@@ -974,8 +898,6 @@ class TestRearrangeCommitsStep:
         assert git("rev-parse", "HEAD") == start_head
 
     async def test_completed_rearrange_keeps_the_new_history(self, tmp_path: Path) -> None:
-        from sova.core.steps.rearrange_commits import RearrangeCommitsStep
-
         repo = tmp_path / "worktree"
         git = self._feature_repo(repo)
         start_head = git("rev-parse", "HEAD")
@@ -997,8 +919,6 @@ class TestRearrangeCommitsStep:
         assert git("rev-list", "--count", "main..HEAD") == "2"
 
     async def test_failed_restore_names_the_worktree_branch_and_commit_to_reset_to(self, tmp_path: Path) -> None:
-        from sova.core.steps.rearrange_commits import RearrangeCommitsStep
-
         worktree = tmp_path / "worktree"
         ctx = _make_ctx(tmp_path, worktree_dir=worktree)
         with (
@@ -1025,8 +945,6 @@ class TestRearrangeCommitsStep:
 
     async def test_agent_that_dies_on_the_backup_branch_leaves_both_branches_correct(self, tmp_path: Path) -> None:
         """Dying after checking out the backup branch must not reset the backup branch onto the feature commit."""
-        from sova.core.steps.rearrange_commits import RearrangeCommitsStep
-
         repo = tmp_path / "worktree"
         git = self._feature_repo(repo)
         start_head = git("rev-parse", "HEAD")
@@ -1049,11 +967,6 @@ class TestRearrangeCommitsStep:
         assert (repo / "new.py").read_text(encoding="utf-8") == "y = 1\n"
 
     async def test_agent_that_dies_mid_rebase_has_it_aborted_and_the_branch_restored(self, tmp_path: Path) -> None:
-        import os
-        import subprocess
-
-        from sova.core.steps.rearrange_commits import RearrangeCommitsStep
-
         repo = tmp_path / "worktree"
         git = self._feature_repo(repo)
         start_head = git("rev-parse", "HEAD")
@@ -1091,10 +1004,6 @@ class TestRearrangeCommitsStep:
     async def test_cancellation_with_a_failed_restore_blocks_the_engines_partial_work_commit(
         self, tmp_path: Path
     ) -> None:
-        import asyncio
-
-        from sova.core.steps.rearrange_commits import RearrangeCommitsStep
-
         repo = tmp_path / "worktree"
         git = self._feature_repo(repo)
 
@@ -1118,10 +1027,6 @@ class TestRearrangeCommitsStep:
         assert "restore it with: git -C" in ctx.partial_work_blocked
 
     async def test_a_second_cancel_does_not_abandon_the_restore(self, tmp_path: Path) -> None:
-        import asyncio
-
-        from sova.core.steps.rearrange_commits import RearrangeCommitsStep, _Restore
-
         started = asyncio.Event()
         release = asyncio.Event()
         finished = asyncio.Event()
@@ -1149,8 +1054,6 @@ class TestRearrangeCommitsStep:
         assert restore.restored is True
 
     async def test_restore_uninterrupted_reports_a_restore_task_that_raised(self, tmp_path: Path) -> None:
-        from sova.core.steps.rearrange_commits import RearrangeCommitsStep
-
         with patch.object(RearrangeCommitsStep, "_restore_head", new_callable=AsyncMock, side_effect=ValueError("x")):
             restore = await RearrangeCommitsStep._restore_uninterrupted(tmp_path, ("a" * 40, "refs/heads/f"), "main")
 
@@ -1158,8 +1061,6 @@ class TestRearrangeCommitsStep:
         assert "reset -q" in restore.recovery
 
     async def test_save_attempt_tolerates_a_failed_ref_write(self, tmp_path: Path) -> None:
-        from sova.core.steps.rearrange_commits import RearrangeCommitsStep
-
         failed = MagicMock(success=False, stderr="cannot lock ref")
         with patch("sova.core.steps.rearrange_commits.run", new_callable=AsyncMock, return_value=failed) as fake_run:
             saved = await RearrangeCommitsStep._save_attempt(tmp_path, "abc123", "refs/sova/rearrange/x/attempt")
@@ -1168,8 +1069,6 @@ class TestRearrangeCommitsStep:
         fake_run.assert_awaited_once()
 
     def test_restore_steps_reattaches_the_recorded_branch(self) -> None:
-        from sova.core.steps.rearrange_commits import RearrangeCommitsStep
-
         steps = RearrangeCommitsStep._restore_steps(("abc", "refs/heads/f"), "refs/heads/backup")
 
         assert steps == [
@@ -1179,16 +1078,11 @@ class TestRearrangeCommitsStep:
         ]
 
     def test_restore_steps_reattaches_a_detached_start(self) -> None:
-        from sova.core.steps.rearrange_commits import RearrangeCommitsStep
-
         steps = RearrangeCommitsStep._restore_steps(("abc", None), "refs/heads/backup")
 
         assert steps == [("update-ref", "--no-deref", "HEAD", "abc"), ("reset", "-q", "abc")]
 
     async def test_a_failing_restore_command_is_a_failed_restore(self, tmp_path: Path) -> None:
-        from sova.core.steps import rearrange_commits
-        from sova.core.steps.rearrange_commits import RearrangeCommitsStep
-
         repo = tmp_path / "worktree"
         git = self._feature_repo(repo)
         start = (git("rev-parse", "HEAD"), "refs/heads/feature")
@@ -1210,8 +1104,6 @@ class TestRearrangeCommitsStep:
 
     async def test_an_agent_that_finished_rearranging_before_failing_keeps_its_history(self, tmp_path: Path) -> None:
         """A late non-zero exit (budget cap, API error) must not throw away commits that are already right."""
-        from sova.core.steps.rearrange_commits import RearrangeCommitsStep
-
         repo = tmp_path / "worktree"
         git = self._feature_repo(repo)
         start_head = git("rev-parse", "HEAD")
@@ -1231,8 +1123,6 @@ class TestRearrangeCommitsStep:
         assert git("rev-list", "--count", "main..HEAD") == "1"
 
     async def test_a_revert_the_agent_left_running_is_aborted(self, tmp_path: Path) -> None:
-        from sova.core.steps.rearrange_commits import RearrangeCommitsStep
-
         repo = tmp_path / "worktree"
         git = self._feature_repo(repo)
         git("add", "-A")
@@ -1253,8 +1143,6 @@ class TestRearrangeCommitsStep:
         assert not (repo / ".git" / "REVERT_HEAD").exists()
 
     async def test_an_unreadable_start_position_stops_the_step_before_dispatch(self, tmp_path: Path) -> None:
-        from sova.core.steps.rearrange_commits import RearrangeCommitsStep
-
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
         with (
             patch("sova.core.steps.rearrange_commits.dispatch_command", new_callable=AsyncMock) as dispatch,
@@ -1267,8 +1155,6 @@ class TestRearrangeCommitsStep:
         dispatch.assert_not_called()
 
     async def test_a_symbolic_ref_failure_is_not_recorded_as_a_detached_head(self, tmp_path: Path) -> None:
-        from sova.core.steps.rearrange_commits import RearrangeCommitsStep
-
         async def fake_run(*args: object, **_kwargs: object) -> MagicMock:
             if args[:2] == ("git", "symbolic-ref"):
                 return MagicMock(success=False, returncode=128, stdout="", stderr="timed out")
@@ -1278,8 +1164,6 @@ class TestRearrangeCommitsStep:
             assert await RearrangeCommitsStep._position(tmp_path) is None
 
     async def test_a_detached_head_is_a_known_position(self, tmp_path: Path) -> None:
-        from sova.core.steps.rearrange_commits import RearrangeCommitsStep
-
         repo = tmp_path / "worktree"
         git = self._feature_repo(repo)
         git("checkout", "-q", "--detach")
@@ -1287,10 +1171,6 @@ class TestRearrangeCommitsStep:
         assert await RearrangeCommitsStep._position(repo) == (git("rev-parse", "HEAD"), None)
 
     async def test_an_operation_already_running_is_left_alone_and_stops_the_step(self, tmp_path: Path) -> None:
-        import subprocess
-
-        from sova.core.steps.rearrange_commits import RearrangeCommitsStep
-
         repo = tmp_path / "worktree"
         git = self._feature_repo(repo)
         git("add", "-A")
@@ -1311,12 +1191,6 @@ class TestRearrangeCommitsStep:
         assert (repo / ".git" / "REVERT_HEAD").exists()
 
     async def test_an_abort_is_refused_when_the_edits_could_not_be_saved(self, tmp_path: Path) -> None:
-        import os
-        import subprocess
-
-        from sova.core.steps import rearrange_commits
-        from sova.core.steps.rearrange_commits import RearrangeCommitsStep
-
         repo = tmp_path / "worktree"
         git = self._feature_repo(repo)
         git("add", "-A")
@@ -1348,8 +1222,6 @@ class TestRearrangeCommitsStep:
         assert (repo / "src.py").read_text(encoding="utf-8") == "x = 99  # mid-rebase edit\n"
 
     def test_the_recovery_command_for_a_detached_start_does_not_name_a_branch(self) -> None:
-        from sova.core.steps.rearrange_commits import RearrangeCommitsStep
-
         command = RearrangeCommitsStep._recovery_command(Path("/tmp/a b"), ("abc123", None))
 
         assert shlex.split(command) == [
@@ -1358,8 +1230,6 @@ class TestRearrangeCommitsStep:
         ]
 
     async def test_validate_fails_when_untracked_files_remain(self, tmp_path: Path) -> None:
-        from sova.core.steps.rearrange_commits import RearrangeCommitsStep
-
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
         step = RearrangeCommitsStep()
 
@@ -1383,8 +1253,6 @@ class TestRearrangeCommitsStep:
         inherited state rather than the agent's output. Counting it paused every
         address-review run whenever the primary checkout was dirty (issue #1090).
         """
-        from sova.core.steps.rearrange_commits import RearrangeCommitsStep
-
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
         step = RearrangeCommitsStep()
 
@@ -1405,8 +1273,6 @@ class TestRearrangeCommitsStep:
             assert ":(exclude).sova/" in argv
 
     async def test_validate_fails_when_uncommitted_changes_remain(self, tmp_path: Path) -> None:
-        from sova.core.steps.rearrange_commits import RearrangeCommitsStep
-
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
         step = RearrangeCommitsStep()
 
@@ -1422,8 +1288,6 @@ class TestRearrangeCommitsStep:
         assert "Uncommitted" in gate.reason
 
     async def test_validate_fails_when_git_status_fails(self, tmp_path: Path) -> None:
-        from sova.core.steps.rearrange_commits import RearrangeCommitsStep
-
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
         step = RearrangeCommitsStep()
 
@@ -1445,8 +1309,6 @@ class TestRearrangeCommitsStep:
         test for the #1090 failure mode reopening: with `--untracked-files=all` git lists
         each mirrored path individually rather than collapsing them to `?? .agents/`, so the
         whole-directory `.agents/skills/` exclusion prefix can match every line."""
-        from sova.core.steps.rearrange_commits import RearrangeCommitsStep
-
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
         step = RearrangeCommitsStep()
 
@@ -1469,8 +1331,6 @@ class TestRearrangeCommitsStep:
         assert gate.passed
 
     async def test_can_skip_when_already_completed(self, tmp_path: Path) -> None:
-        from sova.core.steps.rearrange_commits import RearrangeCommitsStep
-
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree", completed_steps=frozenset({"rearrange_commits"}))
         step = RearrangeCommitsStep()
 
@@ -1481,8 +1341,6 @@ class TestEnsureCommitted:
     """Tests for MonitorCIStep._ensure_committed lint-then-commit safety net."""
 
     async def test_ruff_not_installed_continues(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         ctx = _make_ctx(tmp_path, pr_number=10)
         step = MonitorCIStep()
 
@@ -1496,8 +1354,6 @@ class TestEnsureCommitted:
         assert run.call_count == 2
 
     async def test_stage_failure_returns_none(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         ctx = _make_ctx(tmp_path, pr_number=10)
         step = MonitorCIStep()
 
@@ -1512,8 +1368,6 @@ class TestEnsureCommitted:
         assert result is None
 
     async def test_commit_failure_returns_none(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         ctx = _make_ctx(tmp_path, pr_number=10)
         step = MonitorCIStep()
 
@@ -1534,8 +1388,6 @@ class TestValidateFixRunsEnsureCommitted:
 
     async def test_auto_commits_when_llm_skips_commit(self, tmp_path: Path) -> None:
         """_ensure_committed creates a commit when LLM left changes uncommitted."""
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         ctx = _make_ctx(tmp_path, pr_number=10, branch_name="feat/test")
         step = MonitorCIStep()
 
@@ -1555,8 +1407,6 @@ class TestValidateFixRunsEnsureCommitted:
 
     async def test_ensure_committed_failure_skips_attempt(self, tmp_path: Path) -> None:
         """_validate_fix skips attempt when _ensure_committed returns None."""
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         ctx = _make_ctx(tmp_path, pr_number=10, branch_name="feat/test")
         step = MonitorCIStep()
 
@@ -1574,8 +1424,6 @@ class TestValidateFixRunsEnsureCommitted:
 
     async def test_ensure_committed_failure_last_attempt_errors(self, tmp_path: Path) -> None:
         """_validate_fix returns error on last attempt when _ensure_committed fails."""
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         ctx = _make_ctx(tmp_path, pr_number=10, branch_name="feat/test")
         step = MonitorCIStep()
 
@@ -1598,8 +1446,6 @@ class TestBuildFixPromptEnhancements:
     """Verify _build_fix_prompt includes lint instructions and invariant rules."""
 
     def test_prompt_uses_scoped_commit_format(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         ctx = _make_ctx(tmp_path, pr_number=10)
         check = MagicMock()
         check.name = "tests"
@@ -1624,9 +1470,6 @@ class TestCommitStepAgentArtifacts:
     async def test_leaves_an_agents_untracked_note_out_of_the_commit(self, tmp_path: Path) -> None:
         """Against a real repo: only the note stays behind. A spec, a new `.claude/` file and an edit to a file the
         project tracks under the same name prefix are still committed (#1763)."""
-        import subprocess
-
-        from sova.core.steps.commit import CommitStep
 
         def git(*args: str) -> str:
             return subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True).stdout
@@ -1652,9 +1495,6 @@ class TestCommitStepAgentArtifacts:
     @pytest.mark.parametrize("rendered", [True, False])
     async def test_a_new_file_the_render_wrote_is_work_of_its_own(self, tmp_path: Path, rendered: bool) -> None:
         """Its source may be committed already, by the partial-work commit of a timed-out attempt (#1800)."""
-        from sova.core.steps.commit import CommitStep
-        from tests.process_fakes import git, init_git_project
-
         root = init_git_project(tmp_path / "worktree")
         git(root, "checkout", "-q", "-b", "feat")
         git(root, "commit", "-q", "--allow-empty", "-m", "chore(core): partial work")
@@ -1685,8 +1525,6 @@ class TestCommitStepIssueless:
 
     async def test_issueless_commit_uses_run_label(self, tmp_path: Path) -> None:
         """Issueless runs should use run_label in commit message, no Closes line."""
-        from sova.core.steps.commit import CommitStep
-
         ctx = _make_ctx(tmp_path, issue_number="", run_label="sprint-planning", worktree_dir=tmp_path / "worktree")
         ctx.task = None
         step = CommitStep()
@@ -1711,8 +1549,6 @@ class TestCommitStepIssueless:
 
     async def test_issueless_address_review_uses_run_label(self, tmp_path: Path) -> None:
         """Address-review without issue uses run_label for commit message."""
-        from sova.core.steps.commit import CommitStep
-
         ctx = _make_ctx(
             tmp_path,
             issue_number="",
@@ -1744,8 +1580,6 @@ class TestCommitStepIssueless:
 
     async def test_commit_failure_returns_error(self, tmp_path: Path) -> None:
         """RuntimeError during git commit should return a failed StepResult."""
-        from sova.core.steps.commit import CommitStep
-
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
         step = CommitStep()
 
@@ -1780,8 +1614,6 @@ class TestCommitStepJira:
 
     async def test_jira_commit_message_has_ticket_link(self, tmp_path: Path) -> None:
         """JIRA projects should emit JIRA: link instead of Closes #N."""
-        from sova.core.steps.commit import CommitStep
-
         ctx = _make_ctx(
             tmp_path,
             worktree_dir=tmp_path / "worktree",
@@ -1823,10 +1655,6 @@ class TestCommitStepJira:
 
 class TestPushStepExecute:
     async def test_execute_force_with_lease_when_diverged(self, tmp_path: Path) -> None:
-        from sova.core.steps.push import PushStep
-        from sova.git.branch import DivergenceCheck, DivergenceStatus
-        from sova.work.feed import FeedEventSeverity
-
         ctx = _make_ctx(tmp_path, branch_name="feat/test", worktree_dir=tmp_path / "worktree")
         step = PushStep()
 
@@ -1867,10 +1695,6 @@ class TestPushStepExecute:
         hook-skip decisions agree. Keyed on budget_remaining_fraction alone
         (not the composite resource_remaining_fraction), since wall-clock or
         LLM-call pressure must never disable validation on its own."""
-        from sova.config.models import AgentConfig
-        from sova.core.steps.push import PushStep
-        from sova.git.branch import DivergenceCheck, DivergenceStatus
-
         config = ProjectConfig(agent=AgentConfig(max_budget=Decimal("10.00")))
         ctx = _make_ctx(tmp_path, branch_name="feat/test", worktree_dir=tmp_path / "worktree", config=config)
         ctx.cost_usd = Decimal("9.50")  # 5% remaining, below the 8% skip-hooks threshold
@@ -1900,8 +1724,6 @@ class TestPushStepExecute:
 
     async def test_execute_rejects_empty_branch_name(self, tmp_path: Path) -> None:
         """An empty branch_name must fail fast without ever calling git_ops.push."""
-        from sova.core.steps.push import PushStep
-
         ctx = _make_ctx(tmp_path, branch_name="", worktree_dir=tmp_path / "worktree")
         step = PushStep()
 
@@ -1919,9 +1741,6 @@ class TestPushStepExecute:
         rejection, silently discarding it. The retry's own divergence check
         observing a different remote SHA than the first attempt must abort
         with a clear error instead of pushing again."""
-        from sova.core.steps.push import PushStep
-        from sova.git.branch import DivergenceCheck, DivergenceStatus
-
         ctx = _make_ctx(tmp_path, branch_name="feat/test", worktree_dir=tmp_path / "worktree")
         step = PushStep()
 
@@ -1958,9 +1777,6 @@ class TestPushStepExecute:
         gets rejected means a concurrent writer landed a real commit between
         the check and the push. This must surface as a clear error on the
         first attempt, never escalate to a force push."""
-        from sova.core.steps.push import PushStep
-        from sova.git.branch import DivergenceCheck, DivergenceStatus
-
         ctx = _make_ctx(tmp_path, branch_name="feat/test", worktree_dir=tmp_path / "worktree")
         step = PushStep()
 
@@ -1981,8 +1797,6 @@ class TestPushStepExecute:
         assert mock_push.await_args.kwargs["force"] is False
 
     async def test_validate_output_passes_with_commits(self, tmp_path: Path) -> None:
-        from sova.core.steps.push import PushStep
-
         ctx = _make_ctx(tmp_path, branch_name="feat/test", worktree_dir=tmp_path / "worktree")
         step = PushStep()
 
@@ -1993,8 +1807,6 @@ class TestPushStepExecute:
         assert gate.passed
 
     async def test_validate_output_fails_on_command_failure(self, tmp_path: Path) -> None:
-        from sova.core.steps.push import PushStep
-
         ctx = _make_ctx(tmp_path, branch_name="feat/test", worktree_dir=tmp_path / "worktree")
         step = PushStep()
 
@@ -2006,8 +1818,6 @@ class TestPushStepExecute:
         assert "Failed to count" in gate.reason
 
     async def test_validate_output_fails_on_bad_output(self, tmp_path: Path) -> None:
-        from sova.core.steps.push import PushStep
-
         ctx = _make_ctx(tmp_path, branch_name="feat/test", worktree_dir=tmp_path / "worktree")
         step = PushStep()
 

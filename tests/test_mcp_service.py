@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from enum import StrEnum
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -111,10 +115,6 @@ def test_validate_mcp_token_wrong_secret():
 
 def test_validate_mcp_token_expired():
     """Token validation fails for expired tokens."""
-    import hmac
-    import json
-    from datetime import datetime, timedelta, timezone
-
     secret = "test-secret-key-12345"
     run_id = 42
     exp = datetime.now(timezone.utc) - timedelta(hours=1)
@@ -188,9 +188,6 @@ async def test_get_gate_results(session: AsyncSession, seed_runs):
 @pytest.mark.asyncio
 async def test_get_pr_status(session: AsyncSession, seed_runs, monkeypatch):
     """get_pr_status returns PR state, CI checks, and review decision."""
-    from dataclasses import dataclass
-    from enum import StrEnum
-    from unittest.mock import AsyncMock
 
     class _CheckStatus(StrEnum):
         COMPLETED = "completed"
@@ -259,8 +256,6 @@ async def test_get_pr_status_no_pr(session: AsyncSession, seed_runs):
 @pytest.mark.asyncio
 async def test_get_issue_context(session: AsyncSession, seed_runs, monkeypatch):
     """get_issue_context returns issue body, labels, comments."""
-    from dataclasses import dataclass
-    from unittest.mock import AsyncMock, MagicMock
 
     @dataclass
     class _Task:

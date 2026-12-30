@@ -8,6 +8,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from sova.adapters.base import Task
+from sova.core.steps._spec_helpers import _replace_section, append_spec_section
+from sova.core.steps.address_review import AddressReviewStep, _format_findings_prompt, _load_spec_for_context
+from sova.core.steps.commit import is_agent_artifact
+from sova.core.steps.develop import DevelopStep, _append_implementation_notes, _load_spec_for_develop
+from sova.llm.models import LLMResult
+from sova.roles.reviewer import ReviewerRole, ReviewFinding, ReviewResult
 from tests.core_helpers import empty_review_snapshot
 
 # Uses the shared per-worker in-memory DB, emptied before each test
@@ -21,8 +28,6 @@ pytestmark = pytest.mark.usefixtures("reset_db_rows")
 
 
 def test_append_section_replaces_existing(tmp_path: Path) -> None:
-    from sova.core.steps._spec_helpers import append_spec_section
-
     specs_dir = tmp_path / ".claude" / "specs"
     specs_dir.mkdir(parents=True)
     spec_file = specs_dir / "42-feature.md"
@@ -43,8 +48,6 @@ def test_append_section_replaces_existing(tmp_path: Path) -> None:
 
 
 def test_append_section_returns_false_no_spec(tmp_path: Path) -> None:
-    from sova.core.steps._spec_helpers import append_spec_section
-
     result = append_spec_section("99", "Implementation Notes", "content", tmp_path)
     assert result is False
 
@@ -60,8 +63,6 @@ def test_append_section_returns_false_no_spec(tmp_path: Path) -> None:
 
 
 def test_spec_files_not_agent_artifact() -> None:
-    from sova.core.steps.commit import is_agent_artifact
-
     assert is_agent_artifact(".claude/specs/42-feature.md") is False
     assert is_agent_artifact(".claude/specs/100-another.md") is False
 
@@ -72,8 +73,6 @@ def test_spec_files_not_agent_artifact() -> None:
 
 
 async def test_develop_llm_failure_nonfatal(tmp_path: Path) -> None:
-    from sova.core.steps.develop import _append_implementation_notes
-
     specs_dir = tmp_path / ".claude" / "specs"
     specs_dir.mkdir(parents=True)
     spec_file = specs_dir / "42-feature.md"
@@ -100,8 +99,6 @@ async def test_develop_notes_stale_spec_leaves_a_stub(tmp_path: Path) -> None:
     happened against it. No LLM call is made for a stale spec, but a short stub
     is appended instead of leaving the spec untouched.
     """
-    from sova.core.steps.develop import _append_implementation_notes
-
     specs_dir = tmp_path / ".claude" / "specs"
     specs_dir.mkdir(parents=True)
     spec_file = specs_dir / "42-feature.md"
@@ -131,8 +128,6 @@ async def test_develop_notes_stale_spec_preserves_existing_real_notes(tmp_path: 
     existing section rather than appending to it, so without this guard the
     stub from a later stale run would erase the first run's real provenance.
     """
-    from sova.core.steps.develop import _append_implementation_notes
-
     specs_dir = tmp_path / ".claude" / "specs"
     specs_dir.mkdir(parents=True)
     spec_file = specs_dir / "42-feature.md"
@@ -161,8 +156,6 @@ async def test_develop_notes_unmatched_legacy_spec_leaves_a_distinct_stub(tmp_pa
     """A legacy spec with no issue-revision marker whose title no longer matches gets a
     stub that says it could not be matched, not that the issue changed: there is no hash
     proving a real change, only a title that no longer lines up."""
-    from sova.core.steps.develop import _append_implementation_notes
-
     specs_dir = tmp_path / ".claude" / "specs"
     specs_dir.mkdir(parents=True)
     spec_file = specs_dir / "42-feature.md"
@@ -192,8 +185,6 @@ async def test_develop_notes_skipped_when_task_unavailable(tmp_path: Path) -> No
     keeps a possibly-stale spec out of the implementation notes instead of
     skipping the freshness check.
     """
-    from sova.core.steps.develop import _append_implementation_notes
-
     specs_dir = tmp_path / ".claude" / "specs"
     specs_dir.mkdir(parents=True)
     spec_file = specs_dir / "42-feature.md"
@@ -224,8 +215,6 @@ async def test_develop_notes_skipped_when_task_unavailable(tmp_path: Path) -> No
 
 
 def test_format_findings_with_spec_context() -> None:
-    from sova.core.steps.address_review import _format_findings_prompt
-
     findings = [{"file": "api.py", "line": 10, "severity": 7, "category": "bug", "description": "Issue"}]
     prompt = _format_findings_prompt(findings, spec_context="## Design Decisions\nChose REST over GraphQL.")
 
@@ -241,8 +230,6 @@ def test_format_findings_with_spec_context() -> None:
 
 def test_replace_section_heading_not_found(tmp_path: Path) -> None:
     """Covers _replace_section returning unchanged text when heading not found."""
-    from sova.core.steps._spec_helpers import _replace_section
-
     text = "# Spec\n\n## Solution\nPlan.\n"
     result = _replace_section(text, "Nonexistent Heading", "New content")
     assert result == text
@@ -250,8 +237,6 @@ def test_replace_section_heading_not_found(tmp_path: Path) -> None:
 
 def test_replace_section_last_section(tmp_path: Path) -> None:
     """Covers _replace_section when the target is the last section (no next heading)."""
-    from sova.core.steps._spec_helpers import _replace_section
-
     text = "# Spec\n\n## Solution\nPlan.\n\n## Design Decisions\nOld decisions.\n"
     result = _replace_section(text, "Design Decisions", "New decisions.")
     assert "New decisions." in result
@@ -270,8 +255,6 @@ def test_replace_section_last_section(tmp_path: Path) -> None:
 
 
 def test_load_spec_for_context_returns_sections(tmp_path: Path) -> None:
-    from sova.core.steps.address_review import _load_spec_for_context
-
     specs_dir = tmp_path / ".claude" / "specs"
     specs_dir.mkdir(parents=True)
     spec_file = specs_dir / "42-feature.md"
@@ -285,16 +268,12 @@ def test_load_spec_for_context_returns_sections(tmp_path: Path) -> None:
 
 
 def test_load_spec_for_context_no_spec(tmp_path: Path) -> None:
-    from sova.core.steps.address_review import _load_spec_for_context
-
     ctx = _make_ctx(project_dir=tmp_path, working_dir=tmp_path)
     result = _load_spec_for_context(ctx)
     assert result == ""
 
 
 def test_load_spec_for_context_exception_returns_empty(tmp_path: Path) -> None:
-    from sova.core.steps.address_review import _load_spec_for_context
-
     ctx = _make_ctx(project_dir=tmp_path, working_dir=tmp_path)
     with patch(
         "sova.core.steps._spec_helpers.read_spec_sections",
@@ -311,9 +290,6 @@ def test_load_spec_for_context_exception_returns_empty(tmp_path: Path) -> None:
 
 async def test_develop_notes_git_diff_fails(tmp_path: Path) -> None:
     """Covers the diff_result.success=False path in _append_implementation_notes."""
-    from sova.core.steps.develop import _append_implementation_notes
-    from sova.llm.models import LLMResult
-
     specs_dir = tmp_path / ".claude" / "specs"
     specs_dir.mkdir(parents=True)
     spec_file = specs_dir / "42-feature.md"
@@ -348,9 +324,6 @@ async def test_develop_notes_git_diff_fails(tmp_path: Path) -> None:
 
 async def test_develop_notes_git_log_fails(tmp_path: Path) -> None:
     """Covers the log_result.success=False path in _append_implementation_notes."""
-    from sova.core.steps.develop import _append_implementation_notes
-    from sova.llm.models import LLMResult
-
     specs_dir = tmp_path / ".claude" / "specs"
     specs_dir.mkdir(parents=True)
     spec_file = specs_dir / "42-feature.md"
@@ -386,9 +359,6 @@ async def test_develop_notes_git_log_fails(tmp_path: Path) -> None:
 
 async def test_develop_step_execute_success(tmp_path: Path) -> None:
     """Covers DevelopStep.execute happy path including _append_implementation_notes call."""
-    from sova.core.steps.develop import DevelopStep
-    from sova.llm.models import LLMResult
-
     step = DevelopStep()
     ctx = _make_ctx(project_dir=tmp_path, working_dir=tmp_path)
 
@@ -421,8 +391,6 @@ async def test_develop_step_execute_success(tmp_path: Path) -> None:
 
 def test_reviewer_rationale_with_suggestion(tmp_path: Path) -> None:
     """Covers the f.suggestion branch in _append_review_rationale."""
-    from sova.roles.reviewer import ReviewerRole, ReviewFinding, ReviewResult
-
     specs_dir = tmp_path / ".claude" / "specs"
     specs_dir.mkdir(parents=True)
     spec_file = specs_dir / "42-feature.md"
@@ -454,8 +422,6 @@ def test_reviewer_rationale_with_suggestion(tmp_path: Path) -> None:
 
 def test_reviewer_rationale_no_line_number(tmp_path: Path) -> None:
     """Covers the loc branch when finding has no line number."""
-    from sova.roles.reviewer import ReviewerRole, ReviewFinding, ReviewResult
-
     specs_dir = tmp_path / ".claude" / "specs"
     specs_dir.mkdir(parents=True)
     spec_file = specs_dir / "42-feature.md"
@@ -496,8 +462,6 @@ def test_reviewer_rationale_no_line_number(tmp_path: Path) -> None:
 
 
 def test_load_spec_for_develop_exception_returns_empty(tmp_path: Path) -> None:
-    from sova.core.steps.develop import _load_spec_for_develop
-
     ctx = _make_ctx(project_dir=tmp_path, working_dir=tmp_path)
     with patch("sova.core.spec_utils.read_spec", side_effect=OSError("disk error")):
         content, note = _load_spec_for_develop(ctx)
@@ -512,8 +476,6 @@ def test_load_spec_for_develop_exception_returns_empty(tmp_path: Path) -> None:
 
 
 async def test_address_review_logs_spec_compression(tmp_path: Path) -> None:
-    from sova.core.steps.address_review import AddressReviewStep
-
     specs_dir = tmp_path / ".claude" / "specs"
     specs_dir.mkdir(parents=True)
     spec_file = specs_dir / "42-feature.md"
@@ -557,8 +519,6 @@ def _make_ctx(
     completed_steps: frozenset[str] | None = None,
 ) -> MagicMock:
     """Create a minimal mock ExecutionContext."""
-    from sova.adapters.base import Task
-
     ctx = MagicMock()
     ctx.role = "developer"
     ctx.issue_number = "42"
@@ -591,6 +551,4 @@ def _make_ctx(
 
 def test_sova_baseline_dir_is_agent_artifact() -> None:
     """The commit step never stages `.sova/`, so it must not count as the agent's work (#1402)."""
-    from sova.core.steps.commit import is_agent_artifact
-
     assert is_agent_artifact(".sova/test-baseline.json") is True

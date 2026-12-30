@@ -8,6 +8,8 @@ from decimal import Decimal
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from sova.config.registry import register_project, unregister_project
+from sova.dashboard.app import create_app
 from sova.db.models import TaskRun
 from sova.db.session import get_session
 
@@ -97,9 +99,6 @@ class TestReliabilityAPI:
 
 class TestReliabilityProjectScoped:
     async def test_project_scoped_page_and_api(self, tmp_path) -> None:
-        from sova.config.registry import register_project, unregister_project
-        from sova.dashboard.app import create_app
-
         app = create_app(multi_project=True)
         transport = ASGITransport(app=app)
         project_dir = tmp_path / "test-project"

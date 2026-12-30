@@ -6,7 +6,7 @@ import asyncio
 import re
 from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -14,6 +14,20 @@ from httpx import ASGITransport, AsyncClient
 from sova.adapters.base import AdapterError, NativeRelationships, Task, TaskState
 from sova.adapters.jira import JiraAdapter
 from sova.adapters.priority import Priority
+from sova.commands.catalog import get_canonical_dir
+from sova.dashboard.routers.dependencies import (
+    _PR_STATE_ACTIONS,
+    _PR_STATE_MAP,
+    _ConfigError,
+    _enrich_with_queue_position,
+    _fetch_agent_map,
+    _fetch_handoff_map,
+    _fetch_last_run_map,
+    _fetch_pr_map,
+    _parse_issue_int,
+)
+from sova.db.models import TaskRun
+from sova.db.session import get_session
 from sova.supervisor.dependency_graph import (
     _GRAPH_ISSUE_LIMIT,
     DependencyGraph,
@@ -28,6 +42,8 @@ from sova.supervisor.suitability import (
     RELATIONSHIPS_UNVERIFIED,
     assess_suitability,
 )
+from sova.work.pr_state import ComputedPRState
+from sova.work.state import state_color, state_label
 
 
 @pytest.fixture(autouse=True)
@@ -85,8 +101,6 @@ class TestParseDependencies:
 
     def test_spec_template_uses_code_dependencies_heading(self) -> None:
         """Spec templates must use '## Code Dependencies' to avoid collision."""
-        from sova.commands.catalog import get_canonical_dir
-
         repo_root = Path(__file__).resolve().parent.parent
         for template_path in [
             get_canonical_dir() / "spec.md",
@@ -583,8 +597,6 @@ def _patch_graph_config(mock_cfg):
 
 def _mock_graph_context(tasks: list[Task]):
     """Return context managers that patch config+adapter+build for API tests."""
-    from unittest.mock import MagicMock
-
     mock_cfg = MagicMock()
 
     async def _build(adapter, *, milestone=""):
@@ -644,9 +656,6 @@ class TestFetchPrMapUnknownState:
     @pytest.mark.asyncio
     async def test_missing_computed_state_label_follows_the_awaiting_review_fallback(self) -> None:
         """pr_state falls back to awaiting_review; the label and dot must not say "Unknown" beside it."""
-        from sova.dashboard.routers.dependencies import _fetch_pr_map
-        from sova.work.state import state_color, state_label
-
         mock_prs = [{"number": 1, "url": "", "linked_issues": [10]}]
         with patch("sova.work.pr_state.list_open_prs_with_state", return_value=mock_prs) as listing:
             result = await _fetch_pr_map(Path("/project"))
@@ -662,8 +671,6 @@ class TestFetchPrMap:
     async def test_conflicted_state_maps_through(self) -> None:
         """A merge-conflicted PR must not fall back to 'awaiting_review': that
         silently drops its red graph color and its Address PR action (issue #990)."""
-        from sova.dashboard.routers.dependencies import _fetch_pr_map
-
         mock_prs = [
             {"number": 7, "url": "", "computed_state": "conflicted", "state_label": "Conflicts", "linked_issues": [30]},
         ]
@@ -679,9 +686,6 @@ class TestFetchPrMap:
         merely-informational states like ci_running/draft. It must route to the
         rebase endpoint (attempt_auto_rebase), not address-pr: that command
         addresses review findings and CI failures, never merge conflicts."""
-        from sova.dashboard.routers.dependencies import _PR_STATE_ACTIONS, _PR_STATE_MAP
-        from sova.work.pr_state import ComputedPRState
-
         assert _PR_STATE_MAP[ComputedPRState.CONFLICTED] == "conflicted"
         actions = _PR_STATE_ACTIONS["conflicted"]
         assert actions != []
@@ -690,8 +694,6 @@ class TestFetchPrMap:
 
     @pytest.mark.asyncio
     async def test_pr_fetch_failure_returns_empty(self) -> None:
-        from sova.dashboard.routers.dependencies import _fetch_pr_map
-
         with patch(
             "sova.work.pr_state.list_open_prs_with_state",
             side_effect=RuntimeError("API error"),
@@ -711,24 +713,18 @@ class TestParseIssueInt:
         ],
     )
     def test_returns_none_for_invalid(self, raw: str | None) -> None:
-        from sova.dashboard.routers.dependencies import _parse_issue_int
-
         assert _parse_issue_int(raw) is None
 
 
 class TestFetchAgentMap:
     @pytest.mark.asyncio
     async def test_agent_fetch_failure_returns_empty(self) -> None:
-        from sova.dashboard.routers.dependencies import _fetch_agent_map
-
         with patch("sova.runs.lifecycle.get_unified_agents", side_effect=RuntimeError("fail")):
             result = await _fetch_agent_map()
         assert result == {}
 
     @pytest.mark.asyncio
     async def test_skips_agents_without_issue(self) -> None:
-        from sova.dashboard.routers.dependencies import _fetch_agent_map
-
         mock_data = {"agents": [{"issue": None, "run_id": 1, "role": "dev", "status": "running"}]}
         with patch("sova.runs.lifecycle.get_unified_agents", return_value=mock_data):
             result = await _fetch_agent_map()
@@ -736,8 +732,6 @@ class TestFetchAgentMap:
 
     @pytest.mark.asyncio
     async def test_handles_hash_prefix(self) -> None:
-        from sova.dashboard.routers.dependencies import _fetch_agent_map
-
         mock_data = {"agents": [{"issue": "#42", "run_id": 1, "role": "dev", "status": "running"}]}
         with patch("sova.runs.lifecycle.get_unified_agents", return_value=mock_data):
             result = await _fetch_agent_map()
@@ -746,8 +740,6 @@ class TestFetchAgentMap:
 
 class TestFetchHandoffMap:
     def test_builds_handoff_map(self) -> None:
-        from sova.dashboard.routers.dependencies import _fetch_handoff_map
-
         mock_handoffs = [
             {
                 "issue": "10",
@@ -766,31 +758,23 @@ class TestFetchHandoffMap:
         assert result[20]["next_action"] == "Integrate PR"
 
     def test_handoff_fetch_failure_returns_empty(self) -> None:
-        from sova.dashboard.routers.dependencies import _fetch_handoff_map
-
         with patch("sova.runs.handoff_store.get_all_handoffs", side_effect=OSError("fail")):
             result = _fetch_handoff_map(Path("/project"))
         assert result == {}
 
     def test_skips_handoffs_without_issue(self) -> None:
-        from sova.dashboard.routers.dependencies import _fetch_handoff_map
-
         mock_handoffs = [{"issue": None, "status": "awaiting_action", "next_actions": [{"label": "test"}]}]
         with patch("sova.runs.handoff_store.get_all_handoffs", return_value=mock_handoffs):
             result = _fetch_handoff_map(Path("/project"))
         assert result == {}
 
     def test_handles_hash_prefix(self) -> None:
-        from sova.dashboard.routers.dependencies import _fetch_handoff_map
-
         mock_handoffs = [{"issue": "#42", "status": "awaiting_action", "next_actions": [{"label": "Review"}]}]
         with patch("sova.runs.handoff_store.get_all_handoffs", return_value=mock_handoffs):
             result = _fetch_handoff_map(Path("/project"))
         assert 42 in result
 
     def test_filters_out_non_awaiting_action_status(self) -> None:
-        from sova.dashboard.routers.dependencies import _fetch_handoff_map
-
         mock_handoffs = [
             {"issue": "10", "status": "awaiting_action", "next_actions": [{"label": "Review"}]},
             {"issue": "20", "status": "completed", "next_actions": [{"label": "Address PR"}]},
@@ -806,18 +790,12 @@ class TestFetchHandoffMap:
 class TestFetchLastRunMap:
     @pytest.mark.asyncio
     async def test_last_run_fetch_failure_returns_empty(self, tmp_path: Path) -> None:
-        from sova.dashboard.routers.dependencies import _fetch_last_run_map
-
         with patch("sova.dashboard.routers.dependencies.get_session", side_effect=RuntimeError("no project")):
             result = await _fetch_last_run_map(tmp_path)
         assert result == {}
 
     @pytest.mark.asyncio
     async def test_returns_newest_terminal_run_per_issue(self, reset_db_rows, tmp_path: Path) -> None:
-        from sova.dashboard.routers.dependencies import _fetch_last_run_map
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session
-
         project_dir = str(tmp_path)
 
         async with await get_session(project_dir=project_dir) as session:
@@ -905,8 +883,6 @@ class TestDependencyAPI:
 
     @pytest.mark.asyncio
     async def test_graph_endpoint_config_error(self, client: AsyncClient) -> None:
-        from sova.dashboard.routers.dependencies import _ConfigError
-
         f1, f2, f3, f4 = _mock_fetch_context()
         with (
             patch(
@@ -939,8 +915,6 @@ class TestDependencyAPI:
     async def test_endpoint_error_status(
         self, client: AsyncClient, target: str, url: str, config_error: bool, status: int
     ) -> None:
-        from sova.dashboard.routers.dependencies import _ConfigError
-
         error = _ConfigError("bad config") if config_error else RuntimeError("boom")
         with patch(f"sova.dashboard.routers.dependencies.{target}", side_effect=error):
             resp = await client.get(url)
@@ -949,8 +923,6 @@ class TestDependencyAPI:
     @pytest.mark.asyncio
     async def test_graph_endpoint_queue_position_enrichment(self, client: AsyncClient) -> None:
         """Nodes in the task queue get queue_position; others do not."""
-        from unittest.mock import MagicMock
-
         tasks = [
             _task(1, title="Queued First"),
             _task(2, title="Queued Second"),
@@ -977,10 +949,6 @@ class TestDependencyAPI:
 
 class TestEnrichWithQueuePosition:
     def test_adds_queue_position_to_matching_nodes(self) -> None:
-        from unittest.mock import MagicMock
-
-        from sova.dashboard.routers.dependencies import _enrich_with_queue_position
-
         mock_cfg = MagicMock()
         mock_cfg.supervisor.task_queue = [5, 3]
         graph_dict = {"nodes": [{"id": 3}, {"id": 5}, {"id": 7}]}
@@ -991,18 +959,12 @@ class TestEnrichWithQueuePosition:
         assert "queue_position" not in graph_dict["nodes"][2]
 
     def test_config_failure_is_silent(self) -> None:
-        from sova.dashboard.routers.dependencies import _enrich_with_queue_position
-
         graph_dict = {"nodes": [{"id": 1}]}
         with patch("sova.dashboard.routers.dependencies.load_config", side_effect=RuntimeError("nope")):
             _enrich_with_queue_position(graph_dict, Path("/fake"))
         assert "queue_position" not in graph_dict["nodes"][0]
 
     def test_malformed_node_without_id_is_skipped(self) -> None:
-        from unittest.mock import MagicMock
-
-        from sova.dashboard.routers.dependencies import _enrich_with_queue_position
-
         mock_cfg = MagicMock()
         mock_cfg.supervisor.task_queue = [1, 2]
         graph_dict = {"nodes": [{"id": 1}, {"no_id_key": 2}, {"id": 2}]}

@@ -9,6 +9,8 @@ opts in explicitly.
 from __future__ import annotations
 
 import json
+import threading
+import time
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from typing import Any
@@ -16,8 +18,12 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from sova.llm import client
+from sova.llm.client import invoke, reset_provider
+from sova.llm.errors import LLMTimeoutError
 from sova.llm.models import BatchRequest, LLMResult
 from sova.llm.provider import LLMProvider
+from sova.llm.providers.claude_code import ClaudeCodeProvider
 from sova.utils.shell import ShellResult
 
 
@@ -58,8 +64,6 @@ def _cli_json() -> str:
 
 @pytest.fixture(autouse=True)
 def _reset_provider() -> Iterator[None]:
-    from sova.llm.client import reset_provider
-
     reset_provider()
     yield
     reset_provider()
@@ -67,8 +71,6 @@ def _reset_provider() -> Iterator[None]:
 
 @pytest.fixture
 def recording() -> Iterator[_RecordingProvider]:
-    from sova.llm import client
-
     provider = _RecordingProvider()
     client.set_provider(provider)
     with (
@@ -81,8 +83,6 @@ def recording() -> Iterator[_RecordingProvider]:
 
 class TestClientInvoke:
     async def test_an_explicit_opt_in_reaches_the_provider(self, recording: _RecordingProvider) -> None:
-        from sova.llm.client import invoke
-
         await invoke("Edit the files", tools=True)
 
         assert [call["tools"] for call in recording.calls] == [True]
@@ -116,8 +116,6 @@ class TestClaudeCliArgv:
     async def test_plain_invoke_runs_in_safe_mode_outside_the_checkout(
         self, mock_run: AsyncMock, tmp_path: Path
     ) -> None:
-        from sova.llm.providers.claude_code import ClaudeCodeProvider
-
         await ClaudeCodeProvider().invoke("Summarise this", cwd=tmp_path)
 
         argv = mock_run.call_args.args
@@ -126,10 +124,6 @@ class TestClaudeCliArgv:
         assert mock_run.call_args.kwargs["cwd"] != tmp_path
 
     async def test_one_deadline_covers_directory_preparation_and_the_subprocess(self, mock_run: AsyncMock) -> None:
-        import time
-
-        from sova.llm.providers.claude_code import ClaudeCodeProvider
-
         def slow_prepare() -> str:
             time.sleep(0.2)
             return "/tmp"
@@ -140,11 +134,6 @@ class TestClaudeCliArgv:
         assert 4.0 < mock_run.call_args.kwargs["timeout"] < 4.9
 
     async def test_a_stalled_directory_preparation_fails_within_the_timeout(self, mock_run: AsyncMock) -> None:
-        import threading
-
-        from sova.llm.errors import LLMTimeoutError
-        from sova.llm.providers.claude_code import ClaudeCodeProvider
-
         release = threading.Event()
         with patch("sova.llm.providers.claude_code._isolated_cwd", lambda: release.wait(5) or "/tmp"):
             with pytest.raises(LLMTimeoutError, match="isolated directory"):

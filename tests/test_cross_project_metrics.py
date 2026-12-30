@@ -7,11 +7,14 @@ import json
 import os
 import time
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 from structlog.testing import capture_logs
 
+from sova.dashboard.services.resource_service import get_cross_project_metrics
+from sova.monitoring import cross_project
 from sova.monitoring.cross_project import (
     MetricsSnapshotWriter,
     _aggregate_totals,
@@ -21,6 +24,7 @@ from sova.monitoring.cross_project import (
     read_cross_project_metrics,
     read_hub_metrics,
 )
+from sova.runs.pool import AgentState, ProjectAgents
 
 
 class TestSlugify:
@@ -151,29 +155,19 @@ class TestReadHubMetrics:
     """A hub answers from its registered projects and in-memory pools, never from snapshot files."""
 
     def setup_method(self) -> None:
-        from sova.monitoring import cross_project
-
         cross_project._idle_limit_cache.clear()
 
     def teardown_method(self) -> None:
-        from sova.monitoring import cross_project
-
         cross_project._idle_limit_cache.clear()
 
     @staticmethod
     def _pool(*issues: str, max_concurrent: int = 3):
-        from unittest.mock import MagicMock
-
-        from sova.runs.pool import AgentState, ProjectAgents
-
         pa = ProjectAgents(max_concurrent=max_concurrent)
         for run_id, issue in enumerate(issues, start=1):
             pa.agents[run_id] = AgentState(run_id=run_id, issue=issue, role="developer", process=MagicMock())
         return pa
 
     def _read(self, registered: dict[str, str], pools: dict, current: str = "alpha") -> dict:
-        from types import SimpleNamespace
-
         def _load(path: Path) -> SimpleNamespace:
             if path.name == "broken":
                 raise ValueError("bad config")
@@ -228,8 +222,6 @@ class TestReadHubMetrics:
         assert result["this_project"]["project_name"] == "api"
 
     def test_the_service_routes_a_request_with_a_slug_to_the_hub_reader(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.resource_service import get_cross_project_metrics
-
         with (
             patch("sova.monitoring.cross_project.read_hub_metrics", return_value={"hub": True}) as hub,
             patch("sova.monitoring.cross_project.read_cross_project_metrics", return_value={"hub": False}),

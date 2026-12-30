@@ -7,14 +7,17 @@ from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from sova.dashboard.services.mcp_service import RunNotFoundError
 from sova.db.models import TaskRun
 from sova.db.session import get_session
-from sova.runs.mcp_token import generate_mcp_token
+from sova.runs import pool as agent_pool
+from sova.runs.mcp_token import generate_mcp_token, get_or_generate_secret
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``).
@@ -276,10 +279,6 @@ async def test_mcp_endpoint_non_integer_run_id_returns_32602(client: AsyncClient
 
 @pytest.mark.asyncio
 async def test_mcp_endpoint_run_not_found_returns_32000(client: AsyncClient, mcp_headers, seed_runs, monkeypatch):
-    from unittest.mock import AsyncMock
-
-    from sova.dashboard.services.mcp_service import RunNotFoundError
-
     monkeypatch.setattr(
         "sova.dashboard.routers.mcp.mcp_service.get_budget", AsyncMock(side_effect=RunNotFoundError(seed_runs[0].id))
     )
@@ -293,8 +292,6 @@ async def test_mcp_endpoint_run_not_found_returns_32000(client: AsyncClient, mcp
 async def test_mcp_endpoint_tool_crash_returns_32603_without_detail(
     client: AsyncClient, mcp_headers, seed_runs, monkeypatch
 ):
-    from unittest.mock import AsyncMock
-
     monkeypatch.setattr(
         "sova.dashboard.routers.mcp.mcp_service.get_budget", AsyncMock(side_effect=RuntimeError("db password=x"))
     )
@@ -309,9 +306,6 @@ async def test_a_token_minted_for_the_startup_project_validates_on_a_single_proj
     client: AsyncClient, seed_runs, tmp_path, monkeypatch
 ):
     """The route checks a token against the startup project's secret, the one ``_resolve_mcp_env`` mints with."""
-    from sova.runs import pool as agent_pool
-    from sova.runs.mcp_token import get_or_generate_secret
-
     monkeypatch.setattr(agent_pool, "_default_project_dir", tmp_path)
     # No configured secret, so the secret is the one persisted under the project's .claude/ directory.
     no_secret = SimpleNamespace(mcp=SimpleNamespace(token_secret=""))
@@ -331,8 +325,6 @@ async def test_a_token_minted_for_the_startup_project_validates_on_a_single_proj
 @pytest.mark.asyncio
 async def test_a_missing_token_is_a_401_even_with_no_project(client: AsyncClient, monkeypatch):
     """The header is checked before the project is resolved, so a server with no project still answers 401."""
-    from sova.runs import pool as agent_pool
-
     monkeypatch.setattr(agent_pool, "_default_project_dir", None)
 
     response = await client.post("/api/mcp", json={"jsonrpc": "2.0", "method": "tools/list", "id": 1})

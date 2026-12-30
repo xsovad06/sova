@@ -9,19 +9,29 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from sqlalchemy import select
 
+from sova.config.loader import load_config
 from sova.core.context import ExecutionContext, TokenUsage
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
+from sova.core.steps.commit import CommitStep
 from sova.core.workflow import WorkflowEngine
+from sova.db.models import CostRecord, TaskRun
+from sova.db.session import get_session
 from sova.llm.models import (
     CostSource,
     LLMResult,
     StreamUsage,
+    build_claude_cli_result,
     claude_assistant_usage,
     combine_cost_sources,
     compute_model_cost,
     estimate_streamed_usage,
 )
+from sova.llm.phase_usage import PhaseTally
+from sova.runs.db import _finalize_task_run
+from sova.runs.output import _parse_stream_line
+from sova.runs.pool import AgentState
 
 
 @pytest.fixture
@@ -33,8 +43,6 @@ def mock_adapter() -> MagicMock:
 
 @pytest.fixture
 def ctx(tmp_path: Path, mock_adapter: MagicMock) -> ExecutionContext:
-    from sova.config.loader import load_config
-
     (tmp_path / "sova.toml").write_text("github_repo = 'test/repo'\n")
     cfg = load_config(tmp_path)
     return ExecutionContext(
@@ -278,9 +286,6 @@ class TestEngineAttribution:
 class TestCostRecordWrite:
     async def _engine_with_run(self, ctx: ExecutionContext) -> WorkflowEngine:
         """StepExecution.task_run_id is NOT NULL, so a real TaskRun is required."""
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session
-
         async with await get_session() as session:
             run = TaskRun(issue_number="123", role="developer", status="in_progress")
             session.add(run)
@@ -294,11 +299,6 @@ class TestCostRecordWrite:
 
     async def test_step_tokens_reach_the_cost_record(self, ctx: ExecutionContext) -> None:
         """End-to-end: a step's usage delta lands in the CostRecord token columns."""
-        from sqlalchemy import select
-
-        from sova.db.models import CostRecord
-        from sova.db.session import get_session
-
         engine = await self._engine_with_run(ctx)
         step_exec_id = await engine._create_step_execution("develop")
         result = StepResult(
@@ -330,11 +330,6 @@ class TestCostRecordWrite:
         assert rows[0].pre_compression_input_tokens is None
 
     async def test_reasoning_tokens_persist_when_reported(self, ctx: ExecutionContext) -> None:
-        from sqlalchemy import select
-
-        from sova.db.models import CostRecord
-        from sova.db.session import get_session
-
         engine = await self._engine_with_run(ctx)
         step_exec_id = await engine._create_step_execution("develop")
         result = StepResult(
@@ -352,11 +347,6 @@ class TestCostRecordWrite:
         assert rows[0].reasoning_tokens == 40
 
     async def _provider_rows(self, engine: WorkflowEngine, phase: str, result: StepResult) -> list:
-        from sqlalchemy import select
-
-        from sova.db.models import CostRecord
-        from sova.db.session import get_session
-
         step_exec_id = await engine._create_step_execution(phase)
         await engine._update_step_execution(step_exec_id, result, elapsed_ms=10)
         async with await get_session() as session:
@@ -377,8 +367,6 @@ class TestCostRecordWrite:
 
     async def test_commit_step_records_the_cost_of_its_subject_call(self, ctx: ExecutionContext) -> None:
         """The real CommitStep, git and the LLM mocked: no more tokens with a priced $0 (issue #1396)."""
-        from sova.core.steps.commit import CommitStep
-
         engine = await self._engine_with_run(ctx)
         ctx.resolved_model = None
         subject = LLMResult(
@@ -418,15 +406,11 @@ class TestPrimaryModelParsing:
     """build_claude_cli_result() records the model that did the work, not the CLI's own Haiku side calls."""
 
     def test_output_tokens_break_a_cost_tie(self) -> None:
-        from sova.llm.models import build_claude_cli_result
-
         data = {"modelUsage": {"a": {"outputTokens": 1}, "b": {"outputTokens": 9}}}
         assert build_claude_cli_result(data).model == "b"
 
     def test_malformed_entries_fall_back_to_listing_order(self) -> None:
         """A non-dict entry or a non-numeric field counts as zero, so the first listed model wins the tie."""
-        from sova.llm.models import build_claude_cli_result
-
         data = {"modelUsage": {"first": "junk", "second": {"costUSD": "1.0", "outputTokens": True}}}
         assert build_claude_cli_result(data).model == "first"
 
@@ -452,9 +436,6 @@ class TestTurnCounters:
 @pytest.mark.usefixtures("reset_db_rows")
 class TestNumTurnsCostRecord:
     async def _engine_with_run(self, ctx: ExecutionContext) -> WorkflowEngine:
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session
-
         async with await get_session() as session:
             run = TaskRun(issue_number="123", role="developer", status="in_progress")
             session.add(run)
@@ -467,11 +448,6 @@ class TestNumTurnsCostRecord:
         return engine
 
     async def _step_records(self, ctx: ExecutionContext, usage: TokenUsage) -> list:
-        from sqlalchemy import select
-
-        from sova.db.models import CostRecord
-        from sova.db.session import get_session
-
         engine = await self._engine_with_run(ctx)
         step_exec_id = await engine._create_step_execution("develop")
         result = StepResult(success=True, summary="done", cost_usd=Decimal("0.10"), usage=usage)
@@ -518,8 +494,6 @@ class _FakeClock:
 class TestPhaseTally:
     def test_a_repeated_message_id_is_one_model_call_counted_in_the_phase_of_its_first_event(self) -> None:
         """The marker's own message started in the old phase; the switch applies from the next message."""
-        from sova.llm.phase_usage import PhaseTally
-
         clock = _FakeClock()
         tally = PhaseTally(started_at=100.0, clock=clock)
         tally.observe(_assistant("m1", usage=_usage(1, 50, 5), text="thinking"))
@@ -538,8 +512,6 @@ class TestPhaseTally:
 
     def test_no_per_message_usage_snapshots_to_none(self) -> None:
         """A stream without per-message usage stores NULL, never a fabricated zero breakdown."""
-        from sova.llm.phase_usage import PhaseTally
-
         tally = PhaseTally(started_at=100.0, clock=_FakeClock())
         assert tally.snapshot() is None
         tally.observe(_assistant("m1"))
@@ -548,8 +520,6 @@ class TestPhaseTally:
 
     def test_snapshot_does_not_close_the_open_phase(self) -> None:
         """Snapshots are taken while the run is live too; reading one must not shift later durations."""
-        from sova.llm.phase_usage import PhaseTally
-
         clock = _FakeClock()
         tally = PhaseTally(started_at=100.0, clock=clock)
         tally.observe(_assistant("m1", usage=_usage(1, 1, 0)))
@@ -563,8 +533,6 @@ _FIXTURE = Path(__file__).parent / "fixtures" / "address_pr_two_markers.stream.j
 
 
 def _command_agent(role: str = "command:address-pr") -> Any:
-    from sova.runs.pool import AgentState
-
     return AgentState(run_id=1, issue="1336", role=role, process=MagicMock(), project_dir=Path("."))
 
 
@@ -576,8 +544,6 @@ class TestStreamReplay:
     """
 
     def test_phase_breakdown_from_a_recorded_stream(self) -> None:
-        from sova.runs.output import _parse_stream_line
-
         agent = _command_agent()
         for line in _FIXTURE.read_text(encoding="utf-8").splitlines():
             _parse_stream_line(line, agent)
@@ -596,8 +562,6 @@ class TestStreamReplay:
     def test_a_field_no_result_event_reported_stays_none(self) -> None:
         """build_claude_cli_result() fills a missing usage key with 0, so the parser must read the raw event: a
         result without usage, or with a malformed value, adds nothing and never turns NULL into 0."""
-        from sova.runs.output import _parse_stream_line
-
         agent = _command_agent()
         for event in (
             {"type": "result", "usage": {"input_tokens": 100, "output_tokens": 10}, "total_cost_usd": 1.0},
@@ -614,8 +578,6 @@ class TestStreamReplay:
         assert agent.last_result_cost == 1.4
 
     def test_num_turns_stays_none_when_no_result_event_reports_it(self) -> None:
-        from sova.runs.output import _parse_stream_line
-
         agent = _command_agent()
         _parse_stream_line(json.dumps({"type": "result", "total_cost_usd": 1.0}), agent)
         _parse_stream_line(json.dumps({"type": "result", "total_cost_usd": 2.0}), agent)
@@ -626,9 +588,6 @@ class TestStreamReplay:
 @pytest.mark.usefixtures("reset_db_rows")
 class TestFinalizeWritesTurnsAndPhases:
     async def _run(self, status: str) -> int:
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session
-
         async with await get_session() as session:
             run = TaskRun(issue_number="1336", role="command:address-pr", status=status)
             session.add(run)
@@ -637,8 +596,6 @@ class TestFinalizeWritesTurnsAndPhases:
             return run.id
 
     def _replayed_agent(self, run_id: int) -> Any:
-        from sova.runs.output import _parse_stream_line
-
         agent = _command_agent()
         agent.run_id = run_id
         agent.project_dir = None
@@ -647,12 +604,6 @@ class TestFinalizeWritesTurnsAndPhases:
         return agent
 
     async def test_finalize_writes_phase_usage_and_agent_record_turns(self) -> None:
-        from sqlalchemy import select
-
-        from sova.db.models import CostRecord, TaskRun
-        from sova.db.session import get_session
-        from sova.runs.db import _finalize_task_run
-
         run_id = await self._run("running")
         await _finalize_task_run(run_id, exit_code=0, agent=self._replayed_agent(run_id))
 

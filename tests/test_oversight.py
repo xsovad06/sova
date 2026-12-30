@@ -4,16 +4,24 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
-from unittest.mock import AsyncMock, patch
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from pydantic import ValidationError
+from sqlalchemy import select, text
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import StaticPool
 from structlog.testing import capture_logs
 
-from sova.config.models import OversightConfig
-from sova.db.models import OversightRunStatus
+from sova.config.loader import _NESTED_SECTIONS
+from sova.config.models import OversightConfig, TaskSourceConfig
+from sova.config.settings_meta import GROUP_ORDER, GROUPS
+from sova.db.models import Base, OversightFinding, OversightRun, OversightRunStatus
+from sova.db.session import _register_sqlite_pragmas
+from sova.llm.models import LLMResult
 from sova.oversight.agent import OversightAgent
 from tests.conftest import closing_stand_in
 
@@ -216,11 +224,6 @@ class TestOversightActionWiring:
     @pytest.mark.asyncio
     async def test_propose_issues_happy_path(self) -> None:
         """_propose_issues creates adapter, calls propose_issues, and triggers auto_triage."""
-        from unittest.mock import MagicMock
-
-        from sova.config.models import TaskSourceConfig
-        from sova.db.models import OversightFinding
-
         cfg = OversightConfig(wake_interval_minutes=1, auto_triage=True)
         agent = OversightAgent(config=cfg)
 
@@ -260,11 +263,6 @@ class TestOversightActionWiring:
     @pytest.mark.asyncio
     async def test_propose_issues_receives_the_agents_db_scope(self, tmp_path) -> None:
         """The action phase writes to the agent's own project database, not the caller's contextvar."""
-        from pathlib import Path
-        from unittest.mock import MagicMock
-
-        from sova.config.models import TaskSourceConfig
-
         agent = OversightAgent(config=OversightConfig(wake_interval_minutes=1), project_dir=str(tmp_path))
         mock_config = MagicMock()
         mock_config.github_repo = "owner/repo"
@@ -283,11 +281,6 @@ class TestOversightActionWiring:
     @pytest.mark.asyncio
     async def test_propose_issues_skips_jira_projects(self) -> None:
         """_propose_issues only creates adapters for GitHub-backed projects."""
-        from unittest.mock import MagicMock
-
-        from sova.config.models import TaskSourceConfig
-        from sova.db.models import OversightFinding
-
         cfg = OversightConfig(wake_interval_minutes=1)
         agent = OversightAgent(config=cfg)
 
@@ -354,8 +347,6 @@ class TestOversightActionWiring:
     async def test_auto_triage_skips_non_global(self) -> None:
         """_auto_triage skips local findings."""
 
-        from sova.db.models import OversightFinding
-
         cfg = OversightConfig(wake_interval_minutes=1)
         agent = OversightAgent(config=cfg)
 
@@ -375,10 +366,6 @@ class TestOversightActionWiring:
     @pytest.mark.asyncio
     async def test_auto_triage_timeout_kills_process(self) -> None:
         """_auto_triage kills the process on timeout."""
-        from unittest.mock import AsyncMock, MagicMock
-
-        from sova.db.models import OversightFinding
-
         cfg = OversightConfig(wake_interval_minutes=1)
         agent = OversightAgent(config=cfg)
 
@@ -404,11 +391,6 @@ class TestOversightActionWiring:
     @pytest.mark.asyncio
     async def test_propose_issues_exception_is_non_fatal(self) -> None:
         """_propose_issues catches and logs exceptions without propagating."""
-        from unittest.mock import MagicMock
-
-        from sova.config.models import TaskSourceConfig
-        from sova.db.models import OversightFinding
-
         cfg = OversightConfig(wake_interval_minutes=1)
         agent = OversightAgent(config=cfg)
 
@@ -435,8 +417,6 @@ class TestOversightActionWiring:
 
 class TestOversightRunModel:
     def test_model_fields(self) -> None:
-        from sova.db.models import OversightRun
-
         run = OversightRun(
             id="abc-123",
             status=OversightRunStatus.DONE,
@@ -469,8 +449,6 @@ class TestOversightRunModel:
 
 class TestOversightSettingsMeta:
     def test_oversight_group_exists(self) -> None:
-        from sova.config.settings_meta import GROUP_ORDER, GROUPS
-
         assert "oversight" in GROUPS
         assert "oversight" in GROUP_ORDER
 
@@ -482,8 +460,6 @@ class TestOversightSettingsMeta:
 
 class TestOversightConfigLoader:
     def test_oversight_in_nested_sections(self) -> None:
-        from sova.config.loader import _NESTED_SECTIONS
-
         assert "oversight" in _NESTED_SECTIONS
 
 
@@ -504,13 +480,6 @@ async def fk_session_factory() -> AsyncIterator[async_sessionmaker[AsyncSession]
     The shared test DB never registers the pragma, so it cannot catch a finding
     written before its OversightRun row exists.
     """
-    from sqlalchemy import text
-    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-    from sqlalchemy.pool import StaticPool
-
-    from sova.db.models import Base
-    from sova.db.session import _register_sqlite_pragmas
-
     engine = create_async_engine("sqlite+aiosqlite://", poolclass=StaticPool)
     _register_sqlite_pragmas(engine)
     async with engine.begin() as conn:
@@ -532,7 +501,6 @@ class TestRunRowLifecycle:
         session_calls: list[dict] | None = None,
     ) -> None:
         """Run one cycle on ``factory``; ``on_analysis`` runs as the LLM call starts, before it answers."""
-        from sova.llm.models import LLMResult
 
         async def _get_session(**kwargs: object) -> AsyncSession:
             if session_calls is not None:
@@ -562,10 +530,6 @@ class TestRunRowLifecycle:
         self, fk_session_factory: async_sessionmaker[AsyncSession]
     ) -> None:
         """The run row exists before analysis writes findings, and ends as one done row."""
-        from sqlalchemy import select
-
-        from sova.db.models import OversightFinding, OversightRun
-
         agent = OversightAgent(config=OversightConfig(enabled=True, wake_interval_minutes=1))
         findings = '[{"title": "CI flaky", "scope": "global", "severity": "warning"}]'
         await self._run_cycle(agent, fk_session_factory, findings)
@@ -587,10 +551,6 @@ class TestRunRowLifecycle:
         self, fk_session_factory: async_sessionmaker[AsyncSession]
     ) -> None:
         """A row inserted only once analysis finishes, or inserted as done, fails here."""
-        from sqlalchemy import select
-
-        from sova.db.models import OversightRun
-
         seen: list[list[OversightRunStatus]] = []
 
         async def _capture_status() -> None:
@@ -610,10 +570,6 @@ class TestRunRowLifecycle:
     async def test_failed_start_insert_falls_back_to_one_row_at_the_end(
         self, fk_session_factory: async_sessionmaker[AsyncSession]
     ) -> None:
-        from sqlalchemy import select
-
-        from sova.db.models import OversightRun
-
         agent = OversightAgent(config=OversightConfig(enabled=True, wake_interval_minutes=1))
         with patch.object(agent, "_start_run", new_callable=AsyncMock):
             await self._run_cycle(agent, fk_session_factory, "[]")
@@ -625,8 +581,6 @@ class TestRunRowLifecycle:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("exc", [SQLAlchemyError("boom"), OSError("disk")])
     async def test_start_run_swallows_db_failure(self, exc: Exception) -> None:
-        from datetime import datetime, timezone
-
         agent = OversightAgent(config=OversightConfig(wake_interval_minutes=1))
         with capture_logs() as logs, patch("sova.oversight.agent.get_session", side_effect=exc):
             await agent._start_run("run-x", 1, datetime.now(timezone.utc))

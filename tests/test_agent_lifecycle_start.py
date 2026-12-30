@@ -10,22 +10,43 @@ import json
 import os
 import subprocess
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.exc import OperationalError
 from structlog.testing import capture_logs
 
+from sova.adapters.base import Task
+from sova.adapters.github import _ISSUE_FIELDS
+from sova.config.loader import load_config
+from sova.config.models import ProjectConfig
+from sova.dashboard.services.work_service import get_work_detail, get_work_history
 from sova.db.models import TaskRun
 from sova.db.session import get_session
+from sova.db.session import get_session as real_get_session
+from sova.git import pr
 from sova.git.artifact_exclusions import STASH_EXCLUDED_PATHS, exclude_pathspecs, unstage_command
-from sova.runs.lifecycle import start_command
+from sova.git.branch import sync_branch
+from sova.git.pr import find_pr_for_issue_checked
+from sova.ipc.codex_runtime import CodexRuntime
+from sova.llm import keyring_store
+from sova.roles.dispatcher import BUILTIN_ROLE_NAMES
+from sova.runs import db as agent_db
+from sova.runs import lifecycle as agent_lifecycle
+from sova.runs.context import _locate_issue_worktree, _resolve_issue_worktree, command_args_error
+from sova.runs.handoff_store import build_action_command
+from sova.runs.lifecycle import _LaunchPlan, _recover_last_pr_number, start_agent, start_command
 from sova.runs.pool import ProjectAgents
 from sova.runs.resource import cancel_background_tasks
+from sova.runs.validation import UNKNOWN_ROLE, _check_issue_conflict
+from sova.supervisor import github_quota
 from sova.utils import agent_leases
-from tests.process_fakes import FakeAgentProcess, FakeAgentRuntime, FakeGh, add_issue_worktree
+from tests.process_fakes import FakeAgentProcess, FakeAgentRuntime, FakeGh, add_issue_worktree, git
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``). A test here that leaves a
@@ -46,8 +67,6 @@ def direct_spawn(fake_runtime: FakeAgentRuntime, monkeypatch: pytest.MonkeyPatch
 
     Returns the recorded calls. Each process stays alive until the test or ``fake_runtime``'s teardown finishes it.
     """
-    from sova.runs import lifecycle as agent_lifecycle
-
     calls: list[dict] = []
 
     async def spawn(cmd_parts: list[str], cwd: str | Path, **kwargs: object) -> FakeAgentProcess:
@@ -86,8 +105,6 @@ def researched_on_github(launch_read_through_gh: FakeGh, monkeypatch: pytest.Mon
 
     Only the launch read (every issue field) is scripted here, so a test still scripts the transition's label read.
     """
-    from sova.adapters.github import _ISSUE_FIELDS
-
     monkeypatch.setenv("SOVA_GITHUB_REPO", "owner/repo")
     for number in _RESEARCHED_ISSUES:
         launch_read_through_gh.respond_json(
@@ -105,8 +122,6 @@ async def _task_run(run_id: int) -> TaskRun:
 
 async def _transitions_settled() -> None:
     """Await the start's background move of the issue to in progress, leaving the agent's own tasks running."""
-    from sova.runs import lifecycle as agent_lifecycle
-
     pending = [t for t in agent_lifecycle._background_tasks if "_transition_to_in_progress" in repr(t.get_coro())]
     await asyncio.gather(*pending)
 
@@ -118,8 +133,6 @@ class TestStartAgentRecordsTheRun:
     async def test_a_start_records_a_running_run_with_its_pid_and_moves_the_issue(
         self, project_agents: ProjectAgents, direct_spawn: list[dict], fake_gh: FakeGh
     ) -> None:
-        from sova.runs.lifecycle import start_agent
-
         fake_gh.respond_json("issue", "view", "74", payload={"labels": [{"name": "agent:researched"}]})
         fake_gh.respond("api", "repos/owner/repo/issues/74", "--method PATCH", stdout="{}")
 
@@ -140,8 +153,6 @@ class TestStartAgentRecordsTheRun:
     async def test_a_second_start_for_the_same_issue_is_refused(
         self, project_agents: ProjectAgents, direct_spawn: list[dict]
     ) -> None:
-        from sova.runs.lifecycle import start_agent
-
         first = await start_agent("73", role="developer")
         second = await start_agent("73", role="developer")
         other = await start_agent("74", role="developer")
@@ -178,8 +189,6 @@ async def _only_task_run() -> TaskRun:
 
 
 async def _task_run_count() -> int:
-    from sqlalchemy import func
-
     async with await get_session() as session:
         return await session.scalar(select(func.count()).select_from(TaskRun))
 
@@ -194,8 +203,6 @@ class TestDuplicateAgentPrevention:
         The cancel arrives while the child is being spawned, so it is delivered at the start's next await: the pid
         write.
         """
-        from sova.runs import lifecycle as agent_lifecycle
-        from sova.runs.lifecycle import start_agent
 
         async def spawn_then_cancel(cmd_parts: list[str], cwd: str | Path, **kwargs: object) -> FakeAgentProcess:
             task = asyncio.current_task()
@@ -251,8 +258,6 @@ class TestDuplicateAgentPrevention:
         repo_context_agent: bool,
         extra_env: dict | None,
     ) -> None:
-        from sova.runs.lifecycle import start_agent
-
         monkeypatch.setenv("CODEX_API_KEY", "codex-secret")
         monkeypatch.setenv("SOVA_REVIEW_REPO_CONTEXT_AGENT", "true" if repo_context_agent else "false")
 
@@ -266,8 +271,6 @@ class TestDuplicateAgentPrevention:
         self, project_agents: ProjectAgents, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """If process spawn fails, the pre-created TaskRun should be marked failed."""
-        from sova.runs import lifecycle as agent_lifecycle
-        from sova.runs.lifecycle import start_agent
 
         async def failing_spawn(cmd_parts: list[str], cwd: str | Path, **kwargs: object) -> FakeAgentProcess:
             raise OSError("spawn failed")
@@ -287,8 +290,6 @@ class TestDuplicateAgentPrevention:
         self, project_agents: ProjectAgents, direct_spawn: list[dict], fake_gh: FakeGh, git_project: Path
     ) -> None:
         """With no issue but a PR, the issue comes from the PR and the run starts in the PR branch's worktree."""
-        from sova.runs.lifecycle import start_agent
-
         worktree = add_issue_worktree(git_project, "55", "fix/issue-55")
         _script_pr(fake_gh, 332, branch="fix/issue-55", closes=55)
 
@@ -305,10 +306,6 @@ class TestDuplicateAgentPrevention:
 
     async def test_recover_pr_number_returns_none_on_db_error(self, tmp_path: Path) -> None:
         """_recover_last_pr_number must return None (not raise) when the DB query fails."""
-        from unittest.mock import patch
-
-        from sova.runs.lifecycle import _recover_last_pr_number
-
         with patch("sova.runs.lifecycle.get_session", side_effect=RuntimeError("db boom")):
             result = await _recover_last_pr_number("42", tmp_path / "proj")
 
@@ -321,10 +318,6 @@ class TestDuplicateAgentPrevention:
         run exited nonzero and was classified "interrupted"/"failed", both of which
         this query already covered.
         """
-        from unittest.mock import patch
-
-        from sova.runs.lifecycle import _recover_last_pr_number
-
         async with await get_session() as session:
             async with session.begin():
                 session.add(
@@ -351,8 +344,6 @@ class TestDuplicateAgentPrevention:
         self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, direct_spawn: list[dict]
     ) -> None:
         """start_command() should reject if the same issue already has an active agent."""
-        from sova.runs.lifecycle import start_agent
-
         first = await start_agent("16", role="reviewer")
         result = await start_command("integrate-pr", {"issue": "16"})
 
@@ -363,11 +354,6 @@ class TestDuplicateAgentPrevention:
 
     async def test_check_issue_conflict_degrades_on_db_failure(self) -> None:
         """_check_issue_conflict should return None (no conflict) if DB query fails."""
-        from unittest.mock import patch
-
-        from sova.runs.pool import ProjectAgents
-        from sova.runs.validation import _check_issue_conflict
-
         pa = ProjectAgents()
 
         with patch("sova.runs.validation.get_session", side_effect=RuntimeError("DB down")):
@@ -377,13 +363,6 @@ class TestDuplicateAgentPrevention:
 
     async def test_check_issue_conflict_auto_recovers_dead_pid(self) -> None:
         """_check_issue_conflict should mark dead-PID DB runs as interrupted."""
-        from unittest.mock import patch
-
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session as real_get_session
-        from sova.runs.pool import ProjectAgents
-        from sova.runs.validation import _check_issue_conflict
-
         pa = ProjectAgents()
 
         async with await real_get_session() as session:
@@ -411,11 +390,6 @@ class TestDuplicateAgentPrevention:
 
     async def test_check_issue_conflict_force_skips_live_external(self) -> None:
         """_check_issue_conflict with force=True should skip live external agents."""
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session as real_get_session
-        from sova.runs.pool import ProjectAgents
-        from sova.runs.validation import _check_issue_conflict
-
         pa = ProjectAgents()
 
         async with await real_get_session() as session:
@@ -456,13 +430,6 @@ class TestTriageLaunchCredentials:
         seed_config: Callable[..., None],
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        from unittest.mock import AsyncMock, patch
-
-        from sova.adapters.base import Task
-        from sova.ipc.codex_runtime import CodexRuntime
-        from sova.runs import lifecycle as agent_lifecycle
-        from tests.process_fakes import FakeAgentProcess
-
         seed_config(
             tmp_path,
             agent={"runtime": "codex"},
@@ -529,13 +496,6 @@ class TestTriageLaunchCredentials:
     async def test_resume_stops_when_saved_role_cannot_be_read(
         self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, direct_spawn: list[dict]
     ) -> None:
-        from unittest.mock import AsyncMock, patch
-
-        from sqlalchemy.exc import OperationalError
-
-        from sova.runs import db as agent_db
-        from sova.runs import lifecycle as agent_lifecycle
-
         with (
             patch.object(agent_db, "get_session", AsyncMock(side_effect=OperationalError(None, None, OSError()))),
             patch.object(agent_lifecycle, "fetch_launch_task", new_callable=AsyncMock) as fetch_task,
@@ -560,13 +520,6 @@ class TestTriageLaunchCredentials:
         monkeypatch: pytest.MonkeyPatch,
         fake_runtime: FakeAgentRuntime,
     ) -> None:
-        from types import SimpleNamespace
-        from unittest.mock import AsyncMock, Mock, patch
-
-        from sova.dashboard.services.work_service import get_work_detail, get_work_history
-        from sova.llm import keyring_store
-        from sova.runs import lifecycle as agent_lifecycle
-
         seed_config(
             tmp_path,
             agent={"runtime": "codex"},
@@ -611,10 +564,6 @@ class TestTriageLaunchCredentials:
         seed_config: Callable[..., None],
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        from unittest.mock import AsyncMock, patch
-
-        from sova.runs import lifecycle as agent_lifecycle
-
         seed_config(
             tmp_path,
             agent={"runtime": "codex"},
@@ -663,10 +612,6 @@ class TestAPersonsStartMovesABlockedIssueToReview:
         monkeypatch: pytest.MonkeyPatch,
     ) -> list[bool]:
         """Issue 80 with a worktree for PR 88's branch; returns, per spawn, whether the issue had moved by then."""
-        from sova.git import pr
-        from sova.runs import lifecycle as agent_lifecycle
-        from sova.supervisor import github_quota
-
         pr._find_pr_cache.clear()  # module-level: PR 88 found by one test must not answer the next
         # Trackers are process-wide: a rate limit hit left by an earlier test would skip the branch search.
         monkeypatch.setattr(github_quota, "get_github_quota_tracker", lambda *_: github_quota.GitHubQuotaTracker())
@@ -708,8 +653,6 @@ class TestAPersonsStartMovesABlockedIssueToReview:
 
     @staticmethod
     async def _start(kind: str, *, autonomous: bool = False) -> dict:
-        from sova.runs.lifecycle import start_agent
-
         if kind == "address-pr":
             return await start_command("address-pr", {"issue": "80", "pr": 88}, autonomous=autonomous)
         pr_number = None if kind == "reviewer-finds-pr" else 88
@@ -723,8 +666,6 @@ class TestAPersonsStartMovesABlockedIssueToReview:
         self, fake_gh: FakeGh, spawn_sees: list[bool], pull: dict, started: bool
     ) -> None:
         """POST /agents/start enforces suitability, which refuses human-only: the move answers that refusal."""
-        from sova.runs.lifecycle import start_agent
-
         self._script(fake_gh, "agent:human-only", **pull)
 
         result = await start_agent("80", role="developer", pr_number=88, enforce_suitability=True, autonomous=False)
@@ -800,9 +741,6 @@ class TestAPersonsStartMovesABlockedIssueToReview:
         assert (await self._start("reviewer"))["notice"] == "Removed needs-spec from #80"
 
     async def test_a_pr_opened_after_a_cached_miss_is_found(self, fake_gh: FakeGh, git_project: Path) -> None:
-        from sova.config.loader import load_config
-        from sova.git.pr import find_pr_for_issue_checked
-
         fake_gh.respond_json("pr", "list", payload=[])
         github_user = load_config(git_project).github_user
         assert await find_pr_for_issue_checked("80", repo="owner/repo", github_user=github_user) is None
@@ -831,8 +769,6 @@ class TestAPersonsStartMovesABlockedIssueToReview:
         self, fake_gh: FakeGh, spawn_sees: list[bool], options: dict[str, bool], pr_number: int | None
     ) -> None:
         """Neither a force start nor "Launch anyway" runs an agent on it."""
-        from sova.runs.lifecycle import start_agent
-
         self._script(fake_gh, "agent:human-only", "type: epic")
 
         result = await start_agent(
@@ -998,8 +934,6 @@ class TestStartCommandWorktreeResolution:
         self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, git_project: Path
     ) -> None:
         """#1666: worktrees/42 holds PR 10's branch with no commits of its own; nothing is spawned to edit it."""
-        from tests.process_fakes import git
-
         git(git_project, "update-ref", "refs/remotes/origin/main", "main")
         worktree = git_project / ".claude" / "worktrees" / "42"
         git(git_project, "worktree", "add", "-q", "-b", "feat/issue-42", str(worktree))
@@ -1013,10 +947,6 @@ class TestStartCommandWorktreeResolution:
 
     async def test_resolve_issue_worktree_recreates_broken_worktree(self, tmp_path: Path) -> None:
         """An issue-based worktree with broken git linkage is recreated when the branch is known."""
-        from dataclasses import dataclass
-        from unittest.mock import AsyncMock, patch
-
-        from sova.runs.context import _resolve_issue_worktree
 
         @dataclass
         class FakeWorktreeInfo:
@@ -1046,10 +976,6 @@ class TestStartCommandWorktreeResolution:
 
     async def test_resolve_issue_worktree_branch_fallback_filters_main(self, tmp_path: Path) -> None:
         """_resolve_issue_worktree skips branch worktree if it equals project_dir."""
-        from unittest.mock import AsyncMock, patch
-
-        from sova.runs.context import _resolve_issue_worktree
-
         with patch(
             "sova.runs.context.find_worktree_by_branch",
             new_callable=AsyncMock,
@@ -1060,10 +986,6 @@ class TestStartCommandWorktreeResolution:
 
     async def test_resolve_issue_worktree_branch_fallback_error(self, tmp_path: Path) -> None:
         """_resolve_issue_worktree handles branch lookup errors gracefully."""
-        from unittest.mock import AsyncMock, patch
-
-        from sova.runs.context import _resolve_issue_worktree
-
         with patch(
             "sova.runs.context.find_worktree_by_branch",
             new_callable=AsyncMock,
@@ -1074,10 +996,6 @@ class TestStartCommandWorktreeResolution:
 
     async def test_resolve_issue_worktree_frees_branch_from_main(self, tmp_path: Path) -> None:
         """When branch is checked out in main repo, stash, switch to default branch, create worktree, pop stash."""
-        from dataclasses import dataclass
-        from unittest.mock import AsyncMock, call, patch
-
-        from sova.runs.context import _locate_issue_worktree
 
         @dataclass
         class FakeWorktreeInfo:
@@ -1168,11 +1086,6 @@ class TestStartCommandWorktreeResolution:
 
     async def test_resolve_issue_worktree_skips_pop_when_only_runtime_files_are_dirty(self, tmp_path: Path) -> None:
         """Runtime files make the checkout dirty but stay out of the stash, so nothing is popped (#1402)."""
-        from types import SimpleNamespace
-        from unittest.mock import AsyncMock, patch
-
-        from sova.runs.context import _locate_issue_worktree
-
         wt_path = tmp_path / ".claude" / "worktrees" / "pr-99"
         mock_shell = AsyncMock(
             side_effect=[
@@ -1209,10 +1122,6 @@ class TestStartCommandWorktreeResolution:
 
     async def test_resolve_issue_worktree_returns_project_dir_on_switch_failure(self, tmp_path: Path) -> None:
         """When git checkout fails, stash is popped and project_dir returned without attempting create_worktree."""
-        from unittest.mock import AsyncMock, patch
-
-        from sova.runs.context import _locate_issue_worktree
-
         mock_shell = AsyncMock()
         dirty_result = AsyncMock()
         dirty_result.success = True
@@ -1270,10 +1179,6 @@ class TestStartCommandWorktreeResolution:
 
     async def test_resolve_issue_worktree_clean_tree_skips_stash(self, tmp_path: Path) -> None:
         """Clean working tree: git status --porcelain returns empty, so stash is skipped entirely."""
-        from dataclasses import dataclass
-        from unittest.mock import AsyncMock, patch
-
-        from sova.runs.context import _locate_issue_worktree
 
         @dataclass
         class FakeWorktreeInfo:
@@ -1339,8 +1244,6 @@ class TestStartCommandValidatesItsInput:
         ],
     )
     def test_args_are_allowlisted_scalars(self, args: dict | None, accepted: bool) -> None:
-        from sova.runs.context import command_args_error
-
         assert (command_args_error(args) is None) is accepted
 
     @pytest.mark.parametrize(
@@ -1357,8 +1260,6 @@ class TestStartCommandValidatesItsInput:
         ],
     )
     def test_every_callers_real_args_are_accepted(self, args: dict | None) -> None:
-        from sova.runs.context import command_args_error
-
         assert command_args_error(args) is None
 
 
@@ -1369,8 +1270,6 @@ class TestStartCommandValidatesItsInput:
 
 class TestBuildActionCommand:
     def test_falls_back_to_pr_as_issue(self) -> None:
-        from sova.runs.handoff_store import build_action_command
-
         result = build_action_command(
             {
                 "mode": "agent",
@@ -1385,8 +1284,6 @@ class TestBuildActionCommand:
     )
     def test_claude_command_is_reduced_to_its_name(self, raw: str | None, name: str) -> None:
         """A handoff action stores the slash form; start_command() takes only a catalog name."""
-        from sova.runs.handoff_store import build_action_command
-
         result = build_action_command({"mode": "claude-command", "command": raw, "args": {"pr": 99}})
         assert result == {"type": "claude-command", "command": name, "args": {"pr": 99}}
 
@@ -1400,10 +1297,6 @@ class TestBuildActionCommand:
 class TestSyncBranchWorktreeConflict:
     async def test_already_used_by_worktree_pops_stash_when_dirty(self, tmp_path: Path) -> None:
         """When branch is in active use by another worktree and we stashed, stash must be popped."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.git.branch import sync_branch
-
         checkout_fail = MagicMock()
         checkout_fail.success = False
         checkout_fail.stderr = "fatal: 'main' is already used by worktree at '/some/path'"
@@ -1437,10 +1330,6 @@ class TestSyncBranchWorktreeConflict:
 
     async def test_already_used_by_worktree_ref_update_fails(self, tmp_path: Path) -> None:
         """When fetch refspec fails, should log warning but not raise."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.git.branch import sync_branch
-
         checkout_fail = MagicMock()
         checkout_fail.success = False
         checkout_fail.stderr = "fatal: 'main' is already used by worktree at '/some/path'"
@@ -1485,9 +1374,6 @@ class TestLaunchPlanRepr:
     """Every launch stage holds the plan, so a logged plan must not print the credentials it carries."""
 
     def test_hides_the_github_token_and_the_config_secrets(self, project_agents: ProjectAgents) -> None:
-        from sova.config.models import ProjectConfig
-        from sova.runs.lifecycle import _LaunchPlan
-
         plan = _LaunchPlan(
             pa=project_agents,
             cfg=ProjectConfig(task_source={"jira_api_token": "secret-jira-token"}),
@@ -1517,10 +1403,6 @@ class TestStartAgentRefusesAnUnknownRole:
     async def test_api_refuses_an_unknown_role_and_lists_the_valid_ones(
         self, client: AsyncClient, fake_runtime: FakeAgentRuntime
     ) -> None:
-        from sqlalchemy import func, select
-
-        from sova.roles.dispatcher import BUILTIN_ROLE_NAMES
-
         resp = await client.post("/api/agents/start", json={"issue": "42", "role": "address"})
 
         assert resp.status_code == 400
@@ -1539,9 +1421,6 @@ class TestStartAgentRefusesAnUnknownRole:
         self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, direct_spawn: list[dict], role: str
     ) -> None:
         """The role comes from the stored run, not the request, so the check on a requested role never sees it."""
-        from sova.runs.lifecycle import start_agent
-        from sova.runs.validation import UNKNOWN_ROLE
-
         async with await get_session() as session, session.begin():
             stored = TaskRun(issue_number="42", role=role, status="failed")
             session.add(stored)

@@ -10,7 +10,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from structlog.testing import capture_logs
 
-from sova.ipc.handoff import DashboardHandoff
+from sova.config.models import ProjectConfig, TaskSourceConfig
+from sova.dashboard.services.work_item_service import _open_pr_issues
+from sova.git.pr import get_pr_review_data
+from sova.ipc.handoff import DashboardHandoff, write_handoff_file
+from sova.work import pr_state
 from sova.work.pr_state import (
     ComputedPRState,
     _age_seconds,
@@ -19,6 +23,7 @@ from sova.work.pr_state import (
     _extract_linked_issue,
     _extract_review_logins,
     _logged_closing_ties,
+    _record_state_transitions,
     _stale_bot_review_state,
     _summarize_ci,
     compute_pr_state,
@@ -694,15 +699,11 @@ class TestGetPrReviewData:
 
     @pytest.mark.asyncio
     async def test_empty_list_returns_empty(self) -> None:
-        from sova.git.pr import get_pr_review_data
-
         result = await get_pr_review_data([], repo="owner/repo")
         assert result == {}
 
     @pytest.mark.asyncio
     async def test_parses_thread_counts(self, monkeypatch) -> None:
-        from sova.git.pr import get_pr_review_data
-
         graphql_response = {
             "data": {
                 "repository": {
@@ -737,8 +738,6 @@ class TestGetPrReviewData:
 
     @pytest.mark.asyncio
     async def test_returns_none_per_pr_on_failure(self, monkeypatch) -> None:
-        from sova.git.pr import get_pr_review_data
-
         mock_run = AsyncMock()
         mock_run.return_value.success = False
         mock_run.return_value.stderr = "error"
@@ -750,8 +749,6 @@ class TestGetPrReviewData:
 
     @pytest.mark.asyncio
     async def test_returns_none_per_pr_on_bad_json(self, monkeypatch) -> None:
-        from sova.git.pr import get_pr_review_data
-
         mock_run = AsyncMock()
         mock_run.return_value.success = True
         mock_run.return_value.stdout = "not json"
@@ -764,8 +761,6 @@ class TestGetPrReviewData:
     @pytest.mark.asyncio
     async def test_handles_data_null_response(self, monkeypatch) -> None:
         """A full-response GraphQL error (data: null) is unknown for every requested PR."""
-        from sova.git.pr import get_pr_review_data
-
         graphql_response = {"data": None, "errors": [{"message": "something went wrong"}]}
         mock_run = AsyncMock()
         mock_run.return_value.success = True
@@ -779,8 +774,6 @@ class TestGetPrReviewData:
     @pytest.mark.asyncio
     async def test_detects_bot_review_superseded_by_new_commit(self, monkeypatch) -> None:
         """get_pr_review_data surfaces head SHA and the bot CR review's commit SHA."""
-        from sova.git.pr import get_pr_review_data
-
         graphql_response = {
             "data": {
                 "repository": {
@@ -815,8 +808,6 @@ class TestGetPrReviewData:
     @pytest.mark.asyncio
     async def test_review_history_truncation_is_surfaced(self, monkeypatch) -> None:
         """A last-30 window missing older reviews must set review_history_truncated."""
-        from sova.git.pr import get_pr_review_data
-
         graphql_response = {
             "data": {
                 "repository": {
@@ -845,8 +836,6 @@ class TestGetPrReviewData:
     async def test_detects_classic_coderabbit_login_without_bot_suffix(self, monkeypatch) -> None:
         """CodeRabbit's classic login ('coderabbitai', no [bot] suffix) must still
         populate bot_cr_commit_sha, matching DEFAULT_CODERABBIT_AUTHORS."""
-        from sova.git.pr import get_pr_review_data
-
         graphql_response = {
             "data": {
                 "repository": {
@@ -880,8 +869,6 @@ class TestGetPrReviewData:
     async def test_get_pr_review_data_detects_graphql_bot_by_typename(self, monkeypatch) -> None:
         """#1322: GraphQL spells a bot login with no '[bot]' suffix ('renovate'), so __typename 'Bot'
         (requested by the query) decides, and its CHANGES_REQUESTED review populates bot_cr_commit_sha."""
-        from sova.git.pr import get_pr_review_data
-
         graphql_response = {
             "data": {
                 "repository": {
@@ -919,8 +906,6 @@ class TestGetPrReviewData:
         older bot's outstanding CR review out of the last-10 slice, so
         supersession cannot be confirmed even when the visible bot's SHA differs
         from head."""
-        from sova.git.pr import get_pr_review_data
-
         graphql_response = {
             "data": {
                 "repository": {
@@ -962,8 +947,6 @@ class TestGetPrReviewData:
     @pytest.mark.asyncio
     async def test_standing_cr_reviews_lists_every_author_with_a_standing_change_request(self, monkeypatch) -> None:
         """Bot and human change requests are kept; an author whose latest opinion is an approval is left out."""
-        from sova.git.pr import get_pr_review_data
-
         bot_cr = {
             "state": "CHANGES_REQUESTED",
             "commit": {"oid": "old-sha"},
@@ -997,8 +980,6 @@ class TestGetPrReviewData:
     @pytest.mark.asyncio
     async def test_truncated_window_keeps_the_change_requests_it_did_see(self, monkeypatch) -> None:
         """Truncation means the list may be incomplete, not that a visible change request stopped standing."""
-        from sova.git.pr import get_pr_review_data
-
         human_cr = {"state": "CHANGES_REQUESTED", "author": {"login": "alice", "__typename": "User"}}
         self._mock_review_data(
             monkeypatch,
@@ -1133,8 +1114,6 @@ class TestPrimaryClosingReference:
 
     def test_overridden_single_reference_adds_no_work_item_row(self) -> None:
         """The #1325 shape yields no issue 42 for work items or open-PR issue collection."""
-        from sova.dashboard.services.work_item_service import _open_pr_issues
-
         raw = self._raw(body="## Issue\n\nPart of #1213", branch="feat/issue-1213", numbers=(42,))
         linked = extract_all_linked_issues(raw, jira_keys=True)
         pr = {"linked_issue": _extract_linked_issue(raw, jira_keys=True), "linked_issues": linked}
@@ -1252,9 +1231,6 @@ class TestListOpenPrsWithState:
         self, monkeypatch, tmp_path, source: str, expected: int | None
     ) -> None:
         """A GitHub task source never turns a PROJ-77 branch into issue 77; a Jira source still does."""
-        from sova.config.models import ProjectConfig, TaskSourceConfig
-        from sova.work import pr_state
-
         for cache in ("_pr_cache", "_pr_cache_generation", "_pr_inflight", "_pr_fetch_failed_until"):
             monkeypatch.setattr(pr_state, cache, {})
         monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
@@ -1289,8 +1265,6 @@ class TestListOpenPrsWithState:
     @pytest.mark.asyncio
     async def test_uses_unknown_thread_counts_on_exception(self, monkeypatch, tmp_path) -> None:
         """Thread/review-data fetch exceptions leave counts unknown (None), not (0, 0)."""
-        from unittest.mock import MagicMock
-
         monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
         mock_cfg = MagicMock()
         mock_cfg.github_repo = "owner/repo"
@@ -1315,8 +1289,6 @@ class TestListOpenPrsWithState:
     @pytest.mark.asyncio
     async def test_local_handoff_verdict_reaches_pr_state_when_github_has_none(self, monkeypatch, tmp_path) -> None:
         """A revise only the local handoff recorded (its post failed) keeps the listed PR out of approved."""
-        from sova.ipc.handoff import write_handoff_file
-
         monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
         mock_cfg = MagicMock(github_repo="owner/verdict-wiring", github_user="sova-bot")
         monkeypatch.setattr("sova.work.pr_state.load_config", lambda _: mock_cfg)
@@ -1336,8 +1308,6 @@ class TestListOpenPrsWithState:
     @pytest.mark.asyncio
     async def test_executes_without_exception_when_enriching_prs(self, monkeypatch, tmp_path) -> None:
         """Test lines 503-505: background task setup doesn't raise exceptions."""
-        from unittest.mock import MagicMock
-
         monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
         mock_cfg = MagicMock()
         mock_cfg.github_repo = "owner/repo"
@@ -1369,9 +1339,6 @@ class TestRecordStateTransitions:
     @pytest.mark.asyncio
     async def test_skips_prs_with_same_state(self, monkeypatch, tmp_path: Path) -> None:
         """Test lines 525-526: early continue when state == prev."""
-        from sova.work import pr_state
-        from sova.work.pr_state import _record_state_transitions
-
         # Set previous state
         pr_state._last_known_states[("owner/repo", 10)] = "approved"
 
@@ -1385,8 +1352,6 @@ class TestRecordStateTransitions:
     @pytest.mark.asyncio
     async def test_handles_session_exception_gracefully(self, monkeypatch, tmp_path) -> None:
         """Test outer exception handler catches session errors."""
-        from sova.work import pr_state
-        from sova.work.pr_state import _record_state_transitions
 
         async def _raise_session(*args, **kwargs):
             raise RuntimeError("session error")
@@ -1404,20 +1369,14 @@ class TestRecordStateTransitions:
 
 class TestInvalidatePrCache:
     def setup_method(self) -> None:
-        from sova.work import pr_state
-
         pr_state._pr_cache.clear()
         pr_state._pr_cache_generation.clear()
 
     def teardown_method(self) -> None:
-        from sova.work import pr_state
-
         pr_state._pr_cache.clear()
         pr_state._pr_cache_generation.clear()
 
     def test_bumps_generation_for_dropped_entries(self) -> None:
-        from sova.work import pr_state
-
         pr_state._pr_cache[("owner/repo", "alice")] = (time.monotonic(), [])
 
         pr_state.invalidate_pr_cache("owner/repo")

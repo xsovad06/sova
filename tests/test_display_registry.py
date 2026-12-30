@@ -20,12 +20,13 @@ import pytest
 from sova.adapters.base import TaskState
 from sova.core.state import LifecyclePhase, PhaseStatus, TaskStatus
 from sova.core.steps import STEP_REGISTRY
+from sova.dashboard import display as dashboard_display
 from sova.db.models import OversightRunStatus
 from sova.llm.complexity import ComplexityTier
 from sova.supervisor.suitability import SuitabilityMode
 from sova.work import display
 from sova.work.display import COLOR_TOKENS, Display, display_payload
-from sova.work.state import HistoryState, WorkItemState, WorkStage
+from sova.work.state import _PR_STATE_WORK_ITEM, HistoryState, WorkItemState, WorkStage
 from tests.conftest import DASHBOARD_DIR
 from tests.core_js import core_js_source, require_node
 
@@ -149,8 +150,6 @@ class TestTablesCoverTheirValues:
 
     def test_pr_only_states_never_shadow_a_shared_state(self) -> None:
         """A PR-only entry overriding a WorkItemState-backed one would make a PR row and its task card disagree."""
-        from sova.work.state import _PR_STATE_WORK_ITEM
-
         assert set(display.PR_ONLY_STATES).isdisjoint(_PR_STATE_WORK_ITEM)
         assert set(display.PR_ONLY_STATES).isdisjoint(display.WORK_ITEM_STATES)
 
@@ -279,8 +278,6 @@ class TestPayload:
 
     def test_the_dashboard_module_is_the_registry_s_entry_point(self) -> None:
         """sova/dashboard/display.py names the registry for the dashboard: every table is the sova.work.display one."""
-        from sova.dashboard import display as dashboard_display
-
         for name in dashboard_display.__all__:
             if name != "display_json":
                 assert getattr(dashboard_display, name) is getattr(display, name), name

@@ -2,14 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
+import asyncio as aio
+import time
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from sova.config.loader import load_config
 from sova.core.context import ExecutionContext
-from sova.core.workflow import WorkflowEngine
+from sova.core.state import TaskStatus
+from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
+from sova.core.steps.develop import DevelopStep
+from sova.core.steps.validate import ValidateStep
+from sova.core.workflow import StepRecord, WorkflowEngine, WorkflowResult
+from sova.llm.models import LLMResult
+from sova.utils.shell import run
 
 
 class TestComplexityTierTimeouts:
@@ -30,8 +40,6 @@ class TestComplexityTierTimeouts:
 
     @pytest.fixture
     def ctx(self, tmp_path: Path, mock_adapter: MagicMock) -> ExecutionContext:
-        from sova.config.loader import load_config
-
         (tmp_path / "sova.toml").write_text("github_repo = 'test/repo'\n")
         cfg = load_config(tmp_path)
         return ExecutionContext(
@@ -68,11 +76,6 @@ class TestPartialWorkPreservation:
 
     @pytest.fixture
     def ctx(self, tmp_path: Path, mock_adapter: MagicMock) -> ExecutionContext:
-        import asyncio
-
-        from sova.config.loader import load_config
-        from sova.utils.shell import run
-
         # Create a git repo
         asyncio.run(run("git", "init", cwd=tmp_path))
         asyncio.run(run("git", "config", "user.email", "test@example.com", cwd=tmp_path))
@@ -98,8 +101,6 @@ class TestPartialWorkPreservation:
         return ctx
 
     async def test_two_timeouts_in_one_step_leave_one_commit(self, ctx: ExecutionContext, tmp_path: Path) -> None:
-        from sova.utils.shell import run
-
         ctx.task_run_id = 7
         engine = WorkflowEngine(steps=[], ctx=ctx)
         (tmp_path / "scratch.py").write_text("tmp\n", encoding="utf-8")
@@ -116,9 +117,6 @@ class TestPartialWorkPreservation:
 
     async def test_a_blocked_timeout_puts_the_recovery_command_in_the_step_summary(self, ctx: ExecutionContext) -> None:
         """The operator reads the stored summary, so the command that finishes the restore must be in it."""
-        import asyncio
-
-        from sova.core.steps.base import StepResult
 
         class _BlockingStep:
             name = "rearrange_commits"
@@ -139,8 +137,6 @@ class TestPartialWorkPreservation:
 
     async def test_preserve_partial_work_no_worktree_skips_commit(self, tmp_path: Path) -> None:
         """Before a worktree exists, no-ops rather than committing in the primary checkout."""
-        from sova.config.loader import load_config
-
         (tmp_path / "sova.toml").write_text("github_repo = 'test/repo'\n")
         cfg = load_config(tmp_path)
         adapter = MagicMock()
@@ -163,9 +159,6 @@ class TestPartialWorkPreservation:
 
     async def test_timeout_sets_partial_work_flag(self, ctx: ExecutionContext, tmp_path: Path) -> None:
         """Step timeout sets partial_work=True in StepResult when work was committed."""
-        from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
-        from sova.utils.shell import run
-
         # Setup: create a file and commit it
         test_file = tmp_path / "test.txt"
         test_file.write_text("initial")
@@ -228,14 +221,6 @@ class TestStepDeadlineRunawayInteraction:
         return adapter
 
     async def test_runaway_capped_deadline_pauses_not_fails(self, tmp_path: Path, mock_adapter: MagicMock) -> None:
-        import asyncio
-        import time
-
-        from sova.config.loader import load_config
-        from sova.core.state import TaskStatus
-        from sova.core.steps.develop import DevelopStep
-        from sova.llm.models import LLMResult
-
         (tmp_path / "Makefile").write_text("check:\n\tfalse\n")
         (tmp_path / "sova.toml").write_text(
             "github_repo = 'test/repo'\n\n"
@@ -296,11 +281,6 @@ class TestValidateStepConfig:
 
     @pytest.fixture
     def ctx(self, tmp_path: Path, mock_adapter: MagicMock) -> ExecutionContext:
-        import asyncio
-
-        from sova.config.loader import load_config
-        from sova.utils.shell import run
-
         # Create a git repo
         asyncio.run(run("git", "init", cwd=tmp_path))
         asyncio.run(run("git", "config", "user.email", "test@example.com", cwd=tmp_path))
@@ -328,9 +308,6 @@ hook_timeout = 150
 
     async def test_validate_checks_budget_before_fix(self, ctx: ExecutionContext, tmp_path: Path) -> None:
         """ValidateStep checks budget before each fix attempt."""
-        from sova.core.steps.validate import ValidateStep
-        from sova.utils.shell import run
-
         # Create a failing hook
         hooks_dir = tmp_path / ".githooks"
         hooks_dir.mkdir()
@@ -362,8 +339,6 @@ class TestWorktreeDeletion:
 
     @pytest.fixture
     def ctx(self, tmp_path: Path, mock_adapter: MagicMock) -> ExecutionContext:
-        from sova.config.loader import load_config
-
         (tmp_path / "sova.toml").write_text("github_repo = 'test/repo'\n")
         cfg = load_config(tmp_path)
         return ExecutionContext(
@@ -376,9 +351,6 @@ class TestWorktreeDeletion:
 
     async def test_execute_step_fails_when_worktree_deleted(self, ctx: ExecutionContext, tmp_path: Path) -> None:
         """When worktree is deleted mid-pipeline, step fails immediately."""
-        from sova.core.state import TaskStatus
-        from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
-        from sova.core.workflow import WorkflowResult
 
         class DummyStep(BaseStep):
             name = "dummy_step"
@@ -424,8 +396,6 @@ class TestGateCheckTimeout:
 
     @pytest.fixture
     def ctx(self, tmp_path: Path, mock_adapter: MagicMock) -> ExecutionContext:
-        from sova.config.loader import load_config
-
         (tmp_path / "sova.toml").write_text("github_repo = 'test/repo'\n")
         cfg = load_config(tmp_path)
         return ExecutionContext(
@@ -438,8 +408,6 @@ class TestGateCheckTimeout:
 
     async def test_validate_step_gate_exception(self, ctx: ExecutionContext, tmp_path: Path) -> None:
         """When gate check raises an exception, it returns failed with error reason."""
-        from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
-        from sova.core.workflow import StepRecord
 
         class BrokenGateStep(BaseStep):
             name = "broken_gate"
@@ -477,8 +445,6 @@ class TestVerifyOutput:
 
     @pytest.fixture
     def ctx(self, tmp_path: Path, mock_adapter: MagicMock) -> ExecutionContext:
-        from sova.config.loader import load_config
-
         (tmp_path / "sova.toml").write_text("github_repo = 'test/repo'\n")
         cfg = load_config(tmp_path)
         return ExecutionContext(
@@ -491,10 +457,6 @@ class TestVerifyOutput:
 
     async def test_verify_timeout_returns_failed(self, ctx: ExecutionContext) -> None:
         """When verify_output() exceeds its timeout, returns 'failed'."""
-        import asyncio as aio
-
-        from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
-        from sova.core.workflow import StepRecord
 
         class SlowVerifyStep(BaseStep):
             name = "slow_verify"
@@ -524,8 +486,6 @@ class TestVerifyOutput:
 
     async def test_verify_exception_returns_failed(self, ctx: ExecutionContext) -> None:
         """When verify_output() raises, returns 'failed' with exception info."""
-        from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
-        from sova.core.workflow import StepRecord
 
         class CrashVerifyStep(BaseStep):
             name = "crash_verify"
@@ -563,8 +523,6 @@ class TestValidateStepVerifyOutput:
 
     @pytest.fixture
     def ctx(self, tmp_path: Path, mock_adapter: MagicMock) -> ExecutionContext:
-        from sova.config.loader import load_config
-
         (tmp_path / "sova.toml").write_text("github_repo = 'test/repo'\n")
         cfg = load_config(tmp_path)
         return ExecutionContext(
@@ -577,8 +535,6 @@ class TestValidateStepVerifyOutput:
 
     async def test_validate_output_fails_on_unstaged_changes(self, ctx: ExecutionContext) -> None:
         """validate_output fails when unstaged changes exist after validation."""
-        from sova.core.steps.validate import ValidateStep
-
         step = ValidateStep()
 
         with patch("sova.core.steps.validate.run", new_callable=AsyncMock) as mock_run:
@@ -596,8 +552,6 @@ class TestValidateStepVerifyOutput:
 
     async def test_validate_output_fails_on_staged_changes(self, ctx: ExecutionContext) -> None:
         """validate_output fails when staged but uncommitted changes exist."""
-        from sova.core.steps.validate import ValidateStep
-
         step = ValidateStep()
 
         with patch("sova.core.steps.validate.run", new_callable=AsyncMock) as mock_run:

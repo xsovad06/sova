@@ -14,10 +14,13 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from structlog.testing import capture_logs
 
-from sova.config.models import ProjectConfig, SupervisorConfig
+from sova.config.models import CodeRabbitQuotaConfig, ProjectConfig, SupervisorConfig
 from sova.db.models import SupervisorDecision
 from sova.db.session import get_session_factory
 from sova.supervisor.daemon import SupervisorDaemon
+from sova.supervisor.planner import PlanResult
+from sova.supervisor.progression import BlockReason, ProgressionAction, ProgressionDecision
+from sova.supervisor.queue_maintenance import QueueMaintenanceResult
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``).
@@ -221,9 +224,6 @@ class TestSupervisorDaemon:
     ) -> None:
         """_poll_progression executes immediately when require_approval=False."""
 
-        from sova.config.models import ProjectConfig, SupervisorConfig
-        from sova.supervisor.progression import BlockReason, ProgressionAction, ProgressionDecision
-
         cfg = ProjectConfig(
             supervisor=SupervisorConfig(enabled=True, poll_interval_seconds=60, require_approval=False),
             github_repo="test/repo",
@@ -265,10 +265,6 @@ class TestSupervisorDaemon:
         tmp_path: Path,
     ) -> None:
         """_poll_progression invokes planner when llm_planning is True."""
-        from sova.config.models import ProjectConfig, SupervisorConfig
-        from sova.supervisor.planner import PlanResult
-        from sova.supervisor.progression import ProgressionAction, ProgressionDecision
-
         cfg = ProjectConfig(
             supervisor=SupervisorConfig(
                 enabled=True, poll_interval_seconds=60, require_approval=True, llm_planning=True
@@ -338,8 +334,6 @@ class TestSupervisorDaemon:
         session_factory: async_sessionmaker,
     ) -> None:
         """_poll_quota should sync and return quota status when enabled."""
-        from sova.config.models import CodeRabbitQuotaConfig
-
         daemon._config.coderabbit_quota = CodeRabbitQuotaConfig(enabled=True, reviews_per_hour=4)
 
         mock_status = MagicMock()
@@ -364,8 +358,6 @@ class TestSupervisorDaemon:
         daemon: SupervisorDaemon,
     ) -> None:
         """_poll_quota should return error dict when an exception occurs."""
-        from sova.config.models import CodeRabbitQuotaConfig
-
         daemon._config.coderabbit_quota = CodeRabbitQuotaConfig(enabled=True, reviews_per_hour=4)
 
         with patch("sova.supervisor.coderabbit_quota.sync_from_github", side_effect=RuntimeError("api error")):
@@ -400,8 +392,6 @@ class TestSupervisorDaemon:
 
     async def test_poll_queue_maintenance_success(self, daemon: SupervisorDaemon) -> None:
         """_poll_queue_maintenance returns structured result on success."""
-        from sova.supervisor.queue_maintenance import QueueMaintenanceResult
-
         mock_result = QueueMaintenanceResult(
             previous=(10, 20),
             current=(20, 30),

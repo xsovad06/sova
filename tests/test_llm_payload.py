@@ -8,7 +8,15 @@ from unittest.mock import MagicMock
 import pytest
 import structlog
 
+from sova.core.spec_utils import SpecFreshness, spec_freshness_caveat
+from sova.core.steps.develop import (
+    _DEVELOP_SPEC_LIMIT,
+    _SPEC_QUESTIONS_LIMIT,
+    _cap_spec_context,
+    _load_spec_for_develop,
+)
 from sova.llm.payload import TRUNCATION_MARKER, trim_check_output, trim_payload
+from tests.test_spec_provenance import _make_ctx
 
 
 class TestTrimPayloadTail:
@@ -29,32 +37,23 @@ def _write_spec(tmp_path: Path, solution: str, questions: str = "last") -> None:
 
 
 def _spec_ctx(tmp_path: Path) -> MagicMock:
-    from tests.test_spec_provenance import _make_ctx
-
     return _make_ctx(project_dir=tmp_path, working_dir=tmp_path)
 
 
 class TestSpecContextCap:
     def test_oversized_open_questions_capped(self, tmp_path: Path) -> None:
-        from sova.core.steps.develop import _DEVELOP_SPEC_LIMIT, _load_spec_for_develop
-
         _write_spec(tmp_path, "START plan", questions="q" * (_DEVELOP_SPEC_LIMIT * 2))
         content, _ = _load_spec_for_develop(_spec_ctx(tmp_path))
         assert "START plan" in content
         assert len(content) <= _DEVELOP_SPEC_LIMIT
 
     def test_open_questions_over_own_cap_kept_whole_when_context_fits(self) -> None:
-        from sova.core.steps.develop import _SPEC_QUESTIONS_LIMIT, _cap_spec_context
-
         questions = "q" * (_SPEC_QUESTIONS_LIMIT + 100) + "ANSWER"
         result = _cap_spec_context("short plan", questions)
         assert TRUNCATION_MARKER not in result
         assert result == f"short plan\n\n{questions}"
 
     def test_caveat_survives_trim(self, tmp_path: Path) -> None:
-        from sova.core.spec_utils import SpecFreshness, spec_freshness_caveat
-        from sova.core.steps.develop import _DEVELOP_SPEC_LIMIT, _load_spec_for_develop
-
         _write_spec(tmp_path, "s" * (_DEVELOP_SPEC_LIMIT + 5000))
         ctx = _spec_ctx(tmp_path)
         ctx.task = None

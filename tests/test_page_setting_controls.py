@@ -11,10 +11,12 @@ from __future__ import annotations
 import re
 from collections.abc import AsyncIterator
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from sova.config.models import ProjectConfig
 from tests.conftest import csrf_request_headers as _csrf_request_headers
 from tests.conftest import page_source
 
@@ -111,8 +113,6 @@ class TestPageKeysSave:
 
     @pytest.fixture
     def saved(self, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
-        from unittest.mock import AsyncMock, MagicMock
-
         calls: list[tuple[str, str]] = []
 
         async def update_config(_project_dir: object, *, key: str, value: str, provider: object = None) -> dict:
@@ -129,10 +129,6 @@ class TestPageKeysSave:
     async def test_oversight_switch_starts_and_stops_the_agent(
         self, client: AsyncClient, saved: list[tuple[str, str]]
     ) -> None:
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.config.models import ProjectConfig
-
         agent = MagicMock()
         agent.running = False
         agent.stop = AsyncMock(side_effect=lambda: setattr(agent, "running", False))

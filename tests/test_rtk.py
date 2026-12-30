@@ -6,7 +6,17 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
-from sova.utils.rtk import HookRemovalResult, inject_rtk_hook, is_rtk_available, remove_rtk_hook
+from sova.cli.commands.project import _configure_mcp_servers, _configure_rtk, _uninstall, _uninstall_rtk_hook_step
+from sova.config.models import ProjectConfig, RTKConfig
+from sova.dashboard.services.setup_service import _detect_tech_stack
+from sova.utils.rtk import (
+    HookRemovalResult,
+    _is_legacy_rtk_entry,
+    _is_rtk_entry,
+    inject_rtk_hook,
+    is_rtk_available,
+    remove_rtk_hook,
+)
 
 # The only PreToolUse entry shape Claude Code accepts: an entry without a
 # "hooks" list makes it reject the whole settings.json.
@@ -93,8 +103,6 @@ def test_inject_leaves_non_utf8_settings_untouched(tmp_path: Path) -> None:
 
 
 def test_uninstall_step_reports_non_utf8_settings_as_a_failure(tmp_path: Path) -> None:
-    from sova.cli.commands.project import _uninstall_rtk_hook_step
-
     (tmp_path / "settings.json").write_bytes(b"\xff\xfe not utf-8")
 
     removed, failed = _uninstall_rtk_hook_step(tmp_path, tmp_path)
@@ -131,9 +139,6 @@ def test_remove_when_no_file(tmp_path: Path) -> None:
 
 def test_configure_rtk_injects_when_available(tmp_path: Path) -> None:
     """_configure_rtk injects hook when RTK is available and enabled."""
-    from sova.cli.commands.project import _configure_rtk
-    from sova.config.models import ProjectConfig
-
     claude_dir = tmp_path / ".claude"
     claude_dir.mkdir()
     cfg = ProjectConfig()  # rtk.enabled defaults to True
@@ -147,9 +152,6 @@ def test_configure_rtk_injects_when_available(tmp_path: Path) -> None:
 
 def test_configure_rtk_skips_when_disabled(tmp_path: Path) -> None:
     """_configure_rtk skips when rtk.enabled is false."""
-    from sova.cli.commands.project import _configure_rtk
-    from sova.config.models import ProjectConfig, RTKConfig
-
     claude_dir = tmp_path / ".claude"
     claude_dir.mkdir()
     cfg = ProjectConfig(rtk=RTKConfig(enabled=False))
@@ -162,9 +164,6 @@ def test_configure_rtk_skips_when_disabled(tmp_path: Path) -> None:
 
 def test_configure_rtk_skips_when_binary_missing(tmp_path: Path) -> None:
     """_configure_rtk skips when RTK binary is not installed."""
-    from sova.cli.commands.project import _configure_rtk
-    from sova.config.models import ProjectConfig
-
     claude_dir = tmp_path / ".claude"
     claude_dir.mkdir()
     cfg = ProjectConfig()
@@ -253,8 +252,6 @@ def test_remove_handles_oserror(tmp_path: Path) -> None:
 
 def test_is_rtk_entry_non_dict() -> None:
     """_is_rtk_entry returns False for non-dict entries."""
-    from sova.utils.rtk import _is_rtk_entry
-
     assert _is_rtk_entry("not a dict") is False
     assert _is_rtk_entry(42) is False
     assert _is_rtk_entry(None) is False
@@ -265,8 +262,6 @@ def test_is_rtk_entry_non_dict() -> None:
 
 def test_is_legacy_rtk_entry() -> None:
     """_is_legacy_rtk_entry matches only the bare 'rtk' command."""
-    from sova.utils.rtk import _is_legacy_rtk_entry
-
     assert _is_legacy_rtk_entry({"command": "rtk"}) is True
     assert _is_legacy_rtk_entry({"command": "rtk hook claude"}) is False
     assert _is_legacy_rtk_entry({"command": "other"}) is False
@@ -298,9 +293,6 @@ def test_inject_upgrades_nested_legacy_entry(tmp_path: Path) -> None:
 
 def test_configure_mcp_injects_patternfly(tmp_path: Path) -> None:
     """_configure_mcp_servers injects PatternFly MCP when PF detected."""
-    from sova.cli.commands.project import _configure_mcp_servers
-    from sova.config.models import ProjectConfig
-
     project_dir = tmp_path / "project"
     project_dir.mkdir()
     claude_dir = project_dir / ".claude"
@@ -318,9 +310,6 @@ def test_configure_mcp_injects_patternfly(tmp_path: Path) -> None:
 
 def test_configure_mcp_reports_atlassian_approval_failure(tmp_path: Path, capsys) -> None:
     """A failed settings.json approval write is surfaced, not silently swallowed."""
-    from sova.cli.commands.project import _configure_mcp_servers
-    from sova.config.models import ProjectConfig
-
     project_dir = tmp_path / "project"
     project_dir.mkdir()
     claude_dir = project_dir / ".claude"
@@ -342,9 +331,6 @@ def test_configure_mcp_reports_atlassian_approval_failure(tmp_path: Path, capsys
 
 def test_configure_mcp_removes_stale_atlassian_entry_on_opt_out(tmp_path: Path) -> None:
     """Disabling the sidecar after it was configured removes the .mcp.json entry and approval."""
-    from sova.cli.commands.project import _configure_mcp_servers
-    from sova.config.models import ProjectConfig
-
     project_dir = tmp_path / "project"
     project_dir.mkdir()
     claude_dir = project_dir / ".claude"
@@ -368,9 +354,6 @@ def test_configure_mcp_removes_stale_atlassian_entry_on_opt_out(tmp_path: Path) 
 
 def test_configure_mcp_removes_stale_atlassian_entry_when_config_becomes_invalid(tmp_path: Path) -> None:
     """A sidecar left enabled but drifting into an invalid config is torn down, not left stale."""
-    from sova.cli.commands.project import _configure_mcp_servers
-    from sova.config.models import ProjectConfig
-
     project_dir = tmp_path / "project"
     project_dir.mkdir()
     claude_dir = project_dir / ".claude"
@@ -395,8 +378,6 @@ def test_configure_mcp_removes_stale_atlassian_entry_when_config_becomes_invalid
 
 def test_uninstall_removes_patternfly_mcp(tmp_path: Path) -> None:
     """_uninstall removes PatternFly MCP from .mcp.json and drops its approval."""
-    from sova.cli.commands.project import _uninstall
-
     project_dir = tmp_path / "project"
     project_dir.mkdir()
     claude_dir = project_dir / ".claude"
@@ -414,8 +395,6 @@ def test_uninstall_removes_patternfly_mcp(tmp_path: Path) -> None:
 
 def test_uninstall_removes_legacy_settings_mcp_entry(tmp_path: Path) -> None:
     """Entries written by pre-.mcp.json installs are cleaned out of settings.json."""
-    from sova.cli.commands.project import _uninstall
-
     project_dir = tmp_path / "project"
     project_dir.mkdir()
     claude_dir = project_dir / ".claude"
@@ -431,8 +410,6 @@ def test_uninstall_removes_legacy_settings_mcp_entry(tmp_path: Path) -> None:
 
 def test_uninstall_removes_atlassian_mcp(tmp_path: Path) -> None:
     """_uninstall removes the Atlassian MCP sidecar from .mcp.json."""
-    from sova.cli.commands.project import _uninstall
-
     project_dir = tmp_path / "project"
     project_dir.mkdir()
     claude_dir = project_dir / ".claude"
@@ -450,8 +427,6 @@ def test_uninstall_removes_atlassian_mcp(tmp_path: Path) -> None:
 
 def test_detect_tech_stack_patternfly_in_devdeps(tmp_path: Path) -> None:
     """_detect_tech_stack returns patternfly when listed in devDependencies."""
-    from sova.dashboard.services.setup_service import _detect_tech_stack
-
     pkg = {"name": "test", "devDependencies": {"@patternfly/react-core": "^5.0.0"}}
     (tmp_path / "package.json").write_text(json.dumps(pkg))
 
@@ -461,8 +436,6 @@ def test_detect_tech_stack_patternfly_in_devdeps(tmp_path: Path) -> None:
 
 def test_detect_tech_stack_no_patternfly(tmp_path: Path) -> None:
     """_detect_tech_stack does not return patternfly when package is absent."""
-    from sova.dashboard.services.setup_service import _detect_tech_stack
-
     pkg = {"name": "test", "dependencies": {"react": "^18.0.0"}}
     (tmp_path / "package.json").write_text(json.dumps(pkg))
 

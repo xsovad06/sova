@@ -2,17 +2,36 @@
 
 from __future__ import annotations
 
+import time
+from collections import deque
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import pytest
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sova.core.steps import get_developer_step_names
-from sova.db.models import StepExecution, TaskRun
+from sova.db.limits import LIST_LIMIT_DEFAULT
+from sova.db.models import OutputLine, StepExecution, TaskRun
 from sova.db.session import get_session
+from sova.runs import lifecycle
+from sova.runs.lifecycle import get_unified_agents
+from sova.runs.pool import AgentState, ProjectAgents
+from sova.runs.status import (
+    _as_utc,
+    _compute_elapsed_seconds,
+    _compute_estimation,
+    _compute_progress_pct,
+    _compute_time_in_step,
+    _fetch_step_averages,
+    get_all_agent_statuses,
+)
+from sova.utils.formatting import decimal_to_json
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``).
@@ -36,8 +55,6 @@ def _fresh_now(monkeypatch: pytest.MonkeyPatch) -> None:
 
 async def _status_for(run_id: int, **kwargs: object) -> object | None:
     """The get_all_agent_statuses() entry for *run_id*, or None if the run is not listed."""
-    from sova.runs.status import get_all_agent_statuses
-
     return next((s for s in await get_all_agent_statuses(**kwargs) if s.run_id == run_id), None)
 
 
@@ -260,10 +277,6 @@ async def test_estimation_with_history(session: AsyncSession):
 @pytest.mark.asyncio
 async def test_a_failed_averages_query_costs_the_estimate_not_the_run(session: AsyncSession):
     """A database failure while fetching the history averages leaves the run listed, with no estimate."""
-    from unittest.mock import AsyncMock, patch
-
-    from sqlalchemy.exc import OperationalError
-
     run = TaskRun(
         issue_number="11",
         role="developer",
@@ -358,8 +371,6 @@ async def test_address_review_pipeline(session: AsyncSession):
 @pytest.mark.asyncio
 async def test_last_output_age_is_from_the_newest_stored_line(session: AsyncSession):
     """Each run's age comes from its own newest output line; a run with none reports None."""
-    from sova.db.models import OutputLine
-
     # The current time, not the module's NOW: on a slow runner this test can start a minute after import.
     now = datetime.now(timezone.utc)
     quiet = TaskRun(issue_number="61", role="developer", status="running", started_at=now - timedelta(minutes=30))
@@ -393,8 +404,6 @@ async def test_last_output_age_is_from_the_newest_stored_line(session: AsyncSess
 
 def test_decimal_to_json_none_defaults_to_zero_string():
     """decimal_to_json(None) is the "0.00" fallback used when total_cost_usd is genuinely unset."""
-    from sova.utils.formatting import decimal_to_json
-
     assert decimal_to_json(None) == "0.00"
 
 
@@ -425,8 +434,6 @@ async def test_rest_parity_external_source_for_alive_untracked_pid(session: Asyn
 @pytest.mark.asyncio
 async def test_get_all_agent_statuses_skips_run_that_raises(session: AsyncSession, monkeypatch):
     """One run's status computation raising does not abort the whole listing."""
-    from sova.runs.status import get_all_agent_statuses
-
     monkeypatch.setattr("sova.runs.pool.list_all_pools", lambda: {})
 
     good = TaskRun(
@@ -466,8 +473,6 @@ async def test_get_all_agent_statuses_skips_run_that_raises(session: AsyncSessio
 
 @pytest.mark.asyncio
 async def test_get_unified_agents_bounds_external_runs_by_limit_and_since(session: AsyncSession, monkeypatch):
-    from sova.runs.lifecycle import get_unified_agents
-
     monkeypatch.setattr("sova.runs.pool.list_all_pools", lambda: {})
     monkeypatch.setattr("sova.runs.recovery._is_process_alive", lambda pid: True)
     for minutes, issue in ((30, "120"), (20, "121"), (10, "122")):
@@ -492,9 +497,6 @@ async def test_get_unified_agents_bounds_external_runs_by_limit_and_since(sessio
 @pytest.mark.asyncio
 async def test_live_external_runs_reads_dead_rows_in_pages_not_one_per_query(session: AsyncSession, monkeypatch):
     """A small limit over many dead rows costs a few queries, not one per row: the page size is not the limit."""
-    from sova.db.limits import LIST_LIMIT_DEFAULT
-    from sova.runs import lifecycle
-
     monkeypatch.setattr("sova.runs.recovery._is_process_alive", lambda pid: pid == 1)
     dead = LIST_LIMIT_DEFAULT * 2
     session.add_all(
@@ -531,11 +533,6 @@ async def test_live_external_runs_reads_dead_rows_in_pages_not_one_per_query(ses
 @pytest.mark.asyncio
 async def test_get_unified_agents_limit_counts_only_external_runs(session: AsyncSession, monkeypatch, tmp_path: Path):
     """The pool's own run is never one of the ``limit`` external rows, so a newer pool run cannot hide a CLI run."""
-    import time
-
-    from sova.runs.lifecycle import get_unified_agents
-    from sova.runs.pool import AgentState, ProjectAgents
-
     external = TaskRun(issue_number="130", role="developer", status="running", pid=54501, started_at=NOW)
     pooled = TaskRun(
         issue_number="131", role="developer", status="running", pid=54502, started_at=NOW + timedelta(minutes=1)
@@ -567,10 +564,6 @@ async def test_get_unified_agents_is_strict_subset_of_agent_status(session: Asyn
     violations of this exact claim (cost_usd type, current_step normalization) by inspection
     alone; this test catches the next one mechanically instead of relying on inspection again.
     """
-    from dataclasses import asdict
-
-    from sova.runs.lifecycle import get_unified_agents
-
     monkeypatch.setattr("sova.runs.pool.list_all_pools", lambda: {})
     monkeypatch.setattr("sova.utils.process.is_process_alive", lambda pid: True)
     monkeypatch.setattr("sova.runs.recovery._is_process_alive", lambda pid: True)
@@ -623,13 +616,6 @@ async def test_get_unified_agents_dashboard_pool_branch_is_strict_subset_of_agen
     _fetch_run_states's DB row vs AgentStatus's own independent read of the same row. Drift between
     either pair of sources can land here with the other parity test still green.
     """
-    import time
-    from collections import deque
-    from dataclasses import asdict
-
-    from sova.runs.lifecycle import get_unified_agents
-    from sova.runs.pool import AgentState, ProjectAgents
-
     project_dir = tmp_path / "sova-test-project-1051-pool"
     fake_pid = 54322
     elapsed_s = 240
@@ -695,31 +681,23 @@ async def test_get_unified_agents_dashboard_pool_branch_is_strict_subset_of_agen
 
 def test_as_utc_preserves_aware_datetime():
     """A datetime that already carries tzinfo is returned unchanged."""
-    from sova.runs.status import _as_utc
-
     aware = NOW.astimezone(timezone.utc)
     assert _as_utc(aware) is aware
 
 
 def test_compute_elapsed_seconds_no_started_at():
     """A TaskRun with no recorded start time has 0 elapsed seconds."""
-    from sova.runs.status import _compute_elapsed_seconds
-
     run = TaskRun(issue_number="100", role="developer", status="running", started_at=None)
     assert _compute_elapsed_seconds(run, NOW) == 0
 
 
 def test_compute_progress_pct_zero_total_steps():
     """Zero total_steps (not the step_index==0/completed_count==0 case) yields 0%."""
-    from sova.runs.status import _compute_progress_pct
-
     assert _compute_progress_pct(step_index=1, total_steps=0, completed_count=0) == 0.0
 
 
 def test_compute_time_in_step_no_steps_no_started_at():
     """No in-progress steps and no TaskRun.started_at falls through to (0, not authoritative)."""
-    from sova.runs.status import _compute_time_in_step
-
     run = TaskRun(issue_number="101", role="developer", status="running", started_at=None)
     assert _compute_time_in_step(run, []) == (0, False)
 
@@ -727,16 +705,12 @@ def test_compute_time_in_step_no_steps_no_started_at():
 @pytest.mark.asyncio
 async def test_fetch_step_averages_empty_pipeline_steps(session: AsyncSession):
     """No pipeline steps to average means an empty result, no query issued."""
-    from sova.runs.status import _fetch_step_averages
-
     assert await _fetch_step_averages([]) == {}
 
 
 @pytest.mark.asyncio
 async def test_fetch_step_averages_no_positive_duration_rows(session: AsyncSession):
     """Enough qualifying historical runs exist, but all matching durations are 0."""
-    from sova.runs.status import _fetch_step_averages
-
     pipeline_steps = ["fetch_task", "research", "spec"]
 
     for i in range(2):
@@ -768,15 +742,11 @@ async def test_fetch_step_averages_no_positive_duration_rows(session: AsyncSessi
 
 def test_compute_estimation_no_remaining_steps():
     """All pipeline steps already completed: zero remaining time, not None."""
-    from sova.runs.status import _compute_estimation
-
     result = _compute_estimation({"a": 100.0}, ["a", "b"], ["a", "b"])
     assert result == 0
 
 
 def test_compute_estimation_missing_average_for_remaining_step():
     """A remaining step with no historical average makes the whole estimate unreliable."""
-    from sova.runs.status import _compute_estimation
-
     result = _compute_estimation({"a": 100.0}, ["a", "b"], [])
     assert result is None

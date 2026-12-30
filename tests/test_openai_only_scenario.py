@@ -22,6 +22,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+import sova.llm.litellm_provider as litellm_provider
 from sova.adapters.base import Task, TaskState
 from sova.config.models import ProjectConfig
 from sova.core.agent_dispatch import dispatch_command
@@ -243,8 +244,6 @@ def litellm_present(monkeypatch: pytest.MonkeyPatch) -> None:
 
     The scenario only constructs the provider (research runs on the Codex runtime), so the import guard is lifted.
     """
-    import sova.llm.litellm_provider as litellm_provider
-
     monkeypatch.setattr(litellm_provider, "_HAS_LITELLM", True)
 
 
@@ -298,8 +297,6 @@ def openai_text(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, reset_db_rows: 
 
     ``reset_db_rows`` keeps the reviewer's handoff lookups on the in-memory test database.
     """
-    import sova.llm.litellm_provider as litellm_provider
-
     cfg = _openai_config()
     fake = _FakeLiteLLM()
     monkeypatch.setattr(litellm_provider, "litellm", fake, raising=False)

@@ -14,6 +14,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import sova.adapters as adapters
 from sova.dashboard.services import snapshot_service, work_history_service, work_title_service
 from sova.dashboard.services.run_outcome import run_outcome
 from sova.dashboard.services.work_history_service import attach_titles, get_grouped_history
@@ -337,8 +338,6 @@ class _Adapter:
 @pytest.fixture
 def tracker(monkeypatch: pytest.MonkeyPatch) -> dict:
     """A fake tracker the title service reaches through ``create_adapter``."""
-    import sova.adapters as adapters
-
     state: dict = {"adapter": _Adapter({"1": "First issue", "2": "Second issue"})}
     monkeypatch.setattr(adapters, "create_adapter", lambda _cfg: state["adapter"])
 
@@ -386,8 +385,6 @@ class TestTitles:
     async def test_a_hung_adapter_close_does_not_delay_the_answer(
         self, tracker: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        import sova.adapters as adapters
-
         async def hang(_adapter: object) -> None:
             await asyncio.Event().wait()
 

@@ -7,11 +7,22 @@ find_pr_for_issue, get_pr_review_data, etc.).
 
 from __future__ import annotations
 
+import datetime
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from sova.git.pr import _track_gh_rate_limit
+from sova.git import pr as pr_module
+from sova.git.pr import (
+    PRLookupError,
+    _track_gh_rate_limit,
+    find_pr_for_issue,
+    find_pr_for_issue_checked,
+    get_pr_review_data,
+    list_merged_prs_since,
+    list_open_prs,
+)
+from sova.supervisor import github_quota
 from sova.supervisor.github_quota import get_github_quota_tracker
 from sova.utils.shell import ShellResult
 
@@ -22,8 +33,6 @@ pytestmark = pytest.mark.usefixtures("reset_db_rows")
 
 class TestTrackGhRateLimit:
     def setup_method(self) -> None:
-        from sova.supervisor import github_quota
-
         github_quota._trackers.clear()
 
     def test_rate_limited_result_records_hit(self) -> None:
@@ -48,14 +57,10 @@ class TestListOpenPrsTracking:
     """list_open_prs should feed the rate limit tracker."""
 
     def setup_method(self) -> None:
-        from sova.supervisor import github_quota
-
         github_quota._trackers.clear()
 
     @pytest.mark.asyncio
     async def test_list_open_prs_tracks_rate_limit_on_failure(self) -> None:
-        from sova.git.pr import list_open_prs
-
         rate_limited = ShellResult(returncode=1, stdout="", stderr="API rate limit exceeded")
         with patch("sova.git.pr.run", new_callable=AsyncMock, return_value=rate_limited):
             with patch("sova.git.pr.resolve_gh_env", new_callable=AsyncMock, return_value={}):
@@ -70,14 +75,10 @@ class TestFindPrForIssueTracking:
     """find_pr_for_issue should feed the rate limit tracker."""
 
     def setup_method(self) -> None:
-        from sova.supervisor import github_quota
-
         github_quota._trackers.clear()
 
     @pytest.mark.asyncio
     async def test_find_pr_tracks_rate_limit(self) -> None:
-        from sova.git.pr import find_pr_for_issue
-
         rate_limited = ShellResult(returncode=1, stdout="", stderr="API rate limit exceeded")
         with patch("sova.git.pr.run", new_callable=AsyncMock, return_value=rate_limited):
             with patch("sova.git.pr.resolve_gh_env", new_callable=AsyncMock, return_value={}):
@@ -92,9 +93,6 @@ class TestFindPrForIssueChecked:
     """find_pr_for_issue_checked should distinguish a lookup failure from 'no PR found'."""
 
     def setup_method(self) -> None:
-        from sova.git import pr as pr_module
-        from sova.supervisor import github_quota
-
         github_quota._trackers.clear()
         pr_module._find_pr_cache.clear()
 
@@ -102,8 +100,6 @@ class TestFindPrForIssueChecked:
     async def test_find_pr_checked_raises_when_only_body_search_fails(self) -> None:
         """A PR linked only in its body is invisible to the branch search, so a failed body
         search plus an empty branch search must not be read as a confirmed negative."""
-        from sova.git.pr import PRLookupError, find_pr_for_issue_checked
-
         body_failed = ShellResult(returncode=1, stdout="", stderr="network error")
         branch_empty = ShellResult(returncode=0, stdout="[]", stderr="")
         side_effect = [body_failed, branch_empty, branch_empty, branch_empty]
@@ -119,8 +115,6 @@ class TestFindPrForIssueChecked:
     async def test_find_pr_checked_raises_when_only_branch_search_fails(self) -> None:
         """A PR linked only by branch naming is invisible to the body search, so an empty
         body search plus a failed branch search must not be read as a confirmed negative."""
-        from sova.git.pr import PRLookupError, find_pr_for_issue_checked
-
         body_empty = ShellResult(returncode=0, stdout="[]", stderr="")
         branch_failed = ShellResult(returncode=1, stdout="", stderr="network error")
         side_effect = [body_empty, branch_failed, branch_failed, branch_failed]
@@ -132,8 +126,6 @@ class TestFindPrForIssueChecked:
     @pytest.mark.asyncio
     async def test_find_pr_checked_raises_on_invalid_body_search_json(self) -> None:
         """Invalid JSON from a successful body search is a failure, not a confirmed empty."""
-        from sova.git.pr import PRLookupError, find_pr_for_issue_checked
-
         body_bad_json = ShellResult(returncode=0, stdout="not json", stderr="")
         branch_empty = ShellResult(returncode=0, stdout="[]", stderr="")
         with patch(
@@ -150,14 +142,10 @@ class TestGetPrReviewDataTracking:
     """get_pr_review_data should feed the rate limit tracker."""
 
     def setup_method(self) -> None:
-        from sova.supervisor import github_quota
-
         github_quota._trackers.clear()
 
     @pytest.mark.asyncio
     async def test_review_threads_tracks_rate_limit(self) -> None:
-        from sova.git.pr import get_pr_review_data
-
         rate_limited = ShellResult(returncode=1, stdout="", stderr="API rate limit exceeded")
         with patch("sova.git.pr.run", new_callable=AsyncMock, return_value=rate_limited):
             with patch("sova.git.pr.resolve_gh_env", new_callable=AsyncMock, return_value={}):
@@ -173,10 +161,6 @@ class TestListMergedPrsSince:
 
     @pytest.mark.asyncio
     async def test_asks_for_prs_merged_since_the_day_and_returns_them(self) -> None:
-        import datetime
-
-        from sova.git.pr import list_merged_prs_since
-
         mock_run = AsyncMock(return_value=ShellResult(returncode=0, stdout='[{"number": 7}]', stderr=""))
         with patch("sova.git.pr.run", mock_run), patch("sova.git.pr.resolve_gh_env", AsyncMock(return_value={})):
             result = await list_merged_prs_since(repo="owner/repo", since=datetime.date(2026, 11, 13))
@@ -198,10 +182,6 @@ class TestListMergedPrsSince:
         ids=["gh failed", "unparseable", "not a list"],
     )
     async def test_a_failure_raises_instead_of_reading_as_nothing_merged(self, shell: ShellResult) -> None:
-        import datetime
-
-        from sova.git.pr import PRLookupError, list_merged_prs_since
-
         with (
             patch("sova.git.pr.run", AsyncMock(return_value=shell)),
             patch("sova.git.pr.resolve_gh_env", AsyncMock(return_value={})),

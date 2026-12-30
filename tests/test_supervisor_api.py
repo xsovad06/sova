@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -10,9 +12,31 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy.exc import OperationalError
 from structlog.testing import capture_logs
 
+import sova.dashboard.services.supervisor_service as sup_mod
+from sova.config.db_loader import TaskQueueConflictError, load_task_queue
+from sova.config.models import ProjectConfig, SupervisorConfig
+from sova.dashboard.app import create_app
+from sova.dashboard.routers.supervisor import QueueAddRequest, QueueSetRequest
+from sova.dashboard.services import daemon_registry as registry_mod
+from sova.dashboard.services.daemon_registry import set_daemon_registry
+from sova.dashboard.services.supervisor_service import execute_plan_decisions, maybe_migrate_queue_from_toml
 from sova.db.models import SupervisorDecision
-from sova.db.session import get_session
-from sova.supervisor.decisions import get_decision_counts, get_recent_decisions
+from sova.db.session import get_session, get_session_factory
+from sova.runs.validation import WriteOwnership
+from sova.supervisor import decisions as supervisor_decisions
+from sova.supervisor.ci_budget import CIBudget
+from sova.supervisor.daemon import SupervisorDaemon
+from sova.supervisor.decisions import (
+    get_decision_counts,
+    get_pending_plan,
+    get_plan_deferred,
+    get_plan_reasoning,
+    get_recent_decisions,
+    record_planner_outcome,
+    remove_plan_items,
+    set_pending_plan,
+)
+from sova.supervisor.progression import ProgressionAction, ProgressionDecision
 from tests.conftest import csrf_request_headers as _csrf_request_headers
 
 # Every test in this module runs against the shared per-worker in-memory DB
@@ -76,8 +100,6 @@ class TestSupervisorService:
         assert counts_other == {}
 
     def test_only_the_first_of_consecutive_failures_starts_a_run(self, tmp_path: Path) -> None:
-        from sova.supervisor.decisions import record_planner_outcome
-
         outcomes = ["failure", "failure", "success", "success", "failure"]
         runs = [record_planner_outcome(Path.cwd(), o) for o in outcomes]
         assert [run is not None for run in runs] == [True, False, False, False, True]
@@ -88,8 +110,6 @@ class TestSupervisorService:
 class TestSupervisorRouter:
     @pytest.fixture
     def app(self):
-        from sova.dashboard.app import create_app
-
         with patch("sova.dashboard.app.recover_stale_runs", new_callable=AsyncMock):
             with patch("sova.dashboard.app.list_projects", return_value={}):
                 return create_app(project_dir=Path.cwd())
@@ -107,8 +127,6 @@ class TestSupervisorRouter:
                 assert data["block"] is False
 
     async def test_ci_budget_with_data(self, app) -> None:
-        from sova.supervisor.ci_budget import CIBudget
-
         mock_tracker = MagicMock()
         mock_tracker.get_budget = AsyncMock(return_value=CIBudget(total=2000, used=1850, remaining=150, pct_used=92.5))
         mock_tracker.is_cached.return_value = True
@@ -132,8 +150,6 @@ class TestSupervisorRouter:
                     assert data["cached"] is True
 
     async def test_ci_budget_block_state(self, app) -> None:
-        from sova.supervisor.ci_budget import CIBudget
-
         mock_tracker = MagicMock()
         mock_tracker.get_budget = AsyncMock(return_value=CIBudget(total=2000, used=1970, remaining=30, pct_used=98.5))
         mock_tracker.is_cached.return_value = True
@@ -172,8 +188,6 @@ class TestSupervisorRouter:
                     assert data["cached"] is False
 
     async def test_ci_budget_zero_from_api(self, app) -> None:
-        from sova.supervisor.ci_budget import CIBudget
-
         mock_tracker = MagicMock()
         mock_tracker.get_budget = AsyncMock(return_value=CIBudget(total=0, used=0, remaining=0, pct_used=0.0))
         mock_tracker.is_cached.return_value = False
@@ -207,10 +221,6 @@ class TestSupervisorRouter:
             assert resp.status_code == 404
 
     async def test_trigger_poll_with_daemon(self, app) -> None:
-        from unittest.mock import AsyncMock
-
-        from sova.dashboard.services.daemon_registry import set_daemon_registry
-
         mock_daemon = MagicMock()
         mock_daemon.poll_once = AsyncMock(return_value={"progression": {"decisions": 0}})
         project_dir = Path.cwd().resolve()
@@ -235,8 +245,6 @@ class TestSupervisorRouter:
         assert resp.status_code == 404
 
     async def test_stop_supervisor_success(self, app) -> None:
-        from sova.dashboard.services.daemon_registry import set_daemon_registry
-
         mock_daemon = MagicMock()
         mock_daemon.running = True
         mock_daemon.stop = AsyncMock()
@@ -288,8 +296,6 @@ class TestSupervisorRouter:
 
     async def test_start_supervisor_already_running(self, app) -> None:
         """POST /supervisor/start returns started=False when daemon is already running."""
-        from sova.dashboard.services.daemon_registry import set_daemon_registry
-
         mock_daemon = MagicMock()
         mock_daemon.running = True
         mock_daemon.get_status.return_value = {
@@ -316,8 +322,6 @@ class TestSupervisorRouter:
 
     async def test_start_supervisor_success(self, app) -> None:
         """POST /supervisor/start creates and starts a new daemon when config has it enabled."""
-        from sova.dashboard.services.daemon_registry import set_daemon_registry
-
         mock_cfg = MagicMock()
         mock_cfg.supervisor.enabled = True
         mock_daemon = MagicMock()
@@ -352,8 +356,6 @@ class TestSupervisorRouter:
 
     async def test_status_and_poll_use_the_startup_projects_daemon_never_a_sole_other(self, app) -> None:
         """Status and poll look up the request's project, like start and stop, never another project's sole daemon."""
-        from sova.dashboard.services.daemon_registry import set_daemon_registry
-
         other = MagicMock()
         other.get_status.return_value = {"enabled": True, "running": True}
         set_daemon_registry({"/some/other/project": other})
@@ -387,8 +389,6 @@ class TestSupervisorPlan:
 
     @pytest.fixture
     def app(self):
-        from sova.dashboard.app import create_app
-
         with patch("sova.dashboard.app.recover_stale_runs", new_callable=AsyncMock):
             with patch("sova.dashboard.app.list_projects", return_value={}):
                 return create_app(project_dir=Path.cwd())
@@ -396,8 +396,6 @@ class TestSupervisorPlan:
     @pytest.fixture(autouse=True)
     def clear_plan(self):
         """Reset the in-memory plan before and after each test."""
-        from sova.supervisor.decisions import set_pending_plan
-
         set_pending_plan([], project_slug="test/repo")
         yield
         set_pending_plan([], project_slug="test/repo")
@@ -413,9 +411,6 @@ class TestSupervisorPlan:
 
     async def test_get_plan_returns_empty_when_config_load_fails(self, app) -> None:
         """GET /plan returns empty plan when load_config raises."""
-        from sova.supervisor.decisions import set_pending_plan
-        from sova.supervisor.progression import ProgressionAction, ProgressionDecision
-
         # Set up a plan for a project, but simulate config load failure
         decisions = [
             ProgressionDecision(issue_number=42, action=ProgressionAction.SPAWN_RESEARCHER, role="researcher"),
@@ -437,8 +432,6 @@ class TestSupervisorPlan:
 
     async def test_approve_empty_plan_returns_zero(self, app) -> None:
         """approve_plan returns early with approved=0 when plan is empty."""
-        from sova.supervisor.decisions import set_pending_plan
-
         set_pending_plan([], project_slug="test/repo")
 
         with patch("sova.dashboard.routers.supervisor.load_config") as mock_cfg:
@@ -452,9 +445,6 @@ class TestSupervisorPlan:
         assert data["results"] == []
 
     async def test_approve_all_executes_decisions(self, app) -> None:
-        from sova.supervisor.decisions import get_pending_plan, set_pending_plan
-        from sova.supervisor.progression import ProgressionAction, ProgressionDecision
-
         decisions = [
             ProgressionDecision(issue_number=42, action=ProgressionAction.SPAWN_RESEARCHER, role="researcher"),
         ]
@@ -477,9 +467,6 @@ class TestSupervisorPlan:
     @pytest.mark.parametrize("body", [{}, {"issue_numbers": [42]}], ids=["approve-all", "approve-one"])
     async def test_an_engine_setup_failure_leaves_the_plan_unchanged(self, app, body: dict) -> None:
         """Building the adapter, session factory or engine fails: a 503, and no approved decision is lost."""
-        from sova.supervisor.decisions import get_pending_plan, get_plan_deferred, get_plan_reasoning, set_pending_plan
-        from sova.supervisor.progression import ProgressionAction, ProgressionDecision
-
         decisions = [
             ProgressionDecision(issue_number=42, action=ProgressionAction.SPAWN_RESEARCHER, role="researcher"),
             ProgressionDecision(issue_number=43, action=ProgressionAction.SPAWN_DEVELOPER, role="developer"),
@@ -516,16 +503,9 @@ class TestSupervisorDaemonRequireApproval:
 
     @pytest.fixture
     async def session_factory(self):
-        from sova.db.session import get_session_factory
-
         return await get_session_factory(Path.cwd())
 
     async def test_require_approval_stores_plan_without_executing(self, session_factory, tmp_path: Path) -> None:
-        from sova.config.models import ProjectConfig, SupervisorConfig
-        from sova.supervisor.daemon import SupervisorDaemon
-        from sova.supervisor.decisions import get_pending_plan, set_pending_plan
-        from sova.supervisor.progression import ProgressionAction, ProgressionDecision
-
         set_pending_plan([], project_slug="test/repo")
         cfg = ProjectConfig(supervisor=SupervisorConfig(enabled=True, require_approval=True), github_repo="test/repo")
         daemon = SupervisorDaemon(config=cfg, project_dir=tmp_path, session_factory=session_factory)
@@ -558,9 +538,6 @@ class TestExecutePlanDecisions:
     """Direct tests of execute_plan_decisions to cover lines not reached via mocked approve_plan tests."""
 
     async def test_execute_plan_decisions_catches_per_decision_exception(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.supervisor_service import execute_plan_decisions
-        from sova.supervisor.progression import ProgressionAction, ProgressionDecision
-
         decisions = [
             ProgressionDecision(issue_number=42, action=ProgressionAction.SPAWN_RESEARCHER, role="researcher"),
             ProgressionDecision(issue_number=43, action=ProgressionAction.SPAWN_DEVELOPER, role="developer"),
@@ -609,9 +586,6 @@ class TestExecutePlanDecisions:
         self, tmp_path: Path, engine_result: dict
     ) -> None:
         """A failure the engine reports (not raises) is ``ok: False`` with the issue number and no engine text."""
-        from sova.dashboard.services.supervisor_service import execute_plan_decisions
-        from sova.supervisor.progression import ProgressionAction, ProgressionDecision
-
         decisions = [
             ProgressionDecision(issue_number=42, action=ProgressionAction.SPAWN_RESEARCHER, role="researcher"),
             ProgressionDecision(issue_number=43, action=ProgressionAction.SPAWN_DEVELOPER, role="developer"),
@@ -649,8 +623,6 @@ class TestMultiProjectPlanIsolation:
     @pytest.fixture(autouse=True)
     def clear_all_plans(self):
         """Reset all project plans before and after each test."""
-        from sova.supervisor import decisions as supervisor_decisions
-
         supervisor_decisions._pending_plan.clear()
         supervisor_decisions._plan_reasoning.clear()
         supervisor_decisions._plan_deferred.clear()
@@ -661,9 +633,6 @@ class TestMultiProjectPlanIsolation:
 
     def test_remove_plan_items_scoped_to_project(self) -> None:
         """remove_plan_items only affects the specified project."""
-        from sova.supervisor.decisions import get_pending_plan, remove_plan_items, set_pending_plan
-        from sova.supervisor.progression import ProgressionAction, ProgressionDecision
-
         project_a_decisions = [
             ProgressionDecision(issue_number=10, action=ProgressionAction.SPAWN_RESEARCHER),
             ProgressionDecision(issue_number=11, action=ProgressionAction.SPAWN_DEVELOPER),
@@ -698,8 +667,6 @@ class TestTaskQueueRouter:
 
     @pytest.fixture
     def app(self, project_dir):
-        from sova.dashboard.app import create_app
-
         # Write a minimal sova.toml so queue writes have a file to update
         (project_dir / "sova.toml").write_text('[project]\ngithub_repo = "test/repo"\n')
 
@@ -727,8 +694,6 @@ class TestTaskQueueRouter:
 
     async def test_an_issue_another_login_owns_is_not_queued(self, app) -> None:
         """The supervisor drains the queue as automatic work, which leaves it alone: queueing it would only park it."""
-        from sova.runs.validation import WriteOwnership
-
         refusal = {"error": "Issue #42 is owned by bob", "code": "owned_by_other", "owner": "bob"}
         check = AsyncMock(return_value=WriteOwnership(refusal=refusal))
         with patch("sova.dashboard.routers.supervisor.check_write_ownership", check):
@@ -772,8 +737,6 @@ class TestTaskQueueRouter:
 
     async def test_a_concurrent_queue_write_is_a_409_not_a_server_error(self, app, project_dir) -> None:
         """A save that lost a race to another writer is the client's to reload and retry: 409, logged below error."""
-        from sova.config.db_loader import TaskQueueConflictError
-
         with (
             patch("sova.config.context.get_project_dir", return_value=project_dir),
             patch(
@@ -792,8 +755,6 @@ class TestTaskQueueRouter:
 
     async def test_concurrent_adds_no_duplicates(self, app, project_dir) -> None:
         """Concurrent add requests must not produce duplicate entries."""
-        import asyncio
-
         with patch("sova.config.context.get_project_dir", return_value=project_dir):
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
                 client.headers.update(_csrf_request_headers(client))
@@ -823,8 +784,6 @@ class TestTaskQueueDaemonNotify:
 
     @pytest.fixture
     def app(self, project_dir):
-        from sova.dashboard.app import create_app
-
         (project_dir / "sova.toml").write_text('[project]\ngithub_repo = "test/repo"\n')
 
         with patch("sova.dashboard.app.recover_stale_runs", new_callable=AsyncMock):
@@ -834,9 +793,6 @@ class TestTaskQueueDaemonNotify:
     @staticmethod
     def _registered_daemon(project_dir):
         """Context manager registering a mock daemon for project_dir, restored after."""
-        from contextlib import contextmanager
-
-        from sova.dashboard.services import daemon_registry as registry_mod
 
         @contextmanager
         def _cm():
@@ -916,32 +872,22 @@ class TestTaskQueueValidation:
     """Tests for task_queue field validation in SupervisorConfig and QueueAddRequest."""
 
     def test_task_queue_rejects_zero(self) -> None:
-        from sova.config.models import SupervisorConfig
-
         with pytest.raises(ValueError, match="positive integers"):
             SupervisorConfig(task_queue=[0])
 
     def test_queue_add_request_rejects_zero(self) -> None:
-        from sova.dashboard.routers.supervisor import QueueAddRequest
-
         with pytest.raises(ValueError):
             QueueAddRequest(issue_number=0)
 
     def test_queue_add_request_rejects_negative(self) -> None:
-        from sova.dashboard.routers.supervisor import QueueAddRequest
-
         with pytest.raises(ValueError):
             QueueAddRequest(issue_number=-5)
 
     def test_queue_add_request_accepts_positive(self) -> None:
-        from sova.dashboard.routers.supervisor import QueueAddRequest
-
         req = QueueAddRequest(issue_number=42)
         assert req.issue_number == 42
 
     def test_queue_set_request_rejects_negative(self) -> None:
-        from sova.dashboard.routers.supervisor import QueueSetRequest
-
         with pytest.raises(ValueError, match="positive integers"):
             QueueSetRequest(issue_numbers=[1, -2, 3])
 
@@ -955,8 +901,6 @@ class TestTaskQueueErrorPaths:
 
     @pytest.fixture
     def app(self, project_dir):
-        from sova.dashboard.app import create_app
-
         (project_dir / "sova.toml").write_text('[project]\ngithub_repo = "test/repo"\n')
 
         with patch("sova.dashboard.app.recover_stale_runs", new_callable=AsyncMock):
@@ -980,8 +924,6 @@ class TestSupervisorPersonaEndpoints:
 
     @pytest.fixture
     def app(self):
-        from sova.dashboard.app import create_app
-
         with patch("sova.dashboard.app.recover_stale_runs", new_callable=AsyncMock):
             with patch("sova.dashboard.app.list_projects", return_value={}):
                 return create_app(project_dir=Path.cwd())
@@ -1036,15 +978,11 @@ class TestMaybeMigrateQueueFromToml:
 
     @pytest.fixture(autouse=True)
     def _reset_flag(self):
-        import sova.dashboard.services.supervisor_service as sup_mod
-
         sup_mod.reset_toml_migrated()
         yield
         sup_mod.reset_toml_migrated()
 
     async def test_skips_when_already_migrated(self) -> None:
-        import sova.dashboard.services.supervisor_service as sup_mod
-
         project_dir = Path("/already-done")
         sup_mod._toml_migrated.add(str(project_dir))
         mock_read = AsyncMock()
@@ -1053,8 +991,6 @@ class TestMaybeMigrateQueueFromToml:
         mock_read.assert_not_called()
 
     async def test_skips_when_toml_queue_empty(self, project_dir) -> None:
-        import sova.dashboard.services.supervisor_service as sup_mod
-
         mock_cfg = MagicMock()
         mock_cfg.supervisor.task_queue = []
         mock_persist = AsyncMock()
@@ -1068,9 +1004,6 @@ class TestMaybeMigrateQueueFromToml:
         assert str(project_dir) in sup_mod._toml_migrated
 
     async def test_migrates_toml_queue_to_db(self, project_dir) -> None:
-        from sova.config.db_loader import load_task_queue
-        from sova.dashboard.services.supervisor_service import maybe_migrate_queue_from_toml
-
         mock_cfg = MagicMock()
         mock_cfg.supervisor.task_queue = [10, 20, 30]
         with patch("sova.dashboard.services.supervisor_service.load_config", return_value=mock_cfg):
@@ -1080,8 +1013,6 @@ class TestMaybeMigrateQueueFromToml:
         assert loaded == [10, 20, 30]
 
     async def test_exception_is_swallowed(self) -> None:
-        import sova.dashboard.services.supervisor_service as sup_mod
-
         project_dir = Path("/nonexistent")
         with (
             patch("sova.dashboard.services.supervisor_service.load_config", side_effect=RuntimeError("boom")),

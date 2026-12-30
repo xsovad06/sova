@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from typer.testing import CliRunner
@@ -19,6 +20,7 @@ from typer.testing import CliRunner
 from sova.cli.app import app
 from sova.commands.manifest import file_hash
 from sova.config.registry import register_project
+from sova.git.artifact_refresh import WorktreeRefresh
 
 pytestmark = pytest.mark.usefixtures("no_cli_provider_init", "quiet_logs")
 
@@ -83,10 +85,6 @@ class TestUpdateAndDiff:
         assert _installed(project) == installed
 
     def test_update_reports_the_worktree_refresh(self, project: Path) -> None:
-        from unittest.mock import AsyncMock, patch
-
-        from sova.git.artifact_refresh import WorktreeRefresh
-
         refresh = AsyncMock(return_value=WorktreeRefresh(refreshed=["feat/a"], committed_copy=["feat/a"]))
         with patch("sova.cli.commands.commands.refresh_worktree_artifacts", refresh):
             result = _commands("update", project=project)

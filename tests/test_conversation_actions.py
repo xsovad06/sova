@@ -12,9 +12,13 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from sqlalchemy import select
 
 from sova.adapters.base import Task, TaskState
+from sova.cli.commands.run import _load_checkpoint
 from sova.config.models import ProjectConfig
+from sova.core.steps.push import PushStep
+from sova.core.steps.validate import ValidateStep
 from sova.dashboard.services import conversation_actions as actions
 from sova.dashboard.services.conversation_actions import (
     KINDS,
@@ -30,6 +34,7 @@ from sova.db.session import get_session
 from sova.git.board import BoardOutcome
 from sova.git.worktree import GCEntry, GCResult
 from sova.runs.db import find_failed_step, mark_failed_step_done
+from sova.runs.handoff_store import get_all_handoffs
 from sova.utils.shell import ShellResult
 from sova.utils.shell import run as real_run
 from sova.work.feed import FeedEventSeverity
@@ -299,14 +304,10 @@ class TestMarkStepDoneAndResume:
 
 
 def _step_query(run_id: int, name: str) -> Any:
-    from sqlalchemy import select
-
     return select(StepExecution).where(StepExecution.task_run_id == run_id, StepExecution.step_name == name)
 
 
 def _failure_query(run_id: int) -> Any:
-    from sqlalchemy import select
-
     return select(FailureRecord).where(FailureRecord.task_run_id == run_id)
 
 
@@ -588,8 +589,6 @@ class TestHandoffActions:
     async def test_dismiss_leaves_neither_of_two_files_waiting(
         self, ctx: ActionContext, own: str, held: dict, params: dict, target: str
     ) -> None:
-        from sova.runs.handoff_store import get_all_handoffs
-
         control = ctx.project_dir / ".claude" / "agent-control"
         control.mkdir(parents=True)
         waiting = {**_HANDOFF, "status": "awaiting_action", **held}
@@ -794,10 +793,6 @@ class TestMarkStepAttribution:
 
     async def test_the_resume_starts_after_the_marked_step(self, ctx: ActionContext) -> None:
         """The checkpoint the resume loads counts the marked step as completed, so it is skipped."""
-
-        from sova.cli.commands.run import _load_checkpoint
-        from sova.core.steps.push import PushStep
-        from sova.core.steps.validate import ValidateStep
 
         run_id = await TestMarkStepDoneAndResume._seed()
         assert "validate" not in (await _load_checkpoint(run_id, "42"))["completed_steps"]

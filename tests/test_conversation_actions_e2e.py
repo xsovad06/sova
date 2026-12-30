@@ -28,6 +28,8 @@ from sova.dashboard.services import conversation_service as svc
 from sova.db.models import TaskRun
 from sova.db.session import get_session
 from sova.mcp.operator import register_operator_tools
+from sova.runs import handoff_store
+from sova.runs import pool as agent_pool
 from sova.utils.shell import ShellResult
 from sova.utils.shell import run as real_run
 from tests.conftest import drain_feed_persist
@@ -78,9 +80,6 @@ def integrated_repo(tmp_path: Path) -> tuple[Path, Path, str]:
 @pytest.fixture
 def served(dashboard_app: Any, integrated_repo: tuple[Path, Path, str], monkeypatch: pytest.MonkeyPatch) -> Any:
     """The dashboard app serving the temporary repository as its single project."""
-    from sova.runs import handoff_store
-    from sova.runs import pool as agent_pool
-
     repo = integrated_repo[0].resolve()
     monkeypatch.setattr(agent_pool, "_default_project_dir", agent_pool._default_project_dir)
     monkeypatch.setattr(handoff_store, "_default_project_dir", handoff_store._default_project_dir)

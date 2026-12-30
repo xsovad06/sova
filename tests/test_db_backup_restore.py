@@ -10,8 +10,15 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+from pydantic import ValidationError
 from typer.testing import CliRunner
 
+from sova.cli.app import app
+from sova.cli.commands.db import _running_server_pid
+from sova.config.models import ProjectConfig, ServerConfig
+from sova.dashboard.services import maintenance_service
 from sova.db import backup as db_backup
 
 runner = CliRunner()
@@ -89,10 +96,6 @@ class TestWriteDailyBackup:
         assert not db.with_suffix(".db.daily.tmp").exists()
 
     def test_generations_below_one_are_rejected(self, tmp_path: Path) -> None:
-        from pydantic import ValidationError
-
-        from sova.config.models import ServerConfig
-
         with pytest.raises(ValidationError):
             ServerConfig(db_backup_generations=0)
         with pytest.raises(ValueError, match="at least 1"):
@@ -317,9 +320,6 @@ class TestRestoreBackupSync:
 
 class TestClassifyRevision:
     def test_head_older_newer_and_unversioned(self) -> None:
-        from alembic.config import Config
-        from alembic.script import ScriptDirectory
-
         script = ScriptDirectory.from_config(Config(str(Path(db_backup.__file__).parent / "alembic.ini")))
         head = script.get_current_head()
         older = next(rev.revision for rev in script.walk_revisions() if rev.revision != head)
@@ -335,8 +335,6 @@ class TestRestoreCommand:
     def _invoke(*args: str, confirm: bool = True):
         """Run ``sova db restore``. The fixtures are marker-only files with no migration history, which the command
         asks ``--yes`` for, so it is passed unless a test is about that confirmation."""
-        from sova.cli.app import app
-
         return runner.invoke(app, ["db", "restore", *args, *(["--yes"] if confirm else [])])
 
     @pytest.fixture
@@ -439,8 +437,6 @@ class TestRestoreCommand:
 
     def test_the_pid_lookup_survives_a_config_that_cannot_load(self, tmp_path: Path, no_server: Path) -> None:
         """The damaged-database case: ``load_config`` raises, and the real ``locate_running_server`` gets None."""
-        from sova.cli.commands.db import _running_server_pid
-
         (tmp_path / ".claude").mkdir()
         with patch("sova.cli.commands.db.load_config", side_effect=RuntimeError("damaged database")):
             assert _running_server_pid(tmp_path) is None
@@ -502,9 +498,6 @@ class TestDailyUpkeep:
     async def test_startup_seeds_the_feed_counter_between_the_feed_prune_and_the_resource_prune(
         self, tmp_path: Path
     ) -> None:
-        from sova.config.models import ProjectConfig
-        from sova.dashboard.services import maintenance_service
-
         order: list[str] = []
 
         def recorder(name: str) -> AsyncMock:
@@ -527,9 +520,6 @@ class TestDailyUpkeep:
         assert order == ["output", "prune", "counter", "resources", "output", "prune", "resources"]
 
     async def test_a_failed_backup_is_logged_and_retention_still_runs(self, tmp_path: Path) -> None:
-        from sova.config.models import ProjectConfig
-        from sova.dashboard.services import maintenance_service
-
         with (
             patch.object(maintenance_service, "run_daily_backup", side_effect=OSError("disk full")),
             patch.object(maintenance_service, "run_retention_cleanups", new_callable=AsyncMock) as cleanups,
@@ -542,9 +532,6 @@ class TestDailyUpkeep:
         cleanups.assert_awaited_once()
 
     async def test_a_failed_retention_is_logged_and_retried_on_the_next_pass(self, tmp_path: Path) -> None:
-        from sova.config.models import ProjectConfig
-        from sova.dashboard.services import maintenance_service
-
         with (
             patch.object(maintenance_service, "run_daily_backup", new_callable=AsyncMock),
             patch.object(maintenance_service, "cleanup_old_output", side_effect=RuntimeError("database is locked")),
@@ -560,9 +547,6 @@ class TestDailyUpkeep:
 
     async def test_a_cleanup_reporting_failure_is_retried_on_the_next_pass(self, tmp_path: Path) -> None:
         """A helper that swallowed its error returns None: the clock stays, every helper still ran, no "done"."""
-        from sova.config.models import ProjectConfig
-        from sova.dashboard.services import maintenance_service
-
         output = AsyncMock(side_effect=[None, 3])
         resources = AsyncMock(return_value=0)
         with (
@@ -585,9 +569,6 @@ class TestDailyUpkeep:
 
     @pytest.mark.parametrize("step", ["run_daily_backup", "run_retention_cleanups"])
     async def test_cancellation_is_never_swallowed(self, tmp_path: Path, step: str) -> None:
-        from sova.config.models import ProjectConfig
-        from sova.dashboard.services import maintenance_service
-
         with (
             patch.object(maintenance_service, "run_daily_backup", new_callable=AsyncMock),
             patch.object(maintenance_service, "run_retention_cleanups", new_callable=AsyncMock),

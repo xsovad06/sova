@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from sqlalchemy import select
@@ -66,8 +66,6 @@ class TestResolveIssueTier:
 class TestResearchTierUnrated:
     def test_a_research_section_without_a_tier_is_logged(self) -> None:
         """The heuristic then answers in research's place, so the dropped rating must leave a trace."""
-        from unittest.mock import patch
-
         with patch("sova.core.issue_tier.log") as log:
             assert research_tier("## Research\n**Complexity**: simple | moderate | complex\n") is None
         log.warning.assert_called_once_with(

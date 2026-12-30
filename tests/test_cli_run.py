@@ -24,8 +24,9 @@ from structlog.testing import capture_logs
 from typer.testing import CliRunner
 
 from sova.cli.app import app
+from sova.cli.commands import run as run_module
 from sova.db.models import FeedEventRecord, StepExecution, TaskRun
-from sova.db.session import get_session, init_db
+from sova.db.session import close_db, get_session, init_db
 from sova.work.feed import get_feed_service
 from tests.process_fakes import FakeGh, send_signal_when
 
@@ -206,8 +207,6 @@ class TestRunIssue:
         assert _feed_titles(run_project) == ["Outdated spec"]
 
     def test_a_feed_write_that_hangs_does_not_hold_up_the_exit(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from sova.cli.commands import run as run_module
-
         async def hang() -> None:
             await asyncio.sleep(60)
 
@@ -309,9 +308,6 @@ class TestParallel:
     def test_a_feed_event_is_stored_when_the_batch_is_interrupted(
         self, run_project: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from sova.cli.commands import run as run_module
-        from sova.db.session import close_db
-
         async def emit_then_cancel(*_args: object, **_kwargs: object) -> tuple[object, object]:
             get_feed_service().emit("Outdated spec")
             raise asyncio.CancelledError

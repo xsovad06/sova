@@ -6,9 +6,11 @@ from datetime import datetime, timedelta
 
 import pytest
 
+from sova.awareness import _PROVIDER_REGISTRY, create_providers, register_provider
 from sova.awareness.base import AwarenessItem, AwarenessProvider, ItemCategory
 from sova.awareness.briefing import BriefingService
 from sova.awareness.rendering.models import Briefing, ProviderStatus
+from sova.config.models import AwarenessConfig
 
 # ---------------------------------------------------------------------------
 # ItemCategory
@@ -166,9 +168,6 @@ async def test_provider_fetch_with_since() -> None:
 
 
 def test_register_and_create_providers() -> None:
-    from sova.awareness import _PROVIDER_REGISTRY, register_provider
-    from sova.config.models import AwarenessConfig
-
     original_registry = dict(_PROVIDER_REGISTRY)
     try:
         register_provider("stub", StubProvider)
@@ -186,9 +185,6 @@ def test_register_and_create_providers() -> None:
 
 
 def test_create_providers_skips_unknown() -> None:
-    from sova.awareness import create_providers
-    from sova.config.models import AwarenessConfig
-
     config = AwarenessConfig(providers=["nonexistent_provider"])
     providers = create_providers(config)
     assert len(providers) == 0

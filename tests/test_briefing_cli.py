@@ -5,13 +5,22 @@ from __future__ import annotations
 import json
 from datetime import datetime, timedelta, timezone
 from io import StringIO
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import typer
 from rich.console import Console
 
 from sova.awareness.base import AwarenessItem, ItemCategory
-from sova.awareness.rendering.cli_renderer import render_briefing_cli
+from sova.awareness.rendering.cli_renderer import _format_time_ago, render_briefing_cli
 from sova.awareness.rendering.models import Briefing, ProjectPulse, ProviderStatus
+from sova.cli.commands.briefing import (
+    _briefing,
+    _parse_and_validate_since,
+    _parse_since,
+    _serialize_briefing_to_json,
+    _serialize_datetime_fields,
+)
 
 
 @pytest.fixture
@@ -184,8 +193,6 @@ def test_render_briefing_with_project_pulses(console: Console) -> None:
 
 def test_parse_since_minutes() -> None:
     """Parse '30m' to 30 minutes ago."""
-    from sova.cli.commands.briefing import _parse_since
-
     result = _parse_since("30m")
     assert result is not None
     delta = datetime.now(timezone.utc) - result
@@ -194,8 +201,6 @@ def test_parse_since_minutes() -> None:
 
 def test_parse_since_days() -> None:
     """Parse '1d' to 1 day ago."""
-    from sova.cli.commands.briefing import _parse_since
-
     result = _parse_since("1d")
     assert result is not None
     delta = datetime.now(timezone.utc) - result
@@ -204,23 +209,17 @@ def test_parse_since_days() -> None:
 
 def test_format_time_ago_future() -> None:
     """Future timestamps show absolute time instead of 'just now'."""
-    from sova.awareness.rendering.cli_renderer import _format_time_ago
-
     result = _format_time_ago(datetime.now() + timedelta(hours=2))
     assert result != "just now"
 
 
 def test_parse_since_overflow() -> None:
     """Very large duration values return None instead of raising OverflowError."""
-    from sova.cli.commands.briefing import _parse_since
-
     assert _parse_since("10000000d") is None
 
 
 def test_parse_and_validate_since_valid() -> None:
     """_parse_and_validate_since returns datetime for valid input."""
-    from sova.cli.commands.briefing import _parse_and_validate_since
-
     result = _parse_and_validate_since("2h")
     assert result is not None
     delta = datetime.now(timezone.utc) - result
@@ -229,10 +228,6 @@ def test_parse_and_validate_since_valid() -> None:
 
 def test_parse_and_validate_since_invalid() -> None:
     """_parse_and_validate_since raises typer.Exit for invalid input."""
-    import typer
-
-    from sova.cli.commands.briefing import _parse_and_validate_since
-
     with pytest.raises(typer.Exit) as exc_info:
         _parse_and_validate_since("invalid")
 
@@ -241,8 +236,6 @@ def test_parse_and_validate_since_invalid() -> None:
 
 def test_serialize_briefing_to_json_with_since() -> None:
     """_serialize_briefing_to_json handles briefings with since field."""
-    from sova.cli.commands.briefing import _serialize_briefing_to_json
-
     now = datetime.now()
     briefing = Briefing(
         generated_at=now,
@@ -263,8 +256,6 @@ def test_serialize_briefing_to_json_with_since() -> None:
 
 def test_serialize_briefing_to_json_without_since() -> None:
     """_serialize_briefing_to_json handles briefings without since field."""
-    from sova.cli.commands.briefing import _serialize_briefing_to_json
-
     now = datetime.now()
     briefing = Briefing(
         generated_at=now,
@@ -284,8 +275,6 @@ def test_serialize_briefing_to_json_without_since() -> None:
 
 def test_serialize_datetime_fields_non_datetime_timestamp() -> None:
     """_serialize_datetime_fields ignores non-datetime timestamp values."""
-    from sova.cli.commands.briefing import _serialize_datetime_fields
-
     data = {
         "attention_items": [{"timestamp": "already-a-string", "title": "Item"}],
     }
@@ -297,10 +286,6 @@ def test_serialize_datetime_fields_non_datetime_timestamp() -> None:
 
 def test_briefing_with_providers_str() -> None:
     """_briefing correctly parses and applies providers_str argument."""
-    from unittest.mock import AsyncMock, MagicMock, patch
-
-    from sova.cli.commands.briefing import _briefing
-
     test_console = Console(file=StringIO(), width=80, legacy_windows=False)
     mock_config = MagicMock()
     mock_config.awareness = MagicMock()
@@ -336,10 +321,6 @@ def test_briefing_with_providers_str() -> None:
 
 def test_json_output_quiet_filters_sections() -> None:
     """JSON output with --quiet only includes attention items."""
-    from unittest.mock import AsyncMock, patch
-
-    from sova.cli.commands.briefing import _briefing
-
     now = datetime.now()
     test_console = Console(file=StringIO(), width=80, legacy_windows=False)
     mock_service = AsyncMock()
@@ -414,10 +395,6 @@ def test_json_output_quiet_filters_sections() -> None:
 
 def test_briefing_cli_output() -> None:
     """_briefing renders CLI output when output_json=False."""
-    from unittest.mock import AsyncMock, patch
-
-    from sova.cli.commands.briefing import _briefing
-
     test_console = Console(file=StringIO(), width=80, legacy_windows=False)
     mock_service = AsyncMock()
     mock_service.generate_briefing.return_value = Briefing(

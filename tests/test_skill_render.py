@@ -11,9 +11,12 @@ from sova.commands.manifest import MANIFEST_FILENAME
 from sova.commands.skill_render import (
     SKILL_NAME_PREFIX,
     SkillRenderError,
+    _assert_fully_rendered,
+    _parse_frontmatter_name_line,
     materialize_combined_skill_sources,
     render_codex_skill,
     render_codex_skills,
+    render_self_skills,
 )
 
 
@@ -110,27 +113,19 @@ class TestRenderCodexSkill:
 
 class TestAssertFullyRendered:
     def test_uncovered_placeholder_raises(self) -> None:
-        from sova.commands.skill_render import _assert_fully_rendered
-
         with pytest.raises(SkillRenderError, match="placeholder"):
             _assert_fully_rendered("foo", "still has {{ some_new_var }} in it")
 
     def test_uncovered_backticked_command_reference_raises(self) -> None:
         """A backticked `/bar` that survived every rewrite pass must fail loudly, never ship."""
-        from sova.commands.skill_render import _assert_fully_rendered
-
         with pytest.raises(SkillRenderError, match="command reference"):
             _assert_fully_rendered("foo", "run `/bar` first")
 
     def test_bare_reference_inside_inline_code_span_does_not_raise(self) -> None:
         """A longer inline-code example (a URL path, not a command) must not false-positive."""
-        from sova.commands.skill_render import _assert_fully_rendered
-
         assert _assert_fully_rendered("foo", "see `gh api repos/.../pulls/<N>/comments`") is None
 
     def test_description_label_appears_in_error(self) -> None:
-        from sova.commands.skill_render import _assert_fully_rendered
-
         with pytest.raises(SkillRenderError, match="description"):
             _assert_fully_rendered("foo", "still has $ARGUMENTS in it", label="description")
 
@@ -316,8 +311,6 @@ class TestMaterializeCombinedSkillSources:
 class TestRenderSelfSkills:
     def test_renders_combined_tree_with_manifest(self, tmp_path: Path) -> None:
         """A full self-render produces one manifest covering both command-derived and standalone skills."""
-        from sova.commands.skill_render import render_self_skills
-
         commands_dir = tmp_path / "commands"
         commands_dir.mkdir()
         _write_command(commands_dir, "foo.md", name="foo")
@@ -340,8 +333,6 @@ class TestFrontmatterNameLineRePinned:
     """python:S8786 regex-DoS avoidance pinning for _parse_frontmatter_name_line (issue #1193)."""
 
     def _declared_name(self, line: str) -> str | None:
-        from sova.commands.skill_render import _parse_frontmatter_name_line
-
         return _parse_frontmatter_name_line(line.rstrip())
 
     def test_single_quoted_name(self) -> None:

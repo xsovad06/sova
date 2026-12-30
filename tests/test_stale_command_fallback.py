@@ -16,8 +16,10 @@ copy is installed, the run receives the freshly rendered canonical recipe.
 
 from __future__ import annotations
 
+import asyncio
 import shutil
 import subprocess
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -25,9 +27,11 @@ import pytest
 from structlog.testing import capture_logs
 
 from sova.agents.claude_code import ClaudeCodeAdapter
+from sova.commands import recipes
 from sova.commands.catalog import get_canonical_dir
 from sova.commands.distribution import diff_commands, install_commands, update_commands
 from sova.commands.manifest import ManifestEntry, file_hash, read_manifest, write_manifest
+from sova.commands.recipes import RecipeUnavailable, catalog_names, followed_recipes, follows_safety_critical_recipe
 from sova.commands.staleness import (
     BRANCH_TEMPLATE_DIR,
     SAFETY_CRITICAL_COMMANDS,
@@ -36,6 +40,9 @@ from sova.commands.staleness import (
     find_stale_command,
 )
 from sova.config.models import ProjectConfig
+from sova.runs.context import CommandPrompt, _resolve_command_prompt
+from sova.runs.lifecycle import _current_recipe_notice, start_command
+from sova.runs.validation import ReviewMove, check_stale_command
 
 
 def _commands_dir(project: Path) -> Path:
@@ -276,8 +283,6 @@ class TestBranchTemplateExemption:
 class TestStaleCommandVerdict:
     def test_unevaluable_check_counts_as_stale(self, project: Path) -> None:
         """An unverified copy must not run: the run takes SOVA's current recipe instead."""
-        from sova.runs.validation import check_stale_command
-
         with patch("sova.commands.staleness.load_config", side_effect=RuntimeError("boom")):
             assert check_stale_command(project, "address-pr") == StaleCopy(StaleReason.UNCHECKED, customized=False)
 
@@ -290,8 +295,6 @@ class TestCurrentRecipePrompt:
         return ProjectConfig(base_branch="develop", check_cmd="make verify-everything")
 
     def test_current_installed_copy_runs_as_a_slash_command(self, project: Path, cfg: ProjectConfig) -> None:
-        from sova.runs.context import _resolve_command_prompt
-
         prompt = _resolve_command_prompt("address-pr", {"pr": 7}, project, run_dir=project)
 
         assert prompt.text == "/address-pr pr=7"
@@ -300,8 +303,6 @@ class TestCurrentRecipePrompt:
     def test_uninstalled_command_is_rendered_with_the_projects_config(
         self, tmp_path: Path, custom_cfg: ProjectConfig
     ) -> None:
-        from sova.runs.context import _resolve_command_prompt
-
         with patch("sova.runs.context.load_config", return_value=custom_cfg):
             prompt = _resolve_command_prompt("review-full", None, tmp_path)
 
@@ -310,9 +311,6 @@ class TestCurrentRecipePrompt:
 
     def test_unloadable_config_refuses_a_command_that_follows_a_safety_critical_recipe(self, project: Path) -> None:
         """`/develop-full` attaches `/rearrange-commits`, which must not render with a default base branch."""
-        from sova.commands.recipes import RecipeUnavailable, follows_safety_critical_recipe
-        from sova.runs.context import _resolve_command_prompt
-
         assert follows_safety_critical_recipe("develop-full")
         assert not follows_safety_critical_recipe("standup")
         with (
@@ -323,9 +321,6 @@ class TestCurrentRecipePrompt:
 
     def test_config_without_the_stored_settings_refuses_a_safety_critical_recipe(self, project: Path) -> None:
         """A database outage serves defaults, so a stored `base_branch` of develop would render as main."""
-        from sova.commands.recipes import RecipeUnavailable
-        from sova.runs.context import _resolve_command_prompt
-
         with (
             patch("sova.runs.context.load_config", return_value=ProjectConfig()),
             patch("sova.runs.context.stored_settings_unavailable", return_value=True),
@@ -334,8 +329,6 @@ class TestCurrentRecipePrompt:
             _resolve_command_prompt("integrate-pr", None, project, use_current_recipe=True)
 
     def test_unloadable_config_renders_another_command_with_defaults(self, tmp_path: Path) -> None:
-        from sova.runs.context import _resolve_command_prompt
-
         with patch("sova.runs.context.load_config", side_effect=RuntimeError("db locked")):
             prompt = _resolve_command_prompt("standup", None, tmp_path)
 
@@ -343,9 +336,6 @@ class TestCurrentRecipePrompt:
         assert "{{" not in prompt.text
 
     def test_current_recipe_for_a_command_without_a_template_is_refused(self, tmp_path: Path) -> None:
-        from sova.commands.recipes import RecipeUnavailable
-        from sova.runs.context import _resolve_command_prompt
-
         with pytest.raises(RecipeUnavailable, match="no packaged recipe"):
             _resolve_command_prompt("not-a-command", None, tmp_path, use_current_recipe=True)
 
@@ -354,8 +344,6 @@ class TestFollowedRecipes:
     """A recipe that says "Follow the `/x` workflow" carries `/x`'s current text when its copy is not current."""
 
     def test_a_plain_mention_is_not_followed(self) -> None:
-        from sova.commands.recipes import catalog_names, followed_recipes
-
         catalog = catalog_names()
         assert followed_recipes("Then run `/pr`. The remedy is `/address-pr`.", catalog) == []
         assert followed_recipes("Follow the `/not-in-catalog` workflow.", catalog) == []
@@ -364,9 +352,6 @@ class TestFollowedRecipes:
         self, tmp_path: Path, cfg: ProjectConfig
     ) -> None:
         """A missing `/rearrange-commits` template must not leave the run following the project's stale copy."""
-        from sova.commands import recipes
-        from sova.commands.recipes import RecipeUnavailable
-
         body = "Follow the `/rearrange-commits` workflow."
         with (
             patch("sova.commands.recipes.get_canonical_dir", return_value=tmp_path),
@@ -376,10 +361,6 @@ class TestFollowedRecipes:
 
     def test_referenced_recipe_that_cannot_load_refuses_the_run(self, project: Path, cfg: ProjectConfig) -> None:
         """A template the catalog skipped must not be dropped: the run would follow its stale copy."""
-        from sova.commands import recipes
-        from sova.commands.recipes import RecipeUnavailable
-        from sova.runs.context import _resolve_command_prompt
-
         real_render = recipes.render_canonical_command
 
         def render(canonical_dir: Path, filename: str, config: ProjectConfig) -> str:
@@ -397,8 +378,6 @@ class TestFollowedRecipes:
             _resolve_command_prompt("review-full", None, project, use_current_recipe=True)
 
     def test_current_referenced_copy_is_left_to_its_file(self, project: Path, cfg: ProjectConfig) -> None:
-        from sova.runs.context import _resolve_command_prompt
-
         _age_manifest_entry(project, "rearrange-commits.md", "old recipe\n")
         target = _commands_dir(project) / "review.md"
         target.write_text(target.read_text(encoding="utf-8") + "\nLocal note.\n", encoding="utf-8")
@@ -414,8 +393,6 @@ class TestFollowedRecipes:
         self, project: Path, tmp_path: Path, cfg: ProjectConfig
     ) -> None:
         """The agent reads followed recipes from the worktree, so a missing copy there is attached."""
-        from sova.runs.context import _resolve_command_prompt
-
         worktree = tmp_path / "worktree"
         install_commands(get_canonical_dir(), _commands_dir(worktree), cfg, adapter=ClaudeCodeAdapter())
         (_commands_dir(worktree) / "simplify.md").unlink()
@@ -426,8 +403,6 @@ class TestFollowedRecipes:
         assert prompt.attached == ("simplify",)
 
     def test_note_without_attachments_names_only_the_recipe(self, project: Path, cfg: ProjectConfig) -> None:
-        from sova.runs.context import _resolve_command_prompt
-
         with patch("sova.runs.context.load_config", return_value=cfg):
             prompt = _resolve_command_prompt("review-full", None, project, use_current_recipe=True)
 
@@ -441,8 +416,6 @@ class TestFollowedRecipes:
 
 def _start_command_patches(project_dir: Path, worktree: Path, *, stale: list, prompt: object) -> list:
     """Everything start_command() reaches for besides the stale-copy verdict and the prompt."""
-    import asyncio
-
     pa = MagicMock(project_dir=project_dir, agents={}, max_concurrent=3, _lock=asyncio.Lock())
     process = MagicMock(pid=4321)
     runtime = MagicMock(name="runtime")
@@ -496,11 +469,6 @@ class TestStartCommandUsesTheCurrentRecipe:
         return project_dir, worktree
 
     async def _start(self, dirs: tuple[Path, Path], *, stale: list, prompt: object) -> tuple[dict, dict]:
-        from contextlib import ExitStack
-
-        from sova.runs.lifecycle import start_command
-        from sova.runs.validation import ReviewMove
-
         mocks: dict = {}
         with ExitStack() as stack:
             unmoved = AsyncMock(return_value=ReviewMove())
@@ -513,8 +481,6 @@ class TestStartCommandUsesTheCurrentRecipe:
         return result, mocks
 
     async def test_stale_branch_copy_starts_without_a_rebase(self, dirs: tuple[Path, Path]) -> None:
-        from sova.runs.context import CommandPrompt
-
         prompt = CommandPrompt("current recipe text", inlined=True, attached=("review",))
         result, mocks = await self._start(
             dirs, stale=[None, StaleCopy(StaleReason.OUTDATED, customized=True)], prompt=prompt
@@ -529,8 +495,6 @@ class TestStartCommandUsesTheCurrentRecipe:
         assert lines[1] == "[SOVA] Also attached SOVA's current /review."
 
     async def test_current_copy_runs_the_projects_own_and_carries_no_notice(self, dirs: tuple[Path, Path]) -> None:
-        from sova.runs.context import CommandPrompt
-
         result, mocks = await self._start(dirs, stale=[None, None], prompt=CommandPrompt("/address-pr pr=7"))
 
         assert "notice" not in result
@@ -538,8 +502,6 @@ class TestStartCommandUsesTheCurrentRecipe:
         mocks["_buffer_line"].assert_not_awaited()
 
     async def test_unrenderable_recipe_is_refused_without_a_run(self, dirs: tuple[Path, Path]) -> None:
-        from sova.commands.recipes import RecipeUnavailable
-
         result, mocks = await self._start(
             dirs,
             stale=[StaleCopy(StaleReason.OUTDATED, customized=False)],
@@ -553,8 +515,6 @@ class TestStartCommandUsesTheCurrentRecipe:
         mocks["_project_runtime_async"].assert_not_awaited()
 
     def test_notice_names_the_worktree_when_the_branch_is_unknown(self) -> None:
-        from sova.runs.lifecycle import _current_recipe_notice
-
         notice = _current_recipe_notice("pr", StaleCopy(StaleReason.OUTDATED, customized=False), "in worktree 42")
 
         assert notice == "Ran SOVA's current /pr; the copy in worktree 42 is older."

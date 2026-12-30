@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from sova.adapters.base import Task, TaskState
 from sova.config.models import ProjectConfig, SupervisorConfig
+from sova.db.models import CostRecord, TaskRun
+from sova.db.session import get_session_factory
 from sova.llm.errors import ContentFilteredError, LLMInvocationError, LLMTimeoutError, note_content_filtered_models
 from sova.llm.models import LLMResult
 from sova.supervisor.coderabbit_quota import QuotaStatus
@@ -22,6 +27,7 @@ from sova.supervisor.planner import (
     PlannedAction,
     PlanResult,
     SupervisorPlanner,
+    _sanitize_error,
 )
 from sova.work.feed import emit_safe, get_feed_service
 from sova.work.pr_state import list_open_prs_with_state
@@ -373,20 +379,14 @@ class TestContextAssembly:
 
 class TestSanitizeError:
     def test_none_returns_unknown(self) -> None:
-        from sova.supervisor.planner import _sanitize_error
-
         assert _sanitize_error(None) == "unknown"
 
     def test_sensitive_content_redacted(self) -> None:
-        from sova.supervisor.planner import _sanitize_error
-
         result = _sanitize_error("Failed: api_key=sk-abc123 in request")
         assert "sk-abc123" not in result
         assert "[REDACTED]" in result
 
     def test_truncated_at_max_length(self) -> None:
-        from sova.supervisor.planner import _sanitize_error
-
         long_msg = "x" * 200
         result = _sanitize_error(long_msg)
         assert len(result) <= 124  # 120 + "..."
@@ -583,8 +583,6 @@ class TestGetOpenPRs:
 
 class TestGetIssueCounts:
     async def test_counts_by_state(self, planner: SupervisorPlanner, mock_adapter: AsyncMock) -> None:
-        from sova.adapters.base import Task, TaskState
-
         mock_adapter.list_tasks.return_value = [
             Task(id="1", title="A", body="", state=TaskState.BACKLOG, labels=[]),
             Task(id="2", title="B", body="", state=TaskState.BACKLOG, labels=[]),
@@ -611,8 +609,6 @@ class TestGetRecentFailures:
     @pytest.fixture
     async def db_planner(self, reset_db_rows: None, tmp_path: Path) -> SupervisorPlanner:
         """Planner with a real in-memory SQLite session factory."""
-        from sova.db.session import get_session_factory
-
         project_dir = tmp_path
         sf = await get_session_factory(project_dir)
         cfg = ProjectConfig(
@@ -641,8 +637,6 @@ class TestGetIssueHealth:
     @pytest.fixture
     async def db_planner(self, reset_db_rows: None, tmp_path: Path) -> SupervisorPlanner:
         """Planner with a real in-memory SQLite session factory."""
-        from sova.db.session import get_session_factory
-
         project_dir = tmp_path
         sf = await get_session_factory(project_dir)
         cfg = ProjectConfig(
@@ -653,11 +647,6 @@ class TestGetIssueHealth:
         return p
 
     async def test_with_developer_runs(self, db_planner: SupervisorPlanner) -> None:
-        from datetime import datetime, timedelta, timezone
-        from decimal import Decimal
-
-        from sova.db.models import CostRecord, TaskRun
-
         now = datetime.now(timezone.utc)
         async with db_planner._session_factory() as session:
             async with session.begin():
@@ -732,8 +721,6 @@ class TestGetIssueHealth:
         assert "No developer runs for queued issues" in result
 
     async def test_empty_task_queue(self, reset_db_rows: None, tmp_path: Path) -> None:
-        from sova.db.session import get_session_factory
-
         project_dir = tmp_path
         sf = await get_session_factory(project_dir)
         cfg = ProjectConfig(
@@ -766,8 +753,6 @@ class TestPromptSizeCaps:
     @pytest.fixture
     async def db_planner(self, reset_db_rows: None, tmp_path: Path) -> SupervisorPlanner:
         """Planner with a real in-memory SQLite session factory and a 100-item queue."""
-        from sova.db.session import get_session_factory
-
         project_dir = tmp_path
         sf = await get_session_factory(project_dir)
         cfg = ProjectConfig(
@@ -783,10 +768,6 @@ class TestPromptSizeCaps:
         return p
 
     async def test_planner_prompt_assembly_respects_caps(self, db_planner: SupervisorPlanner) -> None:
-        from datetime import datetime, timezone
-
-        from sova.db.models import TaskRun
-
         async with db_planner._session_factory() as session:
             async with session.begin():
                 session.add_all(
@@ -815,11 +796,6 @@ class TestPromptSizeCaps:
         assert "_Showing 5 of 100 queued issues._" in result
 
     async def test_recent_failures_respects_cap(self, reset_db_rows: None, tmp_path: Path) -> None:
-        from datetime import datetime, timezone
-
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session_factory
-
         project_dir = tmp_path
         sf = await get_session_factory(project_dir)
         cfg = ProjectConfig(
@@ -855,11 +831,6 @@ class TestPromptSizeCaps:
         alone cannot distinguish "truncated" from "exactly cap rows exist". Regression test
         for a false-positive truncation note when the true total equals the cap.
         """
-        from datetime import datetime, timezone
-
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session_factory
-
         project_dir = tmp_path
         sf = await get_session_factory(project_dir)
         cfg = ProjectConfig(

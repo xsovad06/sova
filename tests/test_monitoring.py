@@ -4,20 +4,30 @@ from __future__ import annotations
 
 import asyncio
 import gc
+from collections import deque
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import psutil
 import pytest
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog.testing import capture_logs
 
+from sova.config.loader import _NESTED_SECTIONS
+from sova.config.models import MonitoringConfig
+from sova.dashboard.services.resource_service import get_resource_summary
+from sova.db.models import _CASCADE_ALL_DELETE_ORPHAN, ResourceSampleRecord, ResourceSummaryRecord, TaskRun
+from sova.db.session import get_session
 from sova.monitoring.collector import ResourceCollector
 from sova.monitoring.models import ResourceSample, ResourceSummary
+from sova.monitoring.writer import _MAX_BUFFER_SIZE, ResourceWriter, cleanup_old_resources
+from sova.runs.pool import AgentState
+from sova.runs.resource import _finalize_resource_monitoring, _resource_flush_loop, _start_resource_monitoring
 
 
 async def _wait_for_samples(collector: ResourceCollector, n: int, timeout: float = 2.0) -> None:
@@ -402,23 +412,17 @@ class TestTreeCpuPercent:
 
 class TestMonitoringConfig:
     def test_defaults(self) -> None:
-        from sova.config.models import MonitoringConfig
-
         cfg = MonitoringConfig()
         assert cfg.enabled is True
         assert cfg.interval == 5.0
         assert cfg.interval > 0
 
     def test_custom_values(self) -> None:
-        from sova.config.models import MonitoringConfig
-
         cfg = MonitoringConfig(enabled=True, interval=2.0)
         assert cfg.enabled is True
         assert cfg.interval == 2.0
 
     def test_loader_nested_section(self) -> None:
-        from sova.config.loader import _NESTED_SECTIONS
-
         assert "monitoring" in _NESTED_SECTIONS
 
 
@@ -430,15 +434,11 @@ class TestMonitoringConfig:
 @pytest.fixture
 async def session(reset_db_rows: None) -> AsyncIterator[AsyncSession]:
     """A session on the shared per-worker in-memory DB (see ``tests/conftest.py:reset_db_rows``)."""
-    from sova.db.session import get_session
-
     async with await get_session() as s:
         yield s
 
 
 async def _create_run(session: AsyncSession, run_id: int, **kwargs) -> None:
-    from sova.db.models import TaskRun
-
     async with session.begin():
         session.add(TaskRun(id=run_id, role="developer", status="running", **kwargs))
 
@@ -451,8 +451,6 @@ async def _create_run(session: AsyncSession, run_id: int, **kwargs) -> None:
 class TestResourceWriter:
     @pytest.mark.asyncio
     async def test_should_flush_threshold(self) -> None:
-        from sova.monitoring.writer import ResourceWriter
-
         writer = ResourceWriter(project_dir=None, run_id=1, flush_threshold=3)
         assert not writer.should_flush()
         for i in range(3):
@@ -472,12 +470,6 @@ class TestResourceWriter:
     @pytest.mark.asyncio
     async def test_a_sample_without_a_cpu_reading_is_stored_with_a_null_cpu(self, session: AsyncSession) -> None:
         """The first sample has no CPU baseline but valid memory: it is stored with NULL CPU, not dropped or 0.0."""
-        from sqlalchemy import select
-
-        from sova.db.models import ResourceSampleRecord
-        from sova.db.session import get_session
-        from sova.monitoring.writer import ResourceWriter
-
         await _create_run(session, 6)
         writer = ResourceWriter(project_dir=None, run_id=6)
         writer.add_sample(ResourceSample(1.0, None, 123_456, 200, None, None, 0))
@@ -494,12 +486,6 @@ class TestResourceWriter:
 
     @pytest.mark.asyncio
     async def test_close_is_idempotent(self, session: AsyncSession) -> None:
-        from sqlalchemy import select
-
-        from sova.db.models import ResourceSampleRecord
-        from sova.db.session import get_session
-        from sova.monitoring.writer import ResourceWriter
-
         await _create_run(session, 2)
         writer = ResourceWriter(project_dir=None, run_id=2)
         writer.add_sample(
@@ -527,8 +513,6 @@ class TestResourceWriter:
 
     @pytest.mark.asyncio
     async def test_add_sample_after_close_ignored(self) -> None:
-        from sova.monitoring.writer import ResourceWriter
-
         writer = ResourceWriter(project_dir=None, run_id=1)
         await writer.close()
         writer.add_sample(
@@ -549,12 +533,6 @@ class TestResourceWriter:
         self, session: AsyncSession
     ) -> None:
         """NULL CPU columns mean no reading; sample_count stays the count of the samples that were taken."""
-        from sqlalchemy import select
-
-        from sova.db.models import ResourceSummaryRecord
-        from sova.db.session import get_session
-        from sova.monitoring.writer import ResourceWriter
-
         await _create_run(session, 5)
         writer = ResourceWriter(project_dir=None, run_id=5)
         await writer.write_summary(
@@ -590,12 +568,6 @@ class TestResourceWriter:
 class TestResourceCleanup:
     @pytest.mark.asyncio
     async def test_cleanup_deletes_old_samples_and_summaries(self, session: AsyncSession) -> None:
-        from sqlalchemy import func, select
-
-        from sova.db.models import ResourceSampleRecord, ResourceSummaryRecord
-        from sova.db.session import get_session
-        from sova.monitoring.writer import ResourceWriter, cleanup_old_resources
-
         old_time = datetime.now(timezone.utc) - timedelta(days=60)
         await _create_run(session, 10, ended_at=old_time)
         await _create_run(session, 11)  # no ended_at, should be kept
@@ -643,8 +615,6 @@ class TestResourceCleanup:
 
     @pytest.mark.asyncio
     async def test_cleanup_no_old_runs(self, session: AsyncSession) -> None:
-        from sova.monitoring.writer import cleanup_old_resources
-
         deleted = await cleanup_old_resources(project_dir=None, retention_days=30)
         assert deleted == 0
 
@@ -661,8 +631,6 @@ class TestResourceCleanup:
 
 class TestLifecycleResourceIntegration:
     def test_agent_state_has_resource_fields(self) -> None:
-        from sova.runs.pool import AgentState
-
         agent = AgentState.__dataclass_fields__
         assert "resource_collector" in agent
         assert "resource_writer" in agent
@@ -671,11 +639,6 @@ class TestLifecycleResourceIntegration:
     @pytest.mark.asyncio
     async def test_start_resource_monitoring_disabled(self, tmp_path: Path) -> None:
         """When monitoring is disabled, no collector is started."""
-        from unittest.mock import MagicMock
-
-        from sova.runs.pool import AgentState
-        from sova.runs.resource import _start_resource_monitoring
-
         mock_process = MagicMock()
         mock_process.pid = 999
         agent = AgentState(run_id=1, issue="1", role="developer", process=mock_process)
@@ -690,12 +653,6 @@ class TestLifecycleResourceIntegration:
     @pytest.mark.asyncio
     async def test_finalize_resource_monitoring_full(self, session: AsyncSession) -> None:
         """Finalize stops collector, flushes, writes summary."""
-        from unittest.mock import AsyncMock, MagicMock
-
-        from sova.monitoring.writer import ResourceWriter
-        from sova.runs.pool import AgentState
-        from sova.runs.resource import _finalize_resource_monitoring
-
         await _create_run(session, 30)
 
         mock_process = MagicMock()
@@ -742,13 +699,6 @@ class TestLifecycleResourceIntegration:
         self, session: AsyncSession
     ) -> None:
         """Zero peak memory and threads on the run page would read as measurements."""
-        from unittest.mock import MagicMock
-
-        from sova.dashboard.services.resource_service import get_resource_summary
-        from sova.monitoring.writer import ResourceWriter
-        from sova.runs.pool import AgentState
-        from sova.runs.resource import _finalize_resource_monitoring
-
         await _create_run(session, 32)
         mock_proc = _make_mock_process()
         mock_proc.memory_info.side_effect = psutil.AccessDenied(123)
@@ -768,11 +718,6 @@ class TestLifecycleResourceIntegration:
     @pytest.mark.asyncio
     async def test_finalize_resource_monitoring_cancels_flush_task(self) -> None:
         """Finalize cancels and awaits the flush task, catching its CancelledError."""
-        from unittest.mock import MagicMock
-
-        from sova.runs.pool import AgentState
-        from sova.runs.resource import _finalize_resource_monitoring
-
         mock_process = MagicMock()
         mock_process.pid = 999
         agent = AgentState(run_id=1, issue="1", role="developer", process=mock_process)
@@ -792,9 +737,6 @@ class TestLifecycleResourceIntegration:
     @pytest.mark.asyncio
     async def test_resource_flush_loop_reraises_cancelled(self) -> None:
         """_resource_flush_loop re-raises CancelledError for proper task cleanup."""
-        from sova.runs.pool import AgentState
-        from sova.runs.resource import _resource_flush_loop
-
         mock_process = MagicMock()
         mock_process.pid = 999
         agent = AgentState(run_id=1, issue="1", role="developer", process=mock_process)
@@ -808,11 +750,6 @@ class TestLifecycleResourceIntegration:
     @pytest.mark.asyncio
     async def test_resource_flush_loop_exception_logged(self) -> None:
         """_resource_flush_loop catches non-cancellation exceptions gracefully."""
-        from unittest.mock import AsyncMock, MagicMock
-
-        from sova.runs.pool import AgentState
-        from sova.runs.resource import _resource_flush_loop
-
         mock_process = MagicMock()
         mock_process.pid = 999
         agent = AgentState(run_id=1, issue="1", role="developer", process=mock_process)
@@ -837,11 +774,6 @@ class TestLifecycleResourceIntegration:
     @pytest.mark.asyncio
     async def test_start_resource_monitoring_enabled(self, tmp_path: Path) -> None:
         """When monitoring is enabled, collector, writer, and flush task are created."""
-        from collections import deque
-
-        from sova.runs.pool import AgentState
-        from sova.runs.resource import _start_resource_monitoring
-
         mock_process = MagicMock()
         mock_process.pid = 999
         agent = AgentState(run_id=1, issue="1", role="developer", process=mock_process)
@@ -876,9 +808,6 @@ class TestLifecycleResourceIntegration:
     @pytest.mark.asyncio
     async def test_start_resource_monitoring_import_error(self, tmp_path: Path) -> None:
         """When collector import fails, no collector is created (graceful degradation)."""
-        from sova.runs.pool import AgentState
-        from sova.runs.resource import _start_resource_monitoring
-
         mock_process = MagicMock()
         mock_process.pid = 999
         agent = AgentState(run_id=1, issue="1", role="developer", process=mock_process)
@@ -899,13 +828,6 @@ class TestLifecycleResourceIntegration:
     @pytest.mark.asyncio
     async def test_finalize_resource_monitoring_drains_remaining_samples(self, session: AsyncSession) -> None:
         """Finalize drains leftover samples from the collector deque."""
-        from collections import deque
-        from unittest.mock import AsyncMock, MagicMock
-
-        from sova.monitoring.writer import ResourceWriter
-        from sova.runs.pool import AgentState
-        from sova.runs.resource import _finalize_resource_monitoring
-
         await _create_run(session, 31)
 
         mock_process = MagicMock()
@@ -949,11 +871,6 @@ class TestLifecycleResourceIntegration:
     @pytest.mark.asyncio
     async def test_finalize_resource_monitoring_exception_caught(self) -> None:
         """Finalize catches exceptions and does not propagate them."""
-        from unittest.mock import AsyncMock, MagicMock
-
-        from sova.runs.pool import AgentState
-        from sova.runs.resource import _finalize_resource_monitoring
-
         mock_process = MagicMock()
         mock_process.pid = 999
         agent = AgentState(run_id=1, issue="1", role="developer", process=mock_process)
@@ -972,12 +889,6 @@ class TestLifecycleResourceIntegration:
     @pytest.mark.asyncio
     async def test_resource_flush_loop_drains_and_flushes(self) -> None:
         """_resource_flush_loop drains samples from collector and flushes writer."""
-        from collections import deque
-        from unittest.mock import AsyncMock, MagicMock
-
-        from sova.runs.pool import AgentState
-        from sova.runs.resource import _resource_flush_loop
-
         mock_process = MagicMock()
         mock_process.pid = 999
         agent = AgentState(run_id=1, issue="1", role="developer", process=mock_process)
@@ -1018,8 +929,6 @@ class TestLifecycleResourceIntegration:
 
     def test_cascade_constant_used_in_models(self) -> None:
         """_CASCADE_ALL_DELETE_ORPHAN constant replaces duplicated literals."""
-        from sova.db.models import _CASCADE_ALL_DELETE_ORPHAN
-
         assert _CASCADE_ALL_DELETE_ORPHAN == "all, delete-orphan"
 
 
@@ -1031,8 +940,6 @@ class TestLifecycleResourceIntegration:
 class TestResourceWriterErrorPaths:
     def test_buffer_overflow_drops_oldest(self) -> None:
         """When buffer exceeds MAX_BUFFER_SIZE, oldest samples are dropped."""
-        from sova.monitoring.writer import _MAX_BUFFER_SIZE, ResourceWriter
-
         writer = ResourceWriter(project_dir=None, run_id=1, flush_threshold=9999)
         # Fill buffer to max + extra
         for i in range(_MAX_BUFFER_SIZE + 5):
@@ -1052,8 +959,6 @@ class TestResourceWriterErrorPaths:
     @pytest.mark.asyncio
     async def test_flush_failure_requeues_samples(self) -> None:
         """When DB insert fails, samples are re-added to the buffer for retry."""
-        from sova.monitoring.writer import ResourceWriter
-
         writer = ResourceWriter(project_dir=None, run_id=1)
         sample = ResourceSample(
             timestamp=writer._base_monotonic,
@@ -1075,8 +980,6 @@ class TestResourceWriterErrorPaths:
     @pytest.mark.asyncio
     async def test_write_summary_failure_caught(self) -> None:
         """write_summary catches DB errors gracefully."""
-        from sova.monitoring.writer import ResourceWriter
-
         writer = ResourceWriter(project_dir=None, run_id=1)
         summary = ResourceSummary.empty()
 
@@ -1089,8 +992,6 @@ class TestResourceWriterErrorPaths:
     @pytest.mark.asyncio
     async def test_cleanup_failure_returns_none(self) -> None:
         """cleanup_old_resources returns None on exception, never a count a caller would take as success."""
-        from sova.monitoring.writer import cleanup_old_resources
-
         with patch("sova.monitoring.writer.get_session", side_effect=RuntimeError("db down")):
             result = await cleanup_old_resources(project_dir=None, retention_days=30)
 
@@ -1099,10 +1000,6 @@ class TestResourceWriterErrorPaths:
     @pytest.mark.asyncio
     async def test_flush_cancellation_requeues_samples(self) -> None:
         """CancelledError during DB write re-queues samples instead of dropping them."""
-        from unittest.mock import AsyncMock
-
-        from sova.monitoring.writer import ResourceWriter
-
         writer = ResourceWriter(project_dir=None, run_id=1)
         sample = ResourceSample(
             timestamp=writer._base_monotonic,

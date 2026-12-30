@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
@@ -12,6 +13,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from sova.config.models import FleetConfig
+from sova.config.settings_meta import GROUP_ORDER, GROUPS
 from sova.db.models import (
     Base,
     FailureRecord,
@@ -66,8 +68,6 @@ async def _insert_rows(db_path: Path, rows: list) -> None:
 
 def _make_registry(tmp_path: Path, projects: dict[str, Path]) -> None:
     """Write a projects.json registry file."""
-    import json
-
     registry_dir = tmp_path / ".config" / "sova"
     registry_dir.mkdir(parents=True, exist_ok=True)
     data = {slug: str(path) for slug, path in projects.items()}
@@ -103,8 +103,6 @@ class TestFleetConfig:
 
 class TestSettingsMeta:
     def test_fleet_group_registered(self) -> None:
-        from sova.config.settings_meta import GROUP_ORDER, GROUPS
-
         assert "fleet" in GROUPS
         assert "fleet" in GROUP_ORDER
 

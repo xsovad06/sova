@@ -6,6 +6,7 @@ Split from tests/test_core.py; see docs/testing-guidelines.md, "Test File Layout
 from __future__ import annotations
 
 import json
+import time
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -13,8 +14,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from sova.config.models import ProjectConfig
-from sova.core.state import TaskStatus
+from sova.core.state import TASK_RUN_TERMINAL, TaskStatus
 from sova.core.steps.base import GateCheckResult, StepResult
+from sova.llm.client import _increment_call_counter, reset_call_counter, start_call_counter
+from sova.llm.complexity import ComplexityTier
+from sova.utils.gh import get_active_gh_user
 from tests.core_helpers import _make_ctx
 
 # Every test in this module runs against the shared per-worker in-memory DB
@@ -55,14 +59,10 @@ class TestTaskStatus:
         assert expected == actual
 
     def test_awaiting_approval_in_task_run_terminal(self) -> None:
-        from sova.core.state import TASK_RUN_TERMINAL
-
         assert "awaiting_approval" in TASK_RUN_TERMINAL
 
     def test_paused_in_task_run_terminal(self) -> None:
         """Paused runs are terminal for DB queries (process has exited)."""
-        from sova.core.state import TASK_RUN_TERMINAL
-
         assert "paused" in TASK_RUN_TERMINAL
 
 
@@ -75,8 +75,6 @@ class TestExecutionContext:
     def test_resource_remaining_fraction_constrained_by_call_count(self, tmp_path: Path) -> None:
         """The composite fraction reacts to LLM call pressure even with $0 spent,
         the exact R6 gap budget_remaining_fraction alone cannot see."""
-        from sova.llm.client import _increment_call_counter, reset_call_counter, start_call_counter
-
         config = ProjectConfig(
             agent={"max_budget": Decimal("10.00")},
             runaway={"max_run_wall_clock_seconds": 0, "max_llm_calls": 10},
@@ -91,10 +89,6 @@ class TestExecutionContext:
             reset_call_counter()
 
     def test_resource_remaining_fraction_wall_clock_scaled_by_complexity(self, tmp_path: Path) -> None:
-        import time
-
-        from sova.llm.complexity import ComplexityTier
-
         config = ProjectConfig(
             agent={"max_budget": Decimal("10.00")},
             runaway={"max_run_wall_clock_seconds": 100, "max_llm_calls": 0},
@@ -163,8 +157,6 @@ class TestGateCheckResult:
 
 class TestGetActiveGhUser:
     async def test_returns_active_login(self) -> None:
-        from sova.utils.gh import get_active_gh_user
-
         auth_json = json.dumps(
             {
                 "hosts": {
@@ -182,8 +174,6 @@ class TestGetActiveGhUser:
         assert result == "dsova06"
 
     async def test_returns_none_on_command_failure(self) -> None:
-        from sova.utils.gh import get_active_gh_user
-
         with patch("sova.utils.gh.run", new_callable=AsyncMock) as mock_run:
             mock_run.return_value = MagicMock(success=False, stdout="", stderr="gh not found")
             result = await get_active_gh_user()
@@ -191,8 +181,6 @@ class TestGetActiveGhUser:
         assert result is None
 
     async def test_returns_none_on_bad_json(self) -> None:
-        from sova.utils.gh import get_active_gh_user
-
         with patch("sova.utils.gh.run", new_callable=AsyncMock) as mock_run:
             mock_run.return_value = MagicMock(success=True, stdout="not json", stderr="")
             result = await get_active_gh_user()
@@ -200,8 +188,6 @@ class TestGetActiveGhUser:
         assert result is None
 
     async def test_returns_none_when_no_active_account(self) -> None:
-        from sova.utils.gh import get_active_gh_user
-
         auth_json = json.dumps({"hosts": {"github.com": [{"active": False, "login": "xsovad06"}]}})
         with patch("sova.utils.gh.run", new_callable=AsyncMock) as mock_run:
             mock_run.return_value = MagicMock(success=True, stdout=auth_json, stderr="")
@@ -210,8 +196,6 @@ class TestGetActiveGhUser:
         assert result is None
 
     async def test_returns_none_on_unexpected_structure(self) -> None:
-        from sova.utils.gh import get_active_gh_user
-
         auth_json = json.dumps({"hosts": "not-a-dict"})
         with patch("sova.utils.gh.run", new_callable=AsyncMock) as mock_run:
             mock_run.return_value = MagicMock(success=True, stdout=auth_json, stderr="")

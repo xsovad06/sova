@@ -14,6 +14,8 @@ from sova.core.steps._failure_evidence import (
     FAILURE_EVIDENCE_HEADING,
     extract_failure_evidence,
 )
+from sova.core.steps.create_pr import CreatePRStep
+from sova.core.workflow import WorkflowEngine
 from sova.llm.models import LLMResult
 from sova.llm.payload import TRUNCATION_MARKER
 from sova.utils.markdown import extract_section
@@ -65,8 +67,6 @@ class TestExtractFailureEvidence:
 
 class TestAdoptedPrGetsEvidence:
     async def test_evidence_is_added_to_the_existing_body(self, tmp_path: Path) -> None:
-        from sova.core.steps.create_pr import CreatePRStep
-
         ctx = _make_ctx(tmp_path)
         ctx.test_failure_evidence = _EVIDENCE
         body = "## Summary\n- old\n\n## Issue\n\nCloses #42"
@@ -85,8 +85,6 @@ class TestAdoptedPrGetsEvidence:
 
 class TestEvidenceSurvivesAResume:
     def test_assessment_records_and_drops_the_evidence(self, tmp_path: Path) -> None:
-        from sova.core.workflow import WorkflowEngine
-
         ctx = _make_ctx(tmp_path)
         engine = WorkflowEngine(steps=[], ctx=ctx)
         ctx.test_failure_evidence = _EVIDENCE

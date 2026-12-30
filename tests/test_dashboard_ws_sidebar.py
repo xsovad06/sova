@@ -8,8 +8,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from sova.config.context import get_project_slug
 from sova.dashboard.routers import agents as agents_router
 from sova.dashboard.routers.agents import _ConnectionManager
+from sova.dashboard.services import snapshot_service, work_item_service
+from sova.supervisor.dependency_graph import DependencyGraph
 from sova.work.feed import FeedEventSeverity, FeedService
 
 
@@ -96,8 +99,6 @@ class TestProducerLoop:
         assert sorted(_sent_types(ws)) == ["activity", "handoff", "status_update", "status_update"]
 
     async def test_the_producer_runs_in_the_project_context_of_its_socket_slug(self, tmp_path: Path) -> None:
-        from sova.config.context import get_project_slug
-
         mgr = _ConnectionManager()
         mgr._groups[tmp_path] = [_socket()]
         mgr._slugs[tmp_path] = "demo"
@@ -253,8 +254,6 @@ class TestWorkItemsSnapshotWiring:
     async def test_a_changed_snapshot_reaches_the_sockets_as_work_items_changed_and_an_unchanged_one_sends_nothing(
         self,
     ) -> None:
-        from sova.dashboard.services import snapshot_service
-
         mgr = _ConnectionManager()
         ws = _socket()
         mgr._groups[None] = [ws]
@@ -276,9 +275,6 @@ class TestGraphChangeReachesTheStatusSocket:
 
     @staticmethod
     async def _rebuild_with_a_changed_graph() -> None:
-        from sova.dashboard.services import work_item_service
-        from sova.supervisor.dependency_graph import DependencyGraph
-
         def graph(title: str) -> DependencyGraph:
             from sova.adapters.base import Task
 
@@ -294,8 +290,6 @@ class TestGraphChangeReachesTheStatusSocket:
         work_item_service.reset_graph_load_state()
 
     def test_the_status_router_registers_itself_as_the_graph_change_listener(self) -> None:
-        from sova.dashboard.services import work_item_service
-
         assert work_item_service._graph_change_listener is agents_router._on_graph_changed
 
     async def test_a_socket_registered_under_the_default_project_gets_work_items_changed(self, tmp_path: Path) -> None:

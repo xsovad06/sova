@@ -88,8 +88,6 @@ class TestScrubCheckEnv:
     """Project check commands must not inherit the orchestrator's database URL."""
 
     def test_reads_os_environ_by_default(self) -> None:
-        from sova.utils.env import scrub_check_env
-
         with patch.dict("os.environ", {"SOVA_DATABASE_URL": "postgresql://team/sova"}):
             assert "SOVA_DATABASE_URL" not in scrub_check_env()
 

@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pytest
 from structlog.testing import capture_logs
 
+from sova.supervisor import github_quota
 from sova.supervisor.github_quota import (
     GitHubQuotaTracker,
     get_github_quota_status,
@@ -74,8 +75,6 @@ class TestGitHubQuotaTracker:
 
 class TestTrackerRegistry:
     def setup_method(self) -> None:
-        from sova.supervisor import github_quota
-
         github_quota._trackers.clear()
 
     def test_identity_keyed_trackers(self) -> None:

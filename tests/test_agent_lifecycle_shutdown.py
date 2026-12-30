@@ -7,8 +7,19 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+
+from sova.dashboard.app import _periodic_recovery_loop, _shutdown_tasks, _step_retention_sweep
+from sova.dashboard.services import work_item_service
+from sova.db.models import TaskRun
+from sova.git.merge import MergedIssues
+from sova.ipc.control import FileAgentProcess
+from sova.runs import resource as agent_resource
+from sova.runs.outcome import OutcomeValidation
+from sova.runs.pool import AgentState, ProjectAgents
+from sova.runs.resource import cancel_background_tasks
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``). A test here that leaves a
@@ -26,9 +37,6 @@ pytestmark = pytest.mark.usefixtures("reset_db_rows")
 class TestCancelBackgroundTasks:
     async def test_cancels_pending_tasks(self) -> None:
         """cancel_background_tasks should cancel all tasks in _background_tasks."""
-        from sova.runs import resource as agent_resource
-        from sova.runs.resource import cancel_background_tasks
-
         finished = False
 
         async def _long_running() -> None:
@@ -52,9 +60,6 @@ class TestShutdownTasks:
 
     async def test_cancels_all_task_types(self) -> None:
         """_shutdown_tasks cancels sweep, review request, pr_monitor tasks and stops metrics_writer."""
-        from unittest.mock import AsyncMock, patch
-
-        from sova.dashboard.app import _shutdown_tasks
 
         async def _hang() -> None:
             await asyncio.sleep(3600)
@@ -84,10 +89,6 @@ class TestShutdownTasks:
 
     async def test_cancels_the_dependency_graph_builds(self) -> None:
         """A graph build stuck in a tracker call must not outlive the lifespan shutdown."""
-        from unittest.mock import AsyncMock, patch
-
-        from sova.dashboard.app import _shutdown_tasks
-        from sova.dashboard.services import work_item_service
 
         async def _hang() -> None:
             await asyncio.sleep(3600)
@@ -113,9 +114,6 @@ class TestShutdownTasks:
 
     async def test_handles_none_metrics_writer(self) -> None:
         """_shutdown_tasks works when metrics_writer is None."""
-        from unittest.mock import AsyncMock, patch
-
-        from sova.dashboard.app import _shutdown_tasks
 
         async def _hang() -> None:
             await asyncio.sleep(3600)
@@ -139,9 +137,6 @@ class TestShutdownTasks:
 
     async def test_the_step_retention_sweep_is_cancelled(self) -> None:
         """The startup step sweep runs in the background (not awaited by the lifespan), so shutdown must cancel it."""
-        from unittest.mock import AsyncMock, patch
-
-        from sova.dashboard.app import _shutdown_tasks
 
         async def _hang() -> None:
             await asyncio.sleep(3600)
@@ -159,10 +154,6 @@ class TestShutdownTasks:
         assert step_sweep.cancelled()
 
     async def test_the_step_retention_sweep_prunes_each_project_in_turn(self, tmp_path: Path) -> None:
-        from unittest.mock import AsyncMock, patch
-
-        from sova.dashboard.app import _step_retention_sweep
-
         first, second = tmp_path / "a", tmp_path / "b"
         with patch("sova.core.output.cleanup_old_step_executions", new_callable=AsyncMock) as cleanup:
             await _step_retention_sweep([(first, 365), (second, 90)])
@@ -170,9 +161,6 @@ class TestShutdownTasks:
 
     async def test_a_watchdog_failing_to_stop_does_not_leave_the_others_running(self) -> None:
         """The hub runs one watchdog per project; one raising from stop() must not skip the rest."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.dashboard.app import _shutdown_tasks
 
         async def _hang() -> None:
             await asyncio.sleep(3600)
@@ -204,10 +192,6 @@ class TestPeriodicRecoveryLoopIsolation:
     """A failure recovering one project must not skip the rest until the next tick."""
 
     async def test_one_project_failing_does_not_block_the_others(self, tmp_path: Path) -> None:
-        from unittest.mock import AsyncMock, patch
-
-        from sova.dashboard.app import _periodic_recovery_loop
-
         project_a = tmp_path / "project-a"
         project_b = tmp_path / "project-b"
         recovered: list[Path] = []
@@ -242,10 +226,6 @@ class TestPeriodicRecoveryLoopIsolation:
         ]
 
     async def test_a_raising_upkeep_or_config_load_does_not_stop_the_other_projects(self, tmp_path: Path) -> None:
-        from unittest.mock import AsyncMock, patch
-
-        from sova.dashboard.app import _periodic_recovery_loop
-
         project_a, project_b, project_c = (tmp_path / name for name in ("a", "b", "c"))
 
         def load(path: Path) -> str:
@@ -277,10 +257,6 @@ class TestPeriodicRecoveryLoopIsolation:
 
     async def test_cancellation_during_a_project_pass_stops_the_loop(self, tmp_path: Path) -> None:
         """Shutdown cancels the loop mid-recovery: the per-project guard must not swallow it or start upkeep."""
-        from unittest.mock import AsyncMock, patch
-
-        from sova.dashboard.app import _periodic_recovery_loop
-
         with (
             patch("sova.dashboard.app._collect_sweep_dirs", return_value=[tmp_path]),
             patch("sova.dashboard.app.recover_stale_runs", side_effect=asyncio.CancelledError()),
@@ -298,12 +274,6 @@ class TestCrashRecoveryCleanup:
 
     @staticmethod
     def _make_agent(issue: str = "42", pr_number: int = 100):
-        from pathlib import Path
-        from unittest.mock import AsyncMock
-
-        from sova.ipc.control import FileAgentProcess
-        from sova.runs.pool import AgentState
-
         mock_process = AsyncMock(spec=FileAgentProcess)
         return AgentState(
             run_id=1,
@@ -318,10 +288,6 @@ class TestCrashRecoveryCleanup:
 
     async def test_github_lets_the_pr_body_decide_not_agent_issue(self) -> None:
         """A merge agent started for issue 42 must not close it when the PR is only "Part of #42" (#1340)."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.git.merge import MergedIssues
-
         agent = self._make_agent()
 
         with (
@@ -376,10 +342,6 @@ class TestCrashRecoveryCleanup:
 
     async def test_github_warns_when_a_workflow_label_is_left_on_a_closed_issue(self) -> None:
         """A failed label removal is more than the info line: crash recovery logs it as needing attention (#1425)."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.git.merge import MergedIssues
-
         agent = self._make_agent()
         merged = MergedIssues(transitioned=["42"], labels_left={"42": ("agent:in-review",)})
 
@@ -414,8 +376,6 @@ class TestCrashRecoveryCleanup:
 
     async def test_skips_deletion_when_branch_lookup_fails(self) -> None:
         """When get_pr_branch returns empty string, deletion is skipped but state transition runs."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
         agent = self._make_agent()
 
         with (
@@ -456,14 +416,6 @@ class TestCrashRecoveryCleanup:
 
     async def test_exception_in_cleanup_is_logged_and_suppressed_in_finalize(self, session) -> None:
         """Exception in _crash_recovery_cleanup is caught in _wait_and_finalize, logged, but finalization completes."""
-        from pathlib import Path
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.db.models import TaskRun
-        from sova.ipc.control import FileAgentProcess
-        from sova.runs.outcome import OutcomeValidation
-        from sova.runs.pool import AgentState, ProjectAgents
-
         # Create a TaskRun in the database
         run = TaskRun(
             issue_number="42",
@@ -536,8 +488,6 @@ class TestCrashRecoveryCleanup:
 
     async def test_returns_early_when_pr_number_is_none(self) -> None:
         """When agent.pr_number is None, cleanup returns immediately without git operations."""
-        from unittest.mock import AsyncMock, patch
-
         agent = self._make_agent(pr_number=None)
 
         with (
@@ -566,8 +516,6 @@ class TestCrashRecoveryCleanup:
 
     async def test_skips_when_no_github_repo_configured(self) -> None:
         """When cfg.github_repo is None (JIRA-only project), cleanup returns early."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
         agent = self._make_agent()
 
         with (

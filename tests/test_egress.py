@@ -5,7 +5,10 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from pydantic import ValidationError
 
+from sova.adapters.base import Task, TaskAdapter, _get_egress_mode
+from sova.config.models import EgressConfig
 from sova.llm.egress import scan_and_redact
 
 # ---------------------------------------------------------------------------
@@ -68,8 +71,6 @@ class TestAdapterEgressIntegration:
     @pytest.fixture()
     def mock_adapter(self) -> AsyncMock:
         """Create a mock adapter with _do_* methods."""
-        from sova.adapters.base import TaskAdapter
-
         adapter = AsyncMock(spec=TaskAdapter)
         adapter.repo = "owner/repo"
         adapter.github_user = "testuser"
@@ -133,8 +134,6 @@ class TestAdapterEgressIntegration:
 
     @pytest.mark.asyncio()
     async def test_create_issue_filters_body(self, mock_adapter: AsyncMock) -> None:
-        from sova.adapters.base import Task
-
         mock_adapter._do_create_issue.return_value = Task(id="1", title="Test")
         with patch("sova.adapters.base._get_egress_mode", return_value="warn"):
             await mock_adapter.create_issue("New task", body="password=secret123")
@@ -161,8 +160,6 @@ class TestAdapterEgressIntegration:
 
 class TestGetEgressMode:
     def test_falls_back_to_warn_on_config_error(self) -> None:
-        from sova.adapters.base import _get_egress_mode
-
         with patch("sova.adapters.base.load_config", side_effect=RuntimeError("no config")):
             result = _get_egress_mode()
             assert result == "warn"
@@ -175,23 +172,15 @@ class TestGetEgressMode:
 
 class TestEgressConfig:
     def test_default_mode_is_warn(self) -> None:
-        from sova.config.models import EgressConfig
-
         cfg = EgressConfig()
         assert cfg.mode == "warn"
 
     def test_mode_validation(self) -> None:
-        from sova.config.models import EgressConfig
-
         for valid in ("off", "warn", "block"):
             cfg = EgressConfig(mode=valid)
             assert cfg.mode == valid
 
     def test_unknown_key_rejected(self) -> None:
         """EgressConfig uses extra='forbid' to catch typos that would silently weaken the filter."""
-        from pydantic import ValidationError
-
-        from sova.config.models import EgressConfig
-
         with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
             EgressConfig(mdoe="block")

@@ -37,6 +37,7 @@ from sova.core.review.comments import (
     _sova_verdict_label_name,
     _try_parse_findings,
     _verdict_label,
+    build_review_payload_from_json,
 )
 from sova.dashboard.services.run_outcome import run_outcome
 from sova.work.state import run_action
@@ -467,8 +468,6 @@ class TestBuildReviewPayloadFromJson:
     DIFF = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,3 @@\n context\n+added two\n+added three\n"
 
     def _payload(self, findings: list[dict], event: str = "REQUEST_CHANGES", diff: str | None = None) -> dict:
-        from sova.core.review.comments import build_review_payload_from_json
-
         raw = json.dumps({"findings": findings, "summary": "sum", "sha": "b" * 40})
         return json.loads(build_review_payload_from_json(raw, diff if diff is not None else self.DIFF, event))
 

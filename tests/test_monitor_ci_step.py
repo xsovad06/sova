@@ -6,6 +6,7 @@ Split from tests/test_core.py; see docs/testing-guidelines.md, "Test File Layout
 from __future__ import annotations
 
 import contextlib
+import itertools
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -13,8 +14,16 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from sova.config.models import ProjectConfig
+from sova.adapters.external_reviews import CoverageReport, ExternalFinding
+from sova.config.loader import _NESTED_SECTIONS
+from sova.config.models import AgentConfig, ExternalReviewsConfig, LLMConfig, ProjectConfig, SonarCloudConfig
+from sova.core.steps.address_external_findings import ExternalBatch
 from sova.core.steps.base import StepResult
+from sova.core.steps.monitor_ci import _CI_LOG_LIMIT, MonitorCIStep
+from sova.git.operations import CheckConclusion, UnknownCommitError
+from sova.llm.errors import LLMTimeoutError
+from sova.llm.models import LLMResult
+from sova.utils.shell import ShellResult, run, run_checked
 from tests.core_helpers import _make_ctx
 
 # Every test in this module runs against the shared per-worker in-memory DB
@@ -47,8 +56,6 @@ class TestMonitorCIStep:
         finding 1). The step must keep polling until the PR-level lookup also
         confirms no checks, with ``max_wait`` as the fail-closed terminal
         outcome rather than a silent pass."""
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         config = ProjectConfig()
         config.ci.no_checks_grace_period = 0
         config.ci.poll_interval = 10
@@ -84,9 +91,6 @@ class TestMonitorCIStep:
         finishes right after the grace period instead of polling until
         max_wait. Patches the shell call, not get_ci_checks, so the real
         stderr mapping is exercised end to end (#1314)."""
-        from sova.core.steps.monitor_ci import MonitorCIStep
-        from sova.utils.shell import ShellResult
-
         config = ProjectConfig()
         config.ci.no_checks_grace_period = 0
         config.ci.poll_interval = 10
@@ -131,8 +135,6 @@ class TestMonitorCIStep:
         is triggered, is what distinguishes "never triggered" from "not
         registered yet". A run that exists with no check is an anomaly, not a
         pass, so the step keeps polling (#1314 CodeRabbit review)."""
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         config = ProjectConfig()
         config.ci.no_checks_grace_period = 0
         config.ci.poll_interval = 10
@@ -161,8 +163,6 @@ class TestMonitorCIStep:
         must fail closed exactly like the PR-level fetch failure does: reading
         it as "CI never triggered" would reintroduce the silent pass the
         corroboration exists to prevent (#1314 CodeRabbit review)."""
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         config = ProjectConfig()
         config.ci.no_checks_grace_period = 0
         config.ci.poll_interval = 10
@@ -198,10 +198,6 @@ class TestMonitorCIStep:
         (#1314 CodeRabbit review on PR #1317, finding 1): a non-zero grace
         period and an advancing clock confirm the pass is not returned on
         the first poll."""
-        import itertools
-
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         config = ProjectConfig()
         config.ci.exclude_checks = ["Acme CI"]
         config.ci.no_checks_grace_period = 120
@@ -239,8 +235,6 @@ class TestMonitorCIStep:
         probe in #1314 CodeRabbit review on PR #1317, finding 1: poll 1
         returns only the excluded check, poll 2 returns the excluded check
         plus a failing one, and the step must still fail."""
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         config = ProjectConfig()
         config.ci.exclude_checks = ["CodeRabbit"]
         config.ci.poll_interval = 10
@@ -273,8 +267,6 @@ class TestMonitorCIStep:
         cross-check exists to prevent, just moved behind one failed API call.
         The step must keep polling to max_wait rather than pass (#1175
         CodeRabbit review: finding 3)."""
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         config = ProjectConfig()
         config.ci.no_checks_grace_period = 0
         config.ci.poll_interval = 10
@@ -307,8 +299,6 @@ class TestMonitorCIStep:
         CodeRabbit review on PR #1317, Round 4 finding 1). A workflow run
         existing for the commit must keep the step polling instead of
         passing."""
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         config = ProjectConfig()
         config.ci.exclude_checks = ["CodeRabbit"]
         config.ci.no_checks_grace_period = 0
@@ -346,8 +336,6 @@ class TestMonitorCIStep:
         redundant round trip with no new information (#1314 CodeRabbit
         review on PR #1317, finding 4). The run lookup remains the only
         independent half of the cross-check on this path."""
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         config = ProjectConfig()
         config.ci.no_checks_grace_period = 0
         ctx = _make_ctx(tmp_path, pr_number=10, config=config)
@@ -369,8 +357,6 @@ class TestMonitorCIStep:
         mock_runs.assert_awaited_once()
 
     async def test_fails_when_no_pr(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         ctx = _make_ctx(tmp_path, pr_number=None)
         step = MonitorCIStep()
 
@@ -386,8 +372,6 @@ class TestMonitorCIStep:
         report a prior commit's stale, already-green checks right after a
         push. Binding to the resolved HEAD SHA makes that impossible.
         """
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         ctx = _make_ctx(tmp_path, pr_number=10)
         step = MonitorCIStep()
 
@@ -412,8 +396,6 @@ class TestMonitorCIStep:
         reports CI for the commit that actually matters now, rather than
         failing the whole run and feeding the repeated-failure gate over
         someone else's push (#1175 CodeRabbit review: finding 5)."""
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         config = ProjectConfig()
         config.ci.poll_interval = 10
         config.ci.max_wait = 30
@@ -454,8 +436,6 @@ class TestMonitorCIStep:
         2). The PR-level cross-check must never even be consulted here: with
         the clock correctly reset, the empty result falls into the ordinary
         'not yet registered, keep polling' branch instead."""
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         config = ProjectConfig()
         config.ci.poll_interval = 10
         config.ci.max_wait = 1000
@@ -495,8 +475,6 @@ class TestMonitorCIStep:
 
     async def test_resume_skips_poll_when_ci_passed(self, tmp_path: Path) -> None:
         """On resume, if CI already passed, skip polling entirely."""
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         ctx = _make_ctx(tmp_path, pr_number=10, resume_run_id=5)
         step = MonitorCIStep()
 
@@ -513,8 +491,6 @@ class TestMonitorCIStep:
 
     async def test_resume_skips_poll_when_ci_failed(self, tmp_path: Path) -> None:
         """On resume, if CI already failed, return failure immediately."""
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         config = ProjectConfig()
         config.ci.max_fix_attempts = 0
         ctx = _make_ctx(tmp_path, pr_number=10, config=config, resume_run_id=5)
@@ -534,8 +510,6 @@ class TestMonitorCIStep:
 
     async def test_resume_polls_when_ci_incomplete(self, tmp_path: Path) -> None:
         """On resume, if CI is still running, fall through to normal polling."""
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         ctx = _make_ctx(tmp_path, pr_number=10, resume_run_id=5)
         step = MonitorCIStep()
 
@@ -555,8 +529,6 @@ class TestMonitorCIStep:
 
     async def test_resume_respects_exclude_checks(self, tmp_path: Path) -> None:
         """On resume, excluded checks should not cause false failures."""
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         config = ProjectConfig()
         config.ci.exclude_checks = ["sonar"]
         ctx = _make_ctx(tmp_path, pr_number=10, config=config, resume_run_id=5)
@@ -581,8 +553,6 @@ class TestMonitorCIStep:
         out of ``_get_local_head_sha``; it should fall back to an empty string
         so callers degrade to the PR-level lookup (#1175 CodeRabbit review:
         finding 7)."""
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         ctx = _make_ctx(tmp_path, pr_number=10)
         step = MonitorCIStep()
 
@@ -597,9 +567,6 @@ class TestMonitorCIStep:
         with a diagnosis naming the unresolvable commit, rather than polling
         until max_wait and reporting a bare, misleading 'timed out'
         (#1175 CodeRabbit review: finding 7, covering finding 3's fix)."""
-        from sova.core.steps.monitor_ci import MonitorCIStep
-        from sova.git.operations import UnknownCommitError
-
         config = ProjectConfig()
         config.ci.poll_interval = 10
         config.ci.max_wait = 9999
@@ -629,9 +596,6 @@ class TestMonitorCIStep:
         commit exists: that is strong evidence of a transient GitHub-side
         inconsistency rather than a failed push, so the step keeps polling
         instead of failing outright (#1175 CodeRabbit review: finding 2)."""
-        from sova.core.steps.monitor_ci import MonitorCIStep
-        from sova.git.operations import UnknownCommitError
-
         config = ProjectConfig()
         config.ci.poll_interval = 10
         config.ci.max_wait = 30
@@ -661,9 +625,6 @@ class TestMonitorCIStep:
         gh/network failure) is 'no corroboration either way', not 'confirmed
         bad push': the step must keep polling rather than failing terminally
         on the very first poll (#1175 CodeRabbit review: finding 2)."""
-        from sova.core.steps.monitor_ci import MonitorCIStep
-        from sova.git.operations import UnknownCommitError
-
         config = ProjectConfig()
         config.ci.poll_interval = 10
         config.ci.max_wait = 30
@@ -697,9 +658,6 @@ class TestMonitorCIStep:
         read as 'CI passed': CANCELLED is completed but neither passed nor
         failed, so a naive 'all completed and nothing failed' check reports a
         false green (#1175 CodeRabbit review: finding 3)."""
-        from sova.core.steps.monitor_ci import MonitorCIStep
-        from sova.git.operations import CheckConclusion
-
         config = ProjectConfig()
         config.ci.poll_interval = 10
         config.ci.max_wait = 30
@@ -729,9 +687,6 @@ class TestMonitorCIStep:
         CANCELLED case must be scoped to CANCELLED specifically, or it
         regresses every project whose CI skips every job for e.g. a docs-only
         PR via path filters (#1175 CodeRabbit review round 4, finding 1)."""
-        from sova.core.steps.monitor_ci import MonitorCIStep
-        from sova.git.operations import CheckConclusion
-
         ctx = _make_ctx(tmp_path, pr_number=10)
         step = MonitorCIStep()
 
@@ -754,8 +709,6 @@ class TestMonitorCIStep:
 
     async def test_a_long_poll_interval_never_leaves_the_run_silent(self, tmp_path: Path) -> None:
         """ci.poll_interval has no upper bound, so one line per poll could outlast the watchdog's no-output limit."""
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         config = ProjectConfig()
         config.ci.poll_interval = 1800
         config.ci.max_wait = 3600
@@ -808,8 +761,6 @@ class TestCheckExistingCI:
             yield
 
     async def test_no_new_commits_all_passed(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         ctx = _make_ctx(tmp_path, pr_number=10)
         ctx.no_new_commits = True
         step = MonitorCIStep()
@@ -824,8 +775,6 @@ class TestCheckExistingCI:
         assert "already passed" in result.summary
 
     async def test_no_new_commits_some_failed(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         config = ProjectConfig()
         config.ci.max_fix_attempts = 0
         ctx = _make_ctx(tmp_path, pr_number=10, config=config)
@@ -843,8 +792,6 @@ class TestCheckExistingCI:
         assert "lint" in result.summary
 
     async def test_no_new_commits_still_running_falls_through(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         config = ProjectConfig()
         config.ci.no_checks_grace_period = 0
         config.ci.poll_interval = 10
@@ -876,8 +823,6 @@ class TestCheckExistingCI:
         4) so _poll_ci() falls back to the PR-level lookup; that fallback
         still corroborates against the PR's head SHA (finding 3) before
         passing once the (zeroed) grace period elapses."""
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         config = ProjectConfig()
         config.ci.no_checks_grace_period = 0
         ctx = _make_ctx(tmp_path, pr_number=10, config=config)
@@ -906,8 +851,6 @@ class TestCheckExistingCI:
         rather than passing immediately; a PR-level lookup that still
         reports a check in flight must keep the step polling (#1316
         CodeRabbit review: finding 2)."""
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         config = ProjectConfig()
         config.ci.no_checks_grace_period = 0
         config.ci.poll_interval = 10
@@ -933,8 +876,6 @@ class TestCheckExistingCI:
         assert "timed out" in result.summary.lower()
 
     async def test_no_new_commits_fetch_failure_falls_through(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         config = ProjectConfig()
         config.ci.no_checks_grace_period = 0
         config.ci.poll_interval = 10
@@ -956,8 +897,6 @@ class TestCheckExistingCI:
         assert mock_checks.call_count == 2
 
     async def test_no_new_commits_respects_exclude_checks(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         config = ProjectConfig()
         config.ci.exclude_checks = ["flaky-sonar"]
         ctx = _make_ctx(tmp_path, pr_number=10, config=config)
@@ -984,8 +923,6 @@ class TestCheckExistingCI:
         #1317, finding 2). Regression: the PR-level lookup here sees only
         the excluded check, but a genuinely failing check shows up on the
         next SHA-scoped poll, and the step must still fail."""
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         config = ProjectConfig()
         config.ci.exclude_checks = ["CodeRabbit"]
         config.ci.poll_interval = 10
@@ -1020,9 +957,6 @@ class TestCILogTruncation:
     """Verify _invoke_fix truncates long CI logs before building the prompt."""
 
     async def test_truncation_happens_after_redaction(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import _CI_LOG_LIMIT, MonitorCIStep
-        from sova.llm.models import LLMResult
-
         ctx = _make_ctx(tmp_path, pr_number=10, branch_name="feat/test", worktree_dir=tmp_path / "wt")
         step = MonitorCIStep()
         raw_log = "A" * (_CI_LOG_LIMIT + 2000)
@@ -1050,8 +984,6 @@ class TestRunawayGuardConfig:
     their settings_meta registration."""
 
     def test_nested_section_registered(self) -> None:
-        from sova.config.loader import _NESTED_SECTIONS
-
         assert "runaway" in _NESTED_SECTIONS
 
 
@@ -1095,10 +1027,6 @@ class TestMonitorCIFixLoop:
         """Issue #780: attempt 1 uses llm.routing["monitor_ci"]; a failed attempt 1
         escalates attempt 2 to the step's dev model directly, bypassing task-type
         routing, and records why on the step-scoped reason."""
-        from sova.config.models import LLMConfig, ProjectConfig
-        from sova.core.steps.monitor_ci import MonitorCIStep
-        from sova.llm.models import LLMResult
-
         ctx = _make_ctx(
             tmp_path,
             pr_number=10,
@@ -1152,9 +1080,6 @@ class TestMonitorCIFixLoop:
         assert ctx.model_selection_reason is None
 
     async def test_ci_fails_all_attempts_exhausted(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-        from sova.llm.models import LLMResult
-
         config = ProjectConfig()
         config.ci.max_fix_attempts = 2
         ctx = _make_ctx(tmp_path, pr_number=10, branch_name="feat/test", worktree_dir=tmp_path / "wt", config=config)
@@ -1197,9 +1122,6 @@ class TestMonitorCIFixLoop:
     async def test_llm_timeout_produces_distinct_marker(self, tmp_path: Path) -> None:
         """A CI fix-LLM timeout must be tagged distinctly from a generic
         RuntimeError and from the unrelated step_hard_timeout string (issue #977)."""
-        from sova.core.steps.monitor_ci import MonitorCIStep
-        from sova.llm.errors import LLMTimeoutError
-
         ctx = _make_ctx(tmp_path, pr_number=10, branch_name="feat/test", worktree_dir=tmp_path / "wt")
         step = MonitorCIStep()
 
@@ -1237,9 +1159,6 @@ class TestMonitorCIFixLoop:
         """Below the 20% threshold, CI fix retries stop and the step reports
         failure: CI is still red, so returning success=True here would let
         WorkflowEngine advance past a broken build."""
-        from sova.config.models import AgentConfig
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         config = ProjectConfig(agent=AgentConfig(max_budget=Decimal("10.00")))
         ctx = _make_ctx(tmp_path, pr_number=10, branch_name="feat/test", worktree_dir=tmp_path / "wt", config=config)
         ctx.cost_usd = Decimal("8.50")  # 15% remaining, below 20% threshold
@@ -1273,8 +1192,6 @@ class TestMonitorCIFixLoop:
         mock_invoke.assert_not_awaited()
 
     async def test_ci_fix_respects_budget(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         ctx = _make_ctx(tmp_path, pr_number=10, branch_name="feat/test", worktree_dir=tmp_path / "wt")
         ctx.cost_usd = Decimal("999")  # over budget
         step = MonitorCIStep()
@@ -1293,9 +1210,6 @@ class TestMonitorCIFixLoop:
         assert "budget" in result.summary.lower()
 
     async def test_ci_fix_local_hook_fails(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-        from sova.llm.models import LLMResult
-
         config = ProjectConfig()
         config.ci.max_fix_attempts = 1
         ctx = _make_ctx(tmp_path, pr_number=10, branch_name="feat/test", worktree_dir=tmp_path / "wt", config=config)
@@ -1337,9 +1251,6 @@ class TestMonitorCIFixLoop:
         mock_push.assert_not_awaited()
 
     async def test_ci_fix_hook_gets_the_ref_line_and_the_configured_timeout(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-        from sova.utils.shell import run, run_checked
-
         async def git(*args: str) -> None:
             await run_checked("git", *args, cwd=tmp_path)
 
@@ -1376,8 +1287,6 @@ class TestMonitorCIFixLoop:
 
 class TestMonitorCISonarCloud:
     async def test_split_sonarcloud_checks(self) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         sonar = _make_ci_check("SonarCloud Code Analysis", passed=False)
         tests = _make_ci_check("Tests", passed=False)
         lint = _make_ci_check("Lint", passed=False)
@@ -1388,24 +1297,17 @@ class TestMonitorCISonarCloud:
         assert len(other_checks) == 2
 
     async def test_split_no_sonarcloud(self) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         tests = _make_ci_check("Tests", passed=False)
         sonar_checks, other_checks = MonitorCIStep._split_sonarcloud_checks([tests])
         assert sonar_checks == []
         assert len(other_checks) == 1
 
     async def test_fetch_coverage_prompt_returns_empty_without_sonar_checks(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         ctx = _make_ctx(tmp_path, pr_number=10)
         result = await MonitorCIStep._fetch_sonarcloud_coverage_prompt(ctx, [])
         assert result == ""
 
     async def test_fetch_coverage_prompt_returns_empty_without_config(self, tmp_path: Path) -> None:
-        from sova.config.models import ExternalReviewsConfig
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         config = ProjectConfig(external_reviews=ExternalReviewsConfig())
         ctx = _make_ctx(tmp_path, pr_number=10, config=config)
         sonar = _make_ci_check("SonarCloud Code Analysis", passed=False)
@@ -1413,10 +1315,6 @@ class TestMonitorCISonarCloud:
         assert result == ""
 
     async def test_fetch_coverage_prompt_with_gap(self, tmp_path: Path) -> None:
-        from sova.adapters.external_reviews import CoverageReport, ExternalFinding
-        from sova.config.models import ExternalReviewsConfig, SonarCloudConfig
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         ext = ExternalReviewsConfig(
             enabled=True,
             tools=["sonarcloud"],
@@ -1445,10 +1343,6 @@ class TestMonitorCISonarCloud:
         assert "sova/core/workflow.py:235" in result
 
     async def test_fetch_coverage_prompt_coverage_ok(self, tmp_path: Path) -> None:
-        from sova.adapters.external_reviews import CoverageReport
-        from sova.config.models import ExternalReviewsConfig, SonarCloudConfig
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         ext = ExternalReviewsConfig(
             enabled=True,
             tools=["sonarcloud"],
@@ -1470,11 +1364,6 @@ class TestMonitorCISonarCloud:
 
     async def test_invoke_fix_uses_coverage_prompt_for_sonarcloud(self, tmp_path: Path) -> None:
         """When only SonarCloud fails, _invoke_fix uses the coverage prompt."""
-        from sova.adapters.external_reviews import CoverageReport
-        from sova.config.models import ExternalReviewsConfig, SonarCloudConfig
-        from sova.core.steps.monitor_ci import MonitorCIStep
-        from sova.llm.models import LLMResult
-
         ext = ExternalReviewsConfig(
             enabled=True,
             tools=["sonarcloud"],
@@ -1507,11 +1396,6 @@ class TestMonitorCISonarCloud:
 
     async def test_invoke_fix_combined_sonar_and_other_failures(self, tmp_path: Path) -> None:
         """When both SonarCloud and other checks fail, logs are fetched for non-Sonar checks only."""
-        from sova.adapters.external_reviews import CoverageReport
-        from sova.config.models import ExternalReviewsConfig, SonarCloudConfig
-        from sova.core.steps.monitor_ci import MonitorCIStep
-        from sova.llm.models import LLMResult
-
         ext = ExternalReviewsConfig(
             enabled=True,
             tools=["sonarcloud"],
@@ -1563,8 +1447,6 @@ class TestMonitorCIGate:
     async def test_gate_compares_head_with_the_remote_branch(
         self, success: bool, stdout: str, passed: bool, tmp_path: Path
     ) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         ctx = _make_ctx(tmp_path, pr_number=42, branch_name="feat/x")
         fetched = MagicMock(success=True, stdout="")
         result = MagicMock(success=success, stdout=stdout)
@@ -1575,8 +1457,6 @@ class TestMonitorCIGate:
         assert "origin/feat/x..HEAD" in mock_run.call_args.args
 
     async def test_gate_fetches_with_the_ambient_env_when_gh_is_missing(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         ctx = _make_ctx(tmp_path, pr_number=42, branch_name="feat/x")
         ok = MagicMock(success=True, stdout="0\n")
         with (
@@ -1588,8 +1468,6 @@ class TestMonitorCIGate:
         assert mock_run.call_args_list[0].kwargs["env"] is None
 
     async def test_gate_fails_when_the_branch_cannot_be_fetched(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         ctx = _make_ctx(tmp_path, pr_number=42, branch_name="feat/x")
         fetched = MagicMock(success=False, stdout="")
         with patch("sova.utils.shell.run", new_callable=AsyncMock, return_value=fetched) as mock_run:
@@ -1599,8 +1477,6 @@ class TestMonitorCIGate:
         mock_run.assert_awaited_once()
 
     async def test_gate_fails_without_a_branch(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
         gate = await MonitorCIStep().validate_output(_make_ctx(tmp_path, pr_number=42, branch_name=""))
         assert gate.passed is False
 
@@ -1627,11 +1503,6 @@ class TestMonitorCIBatchedExternalFindings:
         expect_success: bool = True,
     ) -> dict[str, Any]:
         """Run the step on a red head; *after_fixes* is whether CI passes on each pushed fix, in order."""
-        from sova.adapters.external_reviews import ExternalFinding
-        from sova.core.steps.address_external_findings import ExternalBatch
-        from sova.core.steps.monitor_ci import MonitorCIStep
-        from sova.llm.models import LLMResult
-
         ctx = _make_ctx(tmp_path, pr_number=10, branch_name="feat/test", worktree_dir=tmp_path / "wt")
         step = MonitorCIStep()
         finding = ExternalFinding("coderabbit", "sova/x.py", 3, "MAJOR", "Handle the empty list.", "T1")

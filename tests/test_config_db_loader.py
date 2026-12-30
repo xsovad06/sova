@@ -7,6 +7,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from sqlalchemy import create_engine
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from sova.config.db_loader import (
@@ -14,6 +15,8 @@ from sova.config.db_loader import (
     _save_config_to_db_sync,
     _save_with_immediate_lock,
     _save_within_transaction,
+    _sqlite_file,
+    _sync_url_for,
     _try_load_from_db,
     get_setting,
     load_hidden_issues,
@@ -24,7 +27,8 @@ from sova.config.db_loader import (
     save_task_queue,
     set_issue_hidden,
 )
-from sova.config.loader import _deep_merge
+from sova.config.loader import _apply_env_overrides, _deep_merge, _flatten_toml, _migrate_deprecated_keys, load_config
+from sova.config.models import ProjectConfig
 from sova.db.models import Base, ProjectSetting
 from sova.db.session import get_session
 
@@ -72,8 +76,6 @@ class TestSyncUrlResolution:
 
     @staticmethod
     def _file(project_dir):
-        from sova.config.db_loader import _sqlite_file, _sync_url_for
-
         return _sqlite_file(_sync_url_for(project_dir))
 
     def test_sqlite_file_env_url_wins_over_project_dir(self, monkeypatch, tmp_path) -> None:
@@ -86,8 +88,6 @@ class TestSyncUrlResolution:
 class TestTryLoadFromDBSyncBridge:
     def test_returns_none_when_all_json_invalid(self, tmp_path, monkeypatch) -> None:
         """All rows have invalid JSON, returns None."""
-        from sqlalchemy import create_engine
-
         monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
 
         claude_dir = tmp_path / ".claude"
@@ -110,10 +110,6 @@ class TestTryLoadFromDBSyncBridge:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """#1418 removed commit.owner_only_patterns and commit.ci_gated_patterns: old rows and env stay inert."""
-        from sqlalchemy import create_engine
-
-        from sova.config.loader import load_config
-
         monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
         monkeypatch.setenv("SOVA_COMMIT_OWNER_ONLY_PATTERNS", '["owner"]')
         monkeypatch.setenv("SOVA_COMMIT_CI_GATED_PATTERNS", "not json at all")
@@ -144,8 +140,6 @@ class TestTryLoadFromDBSyncBridge:
 class TestFlattenTomlResourcesMigration:
     def test_migrates_resources_to_memory_guard(self) -> None:
         """Deprecated [resources] section migrated to memory_guard."""
-        from sova.config.loader import _flatten_toml
-
         data = {
             "resources": {
                 "memory_block_threshold_gb": 2,
@@ -159,8 +153,6 @@ class TestFlattenTomlResourcesMigration:
 
 class TestFlattenTomlRootLevelKeys:
     def test_filters_unknown_root_keys(self) -> None:
-        from sova.config.loader import _flatten_toml
-
         data = {"github_repo": "user/repo", "unknown_custom_key": "ignored"}
         result = _flatten_toml(data)
         assert "unknown_custom_key" not in result
@@ -171,9 +163,6 @@ class TestApplyEnvOverrides:
 
     @staticmethod
     def _resolve(merged: dict[str, Any]) -> Any:
-        from sova.config.loader import _apply_env_overrides
-        from sova.config.models import ProjectConfig
-
         _apply_env_overrides(merged)
         return ProjectConfig(**merged)
 
@@ -186,8 +175,6 @@ class TestApplyEnvOverrides:
         assert cfg.agent.max_budget == 7
 
     def test_does_not_mutate_a_nested_stored_dict(self, monkeypatch) -> None:
-        from sova.config.loader import _apply_env_overrides
-
         monkeypatch.setenv("SOVA_REVIEW_PANEL_ENABLED", "true")
         panel = {"enabled": False, "line_proximity": 5}
         review = {"panel": panel}
@@ -201,8 +188,6 @@ class TestApplyEnvOverrides:
 class TestMigrateDeprecatedKeys:
     def test_migrates_no_ai_coauthor(self) -> None:
         """commit.no_ai_coauthor migrated to commit.ai_coauthor (inverted)."""
-        from sova.config.loader import _migrate_deprecated_keys
-
         flat: dict[str, Any] = {"commit": {"no_ai_coauthor": True}}
         _migrate_deprecated_keys(flat)
         assert flat["commit"]["ai_coauthor"] is False
@@ -210,8 +195,6 @@ class TestMigrateDeprecatedKeys:
 
     def test_drops_dead_pipeline_retry_fields(self) -> None:
         """pipeline.max_retries/retry_delay_seconds are silently dropped (auto-retry system removed)."""
-        from sova.config.loader import _migrate_deprecated_keys
-
         flat: dict[str, Any] = {"pipeline": {"max_retries": 3, "retry_delay_seconds": 10, "auto_handoff": False}}
         _migrate_deprecated_keys(flat)
         assert flat == {"pipeline": {"auto_handoff": False}}
@@ -267,8 +250,6 @@ class TestSyncSaveWithoutSettingsTable:
 
     @pytest.fixture
     def bare_engine(self, tmp_path: Path):
-        from sqlalchemy import create_engine
-
         engine = create_engine(f"sqlite:///{tmp_path / 'bare.db'}")
         yield engine
         engine.dispose()

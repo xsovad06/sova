@@ -2,10 +2,47 @@
 
 from __future__ import annotations
 
+import re
+import time
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
+from typer.testing import CliRunner
+
+from sova.agents.claude_code import ClaudeCodeAdapter
+from sova.cli.commands.commands import _sync_runtime_skills_and_report
+from sova.cli.commands.commands import app as commands_app
+from sova.commands import distribution
+from sova.commands.catalog import _FRONTMATTER_RE, _parse_yaml_simple, classify, discover, get_canonical_dir
+from sova.commands.distribution import (
+    _collect_skills,
+    _install_files,
+    _write_rendered,
+    diff_commands,
+    diff_guidelines,
+    find_skill_debris,
+    install_commands,
+    install_guidelines,
+    install_skills,
+    reverse_diff_commands,
+    reverse_diff_guidelines,
+    update_commands,
+    update_guidelines,
+    update_skills,
+)
+from sova.commands.manifest import (
+    MANIFEST_FILENAME,
+    Manifest,
+    ManifestEntry,
+    create_manifest,
+    file_hash,
+    read_manifest,
+    update_manifest,
+    write_manifest,
+)
+from sova.commands.templates import build_variables, dedash_prose, render_command, reverse_render, split_fenced_lines
+from sova.config.models import ProjectConfig
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -81,8 +118,6 @@ def target_dir(tmp_path: Path) -> Path:
 class TestCatalog:
     def test_command_entry_fields(self, canonical_dir: Path) -> None:
         """CommandEntry has expected fields from frontmatter."""
-        from sova.commands.catalog import discover
-
         commands = {c.name: c for c in discover(canonical_dir)}
         dev = commands["develop"]
         assert dev.description == "Develop a feature."
@@ -92,16 +127,12 @@ class TestCatalog:
 
     def test_get_canonical_dir(self) -> None:
         """get_canonical_dir() returns the repo's commands/ directory."""
-        from sova.commands.catalog import get_canonical_dir
-
         result = get_canonical_dir()
         assert result.name == "commands"
         assert result.is_dir()
 
     def test_classify_commands(self, canonical_dir: Path) -> None:
         """classify() groups commands by category."""
-        from sova.commands.catalog import classify, discover
-
         commands = discover(canonical_dir)
         groups = classify(commands)
         assert "core" in groups
@@ -112,8 +143,6 @@ class TestCatalog:
 
     def test_parse_inputs_outputs(self, tmp_path: Path) -> None:
         """discover() parses inputs and outputs from YAML list frontmatter."""
-        from sova.commands.catalog import discover
-
         (tmp_path / "cmd.md").write_text(
             "---\n"
             "name: cmd\n"
@@ -136,8 +165,6 @@ class TestCatalog:
 
     def test_parse_empty_inputs_outputs(self, tmp_path: Path) -> None:
         """discover() handles commands without inputs/outputs gracefully."""
-        from sova.commands.catalog import discover
-
         (tmp_path / "cmd.md").write_text(
             "---\nname: cmd\ndescription: No IO\nuser-invocable: true\ncategory: core\n---\nContent.\n"
         )
@@ -148,8 +175,6 @@ class TestCatalog:
 
     def test_parse_yaml_simple_lists(self) -> None:
         """_parse_yaml_simple handles mixed scalar and list values."""
-        from sova.commands.catalog import _parse_yaml_simple
-
         text = "name: test\ndescription: A test\ninputs:\n  - a\n  - b\noutputs:\n  - c\ncategory: core"
         result = _parse_yaml_simple(text)
         assert result["name"] == "test"
@@ -166,8 +191,6 @@ class TestCatalog:
 class TestTemplates:
     def test_render_preserves_unknown_variables(self) -> None:
         """render_command() leaves unknown variables as-is (undefined=keep)."""
-        from sova.commands.templates import render_command
-
         content = "Run `{{ lint_cmd }}` and {{ unknown_var }}.\n"
         variables = {"lint_cmd": "make lint"}
         result = render_command(content, variables)
@@ -176,17 +199,12 @@ class TestTemplates:
 
     def test_render_empty_variables(self) -> None:
         """render_command() with empty dict returns original content."""
-        from sova.commands.templates import render_command
-
         content = "No variables here.\n"
         result = render_command(content, {})
         assert result == content
 
     def test_build_variables_includes_arguments_as_claude_literal_token(self) -> None:
         """{{ arguments }} must render as Claude's own $ARGUMENTS substitution token."""
-        from sova.commands.templates import build_variables, render_command
-        from sova.config.models import ProjectConfig
-
         variables = build_variables(ProjectConfig())
         assert variables["arguments"] == "$ARGUMENTS"
         assert render_command("Task: {{ arguments }}\n", variables) == "Task: $ARGUMENTS\n"
@@ -196,14 +214,10 @@ class TestFenceAwareProse:
     """split_fenced_lines()/dedash_prose(): the shared code-vs-prose split both renderers rely on."""
 
     def test_dedash_keeps_inline_code_spans(self) -> None:
-        from sova.commands.templates import dedash_prose
-
         sep = " -" + "- "
         assert dedash_prose(f"run `git diff{sep}<file>`{sep}then") == f"run `git diff{sep}<file>`: then"
 
     def test_split_handles_tilde_fences_and_indentation(self) -> None:
-        from sova.commands.templates import split_fenced_lines
-
         paired = split_fenced_lines("a\n  ~~~\n  code\n  ~~~\nb")
 
         assert [fenced for fenced, _ in paired] == [False, True, True, True, False]
@@ -217,16 +231,12 @@ class TestFenceAwareProse:
 class TestManifest:
     def test_read_manifest_non_utf8_file_returns_none(self, target_dir: Path) -> None:
         """read_manifest() treats undecodable bytes like invalid JSON instead of raising."""
-        from sova.commands.manifest import MANIFEST_FILENAME, read_manifest
-
         (target_dir / MANIFEST_FILENAME).write_bytes(b"\xff\xfe\x00 not utf-8")
 
         assert read_manifest(target_dir) is None
 
     def test_update_manifest_entry(self, target_dir: Path) -> None:
         """update_manifest() updates individual entries."""
-        from sova.commands.manifest import create_manifest, read_manifest, update_manifest
-
         create_manifest(target_dir, {"develop.md": "old_hash"})
         update_manifest(target_dir, "develop.md", "new_hash")
 
@@ -235,18 +245,12 @@ class TestManifest:
         assert manifest.commands["develop.md"].hash == "new_hash"
 
     def test_frontmatter_re_pinned(self) -> None:
-        from sova.commands.catalog import _FRONTMATTER_RE
-
         m = _FRONTMATTER_RE.match("---\nname: foo\ndescription: bar\n---\nBody content")
         assert m is not None
         assert m.group(1) == "name: foo\ndescription: bar"
 
     def test_frontmatter_re_adversarial(self) -> None:
         """python:S8786 pinning: no super-linear backtrack with no closing fence."""
-        import time
-
-        from sova.commands.catalog import _FRONTMATTER_RE
-
         text = "---\n" + ("key: " + "a" * 2000 + "\n") * 10
         start = time.monotonic()
         _FRONTMATTER_RE.match(text)
@@ -261,9 +265,6 @@ class TestManifest:
 class TestDistribution:
     def test_install_skips_autonomous_by_default(self, canonical_dir: Path, target_dir: Path) -> None:
         """install_commands() skips autonomous commands unless opted in."""
-        from sova.commands.distribution import install_commands
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig()
         install_commands(canonical_dir, target_dir, cfg, include_autonomous=False)
 
@@ -271,10 +272,6 @@ class TestDistribution:
         assert (target_dir / "develop.md").exists()
 
     def test_install_commands_with_adapter_keeps_matching_runtime(self, canonical_dir: Path, target_dir: Path) -> None:
-        from sova.agents.claude_code import ClaudeCodeAdapter
-        from sova.commands.distribution import install_commands
-        from sova.config.models import ProjectConfig
-
         (canonical_dir / "claude-only.md").write_text(
             "---\nname: claude-only\ndescription: Claude-only workflow.\nuser-invocable: true\n"
             "category: core\nruntimes: [claude-code]\n---\n\nBody.\n"
@@ -289,11 +286,6 @@ class TestDistribution:
         """A command excluded upfront by include_autonomous=False is reported as
         `filtered`, distinct from `skipped` (examined by _update_files and found
         unchanged), rather than folded into the same count."""
-        from unittest.mock import patch
-
-        from sova.commands.distribution import install_commands, update_commands
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig()
         install_commands(canonical_dir, target_dir, cfg, include_autonomous=False)
 
@@ -307,11 +299,6 @@ class TestDistribution:
 
     def test_install_commands_logs_target_and_filenames(self, canonical_dir: Path, target_dir: Path) -> None:
         """install_commands() names the target directory and every file it wrote."""
-        from unittest.mock import patch
-
-        from sova.commands.distribution import install_commands
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig()
 
         with patch("sova.commands.distribution.log.info") as mock_info:
@@ -326,12 +313,6 @@ class TestDistribution:
 
     def test_update_commands_logs_manifest_only_rewrite(self, canonical_dir: Path, target_dir: Path) -> None:
         """A manifest repair writes no command file but still dirties the target, so it is logged."""
-        from unittest.mock import patch
-
-        from sova.commands.distribution import install_commands, update_commands
-        from sova.commands.manifest import ManifestEntry, read_manifest, write_manifest
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig()
         install_commands(canonical_dir, target_dir, cfg)
 
@@ -370,9 +351,6 @@ class TestDistribution:
         (the pre-existing, non-crashing classification for "not present in the
         current discover() scan"), rather than raising.
         """
-        from sova.commands.distribution import diff_commands, install_commands
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig()
         install_commands(canonical_dir, target_dir, cfg)
 
@@ -396,9 +374,6 @@ class TestDistribution:
         filename stays out of new/changed/removed entirely, since it's still added
         to canonical_names before the failed read.
         """
-        from sova.commands.distribution import diff_guidelines, install_guidelines
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig(github_repo="owner/myapp", test_cmd="pytest", lint_cmd="ruff check .")
         install_guidelines(guidelines_dir, rules_dir, cfg)
 
@@ -414,9 +389,6 @@ class TestDistribution:
 class TestUpdateFilenamesAllowList:
     def test_empty_filenames_on_fresh_target_creates_no_manifest(self, canonical_dir: Path, target_dir: Path) -> None:
         """An explicit empty selection on a never-installed target must not create a manifest."""
-        from sova.commands.distribution import update_commands
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig()
 
         result = update_commands(canonical_dir, target_dir, cfg, filenames=[])
@@ -426,9 +398,6 @@ class TestUpdateFilenamesAllowList:
 
     def test_filenames_with_force_overrides_conflict(self, canonical_dir: Path, target_dir: Path) -> None:
         """filenames + force=True updates a locally modified file instead of flagging a conflict."""
-        from sova.commands.distribution import install_commands, update_commands
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig()
         install_commands(canonical_dir, target_dir, cfg)
 
@@ -446,9 +415,6 @@ class TestUpdateFilenamesAllowList:
 
     def test_force_with_no_local_drift_is_a_noop_skip(self, canonical_dir: Path, target_dir: Path) -> None:
         """force=True on a file with no local drift and no canonical change still skips."""
-        from sova.commands.distribution import install_commands, update_commands
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig()
         install_commands(canonical_dir, target_dir, cfg)
 
@@ -469,10 +435,6 @@ class TestUpdateFilenamesAllowList:
         content sitting at the same path (see test_filenames_with_force_
         overwrites_preexisting_unmanaged_content_without_manifest below).
         """
-        from sova.commands.distribution import install_commands, update_commands
-        from sova.commands.manifest import MANIFEST_FILENAME, read_manifest
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig()
         install_commands(canonical_dir, target_dir, cfg)
         (target_dir / MANIFEST_FILENAME).unlink()
@@ -494,8 +456,6 @@ def _track_retired(target: Path, filename: str, content: str | None, *, managed:
     ``content`` is written to disk and its hash recorded; ``None`` leaves the
     file absent, recording a placeholder hash.
     """
-    from sova.commands.manifest import Manifest, ManifestEntry, file_hash, read_manifest, write_manifest
-
     manifest = read_manifest(target) or Manifest()
     if content is not None:
         (target / filename).write_text(content)
@@ -505,8 +465,6 @@ def _track_retired(target: Path, filename: str, content: str | None, *, managed:
 
 
 def _manifest_names(target: Path) -> set[str]:
-    from sova.commands.manifest import read_manifest
-
     manifest = read_manifest(target)
     assert manifest is not None
     return set(manifest.commands)
@@ -523,9 +481,6 @@ class TestRetiredManifestEntries:
     def test_file_less_retired_entry_is_dropped(
         self, canonical_dir: Path, target_dir: Path, filenames: list[str] | None, prune_stale: bool
     ) -> None:
-        from sova.commands.distribution import diff_commands, install_commands, update_commands
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig()
         install_commands(canonical_dir, target_dir, cfg)
         _track_retired(target_dir, "retired.md", None)
@@ -539,9 +494,6 @@ class TestRetiredManifestEntries:
         assert diff_commands(canonical_dir, target_dir, cfg).removed == []
 
     def test_locally_modified_retired_file_is_a_conflict_and_kept(self, canonical_dir: Path, target_dir: Path) -> None:
-        from sova.commands.distribution import install_commands, update_commands
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig()
         install_commands(canonical_dir, target_dir, cfg)
         _track_retired(target_dir, "retired.md", "Old command.\n")
@@ -555,10 +507,6 @@ class TestRetiredManifestEntries:
         assert "retired.md" in _manifest_names(target_dir)
 
     def test_command_unsupported_by_the_runtime_is_pruned(self, canonical_dir: Path, target_dir: Path) -> None:
-        from sova.agents.claude_code import ClaudeCodeAdapter
-        from sova.commands.distribution import install_commands, update_commands
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig()
         install_commands(canonical_dir, target_dir, cfg)
         (canonical_dir / "standup.md").write_text(
@@ -576,10 +524,6 @@ class TestRetiredManifestEntries:
         self, canonical_dir: Path, target_dir: Path, prune_stale: bool
     ) -> None:
         """A committed manifest naming ``../outside.md`` with that file's hash must not delete it."""
-        from sova.commands.distribution import install_commands, update_commands
-        from sova.commands.manifest import ManifestEntry, file_hash, read_manifest, write_manifest
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig()
         install_commands(canonical_dir, target_dir, cfg)
         outside = target_dir.parent / "outside.md"
@@ -600,8 +544,6 @@ class TestRetiredManifestEntries:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Without ``canonical_names`` (the skills path) the pre-#1350 early return still holds."""
-        from sova.commands import distribution
-
         source = tmp_path / "alpha.md"
         source.write_text("# Alpha\n")
         target = tmp_path / "target"
@@ -616,9 +558,6 @@ class TestRetiredManifestEntries:
         assert result.updated == 0
 
     def test_unmanaged_entries_are_never_touched(self, canonical_dir: Path, target_dir: Path) -> None:
-        from sova.commands.distribution import install_commands, update_commands
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig()
         install_commands(canonical_dir, target_dir, cfg)
         _track_retired(target_dir, "local-gone.md", None, managed=False)
@@ -670,9 +609,6 @@ def rules_dir(tmp_path: Path) -> Path:
 class TestGuidelines:
     def test_install_guidelines_renders_variables(self, guidelines_dir: Path, rules_dir: Path) -> None:
         """Template variables in guidelines are replaced with config values."""
-        from sova.commands.distribution import install_guidelines
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig(
             github_repo="owner/myapp",
             test_cmd="pytest",
@@ -690,9 +626,6 @@ class TestGuidelines:
 
     def test_update_guidelines_incremental(self, guidelines_dir: Path, rules_dir: Path) -> None:
         """update_guidelines() only updates changed guidelines."""
-        from sova.commands.distribution import install_guidelines, update_guidelines
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig(github_repo="owner/myapp", test_cmd="pytest", lint_cmd="ruff check .")
         install_guidelines(guidelines_dir, rules_dir, cfg)
 
@@ -709,11 +642,6 @@ class TestGuidelines:
 
     def test_update_guidelines_logs_outcome(self, guidelines_dir: Path, rules_dir: Path) -> None:
         """update_guidelines() logs one structured event naming the updated files."""
-        from unittest.mock import patch
-
-        from sova.commands.distribution import install_guidelines, update_guidelines
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig(github_repo="owner/myapp", test_cmd="pytest", lint_cmd="ruff check .")
         install_guidelines(guidelines_dir, rules_dir, cfg)
         (guidelines_dir / "security.md").write_text("# Updated security guide for {{ project_name }}\n")
@@ -728,11 +656,6 @@ class TestGuidelines:
 
     def test_update_guidelines_missing_source_dir_still_logs_once(self, tmp_path: Path, rules_dir: Path) -> None:
         """A missing guidelines source directory returns early, but must still log once."""
-        from unittest.mock import patch
-
-        from sova.commands.distribution import update_guidelines
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig()
 
         with patch("sova.commands.distribution.log.info") as mock_info:
@@ -744,11 +667,6 @@ class TestGuidelines:
 
     def test_install_guidelines_missing_source_dir_still_logs_once(self, tmp_path: Path, rules_dir: Path) -> None:
         """A missing guidelines source directory installs nothing, but must still log once."""
-        from unittest.mock import patch
-
-        from sova.commands.distribution import install_guidelines
-        from sova.config.models import ProjectConfig
-
         with patch("sova.commands.distribution.log.info") as mock_info:
             install_guidelines(tmp_path / "nonexistent", rules_dir, ProjectConfig())
 
@@ -759,9 +677,6 @@ class TestGuidelines:
 
     def test_install_guidelines_empty_dir(self, tmp_path: Path, rules_dir: Path) -> None:
         """install_guidelines() handles missing guidelines directory gracefully."""
-        from sova.commands.distribution import install_guidelines
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig(github_repo="owner/myapp", test_cmd="pytest", lint_cmd="ruff check .")
         result = install_guidelines(tmp_path / "nonexistent", rules_dir, cfg)
         assert result.installed == 0
@@ -775,9 +690,6 @@ class TestGuidelines:
 class TestDiffGuidelines:
     def test_diff_detects_changed(self, guidelines_dir: Path, rules_dir: Path) -> None:
         """diff_guidelines() detects when a canonical guideline has changed."""
-        from sova.commands.distribution import diff_guidelines, install_guidelines
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig(github_repo="owner/myapp", test_cmd="pytest", lint_cmd="ruff check .")
         install_guidelines(guidelines_dir, rules_dir, cfg)
 
@@ -789,9 +701,6 @@ class TestDiffGuidelines:
 
     def test_diff_empty_guidelines_dir(self, tmp_path: Path, rules_dir: Path) -> None:
         """diff_guidelines() returns empty diff when no canonical guidelines exist."""
-        from sova.commands.distribution import diff_guidelines
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig(github_repo="owner/myapp", test_cmd="pytest", lint_cmd="ruff check .")
         diff = diff_guidelines(tmp_path / "nonexistent", rules_dir, cfg)
         assert diff.changed == []
@@ -837,8 +746,6 @@ def skills_target(tmp_path: Path) -> Path:
 class TestSkillsDistribution:
     def test_collect_skills_empty(self, tmp_path: Path) -> None:
         """_collect_skills() returns empty list for missing directory."""
-        from sova.commands.distribution import _collect_skills
-
         assert _collect_skills(tmp_path / "nonexistent") == []
 
     @staticmethod
@@ -847,9 +754,6 @@ class TestSkillsDistribution:
         issue #1136 removed `name_prefix` support from `install_skills()`: prefixing is now
         solely `materialize_combined_skill_sources()`'s job, so these tests build the
         pre-existing on-disk state by hand instead."""
-        from sova.commands.distribution import _install_files
-        from sova.commands.templates import build_variables
-
         target_rel = "sova-alpha/SKILL.md"
         source_path = skills_dir / "alpha" / "SKILL.md"
         _install_files([(target_rel, source_path)], skills_target, build_variables(cfg))
@@ -861,10 +765,6 @@ class TestSkillsDistribution:
         is deleted and its manifest entry dropped: this is the issue #1136 migration case
         where a standalone skill lost its `sova-` prefix and the old `sova-<name>/SKILL.md`
         would otherwise sit on disk forever alongside the new bare-named one."""
-        from sova.commands.distribution import update_skills
-        from sova.commands.manifest import read_manifest
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig(test_cmd="pytest", lint_cmd="ruff check .")
         self._install_prefixed_alpha(skills_dir, skills_target, cfg)
         assert (skills_target / "sova-alpha" / "SKILL.md").is_file()
@@ -887,8 +787,6 @@ class TestSkillsDistribution:
 
     def test_collect_skills_skips_non_directories(self, skills_dir: Path) -> None:
         """_collect_skills() skips files that are not directories."""
-        from sova.commands.distribution import _collect_skills
-
         # Add a regular file in the skills directory
         (skills_dir / "stray-file.txt").write_text("not a skill")
         files = _collect_skills(skills_dir)
@@ -898,11 +796,6 @@ class TestSkillsDistribution:
 
     def test_update_skills_logs_outcome(self, skills_dir: Path, skills_target: Path) -> None:
         """update_skills() logs one structured event naming the updated files."""
-        from unittest.mock import patch
-
-        from sova.commands.distribution import install_skills, update_skills
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig(test_cmd="pytest", lint_cmd="ruff check .")
         install_skills(skills_dir, skills_target, cfg)
         (skills_dir / "alpha" / "SKILL.md").write_text("# Updated alpha\n")
@@ -918,11 +811,6 @@ class TestSkillsDistribution:
 
     def test_update_skills_missing_source_dir_still_logs_once(self, tmp_path: Path, skills_target: Path) -> None:
         """A missing skills source directory returns early, but must still log once."""
-        from unittest.mock import patch
-
-        from sova.commands.distribution import update_skills
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig()
 
         with patch("sova.commands.distribution.log.info") as mock_info:
@@ -934,11 +822,6 @@ class TestSkillsDistribution:
 
     def test_install_skills_missing_source_dir_still_logs_once(self, tmp_path: Path, skills_target: Path) -> None:
         """A missing skills source directory installs nothing, but must still log once."""
-        from unittest.mock import patch
-
-        from sova.commands.distribution import install_skills
-        from sova.config.models import ProjectConfig
-
         with patch("sova.commands.distribution.log.info") as mock_info:
             install_skills(tmp_path / "nonexistent", skills_target, ProjectConfig())
 
@@ -949,9 +832,6 @@ class TestSkillsDistribution:
 
     def test_install_skills_empty_dir(self, tmp_path: Path, skills_target: Path) -> None:
         """install_skills() handles missing skills directory gracefully."""
-        from sova.commands.distribution import install_skills
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig(test_cmd="pytest", lint_cmd="ruff check .")
         result = install_skills(tmp_path / "nonexistent", skills_target, cfg)
         assert result.installed == 0
@@ -963,9 +843,6 @@ class TestFindSkillDebris:
     #1136 finding)."""
 
     def test_reports_leftover_sibling_in_a_managed_skill_directory(self, skills_dir: Path, skills_target: Path) -> None:
-        from sova.commands.distribution import find_skill_debris, install_skills
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig(test_cmd="pytest", lint_cmd="ruff check .")
         install_skills(skills_dir, skills_target, cfg)
         (skills_target / "alpha" / "README.md").write_text("Leftover.\n")
@@ -999,9 +876,6 @@ class TestSyncRuntimeSkillsAndReport:
         existing-content check and is silently preserved, never reported (see
         test_codex_runtime_preserves_preexisting_unmanaged_standalone_skill).
         """
-        from sova.cli.commands.commands import _sync_runtime_skills_and_report
-        from sova.config.models import ProjectConfig
-
         monkeypatch.setattr("sova.cli.commands.commands.get_skills_dir", lambda: skills_dir)
         commands_dir = tmp_path / "real-canonical-commands"
         commands_dir.mkdir()
@@ -1030,9 +904,6 @@ class TestSyncRuntimeSkillsAndReport:
         """A standalone skill's bare name is where its own sync would also write (issue #1136):
         pre-existing unmanaged content there is preserved by never being attempted at all, even
         with force=True, since materialize_combined_skill_sources() excludes it upfront."""
-        from sova.cli.commands.commands import _sync_runtime_skills_and_report
-        from sova.config.models import ProjectConfig
-
         monkeypatch.setattr("sova.cli.commands.commands.get_skills_dir", lambda: skills_dir)
         preexisting = tmp_path / ".agents" / "skills" / "alpha"
         preexisting.mkdir(parents=True)
@@ -1049,9 +920,6 @@ class TestSyncRuntimeSkillsAndReport:
     def test_codex_runtime_installs_and_reports(
         self, tmp_path: Path, skills_dir: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        from sova.cli.commands.commands import _sync_runtime_skills_and_report
-        from sova.config.models import ProjectConfig
-
         monkeypatch.setattr("sova.cli.commands.commands.get_skills_dir", lambda: skills_dir)
         cfg = ProjectConfig()
         cfg.agent.runtime = "codex"
@@ -1064,10 +932,6 @@ class TestSyncRuntimeSkillsAndReport:
     def test_warns_about_orphaned_codex_mirror_after_switch_to_claude_code(
         self, tmp_path: Path, skills_dir: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        from sova.cli.commands.commands import _sync_runtime_skills_and_report
-        from sova.commands.manifest import MANIFEST_FILENAME
-        from sova.config.models import ProjectConfig
-
         monkeypatch.setattr("sova.cli.commands.commands.get_skills_dir", lambda: skills_dir)
         codex_skills = tmp_path / ".agents" / "skills"
         codex_skills.mkdir(parents=True)
@@ -1098,9 +962,6 @@ class TestReverseDiff:
         whole diff (and the dashboard's installation-review endpoint) instead of
         just omitting the one unreadable entry.
         """
-        from sova.commands.distribution import install_commands, reverse_diff_commands
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig()
         install_commands(canonical_dir, target_dir, cfg)
 
@@ -1118,9 +979,6 @@ class TestReverseDiff:
         diff the local drift against, so it's treated the same as an upstream
         removal rather than aborting.
         """
-        from sova.commands.distribution import install_commands, reverse_diff_commands
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig()
         install_commands(canonical_dir, target_dir, cfg)
 
@@ -1144,9 +1002,6 @@ class TestReverseDiff:
         _reverse_diff_files()'s own read-guard branch directly: the try/except
         around raw_canonical = canonical_path.read_text(...).
         """
-        from sova.commands.distribution import install_guidelines, reverse_diff_guidelines
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig(github_repo="owner/myapp", test_cmd="pytest", lint_cmd="ruff check .")
         install_guidelines(guidelines_dir, rules_dir, cfg)
 
@@ -1168,16 +1023,12 @@ class TestReverseDiff:
 class TestReverseRender:
     def test_empty_variables(self) -> None:
         """reverse_render() is a no-op with empty dict."""
-        from sova.commands.templates import reverse_render
-
         content = "Some content.\n"
         result = reverse_render(content, {})
         assert result == content
 
     def test_overlapping_value_and_placeholder_name(self) -> None:
         """reverse_render() does not corrupt placeholders when values overlap names."""
-        from sova.commands.templates import reverse_render
-
         content = "Clone org/repo for the repo"
         variables = {"github_repo": "org/repo", "project_name": "repo"}
         result = reverse_render(content, variables)
@@ -1192,13 +1043,6 @@ class TestReverseRender:
 class TestDriftCLI:
     def _invoke_drift(self, canonical_dir: Path, target_dir: Path, extra_args: list[str] | None = None) -> object:
         """Helper to invoke drift_cmd with patched canonical dir and config."""
-        from unittest.mock import patch
-
-        from typer.testing import CliRunner
-
-        from sova.cli.commands.commands import app as commands_app
-        from sova.config.models import ProjectConfig
-
         runner = CliRunner()
         project_root = target_dir.parent.parent
         args = ["drift", "--project", str(project_root)] + (extra_args or [])
@@ -1210,9 +1054,6 @@ class TestDriftCLI:
 
     def test_drift_upstream_also_changed(self, canonical_dir: Path, target_dir: Path) -> None:
         """sova commands drift annotates when upstream also changed."""
-        from sova.commands.distribution import install_commands
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig()
         install_commands(canonical_dir, target_dir, cfg)
 
@@ -1227,11 +1068,6 @@ class TestDriftCLI:
 
     def test_backport_dry_run(self, canonical_dir: Path, target_dir: Path) -> None:
         """sova commands backport --dry-run shows content without writing."""
-        from unittest.mock import patch
-
-        from sova.commands.distribution import install_commands
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig(test_cmd="pytest", lint_cmd="ruff check .")
         install_commands(canonical_dir, target_dir, cfg)
 
@@ -1262,9 +1098,6 @@ class TestSymlinkedEntriesAreNeverWrittenThrough:
     """
 
     def test_install_leaves_the_link_target_untouched(self, canonical_dir: Path, target_dir: Path) -> None:
-        from sova.commands.distribution import install_commands
-        from sova.config.models import ProjectConfig
-
         shared = target_dir.parent / "shared-develop.md"
         shared.write_text("SHARED GLOBAL COMMAND\n", encoding="utf-8")
         (target_dir / "develop.md").symlink_to(shared)
@@ -1282,8 +1115,6 @@ class TestSymlinkedEntriesAreNeverWrittenThrough:
         never written. SonarCloud flagged the unguarded helper as a path-traversal
         sink (pythonsecurity:S2083).
         """
-        from sova.commands.distribution import _write_rendered
-
         escaped = target_dir / ".." / "escaped.md"
         with pytest.raises(ValueError, match="refusing to write outside"):
             _write_rendered(target_dir, escaped, "content")
@@ -1305,8 +1136,6 @@ class TestCommandShellSnippets:
         flags) between them, e.g. `--jq '.[].databaseId' --arg sha ...`,
         is still an invalid `gh` invocation and must still be caught.
         """
-        import re
-
         lines = text.splitlines()
         offenders = []
         i = 0
@@ -1329,8 +1158,6 @@ class TestCommandShellSnippets:
         CI wait unable to find the run it was waiting for. Filter with the
         command's own flag (`gh run list --commit`) or pipe to a real `jq`.
         """
-        from sova.commands.catalog import get_canonical_dir
-
         offenders = [
             f"{path.name}:{lineno}"
             for path in sorted(get_canonical_dir().glob("*.md"))

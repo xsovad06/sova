@@ -9,7 +9,9 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from structlog.testing import capture_logs
 
+from sova.adapters import create_adapter
 from sova.adapters.base import (
+    AdapterError,
     AssigneeUnavailableError,
     LabelUnavailableError,
     Milestone,
@@ -18,9 +20,19 @@ from sova.adapters.base import (
     TaskFilters,
     TaskState,
 )
-from sova.adapters.github import _STATE_LABELS, _STATE_TO_BOARD_NAMES, GitHubAdapter, _parse_issue
+from sova.adapters.github import (
+    _NATIVE_RELATIONSHIP_CHUNK,
+    _STATE_LABELS,
+    _STATE_TO_BOARD_NAMES,
+    GitHubAdapter,
+    _parse_issue,
+    _ProjectBoardMeta,
+)
+from sova.adapters.jira import JiraAdapter
 from sova.adapters.priority import Priority
-from sova.config.models import _VALID_TASK_STATES
+from sova.config.models import _VALID_TASK_STATES, ProjectConfig, TaskSourceConfig
+from sova.supervisor import github_quota
+from sova.supervisor.github_quota import get_github_quota_tracker
 from sova.utils.shell import ShellResult
 
 # ---------------------------------------------------------------------------
@@ -193,8 +205,6 @@ class TestTaskAdapterInterface:
 # Helpers for creating mock shell results
 def _shell_result(stdout: str = "", stderr: str = "", returncode: int = 0):
     """Create a mock ShellResult."""
-    from sova.utils.shell import ShellResult
-
     return ShellResult(returncode=returncode, stdout=stdout, stderr=stderr)
 
 
@@ -259,16 +269,12 @@ class TestGitHubAdapter:
         assert "bug,critical" in call_args
 
     async def test_list_tasks_gh_failure_raises(self, mock_run: AsyncMock) -> None:
-        from sova.adapters.base import AdapterError
-
         mock_run.return_value = _shell_result(returncode=1, stderr="API error")
 
         with pytest.raises(AdapterError, match="Failed to fetch issues"):
             await self.adapter.list_tasks()
 
     async def test_list_tasks_bad_json_raises(self, mock_run: AsyncMock) -> None:
-        from sova.adapters.base import AdapterError
-
         mock_run.return_value = _shell_result(stdout="not valid json {{{")
 
         with pytest.raises(AdapterError, match="Failed to parse issue list"):
@@ -1167,19 +1173,12 @@ class TestGitHubAdapter:
 
 class TestAdapterFactory:
     def test_create_github_adapter(self) -> None:
-        from sova.adapters import create_adapter
-        from sova.config.models import ProjectConfig
-
         config = ProjectConfig(github_repo="user/repo")
         adapter = create_adapter(config)
         assert isinstance(adapter, GitHubAdapter)
         assert adapter.project_number == 0
 
     def test_create_jira_adapter(self) -> None:
-        from sova.adapters import create_adapter
-        from sova.adapters.jira import JiraAdapter
-        from sova.config.models import ProjectConfig, TaskSourceConfig
-
         config = ProjectConfig(
             task_source=TaskSourceConfig(
                 type="jira",
@@ -1206,8 +1205,6 @@ class TestAdapterFactory:
     def test_create_jira_adapter_builds_github_pr_forge(self, github_repo: str, has_forge: bool) -> None:
         # Jira tracks the issue, GitHub holds the PR: the reviewer's review must reach the PR's repository.
         from sova.adapters import create_adapter
-        from sova.adapters.github import GitHubAdapter
-        from sova.config.models import ProjectConfig, TaskSourceConfig
 
         config = ProjectConfig(
             github_repo=github_repo,
@@ -1233,17 +1230,11 @@ class TestAdapterFactory:
             assert forge is None
 
     def test_create_jira_adapter_missing_config_raises(self) -> None:
-        from sova.adapters import create_adapter
-        from sova.config.models import ProjectConfig, TaskSourceConfig
-
         config = ProjectConfig(task_source=TaskSourceConfig(type="jira"))
         with pytest.raises(ValueError, match="jira_base_url"):
             create_adapter(config)
 
     def test_create_jira_adapter_missing_email_raises(self) -> None:
-        from sova.adapters import create_adapter
-        from sova.config.models import ProjectConfig, TaskSourceConfig
-
         config = ProjectConfig(
             task_source=TaskSourceConfig(
                 type="jira",
@@ -1254,9 +1245,6 @@ class TestAdapterFactory:
             create_adapter(config)
 
     def test_create_jira_adapter_missing_api_token_raises(self) -> None:
-        from sova.adapters import create_adapter
-        from sova.config.models import ProjectConfig, TaskSourceConfig
-
         config = ProjectConfig(
             task_source=TaskSourceConfig(
                 type="jira",
@@ -1268,9 +1256,6 @@ class TestAdapterFactory:
             create_adapter(config)
 
     def test_create_jira_adapter_missing_project_key_raises(self) -> None:
-        from sova.adapters import create_adapter
-        from sova.config.models import ProjectConfig, TaskSourceConfig
-
         config = ProjectConfig(
             task_source=TaskSourceConfig(
                 type="jira",
@@ -1301,8 +1286,6 @@ class TestProjectBoard:
             yield mock
 
     def test_resolve_board_option_returns_none_for_no_match(self) -> None:
-        from sova.adapters.github import _ProjectBoardMeta
-
         meta = _ProjectBoardMeta(
             project_id="PVT_123",
             status_field_id="PVTSSF_456",
@@ -1312,8 +1295,6 @@ class TestProjectBoard:
         assert result is None
 
     async def test_move_on_board_calls_graphql_mutation(self, mock_run: AsyncMock) -> None:
-        from sova.adapters.github import _ProjectBoardMeta
-
         self.adapter._board_meta = _ProjectBoardMeta(
             project_id="PVT_123",
             status_field_id="PVTSSF_456",
@@ -1425,8 +1406,6 @@ class TestNativeRelationships:
 
     @pytest.fixture
     def mock_run(self):
-        from sova.supervisor import github_quota
-
         with (
             patch("sova.adapters.github.run", new_callable=AsyncMock) as mock,
             patch("sova.adapters.github.resolve_gh_env", new_callable=AsyncMock, return_value=None),
@@ -1487,8 +1466,6 @@ class TestNativeRelationships:
         assert result.unverified == frozenset()
 
     async def test_a_chunk_that_raises_leaves_only_its_issues_unverified(self, mock_run: AsyncMock) -> None:
-        from sova.adapters.github import _NATIVE_RELATIONSHIP_CHUNK
-
         ids = list(range(1, _NATIVE_RELATIONSHIP_CHUNK + 2))
         mock_run.side_effect = [_graphql({f"i{i}": _issue_node() for i in ids}), RuntimeError("boom")]
 
@@ -1550,8 +1527,6 @@ class TestNativeRelationships:
         assert result.unverified == frozenset({20})
 
     async def test_a_rate_limited_answer_is_tracked_and_leaves_the_chunk_unverified(self, mock_run: AsyncMock) -> None:
-        from sova.supervisor.github_quota import get_github_quota_tracker
-
         mock_run.return_value = _shell_result(stderr="API rate limit exceeded", returncode=1)
 
         result = await self.adapter.get_native_relationships([10, 20])
@@ -1726,8 +1701,6 @@ class TestTrackerOriginDefaults:
         assert check.trusted is False
 
     async def test_jira_is_trusted(self) -> None:
-        from sova.adapters.jira import JiraAdapter
-
         adapter = JiraAdapter(base_url="https://t.atlassian.net", email="e@x", api_token="t", project_key="TEST")
 
         check = await adapter.check_origin(Task(id="TEST-1", title="t"), accept_label="sova:accepted")

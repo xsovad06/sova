@@ -16,8 +16,21 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from sqlalchemy.exc import SQLAlchemyError
 
+from sova.adapters.github import GitHubAdapter
+from sova.dashboard.services import resource_service
+from sova.dashboard.services.batch_service import (
+    BatchItemResult,
+    BatchJob,
+    _run_batch_harden,
+    _run_batch_triage,
+    _try_batch_llm_triage,
+)
+from sova.dashboard.services.merge_queue_monitor import _load_queued_entries, _update_entry_status
+from sova.db.session import close_db, get_session, init_db
 from sova.runs import db as agent_db
 from sova.runs import outcome as run_outcome
+from sova.runs.merge_queue import create_merge_queue_entry
+from sova.scheduler.server import SOVAServer
 
 
 def _broken_session(exc: Exception | None = None):
@@ -142,15 +155,11 @@ class TestBatchServiceFailurePaths:
 
     @staticmethod
     def _job(project_dir: Path, *issue_ids: str):
-        from sova.dashboard.services.batch_service import BatchItemResult, BatchJob
-
         job = BatchJob(batch_id="b1", action="triage", project_dir=project_dir)
         job.results = [BatchItemResult(issue_id=i) for i in issue_ids]
         return job
 
     async def test_triage_marks_pending_items_failed_when_setup_raises(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.batch_service import _run_batch_triage
-
         job = self._job(tmp_path, "1", "2")
         with patch("sova.db.session.init_db", side_effect=RuntimeError("no db")):
             await _run_batch_triage(job, tmp_path)
@@ -159,8 +168,6 @@ class TestBatchServiceFailurePaths:
         assert all("Batch setup failed" in i.detail for i in job.results)
 
     async def test_triage_records_per_item_failure_without_aborting_batch(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.batch_service import _run_batch_triage
-
         job = self._job(tmp_path, "1", "2")
         adapter = AsyncMock()
         adapter.get_task.side_effect = [RuntimeError("issue 1 gone"), MagicMock(state="closed")]
@@ -182,8 +189,6 @@ class TestBatchServiceFailurePaths:
         assert job.results[1].status != "pending"
 
     async def test_harden_marks_pending_items_failed_when_setup_raises(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.batch_service import _run_batch_harden
-
         job = self._job(tmp_path, "1")
         with patch("sova.db.session.init_db", side_effect=RuntimeError("no db")):
             await _run_batch_harden(job, tmp_path, skip_triage=True)
@@ -193,8 +198,6 @@ class TestBatchServiceFailurePaths:
 
     async def test_harden_continues_when_list_tasks_raises(self, tmp_path: Path) -> None:
         """A failing `list_tasks` degrades the issue summary but still hardens."""
-        from sova.dashboard.services.batch_service import _run_batch_harden
-
         job = self._job(tmp_path, "1")
         adapter = AsyncMock()
         adapter.list_tasks.side_effect = RuntimeError("api down")
@@ -213,8 +216,6 @@ class TestBatchServiceFailurePaths:
         assert job.results[0].status == "failed"
 
     async def test_llm_batch_triage_returns_empty_dict_on_failure(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.batch_service import _try_batch_llm_triage
-
         job = self._job(tmp_path, "1")
         config = MagicMock()
         config.llm.batch_eligible_tasks = ["triage"]
@@ -230,8 +231,6 @@ class TestBatchServiceFailurePaths:
             assert await _try_batch_llm_triage(job, config, adapter, role, tmp_path) == {}
 
     async def test_llm_batch_triage_skips_issues_whose_fetch_fails(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.batch_service import _try_batch_llm_triage
-
         job = self._job(tmp_path, "1")
         config = MagicMock()
         config.llm.batch_eligible_tasks = ["triage"]
@@ -255,8 +254,6 @@ class TestGitHubAdapterMalformedJson:
 
     @staticmethod
     def _adapter():
-        from sova.adapters.github import GitHubAdapter
-
         return GitHubAdapter(repo="owner/repo", github_user="tester")
 
     async def test_get_task_raises_runtime_error_on_bad_json(self) -> None:
@@ -281,17 +278,12 @@ class TestResourceServiceFailurePaths:
 
     @pytest.fixture
     async def initialized_db(self, tmp_path: Path) -> AsyncIterator[None]:
-        from sova.db.session import close_db, init_db
-
         await init_db(tmp_path)
         yield
         await close_db()
 
     @pytest.mark.usefixtures("initialized_db")
     async def test_capacity_system_metrics_failure_falls_back_to_zero(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import resource_service
-        from sova.db.session import get_session
-
         cfg = MagicMock()
         cfg.max_parallel_agents = 3
         cfg.monitoring.safety_margin = 0.2
@@ -308,9 +300,6 @@ class TestResourceServiceFailurePaths:
 
     @pytest.mark.usefixtures("initialized_db")
     async def test_capacity_cross_project_failure_is_non_fatal(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import resource_service
-        from sova.db.session import get_session
-
         cfg = MagicMock()
         cfg.max_parallel_agents = 3
         cfg.monitoring.safety_margin = 0.2
@@ -330,8 +319,6 @@ class TestSchedulerServerFailurePaths:
 
     @staticmethod
     def _server(project_dir: Path):
-        from sova.scheduler.server import SOVAServer
-
         return SOVAServer(config=MagicMock(), project_dir=project_dir)
 
     async def test_db_health_check_reports_unhealthy_on_error(self, tmp_path: Path) -> None:
@@ -348,8 +335,6 @@ class TestMergeQueueMonitorFailurePaths:
     """`sova/dashboard/services/merge_queue_monitor.py` DB and startup handlers."""
 
     async def test_create_entry_returns_none_on_db_error(self, tmp_path: Path) -> None:
-        from sova.runs.merge_queue import create_merge_queue_entry
-
         with patch("sova.runs.merge_queue.get_session", _broken_session()):
             entry_id = await create_merge_queue_entry(
                 pr_number=7,
@@ -359,13 +344,9 @@ class TestMergeQueueMonitorFailurePaths:
         assert entry_id is None
 
     async def test_load_queued_entries_returns_none_on_db_error(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.merge_queue_monitor import _load_queued_entries
-
         with patch("sova.dashboard.services.merge_queue_monitor.get_session", _broken_session()):
             assert await _load_queued_entries(tmp_path) is None
 
     async def test_update_entry_status_swallows_db_error(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.merge_queue_monitor import _update_entry_status
-
         with patch("sova.dashboard.services.merge_queue_monitor.get_session", _broken_session()):
             assert await _update_entry_status(1, "merged", tmp_path) is False

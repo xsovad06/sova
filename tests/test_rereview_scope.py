@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from sova.adapters.review_threads import cycle_start_sha
 from sova.config.models import ProjectConfig
 from sova.core.context import ExecutionContext
 from sova.core.review.comments import (
@@ -18,6 +19,7 @@ from sova.core.review.comments import (
 )
 from sova.core.review.formatting import format_review_body
 from sova.core.review.run import prompt_diff
+from sova.core.steps.handoff_to_reviewer import HandoffToReviewerStep
 from sova.git.diff import (
     PatchChanges,
     PatchUnreadable,
@@ -544,8 +546,6 @@ class TestHandoffAfterFinalPass:
         [(150, "bbbbbbb", "integrate"), (151, "bbbbbbb", "review"), (5, "ccccccc", "review")],
     )
     async def test_a_small_pass_hands_to_integrate(self, tmp_path: Path, lines: int, head: str, action: str) -> None:
-        from sova.core.steps.handoff_to_reviewer import HandoffToReviewerStep
-
         ctx = _ctx(tmp_path)
         ctx.pipeline_variant = "address_review"
         summary = format_address_summary([], head_sha="bbbbbbb", pass_lines=lines)
@@ -580,8 +580,6 @@ class TestHandoffAfterFinalPass:
     async def test_a_small_pass_offers_integrate_only_when_the_resolver_would(
         self, tmp_path: Path, pr: dict, actions: list[str]
     ) -> None:
-        from sova.core.steps.handoff_to_reviewer import HandoffToReviewerStep
-
         ctx = _ctx(tmp_path)
         ctx.pipeline_variant = "address_review"
         summary = format_address_summary([], head_sha="bbbbbbb", pass_lines=5)
@@ -631,8 +629,6 @@ def _open_prs(pr_number: int, **fields: object) -> AsyncMock:
 
 class TestCycleStart:
     def test_the_cycle_starts_at_the_newest_sova_marker_before_its_own_summary(self) -> None:
-        from sova.adapters.review_threads import cycle_start_sha
-
         def rest(body: str, at: str, login: str = _LOGIN) -> dict:
             return {"user": {"login": login}, "body": body, "submitted_at": at}
 

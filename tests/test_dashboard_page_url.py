@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import pytest
 
+from sova.dashboard import app as dashboard_app
 from tests.core_js import CORE_JS_DIR, page_url_source, require_node
 
 # Runs the cases in argv[1] against the global pageUrl() and prints the results. The window stub carries a fetch, which
@@ -59,7 +60,6 @@ def _run(source_file: Path, cases: list[tuple[str, str, str | None]]) -> list[st
 
 def _server_prefix(slug: str) -> str:
     """The `prefix` app.py's _project_page() puts in a hub-mode page's context, read from the function itself."""
-    from sova.dashboard import app as dashboard_app
 
     class _Templates:
         def TemplateResponse(self, request: object, template: str, ctx: dict[str, object]) -> dict[str, object]:  # noqa: N802 (Jinja2Templates' method name)

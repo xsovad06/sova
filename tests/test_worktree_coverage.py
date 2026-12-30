@@ -22,6 +22,7 @@ from sova.git.worktree import (
     cleanup_stale_worktrees,
     cleanup_worktree,
     create_worktree,
+    ensure_claude_artifacts,
     ensure_worktree_usable,
     git_tracked_paths,
     missing_claude_artifacts,
@@ -30,6 +31,7 @@ from sova.git.worktree import (
     tracked_paths,
     unstage_vanished_additions,
 )
+from sova.runs.context import _resolve_issue_worktree
 from sova.utils.shell import ShellResult
 from sova.utils.shell import run as run_shell
 from tests.conftest import InvariantRepo
@@ -213,8 +215,6 @@ class TestCopyClaudeArtifacts:
 
 class TestEnsureClaudeArtifactsAlias:
     def test_backward_compat_alias_exists(self) -> None:
-        from sova.git.worktree import _copy_claude_artifacts, ensure_claude_artifacts
-
         assert _copy_claude_artifacts is ensure_claude_artifacts
 
 
@@ -619,8 +619,6 @@ class TestResolveIssueWorktreeOSErrorHandling:
     """
 
     async def test_candidate_is_dir_oserror_falls_through(self, tmp_path: Path) -> None:
-        from sova.runs.context import _resolve_issue_worktree
-
         project = tmp_path / "project"
         project.mkdir()
         worktree = project / ".claude" / "worktrees" / "42"
@@ -637,8 +635,6 @@ class TestResolveIssueWorktreeOSErrorHandling:
         assert result == project
 
     async def test_ensure_worktree_usable_oserror_falls_through(self, tmp_path: Path) -> None:
-        from sova.runs.context import _resolve_issue_worktree
-
         project = tmp_path / "project"
         worktree = project / ".claude" / "worktrees" / "42"
         worktree.mkdir(parents=True)
@@ -657,8 +653,6 @@ class TestResolveIssueWorktreeOSErrorHandling:
         issue-id branch, it must not be probed a second time (duplicate git subprocess +
         possible repopulate attempt for a result already known).
         """
-        from sova.runs.context import _resolve_issue_worktree
-
         project = tmp_path / "project"
         worktree = project / ".claude" / "worktrees" / "42"
         worktree.mkdir(parents=True)
@@ -713,8 +707,6 @@ class TestEnsureWorktreeUsableRealWorktree:
         second worktree for the same already-checked-out branch under a
         different identity, which git would refuse.
         """
-        from sova.runs.context import _resolve_issue_worktree
-
         project = tmp_path / "project"
         project.mkdir()
         await self._init_repo(project)
@@ -802,8 +794,6 @@ class TestEnsureClaudeArtifactsNeverOverwritesTracked:
         primary checkout, which is precisely what both it and this function exist
         to prevent.
         """
-        from sova.git.worktree import ensure_claude_artifacts
-
         project = tmp_path / "project"
         (project / ".claude" / "commands").mkdir(parents=True)
         (project / ".claude" / "commands" / "develop.md").write_text("PRIMARY COMMAND")

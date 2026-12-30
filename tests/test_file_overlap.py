@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from unittest.mock import AsyncMock, MagicMock, patch
+
 import pytest
 
+from sova.db.models import TaskRun
 from sova.supervisor.file_overlap import (
     _CROSS_CUTTING_FILES,
     BranchFileSet,
@@ -145,10 +148,6 @@ class TestCheckFileOverlapThreshold:
 class TestGetActiveBranchFileSets:
     @pytest.mark.asyncio
     async def test_excludes_current_issue(self) -> None:
-        from unittest.mock import AsyncMock, MagicMock
-
-        from sova.db.models import TaskRun
-
         run = MagicMock(spec=TaskRun)
         run.issue_number = "42"
         run.branch_name = "feat/issue-42"
@@ -174,10 +173,6 @@ class TestGetActiveBranchFileSets:
 
     @pytest.mark.asyncio
     async def test_returns_file_sets_for_active_runs(self) -> None:
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.db.models import TaskRun
-
         run = MagicMock(spec=TaskRun)
         run.issue_number = "10"
         run.branch_name = "feat/issue-10"
@@ -209,8 +204,6 @@ class TestGetActiveBranchFileSets:
 
     @pytest.mark.asyncio
     async def test_empty_when_no_active_runs(self) -> None:
-        from unittest.mock import AsyncMock, MagicMock
-
         mock_session = AsyncMock()
         mock_result = MagicMock()
         mock_result.scalars.return_value.all.return_value = []
@@ -231,10 +224,6 @@ class TestGetActiveBranchFileSets:
 
     @pytest.mark.asyncio
     async def test_fetch_exception_skipped(self) -> None:
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.db.models import TaskRun
-
         run = MagicMock(spec=TaskRun)
         run.issue_number = "10"
         run.branch_name = "feat/issue-10"
@@ -268,10 +257,6 @@ class TestGetActiveBranchFileSets:
 class TestFetchBranchFiles:
     @pytest.mark.asyncio
     async def test_git_diff_fallback(self) -> None:
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.db.models import TaskRun
-
         run = MagicMock(spec=TaskRun)
         run.issue_number = "10"
         run.id = 1
@@ -290,10 +275,6 @@ class TestFetchBranchFiles:
 
     @pytest.mark.asyncio
     async def test_returns_none_when_no_files(self) -> None:
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.db.models import TaskRun
-
         run = MagicMock(spec=TaskRun)
         run.issue_number = "10"
         run.id = 1
@@ -310,10 +291,6 @@ class TestFetchBranchFiles:
 
     @pytest.mark.asyncio
     async def test_pr_api_failure_falls_back_to_git(self) -> None:
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.db.models import TaskRun
-
         run = MagicMock(spec=TaskRun)
         run.issue_number = "10"
         run.id = 1

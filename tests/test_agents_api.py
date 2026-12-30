@@ -5,13 +5,26 @@ Split from tests/test_dashboard.py; see docs/testing-guidelines.md, "Test File L
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from sova.adapters.base import Task, TaskState
+from sova.config.models import ProjectConfig
+from sova.dashboard.routers.agents import PlannedTaskRequest
+from sova.dashboard.services import action_registry
+from sova.dashboard.services.batch_service import BatchJob, _active_batches
+from sova.dashboard.services.planner_issue_service import planner_task_labels, planner_task_priority
+from sova.dashboard.services.work_item_service import GraphConfigError
+from sova.dashboard.services.work_service import _detect_variant, _detect_variant_from_steps
 from sova.db.models import TaskRun
+from sova.runs import lifecycle as agent_lifecycle
+from sova.runs import pool as agent_pool
+from sova.runs.pool import AgentState, CompletedAgent, ProjectAgents
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``). A test here that leaves a
@@ -97,9 +110,6 @@ class TestBatchAPI:
         assert data["active"] is False
 
     async def test_active_batch_returns_running(self, client: AsyncClient) -> None:
-        from sova.dashboard.services.batch_service import BatchJob, _active_batches
-        from sova.runs import pool as agent_pool
-
         # Another project's batch goes in first: an endpoint that ignored the project and returned the first
         # running batch would answer with it.
         _active_batches["other"] = BatchJob(
@@ -166,10 +176,6 @@ class TestAgentsAPI:
         self, client: AsyncClient, extra: dict[str, str], message: str
     ) -> None:
         """The notice reaches the caller and the card's success line, and a start that removed nothing has none."""
-        from unittest.mock import AsyncMock, patch
-
-        from sova.dashboard.services import action_registry
-
         action_registry.reset_actions()
         started = {"run_id": 1, "status": "started", "pid": 4242, "role": "reviewer", **extra}
         with patch("sova.runs.lifecycle.start_agent", AsyncMock(return_value=started)):
@@ -179,8 +185,6 @@ class TestAgentsAPI:
         assert [a["message"] for a in action_registry.list_actions(None)] == [message]
 
     async def test_work_items_returns_unified_payload(self, client: AsyncClient) -> None:
-        from unittest.mock import AsyncMock, patch
-
         mock_result = {
             "items": [{"issue_number": "42", "state": "triaged"}],
             "running_count": 0,
@@ -207,10 +211,6 @@ class TestAgentsAPI:
             assert data["max_concurrent"] == 3
 
     async def test_next_tasks_config_failure_is_503_not_an_empty_list(self, client: AsyncClient) -> None:
-        from unittest.mock import AsyncMock, patch
-
-        from sova.dashboard.services.work_item_service import GraphConfigError
-
         with patch(
             "sova.dashboard.services.work_item_service.get_next_tasks",
             new_callable=AsyncMock,
@@ -241,11 +241,6 @@ class TestAgentsAPI:
         DB-column branch's "0.000000" (a Numeric(10,6) read via decimal_to_json()) since all
         three were serialized by hand at each call site.
         """
-        from unittest.mock import MagicMock
-
-        from sova.runs import lifecycle as agent_lifecycle
-        from sova.runs.pool import AgentState, CompletedAgent, ProjectAgents
-
         mock_process = MagicMock()
         mock_process.pid = 88888
         agent = AgentState(run_id=8001, issue="800", role="developer", process=mock_process, last_result_cost=0.0)
@@ -289,9 +284,6 @@ class TestAgentsAPI:
         assert data["has_pr"] is False
 
     async def test_pr_status_with_pr(self, client: AsyncClient, tmp_path: Path) -> None:
-        from dataclasses import dataclass
-        from unittest.mock import AsyncMock, patch
-
         @dataclass
         class FakePRInfo:
             number: int = 10
@@ -333,9 +325,6 @@ class TestAgentsAPI:
         assert data["review_decision"] == "APPROVED"
 
     async def test_pr_status_no_pr_found(self, client: AsyncClient, tmp_path: Path) -> None:
-        from dataclasses import dataclass
-        from unittest.mock import AsyncMock, patch
-
         @dataclass
         class FakeConfig:
             github_repo: str = "test/repo"
@@ -353,11 +342,6 @@ class TestAgentsAPI:
 
     async def test_run_command_notice_is_on_the_cards_success_line(self, client: AsyncClient) -> None:
         """A start that ran SOVA's current recipe over a stale copy says so on the card (#1516)."""
-        from unittest.mock import AsyncMock, patch
-
-        from sova.dashboard.services import action_registry
-        from sova.runs import lifecycle as agent_lifecycle
-
         action_registry.reset_actions()
         notice = "Ran SOVA's current /integrate-pr; this project's copy is older."
         started = {"status": "started", "run_id": 1, "pid": 123, "notice": notice}
@@ -385,8 +369,6 @@ class TestAgentsAPI:
         unknown value is both a prompt-injection and a path-traversal vector.
         start_command() validates both, so the route answers from its refusal.
         """
-        from sova.dashboard.services import action_registry
-
         action_registry.reset_actions()
         resp = await client.post("/api/agents/command", json=body)
 
@@ -414,8 +396,6 @@ class TestDetectVariantCommandRoles:
         ],
     )
     def test_detect_variant_is_command(self, kwargs: dict[str, object]) -> None:
-        from sova.dashboard.services.work_service import _detect_variant
-
         assert _detect_variant(None, **kwargs) == "command"
 
     @pytest.mark.parametrize(
@@ -426,8 +406,6 @@ class TestDetectVariantCommandRoles:
         ],
     )
     def test_detect_variant_from_steps_is_command(self, role: str) -> None:
-        from sova.dashboard.services.work_service import _detect_variant_from_steps
-
         assert _detect_variant_from_steps([], None, role=role) == "command"
 
 
@@ -451,11 +429,6 @@ class TestPlannerCreateIssues:
         must not forward the GitHub-style 'area: x' / 'priority: y' strings
         the client used to build itself. The priority goes to Jira's native field instead.
         """
-        from unittest.mock import AsyncMock, patch
-
-        from sova.adapters.base import Task, TaskState
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig()
         cfg.task_source.type = "jira"
 
@@ -495,9 +468,6 @@ class TestPlannerTaskLabels:
     """
 
     def test_github_component_and_priority(self) -> None:
-        from sova.dashboard.routers.agents import PlannedTaskRequest
-        from sova.dashboard.services.planner_issue_service import planner_task_labels
-
         task = PlannedTaskRequest(title="t", component="dashboard", priority="high")
         assert planner_task_labels(task, is_github=True) == ["area: dashboard", "priority: high"]
 
@@ -511,9 +481,6 @@ class TestPlannerTaskLabels:
         ],
     )
     def test_github_unknown_value_dropped(self, component: str, priority: str, expected: list[str]) -> None:
-        from sova.dashboard.routers.agents import PlannedTaskRequest
-        from sova.dashboard.services.planner_issue_service import planner_task_labels
-
         task = PlannedTaskRequest(title="t", component=component, priority=priority)
         assert planner_task_labels(task, is_github=True) == expected
 
@@ -522,7 +489,4 @@ class TestPlannerTaskLabels:
         [("High ", "high"), ("undefined", "undefined"), ("", "undefined"), (" ", "undefined"), ("urgent", "undefined")],
     )
     def test_priority_for_jiras_native_field(self, priority: str, expected: str) -> None:
-        from sova.dashboard.routers.agents import PlannedTaskRequest
-        from sova.dashboard.services.planner_issue_service import planner_task_priority
-
         assert planner_task_priority(PlannedTaskRequest(title="t", priority=priority)) == expected

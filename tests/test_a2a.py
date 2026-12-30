@@ -7,8 +7,15 @@ from decimal import Decimal
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from fastapi import FastAPI
+from fastapi.routing import APIRoute
 from httpx import ASGITransport, AsyncClient
 
+from sova.a2a.task_mapping import _SOVA_TO_A2A, a2a_to_sova_status, sova_status_to_a2a, task_run_to_a2a_task
+from sova.config.models import A2AConfig
+from sova.core.state import TaskStatus
+from sova.dashboard.app import create_app
+from sova.dashboard.routers import a2a as a2a_router
 from sova.db.models import TaskRun
 from sova.db.session import get_session
 from sova.runs import mcp_token
@@ -48,15 +55,11 @@ def disabled_project_dir(tmp_path):
 
 @pytest.fixture
 def app(project_dir):
-    from sova.dashboard.app import create_app
-
     return create_app(project_dir=project_dir)
 
 
 @pytest.fixture
 def disabled_app(disabled_project_dir):
-    from sova.dashboard.app import create_app
-
     return create_app(project_dir=disabled_project_dir)
 
 
@@ -72,15 +75,9 @@ def disabled_app(disabled_project_dir):
 
 class TestTaskMapping:
     def test_every_task_status_has_an_a2a_state(self):
-        from sova.a2a.task_mapping import _SOVA_TO_A2A
-        from sova.core.state import TaskStatus
-
         assert set(_SOVA_TO_A2A) == set(TaskStatus)
 
     def test_a2a_to_sova_mapping(self):
-        from sova.a2a.task_mapping import a2a_to_sova_status
-        from sova.core.state import TaskStatus
-
         assert a2a_to_sova_status("submitted") == TaskStatus.PENDING
         assert a2a_to_sova_status("working") == TaskStatus.IN_PROGRESS
         assert a2a_to_sova_status("completed") == TaskStatus.DONE
@@ -88,19 +85,13 @@ class TestTaskMapping:
         assert a2a_to_sova_status("canceled") == TaskStatus.REJECTED
 
     def test_a2a_to_sova_unknown_state(self):
-        from sova.a2a.task_mapping import a2a_to_sova_status
-
         with pytest.raises(ValueError, match="Unknown A2A"):
             a2a_to_sova_status("nonsense")
 
     def test_sova_status_to_a2a_stopped_string(self):
-        from sova.a2a.task_mapping import sova_status_to_a2a
-
         assert sova_status_to_a2a("stopped") == "canceled"
 
     def test_task_run_to_a2a_task_with_handoff(self):
-        from sova.a2a.task_mapping import task_run_to_a2a_task
-
         run = TaskRun(
             id=2,
             issue_number="99",
@@ -246,8 +237,6 @@ class TestA2AMultiProject:
     @pytest.mark.asyncio
     async def test_well_known_returns_card_without_project_context(self):
         """In multi-project mode with no project context, returns a generic card."""
-        from sova.dashboard.app import create_app
-
         app = create_app(multi_project=True)
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             resp = await client.get("/.well-known/agent.json")
@@ -264,8 +253,6 @@ class TestA2AMultiProject:
 
 class TestA2AConfig:
     def test_default_disabled(self):
-        from sova.config.models import A2AConfig
-
         cfg = A2AConfig()
         assert cfg.enabled is False
         assert cfg.endpoint_base == ""
@@ -277,10 +264,6 @@ class TestA2AReadGuard:
     SECRET = "k" * 40
 
     def _app(self):
-        from fastapi import FastAPI
-
-        from sova.dashboard.routers import a2a as a2a_router
-
         app = FastAPI()
         # A signed non-loopback bind: a read then needs the signed cookie.
         app.state.csrf_signing_secret = self.SECRET
@@ -300,10 +283,6 @@ class TestA2AReadSerialization:
 
     @pytest.mark.parametrize("path", ["/a2a/tasks", "/a2a/tasks/{task_id}", "/a2a/{role}/agent.json"])
     def test_a_read_route_has_no_inferred_response_model(self, path: str) -> None:
-        from fastapi.routing import APIRoute
-
-        from sova.dashboard.routers import a2a as a2a_router
-
         [route] = [r for r in a2a_router.router.routes if isinstance(r, APIRoute) and r.path == path]
         # A model inferred from ``-> dict[str, Any]`` would send a Decimal as a JSON string.
         assert route.response_model is None

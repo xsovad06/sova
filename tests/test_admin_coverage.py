@@ -9,13 +9,16 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import typer
+from rich.console import Console
+from typer.testing import CliRunner
 
+from sova.cli.app import app
 from sova.cli.commands.admin import (
     _cleanup,
     _costs,
     _status,
 )
-from sova.git.worktree import GCEntry
+from sova.git.worktree import GCEntry, GCResult
 
 
 def _worktree_entries(count: int) -> list[GCEntry]:
@@ -129,8 +132,6 @@ class TestCleanupCommand:
     """
 
     async def test_cleanup_no_stale(self, tmp_path: Path) -> None:
-        from sova.git.worktree import GCResult
-
         gc = GCResult()
         with (
             patch("sova.git.worktree.cleanup_by_issue_state", new_callable=AsyncMock, return_value=gc) as mock_gc,
@@ -142,8 +143,6 @@ class TestCleanupCommand:
 
     async def test_cleanup_removes_worktrees_without_all(self, tmp_path: Path) -> None:
         """Worktree removal is not gated on --all; only branch deletion is."""
-        from sova.git.worktree import GCResult
-
         gc = GCResult(removed_worktrees=_worktree_entries(2))
         with (
             patch("sova.git.worktree.cleanup_by_issue_state", new_callable=AsyncMock, return_value=gc) as mock_gc,
@@ -155,8 +154,6 @@ class TestCleanupCommand:
             assert "Removed 2 worktree(s)" in output
 
     async def test_cleanup_with_clean_logs(self, tmp_path: Path) -> None:
-        from sova.git.worktree import GCResult
-
         gc = GCResult()
         with (
             patch("sova.git.worktree.cleanup_by_issue_state", new_callable=AsyncMock, return_value=gc),
@@ -172,8 +169,6 @@ class TestCleanupCommand:
 
 class TestCleanupRunAll:
     async def test_run_all_with_stashes(self, tmp_path: Path) -> None:
-        from sova.git.worktree import GCResult
-
         gc = GCResult(stashes_found=["stash@{0}: On main: WIP", "stash@{1}: On feat: save"])
         with (
             patch("sova.cli.commands.admin.console") as mock_console,
@@ -184,8 +179,6 @@ class TestCleanupRunAll:
             assert "2 stash(es)" in output
 
     async def test_run_all_with_errors(self, tmp_path: Path) -> None:
-        from sova.git.worktree import GCResult
-
         gc = GCResult(errors=["Failed to delete branch feat/issue-42: locked"])
         with (
             patch("sova.cli.commands.admin.console") as mock_console,
@@ -197,8 +190,6 @@ class TestCleanupRunAll:
             assert "Failed to delete branch" in output
 
     async def test_named_entries_and_skips_are_listed(self, tmp_path: Path) -> None:
-        from sova.git.worktree import GCResult
-
         gc = GCResult(
             removed_worktrees=[GCEntry(path="/wt/42", branch="feat/issue-42", reason="issue #42 is closed")],
             removed_branches=[GCEntry(path="", branch="feat/issue-42", reason="issue #42 is closed")],
@@ -217,10 +208,6 @@ class TestCleanupRunAll:
 
     async def test_paths_and_branches_print_as_literal_text(self, tmp_path: Path) -> None:
         """A path holding Rich markup such as [/red] must not be parsed (it would raise after the removal)."""
-        from rich.console import Console
-
-        from sova.git.worktree import GCResult
-
         gc = GCResult(
             removed_worktrees=[GCEntry(path="/wt/[/red]", branch="feat/[b]", reason="issue #42 is closed")],
             skipped=[GCEntry(path="/wt/[/x]", branch="", reason="it has uncommitted changes")],
@@ -240,11 +227,6 @@ class TestCleanupRunAll:
 
 class TestCleanupCLIWiring:
     def test_all_flag_wires_to_cleanup_by_issue_state(self, tmp_path: Path) -> None:
-        from typer.testing import CliRunner
-
-        from sova.cli.app import app
-        from sova.git.worktree import GCResult
-
         runner = CliRunner()
         gc = GCResult(removed_worktrees=_worktree_entries(1), removed_branches=_branch_entries(2))
         with (

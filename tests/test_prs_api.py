@@ -7,8 +7,11 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
+
+from sova.runs.context import _resolve_issue_from_pr
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``). A test here that leaves a
@@ -95,10 +98,6 @@ class TestResolveIssueFromPr:
     @pytest.mark.asyncio
     async def test_skips_pr_ref_returns_second_valid_issue(self, tmp_path, monkeypatch) -> None:
         """When the first reference is a PR, evaluate subsequent matches and return the first valid issue."""
-        from unittest.mock import AsyncMock
-
-        from sova.runs.context import _resolve_issue_from_pr
-
         mock_result = AsyncMock()
         mock_result.return_value.success = True
         mock_result.return_value.stdout = json.dumps({"body": "Closes #339 and Fixes #42"})
@@ -113,10 +112,6 @@ class TestResolveIssueFromPr:
     async def test_falls_back_to_title_when_body_and_branch_name_no_issue(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from unittest.mock import AsyncMock
-
-        from sova.runs.context import _resolve_issue_from_pr
-
         mock_result = AsyncMock()
         mock_result.return_value.success = True
         mock_result.return_value.stdout = json.dumps(
@@ -132,10 +127,6 @@ class TestResolveIssueFromPr:
     async def test_returns_empty_on_malformed_payload(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stdout: str
     ) -> None:
-        from unittest.mock import AsyncMock
-
-        from sova.runs.context import _resolve_issue_from_pr
-
         mock_result = AsyncMock()
         mock_result.return_value.success = True
         mock_result.return_value.stdout = stdout

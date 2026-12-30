@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from structlog.testing import capture_logs
 
 from sova.core.state import PhaseStatus
+from sova.dashboard.app import create_app
 from sova.db.models import TaskRun
 from sova.db.session import get_session
 from sova.runs import issue_lifecycle
@@ -703,8 +704,6 @@ class TestLinkTaskRun:
 
 @pytest.fixture
 def app(tmp_path):
-    from sova.dashboard.app import create_app
-
     return create_app(project_dir=tmp_path)
 
 

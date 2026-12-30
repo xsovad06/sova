@@ -19,9 +19,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+import sova.llm as llm_pkg
 from sova.config.models import AgentConfig, LLMConfig, ProjectConfig, RolesConfig
 from sova.llm import client
 from sova.llm.backends import Backend, tier_candidates_for
+from sova.llm.models import BatchRequest as _BR
 from sova.llm.models import resolve_model_alias
 
 _ALIASES = {"smart": "ollama/llama3.1:70b"}
@@ -157,8 +159,6 @@ class TestAliasedBatch:
     """``invoke_batch`` is the fourth entry point and must alias like the other three."""
 
     async def _run(self, cfg, requests):
-        from sova.llm.models import BatchRequest as _BR
-
         provider = MagicMock()
         provider.invoke_batch = AsyncMock(return_value=[])
         with (
@@ -198,7 +198,5 @@ class TestAliasedBatch:
 class TestModelAliasesConfig:
     def test_exported_from_the_package(self) -> None:
         """select_model sits alongside its sibling resolvers in the public surface."""
-        import sova.llm as llm_pkg
-
         assert llm_pkg.select_model is client.select_model
         assert "select_model" in llm_pkg.__all__

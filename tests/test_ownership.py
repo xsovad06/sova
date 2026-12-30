@@ -6,22 +6,37 @@ patches the one it needs back to an answer of its own.
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import inspect
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from structlog.testing import capture_logs
 
+from sova.adapters.base import Task, TaskState
+from sova.commands import get_canonical_dir
 from sova.config.models import ProjectConfig, SupervisorConfig
-from sova.core.ownership import Ownership, check_ownership
-from sova.ipc.handoff import DashboardHandoff
-from sova.runs.context import CommandPrompt
-from sova.runs.validation import GH_LOGIN_MISMATCH, OWNED_BY_OTHER, check_write_ownership
+from sova.core.ownership import OPERATOR_START_ENV, Ownership, assignees_are_logins, check_ownership
+from sova.dashboard.services.work_board_service import _item_entry
+from sova.dashboard.services.work_item_service import _build_pr_item, _build_task_item
+from sova.db.models import TaskRun
+from sova.db.session import get_session
+from sova.git.pr import PRInfo
+from sova.ipc.handoff import DashboardHandoff, HandoffAction, write_handoff_file
+from sova.runs import handoff as agent_handoff
+from sova.runs import handoff_store
+from sova.runs import lifecycle as agent_lifecycle
+from sova.runs.context import COMMAND_ARG_KEYS, CommandPrompt, command_args_error
+from sova.runs.lifecycle import _command_spawn_env, _operator_env
+from sova.runs.validation import GH_LOGIN_MISMATCH, OWNED_BY_OTHER, WriteOwnership, check_write_ownership
 from sova.supervisor.gates.ownership import check_ownership_gate
+from sova.utils import gh
+from sova.utils.diagnostics import _check_gh_login
 from sova.utils.gh import get_acting_gh_login as _real_get_acting_gh_login  # before conftest stubs it
 from sova.utils.shell import ShellResult
-from sova.work.state import PRFacts, WorkItemState, resolve_next_action
+from sova.work.state import PRFacts, WorkItemState, WorkStage, resolve_next_action
 
 _AUTHOR = "sova.core.ownership.get_pr_author"
 _CONFIG = "sova.runs.validation.load_config"
@@ -76,8 +91,6 @@ class TestJiraOwnership:
 
     @pytest.mark.parametrize("author", ["", "alice"])
     async def test_gate_allows_an_assigned_jira_issue_like_the_dashboard(self, author: str, tmp_path: Path) -> None:
-        from sova.core.ownership import assignees_are_logins
-
         cfg = self._jira_config()
         compare = assignees_are_logins(cfg.task_source.type)
         assert compare is False
@@ -124,8 +137,6 @@ class TestGhLoginMismatch:
     async def test_acting_login_is_unknown_when_gh_cannot_answer(
         self, result: ShellResult | Exception, expected: str | None
     ) -> None:
-        from sova.utils import gh
-
         gh._gh_login_cache.clear()
         run = AsyncMock(side_effect=result) if isinstance(result, Exception) else AsyncMock(return_value=result)
         with patch.object(gh, "resolve_gh_env", AsyncMock(return_value=None)), patch.object(gh, "run", run):
@@ -133,8 +144,6 @@ class TestGhLoginMismatch:
         gh._gh_login_cache.clear()
 
     async def test_doctor_reports_the_mismatch(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        from sova.utils.diagnostics import _check_gh_login
-
         monkeypatch.setenv("SOVA_GITHUB_USER", "alice")
         with patch("sova.utils.gh.get_acting_gh_login", AsyncMock(return_value="carol")):
             [row] = await _check_gh_login(tmp_path)
@@ -162,8 +171,6 @@ class TestStartPathsRefuse:
 
     @pytest.mark.usefixtures("launch_github_credentials")
     async def test_start_agent_refuses_another_logins_pr_before_any_run(self, tmp_path: Path) -> None:
-        from sova.runs import lifecycle as agent_lifecycle
-
         create_run = AsyncMock()
         with (
             patch.object(agent_lifecycle, "get_project_agents", return_value=_pool(tmp_path)),
@@ -178,8 +185,6 @@ class TestStartPathsRefuse:
         create_run.assert_not_awaited()
 
     async def test_start_command_refuses_another_logins_pr_before_any_run(self, tmp_path: Path) -> None:
-        from sova.runs import lifecycle as agent_lifecycle
-
         create_run = AsyncMock()
         with (
             patch.object(agent_lifecycle, "get_project_agents", return_value=_pool(tmp_path)),
@@ -224,10 +229,6 @@ class TestAPersonsStartGoesAhead:
 
     async def test_the_start_functions_fail_closed_unless_told_a_person_asked(self) -> None:
         """A caller that does not choose is automatic, so a new automatic path cannot write to another login's PR."""
-        import inspect
-
-        from sova.runs import lifecycle as agent_lifecycle
-
         for start in (agent_lifecycle.start_agent, agent_lifecycle.start_command):
             parameter = inspect.signature(start).parameters["autonomous"]
             assert parameter.default is True
@@ -235,8 +236,6 @@ class TestAPersonsStartGoesAhead:
 
     def test_every_caller_says_whether_a_person_asked(self) -> None:
         """Each start in ``sova/`` passes ``autonomous`` explicitly, and only a person's paths pass False."""
-        import ast
-
         root = Path(__file__).resolve().parents[1]
         flags: dict[str, set[object]] = {}
         dynamic: list[str] = []
@@ -290,9 +289,6 @@ class TestAPersonsStartGoesAhead:
     ) -> None:
         """A server started with the variable set must not hand it to a run nobody confirmed, whether the
         environment is an explicit one or the inherited one (``None``)."""
-        from sova.core.ownership import OPERATOR_START_ENV
-        from sova.runs.lifecycle import _command_spawn_env, _operator_env
-
         monkeypatch.setenv(OPERATOR_START_ENV, "1")
         for env in ({"PATH": "/bin", OPERATOR_START_ENV: "1"}, None):
             child = _command_spawn_env("address-pr", env, autonomous=autonomous)
@@ -308,9 +304,6 @@ class TestAPersonsStartGoesAhead:
     ) -> None:
         """Through start_command() itself, with ``respect_ownership`` off (the gate names no owner). The prompt
         never carries it: the command reads PR text, which could imitate a prompt token."""
-        from sova.core.ownership import OPERATOR_START_ENV
-        from sova.runs import lifecycle as agent_lifecycle
-        from sova.runs.validation import WriteOwnership
 
         class _Spawned(Exception):
             pass
@@ -380,14 +373,10 @@ class TestAPersonsStartGoesAhead:
     )
     def test_a_caller_cannot_send_the_operator_argument(self, args: dict) -> None:
         """No key but issue and pr, and no value that can carry ``=`` or a space, so no form of the token gets in."""
-        from sova.runs.context import COMMAND_ARG_KEYS, command_args_error
-
         assert "operator" not in COMMAND_ARG_KEYS
         assert command_args_error(args)
 
     async def test_an_automatic_start_with_the_operator_token_never_reaches_an_agent(self, tmp_path: Path) -> None:
-        from sova.runs import lifecycle as agent_lifecycle
-
         create_run = AsyncMock()
         with (
             patch.object(agent_lifecycle, "get_project_agents", return_value=_pool(tmp_path)),
@@ -398,8 +387,6 @@ class TestAPersonsStartGoesAhead:
         create_run.assert_not_awaited()
 
     def test_the_address_pr_command_goes_ahead_for_an_operator(self) -> None:
-        from sova.commands import get_canonical_dir
-
         text = (get_canonical_dir() / "address-pr.md").read_text(encoding="utf-8")
         step = text.split("**Identity check**", 1)[1].split("**State check**", 1)[0]
         assert "continue as `<LOGIN>`" in step
@@ -412,11 +399,6 @@ class TestAPersonsStartGoesAhead:
 
 @pytest.mark.usefixtures("reset_db_rows")
 async def test_auto_handoff_records_the_ownership_refusal_on_the_finished_run(tmp_path: Path) -> None:
-    from sova.db.models import TaskRun
-    from sova.db.session import get_session
-    from sova.ipc.handoff import HandoffAction, write_handoff_file
-    from sova.runs import handoff as agent_handoff
-
     async with await get_session() as session:
         async with session.begin():
             run = TaskRun(issue_number="7", role="developer", status="done", pr_number=12)
@@ -487,8 +469,6 @@ class TestResolverOwnership:
         """#1322: a person's dashboard start keeps Address PR on a Dependabot PR (the command's bot exception
         lets it through), while the supervisor, which resolves with github_user, still parks it: a bot is
         another login, so no automatic run pushes to a dependency bot's branch."""
-        from sova.dashboard.services.work_item_service import _build_pr_item
-
         pr = {"number": 881, "state": "OPEN", "mergeable": "MERGEABLE", "ci_status": "failed"}
         item = _build_pr_item({**pr, "author": author, "author_is_bot": True}, None, None, "", github_user="alice")
         assert item["state"] == WorkItemState.PR_CI_FAILED.value
@@ -500,10 +480,6 @@ class TestResolverOwnership:
         assert supervisor.action_id is None
 
     def test_board_entry_of_another_logins_issue_keeps_its_start(self) -> None:
-        from sova.dashboard.services.work_board_service import _item_entry
-        from sova.dashboard.services.work_item_service import _build_task_item
-        from sova.work.state import WorkStage
-
         task = {"issue": "7", "state": "researched", "assignees": ["bob"], "title": "t"}
         item = _build_task_item(task, None, None, None, github_user="alice")
         entry = _item_entry(item, WorkStage.NEXT)
@@ -516,8 +492,6 @@ class TestReviewFollowUps:
     """Paths the first round of tests left out: timeouts, adapter lookups, routed roles and real follow-up starts."""
 
     async def test_slow_author_lookup_times_out_open_and_logs(self, tmp_path: Path) -> None:
-        import asyncio
-
         async def _slow(*_args: object, **_kwargs: object) -> str:
             await asyncio.sleep(5)
             return "bob"
@@ -538,10 +512,6 @@ class TestReviewFollowUps:
     @pytest.mark.usefixtures("launch_github_credentials")
     async def test_roleless_start_routed_to_the_reviewer_checks_the_pr_author(self, tmp_path: Path) -> None:
         """An unassigned in-review issue still has a PR: dispatch() sends it to the reviewer, so its author decides."""
-        from sova.adapters.base import Task, TaskState
-        from sova.git.pr import PRInfo
-        from sova.runs import lifecycle as agent_lifecycle
-
         launch_task = Task(id="7", title="t", state=TaskState.IN_REVIEW, assignees=[])
         create_run = AsyncMock()
         with (
@@ -564,8 +534,6 @@ class TestReviewFollowUps:
         assert [entry["pr"] for entry in refused] == [12], "the log names the PR the check found, not the caller's None"
 
     async def test_handoff_execute_reports_an_ownership_refusal_as_a_conflict(self) -> None:
-        from sova.runs import handoff_store
-
         refusal = {"error": "PR #12 is owned by bob (not alice)", "code": OWNED_BY_OTHER, "owner": "bob"}
         outcome = handoff_store._failure_outcome(refusal)
         assert outcome.outcome is handoff_store.ActionOutcome.REFUSED
@@ -585,8 +553,6 @@ class TestReviewFollowUps:
 
 class TestActingLoginReadFailures:
     async def test_credential_store_failure_fails_open_and_logs(self) -> None:
-        from sova.utils import gh
-
         gh._gh_login_cache.clear()
         with (
             patch.object(gh, "resolve_gh_env", AsyncMock(side_effect=RuntimeError("keychain locked"))),
@@ -600,8 +566,6 @@ class TestActingLoginReadFailures:
     @pytest.mark.parametrize(("login", "reads"), [("carol", 2), ("Alice", 1)])
     async def test_only_a_matching_login_is_cached(self, login: str, reads: int) -> None:
         """A mismatch is re-read, so `gh auth switch` takes effect on the very next start."""
-        from sova.utils import gh
-
         gh._gh_login_cache.clear()
         run = AsyncMock(return_value=ShellResult(returncode=0, stdout=f"{login}\n", stderr=""))
         with patch.object(gh, "resolve_gh_env", AsyncMock(return_value=None)), patch.object(gh, "run", run):

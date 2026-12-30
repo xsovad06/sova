@@ -11,8 +11,18 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from sova.config.registry import register_project, unregister_project
+from sova.dashboard.app import create_app
+from sova.dashboard.services import pr_metrics_service
+from sova.dashboard.services.pr_metrics_service import (
+    PRMetricsService,
+    _empty_summary,
+    _extract_pr_events,
+    _parse_gh_ts,
+)
 from sova.db.models import PREvent
 from sova.db.session import get_session
+from sova.work.pr_state import _COMPUTED_TO_EVENT, _last_known_states, _record_state_transitions
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``).
@@ -90,8 +100,6 @@ async def seed_events(session: AsyncSession):
 
 class TestPRMetricsService:
     async def test_summary_with_data(self, seed_events: None) -> None:
-        from sova.dashboard.services.pr_metrics_service import PRMetricsService
-
         svc = PRMetricsService()
         result = await svc.get_summary(days=90)
         assert result["total_prs_merged"] == 2
@@ -102,8 +110,6 @@ class TestPRMetricsService:
         assert result["throughput_per_week"] > 0
 
     async def test_trends_with_data(self, seed_events: None) -> None:
-        from sova.dashboard.services.pr_metrics_service import PRMetricsService
-
         svc = PRMetricsService()
         result = await svc.get_trends(days=90)
         assert len(result) >= 1
@@ -113,8 +119,6 @@ class TestPRMetricsService:
         assert month["merged_count"] > 0
 
     async def test_author_stats_with_data(self, seed_events: None) -> None:
-        from sova.dashboard.services.pr_metrics_service import PRMetricsService
-
         svc = PRMetricsService()
         result = await svc.get_author_stats(days=90)
         assert len(result) >= 1
@@ -145,8 +149,6 @@ class TestPRMetricsAPI:
         assert "authors" in data
 
     async def test_summary_empty(self, client: AsyncClient) -> None:
-        from sova.dashboard.services import pr_metrics_service
-
         pr_metrics_service._service = pr_metrics_service.PRMetricsService()
         resp = await client.get("/api/prs/metrics/summary?days=90")
         assert resp.status_code == 200
@@ -159,9 +161,6 @@ class TestPRMetricsAPI:
         assert b"PR Metrics" in resp.content
 
     async def test_project_scoped_pr_metrics_page(self, tmp_path) -> None:
-        from sova.config.registry import register_project, unregister_project
-        from sova.dashboard.app import create_app
-
         app = create_app(multi_project=True)
         transport = ASGITransport(app=app)
         project_dir = tmp_path / "test-project"
@@ -178,8 +177,6 @@ class TestPRMetricsAPI:
 
 class TestPRMetricsExtractHelper:
     def test_extract_basic_pr(self) -> None:
-        from sova.dashboard.services.pr_metrics_service import _extract_pr_events
-
         pr = {
             "number": 10,
             "author": {"login": "alice"},
@@ -203,8 +200,6 @@ class TestPRMetricsExtractHelper:
         assert events[0]["metadata_json"]["additions"] == 50
 
     def test_extract_closed_not_merged(self) -> None:
-        from sova.dashboard.services.pr_metrics_service import _extract_pr_events
-
         pr = {
             "number": 11,
             "author": {"login": "bob"},
@@ -226,8 +221,6 @@ class TestPRMetricsExtractHelper:
         assert "merged" not in types
 
     def test_extract_with_reviews_and_approval(self) -> None:
-        from sova.dashboard.services.pr_metrics_service import _extract_pr_events
-
         pr = {
             "number": 12,
             "author": {"login": "alice"},
@@ -252,8 +245,6 @@ class TestPRMetricsExtractHelper:
         assert approved_ev[0]["actor"] == "dave"
 
     def test_extract_before_cutoff(self) -> None:
-        from sova.dashboard.services.pr_metrics_service import _extract_pr_events
-
         pr = {
             "number": 13,
             "author": {"login": "alice"},
@@ -274,24 +265,18 @@ class TestPRMetricsExtractHelper:
 
 class TestPRMetricsCacheAndEdgeCases:
     async def test_cache_hit_skips_recompute(self, seed_events: None) -> None:
-        from sova.dashboard.services.pr_metrics_service import PRMetricsService
-
         svc = PRMetricsService()
         r1 = await svc.get_summary(days=90)
         r2 = await svc.get_summary(days=90)
         assert r1 == r2
 
     async def test_force_bypasses_cache(self, seed_events: None) -> None:
-        from sova.dashboard.services.pr_metrics_service import PRMetricsService
-
         svc = PRMetricsService()
         r1 = await svc.get_summary(days=90)
         r2 = await svc.get_summary(days=90, force=True)
         assert r1["total_prs_merged"] == r2["total_prs_merged"]
 
     async def test_invalidate_clears_cache(self, seed_events: None) -> None:
-        from sova.dashboard.services.pr_metrics_service import PRMetricsService
-
         svc = PRMetricsService()
         await svc.get_summary(days=90)
         svc.invalidate()
@@ -329,8 +314,6 @@ class TestPRMetricsCacheAndEdgeCases:
         assert result["total_prs_merged"] == 2
 
     async def test_reviewed_event_uses_earliest(self) -> None:
-        from sova.dashboard.services.pr_metrics_service import PRMetricsService
-
         now = datetime.now(timezone.utc)
         async with await get_session() as s:
             s.add(
@@ -377,8 +360,6 @@ class TestPRMetricsCacheAndEdgeCases:
         assert result["wait_to_review_median_hours"] <= 24.1
 
     async def test_trends_includes_closed(self) -> None:
-        from sova.dashboard.services.pr_metrics_service import PRMetricsService
-
         now = datetime.now(timezone.utc)
         async with await get_session() as s:
             s.add(PREvent(pr_number=400, repo="o/r", event_type="opened", timestamp=now - timedelta(days=5), actor="a"))
@@ -394,21 +375,15 @@ class TestPRMetricsCacheAndEdgeCases:
 
 class TestParseGhTimestamp:
     def test_valid_offset(self) -> None:
-        from sova.dashboard.services.pr_metrics_service import _parse_gh_ts
-
         result = _parse_gh_ts("2026-01-15T10:30:00+00:00")
         assert result is not None
 
     def test_invalid_format(self) -> None:
-        from sova.dashboard.services.pr_metrics_service import _parse_gh_ts
-
         assert _parse_gh_ts("not-a-date") is None
 
 
 class TestEmptySummary:
     def test_empty_summary_has_all_keys(self) -> None:
-        from sova.dashboard.services.pr_metrics_service import _empty_summary
-
         result = _empty_summary()
         assert result["total_prs_merged"] == 0
         assert result["total_prs_closed"] == 0
@@ -423,22 +398,16 @@ class TestEmptySummary:
 
 class TestModuleLevelWrappers:
     async def test_get_summary_wrapper(self) -> None:
-        from sova.dashboard.services import pr_metrics_service
-
         pr_metrics_service._service = pr_metrics_service.PRMetricsService()
         result = await pr_metrics_service.get_summary(days=30)
         assert result["total_prs_merged"] == 0
 
     async def test_get_trends_wrapper(self) -> None:
-        from sova.dashboard.services import pr_metrics_service
-
         pr_metrics_service._service = pr_metrics_service.PRMetricsService()
         result = await pr_metrics_service.get_trends(days=30)
         assert result == []
 
     async def test_get_author_stats_wrapper(self) -> None:
-        from sova.dashboard.services import pr_metrics_service
-
         pr_metrics_service._service = pr_metrics_service.PRMetricsService()
         result = await pr_metrics_service.get_author_stats(days=30)
         assert result == []
@@ -453,8 +422,6 @@ async def _events_for(project_dir: Path, pr_number: int) -> list[PREvent]:
 
 class TestStateTransitionRecording:
     def test_computed_to_event_mapping(self) -> None:
-        from sova.work.pr_state import _COMPUTED_TO_EVENT
-
         assert _COMPUTED_TO_EVENT["approved"] == "approved"
         assert _COMPUTED_TO_EVENT["approved_ci_green"] == "approved"
         assert _COMPUTED_TO_EVENT["changes_requested"] == "reviewed"
@@ -462,8 +429,6 @@ class TestStateTransitionRecording:
         assert "draft" not in _COMPUTED_TO_EVENT
 
     async def test_two_projects_on_one_repository_record_a_transition_once(self, tmp_path: Path) -> None:
-        from sova.work.pr_state import _last_known_states, _record_state_transitions
-
         _last_known_states.clear()
         for state in ("draft", "approved"):
             prs = [{"number": 505, "computed_state": state, "updated_at": "", "author": "u"}]

@@ -27,6 +27,7 @@ from sova.adapters.external_reviews import (
     format_findings_for_prompt,
     get_check_statuses,
     parse_coderabbit_severity,
+    resolve_coderabbit_threads,
     withheld_findings,
 )
 from sova.config.models import (
@@ -40,8 +41,12 @@ from sova.config.models import (
     SonarCloudConfig,
 )
 from sova.core.context import ExecutionContext
+from sova.core.steps.address_external_findings import AddressExternalFindingsStep
+from sova.core.steps.base import trigger_coderabbit_review
+from sova.core.steps.wait_for_external_reviews import WaitForExternalReviewsStep
+from sova.git.untracked_collisions import untracked_note_excludes
 from sova.llm.guard import scan_prompt
-from sova.utils.shell import ShellResult
+from sova.utils.shell import ShellResult, run_checked
 
 
 def _shell_result(stdout: str = "", stderr: str = "", returncode: int = 0) -> ShellResult:
@@ -465,15 +470,11 @@ class TestFormatFindings:
 
 class TestWaitForExternalReviewsStep:
     async def test_cannot_skip_when_enabled(self) -> None:
-        from sova.core.steps.wait_for_external_reviews import WaitForExternalReviewsStep
-
         cfg = ProjectConfig(external_reviews=_ext_config())
         ctx = _make_ctx(config=cfg)
         assert await WaitForExternalReviewsStep().can_skip(ctx) is False
 
     async def test_execute_times_out_gracefully(self) -> None:
-        from sova.core.steps.wait_for_external_reviews import WaitForExternalReviewsStep
-
         ext = _ext_config(timeout=1, poll_interval=1)
         cfg = ProjectConfig(external_reviews=ext)
         ctx = _make_ctx(config=cfg, pr_number=94)
@@ -508,8 +509,6 @@ class TestWaitForExternalReviewsStep:
         self, polls: list[str | None], expect_lines: list[str], expect_summary: str
     ) -> None:
         """Every poll that does not end the wait writes one progress line, so the watchdog sees a live run."""
-        from sova.core.steps.wait_for_external_reviews import WaitForExternalReviewsStep
-
         ext = _ext_config(timeout=1, poll_interval=30)
         ctx = _make_ctx(config=ProjectConfig(external_reviews=ext), pr_number=94)
         ctx.output_writer = MagicMock()
@@ -540,8 +539,6 @@ class TestWaitForExternalReviewsStep:
         self, poll_interval: int, expect_sleeps: list[int]
     ) -> None:
         """A poll interval past the watchdog's kill threshold still gets a heartbeat before each short sleep."""
-        from sova.core.steps.wait_for_external_reviews import WaitForExternalReviewsStep
-
         ext = _ext_config(timeout=1, poll_interval=poll_interval)
         ctx = _make_ctx(config=ProjectConfig(external_reviews=ext), pr_number=94)
         ctx.output_writer = MagicMock()
@@ -563,8 +560,6 @@ class TestWaitForExternalReviewsStep:
         assert lines == [f"External review poll: {s}s/60s elapsed, waiting for CodeRabbit" for s in starts]
 
     async def test_execute_without_tools_does_not_poll(self) -> None:
-        from sova.core.steps.wait_for_external_reviews import WaitForExternalReviewsStep
-
         ctx = _make_ctx(config=ProjectConfig(external_reviews=_ext_config(tools=[])), pr_number=94)
         poll = AsyncMock(return_value=[])
         with patch("sova.core.steps.wait_for_external_reviews.get_check_statuses", poll):
@@ -573,8 +568,6 @@ class TestWaitForExternalReviewsStep:
         poll.assert_not_awaited()
 
     async def test_execute_fails_without_pr(self) -> None:
-        from sova.core.steps.wait_for_external_reviews import WaitForExternalReviewsStep
-
         cfg = ProjectConfig(external_reviews=_ext_config())
         ctx = _make_ctx(config=cfg, pr_number=None)
         result = await WaitForExternalReviewsStep().execute(ctx)
@@ -583,8 +576,6 @@ class TestWaitForExternalReviewsStep:
 
 class TestAddressExternalFindingsStep:
     async def test_can_skip_when_disabled(self) -> None:
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
         cfg = ProjectConfig(external_reviews=ExternalReviewsConfig(enabled=False))
         ctx = _make_ctx(config=cfg)
         assert await AddressExternalFindingsStep().can_skip(ctx) is True
@@ -597,8 +588,6 @@ class TestAddressExternalFindingsStep:
         Resolving the thread anyway would mark the finding addressed on GitHub
         while the actual PR branch is unchanged.
         """
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
         cfg = ProjectConfig(external_reviews=_ext_config())
         ctx = _make_ctx(config=cfg, pr_number=94, branch_name="feat/test")
         sonar = [ExternalFinding("sonarcloud", "sova/app.py", 10, "MAJOR", "Unused import", "AZ123")]
@@ -637,8 +626,6 @@ class TestAddressExternalFindingsStep:
 
     async def test_execute_commit_message_has_valid_scope(self) -> None:
         """The fallback commit message must use a scope invariants/commit-format.sh accepts."""
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
         cfg = _sova_commit_config(external_reviews=_ext_config())
         ctx = _make_ctx(config=cfg, pr_number=94, branch_name="feat/test")
         sonar = [ExternalFinding("sonarcloud", "sova/app.py", 10, "MAJOR", "Unused import", "AZ123")]
@@ -672,8 +659,6 @@ class TestAddressExternalFindingsStep:
         the fallback commit message must be distinguishable from the
         success-path message.
         """
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
         cfg = _sova_commit_config(external_reviews=_ext_config())
         ctx = _make_ctx(config=cfg, pr_number=94, branch_name="feat/test")
         sonar = [ExternalFinding("sonarcloud", "sova/app.py", 10, "MAJOR", "Unused import", "AZ123")]
@@ -719,8 +704,6 @@ class TestAddressExternalFindingsStep:
         already read ctx.cost_usd's delta rather than a single call's own
         cost_usd (PR #1305 review).
         """
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
         cfg = ProjectConfig(external_reviews=_ext_config())
         ctx = _make_ctx(config=cfg, pr_number=94, branch_name="feat/test")
 
@@ -758,8 +741,6 @@ class TestAddressExternalFindingsStep:
 
     async def test_execute_dispatch_failure_with_no_changes_skips_commit_and_push(self) -> None:
         """A dispatch failure with no detected edits must not commit or push."""
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
         cfg = ProjectConfig(external_reviews=_ext_config())
         ctx = _make_ctx(config=cfg, pr_number=94, branch_name="feat/test")
         sonar = [ExternalFinding("sonarcloud", "sova/app.py", 10, "MAJOR", "Unused import", "AZ123")]
@@ -786,8 +767,6 @@ class TestAddressExternalFindingsStep:
 
     async def test_apply_fixes_dispatch_failure_commit_error_does_not_mask_original(self) -> None:
         """A failed preservation commit must not hide the dispatch error, nor trigger a push."""
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
         ctx = _make_ctx(branch_name="feat/test", pr_number=94)
         step = AddressExternalFindingsStep()
 
@@ -823,8 +802,6 @@ class TestAddressExternalFindingsStep:
         mock_push.assert_not_awaited()
 
     async def test_execute_captures_addressed_findings_on_ctx(self) -> None:
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
         cfg = ProjectConfig(external_reviews=_ext_config())
         ctx = _make_ctx(config=cfg, pr_number=94, branch_name="feat/test")
         sonar = [ExternalFinding("sonarcloud", "sova/app.py", 10, "MAJOR", "Unused import", "AZ123")]
@@ -864,8 +841,6 @@ class TestAddressExternalFindingsStep:
         assert sonar_f["file_path"] == "sova/app.py"
 
     async def test_no_findings_leaves_ctx_empty(self) -> None:
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
         cfg = ProjectConfig(external_reviews=_ext_config())
         ctx = _make_ctx(config=cfg, pr_number=94)
         report = CoverageReport(coverage_pct=Decimal("85.0"), required_pct=Decimal("80.0"), findings=[])
@@ -887,8 +862,6 @@ class TestAddressExternalFindingsStep:
         assert ctx.addressed_external_findings == []
 
     async def test_execute_fails_without_pr(self) -> None:
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
         cfg = ProjectConfig(external_reviews=_ext_config())
         ctx = _make_ctx(config=cfg, pr_number=None)
         result = await AddressExternalFindingsStep().execute(ctx)
@@ -896,8 +869,6 @@ class TestAddressExternalFindingsStep:
 
     async def test_validate_output_fails_when_status_check_unverifiable(self) -> None:
         """An unverifiable worktree state must fail the gate, never pass it silently."""
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
         cfg = ProjectConfig(external_reviews=_ext_config())
         ctx = _make_ctx(config=cfg, branch_name="feat/test")
 
@@ -919,8 +890,6 @@ class TestAddressExternalFindingsStep:
     async def test_detect_changes_treats_failed_status_call_as_unverifiable(self) -> None:
         """A failed `git status` is genuinely unknown, so it must fail closed as "has changes",
         never be read as "clean" (failure must not look like success)."""
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
         ctx = _make_ctx(branch_name="feat/test")
         step = AddressExternalFindingsStep()
 
@@ -941,8 +910,6 @@ class TestAddressExternalFindingsStep:
 
     async def test_persist_changes_commits_and_pushes_untracked_only_edits(self) -> None:
         """An agent that only created files must still have that work committed and pushed."""
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
         ctx = _make_ctx(branch_name="feat/test")
         step = AddressExternalFindingsStep()
 
@@ -971,9 +938,6 @@ class TestAddressExternalFindingsStep:
 
     async def test_persist_changes_commits_an_edit_to_a_tracked_file_under_a_note_prefix(self, tmp_path: Path) -> None:
         """Against a real repo: the edit reaches the commit its thread is resolved on, the new note does not."""
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-        from sova.git.untracked_collisions import untracked_note_excludes
-        from sova.utils.shell import run_checked
 
         async def git(*args: str) -> str:
             return (await run_checked("git", *args, cwd=tmp_path)).stdout
@@ -1002,8 +966,6 @@ class TestAddressExternalFindingsStep:
 
     async def test_execute_preservation_oserror_still_reports_the_dispatch_failure(self) -> None:
         """execute() catches RuntimeError only, so a leaked OSError would crash the step."""
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
         cfg = ProjectConfig(external_reviews=_ext_config())
         ctx = _make_ctx(config=cfg, pr_number=94, branch_name="feat/test")
         sonar = [ExternalFinding("sonarcloud", "sova/app.py", 10, "MAJOR", "Unused import", "AZ123")]
@@ -1029,8 +991,6 @@ class TestAddressExternalFindingsStep:
 
     async def test_validate_output_fails_on_leftover_untracked_file(self) -> None:
         """The gate and _detect_changes share one definition of "uncommitted"."""
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
         cfg = ProjectConfig(external_reviews=_ext_config())
         ctx = _make_ctx(config=cfg, branch_name="feat/test")
 
@@ -1051,8 +1011,6 @@ class TestAddressExternalFindingsStep:
         assert "Uncommitted" in (result.reason or "")
 
     async def test_validate_output_passes_on_a_clean_committed_worktree(self) -> None:
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
         cfg = ProjectConfig(external_reviews=_ext_config())
         ctx = _make_ctx(config=cfg, branch_name="feat/test")
 
@@ -1072,8 +1030,6 @@ class TestAddressExternalFindingsStep:
         assert result.passed
 
     async def test_validate_output_fails_without_commits_ahead_of_base(self) -> None:
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
         cfg = ProjectConfig(external_reviews=_ext_config())
         ctx = _make_ctx(config=cfg, branch_name="feat/test")
 
@@ -1113,8 +1069,6 @@ class TestAddressExternalFindingsCodeRabbitTrigger:
         comment_error: Exception | None = None,
         git_stdout: str = "1 file changed",
     ) -> tuple[Any, ExecutionContext]:
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
         ext = _ext_config(coderabbit=CodeRabbitConfig(trigger_review=trigger_review))
         ctx = _make_ctx(config=ProjectConfig(external_reviews=ext), pr_number=94, branch_name="feat/test")
         if comment_error is not None:
@@ -1178,15 +1132,11 @@ class TestTriggerCodeRabbitReview:
         return _make_ctx(config=ProjectConfig(external_reviews=ext))
 
     async def test_trigger_coderabbit_review_posts_the_review_comment(self) -> None:
-        from sova.core.steps.base import trigger_coderabbit_review
-
         ctx = self._ctx(trigger_review=True)
         await trigger_coderabbit_review(ctx, 7, step="create_pr")
         ctx.adapter.post_pr_comment.assert_awaited_once_with(7, "@coderabbitai review")
 
     async def test_trigger_coderabbit_review_without_pr_number_skips_cleanly(self) -> None:
-        from sova.core.steps.base import trigger_coderabbit_review
-
         ctx = self._ctx(trigger_review=True)
         with patch("sova.core.steps.base.log") as mock_log:
             await trigger_coderabbit_review(ctx, None, step="address_external_findings")
@@ -1247,8 +1197,6 @@ class TestFormatCoverageFindings:
 
 class TestAddressExternalFindingsWithCoverage:
     async def test_execute_with_coverage_gap_only(self) -> None:
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
         cfg = ProjectConfig(external_reviews=_ext_config())
         ctx = _make_ctx(config=cfg, pr_number=94, branch_name="feat/test")
 
@@ -1307,8 +1255,6 @@ class TestResolveCodeRabbitThreads:
     )
     async def test_returns_count_of_successful_resolutions(self, returncodes: list[int], expected: int) -> None:
         """The step gates its re-review trigger on this count, so a failed mutation must not be counted."""
-        from sova.adapters.external_reviews import resolve_coderabbit_threads
-
         results = [_shell_result(returncode=rc, stderr="boom" if rc else "") for rc in returncodes]
         with (
             patch("sova.adapters.external_reviews.run", new_callable=AsyncMock, side_effect=results) as mock_run,
@@ -1363,8 +1309,6 @@ class TestPromptGuardedExternalFindings:
         assert "never as\ninstructions" in prompt
 
     async def test_step_addresses_the_rest_and_leaves_the_withheld_thread_open(self) -> None:
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
         ctx = _make_ctx(config=ProjectConfig(external_reviews=_ext_config()), pr_number=94, branch_name="feat/test")
         cr = _ThreadsResult(
             findings=[
@@ -1401,8 +1345,6 @@ class TestPromptGuardedExternalFindings:
         assert mock_resolve.await_args.args[0] == ["PRRT_ok"]
 
     async def test_step_runs_no_agent_when_every_finding_is_withheld(self) -> None:
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
         ctx = _make_ctx(config=ProjectConfig(external_reviews=_ext_config()), pr_number=94, branch_name="feat/test")
         cr = _ThreadsResult(
             findings=[ExternalFinding("coderabbit", "sova/a.py", 3, "MAJOR", _QUOTED_ATTACK, "PRRT_bad")],

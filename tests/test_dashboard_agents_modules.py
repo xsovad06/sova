@@ -14,13 +14,39 @@ import json
 import re
 import shutil
 import subprocess
+import time
 import types
+from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import structlog
+from fastapi import routing
+from fastapi.encoders import jsonable_encoder
+from pydantic import TypeAdapter
 
+import sova.monitoring.system_metrics as system_metrics
 from sova.adapters.base import Task, TaskState
+from sova.config.models import LLMConfig
+from sova.core.state import TASK_RUN_TERMINAL
+from sova.dashboard.app import create_app
+from sova.dashboard.routers import tasks as tasks_router
+from sova.dashboard.routers.dependencies import _enrich_with_state_display
+from sova.dashboard.services import setup_service, work_item_service
+from sova.dashboard.services.resource_service import with_agent_variants
+from sova.dashboard.services.run_service import get_interrupted_runs_and_total
+from sova.dashboard.services.snapshot_service import Snapshot
+from sova.dashboard.services.work_history_service import get_grouped_history
+from sova.dashboard.services.work_service import get_work_history
+from sova.db.models import ResourceSummaryRecord, TaskRun
+from sova.db.session import get_session
+from sova.runs import handoff_store
+from sova.runs.lifecycle import get_unified_agents
+from sova.runs.pool import AgentState, CompletedAgent, get_project_agents
+from sova.settings import model_catalog
+from sova.supervisor.suitability import RankedTask, SuitabilityMode
 from sova.work import pr_state
 from sova.work import state as work_state
 from sova.work.display import COLOR_TOKENS, TASK_ONLY_STATES, WORK_ITEM_STATES
@@ -2569,8 +2595,6 @@ class TestStateDisplayHasOneSource:
         assert state_color("") == "gray"
 
     def test_unregistered_state_is_logged_once(self) -> None:
-        import structlog
-
         work_state._reported_unknown_states.discard("brand_new_state")
         with structlog.testing.capture_logs() as logs:
             for _ in range(3):
@@ -2602,8 +2626,6 @@ class TestStateDisplayHasOneSource:
 class TestStatePayloads:
     def test_triaged_node_is_not_drawn_in_an_awaiting_color(self) -> None:
         """Graph dots come from the work item palette, and the legend no longer hard-codes a second meaning."""
-        from sova.dashboard.routers.dependencies import _enrich_with_state_display
-
         graph = {"nodes": [{"id": 1, "state": "triaged"}, {"id": 2, "state": "researched"}]}
         _enrich_with_state_display(graph)
         triaged, researched = graph["nodes"]
@@ -2611,8 +2633,6 @@ class TestStatePayloads:
         assert (researched["state_label"], researched["state_color"]) == ("Researched", "purple")
 
     async def test_task_issue_list_carries_label_and_color(self) -> None:
-        from sova.dashboard.routers import tasks as tasks_router
-
         adapter = MagicMock()
         adapter.list_tasks = AsyncMock(
             return_value=[
@@ -4179,8 +4199,6 @@ console.log(JSON.stringify({{ fetches, rendered }}));
 
     def test_the_dashboard_terminal_table_matches_the_server_terminal_list(self) -> None:
         """One table decides liveness: a status the server pushes as live must not be terminal in core/status.js."""
-        from sova.core.state import TASK_RUN_TERMINAL
-
         match = re.search(r"^var _STATUS_TERMINAL = \{(.*)\};$", _CORE_JS, re.MULTILINE)
         assert match is not None
         listed = {item.split(":")[0].strip() for item in match.group(1).split(",") if item.strip()}
@@ -4857,12 +4875,6 @@ def _agents_page_api_paths() -> set[str]:
 
 async def _seed_runs() -> None:
     """One interrupted run with a confidence score and a resource summary, and one finished PR run."""
-    from datetime import datetime, timezone
-    from decimal import Decimal
-
-    from sova.db.models import ResourceSummaryRecord, TaskRun
-    from sova.db.session import get_session
-
     now = datetime.now(timezone.utc)
     async with await get_session() as session, session.begin():
         interrupted = TaskRun(
@@ -4898,8 +4910,6 @@ async def _seed_runs() -> None:
 
 
 async def _interrupted_payload(tmp_path: Path) -> dict:
-    from sova.dashboard.services.run_service import get_interrupted_runs_and_total
-
     await _seed_runs()
     runs, total = await get_interrupted_runs_and_total()
     assert {"confidence_score", "peak_cpu_percent"} <= runs[0].keys()  # the optional keys are in the payload
@@ -4907,18 +4917,12 @@ async def _interrupted_payload(tmp_path: Path) -> dict:
 
 
 async def _history_payload(tmp_path: Path) -> dict:
-    from sova.dashboard.services.work_service import get_work_history
-    from sova.db.session import get_session
-
     await _seed_runs()
     async with await get_session() as session, session.begin():
         return dict(await get_work_history(session, status="done"))
 
 
 async def _grouped_history_payload(tmp_path: Path) -> dict:
-    from sova.dashboard.services.work_history_service import get_grouped_history
-    from sova.db.session import get_session
-
     await _seed_runs()
     async with await get_session() as session, session.begin():
         payload = dict(await get_grouped_history(session))
@@ -4934,8 +4938,6 @@ async def _grouped_history_payload(tmp_path: Path) -> dict:
 
 def _pool_agent(run_id: int, issue: str) -> object:
     """An in-memory pool agent with one resource sample, as ``start_agent()`` registers it."""
-    from sova.runs.pool import AgentState
-
     collector = MagicMock(samples=[types.SimpleNamespace(cpu_percent=12.5, memory_rss_bytes=2048)])
     return AgentState(
         run_id=run_id, issue=issue, role="developer", process=MagicMock(pid=4242), resource_collector=collector
@@ -4944,13 +4946,6 @@ def _pool_agent(run_id: int, issue: str) -> object:
 
 async def _active_payload(tmp_path: Path) -> dict:
     """``get_unified_agents()`` with a pool agent, a recently completed one and a just-started CLI run."""
-    from datetime import datetime, timezone
-
-    from sova.db.models import TaskRun
-    from sova.db.session import get_session
-    from sova.runs.lifecycle import get_unified_agents
-    from sova.runs.pool import CompletedAgent, get_project_agents
-
     async with await get_session() as session, session.begin():
         external = TaskRun(
             issue_number=None, role="developer", status="running", pid=4343, started_at=datetime.now(timezone.utc)
@@ -4976,10 +4971,6 @@ async def _active_payload(tmp_path: Path) -> dict:
 
 async def _system_metrics_payload(tmp_path: Path) -> dict:
     """``get_system_metrics()`` plus ``with_agent_variants()``, as the route answers, with one pool agent."""
-    import sova.monitoring.system_metrics as system_metrics
-    from sova.dashboard.services.resource_service import with_agent_variants
-    from sova.runs.pool import get_project_agents
-
     pa = get_project_agents()
     pa.agents[900003] = _pool_agent(900003, "42")
     system_metrics._metrics_cache.clear()
@@ -4996,11 +4987,6 @@ async def _system_metrics_payload(tmp_path: Path) -> dict:
 async def _work_items_payload(tmp_path: Path) -> dict:
     """``get_work_items()`` on its degraded path (no config, tracker and PR listing down, GitHub unreachable), plus the
     snapshot metadata the route adds."""
-    import time
-
-    from sova.dashboard.services import work_item_service
-    from sova.dashboard.services.snapshot_service import Snapshot
-
     svc = "sova.dashboard.services.work_item_service"
     with (
         patch(f"{svc}._load_config_or_none", return_value=None),
@@ -5021,8 +5007,6 @@ async def _work_items_payload(tmp_path: Path) -> dict:
 
 async def _auth_status_payload(tmp_path: Path) -> dict:
     """``get_auth_status()`` for a logged-in provider that reports an account (and a field it must not leak)."""
-    from sova.dashboard.services import setup_service
-
     provider = MagicMock()
     provider.check_available = AsyncMock(return_value=(True, "ok"))
     provider.get_auth_details = AsyncMock(
@@ -5044,8 +5028,6 @@ async def _auth_status_payload(tmp_path: Path) -> dict:
 
 async def _connections_payload(tmp_path: Path) -> dict:
     """``get_connection_catalog()`` with every candidate checked (the claude-code one carries ``routing_backend``)."""
-    from sova.dashboard.services import setup_service
-
     cfg = types.SimpleNamespace(
         llm=types.SimpleNamespace(provider="claude-code", model="", api_base="", api_key=""),
         agent=types.SimpleNamespace(runtime="claude-code"),
@@ -5066,8 +5048,6 @@ async def _connections_payload(tmp_path: Path) -> dict:
 
 async def _handoff_payload(tmp_path: Path) -> dict:
     """``read_handoff()`` over a project with one handoff, one unreadable file and one schema-invalid file."""
-    from sova.runs import handoff_store
-
     handoff = {"issue": "42", "actions": [{"id": "review", "label": "Review"}], "extra": {"a": 1}}
 
     def all_handoffs(*, unreadable_out: list[str], schema_invalid_out: list[str]) -> list[dict]:
@@ -5081,8 +5061,6 @@ async def _handoff_payload(tmp_path: Path) -> dict:
 
 async def _models_payload(tmp_path: Path) -> dict:
     """``get_available_models()`` on the runtime layer, whose payload adds ``honours_model_override``."""
-    from sova.settings import model_catalog
-
     runtime = MagicMock(honours_model_override=True)
     runtime.list_available_models = AsyncMock(return_value=["claude-opus-5"])
     cfg = types.SimpleNamespace(agent=types.SimpleNamespace(runtime="claude-code"), codex=None)
@@ -5102,8 +5080,6 @@ async def _models_payload(tmp_path: Path) -> dict:
 
 async def _auth_logged_out_payload(tmp_path: Path) -> dict:
     """``get_auth_status()`` for a provider that reports no login (no account, a detail saying why)."""
-    from sova.dashboard.services import setup_service
-
     provider = MagicMock()
     provider.check_available = AsyncMock(return_value=(False, "not logged in"))
     provider.get_auth_details = AsyncMock(return_value=None)
@@ -5124,8 +5100,6 @@ async def _auth_logged_out_payload(tmp_path: Path) -> dict:
 
 async def _auth_misconfigured_payload(tmp_path: Path) -> dict:
     """``get_auth_status()`` when the provider cannot be built (an unknown type): reported, never raised."""
-    from sova.dashboard.services import setup_service
-
     cfg = types.SimpleNamespace(llm=types.SimpleNamespace(provider="nope", api_key="k"))
     setup_service._auth_status_cache.clear()
     try:
@@ -5142,8 +5116,6 @@ async def _auth_misconfigured_payload(tmp_path: Path) -> dict:
 
 async def _models_runtime_unavailable_payload(tmp_path: Path) -> dict:
     """``get_available_models()`` on the runtime layer when no runtime can be built (``_runtime_unavailable()``)."""
-    from sova.settings import model_catalog
-
     cfg = types.SimpleNamespace(agent=types.SimpleNamespace(runtime="nope"), codex=None)
     model_catalog._models_cache.clear()
     try:
@@ -5161,9 +5133,6 @@ async def _models_runtime_unavailable_payload(tmp_path: Path) -> dict:
 
 async def _models_llm_payload(tmp_path: Path) -> dict:
     """``get_available_models()`` on the LLM layer when the provider cannot be built: the curated fallback."""
-    from sova.config.models import LLMConfig
-    from sova.settings import model_catalog
-
     cfg = types.SimpleNamespace(llm=LLMConfig())
     model_catalog._models_cache.clear()
     try:
@@ -5182,9 +5151,6 @@ async def _models_llm_payload(tmp_path: Path) -> dict:
 
 async def _next_tasks_payload(tmp_path: Path) -> dict:
     """``get_next_tasks()`` with one ranked issue: the ranker's input sources are faked, its payload is real."""
-    from sova.dashboard.services import work_item_service
-    from sova.supervisor.suitability import RankedTask, SuitabilityMode
-
     task = Task(
         id="42", title="Fix the login", state=TaskState.RESEARCHED, milestone="Phase 1", url="https://t.example/42"
     )
@@ -5204,8 +5170,6 @@ async def _next_tasks_payload(tmp_path: Path) -> dict:
 
 async def _open_prs_payload(tmp_path: Path) -> dict:
     """A PR row as ``_enrich_pr()`` builds it from a ``gh pr list`` entry."""
-    import time
-
     raw = {
         "number": 7,
         "title": "Fix the login",
@@ -5278,8 +5242,6 @@ def typed_routes_app(tmp_path_factory: pytest.TempPathFactory) -> object:
 
     The default project ``create_app()`` sets is undone at once, so no other test resolves this app's project.
     """
-    from sova.dashboard.app import create_app
-
     with restored_default_project():
         app = create_app(project_dir=tmp_path_factory.mktemp("typed-routes"))
     return app
@@ -5294,8 +5256,6 @@ class TestAgentsPageResponseSchemas:
 
     @staticmethod
     def _response_model(app: object, method: str, path: str) -> object:
-        from fastapi import routing
-
         for context in routing.iter_route_contexts(app.routes):  # type: ignore[attr-defined]
             if context.path == path and method in context.methods:
                 return context.route.response_model
@@ -5312,9 +5272,6 @@ class TestAgentsPageResponseSchemas:
     async def test_response_model_keeps_every_key_of_a_populated_payload(
         self, typed_routes_app: object, case: str, tmp_path: Path
     ) -> None:
-        from fastapi.encoders import jsonable_encoder
-        from pydantic import TypeAdapter
-
         method, path, source = _ROUND_TRIP_PAYLOADS[case]
         payload = await source(tmp_path) if callable(source) else source
         adapter = TypeAdapter(self._response_model(typed_routes_app, method, path))

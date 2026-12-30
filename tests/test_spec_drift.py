@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from sqlalchemy.exc import OperationalError
 
 from sova.config.models import ProjectConfig
 from sova.core.context import ExecutionContext
@@ -19,6 +22,10 @@ from sova.core.spec_utils import (
 )
 from sova.core.steps.develop import _read_approved_spec, _spec_drift_caveat
 from sova.core.steps.spec import _stamp_issue_revision
+from sova.dashboard.services.spec_service import spec_drift
+from sova.db.models import TaskRun
+from sova.db.session import get_session
+from sova.runs import lifecycle as agent_lifecycle
 from tests.conftest import page_source
 
 _UNKNOWN_SHA = "a" * 40
@@ -27,10 +34,6 @@ _UNKNOWN_SHA = "a" * 40
 @pytest.fixture(autouse=True)
 def _no_active_agent_on_the_issue():
     """/revise peeks at the process-wide agent registry, which an earlier test's agent can still occupy."""
-    from unittest.mock import AsyncMock, patch
-
-    from sova.runs import lifecycle as agent_lifecycle
-
     with patch.object(agent_lifecycle, "issue_conflict", new=AsyncMock(return_value=None)):
         yield
 
@@ -226,8 +229,6 @@ class TestDevelopDriftCaveat:
 
 class TestSpecDriftService:
     async def test_reports_drift_for_the_project_checkout(self, repo: Path) -> None:
-        from sova.dashboard.services.spec_service import spec_drift
-
         sha = _git(repo, "rev-parse", "HEAD")
         _commit(repo, {"sova/core/a.py": "a2\n"})
         result = await spec_drift(_spec(sha, "`sova/core/a.py`"), project_dir=repo)
@@ -235,13 +236,6 @@ class TestSpecDriftService:
 
     async def test_pr_run_older_than_the_spec_does_not_hide_drift(self, repo: Path) -> None:
         """A PR closed unmerged before a re-research consumed an older spec: the new spec still warns."""
-        import os
-        from datetime import datetime, timedelta, timezone
-
-        from sova.dashboard.services.spec_service import spec_drift
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session
-
         sha = _git(repo, "rev-parse", "HEAD")
         _commit(repo, {"sova/core/a.py": "a2\n"})
         text = _spec(sha, "`sova/core/a.py`").replace("draft", "approved")
@@ -265,10 +259,6 @@ class TestSpecDriftService:
             assert (await spec_drift(text, "approved", repo, "42"))["status"] == "unverifiable"
 
     async def test_spec_with_an_active_developer_run_is_not_checked(self, repo: Path) -> None:
-        from sova.dashboard.services.spec_service import spec_drift
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session
-
         sha = _git(repo, "rev-parse", "HEAD")
         _commit(repo, {"sova/core/a.py": "a2\n"})
         async with await get_session(project_dir=repo) as session:
@@ -281,10 +271,6 @@ class TestSpecDriftService:
         assert (await spec_drift(text, "approved", repo, "43"))["status"] == "drifted"
 
     async def test_run_lookup_failure_is_unverifiable_not_checked(self, repo: Path) -> None:
-        from sqlalchemy.exc import OperationalError
-
-        from sova.dashboard.services.spec_service import spec_drift
-
         sha = _git(repo, "rev-parse", "HEAD")
         _commit(repo, {"sova/core/a.py": "a2\n"})
         with patch(
@@ -294,16 +280,12 @@ class TestSpecDriftService:
         assert result == {"status": "unverifiable", "files": []}
 
     async def test_implemented_spec_is_not_checked(self, repo: Path) -> None:
-        from sova.dashboard.services.spec_service import spec_drift
-
         sha = _git(repo, "rev-parse", "HEAD")
         _commit(repo, {"sova/core/a.py": "a2\n"})
         text = _spec(sha, "`sova/core/a.py`") + "\n## Implementation Notes\nDone.\n"
         assert await spec_drift(text, "approved", repo) == {"status": "unverifiable", "files": []}
 
     async def test_config_failure_is_unverifiable_not_current(self, repo: Path) -> None:
-        from sova.dashboard.services.spec_service import spec_drift
-
         with patch("sova.dashboard.services.spec_service.load_config", side_effect=ValueError("bad config")):
             result = await spec_drift(_spec(_UNKNOWN_SHA, "`a.py`"), project_dir=repo)
         assert result == {"status": "unverifiable", "files": []}

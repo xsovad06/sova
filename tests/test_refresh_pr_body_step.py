@@ -14,7 +14,7 @@ import pytest
 from sova.adapters.base import Task, TaskState
 from sova.config.models import ProjectConfig
 from sova.core.context import ExecutionContext
-from sova.core.steps._pr_body import classify_sections, record_section_hashes
+from sova.core.steps._pr_body import TITLE_MARKER, classify_sections, record_section_hashes
 from sova.core.steps.base import StepResult
 from sova.core.steps.refresh_pr_body import RefreshPrBodyStep
 from sova.llm.models import LLMResult
@@ -67,8 +67,6 @@ class TestRefreshPrBodyStepSuccess:
         """This step only refreshes the body, never the title: the title
         block build_prompt() offers must not even be requested here, rather
         than being requested and then stripped off every response."""
-        from sova.core.steps._pr_body import TITLE_MARKER
-
         mock_run.side_effect = _git_results(
             "abc123 fix: address review\n", " src/app.py | 2 ++\n", "diff --git a/src/app.py\n+change\n"
         )

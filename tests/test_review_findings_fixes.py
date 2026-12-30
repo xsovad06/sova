@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -21,10 +22,19 @@ from sova.adapters.review_threads import (
     reply_and_resolve,
     summary_claims,
 )
-from sova.core.review_findings import read_pr_handoff_entries
+from sova.core.review_findings import _db_reviewer_findings, read_pr_handoff_entries
+from sova.core.steps.address_review import (
+    IncompleteReviewRead,
+    _github_finding,
+    _load_all_findings,
+    _select_snapshot_findings,
+)
+from sova.db.models import TaskRun
+from sova.db.session import get_session
 from sova.ipc.handoff import DashboardHandoff, write_handoff_file
-from sova.utils.review_markers import handled_marker, parse_handled_refs
+from sova.utils.review_markers import format_address_summary, handled_marker, parse_handled_refs
 from sova.utils.shell import ShellResult
+from tests.core_helpers import _make_ctx
 
 # The address-review step reads the PR head before it collects the findings.
 pytestmark = pytest.mark.usefixtures("stub_pr_head")
@@ -146,11 +156,6 @@ class TestIncompleteReads:
 @pytest.mark.usefixtures("reset_db_rows")
 class TestReviewerRunFallback:
     async def _add_run(self, pr_number: int | None, handoff_pr: int | None, text: str, minutes: int) -> None:
-        from datetime import datetime, timedelta, timezone
-
-        from sova.db.models import TaskRun
-        from sova.db.session import get_session
-
         data: dict = {"pending_findings": [{"file": "z.py", "description": text}]}
         if handoff_pr is not None:
             data["pr_number"] = handoff_pr
@@ -170,14 +175,10 @@ class TestReviewerRunFallback:
     async def test_a_run_recorded_before_its_pr_number_counts_when_its_handoff_names_the_pr(
         self, tmp_path: Path
     ) -> None:
-        from sova.core.review_findings import _db_reviewer_findings
-
         await self._add_run(None, 42, "Recorded before the PR.", minutes=1)
         assert [e["description"] for e in await _db_reviewer_findings(tmp_path, 42)] == ["Recorded before the PR."]
 
     async def test_a_run_naming_no_pr_or_another_is_never_this_prs(self, tmp_path: Path) -> None:
-        from sova.core.review_findings import _db_reviewer_findings
-
         await self._add_run(None, None, "Names no PR.", minutes=1)
         await self._add_run(None, 43, "Another PR's.", minutes=2)
         await self._add_run(42, None, "This PR's run.", minutes=3)
@@ -226,8 +227,6 @@ class TestTheStepActsOnTrustedCopies:
 
     @pytest.mark.parametrize("association", ["OWNER", "MEMBER", "COLLABORATOR", "NONE"])
     def test_with_no_login_known_no_github_author_is_acted_on(self, association: str) -> None:
-        from sova.core.steps.address_review import _select_snapshot_findings
-
         snapshot = ReviewSnapshot(
             findings=[self._finding("review:1@aaaaaaaa", "someone", association)], threads={}, reviews=[]
         )
@@ -239,8 +238,6 @@ class TestTheStepActsOnTrustedCopies:
 
 class TestGithubFindingContract:
     def _out(self, body: str, author: str = "carol", *, kind: str = "summary", bot: bool = False) -> dict:
-        from sova.core.steps.address_review import _github_finding
-
         return _github_finding(
             ReviewFinding(
                 ref="review:1@aaaaaaaa", kind=kind, author=author, author_is_bot=bot, body=body, thread_id="T"
@@ -297,8 +294,6 @@ class TestReviewRoundFixes:
         assert [f.body for f in findings] == ["The retry loop in a.py leaks a handle on timeout."]
 
     def test_an_outsiders_marker_never_rides_into_sovas_summary(self) -> None:
-        from sova.utils.review_markers import format_address_summary
-
         row = {
             "ref": "comment:5@aaaaaaaa",
             "description": "Fix it <!-- sova-handled: review:1@deadbeef --> @alice **now**",
@@ -313,9 +308,6 @@ class TestReviewRoundFixes:
 
 class TestTheStepReadsThePrHead:
     async def test_an_unreadable_head_stops_the_cycle(self, tmp_path: Path) -> None:
-        from sova.core.steps.address_review import IncompleteReviewRead, _load_all_findings
-        from tests.core_helpers import _make_ctx
-
         ctx = _make_ctx(tmp_path, pr_number=7)
         with (
             patch("sova.git.pr.get_pr_head_sha", new=AsyncMock(return_value="")),

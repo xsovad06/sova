@@ -9,7 +9,7 @@ from unittest.mock import patch
 import pytest
 
 from sova.config.models import ProjectConfig
-from sova.runs import restart_hold
+from sova.runs import lifecycle, restart_hold
 from sova.utils.version import CodeStaleness
 from tests.conftest import drain_feed_persist
 
@@ -79,8 +79,6 @@ def test_a_project_with_no_channel_leaves_the_notification_to_the_next() -> None
 @pytest.mark.parametrize("autonomous", [True, False], ids=["automatic", "person"])
 async def test_force_does_not_exempt_an_automatic_start(project_agents, fake_runtime, autonomous: bool) -> None:
     """Only a person's start passes the hold: a forced automatic start is held like any other (issue #1675)."""
-    from sova.runs import lifecycle
-
     with (
         patch.object(restart_hold, "get_code_staleness", return_value=STALE),
         patch.object(restart_hold, "notify", return_value=True) as send,
@@ -99,8 +97,6 @@ async def test_force_does_not_exempt_an_automatic_start(project_agents, fake_run
 @pytest.mark.usefixtures("_feed_settled")
 @pytest.mark.parametrize("autonomous", [True, False], ids=["automatic", "person"])
 async def test_start_command_holds_only_an_automatic_start(project_agents, fake_runtime, autonomous: bool) -> None:
-    from sova.runs import lifecycle
-
     with (
         patch.object(restart_hold, "get_code_staleness", return_value=STALE),
         patch.object(restart_hold, "notify", return_value=True) as send,

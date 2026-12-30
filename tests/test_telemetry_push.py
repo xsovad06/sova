@@ -7,12 +7,14 @@ from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from structlog.testing import capture_logs
 
 from sova.config.models import ProjectConfig, TelemetryConfig
 from sova.db.models import StepExecution, TaskRun
 from sova.db.session import get_session
+from sova.runs.telemetry_push import _derive_machine_id, push_telemetry
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``).
@@ -66,8 +68,6 @@ async def _seed_run(
 @pytest.mark.asyncio
 class TestPushTelemetry:
     async def test_push_sends_payload(self) -> None:
-        from sova.runs.telemetry_push import push_telemetry
-
         run_id = await _seed_run(
             steps=[("sync", "done"), ("develop", "done")],
             ended_at=datetime(2026, 7, 26, 10, 14, 7, tzinfo=timezone.utc),
@@ -100,10 +100,6 @@ class TestPushTelemetry:
         assert headers["Authorization"] == "Bearer secret123"
 
     async def test_server_error_swallowed(self) -> None:
-        import httpx
-
-        from sova.runs.telemetry_push import push_telemetry
-
         run_id = await _seed_run()
         cfg = _make_cfg(hub_url="https://hub.example.com")
 
@@ -128,8 +124,6 @@ class TestPushTelemetry:
         assert [e["event"] for e in logs if e["log_level"] == "debug"] == ["push_telemetry.failed"]
 
     async def test_exit_step_from_failed_step(self) -> None:
-        from sova.runs.telemetry_push import push_telemetry
-
         run_id = await _seed_run(
             status="failed",
             error_message="timeout after 120s",
@@ -151,8 +145,6 @@ class TestPushTelemetry:
         assert payload["failure_message"] == "timeout after 120s"
 
     async def test_run_not_found_returns_silently(self) -> None:
-        from sova.runs.telemetry_push import push_telemetry
-
         cfg = _make_cfg(hub_url="https://hub.example.com")
         # Non-existent run_id
         with patch("httpx.AsyncClient") as mock_client_cls, capture_logs() as logs:
@@ -165,13 +157,9 @@ class TestPushTelemetry:
 @pytest.mark.asyncio
 class TestMachineIdDerivation:
     async def test_configured_machine_id_used(self) -> None:
-        from sova.runs.telemetry_push import _derive_machine_id
-
         assert _derive_machine_id("my-machine-01") == "my-machine-01"
 
     async def test_auto_derived_when_empty(self) -> None:
-        from sova.runs.telemetry_push import _derive_machine_id
-
         result = _derive_machine_id("")
         assert len(result) == 16
         assert all(c in "0123456789abcdef" for c in result)
@@ -180,8 +168,6 @@ class TestMachineIdDerivation:
 @pytest.mark.asyncio
 class TestProjectSlugFallback:
     async def test_empty_project_slug_uses_dir_name(self, tmp_path: Path) -> None:
-        from sova.runs.telemetry_push import push_telemetry
-
         run_id = await _seed_run(project_slug="")
         cfg = _make_cfg(hub_url="https://hub.example.com")
 
@@ -199,8 +185,6 @@ class TestProjectSlugFallback:
         assert payload["project_slug"] == "my-cool-project"
 
     async def test_failure_message_truncated(self) -> None:
-        from sova.runs.telemetry_push import push_telemetry
-
         long_msg = "x" * 1000
         run_id = await _seed_run(status="failed", error_message=long_msg)
         cfg = _make_cfg(hub_url="https://hub.example.com")

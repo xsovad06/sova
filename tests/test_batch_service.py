@@ -9,16 +9,23 @@ import pytest
 
 from sova.adapters.base import Task, TaskState
 from sova.config.models import ProjectConfig
+from sova.dashboard.services import batch_service, queue_service
 from sova.dashboard.services.batch_service import (
     DEFAULT_CONCURRENCY,
+    BatchItemResult,
     BatchJob,
     _active_batches,
+    _run_batch_harden,
+    _run_batch_triage,
     cancel_batch,
     get_active_batch,
     get_batch_status,
     start_batch,
     start_batch_run,
 )
+from sova.llm.models import LLMResult
+from sova.roles.base import TaskAssessment
+from sova.roles.triage import TriageRole
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``).
@@ -49,8 +56,6 @@ def _mock_config() -> ProjectConfig:
 
 class TestBatchJobModel:
     def test_completed_count(self) -> None:
-        from sova.dashboard.services.batch_service import BatchItemResult
-
         job = BatchJob(
             batch_id="x",
             action="harden",
@@ -137,8 +142,6 @@ class TestBatchTriage:
     async def test_triage_processes_all_issues(
         self, mock_role_cls, mock_create_adapter, mock_config, mock_init_db, tmp_path: Path
     ) -> None:
-        from sova.dashboard.services.batch_service import BatchItemResult, _run_batch_triage
-
         adapter = _mock_adapter()
         mock_create_adapter.return_value = adapter
         mock_config.return_value = _mock_config()
@@ -177,9 +180,6 @@ class TestBatchTriage:
         """The Work page re-reads GET /queue/untriaged when it sees the batch end: a list cached from before the
         batch would offer the issues it just triaged for a second triage. The setup fails here (no model call, no
         tracker write), which still ends the batch: the drop must not depend on the items succeeding."""
-        from sova.dashboard.services import batch_service, queue_service
-        from sova.dashboard.services.batch_service import BatchItemResult
-
         mock_init_db.side_effect = RuntimeError("setup failed")
         monkeypatch.setattr(queue_service, "_queue_cache", {str(tmp_path): (queue_service.time.monotonic(), [])})
         monkeypatch.setattr(queue_service, "_queue_cache_generation", {})
@@ -216,10 +216,6 @@ class TestBatchTriage:
         expected: TaskState,
         tmp_path: Path,
     ) -> None:
-        from sova.dashboard.services.batch_service import BatchItemResult, _run_batch_triage
-        from sova.roles.base import TaskAssessment
-        from sova.roles.triage import TriageRole
-
         adapter = _mock_adapter()
         mock_create_adapter.return_value = adapter
         mock_config.return_value = _mock_config()
@@ -239,8 +235,6 @@ class TestBatchTriage:
     async def test_triage_skips_non_backlog(
         self, mock_role_cls, mock_create_adapter, mock_config, mock_init_db, tmp_path: Path
     ) -> None:
-        from sova.dashboard.services.batch_service import BatchItemResult, _run_batch_triage
-
         tasks = [
             Task(id="1", title="Triaged", body="Body", state=TaskState.TRIAGED),
         ]
@@ -266,8 +260,6 @@ class TestBatchTriage:
     async def test_triage_cancel_skips_remaining(
         self, mock_role_cls, mock_create_adapter, mock_config, mock_init_db, tmp_path: Path
     ) -> None:
-        from sova.dashboard.services.batch_service import BatchItemResult, _run_batch_triage
-
         adapter = _mock_adapter()
         mock_create_adapter.return_value = adapter
         mock_config.return_value = _mock_config()
@@ -305,8 +297,6 @@ class TestBatchHarden:
     async def test_harden_skips_ineligible_state(
         self, mock_invoke, mock_create_adapter, mock_config, mock_init_db, tmp_path: Path
     ) -> None:
-        from sova.dashboard.services.batch_service import BatchItemResult, _run_batch_harden
-
         tasks = [
             Task(id="1", title="Done", body="Body", state=TaskState.DONE),
         ]
@@ -333,9 +323,6 @@ class TestBatchHarden:
         self, mock_invoke, mock_create_adapter, mock_config, mock_init_db, tmp_path: Path
     ) -> None:
         """Re-triage after hardening labels the issue and strips the stale exclusive label."""
-        from sova.dashboard.services.batch_service import BatchItemResult, _run_batch_harden
-        from sova.llm.models import LLMResult
-
         tasks = [
             Task(
                 id="1",
@@ -373,9 +360,6 @@ class TestBatchHarden:
         self, mock_invoke, mock_create_adapter, mock_config, mock_init_db, tmp_path: Path
     ) -> None:
         """The stale needs_spec state is cleared through the same transition the CLI harden path writes."""
-        from sova.dashboard.services.batch_service import BatchItemResult, _run_batch_harden
-        from sova.llm.models import LLMResult
-
         tasks = [
             Task(
                 id="1",
@@ -406,9 +390,6 @@ class TestBatchHarden:
         self, mock_invoke, mock_create_adapter, mock_config, mock_init_db, tmp_path: Path
     ) -> None:
         """A label write failure is best-effort: hardening already succeeded."""
-        from sova.dashboard.services.batch_service import BatchItemResult, _run_batch_harden
-        from sova.llm.models import LLMResult
-
         tasks = [Task(id="1", title="Fix bug", body="Body", state=TaskState.BACKLOG)]
         adapter = _mock_adapter(tasks)
         adapter.add_label.side_effect = RuntimeError("label API down")
@@ -435,9 +416,6 @@ class TestBatchHarden:
     async def test_harden_empty_llm_result_marks_failed(
         self, mock_invoke, mock_create_adapter, mock_config, mock_init_db, tmp_path: Path
     ) -> None:
-        from sova.dashboard.services.batch_service import BatchItemResult, _run_batch_harden
-        from sova.llm.models import LLMResult
-
         tasks = [Task(id="1", title="First", body="Body", state=TaskState.BACKLOG)]
         adapter = _mock_adapter(tasks)
         mock_create_adapter.return_value = adapter
@@ -463,8 +441,6 @@ class TestBatchHarden:
     async def test_harden_cancel_skips_remaining(
         self, mock_invoke, mock_create_adapter, mock_config, mock_init_db, tmp_path: Path
     ) -> None:
-        from sova.dashboard.services.batch_service import BatchItemResult, _run_batch_harden
-
         adapter = _mock_adapter([Task(id="1", title="First", body="Body", state=TaskState.BACKLOG)])
         mock_create_adapter.return_value = adapter
         mock_config.return_value = _mock_config()

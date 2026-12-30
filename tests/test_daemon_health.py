@@ -19,6 +19,15 @@ from sova.config.models import (
     SupervisorConfig,
     WatchdogConfig,
 )
+from sova.dashboard import app as app_module
+from sova.dashboard.services import daemon_registry, settings_service
+from sova.dashboard.services.merge_queue_monitor import MergeQueueMonitor
+from sova.oversight.agent import OversightAgent
+from sova.supervisor import review_requests
+from sova.supervisor.daemon import SupervisorDaemon
+from sova.supervisor.pr_monitor import PRMonitor
+from sova.supervisor.progression import ProgressionAction, ProgressionDecision
+from sova.supervisor.watchdog import AgentWatchdog
 from sova.utils import daemon_health
 
 # Background loops here run against stubs; the few that open a session use the shared in-memory DB.
@@ -116,8 +125,6 @@ class TestLoopsRecordTheirCycles:
         ],
     )
     async def test_supervisor(self, tmp_path: Path, outcome: object, recorded: bool) -> None:
-        from sova.supervisor.daemon import SupervisorDaemon
-
         cfg = ProjectConfig(supervisor=SupervisorConfig(enabled=True, poll_interval_seconds=90))
         daemon = SupervisorDaemon(config=cfg, project_dir=tmp_path, session_factory=MagicMock())
         daemon._running = True
@@ -144,8 +151,6 @@ class TestLoopsRecordTheirCycles:
         self, tmp_path: Path, clock: _Clock, outcomes: list[object], delays: list[int], ever_stalled: bool
     ) -> None:
         """The backoff is not part of the allowed time, so the first retry has to fit inside it."""
-        from sova.supervisor.daemon import SupervisorDaemon
-
         cfg = ProjectConfig(supervisor=SupervisorConfig(enabled=True, poll_interval_seconds=120))
         daemon = SupervisorDaemon(config=cfg, project_dir=tmp_path, session_factory=MagicMock())
         daemon._running = True
@@ -194,9 +199,6 @@ class TestLoopsRecordTheirCycles:
     async def test_supervisor_allows_for_the_long_work_of_a_pass(
         self, tmp_path: Path, clock: _Clock, switches: dict, actions: list[str], limit: int | None
     ) -> None:
-        from sova.supervisor.daemon import SupervisorDaemon
-        from sova.supervisor.progression import ProgressionAction, ProgressionDecision
-
         cfg = ProjectConfig(supervisor=SupervisorConfig(enabled=True, **switches), llm={"cli_timeout": 60})
         daemon = SupervisorDaemon(config=cfg, project_dir=tmp_path, session_factory=MagicMock())
         daemon_health.register(tmp_path, daemon_health.SUPERVISOR, enabled=True, interval_s=60)
@@ -227,8 +229,6 @@ class TestLoopsRecordTheirCycles:
 
     @pytest.mark.parametrize(("outcome", "recorded"), [(True, True), (False, False), (_FAILURE, False)])
     async def test_pr_monitor(self, tmp_path: Path, outcome: object, recorded: bool) -> None:
-        from sova.supervisor.pr_monitor import PRMonitor
-
         monitor = PRMonitor(tmp_path, PRMonitorConfig(poll_interval=77), NotificationConfig(), "o/r", "")
         with patch.object(monitor, "_poll_cycle", AsyncMock(side_effect=[outcome])):
             report = await _state_after_one_pass(
@@ -239,8 +239,6 @@ class TestLoopsRecordTheirCycles:
 
     @pytest.mark.parametrize(("outcome", "recorded"), [(True, True), (False, False), (_FAILURE, False)])
     async def test_merge_queue_monitor(self, tmp_path: Path, outcome: object, recorded: bool) -> None:
-        from sova.dashboard.services.merge_queue_monitor import MergeQueueMonitor
-
         monitor = MergeQueueMonitor(tmp_path, "o/r", "", IntegrationConfig(merge_queue_poll_interval=44))
         with patch.object(monitor, "_poll_cycle", AsyncMock(side_effect=[outcome])):
             report = await _state_after_one_pass(
@@ -251,8 +249,6 @@ class TestLoopsRecordTheirCycles:
 
     @pytest.mark.parametrize(("outcome", "recorded"), [([], True), (_FAILURE, False)])
     async def test_watchdog(self, tmp_path: Path, outcome: object, recorded: bool) -> None:
-        from sova.supervisor.watchdog import AgentWatchdog
-
         watchdog = AgentWatchdog(WatchdogConfig(check_interval_seconds=55), tmp_path)
         with patch.object(watchdog, "_scan_once", AsyncMock(side_effect=[outcome])):
             report = await _state_after_one_pass(
@@ -263,8 +259,6 @@ class TestLoopsRecordTheirCycles:
 
     @pytest.mark.parametrize(("outcome", "recorded"), [(0, True), (_FAILURE, False)])
     async def test_review_requests(self, tmp_path: Path, outcome: object, recorded: bool) -> None:
-        from sova.supervisor import review_requests
-
         loop = review_requests.ReviewRequestLoop(tmp_path)
         with (
             patch.object(review_requests, "load_config", return_value=ProjectConfig()),
@@ -277,8 +271,6 @@ class TestLoopsRecordTheirCycles:
 
     @pytest.mark.parametrize(("outcome", "recorded"), [(True, True), (False, False)])
     async def test_oversight(self, outcome: bool, recorded: bool) -> None:
-        from sova.oversight.agent import OversightAgent
-
         agent = OversightAgent(OversightConfig(enabled=True, wake_interval_minutes=2))
         with (
             patch.object(agent, "_reload_config"),
@@ -292,8 +284,6 @@ class TestLoopsRecordTheirCycles:
 
     @pytest.mark.parametrize(("outcome", "recorded"), [(True, True), (False, False), (_FAILURE, False)])
     async def test_liveness_sweep(self, outcome: object, recorded: bool) -> None:
-        from sova.dashboard import app as app_module
-
         with (
             patch.object(app_module, "_liveness_sweep_once", AsyncMock(side_effect=[outcome])),
             patch.object(app_module, "_maybe_probe_connectivity", AsyncMock()),
@@ -320,8 +310,6 @@ class TestLoopsRecordTheirCycles:
         self, tmp_path: Path, broken: str | None, recorded: bool
     ) -> None:
         """Each step reports its own failure (None, or False for the upkeep) without stopping the pass."""
-        from sova.dashboard import app as app_module
-
         bad = tmp_path / "bad"
 
         def _step(
@@ -352,8 +340,6 @@ class TestLoopsRecordTheirCycles:
 class TestSwitchedOff:
     async def test_a_stopped_supervisor_is_off_not_stalled(self, tmp_path: Path) -> None:
         """POST /supervisor/stop leaves supervisor.enabled on, but nobody expects the loop to run."""
-        from sova.supervisor.daemon import SupervisorDaemon
-
         daemon = SupervisorDaemon(
             config=ProjectConfig(supervisor=SupervisorConfig(enabled=True)),
             project_dir=tmp_path,
@@ -376,8 +362,6 @@ class TestSwitchedOff:
         assert daemon_health.snapshot(tmp_path)[daemon_health.SUPERVISOR]["state"] == "off"
 
     async def test_an_oversight_loop_that_ends_because_it_was_turned_off_is_off(self) -> None:
-        from sova.oversight.agent import OversightAgent
-
         agent = OversightAgent(OversightConfig(enabled=False))
         with patch.object(agent, "_reload_config"):
             await agent.start()
@@ -389,8 +373,6 @@ class TestSettingsReload:
     """Saving a daemon's switch moves its record, whether or not the daemon is alive."""
 
     async def test_a_supervisor_enabled_at_runtime_that_cannot_start_is_stalled_at_once(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import daemon_registry
-
         daemon_health.register(tmp_path, daemon_health.SUPERVISOR, enabled=False, interval_s=120)
         on = ProjectConfig(supervisor=SupervisorConfig(enabled=True, poll_interval_seconds=120))
         with (
@@ -407,8 +389,6 @@ class TestSettingsReload:
         self, tmp_path: Path
     ) -> None:
         """Reloading its config alone would start nothing. Turning it off first drops the dead one."""
-        from sova.dashboard.services import daemon_registry
-        from sova.supervisor.daemon import SupervisorDaemon
 
         async def save(enabled: bool) -> None:
             cfg = ProjectConfig(supervisor=SupervisorConfig(enabled=enabled))
@@ -437,8 +417,6 @@ class TestSettingsReload:
             daemon_registry.set_daemon_registry(previous)
 
     async def test_disabling_a_dead_oversight_agent_clears_its_stall(self) -> None:
-        from sova.dashboard.services import daemon_registry, settings_service
-
         agent = MagicMock(enabled=False, running=False)
         daemon_health.register(None, daemon_health.OVERSIGHT, enabled=True, interval_s=3600)
         daemon_health.start_failed(None, daemon_health.OVERSIGHT)

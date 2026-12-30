@@ -17,7 +17,9 @@ from structlog.testing import capture_logs
 from typer.testing import CliRunner
 
 from sova.adapters.base import OriginCheck, Task, TaskFilters, TaskState
-from sova.config.models import ProjectConfig, TaskSourceConfig, WatchConfig
+from sova.cli.app import app
+from sova.config.models import ProjectConfig, ServerConfig, TaskSourceConfig, WatchConfig
+from sova.config.settings_meta import REGISTRY
 from sova.runs.pool import AgentState, ProjectAgents
 from sova.scheduler.watch import WatchLoop
 
@@ -283,8 +285,6 @@ class TestOneStartPath:
         assert offenders == []
 
     def test_sova_watch_runs_the_shared_loop_for_its_project(self, tmp_path: Path) -> None:
-        from sova.cli.app import app
-
         (tmp_path / ".claude").mkdir()
         built: dict[str, object] = {}
 
@@ -305,16 +305,12 @@ class TestOneStartPath:
 
 class TestSettings:
     def test_the_scheduler_is_off_unless_turned_on(self) -> None:
-        from sova.config.models import ServerConfig
-
         assert ServerConfig().scheduler_enabled is False
 
     def test_the_accept_label_defaults_to_a_non_state_label(self) -> None:
         assert WatchConfig().accept_label == "sova:accepted"
 
     def test_the_unread_source_config_key_is_gone(self) -> None:
-        from sova.config.settings_meta import REGISTRY
-
         assert "config" not in TaskSourceConfig.model_fields
         assert "task_source.config" not in {s.key for s in REGISTRY}
 

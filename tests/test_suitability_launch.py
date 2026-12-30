@@ -18,11 +18,18 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from sova.adapters.base import Task, TaskState
+from sova.cli.commands.run import _run_workflow
 from sova.config.models import DashboardConfig, LLMConfig, ProjectConfig, RolesConfig
+from sova.core.context import ExecutionContext
+from sova.core.steps.fetch_task import FetchTaskStep
 from sova.dashboard.services.batch_service import start_batch_run
+from sova.db.session import init_db
+from sova.roles.base import RoleResult
+from sova.roles.developer import DeveloperRole
 from sova.runs import approval as agent_approval
 from sova.runs import lifecycle as agent_lifecycle
 from sova.runs import validation as agent_validation
+from sova.runs.db import _create_task_run, _load_suitability_check
 from sova.runs.lifecycle import start_agent
 from sova.runs.pool import ProjectAgents
 from sova.runs.validation import (
@@ -47,10 +54,6 @@ _BLOCKED = {
 @pytest.fixture(autouse=True)
 def _no_active_agent_on_the_issue():
     """/revise peeks at the process-wide agent registry, which an earlier test's agent can still occupy."""
-    from unittest.mock import AsyncMock, patch
-
-    from sova.runs import lifecycle as agent_lifecycle
-
     with patch.object(agent_lifecycle, "issue_conflict", new=AsyncMock(return_value=None)):
         yield
 
@@ -291,9 +294,6 @@ class TestResumeSuitability:
         assert mocks[5].call_args.kwargs["assessment"] is None
 
     async def test_marker_round_trips_through_the_task_run(self, tmp_path: Path) -> None:
-        from sova.db.session import init_db
-        from sova.runs.db import _create_task_run, _load_suitability_check
-
         await init_db(project_dir=tmp_path)
         overridden = await _create_task_run("7", "developer", tmp_path, assessment={"suitability_check": "overridden"})
         plain = await _create_task_run("8", "developer", tmp_path)
@@ -641,10 +641,6 @@ class TestRunCli:
     async def _run(
         self, tmp_path: Path, dispatch: AsyncMock | None = None, role_name: str | None = "developer", **kwargs: object
     ) -> AsyncMock:
-        from sova.cli.commands.run import _run_workflow
-        from sova.config.models import ProjectConfig
-        from sova.roles.base import RoleResult
-
         role = MagicMock()
         role.name = "developer"
         if dispatch is None:
@@ -688,8 +684,6 @@ class TestDeveloperStateGateOverride:
     """`override_suitability` lets the developer gate accept a human-only issue, and nothing else."""
 
     def _role(self) -> Any:
-        from sova.roles.developer import DeveloperRole
-
         return DeveloperRole()
 
     def test_human_only_is_accepted_with_the_override(self) -> None:
@@ -701,9 +695,6 @@ class TestFetchTaskStateGateOverride:
     """`FetchTaskStep` (the researcher pipeline's state gate) honours `override_suitability` like the developer."""
 
     async def _fetch(self, state: TaskState, **ctx_kwargs: Any) -> Any:
-        from sova.core.context import ExecutionContext
-        from sova.core.steps.fetch_task import FetchTaskStep
-
         adapter = MagicMock()
         adapter.get_task = AsyncMock(return_value=Task(id="7", title="t", state=state))
         ctx = ExecutionContext(

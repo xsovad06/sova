@@ -62,6 +62,8 @@ import pytest
 import yaml
 
 from sova.commands.catalog import get_canonical_dir
+from sova.commands.distribution import install_commands
+from sova.commands.self_render import self_config
 from sova.git.pr_phases import RED_MAIN_ISSUE_LABEL, RED_MAIN_ISSUE_TITLE
 
 REPO_ROOT = Path(__file__).parent.parent
@@ -2595,9 +2597,6 @@ class TestAddressPRCapturesEarly:
         the real install_commands() path restores the actual invariant (no
         drift beyond what rendering is expected to change).
         """
-        from sova.commands.distribution import install_commands
-        from sova.commands.self_render import self_config
-
         install_commands(get_canonical_dir(), tmp_path, self_config())
         rendered_dist = (tmp_path / "address-pr.md").read_text()
         assert address_sova_text == rendered_dist

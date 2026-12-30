@@ -21,11 +21,14 @@ from sova.adapters.base import (
     TaskState,
 )
 from sova.adapters.jira import (
+    _CREATEMETA_MAX_PAGES,
+    _CREATEMETA_PAGE_SIZE,
     _DEFAULT_TRANSITIONS,
     _JIRA_STATUS_TO_STATE,
     _LABEL_TO_STATE,
     _STATE_LABELS,
     JiraAdapter,
+    _is_last_createmeta_page,
 )
 from sova.adapters.priority import Priority
 
@@ -327,8 +330,6 @@ class TestListTasks:
 
     @respx.mock
     async def test_list_tasks_api_error(self) -> None:
-        from sova.adapters.base import AdapterError
-
         adapter = _adapter()
         respx.post("https://test.atlassian.net/rest/api/3/search/jql").mock(
             return_value=Response(500, text="Server error"),
@@ -1447,8 +1448,6 @@ class TestCreateIssuePriority:
 
     @respx.mock
     async def test_a_server_that_never_ends_its_pages_is_bounded(self) -> None:
-        from sova.adapters.jira import _CREATEMETA_MAX_PAGES, _CREATEMETA_PAGE_SIZE
-
         filler = {"issueTypes": [{"id": str(n), "name": f"Type {n}"} for n in range(_CREATEMETA_PAGE_SIZE)]}
         types = respx.get(self._TYPES).mock(return_value=Response(200, json=filler))
         self._mock_create()
@@ -1485,6 +1484,4 @@ class TestIsLastCreatemetaPage:
     def test_server_signals_decide_before_page_length(
         self, data: dict, page_len: int, next_start: int, expected: bool
     ) -> None:
-        from sova.adapters.jira import _is_last_createmeta_page
-
         assert _is_last_createmeta_page(data, page_len, next_start) is expected

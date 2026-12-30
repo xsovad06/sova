@@ -5,15 +5,15 @@ from __future__ import annotations
 import typing
 
 import pytest
+from pydantic import BaseModel
 
-from sova.config.settings_meta import GROUP_ORDER, GROUPS, REGISTRY
-from sova.settings.store import _infer_group, _infer_type, get_grouped_config
+from sova.config.models import ProjectConfig
+from sova.config.settings_meta import GROUP_ORDER, GROUPS, REGISTRY, SECRET_KEYS, SECTION_LABELS, SECTIONS
+from sova.settings.store import _infer_group, _infer_type, flatten_dict, get_grouped_config
 
 
 def _field_annotation(key: str) -> object:
     """The type the config field behind the dotted *key* is declared with."""
-    from sova.config.models import ProjectConfig
-
     annotation: object = ProjectConfig
     for part in key.split("."):
         annotation = annotation.model_fields[part].annotation
@@ -37,9 +37,6 @@ class TestSettingMeta:
         whole registry at once, because the mismatch is invisible until someone
         tries to write that one key (``triage.skip_labels``, issue #1178).
         """
-        from sova.config.models import ProjectConfig
-        from sova.settings.store import flatten_dict
-
         flat: dict = {}
         flatten_dict("", ProjectConfig().model_dump(), flat)
 
@@ -145,8 +142,6 @@ class TestSettingsSections:
 
     def test_sections_are_the_grouping_the_issue_agreed(self) -> None:
         """#1463 named each section's groups; a regrouping must change this list deliberately, not silently."""
-        from sova.config.settings_meta import SECTION_LABELS, SECTIONS
-
         agreed = {
             "Overview": [],
             "Project and tracker": [
@@ -187,29 +182,21 @@ class TestSettingsSections:
         assert list(actual) == list(agreed)
 
     def test_every_group_sits_in_exactly_one_section(self) -> None:
-        from sova.config.settings_meta import SECTIONS
-
         placed = [gid for groups in SECTIONS.values() for gid in groups]
         assert sorted(placed) == sorted(GROUP_ORDER), "a group is missing from SECTIONS or listed twice"
         assert len(placed) == len(set(placed))
 
     def test_sections_name_only_known_groups(self) -> None:
-        from sova.config.settings_meta import SECTIONS
-
         unknown = [gid for groups in SECTIONS.values() for gid in groups if gid not in GROUPS]
         assert unknown == []
 
     def test_overview_comes_first_and_holds_no_group(self) -> None:
-        from sova.config.settings_meta import SECTION_LABELS, SECTIONS
-
         assert next(iter(SECTIONS)) == "overview"
         assert SECTIONS["overview"] == ()
         assert set(SECTION_LABELS) == set(SECTIONS)
 
     def test_section_ids_never_shadow_a_different_group(self) -> None:
         """`/settings#<id>` opens a section first, so a section id equal to a group id must hold that group."""
-        from sova.config.settings_meta import SECTIONS
-
         for section_id, groups in SECTIONS.items():
             if section_id in GROUPS:
                 assert section_id in groups, f"#{section_id} opens section {section_id}, not the group of that name"
@@ -217,11 +204,6 @@ class TestSettingsSections:
 
 def test_secret_settings_are_exactly_the_fields_hidden_from_repr() -> None:
     """A credential is both masked in the settings UI (value_type "secret") and kept out of repr()."""
-    from pydantic import BaseModel
-
-    from sova.config.models import ProjectConfig
-    from sova.config.settings_meta import SECRET_KEYS
-
     hidden: set[str] = set()
 
     def nested_models(annotation: object) -> list[type[BaseModel]]:

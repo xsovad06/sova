@@ -16,6 +16,7 @@ from sova.config.models import ExternalReviewsConfig, ProjectConfig, SonarCloudC
 from sova.core.context import ExecutionContext
 from sova.core.new_code_coverage import report_stamp
 from sova.core.steps.check_new_code import CheckNewCodeRulesStep, CheckNewCodeStep
+from sova.core.workflow import WorkflowEngine
 from sova.llm.errors import SandboxUnavailableError
 from tests.cobertura_helpers import cobertura_report, git, make_feature_repo
 
@@ -331,8 +332,6 @@ class TestDiffFailure:
 
 @pytest.mark.parametrize("step_name", ["check_new_code", "check_new_code_rules"])
 def test_step_timeout_covers_every_fix_pass(tmp_path: Path, step_name: str) -> None:
-    from sova.core.workflow import WorkflowEngine
-
     ctx = _step_ctx(tmp_path, local_precheck_attempts=4)
     ctx.config.validation.fix_timeout = 900
     engine = WorkflowEngine(steps=[], ctx=ctx)

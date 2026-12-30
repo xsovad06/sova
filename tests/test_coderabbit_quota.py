@@ -2,15 +2,36 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from sova.config.models import CodeRabbitQuotaConfig
+from sova.config.models import CodeRabbitQuotaConfig, ExternalReviewsConfig, ProjectConfig
+from sova.dashboard.app import create_app
+from sova.db.session import get_session
+from sova.supervisor import coderabbit_quota as quota
+from sova.supervisor.coderabbit_quota import (
+    _background_syncs,
+    _fetch_coderabbit_reviews_from_github,
+    _fetch_reviews_for_pr,
+    _stars_cache,
+    _sync_attempted,
+    _sync_cache,
+    _upsert_event,
+    auto_review_eligible,
+    get_quota_status,
+    is_sync_stale,
+    plan_review_limit,
+    start_background_sync,
+    sync_from_github,
+)
 from sova.supervisor.coderabbit_quota import _fetch_star_count as _REAL_FETCH_STAR_COUNT
 from sova.utils.shell import ShellResult
 from tests.conftest import csrf_request_headers as _csrf_request_headers
@@ -23,7 +44,6 @@ pytestmark = pytest.mark.usefixtures("reset_db_rows")
 @pytest.fixture(autouse=True)
 def _clear_sync_cache() -> Iterator[None]:
     """Empty the per-repo caches, and keep a sync from running a real ``gh`` for the star count."""
-    from sova.supervisor import coderabbit_quota as quota
 
     def _reset() -> None:
         for task in list(quota._background_syncs.values()):
@@ -56,8 +76,6 @@ async def _record_event(
     project_slug: str = "",
 ) -> bool:
     """Test-only seeding helper around the private _upsert_event, committing like the old record_event did."""
-    from sova.supervisor.coderabbit_quota import _upsert_event
-
     if recorded_at is None:
         recorded_at = datetime.now(timezone.utc)
     inserted = await _upsert_event(session, pr_number, event_type, review_id, recorded_at, project_slug)
@@ -83,9 +101,6 @@ class TestCodeRabbitQuotaConfig:
 
 class TestGetQuotaStatus:
     async def test_disabled_returns_available(self) -> None:
-        from sova.db.session import get_session
-        from sova.supervisor.coderabbit_quota import get_quota_status
-
         cfg = CodeRabbitQuotaConfig(enabled=False)
         async with await get_session() as session:
             status = await get_quota_status(session, cfg)
@@ -98,8 +113,6 @@ class TestUpsertEvent:
     """Dedup and project-isolation behavior of the private _upsert_event, via the _record_event test helper."""
 
     async def test_deduplication(self) -> None:
-        from sova.db.session import get_session
-
         now = datetime.now(timezone.utc)
         async with await get_session() as session:
             first = await _record_event(session, pr_number=1, event_type="review", review_id="dup1", recorded_at=now)
@@ -110,18 +123,12 @@ class TestUpsertEvent:
 
 class TestSyncFromGitHub:
     async def test_disabled_noop(self) -> None:
-        from sova.db.session import get_session
-        from sova.supervisor.coderabbit_quota import sync_from_github
-
         cfg = CodeRabbitQuotaConfig(enabled=False)
         async with await get_session() as session:
             count = await sync_from_github(session, "owner/repo", cfg)
         assert count == 0
 
     async def test_api_failure_returns_zero(self) -> None:
-        from sova.db.session import get_session
-        from sova.supervisor.coderabbit_quota import sync_from_github
-
         cfg = CodeRabbitQuotaConfig(enabled=True)
         with patch(
             "sova.supervisor.coderabbit_quota._fetch_coderabbit_reviews_from_github",
@@ -132,9 +139,6 @@ class TestSyncFromGitHub:
         assert count == 0
 
     async def test_sync_records_events(self) -> None:
-        from sova.db.session import get_session
-        from sova.supervisor.coderabbit_quota import get_quota_status, sync_from_github
-
         cfg = CodeRabbitQuotaConfig(enabled=True, plan="free")
         now = datetime.now(timezone.utc)
         mock_reviews = [
@@ -158,9 +162,6 @@ class TestSyncFromGitHub:
 
     async def test_sync_cache_skips_api_on_fresh_cache(self) -> None:
         """sync_from_github should skip the API call when cache is fresh."""
-        from sova.db.session import get_session
-        from sova.supervisor.coderabbit_quota import sync_from_github
-
         cfg = CodeRabbitQuotaConfig(enabled=True, plan="free")
         now = datetime.now(timezone.utc)
         mock_reviews = [{"pr_number": 1, "review_id": "r1", "submitted_at": now}]
@@ -183,9 +184,6 @@ class TestSyncFromGitHub:
 
     async def test_sync_cache_force_bypasses_cache(self) -> None:
         """force=True should ignore the cache and call the API."""
-        from sova.db.session import get_session
-        from sova.supervisor.coderabbit_quota import sync_from_github
-
         cfg = CodeRabbitQuotaConfig(enabled=True, plan="free")
         mock_fetch = AsyncMock(return_value=[])
         with patch(
@@ -202,9 +200,6 @@ class TestSyncFromGitHub:
 
     async def test_synced_at_populated_after_sync(self) -> None:
         """get_quota_status should include synced_at after a successful sync."""
-        from sova.db.session import get_session
-        from sova.supervisor.coderabbit_quota import get_quota_status, sync_from_github
-
         cfg = CodeRabbitQuotaConfig(enabled=True, plan="free")
         with patch(
             "sova.supervisor.coderabbit_quota._fetch_coderabbit_reviews_from_github",
@@ -227,11 +222,6 @@ class TestSyncFromGitHub:
 
 class TestQuotaAPI:
     async def test_sync_endpoint_disabled(self) -> None:
-        from httpx import ASGITransport, AsyncClient
-
-        from sova.config.models import ProjectConfig
-        from sova.dashboard.app import create_app
-
         cfg = ProjectConfig(coderabbit_quota=CodeRabbitQuotaConfig(enabled=False))
         app = create_app()
         with patch("sova.dashboard.routers.quota.load_config", return_value=cfg):
@@ -245,11 +235,6 @@ class TestQuotaAPI:
         assert data["enabled"] is False
 
     async def test_sync_endpoint_enabled_success(self) -> None:
-        from httpx import ASGITransport, AsyncClient
-
-        from sova.config.models import ProjectConfig
-        from sova.dashboard.app import create_app
-
         cfg = ProjectConfig(
             github_repo="owner/repo",
             coderabbit_quota=CodeRabbitQuotaConfig(enabled=True),
@@ -283,9 +268,6 @@ class TestQuotaAPI:
 class TestSyncFromGitHubEmpty:
     async def test_empty_reviews_returns_zero(self) -> None:
         """Line 114: sync returns 0 when API returns empty list."""
-        from sova.db.session import get_session
-        from sova.supervisor.coderabbit_quota import sync_from_github
-
         cfg = CodeRabbitQuotaConfig(enabled=True)
         with patch(
             "sova.supervisor.coderabbit_quota._fetch_coderabbit_reviews_from_github",
@@ -300,8 +282,6 @@ class TestSyncFromGitHubEmpty:
 class TestFetchCodeRabbitReviewsFromGitHub:
     async def test_pr_fetch_failure(self) -> None:
         """Lines 236-238: PR list fetch fails."""
-        from sova.supervisor.coderabbit_quota import _fetch_coderabbit_reviews_from_github
-
         with patch("sova.supervisor.coderabbit_quota.run", new_callable=AsyncMock) as mock_run:
             mock_run.return_value = ShellResult(returncode=1, stdout="", stderr="gh error")
             reviews = await _fetch_coderabbit_reviews_from_github("owner/repo")
@@ -309,8 +289,6 @@ class TestFetchCodeRabbitReviewsFromGitHub:
 
     async def test_no_pr_numbers(self) -> None:
         """Lines 246-247: stdout has no valid PR numbers."""
-        from sova.supervisor.coderabbit_quota import _fetch_coderabbit_reviews_from_github
-
         with patch("sova.supervisor.coderabbit_quota.run", new_callable=AsyncMock) as mock_run:
             mock_run.return_value = ShellResult(returncode=0, stdout="", stderr="")
             reviews = await _fetch_coderabbit_reviews_from_github("owner/repo")
@@ -318,8 +296,6 @@ class TestFetchCodeRabbitReviewsFromGitHub:
 
     async def test_successful_fetch(self) -> None:
         """Lines 213-264: full successful fetch with semaphore and gather."""
-        from sova.supervisor.coderabbit_quota import _fetch_coderabbit_reviews_from_github
-
         now_iso = datetime.now(timezone.utc).isoformat()
         review_data = json.dumps(
             [
@@ -346,8 +322,6 @@ class TestFetchCodeRabbitReviewsFromGitHub:
 
     async def test_gather_exception_skipped(self) -> None:
         """Lines 260-262: exceptions from gather are skipped."""
-        from sova.supervisor.coderabbit_quota import _fetch_coderabbit_reviews_from_github
-
         call_count = 0
 
         async def mock_run_side_effect(*args: object, **kwargs: object) -> ShellResult:
@@ -368,8 +342,6 @@ class TestFetchCodeRabbitReviewsFromGitHub:
 class TestFetchReviewsForPR:
     async def test_fetch_failure(self) -> None:
         """Lines 281-283: review fetch fails."""
-        from sova.supervisor.coderabbit_quota import _fetch_reviews_for_pr
-
         with patch("sova.supervisor.coderabbit_quota.run", new_callable=AsyncMock) as mock_run:
             mock_run.return_value = ShellResult(returncode=1, stdout="", stderr="api error")
             result = await _fetch_reviews_for_pr("owner/repo", 1)
@@ -377,8 +349,6 @@ class TestFetchReviewsForPR:
 
     async def test_bad_json(self) -> None:
         """Lines 285-289: invalid JSON response."""
-        from sova.supervisor.coderabbit_quota import _fetch_reviews_for_pr
-
         with patch("sova.supervisor.coderabbit_quota.run", new_callable=AsyncMock) as mock_run:
             mock_run.return_value = ShellResult(returncode=0, stdout="not json", stderr="")
             result = await _fetch_reviews_for_pr("owner/repo", 1)
@@ -386,8 +356,6 @@ class TestFetchReviewsForPR:
 
     async def test_non_list_json(self) -> None:
         """Lines 291-292: valid JSON but not a list."""
-        from sova.supervisor.coderabbit_quota import _fetch_reviews_for_pr
-
         with patch("sova.supervisor.coderabbit_quota.run", new_callable=AsyncMock) as mock_run:
             mock_run.return_value = ShellResult(returncode=0, stdout='{"error": "not found"}', stderr="")
             result = await _fetch_reviews_for_pr("owner/repo", 1)
@@ -395,8 +363,6 @@ class TestFetchReviewsForPR:
 
     async def test_non_coderabbit_review_skipped(self) -> None:
         """Lines 298-299: reviews from non-CodeRabbit users skipped."""
-        from sova.supervisor.coderabbit_quota import _fetch_reviews_for_pr
-
         review = {"id": 1, "user": {"login": "humanuser"}, "state": "APPROVED", "submitted_at": "2026-01-01T00:00:00Z"}
         data = json.dumps([review])
         with patch("sova.supervisor.coderabbit_quota.run", new_callable=AsyncMock) as mock_run:
@@ -406,8 +372,6 @@ class TestFetchReviewsForPR:
 
     async def test_missing_fields_skipped(self) -> None:
         """Lines 305-306: reviews missing state/submitted_at/review_id."""
-        from sova.supervisor.coderabbit_quota import _fetch_reviews_for_pr
-
         data = json.dumps([{"id": "", "user": {"login": "coderabbitai[bot]"}, "state": "", "submitted_at": ""}])
         with patch("sova.supervisor.coderabbit_quota.run", new_callable=AsyncMock) as mock_run:
             mock_run.return_value = ShellResult(returncode=0, stdout=data, stderr="")
@@ -416,8 +380,6 @@ class TestFetchReviewsForPR:
 
     async def test_pending_review_skipped(self) -> None:
         """Lines 309-310: PENDING state reviews not counted."""
-        from sova.supervisor.coderabbit_quota import _fetch_reviews_for_pr
-
         data = json.dumps(
             [
                 {
@@ -435,8 +397,6 @@ class TestFetchReviewsForPR:
 
     async def test_bad_date_skipped(self) -> None:
         """Lines 312-316: invalid submitted_at date."""
-        from sova.supervisor.coderabbit_quota import _fetch_reviews_for_pr
-
         data = json.dumps(
             [
                 {
@@ -454,8 +414,6 @@ class TestFetchReviewsForPR:
 
     async def test_valid_coderabbit_review(self) -> None:
         """Lines 318-326: valid CodeRabbit review returned."""
-        from sova.supervisor.coderabbit_quota import _fetch_reviews_for_pr
-
         data = json.dumps(
             [
                 {
@@ -501,24 +459,16 @@ class TestPlanReviewLimit:
         ],
     )
     def test_limit_and_eligibility(self, plan: str, stars: int | None, limit: int, eligible: bool) -> None:
-        from sova.supervisor.coderabbit_quota import auto_review_eligible, plan_review_limit
-
         assert plan_review_limit(plan, stars) == limit
         assert auto_review_eligible(plan, stars) is eligible
 
 
 class TestStarAwareStatus:
     async def _status(self, cfg: CodeRabbitQuotaConfig, repo: str = "owner/repo"):  # noqa: ANN202 (test helper)
-        from sova.db.session import get_session
-        from sova.supervisor.coderabbit_quota import get_quota_status
-
         async with await get_session() as session:
             return await get_quota_status(session, cfg, repo=repo)
 
     async def test_failed_fetch_clears_a_known_count_and_never_raises_the_limit(self) -> None:
-        from sova.db.session import get_session
-        from sova.supervisor.coderabbit_quota import _stars_cache, sync_from_github
-
         _stars_cache["owner/repo"] = 500
         cfg = CodeRabbitQuotaConfig(enabled=True, plan="oss")
         with patch(
@@ -534,8 +484,6 @@ class TestStarAwareStatus:
 
     @pytest.mark.parametrize("explicit", [8, 0])
     async def test_explicit_limit_wins_over_the_star_rule(self, explicit: int) -> None:
-        from sova.supervisor.coderabbit_quota import _stars_cache
-
         _stars_cache["owner/repo"] = 3
         status = await self._status(CodeRabbitQuotaConfig(enabled=True, plan="free", reviews_per_hour=explicit))
         assert status.reviews_per_hour == explicit
@@ -566,8 +514,6 @@ class TestStarAwareStatus:
         assert f.await_count == 1
 
     async def test_concurrent_gate_checks_share_one_star_read(self) -> None:
-        import asyncio
-
         cfg = CodeRabbitQuotaConfig(enabled=True, plan="free")
         release = asyncio.Event()
 
@@ -631,11 +577,6 @@ class TestFetchStarCount:
 
 class TestBackgroundSync:
     async def test_stale_get_starts_one_sync_for_two_quick_requests(self) -> None:
-        import asyncio
-        from pathlib import Path
-
-        from sova.supervisor.coderabbit_quota import _background_syncs, _sync_attempted, start_background_sync
-
         release = asyncio.Event()
         calls: list[str] = []
 
@@ -662,16 +603,6 @@ class TestBackgroundSync:
 
     async def test_a_failed_sync_is_not_retried_within_the_backoff(self) -> None:
         """A failed sync caches nothing, so the count stays stale: without a backoff every GET would start another."""
-        import asyncio
-        from pathlib import Path
-
-        from sova.supervisor.coderabbit_quota import (
-            _background_syncs,
-            _sync_attempted,
-            is_sync_stale,
-            start_background_sync,
-        )
-
         cfg = CodeRabbitQuotaConfig(enabled=True)
         with patch("sova.supervisor.coderabbit_quota.sync_from_github", new_callable=AsyncMock, return_value=0) as sync:
             first = start_background_sync("owner/repo", cfg, project_dir=Path("."))
@@ -687,10 +618,6 @@ class TestBackgroundSync:
         assert sync.await_count == 2
 
     async def test_no_sync_starts_while_github_is_rate_limited(self) -> None:
-        from pathlib import Path
-
-        from sova.supervisor.coderabbit_quota import start_background_sync
-
         tracker = AsyncMock()
         tracker.should_skip = lambda: True
         with patch("sova.supervisor.github_quota.get_github_quota_tracker", return_value=tracker):
@@ -702,10 +629,6 @@ class TestBackgroundSync:
 
 class TestQuotaEndpointRules:
     async def _get(self, cfg: object) -> dict:
-        from httpx import ASGITransport, AsyncClient
-
-        from sova.dashboard.app import create_app
-
         app = create_app()
         with patch("sova.dashboard.routers.quota.load_config", return_value=cfg):
             async with AsyncClient(
@@ -717,16 +640,12 @@ class TestQuotaEndpointRules:
         return resp.json()
 
     async def test_configured_follows_the_tool_list_even_when_tracking_is_off(self) -> None:
-        from sova.config.models import ExternalReviewsConfig, ProjectConfig
-
         listed = ProjectConfig(external_reviews=ExternalReviewsConfig(tools=["sonarcloud", "coderabbit"]))
         assert (await self._get(listed)) == {"enabled": False, "configured": True}
         assert (await self._get(ProjectConfig()))["configured"] is False
 
     async def test_an_unconfigured_project_starts_no_background_sync(self) -> None:
         """CodeRabbit is not a listed review tool, so the tile is hidden and nobody reads the figures."""
-        from sova.config.models import ProjectConfig
-
         cfg = ProjectConfig(github_repo="owner/repo", coderabbit_quota=CodeRabbitQuotaConfig(enabled=True))
         with patch("sova.dashboard.routers.quota.start_background_sync") as start:
             data = await self._get(cfg)
@@ -735,8 +654,6 @@ class TestQuotaEndpointRules:
 
     async def test_the_get_never_reads_stars_from_github(self) -> None:
         """The status read answers from the cache: the background sync, not the request, fetches the stars."""
-        from sova.config.models import ExternalReviewsConfig, ProjectConfig
-
         cfg = ProjectConfig(
             github_repo="owner/repo",
             coderabbit_quota=CodeRabbitQuotaConfig(enabled=True),
@@ -751,9 +668,6 @@ class TestQuotaEndpointRules:
         assert (data["stars"], data["limit_is_explicit"], data["limit_scales_with_stars"]) == (None, False, False)
 
     async def test_a_stale_sync_is_reported_as_refreshing(self) -> None:
-        from sova.config.models import ExternalReviewsConfig, ProjectConfig
-        from sova.supervisor.coderabbit_quota import _sync_cache
-
         _sync_cache.pop("owner/repo", None)
         cfg = ProjectConfig(
             github_repo="owner/repo",

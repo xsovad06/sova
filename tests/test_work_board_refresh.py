@@ -8,6 +8,7 @@ conditional GitHub probe and the visible-Work-tab gate that decides whether it r
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from collections.abc import AsyncIterator, Iterator
 from datetime import date
@@ -18,17 +19,21 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from sova.adapters.base import Task
+from sova.dashboard.routers import agents
 from sova.dashboard.services import (
     queue_service,
     snapshot_service,
+    supervisor_service,
     work_board_service,
     work_item_service,
     work_refresh_service,
 )
 from sova.dashboard.services.work_refresh_service import RunMark, board_transitions
-from sova.git.conditional import ConditionalProbe, ProbeOutcome
+from sova.git.conditional import ConditionalProbe, ProbeOutcome, _split_response
 from sova.git.pr import PRLookupError
 from sova.runs import finalize as agent_finalize
+from sova.supervisor.dependency_graph import DependencyGraph
 from sova.utils.shell import ShellResult
 from sova.work import pr_state
 from sova.work import verdict as work_verdict
@@ -136,8 +141,6 @@ class TestBoardSnapshot:
     async def test_a_changed_rebuild_sends_work_items_changed_and_an_unchanged_one_nothing(
         self, tmp_path: Path
     ) -> None:
-        from sova.dashboard.routers import agents
-
         payloads = iter(
             [
                 {"running": [{"number": 1, "elapsed_seconds": 10, "elapsed_formatted": "10s"}]},
@@ -412,8 +415,6 @@ class TestProbeOnce:
 class TestProbeGate:
     @pytest.fixture
     def probes(self) -> Iterator[list[Path | None]]:
-        from sova.dashboard.routers import agents
-
         started: list[Path | None] = []
 
         async def fake_probe(project_dir: Path | None, _slug: str | None = None) -> None:
@@ -424,8 +425,6 @@ class TestProbeGate:
             yield started
 
     async def test_no_visible_work_tab_runs_no_probe(self, tmp_path: Path, probes: list) -> None:
-        from sova.dashboard.routers import agents
-
         manager = agents._ConnectionManager()
         sidebar_only = MagicMock()
         manager._groups[tmp_path] = [sidebar_only]  # a socket that never reports a visible Work page
@@ -439,8 +438,6 @@ class TestProbeGate:
         assert probes == []
 
     async def test_one_probe_per_project_until_the_last_visible_tab_leaves(self, tmp_path: Path, probes: list) -> None:
-        from sova.dashboard.routers import agents
-
         manager = agents._ConnectionManager()
         tab_a, tab_b = MagicMock(), MagicMock()
         manager._groups[tmp_path] = [tab_a, tab_b]
@@ -461,8 +458,6 @@ class TestProbeGate:
         assert manager._probe_tasks == {}
 
     async def test_the_socket_route_reads_the_visibility_message(self, tmp_path: Path, probes: list) -> None:
-        from sova.dashboard.routers import agents
-
         ws = MagicMock()
         with patch.object(agents._ws_manager, "set_work_visible") as visible:
             agents._handle_client_message(ws, tmp_path, '{"type": "work_visible", "visible": true}')
@@ -543,10 +538,6 @@ class TestHandoffChange:
     async def test_a_changed_handoff_rebuilds_the_work_snapshots(
         self, tmp_path: Path, previous: dict | None, message: dict, refreshed: bool
     ) -> None:
-        import json
-
-        from sova.dashboard.routers import agents
-
         manager = agents._ConnectionManager()
         last_sent = (
             {}
@@ -565,8 +556,6 @@ class TestHandoffChange:
         assert refresh.called is refreshed
 
     async def test_the_same_handoff_after_an_unavailable_one_rebuilds_nothing(self, tmp_path: Path) -> None:
-        from sova.dashboard.routers import agents
-
         manager = agents._ConnectionManager()
         last_sent: dict[str, str] = {}
         messages = iter(
@@ -590,8 +579,6 @@ class TestHandoffChange:
         refresh.assert_not_called()
 
     def test_a_failed_snapshot_refresh_does_not_stop_the_handoff(self, tmp_path: Path) -> None:
-        from sova.dashboard.routers import agents
-
         with patch.object(work_board_service, "refresh_work_snapshots", side_effect=RuntimeError("boom")):
             agents._refresh_snapshots_on_handoff_change(tmp_path)  # logged, not raised
 
@@ -602,8 +589,6 @@ _PULLS = "repos/owner/repo/pulls?state=all&sort=updated&direction=desc&per_page=
 
 
 def _issues_body(*items: tuple[int, str, bool]) -> str:
-    import json
-
     return json.dumps(
         [{"number": n, "updated_at": at, **({"pull_request": {}} if is_pr else {})} for n, at, is_pr in items]
     )
@@ -723,9 +708,6 @@ class TestProbeCommitsWhatItActedOn:
 
 class TestIssueChangeRefreshesTheBoardGraph:
     async def test_a_graph_build_in_flight_is_retired_and_built_again(self, tmp_path: Path) -> None:
-        from sova.adapters.base import Task
-        from sova.supervisor.dependency_graph import DependencyGraph
-
         release = asyncio.Event()
         titles = iter(["old", "stale", "new"])
 
@@ -759,8 +741,6 @@ class TestIssueChangeRefreshesTheBoardGraph:
 
 class TestProbeTaskNeverDiesSilently:
     async def test_a_failure_outside_the_probe_loop_is_logged(self, tmp_path: Path) -> None:
-        from sova.dashboard.routers import agents
-
         with (
             patch.object(agents, "set_project_context"),
             patch.object(agents, "_resolve_group_project", side_effect=RuntimeError("no project")),
@@ -790,8 +770,6 @@ class TestColdBoardBuild:
         Done today's merged-PR list is a second, different listing (``--state merged``, its own 60 s cache): the
         open list cannot answer it, so it is counted on its own here rather than folded into the criterion.
         """
-        from sova.supervisor.dependency_graph import DependencyGraph
-
         listings: list[str] = []
 
         async def run(*cmd: str, **_kwargs: object) -> ShellResult:
@@ -870,8 +848,6 @@ class TestWriterWaitIsBounded:
         assert response.status_code == 200
 
     async def test_a_failed_board_refresh_does_not_fail_a_saved_queue(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import supervisor_service
-
         with (
             patch("sova.config.db_loader.save_task_queue", AsyncMock(return_value=[1, 2])),
             patch.object(work_board_service, "refresh_board_snapshots", side_effect=RuntimeError("no loop")),
@@ -890,8 +866,6 @@ class TestVisibleBoardsDoNotLapse:
             work_board_service._board_requests[key] -= work_board_service._BOARD_RECENT_SECONDS + 1
 
     async def test_a_step_change_on_a_lapsed_board_still_tells_the_sockets(self, tmp_path: Path) -> None:
-        from sova.dashboard.routers import agents
-
         await self._board(tmp_path)
         broadcast = AsyncMock()
         with (
@@ -915,8 +889,6 @@ class TestVisibleBoardsDoNotLapse:
             await _settle_builds()
 
     async def test_the_producer_keeps_boards_alive_only_while_a_work_tab_is_visible(self, tmp_path: Path) -> None:
-        from sova.dashboard.routers import agents
-
         manager = agents._ConnectionManager()
         ws = MagicMock()
         ws.send_json = AsyncMock()
@@ -947,8 +919,6 @@ class TestVisibleBoardsDoNotLapse:
 
 class TestFailedTransitionIsRetried:
     async def test_a_failed_invalidation_keeps_the_previous_marks(self, tmp_path: Path) -> None:
-        from sova.dashboard.routers import agents
-
         previous = {1: _mark(10)}
         with (
             patch.object(agents, "_resolve_group_project", return_value=tmp_path),
@@ -959,8 +929,6 @@ class TestFailedTransitionIsRetried:
         assert kept is previous, "the next tick sees the run leave again and retries"
 
     async def test_the_work_items_refresh_runs_when_the_board_refresh_fails(self, tmp_path: Path) -> None:
-        from sova.dashboard.routers import agents
-
         refresh = AsyncMock(return_value=False)
         with (
             patch.object(agents, "refresh_board_snapshots", side_effect=RuntimeError("boom")),
@@ -974,8 +942,6 @@ class TestFailedTransitionIsRetried:
 class TestStepChangeReachesTheBoard:
     async def _tick(self, tmp_path: Path, current: dict, payloads: list[dict]) -> AsyncMock:
         """Build a board, then apply one producer tick; returns the broadcast mock."""
-        from sova.dashboard.routers import agents
-
         answers = iter(payloads)
 
         async def build(_project: Path, milestone: str = "", *, owner: str = "all") -> dict:
@@ -1065,8 +1031,6 @@ class TestPrFailurePauseLiftsOnInvalidation:
 
 class TestSeveralResponseHeads:
     def test_the_status_and_etag_come_from_the_last_head(self) -> None:
-        from sova.git.conditional import _split_response
-
         out = (
             "HTTP/1.1 100 Continue\r\n\r\nHTTP/2.0 301 Moved\r\nLocation: x\r\n\r\n"
             'HTTP/2.0 200 OK\r\nEtag: "z"\r\n\r\n[]'

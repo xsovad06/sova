@@ -7,7 +7,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from httpx import ASGITransport, AsyncClient
 
+from sova.config.models import OversightConfig
+from sova.dashboard.app import create_app
+from sova.oversight.agent import OversightAgent
 from sova.oversight.persona import (
     DEFAULT_PERSONA_TEMPLATE,
     PERSONA_FILENAME,
@@ -142,9 +146,6 @@ class TestOversightAgentPersona:
     @pytest.mark.asyncio
     async def test_persona_picks_up_file_changes(self, tmp_path: Path) -> None:
         """Verify persona is re-read each cycle (no caching)."""
-        from sova.config.models import OversightConfig
-        from sova.oversight.agent import OversightAgent
-
         persona_path = tmp_path / "persona.md"
         persona_path.write_text("# Version 1", encoding="utf-8")
 
@@ -194,10 +195,6 @@ class TestOversightAgentPersona:
 class TestPersonaEndpoints:
     @pytest.mark.asyncio
     async def test_get_persona_endpoint(self, tmp_path: Path) -> None:
-        from httpx import ASGITransport, AsyncClient
-
-        from sova.dashboard.app import create_app
-
         persona_path = tmp_path / "persona.md"
         persona_path.write_text("# Test Persona\nContent here.", encoding="utf-8")
 
@@ -230,10 +227,6 @@ class TestPersonaEndpoints:
 
     @pytest.mark.asyncio
     async def test_open_persona_no_editor(self, tmp_path: Path) -> None:
-        from httpx import ASGITransport, AsyncClient
-
-        from sova.dashboard.app import create_app
-
         app = create_app(project_dir=tmp_path)
 
         with (

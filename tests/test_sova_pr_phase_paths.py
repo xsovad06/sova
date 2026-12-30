@@ -11,6 +11,8 @@ from typer.testing import CliRunner
 
 from sova.cli.app import app
 from sova.cli.commands import pr_phases as cli
+from sova.cli.commands.pr import MERGE_SUBJECT_INVALID_TITLE
+from sova.config.models import IntegrationConfig
 from sova.git import pr_phases, required_checks
 from sova.git.pr import CheckConclusion, CheckStatus, CICheck
 from sova.git.pr_phases import PhaseError, Verdict
@@ -257,8 +259,6 @@ class TestMergeCommand:
 
     def test_the_subject_check_and_the_merge_share_the_resolved_method(self, tmp_path: Path) -> None:
         """One lookup decides both (#1709): the subject check must not fall back to a lookup of its own."""
-        from sova.config.models import IntegrationConfig
-
         subject = AsyncMock(return_value="")
         merge = AsyncMock(return_value=Verdict("MERGED", "PR #7 merged at abc"))
         resolved = AsyncMock(return_value=IntegrationConfig(merge_method="rebase"))
@@ -268,8 +268,6 @@ class TestMergeCommand:
         assert merge.await_args.kwargs["cfg"].merge_method == "rebase"
 
     def test_an_invalid_title_fails_the_merge(self, tmp_path: Path) -> None:
-        from sova.cli.commands.pr import MERGE_SUBJECT_INVALID_TITLE
-
         merge = AsyncMock()
         result = self.run(tmp_path, AsyncMock(side_effect=typer.Exit(code=MERGE_SUBJECT_INVALID_TITLE)), merge)
         assert "MERGE_FAILED: title invalid" in result.stdout

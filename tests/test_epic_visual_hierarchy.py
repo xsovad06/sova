@@ -9,6 +9,7 @@ import pytest
 from sova.adapters.base import Task, TaskState
 from sova.adapters.priority import Priority
 from sova.supervisor.dependency_graph import DependencyGraph
+from sova.supervisor.progression import TaskProgressionEngine
 
 
 def _task(
@@ -35,8 +36,6 @@ class TestEpicAutoClose:
     @pytest.mark.asyncio
     async def test_epic_not_closed_when_child_open(self) -> None:
         """Epic remains open when any child is not DONE."""
-        from sova.supervisor.progression import TaskProgressionEngine
-
         tasks = [
             _task(1, labels=["type: epic"], state=TaskState.TRIAGED, body=""),
             _task(2, state=TaskState.DONE, body="## Dependencies\n- #1\n"),
@@ -63,8 +62,6 @@ class TestEpicAutoClose:
     @pytest.mark.asyncio
     async def test_epic_without_children_not_closed(self) -> None:
         """Epic with no children is never auto-closed."""
-        from sova.supervisor.progression import TaskProgressionEngine
-
         tasks = [_task(1, labels=["type: epic"], state=TaskState.TRIAGED, body="")]
 
         mock_adapter = AsyncMock()
@@ -87,8 +84,6 @@ class TestEpicAutoClose:
     @pytest.mark.asyncio
     async def test_already_closed_epic_skipped(self) -> None:
         """Epic that is already DONE is not re-closed."""
-        from sova.supervisor.progression import TaskProgressionEngine
-
         tasks = [
             _task(1, labels=["type: epic"], state=TaskState.DONE, body=""),
             _task(2, state=TaskState.DONE, body="## Dependencies\n- #1\n"),
@@ -119,8 +114,6 @@ class TestEpicAutoClose:
         were being filtered out of the dependency graph, causing epics to
         never auto-close.
         """
-        from sova.supervisor.progression import TaskProgressionEngine
-
         # Epic #1 with unmilestoned DONE children #2 and #3
         tasks = [
             _task(1, labels=["type: epic"], state=TaskState.TRIAGED, body=""),
@@ -153,8 +146,6 @@ class TestEpicAutoClose:
     @pytest.mark.asyncio
     async def test_epic_close_transition_failure(self) -> None:
         """Epic transition failure is logged but doesn't raise."""
-        from sova.supervisor.progression import TaskProgressionEngine
-
         tasks = [
             _task(1, labels=["type: epic"], state=TaskState.TRIAGED, body=""),
             _task(2, state=TaskState.DONE, body="## Dependencies\n- #1\n"),
@@ -182,8 +173,6 @@ class TestEpicAutoClose:
     @pytest.mark.asyncio
     async def test_epic_graph_build_failure_returns_empty(self) -> None:
         """Graph build failure fails open with empty result list."""
-        from sova.supervisor.progression import TaskProgressionEngine
-
         mock_adapter = AsyncMock()
 
         engine = TaskProgressionEngine(

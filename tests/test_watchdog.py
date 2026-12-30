@@ -13,7 +13,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from structlog.testing import capture_logs
 
-from sova.config.models import WatchdogConfig
+from sova.config.loader import _NESTED_SECTIONS
+from sova.config.models import MemoryGuardConfig, WatchdogConfig
+from sova.config.settings_meta import GROUP_ORDER, GROUPS, META_BY_KEY
 from sova.supervisor.watchdog import (
     AgentWatchdog,
     AnomalySignal,
@@ -367,8 +369,6 @@ class TestScanOnce:
     ) -> None:
         """A hub watchdog has no request context: every session it opens names its project_dir, and the memory
         guard's newest run is stopped in that project's agent pool, never the default or start-directory one."""
-        from sova.config.models import MemoryGuardConfig
-
         project_dir = Path("/projects/proj-a")
         wd = AgentWatchdog(
             config=_make_config(),
@@ -521,20 +521,14 @@ class TestConfigValidation:
 
 class TestConfigRegistration:
     def test_watchdog_in_nested_sections(self) -> None:
-        from sova.config.loader import _NESTED_SECTIONS
-
         assert "watchdog" in _NESTED_SECTIONS
 
     def test_watchdog_in_settings_meta(self) -> None:
-        from sova.config.settings_meta import GROUP_ORDER, GROUPS, META_BY_KEY
-
         assert "agent_health" in GROUPS
         assert "agent_health" in GROUP_ORDER
         assert "watchdog.enabled" in META_BY_KEY
 
     def test_all_config_fields_have_meta(self) -> None:
-        from sova.config.settings_meta import META_BY_KEY
-
         expected_keys = [
             "watchdog.enabled",
             "watchdog.check_interval_seconds",
@@ -549,8 +543,6 @@ class TestConfigRegistration:
             assert key in META_BY_KEY, f"Missing settings meta for {key}"
 
     def test_memory_guard_runtime_action_in_settings_meta(self) -> None:
-        from sova.config.settings_meta import META_BY_KEY
-
         assert "memory_guard.runtime_action" in META_BY_KEY
 
 
@@ -560,8 +552,6 @@ class TestConfigRegistration:
 
 
 def _make_watchdog_with_memory_guard(**overrides: object) -> AgentWatchdog:
-    from sova.config.models import MemoryGuardConfig
-
     defaults = {"enabled": True, "warn_threshold_gb": 3.0, "block_threshold_gb": 1.5, "runtime_action": "warn"}
     defaults.update(overrides)
     return AgentWatchdog(config=_make_config(), project_dir=Path("/fake"), memory_guard=MemoryGuardConfig(**defaults))
@@ -663,8 +653,6 @@ class TestPruneCooldownsSentinel:
 
 class TestReloadConfigMemoryGuard:
     def test_reload_config_updates_memory_guard_when_given(self) -> None:
-        from sova.config.models import MemoryGuardConfig
-
         wd = _make_watchdog_with_memory_guard(runtime_action="warn")
         wd.reload_config(_make_config(), MemoryGuardConfig(runtime_action="stop_newest"))
         assert wd._memory_guard.runtime_action == "stop_newest"

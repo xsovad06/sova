@@ -16,9 +16,13 @@ from sova.awareness.providers.pr_status import (
     _build_merged_item,
     _classify_pr,
     _determine_pr_classification,
+    _fetch_merged_prs,
+    _fetch_open_prs,
+    _fetch_review_requested,
     _get_author,
     _parse_gh_timestamp,
     _resolve_targets,
+    _safe_fetch,
     _summarize_ci,
 )
 from sova.config.models import AwarenessConfig
@@ -540,7 +544,6 @@ class TestResolveTargets:
 @pytest.mark.asyncio
 async def test_safe_fetch_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     """Timeout returns empty list."""
-    from sova.awareness.providers.pr_status import _safe_fetch
 
     async def slow_fetch(*args, **kwargs):
         await asyncio.sleep(100)
@@ -557,7 +560,6 @@ async def test_safe_fetch_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.asyncio
 async def test_safe_fetch_exception(monkeypatch: pytest.MonkeyPatch) -> None:
     """Unexpected exception returns empty list."""
-    from sova.awareness.providers.pr_status import _safe_fetch
 
     async def broken_fetch(*args, **kwargs):
         raise RuntimeError("boom")
@@ -577,7 +579,6 @@ async def test_safe_fetch_exception(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.asyncio
 async def test_fetch_open_prs_parse_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     """Invalid JSON from gh pr list returns empty list."""
-    from sova.awareness.providers.pr_status import _fetch_open_prs
 
     async def mock_run(*args, env=None, **kwargs):
         return FakeShellResult(returncode=0, stdout="not json", stderr="")
@@ -590,7 +591,6 @@ async def test_fetch_open_prs_parse_failure(monkeypatch: pytest.MonkeyPatch) -> 
 @pytest.mark.asyncio
 async def test_fetch_review_requested_parse_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     """Invalid JSON from search returns empty set."""
-    from sova.awareness.providers.pr_status import _fetch_review_requested
 
     async def mock_run(*args, env=None, **kwargs):
         return FakeShellResult(returncode=0, stdout="not json", stderr="")
@@ -603,7 +603,6 @@ async def test_fetch_review_requested_parse_failure(monkeypatch: pytest.MonkeyPa
 @pytest.mark.asyncio
 async def test_fetch_review_requested_command_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     """Failed search command returns empty set."""
-    from sova.awareness.providers.pr_status import _fetch_review_requested
 
     async def mock_run(*args, env=None, **kwargs):
         return _fail("error")
@@ -616,7 +615,6 @@ async def test_fetch_review_requested_command_failure(monkeypatch: pytest.Monkey
 @pytest.mark.asyncio
 async def test_fetch_merged_prs_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     """Failed merged PR fetch returns empty list."""
-    from sova.awareness.providers.pr_status import _fetch_merged_prs
 
     async def mock_run(*args, env=None, **kwargs):
         return _fail("error")
@@ -629,7 +627,6 @@ async def test_fetch_merged_prs_failure(monkeypatch: pytest.MonkeyPatch) -> None
 @pytest.mark.asyncio
 async def test_fetch_merged_prs_parse_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     """Invalid JSON from merged PR list returns empty list."""
-    from sova.awareness.providers.pr_status import _fetch_merged_prs
 
     async def mock_run(*args, env=None, **kwargs):
         return FakeShellResult(returncode=0, stdout="not json", stderr="")
@@ -642,7 +639,6 @@ async def test_fetch_merged_prs_parse_failure(monkeypatch: pytest.MonkeyPatch) -
 @pytest.mark.asyncio
 async def test_fetch_open_prs_command_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     """Failed open PR list returns empty list."""
-    from sova.awareness.providers.pr_status import _fetch_open_prs
 
     async def mock_run(*args, env=None, **kwargs):
         return _fail("error")

@@ -9,15 +9,19 @@ import pytest
 from typer.testing import CliRunner
 
 from sova.adapters.base import Task, TaskState
+from sova.cli.app import app
 from sova.cli.commands.harden import (
     _build_harden_prompt,
     _detect_issue_type,
     _format_issues_summary,
     _load_issue_template,
     _load_project_docs,
+    _retriage_task,
     _strip_code_fences,
 )
 from sova.config.models import ProjectConfig
+from sova.llm.models import LLMResult
+from sova.utils.markdown import _is_atx_heading
 from sova.utils.markdown import strip_preamble as _strip_preamble
 
 runner = CliRunner()
@@ -155,16 +159,12 @@ class TestStripPreamble:
 
 class TestIsAtxHeading:
     def test_valid_headings(self) -> None:
-        from sova.utils.markdown import _is_atx_heading
-
         assert _is_atx_heading("# Title") is True
         assert _is_atx_heading("## Subtitle") is True
         assert _is_atx_heading("### Deep") is True
         assert _is_atx_heading("#") is True
 
     def test_invalid_headings(self) -> None:
-        from sova.utils.markdown import _is_atx_heading
-
         assert _is_atx_heading("#123") is False
         assert _is_atx_heading("#no-space") is False
         assert _is_atx_heading("##nope") is False
@@ -260,8 +260,6 @@ class TestBuildHardenPrompt:
 @pytest.mark.usefixtures("no_cli_provider_init")
 class TestHardenCommand:
     def test_harden_shows_in_app_help(self) -> None:
-        from sova.cli.app import app
-
         result = runner.invoke(app, ["--help"])
         assert result.exit_code == 0
         assert "harden" in result.output
@@ -270,9 +268,6 @@ class TestHardenCommand:
     @patch("sova.cli.commands.harden.create_adapter")
     @patch("sova.cli.commands.harden.load_config")
     def test_harden_single_issue(self, mock_config, mock_adapter_factory, mock_invoke) -> None:
-        from sova.cli.app import app
-        from sova.llm.models import LLMResult
-
         mock_config.return_value = ProjectConfig(github_repo="owner/repo")
         adapter = _mock_adapter()
         mock_adapter_factory.return_value = adapter
@@ -288,9 +283,6 @@ class TestHardenCommand:
     @patch("sova.cli.commands.harden.create_adapter")
     @patch("sova.cli.commands.harden.load_config")
     def test_harden_dry_run(self, mock_config, mock_adapter_factory, mock_invoke) -> None:
-        from sova.cli.app import app
-        from sova.llm.models import LLMResult
-
         mock_config.return_value = ProjectConfig(github_repo="owner/repo")
         adapter = _mock_adapter()
         mock_adapter_factory.return_value = adapter
@@ -313,9 +305,6 @@ class TestRetriageTask:
         across an LLM round trip), making a label change made during the
         enrichment call invisible to the stale-label strip.
         """
-        from sova.cli.commands.harden import _retriage_task
-        from sova.config.models import ProjectConfig
-
         task = Task(id="42", title="Test", body="old body", state=TaskState.BACKLOG, labels=["agent:ready"])
         adapter = AsyncMock()
         adapter.get_task.return_value = Task(
@@ -339,8 +328,6 @@ class TestRetriageTask:
         ],
     )
     async def test_transitions_to_the_state_the_verdict_maps_to(self, verdict: str, expected: TaskState) -> None:
-        from sova.cli.commands.harden import _retriage_task
-
         task = Task(
             id="42", title="Test", body="old", state=TaskState.NEEDS_SPEC, labels=["agent:ready", "agent:needs-spec"]
         )
@@ -358,8 +345,6 @@ class TestRetriageTask:
         adapter.get_task.assert_awaited_once_with("42")
 
     async def test_human_only_verdict_on_human_only_issue_is_idempotent(self) -> None:
-        from sova.cli.commands.harden import _retriage_task
-
         task = Task(id="42", title="Test", body="old", state=TaskState.HUMAN_ONLY, labels=["agent:human-only"])
         adapter = AsyncMock()
         adapter.get_task.return_value = task
@@ -371,8 +356,6 @@ class TestRetriageTask:
         adapter.transition_state.assert_awaited_once_with("42", TaskState.HUMAN_ONLY)
 
     async def test_uses_refetched_state_not_the_stale_snapshot(self) -> None:
-        from sova.cli.commands.harden import _retriage_task
-
         task = Task(id="42", title="Test", body="old", state=TaskState.TRIAGED)
         adapter = AsyncMock()
         adapter.get_task.return_value = Task(id="42", title="Test", body="old", state=TaskState.IN_PROGRESS)
@@ -382,8 +365,6 @@ class TestRetriageTask:
         adapter.transition_state.assert_not_awaited()
 
     async def test_write_transition_false_writes_no_state(self) -> None:
-        from sova.cli.commands.harden import _retriage_task
-
         task = Task(id="42", title="Test", body="old", state=TaskState.BACKLOG)
         adapter = AsyncMock()
         config = ProjectConfig(github_repo="o/r", triage={"write_transition": False})
@@ -393,8 +374,6 @@ class TestRetriageTask:
         adapter.transition_state.assert_not_awaited()
 
     async def test_skip_triage_touches_no_state(self) -> None:
-        from sova.cli.commands.harden import _retriage_task
-
         task = Task(id="42", title="Test", body="old", state=TaskState.BACKLOG)
         adapter = AsyncMock()
 
@@ -404,8 +383,6 @@ class TestRetriageTask:
         adapter.add_label.assert_not_awaited()
 
     async def test_transition_failure_is_not_reported_as_a_verdict(self) -> None:
-        from sova.cli.commands.harden import _retriage_task
-
         task = Task(id="42", title="Test", body="old", state=TaskState.BACKLOG)
         adapter = AsyncMock()
         adapter.get_task.return_value = task
@@ -453,8 +430,6 @@ class TestRetriageGuardReadsStateBeforeTheVerdictLabel:
     """The transition guard must see the issue's real state, not the one the verdict label implies."""
 
     async def test_state_is_read_once_before_any_label_write(self) -> None:
-        from sova.cli.commands.harden import _retriage_task
-
         adapter = _LabelDerivedAdapter(["agent:triaged"])
         calls: list[str] = []
         real_get, real_add = adapter.get_task, adapter.add_label

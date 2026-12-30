@@ -12,10 +12,13 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from httpx import AsyncClient
 
+from sova.runs import pool as agent_pool
 from tests.conftest import DASHBOARD_DIR, page_source
 from tests.dashboard_helpers import css_rule as _rule
 from tests.dashboard_helpers import phone_css_block as _phone_block
@@ -82,11 +85,6 @@ class TestPageScript:
     async def test_the_page_names_the_startup_projects_repo_not_the_working_directorys(
         self, client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from types import SimpleNamespace
-        from unittest.mock import patch
-
-        from sova.runs import pool as agent_pool
-
         monkeypatch.chdir(tmp_path)
         startup = tmp_path / "startup"
         monkeypatch.setattr(agent_pool, "_default_project_dir", startup)

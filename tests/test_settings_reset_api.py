@@ -13,7 +13,14 @@ from unittest.mock import patch
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy.exc import SQLAlchemyError
 
+from sova.config.loader import invalidate_config_cache
+from sova.dashboard.app import create_app
+from sova.dashboard.routers import settings as settings_router
+from sova.db.session import close_db, init_db_for_project
+from sova.runs import pool as agent_pool
+from sova.settings import store
 from tests.conftest import csrf_request_headers as _csrf_request_headers
 
 pytestmark = pytest.mark.usefixtures("migrated_db_from_template")
@@ -21,12 +28,6 @@ pytestmark = pytest.mark.usefixtures("migrated_db_from_template")
 
 @pytest.fixture
 async def startup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[tuple[AsyncClient, Path]]:
-    from sova.config.loader import invalidate_config_cache
-    from sova.dashboard.app import create_app
-    from sova.db.session import close_db, init_db_for_project
-    from sova.runs import pool as agent_pool
-    from sova.settings import store
-
     project = tmp_path / "startup-project"
     elsewhere = tmp_path / "elsewhere"
     (project / ".claude").mkdir(parents=True)
@@ -70,8 +71,6 @@ class TestResetRoute:
         self, startup: tuple[AsyncClient, Path], monkeypatch: pytest.MonkeyPatch, key: str, applied_as: str
     ) -> None:
         """A reset changes the value in effect just as a save does, so running components hear about it."""
-        from sova.dashboard.routers import settings as settings_router
-
         client, _project = startup
         if applied_as == "llm.routing":
             step = await client.post(
@@ -97,10 +96,6 @@ class TestResetRoute:
 
 class TestResetFailureStatuses:
     async def test_a_database_failure_is_a_503_a_client_may_retry(self, startup: tuple[AsyncClient, Path]) -> None:
-        from unittest.mock import patch
-
-        from sqlalchemy.exc import SQLAlchemyError
-
         client, _project = startup
         await _save(client, "max_parallel_agents", 5)
         with patch("sova.config.db_loader.delete_setting", side_effect=SQLAlchemyError("down")):
@@ -177,10 +172,6 @@ class TestModelsView:
         assert "deploy" in res.json()["detail"]
 
     async def test_a_database_failure_is_a_503_a_client_may_retry(self, startup: tuple[AsyncClient, Path]) -> None:
-        from unittest.mock import patch
-
-        from sqlalchemy.exc import SQLAlchemyError
-
         client, _project = startup
         with patch("sova.config.db_loader.save_setting", side_effect=SQLAlchemyError("down")):
             res = await client.post(

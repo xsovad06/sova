@@ -17,10 +17,13 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
+import sova.config.registry as reg_mod
+import sova.db.session as session_module
 from sova.dashboard.app import create_app
 from sova.db.models import TaskRun, TelemetryEvent
 from sova.db.session import get_session
 from sova.runs import mcp_token
+from sova.runs import pool as agent_pool
 from tests.conftest import csrf_request_headers
 
 pytestmark = pytest.mark.usefixtures("_dispose_project_engines", "migrated_db_from_template")
@@ -32,10 +35,6 @@ _TOML = '[project]\ngithub_repo = "test/repo"\ngithub_user = "testuser"\n\n[a2a]
 @pytest.fixture
 def projects(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
     """Two registered projects, each with its own database, and nothing else a session could fall back to."""
-    import sova.config.registry as reg_mod
-    import sova.db.session as session_module
-    from sova.runs import pool as agent_pool
-
     # A hub process never sets a startup project, but an earlier test's single-project app in this worker does.
     monkeypatch.setattr(agent_pool, "_default_project_dir", None)
     monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
