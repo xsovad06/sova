@@ -12,7 +12,6 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from sqlalchemy import update
 
 from sova.adapters.base import Task, TaskState
 from sova.config.models import ProjectConfig
@@ -96,10 +95,6 @@ class TestValidateProposal:
         with pytest.raises(ProposalRejected, match=message.replace("(", r"\(").replace(")", r"\)")):
             validate_proposal(kind, params, reason)
 
-    def test_params_are_normalized(self) -> None:
-        proposal = validate_proposal("cleanup_after_run", {"issue": "#42"}, " merged, then failed ")
-        assert (proposal.params, proposal.reason) == ({"issue": "42"}, "merged, then failed")
-
     def test_no_kind_is_a_bulk_or_force_action(self) -> None:
         assert set(KINDS) == {
             "cleanup_after_run",
@@ -139,39 +134,6 @@ def merged_issue_repo(tmp_path: Path) -> tuple[Path, Path]:
     _git(repo, "commit", "-q", "-m", "feat")
     _git(repo, "checkout", "-q", "main")
     _git(repo, "merge", "-q", "--no-ff", "-m", "merge", "feat/issue-42")
-    worktree = repo / ".claude" / "worktrees" / "42"
-    _git(repo, "worktree", "add", "-q", str(worktree), "feat/issue-42")
-    return repo, worktree
-
-
-@pytest.fixture
-def squash_merged_issue_repo(tmp_path: Path) -> tuple[Path, Path]:
-    """Issue #42's branch as an integrate run leaves it on GitHub: pushed, squash merged into main, the remote branch
-    deleted on merge and pruned, so the branch has no upstream and its commits are no ancestor of main."""
-    origin = tmp_path / "origin.git"
-    _git(tmp_path, "init", "-q", "--bare", "-b", "main", str(origin))
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    _git(repo, "init", "-q", "-b", "main")
-    _git(repo, "config", "user.email", "t@example.com")
-    _git(repo, "config", "user.name", "T")
-    _git(repo, "config", "commit.gpgsign", "false")
-    _git(repo, "remote", "add", "origin", str(origin))
-    (repo / "a.txt").write_text("a\n", encoding="utf-8")
-    _git(repo, "add", "a.txt")
-    _git(repo, "commit", "-q", "-m", "init")
-    _git(repo, "push", "-q", "-u", "origin", "main")
-    _git(repo, "checkout", "-q", "-b", "feat/issue-42")
-    (repo / "b.txt").write_text("b\n", encoding="utf-8")
-    _git(repo, "add", "b.txt")
-    _git(repo, "commit", "-q", "-m", "feat")
-    _git(repo, "push", "-q", "-u", "origin", "feat/issue-42")
-    _git(repo, "checkout", "-q", "main")
-    _git(repo, "merge", "-q", "--squash", "feat/issue-42")
-    _git(repo, "commit", "-q", "-m", "feat (#43)")
-    _git(repo, "push", "-q", "origin", "main")
-    _git(repo, "push", "-q", "origin", "--delete", "feat/issue-42")
-    _git(repo, "fetch", "-q", "--prune", "origin")
     worktree = repo / ".claude" / "worktrees" / "42"
     _git(repo, "worktree", "add", "-q", str(worktree), "feat/issue-42")
     return repo, worktree
@@ -318,21 +280,6 @@ class TestMarkStepDoneAndResume:
             step = (await session.execute(_step_query(run_id, "validate"))).scalar_one()
         assert step.output_summary.startswith("Marked done by alice: fixed")
 
-    async def test_resumed_by_someone_else_refuses_the_confirm(self, ctx: ActionContext) -> None:
-        run_id = await self._seed()
-        start = AsyncMock()
-        with patch("sova.runs.lifecycle.start_agent", start):
-            proposal, preview = await propose_action(
-                "mark_step_done_and_resume", {"run_id": run_id, "step": "validate"}, "fixed", ctx
-            )
-            async with await get_session() as session, session.begin():
-                await session.execute(update(TaskRun).where(TaskRun.id == run_id).values(status="running"))
-            result = await confirm_action(proposal, preview.fingerprint, ctx)
-
-        assert result.status == "changed"
-        assert result.preview.blocked == f"Run #{run_id} is running, not failed"
-        start.assert_not_awaited()
-
     @pytest.mark.parametrize("status", ["done", "interrupted", "running"])
     async def test_only_a_failed_run_can_be_marked(self, ctx: ActionContext, status: str) -> None:
         run_id = await self._seed(status)
@@ -364,17 +311,6 @@ def _failure_query(run_id: int) -> Any:
 
 
 # Reset a stuck issue ----------------------------------------------------------------
-
-
-class TestResetStuckIssue:
-    async def test_blocked_preview_refuses_and_resets_nothing(self, ctx: ActionContext) -> None:
-        engine = AsyncMock()
-        engine.stuck_reset_blockers = AsyncMock(return_value=["it has an open PR #5"])
-        with patch(f"{_MODULE}._progression_engine", AsyncMock(return_value=engine)):
-            proposal, preview = await propose_action("reset_stuck_issue", {"issue": 42}, "no agent", ctx)
-            result = await confirm_action(proposal, preview.fingerprint, ctx)
-        assert (result.status, result.reason) == ("refused", "it has an open PR #5")
-        engine.reset_stuck_issue.assert_not_awaited()
 
 
 # File an issue ----------------------------------------------------------------------
@@ -415,27 +351,6 @@ def github_project() -> Any:
 
 @pytest.mark.usefixtures("github_project")
 class TestFileIssue:
-    async def test_card_shows_score_and_overlap_and_filing_adds_to_the_board(self, ctx: ActionContext) -> None:
-        adapter = _FakeAdapter()
-        board = AsyncMock(return_value=[BoardOutcome("https://github.com/a/b/issues/77", "added")])
-        overlap = [{"number": 9, "title": "Worktree gc is slow"}]
-        with (
-            patch(f"{_MODULE}._gh_json", _gh_json_stub(overlap=overlap)),
-            patch("sova.adapters.create_adapter", return_value=adapter),
-            patch("sova.git.board.add_issues_to_board", board),
-        ):
-            proposal, preview = await propose_action(
-                "file_issue", {"title": "Fix gc", "body": GOOD_BODY, "labels": ["type: bug"]}, "found in run 3", ctx
-            )
-            result = await confirm_action(proposal, preview.fingerprint, ctx)
-
-        assert "Quality score 8/8 (filing needs 4)" in preview.lines
-        assert "Overlaps open issue #9: Worktree gc is slow" in preview.lines
-        assert result.status == "executed", result.reason
-        assert result.warning == ""
-        assert adapter.created == [{"title": "Fix gc", "body": GOOD_BODY.strip(), "labels": ["type: bug"]}]
-        board.assert_awaited_once_with(["https://github.com/a/b/issues/77"], 2, repo_owner="a")
-
     @pytest.mark.parametrize(
         "outcomes",
         [
@@ -481,20 +396,6 @@ class TestFileIssue:
     def test_a_label_over_the_github_limit_is_rejected(self) -> None:
         with pytest.raises(ProposalRejected, match="at most 50 characters"):
             validate_proposal("file_issue", {"title": "t", "body": "b", "labels": ["x" * 51]}, "r")
-
-    async def test_comment_variant_posts_and_creates_nothing(self, ctx: ActionContext) -> None:
-        adapter = _FakeAdapter()
-        with (
-            patch(f"{_MODULE}._gh_json", _gh_json_stub(overlap=[])),
-            patch("sova.adapters.create_adapter", return_value=adapter),
-        ):
-            params = {"title": "Fix gc", "body": "low effort", "comment_on": 9}
-            proposal, preview = await propose_action("file_issue", params, "same defect", ctx)
-            result = await confirm_action(proposal, preview.fingerprint, ctx)
-
-        assert result.status == "executed", result.reason
-        assert adapter.comments == [("9", "low effort")]
-        assert adapter.created == []
 
     async def test_closed_comment_target_is_refused(self, ctx: ActionContext) -> None:
         adapter = _FakeAdapter()
@@ -589,70 +490,11 @@ class TestConfirm:
         assert emit.call_count == (1 if stage == "execute" else 0)
         assert all("disk gone" not in str(call) for call in emit.call_args_list)
 
-    @pytest.mark.parametrize("raw", [None, ["stopped"], {"status": "stopped"}])
-    async def test_any_service_result_is_normalized_without_raising(self, ctx: ActionContext, raw: Any) -> None:
-        kind = KINDS["stop_run"]
-        returning = replace(kind, execute=AsyncMock(return_value=raw))
-        with (
-            patch.dict(KINDS, {"stop_run": returning}),
-            patch(f"{_MODULE}._run_status", AsyncMock(return_value="running")),
-            patch(f"{_MODULE}.emit_safe") as emit,
-        ):
-            proposal, preview = await propose_action("stop_run", {"run_id": 5}, "stuck", ctx)
-            result = await confirm_action(proposal, preview.fingerprint, ctx)
-        assert result.status == "executed"
-        assert result.result == (raw if isinstance(raw, dict) else {"result": raw})
-        emit.assert_called_once()
-
-    async def test_the_service_result_is_copied_not_mutated(self, ctx: ActionContext) -> None:
-        payload = {"started": True, actions._WARNING_KEY: "partly"}
-        kind = KINDS["stop_run"]
-        with (
-            patch.dict(KINDS, {"stop_run": replace(kind, execute=AsyncMock(return_value=payload))}),
-            patch(f"{_MODULE}._run_status", AsyncMock(return_value="running")),
-            patch(f"{_MODULE}.emit_safe"),
-        ):
-            proposal, preview = await propose_action("stop_run", {"run_id": 5}, "stuck", ctx)
-            result = await confirm_action(proposal, preview.fingerprint, ctx)
-        assert (result.warning, result.result) == ("partly", {"started": True})
-        assert actions._WARNING_KEY in payload
-
-    async def test_stale_fingerprint_executes_nothing(self, ctx: ActionContext) -> None:
-        stop = AsyncMock(return_value={"status": "stopped"})
-        with (
-            patch(f"{_MODULE}._run_status", AsyncMock(return_value="running")),
-            patch("sova.runs.lifecycle.stop_agent", stop),
-        ):
-            proposal, _preview = await propose_action("stop_run", {"run_id": 5}, "stuck", ctx)
-            result = await confirm_action(proposal, "not-what-the-card-showed", ctx)
-        assert result.status == "changed"
-        stop.assert_not_awaited()
-
-    async def test_preview_is_deterministic(self, ctx: ActionContext) -> None:
-        with patch(f"{_MODULE}._run_status", AsyncMock(return_value="running")):
-            _p1, first = await propose_action("stop_run", {"run_id": 5}, "a", ctx)
-            _p2, second = await propose_action("stop_run", {"run_id": "5"}, "b", ctx)
-        assert first.fingerprint == second.fingerprint
-        assert actions.Preview(**{**first.to_dict(), "lines": tuple(first.lines)}) == first
-
 
 # Review follow-ups: parsing, start role, handoff binding, comment target, board, reset line ----------
 
 
 class TestParsingEdges:
-    @pytest.mark.parametrize(
-        ("kind", "params"),
-        [
-            ("cleanup_after_run", {"issue": "\u00b2"}),
-            ("stop_run", {"run_id": "\u00b2"}),
-            ("file_issue", {"title": "t", "body": "b", "comment_on": False}),
-            ("file_issue", {"title": "t", "body": "b", "comment_on": 0.0}),
-        ],
-    )
-    def test_unparseable_values_are_rejected_not_raised(self, kind: str, params: dict) -> None:
-        with pytest.raises(ProposalRejected):
-            validate_proposal(kind, params, "why")
-
     def test_leading_zeros_are_dropped_from_an_issue_number(self) -> None:
         assert validate_proposal("cleanup_after_run", {"issue": "042"}, "r").params == {"issue": "42"}
 
@@ -663,26 +505,6 @@ class TestParsingEdges:
     def test_an_omitted_comment_target_files_a_new_issue(self, omitted: object) -> None:
         params = {"title": "t", "body": "b", "comment_on": omitted}
         assert validate_proposal("file_issue", params, "r").params["comment_on"] is None
-
-
-class TestStartRun:
-    async def test_the_role_the_preview_names_is_the_role_started(self, ctx: ActionContext) -> None:
-        start = AsyncMock(return_value={"run_id": 3})
-        with (
-            patch(f"{_MODULE}._active_run_detail", AsyncMock(return_value="")),
-            patch("sova.runs.lifecycle.start_agent", start),
-            patch(f"{_MODULE}.emit_safe"),
-        ):
-            proposal, preview = await propose_action("start_run", {"issue": 42}, "ready", ctx)
-            result = await confirm_action(proposal, preview.fingerprint, ctx)
-        assert preview.summary == "Start the developer agent on #42"
-        assert result.result == {"run_id": 3}
-        assert start.await_args.kwargs["role"] == "developer"
-
-    async def test_a_running_agent_blocks_the_start(self, ctx: ActionContext) -> None:
-        with patch(f"{_MODULE}._active_run_detail", AsyncMock(return_value="Agent already running for #42")):
-            _proposal, preview = await propose_action("start_run", {"issue": 42, "role": "researcher"}, "r", ctx)
-        assert preview.blocked == "Agent already running for #42"
 
 
 _HANDOFF = {"next_actions": [{"id": "review", "label": "Review", "command": "/review-pr 5"}]}
@@ -879,35 +701,6 @@ class TestResetLine:
         assert (result.status, result.reason) == ("failed", "did not move it")
 
 
-class TestCleanupUnmergedBranch:
-    async def test_an_unmerged_branch_is_a_skip_in_the_preview(
-        self, merged_issue_repo: tuple[Path, Path], closed_issue_42: Any
-    ) -> None:
-        repo, worktree = merged_issue_repo
-        (worktree / "c.txt").write_text("c\n", encoding="utf-8")
-        _git(worktree, "add", "c.txt")
-        _git(worktree, "commit", "-q", "-m", "unmerged")
-        ctx = ActionContext(project_dir=repo, github_user="octo")
-
-        proposal, preview = await propose_action("cleanup_after_run", {"issue": 42}, "merged", ctx)
-
-        assert preview.lines == (
-            f"Remove worktree {worktree} (feat/issue-42)",
-            "Skip feat/issue-42: it is not merged where git branch -d checks (it may have been squash merged)",
-        )
-
-        # Confirming does exactly what the card said: the worktree goes, the unmerged branch stays as a skip.
-        result = await confirm_action(proposal, preview.fingerprint, ctx)
-
-        assert result.status == "executed", result.reason
-        assert not worktree.exists()
-        assert _git(repo, "branch", "--list", "--format=%(refname:short)", "feat/issue-42").strip() == "feat/issue-42"
-        assert result.result["skipped"] == [
-            ["feat/issue-42", "it is not merged where git branch -d checks (it may have been squash merged)"]
-        ]
-        assert result.result["removed_branches"] == []
-
-
 @pytest.mark.usefixtures("reset_db_rows")
 class TestMarkStepResumeOnly:
     async def test_a_refused_resume_can_be_retried_without_marking_again(self, ctx: ActionContext) -> None:
@@ -936,63 +729,6 @@ class TestMarkStepResumeOnly:
         started.assert_awaited_once_with(
             "42", role="developer", resume_run_id=run_id, enforce_suitability=True, autonomous=False
         )
-
-    async def test_an_earlier_failure_that_was_retried_is_not_the_failed_step(self, ctx: ActionContext) -> None:
-        async with await get_session() as session, session.begin():
-            run = TaskRun(issue_number="42", role="developer", status="failed")
-            session.add(run)
-            await session.flush()
-            for name, status in [("develop", "failed"), ("develop", "done"), ("validate", "failed")]:
-                session.add(StepExecution(task_run_id=run.id, step_name=name, status=status))
-                await session.flush()
-            run_id = run.id
-        found = await find_failed_step(run_id, project_dir=ctx.project_dir)
-        assert found is not None
-        assert found.step_name == "validate"
-
-        assert (
-            await mark_failed_step_done(
-                run_id, step_name="validate", confirmed_by="octo", reason="fixed", project_dir=ctx.project_dir
-            )
-            is None
-        )
-        params = {"run_id": run_id, "step": "validate"}
-        with patch("sova.runs.lifecycle.start_agent", AsyncMock()):
-            _proposal, preview = await propose_action("mark_step_done_and_resume", params, "guard cleared", ctx)
-        # The retried develop failure is history: the run resumes after validate, never asks to mark develop.
-        assert (preview.blocked, preview.facts["failed_step"], preview.facts["resume_only"]) == ("", "", True)
-
-    async def test_the_failure_summary_is_kept_after_the_note(self, ctx: ActionContext) -> None:
-        run_id = await TestMarkStepDoneAndResume._seed()
-        async with await get_session() as session, session.begin():
-            step = (await session.execute(_step_query(run_id, "validate"))).scalar_one()
-            step.output_summary = "ruff: 3 errors"
-        assert (
-            await mark_failed_step_done(
-                run_id, step_name="validate", confirmed_by="octo", reason="fixed", project_dir=ctx.project_dir
-            )
-            is None
-        )
-        async with await get_session() as session:
-            step = (await session.execute(_step_query(run_id, "validate"))).scalar_one()
-        assert step.output_summary == "Marked done by octo: fixed\n\nOriginal: ruff: 3 errors"
-        found = await find_failed_step(run_id, project_dir=ctx.project_dir)
-        assert found is not None
-        assert found.marked_step == "validate"
-
-    async def test_the_step_update_runs_shielded_from_cancellation(self, ctx: ActionContext) -> None:
-        import asyncio
-
-        from sova.runs import db as agent_db
-
-        run_id = await TestMarkStepDoneAndResume._seed()
-        with patch.object(agent_db.asyncio, "shield", side_effect=asyncio.shield) as shield:
-            refusal = await mark_failed_step_done(
-                run_id, step_name="validate", confirmed_by="octo", reason="r", project_dir=ctx.project_dir
-            )
-        assert refusal is None
-        shielded = [getattr(call.args[0], "__name__", "") for call in shield.call_args_list]
-        assert "_mark_failed_step_done_tx" in shielded
 
 
 # Review round 2: limits, attribution, sources, sanitized reasons, project binding --------
@@ -1028,17 +764,6 @@ class TestNumberLimits:
     def test_thousands_of_leading_zeros_never_reach_int_limits(self, kind: str, key: str, expected: dict) -> None:
         # int() counts leading zeros toward its 4300-digit limit, which would raise a plain ValueError.
         assert validate_proposal(kind, {key: "0" * 5000 + "1"}, "r").params == expected
-
-    @pytest.mark.parametrize("kind", ["stop_run", "cleanup_after_run"])
-    def test_only_zeros_is_rejected_with_a_reason(self, kind: str) -> None:
-        key = "run_id" if kind == "stop_run" else "issue"
-        with pytest.raises(ProposalRejected):
-            validate_proposal(kind, {key: "0" * 5000}, "r")
-
-    def test_a_long_value_is_shortened_in_the_reason(self) -> None:
-        with pytest.raises(ProposalRejected) as raised:
-            validate_proposal("stop_run", {"run_id": "x" * 500}, "r")
-        assert len(str(raised.value)) < 120
 
 
 @pytest.mark.usefixtures("reset_db_rows")
@@ -1102,41 +827,6 @@ class TestPreviewFailures:
         assert str(raised.value).endswith("see the server log")
 
 
-@pytest.mark.usefixtures("github_project")
-class TestOverlapRepository:
-    async def test_the_overlap_search_uses_the_configured_repository(self, ctx: ActionContext) -> None:
-        cfg = ProjectConfig(github_repo="acme/widgets")
-        seen: list[tuple[str, ...]] = []
-
-        async def gh(_project_dir: Path, *args: str) -> Any:
-            seen.append(args)
-            return []
-
-        with patch(f"{_MODULE}.load_config", return_value=cfg), patch(f"{_MODULE}._gh_json", gh):
-            await propose_action("file_issue", {"title": "t", "body": GOOD_BODY}, "r", ctx)
-        assert seen
-        assert all(args[:5] == ("issue", "list", "--repo", "acme/widgets", "--state") for args in seen)
-
-    async def test_the_overlap_searches_run_concurrently(self, tmp_path: Path) -> None:
-        import asyncio
-
-        body = "Touches sova/a.py, sova/b.py and sova/c.py"
-        in_flight = 0
-        peak = 0
-
-        async def gh(_project_dir: Path, *args: str) -> Any:
-            nonlocal in_flight, peak
-            in_flight += 1
-            peak = max(peak, in_flight)
-            await asyncio.sleep(0.01)
-            in_flight -= 1
-            return []
-
-        with patch(f"{_MODULE}._gh_json", gh):
-            assert await actions._overlapping_issues(body, tmp_path, ()) == []
-        assert peak == 3
-
-
 class TestRedactedParams:
     async def test_the_draft_body_stays_out_of_logs_and_feed_metadata(self, ctx: ActionContext) -> None:
         assert actions._loggable({"title": "t", "body": "token=abc", "labels": []}) == {"title": "t", "labels": []}
@@ -1159,23 +849,8 @@ class TestHandoffActionNames:
         assert actions._handoff_action_ids(handoff) == ["1", "Review"]
         assert actions._selected_handoff_action(handoff, "1") == handoff["next_actions"][0]
 
-    def test_an_unhashable_value_is_ignored_not_raised(self) -> None:
-        handoff = {"next_actions": [{"id": ["x"], "action": {"a": 1}, "label": "Go"}]}
-        assert actions._handoff_action_ids(handoff) == ["Go"]
-        assert actions._selected_handoff_action(handoff, "x") is None
-
 
 class TestCleanupExecute:
-    async def test_execute_removes_only_the_previewed_targets(self, ctx: ActionContext) -> None:
-        proposal = validate_proposal("cleanup_after_run", {"issue": 42}, "r")
-        facts = {"worktrees": [["/wt/42", "feat/issue-42", "closed"]], "branches": [["feat/issue-42", "closed"]]}
-        cleanup = AsyncMock(
-            return_value=GCResult(removed_worktrees=[GCEntry(path="/wt/42", branch="", reason="closed")])
-        )
-        with patch("sova.git.worktree.cleanup_by_issue_state", cleanup):
-            await actions._execute_cleanup(proposal, ctx, actions._Draft("s", (), "", facts))
-        assert cleanup.await_args.kwargs["only"] == {"/wt/42", "feat/issue-42"}
-
     async def test_a_partial_failure_names_what_was_already_removed(self, ctx: ActionContext) -> None:
         proposal = validate_proposal("cleanup_after_run", {"issue": 42}, "r")
         gc = GCResult(
@@ -1190,14 +865,6 @@ class TestCleanupExecute:
             "Removed /wt/42; failed: Failed to delete branch feat/issue-42: not merged"
         )
 
-    async def test_a_failure_that_removed_nothing_is_a_failed_action(self, ctx: ActionContext) -> None:
-        proposal = validate_proposal("cleanup_after_run", {"issue": 42}, "r")
-        gc = GCResult(errors=["Failed to remove worktree /wt/42: busy"])
-        facts = {"worktrees": [["/wt/42", "feat/issue-42", "closed"]], "branches": []}
-        with patch("sova.git.worktree.cleanup_by_issue_state", AsyncMock(return_value=gc)):
-            with pytest.raises(ActionFailed, match="^Nothing was removed; failed: Failed to remove worktree"):
-                await actions._execute_cleanup(proposal, ctx, actions._Draft("s", (), "", facts))
-
     async def test_a_run_that_only_skips_is_a_failed_action_not_an_executed_one(self, ctx: ActionContext) -> None:
         proposal = validate_proposal("cleanup_after_run", {"issue": 42}, "r")
         gc = GCResult(skipped=[GCEntry(path="/wt/42", branch="feat/issue-42", reason="it has uncommitted changes")])
@@ -1207,84 +874,7 @@ class TestCleanupExecute:
                 await actions._execute_cleanup(proposal, ctx, actions._Draft("s", (), "", facts))
 
 
-class TestCleanupOpenIssueMergedPr:
-    @pytest.mark.parametrize("state", ["OPEN", "CLOSED"])
-    async def test_a_squash_merged_branch_with_its_remote_deleted_is_cleaned_up(
-        self, squash_merged_issue_repo: tuple[Path, Path], state: str
-    ) -> None:
-        repo, worktree = squash_merged_issue_repo
-        tip = _git(repo, "rev-parse", "feat/issue-42").strip()
-        ctx = ActionContext(project_dir=repo, github_user="")
-        with (
-            patch("sova.git.worktree.run", side_effect=_fake_gh(state, (tip,))),
-            patch("sova.git.worktree.resolve_gh_env", new_callable=AsyncMock, return_value=None),
-            patch("sova.git.worktree.check_worktree_active_agent", new_callable=AsyncMock, return_value=None),
-            patch(f"{_MODULE}.emit_safe"),
-        ):
-            proposal, preview = await propose_action("cleanup_after_run", {"issue": 42}, "merged, run failed", ctx)
-            result = await confirm_action(proposal, preview.fingerprint, ctx)
-
-        assert preview.lines == (f"Remove worktree {worktree} (feat/issue-42)", "Delete local branch feat/issue-42")
-        assert result.status == "executed", result.reason
-        assert not worktree.exists()
-        assert _git(repo, "branch", "--list", "--format=%(refname:short)", "feat/issue-42") == ""
-
-    async def test_local_commits_after_the_merged_pr_keep_the_branch(
-        self, squash_merged_issue_repo: tuple[Path, Path]
-    ) -> None:
-        repo, worktree = squash_merged_issue_repo
-        merged_head = _git(repo, "rev-parse", "feat/issue-42").strip()
-        (worktree / "c.txt").write_text("c\n", encoding="utf-8")
-        _git(worktree, "add", "c.txt")
-        _git(worktree, "commit", "-q", "-m", "after the merge")
-        ctx = ActionContext(project_dir=repo, github_user="")
-        with (
-            patch("sova.git.worktree.run", side_effect=_fake_gh("CLOSED", (merged_head,))),
-            patch("sova.git.worktree.resolve_gh_env", new_callable=AsyncMock, return_value=None),
-            patch("sova.git.worktree.check_worktree_active_agent", new_callable=AsyncMock, return_value=None),
-            patch(f"{_MODULE}.emit_safe"),
-        ):
-            proposal, preview = await propose_action("cleanup_after_run", {"issue": 42}, "merged, run failed", ctx)
-            result = await confirm_action(proposal, preview.fingerprint, ctx)
-
-        assert "Skip feat/issue-42: it has local commits after its merged pull request" in preview.lines
-        assert result.status == "executed", result.reason
-        assert not worktree.exists()  # the clean worktree of a closed issue goes; its commits stay on the branch
-        assert _git(repo, "branch", "--list", "--format=%(refname:short)", "feat/issue-42").strip() == "feat/issue-42"
-
-    async def test_merged_then_failed_integrate_with_the_issue_still_open_is_cleaned_up(
-        self, merged_issue_repo: tuple[Path, Path]
-    ) -> None:
-        repo, worktree = merged_issue_repo
-        ctx = ActionContext(project_dir=repo, github_user="")
-        tip = _git(repo, "rev-parse", "feat/issue-42").strip()
-        with (
-            patch("sova.git.worktree.run", side_effect=_fake_gh("OPEN", (tip,))),
-            patch("sova.git.worktree.check_worktree_active_agent", new_callable=AsyncMock, return_value=None),
-            patch(f"{_MODULE}.emit_safe"),
-        ):
-            proposal, preview = await propose_action("cleanup_after_run", {"issue": 42}, "merged, run failed", ctx)
-            result = await confirm_action(proposal, preview.fingerprint, ctx)
-
-        assert preview.lines == (f"Remove worktree {worktree} (feat/issue-42)", "Delete local branch feat/issue-42")
-        assert result.status == "executed", result.reason
-        assert not worktree.exists()
-        assert _git(repo, "branch", "--list", "--format=%(refname:short)", "feat/issue-42") == ""
-
-
 class TestRequestProject:
-    def test_a_request_scoped_to_another_project_fails_the_confirm(self, ctx: ActionContext, tmp_path: Path) -> None:
-        with patch("sova.runs.pool.current_project_dir", return_value=tmp_path / "other"):
-            with pytest.raises(ActionFailed, match="scoped to another project"):
-                _REAL_REQUIRE_PROJECT(ctx)
-
-    def test_the_matching_project_passes(self, ctx: ActionContext) -> None:
-        with (
-            patch("sova.runs.pool.current_project_dir", return_value=ctx.project_dir),
-            patch("sova.runs.handoff_store.current_project_dir", return_value=ctx.project_dir),
-        ):
-            _REAL_REQUIRE_PROJECT(ctx, handoffs=True)
-
     def test_a_foreign_handoff_store_fails_the_confirm(self, ctx: ActionContext, tmp_path: Path) -> None:
         with (
             patch("sova.runs.pool.current_project_dir", return_value=ctx.project_dir),

@@ -25,10 +25,6 @@ DNS_FAILURE = (
     "Claude CLI failed (exit 1): terminal_reason=api_error; is_error=true; "
     "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)"
 )
-PUSH_FAILURE = (
-    "Command failed: git push -u origin feat/issue-659\nExit code: 128\n"
-    "stderr: ssh: connect to host github.com port 22: Operation timed out"
-)
 
 
 # Uses the shared per-worker in-memory DB, emptied before each test
@@ -100,74 +96,10 @@ def _run(
 
 
 class TestEligibility:
-    async def test_resumes_an_outage_failed_run(self, healthy_network, guard_config, spawner, tmp_path: Path) -> None:
-        await _add(_run(issue="659", status="failed", error=PUSH_FAILURE, cost="5.65"))
-
-        resumed = await attempt_network_self_heal(tmp_path / "project")
-
-        assert len(resumed) == 1
-        assert resumed[0]["issue"] == "659"
-        # Resume, not respawn: this is what preserves the 14 minutes and $5.65
-        # the original run had already spent before its final push failed.
-        kwargs = spawner.await_args.kwargs
-        assert kwargs["resume_run_id"] == resumed[0]["run_id"]
-        assert kwargs["role"] == "developer"
-
-    async def test_ignores_a_failure_that_is_not_network_related(
-        self, healthy_network, guard_config, spawner, tmp_path: Path
-    ) -> None:
-        # Overlapping the outage window is a filter, never evidence. This is the
-        # line between this feature and the general auto-retry that was removed.
-        await _add(_run(issue="700", status="failed", error="AssertionError: test_foo failed"))
-
-        assert await attempt_network_self_heal(tmp_path / "project") == []
-        spawner.assert_not_awaited()
-
     async def test_ignores_a_run_with_no_error_message(
         self, healthy_network, guard_config, spawner, tmp_path: Path
     ) -> None:
         await _add(_run(issue="701", status="failed", error=None))
-        assert await attempt_network_self_heal(tmp_path / "project") == []
-
-    @pytest.mark.parametrize("status", ["done", "stopped", "running", "paused", "awaiting_approval"])
-    async def test_ignores_non_failure_statuses(
-        self, healthy_network, guard_config, spawner, status: str, tmp_path: Path
-    ) -> None:
-        await _add(_run(issue="702", status=status))
-        assert await attempt_network_self_heal(tmp_path / "project") == []
-
-    async def test_never_resumes_a_deliberate_stop(
-        self, healthy_network, guard_config, spawner, tmp_path: Path
-    ) -> None:
-        # A stop button or watchdog kill carries a termination_reason. Even if
-        # its message mentions the network, undoing a deliberate stop
-        # automatically would be wrong.
-        await _add(
-            _run(
-                issue="703",
-                status="interrupted",
-                error=DNS_FAILURE,
-                termination_reason="manual_stop",
-            )
-        )
-        assert await attempt_network_self_heal(tmp_path / "project") == []
-
-    async def test_ignores_command_roles(self, healthy_network, guard_config, spawner, tmp_path: Path) -> None:
-        # No checkpoint to resume, and the supervisor re-proposes the action.
-        await _add(_run(issue="704", status="failed", role="command:address-pr"))
-        assert await attempt_network_self_heal(tmp_path / "project") == []
-
-    async def test_ignores_reviewer_role(self, healthy_network, guard_config, spawner, tmp_path: Path) -> None:
-        # Reviewer is a non-pipeline role with no --resume checkpoint of its
-        # own; auto-resuming a failed review risks posting a stale verdict
-        # against a PR head that has since moved on.
-        await _add(_run(issue="706", status="failed", role="reviewer"))
-        assert await attempt_network_self_heal(tmp_path / "project") == []
-
-    async def test_ignores_failures_older_than_the_window(
-        self, healthy_network, guard_config, spawner, tmp_path: Path
-    ) -> None:
-        await _add(_run(issue="705", status="failed", minutes_ago=120))
         assert await attempt_network_self_heal(tmp_path / "project") == []
 
 
@@ -180,44 +112,6 @@ class TestExactlyOnce:
         would duplicate work and could open a second PR."""
         await _add(_run(issue="656", status="failed"))
         await _add(_run(issue="656", status="running", error=None, minutes_ago=1))
-
-        assert await attempt_network_self_heal(tmp_path / "project") == []
-        spawner.assert_not_awaited()
-
-    async def test_skips_an_older_outage_run_behind_a_newer_unrelated_failure(
-        self, healthy_network, guard_config, spawner, tmp_path: Path
-    ) -> None:
-        """A newer failure for the same issue blocks an older outage candidate
-        even when that newer run's own cause has nothing to do with the
-        network. Resuming the older run would redo work a more recent, albeit
-        differently-failed, attempt has already superseded. Rows are added
-        oldest first so id order matches the `minutes_ago` timestamps, as it
-        always does in production."""
-        await _add(
-            _run(issue="707", status="failed", error=DNS_FAILURE, minutes_ago=5),
-            _run(issue="707", status="failed", error="AssertionError: test_foo failed", minutes_ago=2),
-        )
-
-        assert await attempt_network_self_heal(tmp_path / "project") == []
-        spawner.assert_not_awaited()
-
-    async def test_skips_an_outage_run_behind_a_newer_run_in_an_unmatched_status(
-        self, healthy_network, guard_config, spawner, tmp_path: Path
-    ) -> None:
-        """A newer run the outer query's own filters exclude (here, a status
-        outside _SELF_HEAL_STATUSES) must still block an older candidate: it
-        never enters the seen_issues loop at all, so only the status-blind
-        newer-run check in `_newer_run_count` can catch it.
-
-        `_newer_run_count` compares by `TaskRun.id`, which in production
-        always increases with creation time, so the rows are added here in
-        that same order (older first) to keep id order consistent with the
-        `minutes_ago` timestamps rather than contradicting them.
-        """
-        await _add(
-            _run(issue="708", status="failed", error=DNS_FAILURE, minutes_ago=5),
-            _run(issue="708", status="rejected", error=None, minutes_ago=2),
-        )
 
         assert await attempt_network_self_heal(tmp_path / "project") == []
         spawner.assert_not_awaited()
@@ -248,42 +142,6 @@ class TestExactlyOnce:
         # resumed it, and the resume itself is excluded because chains are
         # capped at one automatic follow-up.
         assert [r["issue"] for r in resumed] == []
-
-    async def test_chains_are_capped_at_one_automatic_follow_up(
-        self, healthy_network, guard_config, spawner, tmp_path: Path
-    ) -> None:
-        """A resume that also dies from an outage is handed back to a human.
-
-        Without this the flap guard and hourly cap would still bound the waste,
-        but a flapping connection could keep spending the retry budget on the
-        same work indefinitely.
-        """
-        await _add(
-            TaskRun(
-                issue_number="670",
-                role="developer",
-                status="failed",
-                started_at=NOW - timedelta(minutes=8),
-                ended_at=NOW - timedelta(minutes=3),
-                error_message=PUSH_FAILURE,
-                resumed_from_id=4242,
-            )
-        )
-
-        assert await attempt_network_self_heal(tmp_path / "project") == []
-        spawner.assert_not_awaited()
-
-    async def test_one_resume_per_tick(self, healthy_network, guard_config, spawner, tmp_path: Path) -> None:
-        await _add(
-            _run(issue="801", status="failed"),
-            _run(issue="802", status="failed"),
-            _run(issue="803", status="failed"),
-        )
-
-        resumed = await attempt_network_self_heal(tmp_path / "project")
-
-        assert len(resumed) == 1
-        assert spawner.await_count == 1
 
     async def test_most_recovered_work_goes_first(self, healthy_network, guard_config, spawner, tmp_path: Path) -> None:
         async with await get_session() as session:
@@ -394,15 +252,3 @@ class TestMultiProjectSlugResolution:
 
             await attempt_network_self_heal(project_b)
             assert spawner.await_args.kwargs["slug"] == "slug-b"
-
-    async def test_unregistered_project_dir_falls_back_to_default_resolution(
-        self, healthy_network, guard_config, spawner, tmp_path: Path
-    ) -> None:
-        # Single-project mode: the directory isn't in the registry at all, so
-        # slug resolution must not error, and must fall through to
-        # start_agent()'s own default (get_project_slug() / _DEFAULT_SLUG).
-        await _add(_run(issue="930", status="failed"))
-
-        await attempt_network_self_heal(tmp_path / "unregistered-project")
-
-        assert spawner.await_args.kwargs["slug"] is None

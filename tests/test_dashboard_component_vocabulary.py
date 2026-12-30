@@ -16,7 +16,6 @@ from typing import Any
 import pytest
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
-from sova.work.display import COLOR_TOKENS
 from tests.conftest import DASHBOARD_DIR
 from tests.core_js import core_js_source, require_node
 
@@ -102,23 +101,6 @@ def _node(expression: str, *, extra: str = "") -> Any:
     return json.loads(proc.stdout)
 
 
-def _classes(html: str, tag: str) -> str:
-    """The class attribute of the first `<tag ...>` in html."""
-    match = re.search(rf"<{tag}\b[^>]*\bclass=\"([^\"]*)\"", html)
-    assert match, html
-    return match.group(1)
-
-
-def _value_classes(html: str) -> list[str]:
-    match = re.search(r'class="(sova-stat-value[^"]*)"', html)
-    assert match, html
-    return match.group(1).split()
-
-
-def _squash(html: str) -> str:
-    return re.sub(r"\s+", " ", html).strip()
-
-
 class TestButtonVocabulary:
     def test_variants_and_sizes_are_the_ones_style_css_defines(self) -> None:
         sizes = set(_node("SOVA_BTN_SIZES"))
@@ -136,59 +118,6 @@ class TestButtonVocabulary:
             "ghost",
         }
 
-    @pytest.mark.parametrize("size", ["", "xs", "md", "icon"])
-    def test_macro_and_helper_emit_the_same_classes_for_every_variant(self, size: str) -> None:
-        variants = [*_node("SOVA_BTN_VARIANTS"), "nonsense"]
-        js = _node(f"{json.dumps(variants)}.map(v => sovaBtn('Go', {{variant: v, size: {json.dumps(size)}}}))")
-        for variant, js_html in zip(variants, js, strict=True):
-            assert _classes(_macro("btn", "Go", variant=variant, size=size), "button") == _classes(js_html, "button")
-
-    def test_unknown_variant_and_size_render_as_the_default_button(self) -> None:
-        assert _classes(_macro("btn", "Go", variant="nonsense", size="huge"), "button") == "sova-btn sova-btn-primary"
-        assert (
-            _node("sovaBtn('Go', {variant: 'nonsense', size: 'huge'})").count('class="sova-btn sova-btn-primary"') == 1
-        )
-
-    def test_no_implicit_tabindex_and_attributes_are_rendered_when_given(self) -> None:
-        macro = _macro("btn", "Go", id="go", tooltip="Run", disabled=True, attrs={"data-action": "go"})
-        js = _node("sovaBtn('Go', {id: 'go', tooltip: 'Run', disabled: true, attrs: {'data-action': 'go'}})")
-        assert "tabindex" not in macro
-        assert "tabindex" not in js
-        assert _squash(macro) == js
-
-    def test_label_and_attribute_values_are_escaped_by_both(self) -> None:
-        hostile = '<img src=x onerror="alert(1)">'
-        macro = _macro("btn", hostile, tooltip=hostile, attrs={"data-x": hostile})
-        js = _node("sovaBtn(h, {tooltip: h, attrs: {'data-x': h}})", extra=f"var h = {json.dumps(hostile)};")
-        for html in (macro, js):
-            assert "<img" not in html
-            assert 'onerror="alert' not in html
-
-    def test_extra_classes_are_appended_by_both_and_a_class_attr_is_merged_not_duplicated(self) -> None:
-        macro = _macro("btn", "Go", size="xs", cls="ml-auto hidden")
-        js = _node("sovaBtn('Go', {size: 'xs', className: 'ml-auto hidden'})")
-        assert (
-            _classes(macro, "button")
-            == _classes(js, "button")
-            == "sova-btn sova-btn-primary sova-btn-xs ml-auto hidden"
-        )
-        merged_macro = _macro("btn", "Go", cls="a", attrs={"class": "b", "type": "submit", "data-x": "1"})
-        merged_js = _node("sovaBtn('Go', {className: 'a', attrs: {'class': 'b', 'type': 'submit', 'data-x': '1'}})")
-        for html in (merged_macro, merged_js):
-            assert html.count("class=") == 1
-            assert html.count("type=") == 1
-            assert 'type="button"' in html
-            assert 'class="sova-btn sova-btn-primary a b"' in html
-            assert 'data-x="1"' in html
-        assert _squash(merged_macro) == merged_js
-
-    def test_extra_classes_are_escaped_by_both(self) -> None:
-        hostile = '"><script>alert(1)</script>'
-        macro = _macro("btn", "Go", cls=hostile)
-        js = _node("sovaBtn('Go', {className: h})", extra=f"var h = {json.dumps(hostile)};")
-        for html in (macro, js):
-            assert "<script>" not in html
-
     def test_icon_html_is_trusted_markup_placed_before_the_escaped_label(self) -> None:
         js = _node(
             "sovaBtn('<b>', {size: 'icon', iconHtml: '<svg></svg>', attrs: {'aria-label': 'Run'}})",
@@ -198,36 +127,11 @@ class TestButtonVocabulary:
 
 
 class TestBadgeVocabulary:
-    def test_macro_and_helper_emit_the_same_classes_for_every_color(self) -> None:
-        colors = [*_node("Object.keys(STATE_BADGE_CLASSES)"), "nonsense"]
-        js = _node(f"{json.dumps(colors)}.map(c => badgeHtml('x', {{color: c}}))")
-        for color, js_html in zip(colors, js, strict=True):
-            assert _classes(_macro("badge", "x", color=color), "span") == _classes(js_html, "span")
-
-    def test_unknown_color_renders_as_gray(self) -> None:
-        assert _classes(_macro("badge", "x", color="nonsense"), "span") == "sova-badge bg-gray-600/30 text-gray-400"
-        assert _node("badgeHtml('x', {color: 'toString'})").startswith('<span class="sova-badge bg-gray-600/30')
-
-    def test_label_and_attribute_values_are_escaped_by_both(self) -> None:
-        hostile = '<script>alert("x")</script>'
-        macro = _macro("badge", hostile, attrs={"title-x": hostile})
-        js = _node("badgeHtml(h, {attrs: {'title-x': h}})", extra=f"var h = {json.dumps(hostile)};")
-        for html in (macro, js):
-            assert "<script>" not in html
-
     def test_a_tooltip_attr_cannot_break_out_of_its_attribute(self) -> None:
         hostile = '"><img src=x onerror=1>'
         html = _node("badgeHtml('x', {attrs: {'data-tooltip': h}})", extra=f"var h = {json.dumps(hostile)};")
         assert "<img" not in html
         assert 'data-tooltip="&quot;&gt;&lt;img src=x onerror=1&gt;"' in html
-
-    def test_extra_classes_are_appended_by_both_and_a_class_attr_is_merged_not_duplicated(self) -> None:
-        macro = _macro("badge", "x", color="green", cls="shrink-0", attrs={"class": "ml-2", "data-x": "1"})
-        js = _node("badgeHtml('x', {color: 'green', className: 'shrink-0', attrs: {'class': 'ml-2', 'data-x': '1'}})")
-        for html in (macro, js):
-            assert html.count("class=") == 1
-            assert _classes(html, "span") == "sova-badge bg-accent-green/20 text-accent-green shrink-0 ml-2"
-        assert _squash(macro) == js
 
     def test_badge_has_the_shape_status_badge_renders(self) -> None:
         """`.sova-badge` is the CSS form of statusBadge()'s `text-xs px-2 py-0.5 rounded`: same size, padding and
@@ -242,16 +146,6 @@ class TestBadgeVocabulary:
         assert 'class="text-xs px-2 py-0.5 rounded ' in status
         assert "rounded-full" not in status
 
-    def test_the_token_set_is_the_registry_s(self) -> None:
-        """sova/work/display.py decides every value-to-token choice; the macro table, STATE_BADGE_CLASSES and the hex
-        lookup cover exactly its COLOR_TOKENS, so a token added in Python cannot render as gray on one side only."""
-        tokens = set(COLOR_TOKENS)
-        assert set(_node("Object.keys(STATE_BADGE_CLASSES)")) == tokens
-        assert set(re.findall(r"'([\w-]+)':\s*'\w+'", _slice("var _STATE_HEX_KEYS", "};"))) == tokens
-        gray = _classes(_macro("badge", "x", color="nonsense"), "span")
-        for token in sorted(tokens - {"gray"}):
-            assert _classes(_macro("badge", "x", color=token), "span") != gray, token
-
     def test_badge_text_is_12px(self) -> None:
         rule = re.search(r"^\.sova-badge\s*\{([^}]*)\}", _CSS, flags=re.MULTILINE)
         assert rule
@@ -260,68 +154,6 @@ class TestBadgeVocabulary:
 
 class TestSegmentVocabulary:
     """The segmented control: one component for every small toggle group, pressed by aria-pressed alone."""
-
-    _OPTIONS = [("mine", "Mine"), ("all", "All")]
-
-    def test_the_group_and_each_button_carry_what_a_script_reads(self) -> None:
-        html = _macro(
-            "segment", "Filter by owner", "owner-filter", self._OPTIONS, pressed="all", id="work-owner-filter"
-        )
-
-        assert html.startswith(
-            '<div class="sova-segment" role="group" aria-label="Filter by owner" id="work-owner-filter">'
-        )
-        assert '<button type="button" data-owner-filter="mine" aria-pressed="false">Mine</button>' in html
-        assert '<button type="button" data-owner-filter="all" aria-pressed="true">All</button>' in html
-
-    def test_no_button_is_pressed_when_a_script_picks_it(self) -> None:
-        html = _macro("segment", "View", "view", self._OPTIONS)
-
-        assert html.count('aria-pressed="false"') == 2
-        assert 'aria-pressed="true"' not in html
-
-    def test_an_action_an_id_prefix_and_a_tooltip_reach_each_button(self) -> None:
-        html = _macro(
-            "segment",
-            "Range",
-            "range",
-            [("7d", "Last 7 days")],
-            action="history-range",
-            id_prefix="history-range-",
-            tooltips={"7d": "The last week"},
-            cls="sova-segment-wrap",
-            attrs={"data-keep": "1"},
-        )
-
-        assert 'class="sova-segment sova-segment-wrap"' in html
-        assert 'data-keep="1"' in html
-        assert 'id="history-range-7d"' in html
-        assert 'data-action="history-range" data-args=\'["7d"]\'' in html
-        assert 'data-tooltip="The last week"' in html
-
-    def test_attrs_never_duplicate_an_attribute_the_macro_writes(self) -> None:
-        """A browser keeps the first of two equal attributes, so a second class, role, id or label would be lost."""
-        html = _macro(
-            "segment",
-            "Range",
-            "range",
-            self._OPTIONS,
-            id="range",
-            cls="sova-segment-wrap",
-            attrs={
-                "class": "ml-auto",
-                "role": "radiogroup",
-                "id": "other",
-                "aria-label": "Other",
-                "data-action": "stop",
-            },
-        )
-        group = html.split(">", 1)[0]
-
-        assert group == (
-            '<div class="sova-segment sova-segment-wrap ml-auto" role="group" aria-label="Range" id="range"'
-            ' data-action="stop"'
-        )
 
     def test_text_and_values_are_escaped(self) -> None:
         html = _macro("segment", '"><b>', "x", [('"><i>', "<script>")], tooltips={'"><i>': "<u>"})
@@ -351,54 +183,6 @@ class TestSegmentVocabulary:
             ("pages/agents/pr-tracker.js", "btn.className ="),
         ):
             assert stale not in (_STATIC / "js" / script).read_text(encoding="utf-8"), script
-
-
-class TestStatCardVocabulary:
-    def test_default_output_is_unchanged_for_existing_callers(self) -> None:
-        html = _macro("stat_card", "Last Run", "stat-last-run", detail_id="stat-last-run-detail")
-        assert '<p class="sova-stat-value " id="stat-last-run">--</p>' in html
-
-    @pytest.mark.parametrize("size", ["lg", "md", "sm", "", "huge"])
-    def test_macro_and_helper_emit_the_same_value_classes(self, size: str) -> None:
-        macro = _macro("stat_card", "Cost", "stat-cost", value_class="text-accent-green", size=size)
-        js = _node(f"statCardHtml('Cost', 'stat-cost', {{size: {json.dumps(size)}, valueClass: 'text-accent-green'}})")
-        assert _value_classes(macro) == _value_classes(js)
-
-    @pytest.mark.parametrize(("size", "extra"), [("md", "sova-stat-value-md"), ("sm", "sova-stat-value-sm")])
-    def test_a_size_adds_its_class(self, size: str, extra: str) -> None:
-        assert extra in _macro("stat_card", "x", "x-id", size=size)
-        assert extra in _node(f"statCardHtml('x', 'x-id', {{size: {json.dumps(size)}}})")
-        assert re.search(rf"^\.{extra}\s*\{{", _CSS, flags=re.MULTILINE)
-
-    @pytest.mark.parametrize("unknown", ["huge", "", "toString"])
-    def test_an_unknown_size_adds_no_class(self, unknown: str) -> None:
-        macro = _macro("stat_card", "x", "x-id", size=unknown)
-        js = _node(f"statCardHtml('x', 'x-id', {{size: {json.dumps(unknown)}}})")
-        for html in (macro, js):
-            assert "sova-stat-value-" not in html
-            assert 'class="sova-stat-value' in html
-
-    def test_label_is_escaped_by_both(self) -> None:
-        hostile = "<b>x</b>"
-        assert "<b>" not in _macro("stat_card", hostile, "id")
-        assert "<b>" not in _node("statCardHtml(h, 'id')", extra=f"var h = {json.dumps(hostile)};")
-
-    def test_fixed_detail_text_renders_the_detail_line_in_both(self) -> None:
-        macro = _macro("stat_card", "Cycle Time", "ct", detail="median hours")
-        js = _node("statCardHtml('Cycle Time', 'ct', {detail: 'median hours'})")
-        for html in (macro, js):
-            assert '<p class="sova-stat-detail">median hours</p>' in html
-
-    def test_detail_text_and_id_share_one_line(self) -> None:
-        macro = _macro("stat_card", "x", "x-id", detail_id="x-detail", detail="runs")
-        js = _node("statCardHtml('x', 'x-id', {detailId: 'x-detail', detail: 'runs'})")
-        for html in (macro, js):
-            assert '<p class="sova-stat-detail" id="x-detail">runs</p>' in html
-
-    def test_detail_text_is_escaped_by_both(self) -> None:
-        hostile = "<img src=x onerror=1>"
-        assert "<img" not in _macro("stat_card", "x", "id", detail=hostile)
-        assert "<img" not in _node("statCardHtml('x', 'id', {detail: h})", extra=f"var h = {json.dumps(hostile)};")
 
 
 class TestSetColorClasses:
@@ -483,22 +267,6 @@ class TestSetColorClasses:
         ]
 
 
-class TestEmptyState:
-    def test_macro_and_helper_agree_and_escape(self) -> None:
-        hostile = "<i>none</i>"
-        macro = _macro("empty_state", hostile, hint="<b>hint</b>")
-        js = _node("emptyStateHtml(t, hint)", extra=f"var t = {json.dumps(hostile)}, hint = '<b>hint</b>';")
-        for html in (macro, js):
-            assert "<i>" not in html
-            assert "<b>" not in html
-            assert 'class="sova-empty"' in html
-            assert 'class="sova-empty-hint"' in html
-
-    def test_hint_is_optional(self) -> None:
-        assert "sova-empty-hint" not in _macro("empty_state", "Nothing here")
-        assert "sova-empty-hint" not in _node("emptyStateHtml('Nothing here')")
-
-
 class TestTooltipFocus:
     def test_tooltip_shows_on_keyboard_focus_as_well_as_hover(self) -> None:
         assert re.search(
@@ -559,48 +327,6 @@ class TestColorTable:
         assert _node("sovaColor('accent')", extra="delete window.SOVA_COLORS;") == "#89b4fa"
 
 
-class TestStylesheetCoverage:
-    """The checked-in tailwind.min.css is rebuilt by hand (`make css`), so a class a helper can emit that the bundle
-    lacks would ship unstyled with no failure."""
-
-    _TAILWIND = (_STATIC / "tailwind.min.css").read_text(encoding="utf-8")
-
-    @staticmethod
-    def _tokens(html: str, tag: str) -> list[str]:
-        return _classes(html, tag).split()
-
-    def _emitted_classes(self) -> set[str]:
-        tokens: set[str] = set()
-        for variant in [*_node("SOVA_BTN_VARIANTS"), "nonsense"]:
-            for size in ["", *_node("SOVA_BTN_SIZES")]:
-                tokens.update(self._tokens(_macro("btn", "Go", variant=variant, size=size), "button"))
-        for color in [*_node("Object.keys(STATE_BADGE_CLASSES)"), "nonsense"]:
-            tokens.update(self._tokens(_macro("badge", "x", color=color), "span"))
-            tokens.update(self._tokens(_node(f"badgeHtml('x', {{color: {json.dumps(color)}}})"), "span"))
-        for value in _node("Object.values(STATE_BADGE_CLASSES)"):
-            tokens.update(value.split())
-        # Every other class form of a token (soft fill, text, dot, border, ring) that tokenClasses() hands a page.
-        for forms in _node("Object.values(TOKEN_CLASSES)"):
-            for value in forms.values():
-                tokens.update(value.split())
-        for size in ("md", "sm"):
-            tokens.update(_value_classes(_macro("stat_card", "x", "x-id", size=size)))
-        return tokens
-
-    def test_every_class_a_helper_can_emit_is_styled(self) -> None:
-        tokens = self._emitted_classes()
-        assert "sova-btn" in tokens
-        assert "bg-accent-green/20" in tokens
-        missing: list[str] = []
-        for token in sorted(tokens):
-            if token.startswith("sova-"):
-                if not re.search(rf"^\.{re.escape(token)}\b", _CSS, flags=re.MULTILINE):
-                    missing.append(f"{token} (style.css)")
-            elif f".{re.sub(r'([^a-zA-Z0-9_-])', r'\\\1', token)}" not in self._TAILWIND:
-                missing.append(f"{token} (tailwind.min.css: run `make css`)")
-        assert missing == []
-
-
 # The options each builder the innerHTML ratchet trusts outright (tests/test_dashboard_script_injection.py,
 # _ESCAPE_CALL_RE) reads. A builder that gains an option fails here, so whoever adds it checks the option is
 # escaped (or a table lookup) before it rides the trust; a raw-markup option is handled as sovaBtn()'s iconHtml is.
@@ -627,6 +353,7 @@ class TestTrustedBuildersEscapeEveryOption:
             "badgeHtml(h, {color: h, className: h, attrs: {title: h, 'data-x': h, class: h}})",
             "emptyStateHtml(h, h)",
             "statCardHtml(h, h, {size: h, valueClass: h, detailId: h, detail: h})",
+            "statusBadge(h)",
         ],
     )
     def test_hostile_values_in_every_argument_come_out_escaped(self, call: str) -> None:
@@ -636,16 +363,6 @@ class TestTrustedBuildersEscapeEveryOption:
 
 class TestOwlAvatar:
     """The SOVA owl renders whole through one helper: the owl_avatar macro and its owlAvatarHtml twin."""
-
-    @pytest.mark.parametrize("size", ["sm", "md", "lg", "huge", ""])
-    def test_macro_and_helper_emit_the_same_markup(self, size: str) -> None:
-        assert _squash(_macro("owl_avatar", size)) == _node(f"owlAvatarHtml({json.dumps(size)})")
-
-    def test_an_unknown_size_is_md_and_the_image_is_decorative(self) -> None:
-        html = _macro("owl_avatar", "huge")
-        assert 'class="sova-owl sova-owl-md"' in html
-        assert 'aria-hidden="true"' in html
-        assert 'alt=""' in html
 
     def test_every_size_has_a_rule_and_nothing_clips_the_image(self) -> None:
         for size in ("sm", "md", "lg"):

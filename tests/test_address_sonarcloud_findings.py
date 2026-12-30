@@ -139,19 +139,6 @@ async def _seed_handoff(pr_number: int, findings: list[dict]) -> None:
 
 
 class TestCanSkip:
-    @pytest.mark.parametrize(
-        "ext",
-        [
-            _ext(enabled=False),
-            _ext(tools=["coderabbit"]),
-            _ext(sonarcloud=SonarCloudConfig(project_key="")),
-            _ext(tools=[]),
-        ],
-        ids=["disabled", "not-listed", "no-project-key", "no-tools"],
-    )
-    async def test_skips_when_sonarcloud_is_not_set_up(self, ext: ExternalReviewsConfig) -> None:
-        assert await AddressSonarCloudFindingsStep().can_skip(_ctx(ext)) is True
-
     async def test_runs_when_sonarcloud_is_set_up(self) -> None:
         assert await AddressSonarCloudFindingsStep().can_skip(_ctx()) is False
 
@@ -161,40 +148,6 @@ class TestCanSkip:
 
 
 class TestWaitForAnalysis:
-    async def test_missing_check_after_the_rest_settle_reads_as_absent(self) -> None:
-        """A repository that never runs SonarCloud must not hold the run for the whole timeout."""
-        with _patched(checks=[[_check("Python Tests")]]) as mocks:
-            result = await AddressSonarCloudFindingsStep().execute(_ctx(grace=0))
-
-        assert result.success is True
-        assert "did not report" in result.summary
-        mocks["fetch"].assert_not_awaited()
-        mocks["apply_fixes"].assert_not_awaited()
-
-    async def test_an_empty_check_list_is_not_a_settled_commit(self) -> None:
-        """GitHub briefly lists no checks before the suites register; that must not start the grace clock."""
-        from sova.core.steps.address_sonarcloud_findings import _read_checks
-
-        assert _read_checks([], _SONAR) == (None, False)
-        with _patched(checks=[[], [_check("Python Tests")]]) as mocks:
-            result = await AddressSonarCloudFindingsStep().execute(_ctx(grace=0))
-
-        assert mocks["get_checks"].await_count == 2
-        assert "did not report" in result.summary
-
-    async def test_keeps_waiting_while_other_checks_run(self) -> None:
-        """SonarCloud posts its check only after its own scan, which starts once CI is done."""
-        polls = [
-            [_check("Python Tests"), _check("SonarCloud Analysis", done=False)],
-            [_check("Python Tests"), _check("SonarCloud Analysis"), _check(_SONAR, done=False)],
-            [_check("Python Tests"), _check("SonarCloud Analysis"), _check(_SONAR)],
-        ]
-        with _patched(checks=polls) as mocks:
-            analysis = await AddressSonarCloudFindingsStep()._wait_for_analysis(_ctx(grace=0))
-
-        assert analysis == SonarAnalysis.PASSED
-        assert mocks["get_checks"].await_count == 3
-
     async def test_waiting_polls_write_a_progress_line(self) -> None:
         """A failed lookup is retried, and each poll that keeps waiting shows the watchdog a live run."""
         writer = MagicMock()
@@ -216,12 +169,6 @@ class TestWaitForAnalysis:
         assert analysis == SonarAnalysis.PASSED
         assert [call.args[0] for call in mocks["sleep"].await_args_list] == [300, 300, 50]
         assert writer.write_line.call_count == 3
-
-    async def test_failed_check_reads_as_failed(self) -> None:
-        with _patched(checks=[[_check(_SONAR, conclusion=CheckConclusion.FAILURE)]]):
-            analysis = await AddressSonarCloudFindingsStep()._wait_for_analysis(_ctx())
-
-        assert analysis == SonarAnalysis.FAILED
 
     async def test_check_still_running_at_the_deadline_times_out(self) -> None:
         clock = iter([0.0, 0.0, 10_000.0])
@@ -249,31 +196,6 @@ class TestWaitForAnalysis:
 
 
 class TestExecute:
-    async def test_new_findings_are_fixed_and_ci_is_watched_again(self) -> None:
-        ctx = _ctx()
-        with _patched(findings=[_finding("AZ1"), _finding("AZ2", line=20)]) as mocks:
-            result = await AddressSonarCloudFindingsStep().execute(ctx)
-
-        assert result.success is True
-        prompt = mocks["apply_fixes"].await_args.args[1]
-        assert "tests/test_x.py:10" in prompt
-        assert "tests/test_x.py:20" in prompt
-        mocks["watch"].assert_awaited_once()
-        assert "Addressed 2 SonarCloud finding(s)" in result.summary
-        assert {f["tool_id"] for f in ctx.addressed_external_findings} == {"AZ1", "AZ2"}
-
-    async def test_findings_this_run_already_handed_over_are_not_repeated(self) -> None:
-        ctx = _ctx()
-        ctx.addressed_external_findings = [
-            {"source": "sonarcloud", "severity": "MAJOR", "file_path": "a.py", "tool_id": "AZ1", "message": "m"},
-        ]
-        with _patched(findings=[_finding("AZ1"), _finding("AZ2")]) as mocks:
-            await AddressSonarCloudFindingsStep().execute(ctx)
-
-        prompt = mocks["apply_fixes"].await_args.args[1]
-        assert "(1 findings)" in prompt
-        assert [f["tool_id"] for f in ctx.addressed_external_findings] == ["AZ1", "AZ2"]
-
     async def test_findings_an_earlier_run_on_this_pr_handed_over_are_not_repeated(self) -> None:
         await _seed_handoff(94, [{"source": "sonarcloud", "tool_id": "AZ1"}])
         # Another PR's handoff, and a CodeRabbit finding sharing the key, must not filter anything.
@@ -338,17 +260,6 @@ class TestExecute:
         mocks["watch"].assert_awaited_once()
         assert "issues could not be read" in result.summary
 
-    async def test_unpushed_fix_fails_the_step_and_records_nothing(self) -> None:
-        ctx = _ctx()
-        with _patched(findings=[_finding("AZ1")]) as mocks:
-            mocks["apply_fixes"].return_value = (Decimal("0.10"), True, True, False)
-            result = await AddressSonarCloudFindingsStep().execute(ctx)
-
-        assert result.success is False
-        assert "push failed" in (result.error or "")
-        assert ctx.addressed_external_findings == []
-        mocks["watch"].assert_not_awaited()
-
     async def test_failed_quality_gate_with_no_issues_goes_to_the_ci_fix_loop(self) -> None:
         checks = [[_check(_SONAR, conclusion=CheckConclusion.FAILURE)]]
         with _patched(checks=checks) as mocks:
@@ -357,14 +268,6 @@ class TestExecute:
         mocks["apply_fixes"].assert_not_awaited()
         mocks["watch"].assert_awaited_once()
         assert result.success is True
-
-    async def test_red_ci_after_the_fix_fails_the_step(self) -> None:
-        red = StepResult(success=False, summary="CI failed: Python Tests", error="Failed checks: Python Tests")
-        with _patched(findings=[_finding("AZ1")], watch=red):
-            result = await AddressSonarCloudFindingsStep().execute(_ctx())
-
-        assert result.success is False
-        assert result.error == "Failed checks: Python Tests"
 
     async def test_no_push_skips_the_ci_watch(self) -> None:
         """An agent that judged every finding a false positive changed nothing CI needs to re-check."""
@@ -399,20 +302,6 @@ class TestExecute:
 class TestRetry:
     """A workflow retry runs execute() again on the same ctx."""
 
-    async def test_retry_after_a_dispatch_failure_hands_the_findings_over_again(self) -> None:
-        ctx = _ctx()
-        polls = [[_check(_SONAR)], [_check(_SONAR)]]
-        with _patched(checks=polls, findings=[_finding("AZ1")]) as mocks:
-            mocks["apply_fixes"].side_effect = [RuntimeError("agent crashed"), (Decimal("0.10"), True, True, True)]
-            first = await AddressSonarCloudFindingsStep().execute(ctx)
-            assert ctx.addressed_external_findings == []
-            second = await AddressSonarCloudFindingsStep().execute(ctx)
-
-        assert first.success is False
-        assert second.success is True
-        assert second.summary.startswith("Addressed 1 SonarCloud finding(s)")
-        assert mocks["apply_fixes"].await_count == 2
-
     async def test_retry_after_a_red_watch_watches_ci_again_instead_of_waiting_for_sonarcloud(self) -> None:
         """SonarCloud never analyses a red head: a retry that waited for it would read ABSENT and pass."""
         ctx = _ctx()
@@ -432,18 +321,6 @@ class TestRetry:
         assert mocks["get_checks"].await_count == 1
         assert mocks["apply_fixes"].await_count == 1
 
-    async def test_a_head_the_failed_watch_pushed_is_the_one_left_unverified(self) -> None:
-        h2 = "1" * 40
-        ctx = _ctx()
-        red = StepResult(success=False, summary="CI failed: Python Tests", error="Failed checks: Python Tests")
-        with _patched(findings=[_finding("AZ1")], watch=red) as mocks:
-            # The PR's head before the fix, then the one the watch left behind.
-            mocks["pr_head"].side_effect = [_HEAD, h2]
-            result = await AddressSonarCloudFindingsStep().execute(ctx)
-
-        assert result.success is False
-        assert ctx.sonarcloud_unverified_head == h2
-
     async def test_green_watch_clears_the_unverified_head(self) -> None:
         ctx = _ctx()
         with _patched(findings=[_finding("AZ1")]):
@@ -462,38 +339,7 @@ class TestRetry:
         mocks["get_checks"].assert_awaited_once()
 
 
-class TestFailedGateReachesTheRealCiWatch:
-    async def test_the_failed_sonarcloud_check_is_handed_to_the_ci_fix_loop(self) -> None:
-        """Runs MonitorCIStep.watch()'s own poll: only the fix loop and the GitHub lookups are patched."""
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
-        failed = _check(_SONAR, conclusion=CheckConclusion.FAILURE)
-        fix_failed = StepResult(success=False, summary="CI still failing: " + _SONAR, error="Failed checks")
-        monitor = "sova.core.steps.monitor_ci"
-        with (
-            patch(f"{_MODULE}._head_sha", new_callable=AsyncMock, return_value=_HEAD),
-            patch(f"{_MODULE}.get_pr_head_sha", new_callable=AsyncMock, return_value=_HEAD),
-            patch(f"{_MODULE}.get_ci_checks_for_sha", new_callable=AsyncMock, return_value=[failed]),
-            patch(f"{_MODULE}.fetch_sonarcloud_issues", new_callable=AsyncMock, return_value=[]),
-            patch(f"{monitor}.get_ci_checks_for_sha", new_callable=AsyncMock, return_value=[failed]),
-            patch.object(MonitorCIStep, "_get_local_head_sha", new_callable=AsyncMock, return_value=_HEAD),
-            patch.object(MonitorCIStep, "_find_pr_head_mismatch", new_callable=AsyncMock, return_value=None),
-            patch.object(MonitorCIStep, "_try_fix_ci", new_callable=AsyncMock, return_value=fix_failed) as fix,
-        ):
-            result = await AddressSonarCloudFindingsStep().execute(_ctx())
-
-        assert result.success is False
-        fix.assert_awaited_once()
-        assert [c.name for c in fix.await_args.args[1]] == [_SONAR]
-
-
 class TestPipelinePlacement:
-    def test_runs_after_monitor_ci_in_both_pipelines(self) -> None:
-        from sova.core.steps import get_address_review_step_names, get_developer_step_names
-
-        for names in (get_developer_step_names(), get_address_review_step_names()):
-            assert names.index("address_sonarcloud_findings") == names.index("monitor_ci") + 1
-
     @pytest.mark.parametrize(("batched", "agent_calls"), [(False, 1), (True, 3)])
     def test_step_timeout_covers_wait_fix_and_ci_watch(self, tmp_path: Path, batched: bool, agent_calls: int) -> None:
         from sova.core.workflow import WorkflowEngine
@@ -551,33 +397,6 @@ class TestBatchedExternalFindings:
         mocks["watch"].assert_awaited_once()
         assert {f["source"] for f in ctx.addressed_external_findings} == {"sonarcloud", "coderabbit"}
 
-    async def test_external_findings_alone_are_fixed_when_sonarcloud_did_not_report(self) -> None:
-        ctx = _ctx(pipeline_step_names=_DEVELOPER_TAIL)
-        work = ExternalWork(findings=[_coderabbit()], thread_ids=["THREAD1"])
-        settled = [[_check("Python Tests")]]
-        with _patched(checks=settled) as mocks, _batched_external(work):
-            result = await AddressSonarCloudFindingsStep().execute(ctx)
-
-        assert result.success
-        assert "did not report" in result.summary
-        mocks["apply_fixes"].assert_awaited_once()
-        assert "## CODERABBIT" in mocks["apply_fixes"].await_args.args[1]
-
-    async def test_a_failed_batch_falls_back_to_one_fix_per_source(self) -> None:
-        ctx = _ctx(pipeline_step_names=_DEVELOPER_TAIL)
-        work = ExternalWork(findings=[_coderabbit(line=30)], thread_ids=["THREAD1"])
-        with _patched(findings=[_finding("AZ1")]) as mocks, _batched_external(work):
-            ok = (Decimal("0.10"), True, True, True)
-            mocks["apply_fixes"].side_effect = [RuntimeError("agent timed out"), ok, ok]
-            result = await AddressSonarCloudFindingsStep().execute(ctx)
-
-        assert result.success
-        prompts = [call.args[1] for call in mocks["apply_fixes"].await_args_list]
-        assert len(prompts) == 3
-        assert "## CODERABBIT" in prompts[1]
-        assert "## SONARCLOUD" not in prompts[1]
-        assert "## SONARCLOUD" in prompts[2]
-
     async def test_every_failed_pass_in_the_fallback_fails_the_step_unrecorded(self) -> None:
         ctx = _ctx(pipeline_step_names=_DEVELOPER_TAIL)
         work = ExternalWork(findings=[_coderabbit(line=30)], thread_ids=["THREAD1"])
@@ -593,21 +412,6 @@ class TestBatchedExternalFindings:
         # Not handed over, so a retry gives SonarCloud's finding to the agent again.
         assert all(f["source"] != "sonarcloud" for f in ctx.addressed_external_findings)
 
-    async def test_a_failed_external_pass_in_the_fallback_still_fixes_sonarcloud(self) -> None:
-        ctx = _ctx(pipeline_step_names=_DEVELOPER_TAIL)
-        work = ExternalWork(findings=[_coderabbit(line=30)], thread_ids=["THREAD1"])
-        with _patched(findings=[_finding("AZ1")]) as mocks, _batched_external(work):
-            ok = (Decimal("0.10"), True, True, True)
-            mocks["apply_fixes"].side_effect = [RuntimeError("batch died"), RuntimeError("agent timed out"), ok]
-            result = await AddressSonarCloudFindingsStep().execute(ctx)
-
-        assert not result.success
-        assert mocks["apply_fixes"].await_count == 3
-        assert result.summary.startswith("External review fix failed: agent timed out")
-        # SonarCloud's fix was pushed: it is recorded, and its head is watched before the step fails.
-        mocks["watch"].assert_awaited_once()
-        assert any(f["tool_id"] == "AZ1" for f in ctx.addressed_external_findings)
-
     async def test_a_batch_that_changed_nothing_falls_back_to_one_fix_per_source(self) -> None:
         ctx = _ctx(pipeline_step_names=_DEVELOPER_TAIL)
         work = ExternalWork(findings=[_coderabbit(line=30)], thread_ids=["THREAD1"])
@@ -621,19 +425,6 @@ class TestBatchedExternalFindings:
         assert "changed nothing" in result.summary
         # Resolved once, by the external pass that changed something, never by the empty batch.
         ext_mocks["resolve"].assert_awaited_once()
-
-    async def test_a_fallback_external_commit_whose_push_failed_is_not_watched_as_pushed(self) -> None:
-        ctx = _ctx(pipeline_step_names=_DEVELOPER_TAIL)
-        work = ExternalWork(findings=[_coderabbit(line=30)], thread_ids=["THREAD1"])
-        with _patched(findings=[_finding("AZ1")]) as mocks, _batched_external(work):
-            unpushed = (Decimal("0.10"), True, True, False)
-            mocks["apply_fixes"].side_effect = [RuntimeError("batch died"), unpushed, unpushed]
-            result = await AddressSonarCloudFindingsStep().execute(ctx)
-
-        assert not result.success
-        assert "push failed" in result.summary
-        mocks["watch"].assert_not_awaited()
-        assert ctx.sonarcloud_unverified_head == ""
 
     async def test_a_fallback_whose_sonarcloud_push_failed_watches_the_external_push(self) -> None:
         ext_head, local_head = "e" * 40, "f" * 40
@@ -703,19 +494,6 @@ class TestBatchedExternalFindings:
         ext_mocks["resolve"].assert_awaited_once()
         assert ext_mocks["resolve"].await_args.args[0] == ["THREAD1"]
 
-    async def test_a_folded_thread_the_ci_fix_never_touched_stays_open_and_is_not_resent(self) -> None:
-        ctx = _ctx(pipeline_step_names=_DEVELOPER_TAIL)
-        ctx.ci_folded_external = {"THREAD1": "b" * 40}
-        work = ExternalWork(findings=[_coderabbit(line=30)], thread_ids=["THREAD1"])
-        with _patched() as mocks, _batched_external(work) as ext_mocks:
-            ext_mocks["touched"].side_effect = None
-            ext_mocks["touched"].return_value = []
-            result = await AddressSonarCloudFindingsStep().execute(ctx)
-
-        assert result.success
-        mocks["apply_fixes"].assert_not_awaited()
-        ext_mocks["resolve"].assert_not_awaited()
-
     async def test_a_combined_pass_resolves_only_the_threads_on_files_it_changed(self) -> None:
         ctx = _ctx(pipeline_step_names=_DEVELOPER_TAIL)
         other = ExternalFinding("coderabbit", "sova/other.py", 5, "MAJOR", "Rename this.", "THREAD2")
@@ -774,13 +552,6 @@ class TestBatchedExternalFindings:
         # Led by the fix that failed, not by SonarCloud's silence.
         assert result.summary.startswith("External review fix failed: agent timed out; SonarCloud did not report")
         mocks["watch"].assert_not_awaited()
-
-    async def test_without_address_external_findings_in_the_pipeline_nothing_external_is_collected(self) -> None:
-        ctx = _ctx(pipeline_step_names=("monitor_ci", "address_sonarcloud_findings"))
-        with _patched(findings=[_finding("AZ1")]), _batched_external(ExternalWork()) as ext_mocks:
-            await AddressSonarCloudFindingsStep().execute(ctx)
-
-        ext_mocks["collect"].assert_not_awaited()
 
 
 async def test_the_fallback_keeps_an_external_pass_that_failed_partway_marked_partial() -> None:

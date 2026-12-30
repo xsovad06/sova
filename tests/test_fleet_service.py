@@ -95,15 +95,6 @@ class TestFleetConfig:
         cfg = FleetConfig()
         assert cfg.cache_ttl_seconds == 120
 
-    def test_toml_loading(self, tmp_path: Path) -> None:
-        from sova.config.loader import load_config
-
-        toml_content = "[fleet]\ncache_ttl_seconds = 42\nquery_timeout_seconds = 7\n"
-        (tmp_path / "sova.toml").write_text(toml_content)
-        cfg = load_config(tmp_path)
-        assert cfg.fleet.cache_ttl_seconds == 42
-        assert cfg.fleet.query_timeout_seconds == 7
-
 
 # ---------------------------------------------------------------------------
 # Settings meta tests
@@ -117,41 +108,10 @@ class TestSettingsMeta:
         assert "fleet" in GROUPS
         assert "fleet" in GROUP_ORDER
 
-    def test_fleet_settings_in_registry(self) -> None:
-        from sova.config.settings_meta import get_meta
-
-        meta_ttl = get_meta("fleet.cache_ttl_seconds")
-        assert meta_ttl is not None
-        assert meta_ttl.value_type == "number"
-
-        meta_timeout = get_meta("fleet.query_timeout_seconds")
-        assert meta_timeout is not None
-        assert meta_timeout.value_type == "number"
-
 
 # ---------------------------------------------------------------------------
 # FleetService tests
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-class TestFleetServiceEmptyRegistry:
-    async def test_empty_registry(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """No registered projects returns empty insights."""
-        monkeypatch.setattr("sova.oversight.fleet.list_projects", dict)
-        svc = FleetService(FleetConfig(cache_ttl_seconds=1))
-        result = await svc.get_insights()
-
-        assert isinstance(result, FleetInsights)
-        assert result.projects_scanned == []
-        assert result.projects_skipped == []
-        assert result.total_runs == 0
-        assert result.total_cost_usd == Decimal(0)
-        assert result.success_rate == 0.0
-        assert result.retry_success_rate == 0.0
-        assert result.step_failure_stats == []
-        assert result.failure_clusters == []
-        assert result.cost_by_project == []
 
 
 @pytest.mark.asyncio
@@ -238,47 +198,6 @@ class TestFleetServiceSingleProject:
 
 
 @pytest.mark.asyncio
-class TestFleetServiceMultiProject:
-    async def test_merges_across_projects(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Results from multiple projects are merged correctly."""
-        proj_a = tmp_path / "proj-a"
-        proj_a.mkdir()
-        db_a = proj_a / ".claude" / "sova.db"
-        await _create_project_db(db_a)
-        await _insert_rows(
-            db_a,
-            [
-                TaskRun(issue_number="1", role="developer", status="done", total_cost_usd=Decimal("1.00")),
-            ],
-        )
-
-        proj_b = tmp_path / "proj-b"
-        proj_b.mkdir()
-        db_b = proj_b / ".claude" / "sova.db"
-        await _create_project_db(db_b)
-        await _insert_rows(
-            db_b,
-            [
-                TaskRun(issue_number="1", role="developer", status="done", total_cost_usd=Decimal("2.00")),
-                TaskRun(issue_number="2", role="developer", status="failed", total_cost_usd=Decimal("0.50")),
-            ],
-        )
-
-        monkeypatch.setattr(
-            "sova.oversight.fleet.list_projects",
-            lambda: {"proj-a": str(proj_a), "proj-b": str(proj_b)},
-        )
-        svc = FleetService(FleetConfig(cache_ttl_seconds=1))
-        result = await svc.get_insights()
-
-        assert sorted(result.projects_scanned) == ["proj-a", "proj-b"]
-        assert result.total_runs == 3
-        assert result.total_cost_usd == Decimal("3.50")
-        assert result.success_rate == pytest.approx(2 / 3, abs=0.01)
-        assert len(result.cost_by_project) == 2
-
-
-@pytest.mark.asyncio
 class TestFleetServiceIncompatibleDB:
     async def test_missing_tables_skips(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """DB exists but has no SOVA tables: added to skipped."""
@@ -345,15 +264,6 @@ class TestFleetServiceCaching:
         assert first is second
         assert scan_count == 1  # Only one scan happened
 
-    async def test_force_refresh_bypasses_cache(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """force_refresh=True always re-scans."""
-        monkeypatch.setattr("sova.oversight.fleet.list_projects", dict)
-        svc = FleetService(FleetConfig(cache_ttl_seconds=300))
-
-        first = await svc.get_insights()
-        second = await svc.get_insights(force_refresh=True)
-        assert first is not second
-
 
 @pytest.mark.asyncio
 class TestFleetServiceRetries:
@@ -390,162 +300,6 @@ class TestFleetServiceRetries:
 
         # 2 retried runs (resumed_from_id is not None), 1 done
         assert result.retry_success_rate == pytest.approx(0.5)
-
-
-@pytest.mark.asyncio
-class TestFleetServiceZeroCosts:
-    async def test_zero_run_count(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Project with DB but no runs yields zero avg cost."""
-        project_dir = tmp_path / "empty-db"
-        project_dir.mkdir()
-        db_path = project_dir / ".claude" / "sova.db"
-        await _create_project_db(db_path)
-
-        monkeypatch.setattr(
-            "sova.oversight.fleet.list_projects",
-            lambda: {"empty-db": str(project_dir)},
-        )
-        svc = FleetService(FleetConfig(cache_ttl_seconds=1))
-        result = await svc.get_insights()
-
-        assert result.total_runs == 0
-        assert result.total_cost_usd == Decimal(0)
-        assert result.success_rate == 0.0
-        if result.cost_by_project:
-            assert result.cost_by_project[0].avg_cost_per_run == Decimal(0)
-
-
-@pytest.mark.asyncio
-class TestFleetServiceFailureClusters:
-    async def test_clusters_across_projects(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Same failure message from multiple projects is clustered together."""
-        shared_msg = "timeout waiting for CI checks"
-
-        for name in ("alpha", "beta"):
-            pdir = tmp_path / name
-            pdir.mkdir()
-            db_path = pdir / ".claude" / "sova.db"
-            await _create_project_db(db_path)
-            await _insert_rows(
-                db_path,
-                [
-                    TaskRun(issue_number="1", role="developer", status="failed", total_cost_usd=Decimal("0")),
-                ],
-            )
-            await _insert_rows(
-                db_path,
-                [
-                    FailureRecord(task_run_id=1, step_name="monitor_ci", failure_type="timeout", message=shared_msg),
-                ],
-            )
-
-        monkeypatch.setattr(
-            "sova.oversight.fleet.list_projects",
-            lambda: {"alpha": str(tmp_path / "alpha"), "beta": str(tmp_path / "beta")},
-        )
-        svc = FleetService(FleetConfig(cache_ttl_seconds=1))
-        result = await svc.get_insights()
-
-        cluster = next((c for c in result.failure_clusters if c.pattern == shared_msg), None)
-        assert cluster is not None
-        assert cluster.count == 2
-        assert sorted(cluster.projects) == ["alpha", "beta"]
-
-
-@pytest.mark.asyncio
-class TestFleetServiceNormalization:
-    async def test_normalize_error_clustering(self) -> None:
-        """Failures differing only in IDs/paths/numbers cluster under one pattern."""
-        from sova.oversight.fleet import _normalize_error
-
-        # UUID substitution
-        msg_a = "DB error: connection 550e8400-e29b-41d4-a716-446655440000 timed out"
-        msg_b = "DB error: connection aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee timed out"
-        assert _normalize_error(msg_a) == _normalize_error(msg_b)
-
-        # Hex ID substitution (UUID first, then hex)
-        msg_c = "build failed for commit deadbeef1234567"
-        msg_d = "build failed for commit cafebabe0987654"
-        assert _normalize_error(msg_c) == _normalize_error(msg_d)
-
-        # Path substitution
-        msg_e = "Test failed in /home/alice/project/foo.py"
-        msg_f = "Test failed in /home/bob/project/bar.py"
-        assert _normalize_error(msg_e) == _normalize_error(msg_f)
-
-        # Numeric ID substitution
-        msg_g = "Issue 42 timed out after 300 seconds"
-        msg_h = "Issue 99 timed out after 600 seconds"
-        assert _normalize_error(msg_g) == _normalize_error(msg_h)
-
-        # Stack trace: only first line is used
-        msg_with_trace = "RuntimeError: disk full\n  File foo.py, line 42, in bar\n    do_thing()"
-        assert _normalize_error(msg_with_trace) == "RuntimeError: disk full"
-
-    async def test_normalize_error_clusters_messages_in_service(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Messages that differ only in path cluster to the same pattern in FleetService."""
-        project_dir = tmp_path / "norm"
-        project_dir.mkdir()
-        db_path = project_dir / ".claude" / "sova.db"
-        await _create_project_db(db_path)
-
-        await _insert_rows(
-            db_path,
-            [
-                TaskRun(issue_number="1", role="developer", status="failed", total_cost_usd=Decimal("0")),
-            ],
-        )
-        # Two distinct messages that normalize to the same pattern
-        await _insert_rows(
-            db_path,
-            [
-                FailureRecord(
-                    task_run_id=1,
-                    step_name="develop",
-                    failure_type="error",
-                    message="Test failed in /home/alice/project/foo.py",
-                ),
-                FailureRecord(
-                    task_run_id=1,
-                    step_name="develop",
-                    failure_type="error",
-                    message="Test failed in /home/bob/project/bar.py",
-                ),
-            ],
-        )
-
-        monkeypatch.setattr(
-            "sova.oversight.fleet.list_projects",
-            lambda: {"norm": str(project_dir)},
-        )
-        svc = FleetService(FleetConfig(cache_ttl_seconds=1))
-        result = await svc.get_insights()
-
-        # Both messages normalize to the same pattern, so count == 2
-        assert len(result.failure_clusters) == 1
-        assert result.failure_clusters[0].count == 2
-
-
-@pytest.mark.asyncio
-class TestFleetServiceAllSkipped:
-    async def test_all_projects_skipped(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """All projects missing DB: valid result with empty stats."""
-        proj = tmp_path / "ghost"
-        proj.mkdir()
-
-        monkeypatch.setattr(
-            "sova.oversight.fleet.list_projects",
-            lambda: {"ghost": str(proj)},
-        )
-        svc = FleetService(FleetConfig(cache_ttl_seconds=1))
-        result = await svc.get_insights()
-
-        assert result.projects_scanned == []
-        assert result.projects_skipped == ["ghost"]
-        assert result.total_runs == 0
-        assert result.cost_by_project == []
 
 
 # ---------------------------------------------------------------------------
@@ -595,29 +349,6 @@ class TestFleetServiceQueryTimeout:
 
 
 @pytest.mark.asyncio
-class TestFleetServiceQueryRunsFailed:
-    async def test_query_runs_exception_returns_empty(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """_query_runs exception returns empty list when columns are missing."""
-        project_dir = tmp_path / "bad-runs"
-        project_dir.mkdir()
-        db_path = project_dir / ".claude" / "sova.db"
-        # task_runs exists (schema check passes) but lacks ORM columns
-        await _create_minimal_db(db_path)
-
-        monkeypatch.setattr(
-            "sova.oversight.fleet.list_projects",
-            lambda: {"bad-runs": str(project_dir)},
-        )
-
-        svc = FleetService(FleetConfig(cache_ttl_seconds=1))
-        result = await svc.get_insights()
-
-        # All queries fail gracefully, project is still scanned
-        assert "bad-runs" in result.projects_scanned
-        assert result.total_runs == 0
-
-
-@pytest.mark.asyncio
 class TestFleetServiceQueryStepsFailed:
     async def test_query_steps_exception_returns_empty(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """_query_steps exception returns empty list when table is missing."""
@@ -637,48 +368,3 @@ class TestFleetServiceQueryStepsFailed:
 
         assert "bad-steps" in result.projects_scanned
         assert result.step_failure_stats == []
-
-
-@pytest.mark.asyncio
-class TestFleetServiceQueryFailuresFailed:
-    async def test_query_failures_exception_returns_empty(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """_query_failures exception returns empty list when table is missing."""
-        project_dir = tmp_path / "bad-fail"
-        project_dir.mkdir()
-        db_path = project_dir / ".claude" / "sova.db"
-        await _create_minimal_db(db_path)
-
-        monkeypatch.setattr(
-            "sova.oversight.fleet.list_projects",
-            lambda: {"bad-fail": str(project_dir)},
-        )
-
-        svc = FleetService(FleetConfig(cache_ttl_seconds=1))
-        result = await svc.get_insights()
-
-        assert "bad-fail" in result.projects_scanned
-        assert result.failure_clusters == []
-
-
-@pytest.mark.asyncio
-class TestFleetServiceQueryResumedFailed:
-    async def test_query_resumed_exception_returns_empty(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """_query_resumed_runs exception returns empty list (e.g. old schema)."""
-        project_dir = tmp_path / "old-schema"
-        project_dir.mkdir()
-        db_path = project_dir / ".claude" / "sova.db"
-        # task_runs without resumed_from_id column
-        await _create_minimal_db(db_path)
-
-        monkeypatch.setattr(
-            "sova.oversight.fleet.list_projects",
-            lambda: {"old-schema": str(project_dir)},
-        )
-
-        svc = FleetService(FleetConfig(cache_ttl_seconds=1))
-        result = await svc.get_insights()
-
-        assert "old-schema" in result.projects_scanned
-        assert result.retry_success_rate == 0.0

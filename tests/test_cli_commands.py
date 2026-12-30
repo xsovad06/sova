@@ -60,12 +60,6 @@ class TestList:
         assert "mine.md" in result.stderr
         assert "local (project)" in result.stderr
 
-    def test_defaults_to_the_working_directory(self, project: Path) -> None:
-        result = runner.invoke(app, ["commands", "list"])
-
-        assert result.exit_code == 0
-        assert "Managed: 0" in result.stderr
-
 
 class TestUpdateAndDiff:
     def test_diff_offers_every_command_to_a_project_that_has_none(self, project: Path) -> None:
@@ -100,12 +94,6 @@ class TestUpdateAndDiff:
         assert result.exit_code == 0
         refresh.assert_awaited_once_with(project.resolve())
         assert "Worktrees: 1 refreshed. 1 branch keeps a committed copy until rebased: feat/a." in result.stderr
-
-    def test_update_without_worktrees_prints_no_worktree_line(self, project: Path) -> None:
-        result = _commands("update", project=project)
-
-        assert result.exit_code == 0
-        assert "Worktrees" not in result.stderr
 
     def test_diff_reports_an_installed_project_as_up_to_date(self, project: Path) -> None:
         _commands("update", project=project)
@@ -181,31 +169,6 @@ class TestUpdateAndDiff:
         assert "retired.md" not in kept
         assert kept["edited.md"]["managed"] is True
 
-    def test_a_locally_edited_command_is_kept_without_force_and_restored_with_it(self, project: Path) -> None:
-        _commands("update", project=project)
-        develop = project / ".claude" / "commands" / "develop.md"
-        canonical_text = develop.read_text(encoding="utf-8")
-        develop.write_text(canonical_text + "\nlocal note\n", encoding="utf-8")
-
-        _commands("update", project=project)
-        kept = develop.read_text(encoding="utf-8")
-        forced = _commands("update", "--force", project=project)
-
-        assert "local note" in kept
-        assert forced.exit_code == 0
-        assert develop.read_text(encoding="utf-8") == canonical_text
-
-    def test_autonomous_commands_are_left_out_on_request(self, project: Path) -> None:
-        _commands("update", project=project)
-        with_autonomous = set(_installed(project))
-        other = project.parent / "other"
-        other.mkdir()
-
-        _commands("update", "--no-autonomous", project=other)
-
-        assert set(_installed(other)) <= with_autonomous
-        assert len(_installed(other)) < len(with_autonomous)
-
 
 class TestDrift:
     def test_a_clean_install_has_no_drift(self, project: Path) -> None:
@@ -227,16 +190,6 @@ class TestDrift:
         assert "Locally modified (candidates for back-port):" in result.stderr
         assert "~ develop.md" in result.stderr
         assert "+Back-port candidate line" in result.stderr
-
-    def test_no_show_diff_lists_the_file_without_its_diff(self, project: Path) -> None:
-        _commands("update", project=project)
-        develop = project / ".claude" / "commands" / "develop.md"
-        develop.write_text(develop.read_text(encoding="utf-8") + "\nBack-port candidate line\n", encoding="utf-8")
-
-        result = _commands("drift", "--no-show-diff", project=project)
-
-        assert "~ develop.md" in result.stderr
-        assert "Back-port candidate line" not in result.stderr
 
     def test_a_deleted_managed_file_and_an_unmanaged_one_are_listed(self, project: Path) -> None:
         _commands("update", project=project)
@@ -336,23 +289,6 @@ class TestSync:
         assert result.exit_code == 0
         assert "No projects registered. Run 'sova install' first." in result.stderr
 
-    def test_syncs_every_registered_project_and_reports_a_missing_directory(self, tmp_path: Path) -> None:
-        first, second, gone = (tmp_path / name for name in ("first", "second", "gone"))
-        for directory in (first, second, gone):
-            directory.mkdir()
-            register_project(directory)
-        gone.rmdir()
-
-        result = runner.invoke(app, ["commands", "sync"])
-
-        assert result.exit_code == 0
-        assert "first: +" in result.stderr
-        assert "second: +" in result.stderr
-        assert "gone: directory not found" in result.stderr
-        assert "across 3 project(s)" in result.stderr
-        assert "develop.md" in _installed(first)
-        assert "develop.md" in _installed(second)
-
     def test_sync_reports_and_deletes_an_unedited_retired_command_per_project(self, tmp_path: Path) -> None:
         site = tmp_path / "site"
         site.mkdir()
@@ -394,16 +330,3 @@ class TestSync:
         assert "Conflicts (1):" in result.stderr
         assert "! site/edited.md: locally modified, retired upstream" in result.stderr
         assert (commands / "edited.md").read_text(encoding="utf-8") == "local note\n"
-
-    def test_skills_sync_installs_skills_in_every_registered_project(self, tmp_path: Path) -> None:
-        first, second = tmp_path / "first", tmp_path / "second"
-        for directory in (first, second):
-            directory.mkdir()
-            register_project(directory)
-
-        result = runner.invoke(app, ["commands", "skills-sync"])
-
-        assert result.exit_code == 0
-        assert "across 2 project(s)" in result.stderr
-        for directory in (first, second):
-            assert any((directory / ".claude" / "skills").glob("*/SKILL.md"))

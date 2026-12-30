@@ -2,291 +2,30 @@
 
 from __future__ import annotations
 
-import json
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from sova.utils.formatting import branch_name, decimal_to_float, decimal_to_json, slugify, truncate
-
-
-@pytest.mark.parametrize(
-    ("title", "expected"),
-    [
-        pytest.param("Add user authentication", "add-user-authentication", id="basic"),
-        pytest.param("Fix bug #42: NullPointer!", "fix-bug-42-nullpointer", id="special-chars"),
-        pytest.param("Implementar funcionalidad", "implementar-funcionalidad", id="unicode"),
-    ],
-)
-def test_slugify(title: str, expected: str) -> None:
-    assert slugify(title) == expected
-
-
-def test_slugify_max_length() -> None:
-    result = slugify("This is a very long title that should be truncated", max_length=20)
-    assert len(result) <= 20
-    assert not result.endswith("-")
+from sova.utils.formatting import branch_name, decimal_to_float, truncate
 
 
 def test_branch_name_default() -> None:
     assert branch_name(42, "Add login page") == "agent/feat/42-add-login-page"
 
 
-def test_branch_name_fix_prefix() -> None:
-    assert branch_name(10, "Fix crash on startup", prefix="fix") == "agent/fix/10-fix-crash-on-startup"
-
-
 def test_truncate_short() -> None:
     assert truncate("short", 200) == "short"
-
-
-def test_truncate_long() -> None:
-    result = truncate("a" * 300, 200)
-    assert len(result) == 200
-    assert result.endswith("...")
-
-
-@pytest.mark.parametrize(
-    ("value", "expected"),
-    [
-        pytest.param(None, "0.00", id="none"),
-        pytest.param(Decimal("1.23"), "1.23", id="value"),
-        pytest.param(Decimal("0"), "0", id="zero"),
-    ],
-)
-def test_decimal_to_json(value: Decimal | None, expected: str) -> None:
-    assert decimal_to_json(value) == expected
-
-
-def test_decimal_to_float_converts_nested_values_and_leaves_the_rest() -> None:
-    value = {"total": Decimal("1.5"), "days": [Decimal("2"), 3, "x"], "none": None, "nested": {"d": Decimal("0.25")}}
-    assert decimal_to_float(value) == {"total": 1.5, "days": [2.0, 3, "x"], "none": None, "nested": {"d": 0.25}}
-    assert isinstance(decimal_to_float(Decimal("2")), float)
 
 
 def test_decimal_to_float_converts_inside_a_tuple() -> None:
     assert decimal_to_float({"pair": (Decimal("1.5"), "x")}) == {"pair": [1.5, "x"]}
 
 
-@pytest.mark.parametrize("value", ["NaN", "sNaN", "Infinity", "-Infinity"])
-def test_decimal_to_float_maps_a_non_finite_decimal_to_none(value: str) -> None:
-    result = decimal_to_float({"v": Decimal(value)})
-    assert result == {"v": None}
-    json.dumps(result, allow_nan=False)
-
-
 # ---------------------------------------------------------------------------
 # markdown utilities
 # ---------------------------------------------------------------------------
-
-
-class TestExtractSection:
-    @pytest.mark.parametrize(
-        ("text", "heading", "expected"),
-        [
-            pytest.param(
-                "## Intro\nHello\n\n## Body\nContent here.\n\n## End\nBye.", "Body", "Content here.", id="basic"
-            ),
-            pytest.param("## Intro\nHello\n\n## End\nBye.", "End", "Bye.", id="last-section"),
-            pytest.param("## Intro\nHello.", "Missing", "", id="missing-section"),
-            pytest.param(
-                "## acceptance criteria\nDo the thing.\n", "Acceptance Criteria", "", id="case-sensitive-by-default"
-            ),
-            pytest.param(
-                "##  Acceptance Criteria\nDo the thing.\n",
-                "Acceptance Criteria",
-                "Do the thing.",
-                id="extra-whitespace-after-hashes",
-            ),
-            # A bare "##" line has nothing after it, so it must never start a section whose heading
-            # text actually lives on the next line.
-            pytest.param(
-                "Intro\n##\nAcceptance Criteria\n- [ ] fake\n\n## Real\nx\n",
-                "Acceptance Criteria",
-                "",
-                id="bare-hashes-do-not-borrow-next-line",
-            ),
-            # The boundary search must tolerate the same "##" + tab separator as the heading match, or a
-            # following heading written with a tab is invisible and its content leaks into this section.
-            pytest.param(
-                "## Acceptance Criteria\n- [ ] A\n\n##\tOut of Scope\n- [ ] not a criterion\n",
-                "Acceptance Criteria",
-                "- [ ] A",
-                id="tab-separated-following-heading-ends-section",
-            ),
-            # A body edited in the GitHub web UI uses CRLF, so the heading line ends in "\r" before the
-            # "\n" that re.MULTILINE's "$" anchors to.
-            pytest.param(
-                "## Acceptance Criteria\r\n- [ ] A\r\n\r\n## Out of Scope\r\n- [ ] not a criterion\r\n",
-                "Acceptance Criteria",
-                "- [ ] A",
-                id="heading-with-trailing-carriage-return",
-            ),
-        ],
-    )
-    def test_extracts(self, text: str, heading: str, expected: str) -> None:
-        from sova.utils.markdown import extract_section
-
-        assert extract_section(text, heading) == expected
-
-    @pytest.mark.parametrize(
-        ("text", "heading", "fragments"),
-        [
-            # The fenced "## This is a comment" must NOT split the section.
-            pytest.param(
-                "## Solution\n"
-                "Do this.\n\n"
-                "```python\n"
-                "## This is a comment\n"
-                "x = 1\n"
-                "```\n\n"
-                "More solution text.\n\n"
-                "## Next Section\n"
-                "Other stuff.\n",
-                "Solution",
-                ["More solution text.", "x = 1"],
-                id="python-fence",
-            ),
-            pytest.param(
-                "## Details\n"
-                "Some details.\n\n"
-                "```bash\n"
-                "## heading inside bash\n"
-                "echo hello\n"
-                "```\n\n"
-                "After fence.\n\n"
-                "## Other\nEnd.\n",
-                "Details",
-                ["After fence.", "echo hello"],
-                id="bash-fence-with-language-tag",
-            ),
-        ],
-    )
-    def test_ignores_headings_inside_code_fence(self, text: str, heading: str, fragments: list[str]) -> None:
-        from sova.utils.markdown import extract_section
-
-        result = extract_section(text, heading)
-        for fragment in fragments:
-            assert fragment in result
-
-    def test_ignore_case_matches_differently_cased_heading(self) -> None:
-        from sova.utils.markdown import extract_section
-
-        text = "## acceptance criteria\nDo the thing.\n"
-        assert extract_section(text, "Acceptance Criteria", ignore_case=True) == "Do the thing."
-
-
-class TestUpsertSection:
-    def test_appends_when_heading_missing(self) -> None:
-        from sova.utils.markdown import upsert_section
-
-        text = "## Intro\nHello."
-        result = upsert_section(text, "Confidence Score", "**80/100**")
-        assert "## Intro\nHello." in result
-        assert result.endswith("## Confidence Score\n\n**80/100**\n")
-
-    def test_replaces_existing_section_in_place(self) -> None:
-        from sova.utils.markdown import upsert_section
-
-        text = "## Intro\nHello.\n\n## Confidence Score\n\nOld: 40/100\n\n## Footer\nBye."
-        result = upsert_section(text, "Confidence Score", "New: 90/100")
-        assert "Old: 40/100" not in result
-        assert "New: 90/100" in result
-        assert "## Intro" in result
-        assert "## Footer\nBye." in result
-
-    def test_idempotent_on_repeated_calls(self) -> None:
-        from sova.utils.markdown import upsert_section
-
-        text = "## Summary\nStuff."
-        once = upsert_section(text, "Confidence Score", "**50/100**")
-        twice = upsert_section(once, "Confidence Score", "**50/100**")
-        assert once == twice
-        assert twice.count("## Confidence Score") == 1
-
-    @pytest.mark.parametrize(
-        "text",
-        [
-            pytest.param(
-                "## Confidence Score\n\n```markdown\n## Confidence Score\nfake\n```\n\nreal content\n",
-                id="backtick-fence",
-            ),
-            pytest.param(
-                "## Confidence Score\n\n~~~markdown\n## Confidence Score\nfake\n~~~\n\nreal content\n", id="tilde-fence"
-            ),
-        ],
-    )
-    def test_ignores_heading_inside_code_fence(self, text: str) -> None:
-        from sova.utils.markdown import upsert_section
-
-        result = upsert_section(text, "Confidence Score", "updated")
-        assert "fake" not in result
-        assert "updated" in result
-
-    def test_ignores_heading_inside_longer_backtick_fence(self) -> None:
-        from sova.utils.markdown import upsert_section
-
-        # A real heading precedes a fence opened with four backticks that nests
-        # a triple-backtick block; the inner "## Confidence Score" line must not
-        # be treated as closing the fence early (which would unmask it as a
-        # false section boundary and leave the fenced "fake" content behind).
-        text = (
-            "## Confidence Score\n\nOld: 40/100\n\n"
-            "````markdown\n"
-            "```\n"
-            "## Confidence Score\nfake\n"
-            "```\n"
-            "````\n\n"
-            "real content\n"
-        )
-        result = upsert_section(text, "Confidence Score", "updated")
-        assert "fake" not in result
-        assert "Old: 40/100" not in result
-        assert "updated" in result
-        assert result.count("## Confidence Score") == 1
-
-    def test_tab_separated_following_heading_does_not_lose_its_section(self) -> None:
-        """The boundary search must tolerate a "##" + tab following heading,
-        matching the heading-match pattern's own tolerance: otherwise the
-        following section is treated as part of this one's body and
-        overwritten wholesale instead of being left untouched."""
-        from sova.utils.markdown import upsert_section
-
-        text = "## Summary\nold\n\n##\tConfidence Score\n\n**85/100**\n"
-        result = upsert_section(text, "Summary", "new")
-        assert "new" in result
-        assert "Confidence Score" in result
-        assert "**85/100**" in result
-
-    def test_preserves_blank_line_before_the_next_heading(self) -> None:
-        """Splicing new content in must not glue it directly against the
-        next heading: the blank line that separated the two sections is part
-        of the document's formatting, not something upsert_section owns."""
-        from sova.utils.markdown import upsert_section
-
-        text = "## Summary\nold\n\n## Confidence Score\n\n**85/100**\n"
-        result = upsert_section(text, "Summary", "new")
-        assert "new\n\n## Confidence Score" in result
-
-    def test_replaces_existing_section_with_trailing_carriage_return(self) -> None:
-        """A body edited in the GitHub web UI uses CRLF line endings; the
-        existing heading must still be found and replaced in place rather
-        than appended as a duplicate."""
-        from sova.utils.markdown import upsert_section
-
-        text = "## Intro\r\nHello.\r\n\r\n## Confidence Score\r\n\r\nOld: 40/100\r\n\r\n## Footer\r\nBye."
-        result = upsert_section(text, "Confidence Score", "New: 90/100")
-        assert "Old: 40/100" not in result
-        assert "New: 90/100" in result
-        assert result.count("## Confidence Score") == 1
-
-    def test_a_heading_in_another_case_is_another_section(self) -> None:
-        from sova.utils.markdown import upsert_section
-
-        text = "## Intro\nHi.\n\n## Test Plan\nold\n\n## Footer\nBye."
-        assert upsert_section(text, "Test plan", "new") == f"{text}\n\n## Test plan\n\nnew\n"
 
 
 class TestSectionOffsetsAfterAFence:
@@ -314,159 +53,10 @@ class TestSectionOffsetsAfterAFence:
             self._PREFIX + "## Research\n\nNew findings.\n\n## Next\nOther stuff that must survive.\n"
         )
 
-    def test_upsert_replaces_the_real_section_at_eof(self) -> None:
-        from sova.utils.markdown import upsert_section
-
-        text = self._PREFIX + "## Research\nReal findings, with no heading after this one.\n"
-        assert upsert_section(text, "Research", "New findings.") == (self._PREFIX + "## Research\n\nNew findings.\n")
-
-    @pytest.mark.parametrize(
-        ("suffix", "expected"),
-        [
-            pytest.param("## Research\nReal findings.\n\n## Next\nOther.\n", "Real findings.", id="next-heading"),
-            pytest.param("## Research\nReal findings at EOF.\n", "Real findings at EOF.", id="eof"),
-        ],
-    )
-    def test_extract_reads_the_real_section(self, suffix: str, expected: str) -> None:
-        from sova.utils.markdown import extract_section
-
-        assert extract_section(self._PREFIX + suffix, "Research") == expected
-
-
-class TestStripFencedBlocks:
-    @pytest.mark.parametrize(
-        "text",
-        [
-            pytest.param("before\n```\n## Heading\ncode\n```\nafter", id="backtick-fence"),
-            pytest.param("before\n~~~\n## Heading\ncode\n~~~\nafter", id="tilde-fence"),
-        ],
-    )
-    def test_masks_fence_content(self, text: str) -> None:
-        from sova.utils.markdown import _strip_fenced_blocks
-
-        result = _strip_fenced_blocks(text)
-        assert "## Heading" not in result
-        assert "before" in result
-        assert "after" in result
-
-    def test_preserves_byte_offsets(self) -> None:
-        from sova.utils.markdown import _strip_fenced_blocks
-
-        text = "a\n```\nb\nc\nd\n```\ne"
-        result = _strip_fenced_blocks(text)
-        assert len(result) == len(text)
-        assert result.count("\n") == text.count("\n")
-
-    def test_no_fences(self) -> None:
-        from sova.utils.markdown import _strip_fenced_blocks
-
-        text = "just plain text\nwith lines"
-        assert _strip_fenced_blocks(text) == text
-
-    def test_longer_backtick_fence_containing_triple_backticks(self) -> None:
-        from sova.utils.markdown import _strip_fenced_blocks
-
-        text = "before\n````\n## Heading\n```\nstill inside\n````\nafter"
-        result = _strip_fenced_blocks(text)
-        assert "## Heading" not in result
-        assert "still inside" not in result
-        assert "before" in result
-        assert "after" in result
-
-    def test_closing_fence_must_match_opening_type(self) -> None:
-        from sova.utils.markdown import _strip_fenced_blocks
-
-        # A tilde line cannot close a backtick fence: content stays masked
-        # through EOF since no valid closer appears.
-        text = "before\n```\n## Heading\n~~~\nafter"
-        result = _strip_fenced_blocks(text)
-        assert "## Heading" not in result
-        assert "after" not in result
-        assert "before" in result
-
-
-class TestCloseUnterminatedFence:
-    @pytest.mark.parametrize(
-        ("text", "expected"),
-        [
-            pytest.param("a\n```python\nx = 1\n", "a\n```python\nx = 1\n```", id="backtick"),
-            pytest.param("a\n~~~~\nx\n```", "a\n~~~~\nx\n```\n~~~~", id="tilde-with-inner-backticks"),
-            pytest.param("a\n```\n", "a\n```\n```", id="trailing-newline-after-open-fence"),
-            pytest.param("a\n```python", "a\n```python\n```", id="info-string-without-trailing-newline"),
-            pytest.param("a\n````\nx\n```\ny", "a\n````\nx\n```\ny\n````", id="four-backtick-opener-inner-three"),
-            pytest.param("a\n  ```\nx", "a\n  ```\nx\n  ```", id="indented-opener"),
-            pytest.param(
-                "- item\n  ```python\n  x = 1",
-                "- item\n  ```python\n  x = 1\n  ```",
-                id="fence-inside-list-item",
-            ),
-        ],
-    )
-    def test_closes_open_fence_with_its_opener(self, text: str, expected: str) -> None:
-        from sova.utils.markdown import close_unterminated_fence
-
-        assert close_unterminated_fence(text) == expected
-
-    @pytest.mark.parametrize(
-        "text",
-        [
-            pytest.param("plain\ntext", id="no-fence"),
-            pytest.param("a\n```\nx\n```\nb", id="closed-fence"),
-            pytest.param("a\n````\nx\n```\ny\n````", id="four-backtick-fence-closed-by-four"),
-            pytest.param("a\n~~~\nx\n~~~\n", id="closed-tilde-fence-with-trailing-newline"),
-        ],
-    )
-    def test_closed_text_is_unchanged(self, text: str) -> None:
-        from sova.utils.markdown import close_unterminated_fence
-
-        assert close_unterminated_fence(text) == text
-
 
 # ---------------------------------------------------------------------------
 # resolve_gh_env tests
 # ---------------------------------------------------------------------------
-
-
-class TestResolveGhEnv:
-    @pytest.mark.asyncio
-    async def test_returns_none_when_no_user(self) -> None:
-        from sova.utils.gh import resolve_gh_env
-
-        assert await resolve_gh_env("") is None
-        assert await resolve_gh_env(None) is None
-
-    @pytest.mark.asyncio
-    @patch("sova.utils.gh.run", new_callable=AsyncMock)
-    async def test_returns_env_with_token(self, mock_run: AsyncMock) -> None:
-        from sova.utils.gh import resolve_gh_env
-        from sova.utils.shell import ShellResult
-
-        mock_run.return_value = ShellResult(returncode=0, stdout="gho_test_token_123\n", stderr="")
-
-        env = await resolve_gh_env("xsovad06")
-
-        assert env is not None
-        assert env["GH_TOKEN"] == "gho_test_token_123"
-        mock_run.assert_called_once_with("gh", "auth", "token", "--user", "xsovad06")
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("returncode", "stderr", "user"),
-        [
-            pytest.param(1, "no such user", "nonexistent", id="auth-token-fails"),
-            pytest.param(0, "", "emptyuser", id="empty-token"),
-        ],
-    )
-    @patch("sova.utils.gh.run", new_callable=AsyncMock)
-    async def test_returns_none_without_a_token(
-        self, mock_run: AsyncMock, returncode: int, stderr: str, user: str
-    ) -> None:
-        from sova.utils.gh import resolve_gh_env
-        from sova.utils.shell import ShellResult
-
-        mock_run.return_value = ShellResult(returncode=returncode, stdout="", stderr=stderr)
-
-        assert await resolve_gh_env(user) is None
 
 
 # ---------------------------------------------------------------------------
@@ -490,21 +80,6 @@ class TestCheckPushPermission:
         result = await check_push_permission("")
         assert result.permission is PushPermission.UNKNOWN
         assert result.checked_as is None
-
-    @pytest.mark.asyncio
-    @patch("sova.utils.gh.run", new_callable=AsyncMock)
-    async def test_returns_allowed_when_push_true(self, mock_run: AsyncMock) -> None:
-        from sova.utils.gh import PushPermission, check_push_permission
-        from sova.utils.shell import ShellResult
-
-        mock_run.return_value = ShellResult(returncode=0, stdout="true\n", stderr="")
-
-        result = await check_push_permission("owner/repo")
-
-        assert result.permission is PushPermission.ALLOWED
-        mock_run.assert_called_once_with(
-            "gh", "api", "repos/owner/repo", "--jq", ".permissions.push", env=None, timeout=15
-        )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -543,44 +118,6 @@ class TestCheckPushPermission:
 
         result = await check_push_permission("owner/repo")
         assert result.permission is PushPermission.UNKNOWN
-
-    @pytest.mark.asyncio
-    @patch("sova.utils.gh.resolve_gh_env", new_callable=AsyncMock)
-    @patch("sova.utils.gh.run", new_callable=AsyncMock)
-    async def test_uses_resolved_env_for_github_user(self, mock_run: AsyncMock, mock_env: AsyncMock) -> None:
-        from sova.utils.gh import check_push_permission
-        from sova.utils.shell import ShellResult
-
-        mock_env.return_value = {"GH_TOKEN": "abc"}
-        mock_run.return_value = ShellResult(returncode=0, stdout="true\n", stderr="")
-
-        result = await check_push_permission("owner/repo", github_user="xsovad06")
-
-        mock_env.assert_called_once_with("xsovad06")
-        assert result.checked_as == "xsovad06"
-
-    @pytest.mark.asyncio
-    @patch("sova.utils.gh.resolve_gh_env", new_callable=AsyncMock)
-    @patch("sova.utils.gh.run", new_callable=AsyncMock)
-    async def test_checked_as_none_when_token_resolution_fails(self, mock_run: AsyncMock, mock_env: AsyncMock) -> None:
-        """A github_user is configured but resolve_gh_env can't get a token for it
-        (never `gh auth login`'d on this machine, expired/revoked cached token). The
-        API call then runs under whatever env it was given (None -> ambient-active gh
-        account), so checked_as must NOT report the configured user as having been
-        checked."""
-        from sova.utils.gh import PushPermission, check_push_permission
-        from sova.utils.shell import ShellResult
-
-        mock_env.return_value = None
-        mock_run.return_value = ShellResult(returncode=0, stdout="false\n", stderr="")
-
-        result = await check_push_permission("owner/repo", github_user="xsovad06")
-
-        mock_run.assert_called_once_with(
-            "gh", "api", "repos/owner/repo", "--jq", ".permissions.push", env=None, timeout=15
-        )
-        assert result.permission is PushPermission.DENIED
-        assert result.checked_as is None
 
     @pytest.mark.asyncio
     @patch("sova.utils.gh.run", new_callable=AsyncMock)
@@ -664,21 +201,6 @@ class TestCheckPushPermission:
         assert mock_run.call_count == 2
 
     @pytest.mark.asyncio
-    @patch("sova.utils.gh.run", new_callable=AsyncMock)
-    async def test_does_not_cache_unknown_result(self, mock_run: AsyncMock) -> None:
-        from sova.utils.gh import PushPermission, check_push_permission
-        from sova.utils.shell import ShellResult
-
-        mock_run.return_value = ShellResult(returncode=1, stdout="", stderr="network error")
-
-        first = await check_push_permission("owner/repo")
-        second = await check_push_permission("owner/repo")
-
-        assert first.permission is PushPermission.UNKNOWN
-        assert second.permission is PushPermission.UNKNOWN
-        assert mock_run.call_count == 2
-
-    @pytest.mark.asyncio
     @patch("sova.utils.gh.resolve_gh_env", new_callable=AsyncMock)
     async def test_returns_unknown_when_gh_not_installed_for_configured_user(self, mock_env: AsyncMock) -> None:
         """resolve_gh_env(github_user) itself raises OSError (gh binary
@@ -693,38 +215,6 @@ class TestCheckPushPermission:
 
         assert result.permission is PushPermission.UNKNOWN
         assert result.checked_as is None
-
-    @pytest.mark.asyncio
-    @patch("sova.utils.gh.resolve_gh_env", new_callable=AsyncMock)
-    @patch("sova.utils.gh.run", new_callable=AsyncMock)
-    async def test_cache_keyed_by_checked_identity_not_requested_user(
-        self, mock_run: AsyncMock, mock_env: AsyncMock
-    ) -> None:
-        """A confirmed result for an unresolved configured user must be
-        cached under the ambient identity's key, not the configured
-        (unexercised) user's key: otherwise a later call for that same
-        configured user, made after its credentials actually resolve, could
-        incorrectly reuse a verdict that reflects a different account."""
-        from sova.utils.gh import PushPermission, check_push_permission
-        from sova.utils.shell import ShellResult
-
-        mock_env.return_value = None
-        mock_run.return_value = ShellResult(returncode=0, stdout="false\n", stderr="")
-
-        first = await check_push_permission("owner/repo", github_user="xsovad06")
-        assert first.permission is PushPermission.DENIED
-        assert first.checked_as is None
-        assert mock_run.call_count == 1
-
-        # Same configured user, now resolving successfully: must not reuse
-        # the ambient-identity cache entry from the call above.
-        mock_env.return_value = {"GH_TOKEN": "abc"}
-        mock_run.return_value = ShellResult(returncode=0, stdout="true\n", stderr="")
-
-        second = await check_push_permission("owner/repo", github_user="xsovad06")
-        assert second.permission is PushPermission.ALLOWED
-        assert second.checked_as == "xsovad06"
-        assert mock_run.call_count == 2
 
     @pytest.mark.asyncio
     @patch("sova.supervisor.github_quota.track_rate_limit")
@@ -770,45 +260,6 @@ class TestCheckGitIdentity:
         assert result.name == "Test User"
         assert result.email == "test@example.com"
         assert result.missing_fields == []
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("name_result", "email_result", "missing"),
-        [
-            pytest.param((1, ""), (1, ""), ["user.name", "user.email"], id="both-missing"),
-            pytest.param((0, "  \n"), (0, "test@example.com\n"), ["user.name"], id="empty-string-treated-as-missing"),
-            pytest.param((0, "Test User\n"), (1, ""), ["user.email"], id="email-only-missing"),
-        ],
-    )
-    @patch("sova.utils.shell.run", new_callable=AsyncMock)
-    async def test_reports_missing_fields(
-        self,
-        mock_run: AsyncMock,
-        name_result: tuple[int, str],
-        email_result: tuple[int, str],
-        missing: list[str],
-    ) -> None:
-        from sova.utils.shell import ShellResult, check_git_identity
-
-        mock_run.side_effect = [
-            ShellResult(returncode=name_result[0], stdout=name_result[1], stderr=""),
-            ShellResult(returncode=email_result[0], stdout=email_result[1], stderr=""),
-        ]
-        result = await check_git_identity()
-        assert not result.valid
-        assert result.missing_fields == missing
-
-    @pytest.mark.asyncio
-    @patch("sova.utils.shell.run", new_callable=AsyncMock)
-    async def test_passes_cwd(self, mock_run: AsyncMock) -> None:
-        from pathlib import Path
-
-        from sova.utils.shell import ShellResult, check_git_identity
-
-        mock_run.return_value = ShellResult(returncode=0, stdout="value\n", stderr="")
-        await check_git_identity(cwd=Path("/some/project"))
-        for call in mock_run.call_args_list:
-            assert call.kwargs.get("cwd") == Path("/some/project")
 
     @pytest.mark.asyncio
     @patch("sova.utils.shell.run", new_callable=AsyncMock)

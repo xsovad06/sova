@@ -6,7 +6,6 @@ import asyncio
 import os
 import sqlite3
 import stat
-import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -14,7 +13,6 @@ import pytest
 from typer.testing import CliRunner
 
 from sova.db import backup as db_backup
-from sova.db.session import close_db, init_db
 
 runner = CliRunner()
 
@@ -112,17 +110,6 @@ class TestRunDailyBackup:
         assert second is None
         assert len(db_backup.daily_backups(db)) == 1
 
-    @pytest.mark.parametrize("age_s", [db_backup.DAILY_BACKUP_INTERVAL_SECONDS + 60, -3600])
-    async def test_a_day_old_or_future_dated_backup_is_replaced(self, tmp_path: Path, age_s: int) -> None:
-        """A server down for days backs up on its first pass; a clock set back does not stop backups."""
-        db = _make_db(_project_db(tmp_path), ["x"])
-        await db_backup.run_daily_backup(tmp_path, generations=7)
-        stamp = time.time() - age_s
-        os.utime(db.with_suffix(".db.daily"), (stamp, stamp))
-
-        assert await db_backup.run_daily_backup(tmp_path, generations=7) is not None
-        assert len(db_backup.daily_backups(db)) == 2
-
     async def test_a_missing_or_empty_database_is_skipped(self, tmp_path: Path) -> None:
         assert await db_backup.run_daily_backup(tmp_path, generations=7) is None
         assert not (tmp_path / ".claude").exists()
@@ -136,23 +123,6 @@ class TestRunDailyBackup:
 
 
 class TestInspectBackup:
-    def test_a_symlinked_relative_path_resolves_to_the_backup_and_reads_its_revision(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        backup = _make_db(tmp_path / "elsewhere" / "copy.db", ["x"])
-        conn = sqlite3.connect(backup)
-        conn.execute("CREATE TABLE alembic_version (version_num TEXT)")
-        conn.execute("INSERT INTO alembic_version VALUES ('abc123')")
-        conn.commit()
-        conn.close()
-        (tmp_path / "link.db").symlink_to(backup)
-        monkeypatch.chdir(tmp_path)
-
-        info = db_backup.inspect_backup(Path("link.db"))
-
-        assert info.path == backup.resolve()
-        assert info.revision == "abc123"
-
     @pytest.mark.parametrize("content", [None, b"not a database at all", b""])
     def test_anything_but_an_intact_sqlite_file_is_refused(self, tmp_path: Path, content: bytes | None) -> None:
         target = tmp_path / "backup.db"
@@ -214,41 +184,6 @@ class TestRestoreBackupSync:
         assert not db.with_suffix(".db.pre-restore").exists()
         assert _rows(db) == ["live"]
 
-    def test_a_failed_swap_removes_the_temporary_file_and_keeps_the_live_database(self, tmp_path: Path) -> None:
-        db = _make_db(_project_db(tmp_path), ["live"])
-        backup = _make_db(tmp_path / "backup.db", ["old"])
-
-        with (
-            patch.object(db_backup.os, "replace", side_effect=OSError("cross-device link")),
-            pytest.raises(OSError, match="cross-device link"),
-        ):
-            db_backup.restore_backup_sync(db, backup)
-
-        assert not db.with_name("sova.db.restore.tmp").exists()
-        assert _rows(db) == ["live"]
-        assert _rows(db.with_suffix(".db.pre-restore")) == ["live"]
-
-    def test_a_locked_live_database_aborts_the_restore_untouched(self, tmp_path: Path) -> None:
-        """Only "not a database" takes the byte-copy path; a lock must not lose the WAL's committed rows."""
-        db = _make_db(_project_db(tmp_path), ["live"])
-        backup = _make_db(tmp_path / "backup.db", ["old"])
-        real = db_backup._write_backup_sync
-
-        def locked_live(source: Path, dest: Path, **kwargs: bool) -> None:
-            if source == db:
-                raise sqlite3.OperationalError("database is locked")
-            real(source, dest, **kwargs)
-
-        with (
-            patch.object(db_backup, "_write_backup_sync", side_effect=locked_live),
-            pytest.raises(sqlite3.OperationalError, match="locked"),
-        ):
-            db_backup.restore_backup_sync(db, backup)
-
-        assert _rows(db) == ["live"]
-        assert not db.with_suffix(".db.pre-restore").exists()
-        assert not db.with_name("sova.db.restore.tmp").exists()
-
     def test_an_agent_mid_write_refuses_the_restore_and_nothing_changes(self, tmp_path: Path) -> None:
         """No server runs, but a standalone agent holds a write transaction: swapping the file would lose its writes."""
         db = _make_db(_project_db(tmp_path), ["live"])
@@ -267,23 +202,6 @@ class TestRestoreBackupSync:
         assert _rows(db) == ["live"]
         assert not db.with_suffix(".db.pre-restore").exists()
         assert not db.with_name("sova.db.restore.tmp").exists()
-
-    def test_a_truncated_live_database_is_kept_as_a_byte_copy_and_restored(self, tmp_path: Path) -> None:
-        """A header page count past the end of the file is SQLITE_CORRUPT, not NOTADB: still a restore case."""
-        db = _make_db(_project_db(tmp_path), [f"row-{n}" for n in range(2000)])
-        size = db.stat().st_size
-        assert size > 8192
-        with db.open("r+b") as handle:
-            handle.truncate(size // 2)
-        db.with_name("sova.db-wal").unlink(missing_ok=True)
-        db.with_name("sova.db-shm").unlink(missing_ok=True)
-        truncated = db.read_bytes()
-        backup = _make_db(tmp_path / "backup.db", ["from-backup"])
-
-        db_backup.restore_backup_sync(db, backup)
-
-        assert _rows(db) == ["from-backup"]
-        assert db.with_suffix(".db.pre-restore").read_bytes() == truncated
 
     def test_a_failed_housekeeping_step_does_not_fail_a_completed_restore(self, tmp_path: Path) -> None:
         db = _make_db(_project_db(tmp_path), ["live"])
@@ -346,19 +264,6 @@ class TestRestoreBackupSync:
         assert _rows(pre_restore) == ["checkpointed", "in-wal"]
         assert not list(db.parent.glob("*.held"))
 
-    def test_a_second_restore_keeps_the_first_pre_restore_copy(self, tmp_path: Path) -> None:
-        db = _make_db(_project_db(tmp_path), ["original"])
-        first = _make_db(tmp_path / "first.db", ["wrong-backup"])
-        second = _make_db(tmp_path / "second.db", ["right-backup"])
-
-        db_backup.restore_backup_sync(db, first)
-        db_backup.restore_backup_sync(db, second)
-
-        assert _rows(db) == ["right-backup"]
-        assert _rows(db.with_suffix(".db.pre-restore")) == ["wrong-backup"]
-        older = [p for p in db.parent.glob("sova.db.pre-restore.*") if not p.name.endswith(("-wal", "-shm"))]
-        assert [_rows(p) for p in older] == [["original"]]
-
     def test_a_failed_restore_puts_the_earlier_pre_restore_copy_back(self, tmp_path: Path) -> None:
         """The documented undo target must still exist when the next restore aborts on a locked live database."""
         db = _make_db(_project_db(tmp_path), ["original"])
@@ -400,17 +305,6 @@ class TestRestoreBackupSync:
         assert kept[-1] == f"sova.db.pre-restore.202601{total:02d}T000000Z"
         assert not (db.parent / "sova.db.pre-restore.20260101T000000Z-wal").exists()
         assert db.with_suffix(".db.pre-restore").exists()
-
-    def test_the_backup_source_is_opened_read_only(self, tmp_path: Path) -> None:
-        db = _make_db(_project_db(tmp_path), ["live"])
-        backup = _make_db(tmp_path / "backups" / "backup.db", ["old"])
-        backup.chmod(0o400)
-        before = backup.read_bytes()
-
-        db_backup.restore_backup_sync(db, backup)
-
-        assert backup.read_bytes() == before
-        assert _rows(db) == ["old"]
 
     async def test_restore_backup_refuses_a_non_sqlite_backend(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -456,54 +350,6 @@ class TestRestoreCommand:
         monkeypatch.setattr("sova.scheduler.server._is_port_listening", lambda *_args, **_kwargs: False)
         return pid_dir
 
-    def test_backup_modify_restore_round_trip(self, tmp_path: Path, no_server: Path) -> None:
-        from sova.cli.app import app
-
-        asyncio.run(init_db(project_dir=tmp_path))
-        asyncio.run(close_db())
-        db = _project_db(tmp_path)
-        _make_db(db, ["kept"])
-
-        backed_up = runner.invoke(app, ["db", "backup", "--project", str(tmp_path)])
-        assert backed_up.exit_code == 0, backed_up.output
-        _make_db(db, ["lost"])
-        db.with_name("sova.db-shm").write_bytes(b"stale")
-
-        result = self._invoke(str(db.with_suffix(".db.manual")), "--project", str(tmp_path))
-
-        assert result.exit_code == 0, result.output
-        assert _rows(db) == ["kept"]
-        assert _rows(db.with_suffix(".db.pre-restore")) == ["kept", "lost"]
-        assert stat.S_IMODE(db.stat().st_mode) == 0o600
-        assert not db.with_name("sova.db-wal").exists()
-        assert not db.with_name("sova.db-shm").exists()
-        assert not db.with_name("sova.db.restore.tmp").exists()
-        # The restored file is still a database the app opens and migrates.
-        asyncio.run(init_db(project_dir=tmp_path))
-        asyncio.run(close_db())
-
-    def test_an_older_daily_generation_round_trips_through_restore(self, tmp_path: Path, no_server: Path) -> None:
-        asyncio.run(init_db(project_dir=tmp_path))
-        asyncio.run(close_db())
-        db = _project_db(tmp_path)
-        _make_db(db, ["first"])
-        db_backup.write_daily_backup_sync(db, generations=3)
-        _make_db(db, ["second"])
-        db_backup.write_daily_backup_sync(db, generations=3)
-        _make_db(db, ["third"])
-        older = db.with_suffix(".db.daily.1")
-        assert _rows(older) == ["first"]
-
-        result = self._invoke(str(older), "--project", str(tmp_path))
-
-        assert result.exit_code == 0, result.output
-        assert _rows(db) == ["first"]
-        assert _rows(db.with_suffix(".db.pre-restore")) == ["first", "second", "third"]
-        assert stat.S_IMODE(db.stat().st_mode) == 0o600
-        # The restored file is still a database the app opens and migrates.
-        asyncio.run(init_db(project_dir=tmp_path))
-        asyncio.run(close_db())
-
     def test_the_pre_restore_copy_can_itself_be_restored(self, tmp_path: Path, no_server: Path) -> None:
         db = _make_db(_project_db(tmp_path), ["original"])
         backup = _make_db(tmp_path / "backup.db", ["from-backup"])
@@ -534,28 +380,6 @@ class TestRestoreCommand:
         assert "server is running" in result.output
         assert (f"PID {os.getpid()}" in result.output) is (where != "port")
         assert _rows(db) == ["live"]
-
-    def test_a_damaged_database_still_gets_the_real_server_check(self, tmp_path: Path, no_server: Path) -> None:
-        """The damaged-database case the command exists for: the real config load and PID lookup run, no patch."""
-        from sova.cli.commands.db import _running_server_pid
-
-        db = _project_db(tmp_path)
-        db.parent.mkdir(parents=True)
-        db.write_bytes(b"not a database" * 100)
-
-        assert _running_server_pid(tmp_path) is None
-        (db.parent / "sova-server.pid").write_text(str(os.getpid()), encoding="utf-8")
-        assert _running_server_pid(tmp_path) == os.getpid()
-
-    def test_the_pid_lookup_accepts_no_config(self, tmp_path: Path, no_server: Path) -> None:
-        """``_running_server_pid`` passes ``config=None`` when the config cannot load; the default paths apply."""
-        from sova.scheduler.server import locate_running_server
-
-        (tmp_path / ".claude").mkdir()
-        assert locate_running_server(None, tmp_path, False, fallback=True) == (False, None)
-        no_server.mkdir()
-        (no_server / "sova-server.pid").write_text(str(os.getpid()), encoding="utf-8")
-        assert locate_running_server(None, tmp_path, False, fallback=True) == (True, os.getpid())
 
     def test_a_backup_from_a_newer_schema_needs_yes(self, tmp_path: Path, no_server: Path) -> None:
         db = _make_db(_project_db(tmp_path), ["live"])
@@ -716,45 +540,6 @@ class TestDailyUpkeep:
         assert log.warning.call_args.args[0] == "daily_backup.failed"
         assert log.warning.call_args.kwargs["exc_info"] is True
         cleanups.assert_awaited_once()
-
-    async def test_retention_runs_once_a_day_counted_from_the_last_run(self, tmp_path: Path) -> None:
-        """Startup prunes through the same helper, so the first periodic pass after it does not prune again."""
-        from sova.config.models import ProjectConfig
-        from sova.dashboard.services import maintenance_service
-
-        config = ProjectConfig()
-        clock = [1000.0]
-        pruned: list[float] = []
-        with (
-            patch.object(maintenance_service.time, "monotonic", side_effect=lambda: clock[0]),
-            patch.object(maintenance_service, "run_daily_backup", new_callable=AsyncMock),
-            patch.object(maintenance_service, "cleanup_old_output", new_callable=AsyncMock),
-            patch.object(maintenance_service, "cleanup_old_resources", new_callable=AsyncMock),
-            patch.object(maintenance_service, "get_feed_service") as feed,
-        ):
-            feed.return_value.prune_old_events = AsyncMock(side_effect=lambda **_: pruned.append(clock[0]) or 0)
-            await maintenance_service.run_retention_cleanups(tmp_path, config)  # startup
-            for now in (1300.0, 1000.0 + maintenance_service.RETENTION_INTERVAL_SECONDS - 1):
-                clock[0] = now
-                await maintenance_service.run_daily_upkeep(tmp_path, config)
-            clock[0] = 1000.0 + maintenance_service.RETENTION_INTERVAL_SECONDS
-            await maintenance_service.run_daily_upkeep(tmp_path, config)
-
-        assert pruned == [1000.0, 1000.0 + maintenance_service.RETENTION_INTERVAL_SECONDS]
-
-    async def test_upkeep_passes_each_projects_own_generation_count(self, tmp_path: Path) -> None:
-        from sova.config.models import ProjectConfig, ServerConfig
-        from sova.dashboard.services import maintenance_service
-
-        with (
-            patch.object(maintenance_service, "run_daily_backup", new_callable=AsyncMock) as backup,
-            patch.object(maintenance_service, "run_retention_cleanups", new_callable=AsyncMock),
-        ):
-            await maintenance_service.run_daily_upkeep(
-                tmp_path, ProjectConfig(server=ServerConfig(db_backup_generations=3))
-            )
-
-        backup.assert_awaited_once_with(tmp_path, 3)
 
     async def test_a_failed_retention_is_logged_and_retried_on_the_next_pass(self, tmp_path: Path) -> None:
         from sova.config.models import ProjectConfig

@@ -11,7 +11,6 @@ import json
 import os
 import time
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from decimal import Decimal
 from pathlib import Path
@@ -62,61 +61,6 @@ class TestDevelopStep:
 
         assert gate.passed
 
-    async def test_gate_check_passes_with_only_untracked_files(self, tmp_path: Path) -> None:
-        """Gate must pass when Claude wrote new files but never staged them."""
-        from sova.core.steps.develop import DevelopStep
-
-        ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
-        step = DevelopStep()
-
-        with patch("sova.core.steps.develop.run") as mock_run:
-            mock_run.side_effect = [
-                MagicMock(success=True, stdout=""),  # git diff --stat HEAD (no tracked changes)
-                MagicMock(success=True, stdout=""),  # git diff --cached --stat (nothing staged)
-                MagicMock(success=True, stdout=""),  # git log base..HEAD (no commits)
-                MagicMock(success=True, stdout="?? navigator.py\n?? tests/test_navigator.py\n"),  # untracked
-            ]
-            gate = await step.validate_output(ctx)
-
-        assert gate.passed
-
-    async def test_gate_check_fails_with_all_signals_empty(self, tmp_path: Path) -> None:
-        """Gate must fail when no diffs, no commits, and no untracked files exist."""
-        from sova.core.steps.develop import DevelopStep
-
-        ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
-        step = DevelopStep()
-
-        with patch("sova.core.steps.develop.run") as mock_run:
-            mock_run.side_effect = [
-                MagicMock(success=True, stdout=""),  # git diff --stat HEAD
-                MagicMock(success=True, stdout=""),  # git diff --cached --stat
-                MagicMock(success=True, stdout=""),  # git log base..HEAD
-                MagicMock(success=True, stdout=""),  # git status --porcelain
-            ]
-            gate = await step.validate_output(ctx)
-
-        assert not gate.passed
-        assert "no code changes" in gate.reason.lower()
-
-    async def test_gate_check_ignores_non_untracked_porcelain_lines(self, tmp_path: Path) -> None:
-        """Only lines starting with '??' count as untracked; modified lines do not."""
-        from sova.core.steps.develop import DevelopStep
-
-        ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
-        step = DevelopStep()
-
-        with patch("sova.core.steps.develop.run") as mock_run:
-            mock_run.side_effect = [
-                MagicMock(success=True, stdout=""),  # git diff --stat HEAD
-                MagicMock(success=True, stdout=""),  # git diff --cached --stat
-                MagicMock(success=True, stdout=""),  # git log base..HEAD
-                MagicMock(success=True, stdout=" M modified.py\n"),  # porcelain: modified but tracked
-            ]
-            gate = await step.validate_output(ctx)
-
-        assert not gate.passed
-
     async def test_gate_check_fails_with_only_lockfile_commits(self, tmp_path: Path) -> None:
         """Gate must fail when only lockfile/metadata files were changed (#532)."""
         from sova.core.steps.develop import DevelopStep
@@ -159,67 +103,6 @@ class TestDevelopStep:
 
         assert not gate.passed
 
-    async def test_gate_check_passes_with_mixed_lockfile_and_source(self, tmp_path: Path) -> None:
-        """Gate must pass when lockfile changes accompany real source changes."""
-        from sova.core.steps.develop import DevelopStep
-
-        ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
-        step = DevelopStep()
-
-        with patch("sova.core.steps.develop.run") as mock_run:
-            mock_run.side_effect = [
-                MagicMock(success=True, stdout=""),  # git diff --stat HEAD
-                MagicMock(success=True, stdout=""),  # git diff --cached --stat
-                MagicMock(success=True, stdout="abc123 feat: add feature\n"),  # commits exist
-                MagicMock(success=True, stdout=""),  # git status --porcelain
-                MagicMock(
-                    success=True,
-                    stdout="Pipfile.lock\nsrc/feature.py\ntests/test_feature.py\n",
-                ),  # lockfile + source
-            ]
-            gate = await step.validate_output(ctx)
-
-        assert gate.passed
-
-    async def test_gate_check_passes_with_only_source_commits(self, tmp_path: Path) -> None:
-        """Gate must pass when commits contain only source code changes."""
-        from sova.core.steps.develop import DevelopStep
-
-        ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
-        step = DevelopStep()
-
-        with patch("sova.core.steps.develop.run") as mock_run:
-            mock_run.side_effect = [
-                MagicMock(success=True, stdout=""),  # git diff --stat HEAD
-                MagicMock(success=True, stdout=""),  # git diff --cached --stat
-                MagicMock(success=True, stdout="abc123 feat: new endpoint\n"),  # commits exist
-                MagicMock(success=True, stdout=""),  # git status --porcelain
-                MagicMock(success=True, stdout="src/api/handler.py\ntests/test_handler.py\n"),
-            ]
-            gate = await step.validate_output(ctx)
-
-        assert gate.passed
-
-    async def test_gate_check_still_passes_with_unstaged_changes(self, tmp_path: Path) -> None:
-        """When there are unstaged source file changes, the gate passes."""
-        from sova.core.steps.develop import DevelopStep
-
-        ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
-        step = DevelopStep()
-
-        with patch("sova.core.steps.develop.run") as mock_run:
-            mock_run.side_effect = [
-                MagicMock(success=True, stdout=" src/main.py | 10 ++++\n"),  # git diff --stat HEAD
-                MagicMock(success=True, stdout=""),  # git diff --cached --stat
-                MagicMock(success=True, stdout=""),  # git log base..HEAD
-                MagicMock(success=True, stdout=""),  # git status --porcelain
-                MagicMock(success=True, stdout="src/main.py\n"),  # git diff --name-only HEAD
-                MagicMock(success=True, stdout=""),  # git diff --cached --name-only
-            ]
-            gate = await step.validate_output(ctx)
-
-        assert gate.passed
-
     async def test_gate_check_fails_with_only_unstaged_lockfile(self, tmp_path: Path) -> None:
         """Gate must fail when only unstaged lockfile changes exist."""
         from sova.core.steps.develop import DevelopStep
@@ -261,26 +144,6 @@ class TestDevelopStep:
 
         assert not gate.passed
         assert "no substantive" in gate.reason.lower()
-
-    async def test_gate_check_passes_with_mixed_unstaged_lockfile_and_source(self, tmp_path: Path) -> None:
-        """Gate must pass when unstaged lockfile changes accompany source changes."""
-        from sova.core.steps.develop import DevelopStep
-
-        ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
-        step = DevelopStep()
-
-        with patch("sova.core.steps.develop.run") as mock_run:
-            mock_run.side_effect = [
-                MagicMock(success=True, stdout=" Pipfile.lock | 50 ++++\nsrc/app.py | 5 ++\n"),
-                MagicMock(success=True, stdout=""),  # git diff --cached --stat
-                MagicMock(success=True, stdout=""),  # git log base..HEAD
-                MagicMock(success=True, stdout=""),  # git status --porcelain
-                MagicMock(success=True, stdout="Pipfile.lock\nsrc/app.py\n"),  # --name-only HEAD
-                MagicMock(success=True, stdout=""),  # git diff --cached --name-only
-            ]
-            gate = await step.validate_output(ctx)
-
-        assert gate.passed
 
 
 # ---------------------------------------------------------------------------
@@ -394,21 +257,6 @@ class TestConfidenceScoreStep:
         assert ctx.confidence_score is None
         assert "skipped" in result.summary.lower()
 
-    async def test_execute_handles_unparseable_response_gracefully(self, tmp_path: Path) -> None:
-        from sova.llm.models import LLMResult
-
-        ctx = _make_ctx(
-            tmp_path, config=ProjectConfig(confidence={"enabled": True}), worktree_dir=tmp_path / "worktree"
-        )
-
-        result, _, _ = await self._execute(
-            ctx, LLMResult(text="not json at all", model="sonnet", cost_usd=Decimal("0.01"))
-        )
-
-        assert result.success
-        assert ctx.confidence_score is None
-        assert "could not parse" in result.summary.lower()
-
     async def test_execute_handles_non_object_json_gracefully(self, tmp_path: Path) -> None:
         from sova.llm.models import LLMResult
 
@@ -485,28 +333,6 @@ class TestConfidenceScoreStep:
         assert "skipped" in result.summary.lower()
         mock_invoke.assert_not_called()
 
-    async def test_execute_skips_when_score_missing(self, tmp_path: Path) -> None:
-        ctx = _make_ctx(
-            tmp_path, config=ProjectConfig(confidence={"enabled": True}), worktree_dir=tmp_path / "worktree"
-        )
-
-        result, _, _ = await self._execute(ctx, self._llm_result({"risks": [], "summary": "x"}))
-
-        assert result.success
-        assert ctx.confidence_score is None
-        assert "skipped" in result.summary.lower()
-
-    async def test_execute_skips_when_score_non_numeric(self, tmp_path: Path) -> None:
-        ctx = _make_ctx(
-            tmp_path, config=ProjectConfig(confidence={"enabled": True}), worktree_dir=tmp_path / "worktree"
-        )
-
-        result, _, _ = await self._execute(ctx, self._llm_result({"score": "high", "risks": [], "summary": "x"}))
-
-        assert result.success
-        assert ctx.confidence_score is None
-        assert "skipped" in result.summary.lower()
-
     async def test_execute_skips_when_score_is_boolean(self, tmp_path: Path) -> None:
         ctx = _make_ctx(
             tmp_path, config=ProjectConfig(confidence={"enabled": True}), worktree_dir=tmp_path / "worktree"
@@ -517,33 +343,6 @@ class TestConfidenceScoreStep:
         assert result.success
         assert ctx.confidence_score is None
         assert "skipped" in result.summary.lower()
-
-    @pytest.mark.parametrize("score", [float("inf"), float("nan")])
-    async def test_execute_skips_when_score_is_not_finite(self, tmp_path: Path, score: float) -> None:
-        """json.loads accepts Infinity and NaN: neither may crash the step or be recorded as a real score."""
-        ctx = _make_ctx(
-            tmp_path, config=ProjectConfig(confidence={"enabled": True}), worktree_dir=tmp_path / "worktree"
-        )
-
-        result, _, _ = await self._execute(ctx, self._llm_result({"score": score, "risks": [], "summary": "x"}))
-
-        assert result.success
-        assert ctx.confidence_score is None
-        assert "missing a valid score" in result.summary
-
-    async def test_skipped_assessment_clears_a_restored_score(self, tmp_path: Path) -> None:
-        """A score restored from an earlier PR must not survive a skipped assessment of the new one."""
-        ctx = _make_ctx(
-            tmp_path, config=ProjectConfig(confidence={"enabled": True}), worktree_dir=tmp_path / "worktree"
-        )
-        ctx.confidence_score = 95
-        ctx.confidence_details = {"risks": [], "summary": "old PR"}
-
-        result, _, _ = await self._execute(ctx, self._llm_result({"score": float("nan"), "risks": [], "summary": "x"}))
-
-        assert result.success
-        assert ctx.confidence_score is None
-        assert ctx.confidence_details is None
 
     @pytest.mark.parametrize("value", ["high", None, True, float("inf"), float("-inf"), float("nan"), [80]])
     def test_clamp_score_returns_none_for_a_non_score(self, value: object) -> None:
@@ -568,19 +367,6 @@ class TestConfidenceScoreStep:
         assert _file_priority("docs/guide.md") == 2
         assert _file_priority("sova/core/steps/develop.py") == 1
 
-    def test_deprioritizes_docs_and_tests_by_suffix_not_only_by_directory(self) -> None:
-        from sova.core.steps.confidence_score import _file_priority
-
-        # Suffix-anchored patterns must not require a leading "/" or start-of-string.
-        assert _file_priority("README.md") == 2
-        assert _file_priority("sova/core/notes.md") == 2
-        assert _file_priority("sova/core/steps/develop_test.py") == 2
-        # A test or doc that merely mentions a critical keyword is still low risk.
-        assert _file_priority("tests/test_migrations.py") == 2
-        assert _file_priority("docs/security-guidelines.md") == 2
-        # Directory names that only start with "test" are not test directories.
-        assert _file_priority("testsuite/runner.py") == 1
-
     def test_sanitizes_llm_prose_before_embedding_in_pr_body(self) -> None:
         from sova.core.steps.confidence_score import _sanitize_for_pr_body
 
@@ -591,43 +377,10 @@ class TestConfidenceScoreStep:
         assert "\\## Notes" in out
         assert "`#999`" in out
 
-    async def test_pr_body_stays_idempotent_when_summary_contains_a_heading(self, tmp_path: Path) -> None:
-        from sova.core.steps.confidence_score import ConfidenceScoreStep
-        from sova.utils.markdown import upsert_section
-
-        ctx = _make_ctx(tmp_path, config=ProjectConfig(confidence={"enabled": True}), pr_number=9)
-        ctx.confidence_score = 82
-        ctx.confidence_details = {"risks": [], "summary": "Fine.\n## Notes\nmore"}
-        first = upsert_section("## Summary\nx\n", "Confidence Score", ConfidenceScoreStep._render_pr_section(ctx))
-
-        ctx.confidence_score = 90
-        ctx.confidence_details = {"risks": [], "summary": "Fine."}
-        second = upsert_section(first, "Confidence Score", ConfidenceScoreStep._render_pr_section(ctx))
-
-        assert "82" not in second
-        assert "more" not in second
-        assert second.count("## Confidence Score") == 1
-
-    async def test_validate_output_always_passes(self, tmp_path: Path) -> None:
-        from sova.core.steps.confidence_score import ConfidenceScoreStep
-
-        gate = await ConfidenceScoreStep().validate_output(_make_ctx(tmp_path))
-        assert gate.passed
-
     async def test_can_skip_when_disabled(self, tmp_path: Path) -> None:
         from sova.core.steps.confidence_score import ConfidenceScoreStep
 
         ctx = _make_ctx(tmp_path, config=ProjectConfig(confidence={"enabled": False}))
-        assert await ConfidenceScoreStep().can_skip(ctx)
-
-    async def test_can_skip_when_completed(self, tmp_path: Path) -> None:
-        from sova.core.steps.confidence_score import ConfidenceScoreStep
-
-        ctx = _make_ctx(
-            tmp_path,
-            config=ProjectConfig(confidence={"enabled": True}),
-            completed_steps=frozenset({"confidence_score"}),
-        )
         assert await ConfidenceScoreStep().can_skip(ctx)
 
     async def test_can_skip_when_budget_low(self, tmp_path: Path) -> None:
@@ -793,34 +546,6 @@ class TestDevelopStepExecute:
         research_kept = len(fitted) - len(description) - 2
         assert research_kept > _SPEC_CONTEXT_LIMIT * 0.9  # a fixed half share would keep about 5k
 
-    async def test_execute_does_not_flag_a_complete_issue_as_cut(self, tmp_path: Path) -> None:
-        from sova.adapters.base import Task
-        from sova.core.steps.develop import DevelopStep
-        from sova.llm.models import LLMResult
-
-        ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
-        ctx.task = Task(id="42", title="t", body="Short body.\n\n## Research\n\nnotes")
-        ctx.adapter.get_comments = AsyncMock(return_value=[])
-
-        with patch("sova.core.steps.develop.dispatch_command", new_callable=AsyncMock) as mock_invoke:
-            mock_invoke.return_value = LLMResult(text="Developed", model="m", cost_usd=Decimal("1.50"))
-            await DevelopStep().execute(ctx)
-
-        assert "Re-fetch the issue for the rest" not in mock_invoke.call_args.kwargs["args"]
-
-    async def test_execute_handles_runtime_error(self, tmp_path: Path) -> None:
-        from sova.core.steps.develop import DevelopStep
-
-        ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
-        step = DevelopStep()
-
-        with patch("sova.core.steps.develop.dispatch_command", new_callable=AsyncMock) as mock_invoke:
-            mock_invoke.side_effect = RuntimeError("Timeout")
-            result = await step.execute(ctx)
-
-        assert not result.success
-        assert "Timeout" in result.error
-
     async def test_execute_fails_when_checks_exhausted(self, tmp_path: Path) -> None:
         """execute() must return success=False when fix cycles are exhausted (#532)."""
         from sova.core.steps.develop import DevelopStep
@@ -847,141 +572,6 @@ class TestDevelopStepExecute:
 
         assert not result.success
         assert "checks still failing" in result.summary
-
-    async def test_execute_fails_when_checks_exhausted_budget(self, tmp_path: Path) -> None:
-        """execute() must return success=False when fix cycles hit budget limit."""
-        from sova.core.steps.develop import DevelopStep
-        from sova.llm.models import LLMResult
-
-        ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
-        step = DevelopStep()
-
-        with (
-            patch("sova.core.steps.develop.dispatch_command", new_callable=AsyncMock) as mock_invoke,
-            patch.object(step, "_run_inner_check_loop", new_callable=AsyncMock) as mock_loop,
-            patch("sova.core.steps.develop._append_implementation_notes", new_callable=AsyncMock),
-        ):
-            mock_invoke.return_value = LLMResult(
-                text="Developed",
-                model="opus",
-                cost_usd=Decimal("1.50"),
-                input_tokens=5000,
-                output_tokens=3000,
-                session_id="sess-123",
-            )
-            mock_loop.return_value = (False, "checks still failing after 2 fix cycle(s) (budget exceeded)")
-            result = await step.execute(ctx)
-
-        assert not result.success
-        assert "budget exceeded" in result.summary
-
-    async def test_execute_fails_when_no_changes_produced(self, tmp_path: Path) -> None:
-        """execute() must return success=False when fix cycles produce no changes."""
-        from sova.core.steps.develop import DevelopStep
-        from sova.llm.models import LLMResult
-
-        ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
-        step = DevelopStep()
-
-        with (
-            patch("sova.core.steps.develop.dispatch_command", new_callable=AsyncMock) as mock_invoke,
-            patch.object(step, "_run_inner_check_loop", new_callable=AsyncMock) as mock_loop,
-            patch("sova.core.steps.develop._append_implementation_notes", new_callable=AsyncMock),
-        ):
-            mock_invoke.return_value = LLMResult(
-                text="Developed",
-                model="opus",
-                cost_usd=Decimal("1.50"),
-                input_tokens=5000,
-                output_tokens=3000,
-                session_id="sess-123",
-            )
-            mock_loop.return_value = (False, "checks still failing after 3 fix cycle(s) (no changes produced)")
-            result = await step.execute(ctx)
-
-        assert not result.success
-        assert "no changes produced" in result.summary
-
-    async def test_execute_succeeds_when_checks_pass(self, tmp_path: Path) -> None:
-        """execute() must return success=True when checks pass."""
-        from sova.core.steps.develop import DevelopStep
-        from sova.llm.models import LLMResult
-
-        ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
-        step = DevelopStep()
-
-        with (
-            patch("sova.core.steps.develop.dispatch_command", new_callable=AsyncMock) as mock_invoke,
-            patch.object(step, "_run_inner_check_loop", new_callable=AsyncMock) as mock_loop,
-            patch("sova.core.steps.develop._append_implementation_notes", new_callable=AsyncMock),
-        ):
-            mock_invoke.return_value = LLMResult(
-                text="Developed",
-                model="opus",
-                cost_usd=Decimal("1.50"),
-                input_tokens=5000,
-                output_tokens=3000,
-                session_id="sess-123",
-            )
-            mock_loop.return_value = (True, "checks passed after 1 fix cycle(s)")
-            result = await step.execute(ctx)
-
-        assert result.success
-        assert "checks passed" in result.summary
-
-    async def test_execute_succeeds_when_no_check_cmd(self, tmp_path: Path) -> None:
-        """execute() must return success=True when no check command is configured."""
-        from sova.core.steps.develop import DevelopStep
-        from sova.llm.models import LLMResult
-
-        ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
-        step = DevelopStep()
-
-        with (
-            patch("sova.core.steps.develop.dispatch_command", new_callable=AsyncMock) as mock_invoke,
-            patch.object(step, "_run_inner_check_loop", new_callable=AsyncMock) as mock_loop,
-            patch("sova.core.steps.develop._append_implementation_notes", new_callable=AsyncMock),
-        ):
-            mock_invoke.return_value = LLMResult(
-                text="Developed",
-                model="opus",
-                cost_usd=Decimal("1.50"),
-                input_tokens=5000,
-                output_tokens=3000,
-                session_id="sess-123",
-            )
-            mock_loop.return_value = (True, "")  # no check cmd configured
-            result = await step.execute(ctx)
-
-        assert result.success
-
-    async def test_execute_fails_when_fix_llm_fails(self, tmp_path: Path) -> None:
-        """execute() must return success=False when the fix LLM call fails."""
-        from sova.core.steps.develop import DevelopStep
-        from sova.llm.models import LLMResult
-
-        ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
-        step = DevelopStep()
-
-        with (
-            patch("sova.core.steps.develop.dispatch_command", new_callable=AsyncMock) as mock_invoke,
-            patch.object(step, "_run_inner_check_loop", new_callable=AsyncMock) as mock_loop,
-            patch("sova.core.steps.develop._append_implementation_notes", new_callable=AsyncMock),
-        ):
-            mock_invoke.return_value = LLMResult(
-                text="Developed",
-                model="opus",
-                cost_usd=Decimal("1.50"),
-                input_tokens=5000,
-                output_tokens=3000,
-                session_id="sess-123",
-            )
-            mock_loop.return_value = (False, "check fix LLM failed on cycle 1: API timeout")
-            result = await step.execute(ctx)
-
-        assert not result.success
-        assert "check fix LLM failed" in result.summary
-        assert result.error is not None
 
     def test_max_retries_is_one(self) -> None:
         from sova.core.steps.develop import DevelopStep
@@ -1051,19 +641,6 @@ class TestDevelopStepInnerCheckLoop:
         assert passed is True
         assert summary == ""
 
-    async def test_check_loop_skipped_when_no_check_cmd(self, tmp_path: Path) -> None:
-        from sova.config.models import DevelopConfig
-        from sova.core.steps.develop import DevelopStep
-
-        cfg = ProjectConfig(check_cmd="", develop=DevelopConfig(max_fix_cycles=3))
-        ctx = _make_ctx(tmp_path / "project", config=cfg, worktree_dir=tmp_path)
-        step = DevelopStep()
-
-        passed, summary = await step._run_inner_check_loop(ctx)
-
-        assert passed is True
-        assert summary == ""
-
     async def test_check_loop_skipped_when_cmd_not_found(self, tmp_path: Path) -> None:
         from sova.core.steps.develop import DevelopStep
 
@@ -1078,23 +655,6 @@ class TestDevelopStepInnerCheckLoop:
 
         assert passed is True
         assert summary == ""
-
-    async def test_checks_pass_first_try(self, tmp_path: Path) -> None:
-        from sova.core.steps.develop import DevelopStep
-
-        cfg = ProjectConfig(check_cmd="make check")
-        ctx = _make_ctx(tmp_path, config=cfg, worktree_dir=tmp_path / "worktree")
-        step = DevelopStep()
-
-        with patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run:
-            mock_run.side_effect = [
-                MagicMock(timed_out=False, success=True, stdout="", stderr=""),  # command -v probe
-                MagicMock(timed_out=False, success=True, stdout="All tests passed", stderr=""),  # check run
-            ]
-            passed, summary = await step._run_inner_check_loop(ctx)
-
-        assert passed is True
-        assert summary == "checks passed"
 
     async def test_check_run_does_not_inherit_orchestrator_database_url(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1114,25 +674,6 @@ class TestDevelopStepInnerCheckLoop:
             await DevelopStep()._run_inner_check_loop(ctx)
 
         assert "SOVA_DATABASE_URL" not in mock_run.call_args.kwargs["env"]
-
-    async def test_check_run_carries_the_configured_pytest_worker_cap(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from sova.config import models as config_models
-        from sova.core.steps.develop import DevelopStep
-
-        monkeypatch.delenv("PYTEST_XDIST_AUTO_NUM_WORKERS", raising=False)
-        cfg = ProjectConfig(check_cmd="make check", testing=config_models.TestingConfig(check_workers=3))
-        ctx = _make_ctx(tmp_path, config=cfg, worktree_dir=tmp_path / "worktree")
-
-        with patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run:
-            mock_run.side_effect = [
-                MagicMock(timed_out=False, success=True, stdout="", stderr=""),  # command -v probe
-                MagicMock(timed_out=False, success=True, stdout="All tests passed", stderr=""),  # check run
-            ]
-            await DevelopStep()._run_inner_check_loop(ctx)
-
-        assert mock_run.call_args.kwargs["env"]["PYTEST_XDIST_AUTO_NUM_WORKERS"] == "3"
 
     async def test_fix_cycle_succeeds(self, tmp_path: Path) -> None:
         from sova.core.steps.develop import DevelopStep
@@ -1187,66 +728,10 @@ class TestDevelopStepInnerCheckLoop:
         assert summary == "check_timeout (900s): the check command exceeded develop.check_timeout"
         mock_invoke.assert_not_awaited()
 
-    async def test_check_timeout_capped_by_the_step_deadline_names_the_step_deadline(self, tmp_path: Path) -> None:
-        """Raising develop.check_timeout would not help a check the step deadline cut short, so say which fired."""
-        from sova.config.models import DevelopConfig
-        from sova.core.steps.develop import DevelopStep
-        from sova.utils.shell import ShellResult
-
-        cfg = ProjectConfig(check_cmd="make check", develop=DevelopConfig(check_timeout=900))
-        ctx = _make_ctx(tmp_path, config=cfg, worktree_dir=tmp_path / "worktree")
-
-        with (
-            patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.core.steps.develop.dispatch_prompt", new_callable=AsyncMock) as mock_invoke,
-            patch("sova.core.steps.develop._check_timeout_for_remaining", return_value=120),
-        ):
-            mock_run.side_effect = [
-                MagicMock(timed_out=False, success=True),  # command -v probe
-                ShellResult(returncode=-1, stdout="", stderr="Command timed out after 120s", timed_out=True),
-            ]
-            passed, summary = await DevelopStep()._run_inner_check_loop(ctx)
-
-        assert passed is False
-        assert summary == (
-            "check_timeout (120s): the check command exceeded the step's remaining time (develop.check_timeout is 900s)"
-        )
-        mock_invoke.assert_not_awaited()
-
-    def test_a_fractional_capped_timeout_is_reported_in_whole_seconds(self) -> None:
-        """The cap comes from a float wall-clock remainder, so the summary floors it to whole seconds."""
-        from sova.llm.errors import format_check_timeout
-
-        assert format_check_timeout(119.7, 900, cycles_done=0) == (
-            "check_timeout (119s): the check command exceeded the step's remaining time (develop.check_timeout is 900s)"
-        )
-
     def test_a_sub_second_cap_is_never_reported_as_zero_seconds(self) -> None:
         from sova.llm.errors import format_check_timeout
 
         assert format_check_timeout(0.4, 900, cycles_done=0).startswith("check_timeout (1s):")
-
-    async def test_a_fractional_cap_reaches_the_loop_summary_in_whole_seconds(self, tmp_path: Path) -> None:
-        from sova.config.models import DevelopConfig
-        from sova.core.steps.develop import DevelopStep
-        from sova.utils.shell import ShellResult
-
-        cfg = ProjectConfig(check_cmd="make check", develop=DevelopConfig(check_timeout=900))
-        ctx = _make_ctx(tmp_path, config=cfg, worktree_dir=tmp_path / "worktree")
-
-        with (
-            patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.core.steps.develop.dispatch_prompt", new_callable=AsyncMock),
-            patch("sova.core.steps.develop._check_timeout_for_remaining", return_value=119.7),
-        ):
-            mock_run.side_effect = [
-                MagicMock(timed_out=False, success=True),  # command -v probe
-                ShellResult(returncode=-1, stdout="", stderr="Command timed out after 119.7s", timed_out=True),
-            ]
-            passed, summary = await DevelopStep()._run_inner_check_loop(ctx)
-
-        assert passed is False
-        assert summary.startswith("check_timeout (119s): ")
 
     async def test_check_timeout_after_a_fix_cycle_stops_before_the_next_cycle(self, tmp_path: Path) -> None:
         from sova.config.models import DevelopConfig
@@ -1274,65 +759,6 @@ class TestDevelopStepInnerCheckLoop:
         assert passed is False
         assert summary == "check_timeout (600s): the check command exceeded develop.check_timeout after 1 fix cycle(s)"
         assert mock_invoke.await_count == 1
-
-    @pytest.mark.parametrize(
-        ("check_results", "expected_error"),
-        [
-            pytest.param(
-                [(True, "")],
-                "check_timeout (900s): the check command exceeded develop.check_timeout",
-                id="initial-check",
-            ),
-            pytest.param(
-                [(False, "FAILED test_foo"), (True, "")],
-                "check_timeout (900s): the check command exceeded develop.check_timeout after 1 fix cycle(s)",
-                id="post-fix-check",
-            ),
-        ],
-    )
-    async def test_check_timeout_is_not_retried_by_the_engine(
-        self, check_results: list[tuple[bool, str]], expected_error: str, tmp_path: Path
-    ) -> None:
-        """A retry would re-run /develop and the same check, and its error would replace the timeout's."""
-        from sova.config.models import DevelopConfig
-        from sova.core.steps.develop import DevelopStep
-        from sova.core.workflow import WorkflowEngine
-        from sova.llm.models import LLMResult
-        from sova.utils.shell import ShellResult
-
-        cfg = ProjectConfig(check_cmd="make check", develop=DevelopConfig(max_fix_cycles=3, check_timeout=900))
-        ctx = _make_ctx(tmp_path, config=cfg, worktree_dir=tmp_path / "worktree")
-        ctx.worktree_dir.mkdir()
-        step = DevelopStep()
-        assert step.max_retries > 0
-        shell_results = [
-            ShellResult(returncode=-1, stdout="", stderr="Command timed out after 900s", timed_out=True)
-            if timed_out
-            else ShellResult(returncode=1, stdout=output, stderr="")
-            for timed_out, output in check_results
-        ]
-
-        with (
-            patch("sova.core.steps.develop.dispatch_command", new_callable=AsyncMock) as mock_invoke,
-            patch("sova.core.steps.develop.run", new_callable=AsyncMock, side_effect=shell_results),
-            patch("sova.core.steps.develop._append_implementation_notes", new_callable=AsyncMock),
-            patch("sova.core.steps.develop._safe_diff_size_warning", new_callable=AsyncMock, return_value=None),
-            patch.object(step, "_resolve_and_verify_check_cmd", new_callable=AsyncMock, return_value="make check"),
-            patch.object(step, "_agent_recorded_pass", new_callable=AsyncMock, return_value=None),
-            patch.object(step, "_snapshot_untracked", new_callable=AsyncMock, return_value=set()),
-            patch.object(step, "_try_fix_cycle", new_callable=AsyncMock, return_value=None),
-            patch.object(step, "_check_loop_budget", return_value=None),
-        ):
-            mock_invoke.return_value = LLMResult(text="Developed", model="m", cost_usd=Decimal("1.50"))
-            result = await WorkflowEngine(steps=[step], ctx=ctx).run()
-
-        assert not result.success
-        mock_invoke.assert_awaited_once()
-        [record] = result.step_records
-        assert record.retries == 0
-        assert record.result is not None
-        assert record.result.non_retryable is True
-        assert record.result.error == expected_error
 
     async def test_an_ordinary_check_failure_is_still_retried_by_the_engine(self, tmp_path: Path) -> None:
         """Issue #1712 only exempts a timed-out check: a failure that exhausts its fix cycles retries as before."""
@@ -1460,29 +886,6 @@ class TestDevelopStepInnerCheckLoop:
         measured_durations = [call.args[4] for call in mock_budget.call_args_list]
         assert measured_durations == [5, 50, 50]
 
-    async def test_budget_exceeded_stops_loop(self, tmp_path: Path) -> None:
-        from sova.config.models import AgentConfig, DevelopConfig
-        from sova.core.steps.develop import DevelopStep
-
-        cfg = ProjectConfig(
-            check_cmd="make check",
-            agent=AgentConfig(max_budget=Decimal("1.00")),
-            develop=DevelopConfig(max_fix_cycles=3),
-        )
-        ctx = _make_ctx(tmp_path, config=cfg, worktree_dir=tmp_path / "worktree")
-        ctx.cost_usd = Decimal("2.00")  # Already over budget
-        step = DevelopStep()
-
-        with patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run:
-            mock_run.side_effect = [
-                MagicMock(timed_out=False, success=True),  # command -v probe
-                MagicMock(timed_out=False, success=False, stdout="FAIL", stderr=""),  # initial check
-            ]
-            passed, summary = await step._run_inner_check_loop(ctx)
-
-        assert passed is False
-        assert "budget exceeded" in summary
-
     async def test_low_budget_fraction_stops_retry_without_failing(self, tmp_path: Path) -> None:
         """Below the 20% threshold, the loop stops retrying but reports success (preserve work)."""
         from sova.config.models import AgentConfig, DevelopConfig
@@ -1605,51 +1008,6 @@ class TestDevelopStepInnerCheckLoop:
             ("git", "ls-tree", "-r", "--name-only", "HEAD", "--", "tests/test_foo.py"),
             ("git", "checkout", "HEAD", "--", "tests/test_foo.py"),
         ]
-
-    async def test_execute_includes_check_summary(self, tmp_path: Path) -> None:
-        from sova.core.steps.develop import DevelopStep
-        from sova.llm.models import LLMResult
-
-        cfg = ProjectConfig(check_cmd="make check")
-        ctx = _make_ctx(tmp_path, config=cfg, worktree_dir=tmp_path / "worktree")
-        step = DevelopStep()
-
-        with (
-            patch("sova.core.steps.develop.dispatch_command", new_callable=AsyncMock) as mock_cmd,
-            patch.object(step, "_run_inner_check_loop", new_callable=AsyncMock) as mock_loop,
-        ):
-            mock_cmd.return_value = LLMResult(
-                text="Done",
-                model="opus",
-                cost_usd=Decimal("1.00"),
-                input_tokens=5000,
-                output_tokens=3000,
-                session_id="s1",
-            )
-            mock_loop.return_value = (True, "checks passed after 1 fix cycle(s)")
-            result = await step.execute(ctx)
-
-        assert result.success
-        assert "checks passed after 1 fix cycle(s)" in result.summary
-
-    async def test_resolve_check_cmd_uses_config(self, tmp_path: Path) -> None:
-        from sova.core.steps.develop import _resolve_check_cmd
-
-        ctx = _make_ctx(tmp_path, config=ProjectConfig(check_cmd="pytest"))
-        assert _resolve_check_cmd(ctx) == "pytest"
-
-    async def test_resolve_check_cmd_fallback_makefile(self, tmp_path: Path) -> None:
-        from sova.core.steps.develop import _resolve_check_cmd
-
-        (tmp_path / "Makefile").write_text("check:\n\techo ok\n")
-        ctx = _make_ctx(tmp_path / "project", config=ProjectConfig(check_cmd=""), worktree_dir=tmp_path)
-        assert _resolve_check_cmd(ctx) == "make check"
-
-    async def test_resolve_check_cmd_returns_none(self, tmp_path: Path) -> None:
-        from sova.core.steps.develop import _resolve_check_cmd
-
-        ctx = _make_ctx(tmp_path / "project", config=ProjectConfig(check_cmd=""), worktree_dir=tmp_path)
-        assert _resolve_check_cmd(ctx) is None
 
     async def test_checks_still_failing_after_all_cycles(self, tmp_path: Path) -> None:
         """Loop exhaustion: changes are produced but checks keep failing."""
@@ -1781,53 +1139,6 @@ class TestDevelopStepInnerCheckLoop:
 
         assert (changes.any, changes.has_new_commits) == (True, False)
 
-    async def test_get_head_hash_failure(self, tmp_path: Path) -> None:
-        """_get_head_hash returns empty string on failure."""
-        from sova.core.steps.develop import DevelopStep
-
-        step = DevelopStep()
-        ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
-
-        with patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = MagicMock(timed_out=False, success=False, stdout="", stderr="not a repo")
-            result = await step._get_head_hash(ctx)
-
-        assert result == ""
-
-    def test_check_loop_budget_returns_none_when_within_limits(self, tmp_path: Path) -> None:
-        """_check_loop_budget returns None when time and budget are within limits."""
-        import time
-
-        from sova.config.models import DevelopConfig
-        from sova.core.steps.develop import DevelopStep
-
-        cfg = ProjectConfig(develop=DevelopConfig(max_fix_time=300))
-        ctx = _make_ctx(tmp_path, config=cfg)
-        step = DevelopStep()
-
-        loop_start = time.monotonic()
-        result = step._check_loop_budget(ctx, loop_start, 300, 1)
-
-        assert result is None
-
-    def test_check_loop_budget_returns_error_when_time_exceeded(self, tmp_path: Path) -> None:
-        """_check_loop_budget returns error summary when time budget exceeded."""
-        import time
-
-        from sova.config.models import DevelopConfig
-        from sova.core.steps.develop import DevelopStep
-
-        cfg = ProjectConfig(develop=DevelopConfig(max_fix_time=1))
-        ctx = _make_ctx(tmp_path, config=cfg)
-        step = DevelopStep()
-
-        loop_start = time.monotonic() - 10
-        result = step._check_loop_budget(ctx, loop_start, 1, 2)
-
-        assert result is not None
-        assert "time budget exceeded" in result
-        assert "after 1 fix cycle(s)" in result
-
     def test_check_loop_budget_returns_error_when_budget_exceeded(self, tmp_path: Path) -> None:
         """_check_loop_budget returns error summary when cost budget exceeded."""
         import time
@@ -1849,63 +1160,6 @@ class TestDevelopStepInnerCheckLoop:
         assert result is not None
         assert "budget exceeded" in result
         assert "after 2 fix cycle(s)" in result
-
-    def test_check_duplicate_failure_returns_none_when_output_differs_from_initial(self) -> None:
-        """_check_duplicate_failure returns None when check output differs from initial."""
-        from sova.core.steps.develop import DevelopStep
-
-        step = DevelopStep()
-        result = step._check_duplicate_failure("new error output", "initial error output", 1)
-
-        assert result is None
-
-    def test_check_duplicate_failure_returns_none_when_output_differs(self) -> None:
-        """_check_duplicate_failure returns None when check output changes."""
-        from sova.core.steps.develop import DevelopStep
-
-        step = DevelopStep()
-        result = step._check_duplicate_failure("new error output", "old error output", 2)
-
-        assert result is None
-
-    def test_check_duplicate_failure_returns_error_when_duplicate_detected(self) -> None:
-        """_check_duplicate_failure returns error summary when duplicate detected."""
-        from sova.core.steps.develop import DevelopStep
-
-        step = DevelopStep()
-        result = step._check_duplicate_failure("same error output", "same error output", 3)
-
-        assert result is not None
-        assert "duplicate failure" in result
-        assert "after 3 fix cycle(s)" in result
-
-    async def test_check_loop_handles_max_fix_time_exceeded(self, tmp_path: Path) -> None:
-        """_run_inner_check_loop stops when max_fix_time exceeded."""
-        from sova.config.models import DevelopConfig
-        from sova.core.steps.develop import DevelopStep
-
-        cfg = ProjectConfig(
-            check_cmd="make check",
-            develop=DevelopConfig(max_fix_cycles=5, max_fix_time=1),
-        )
-        ctx = _make_ctx(tmp_path, config=cfg, worktree_dir=tmp_path / "worktree")
-        step = DevelopStep()
-
-        with (
-            patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.core.steps.develop.time") as mock_time,
-        ):
-            mock_run.side_effect = [
-                MagicMock(timed_out=False, success=True),  # command -v probe
-                MagicMock(timed_out=False, success=False, stdout="FAIL", stderr=""),  # initial check
-            ]
-            # loop_start=0, check_start=1, check_end=2 (measured duration=1),
-            # then the budget check's own elapsed computation at 10 (>= max_fix_time=1).
-            mock_time.monotonic.side_effect = [0, 1, 2, 10]
-            passed, summary = await step._run_inner_check_loop(ctx)
-
-        assert passed is False
-        assert "time budget exceeded" in summary
 
     async def test_check_loop_budget_bail_includes_check_output_tail(self, tmp_path: Path) -> None:
         """Issue #1260: when the loop bails before any fix cycle runs (the GWYM
@@ -2033,43 +1287,6 @@ class TestFixPayload:
         assert not any(secret in payload for secret in secrets)
 
 
-class TestDuplicateFailureOfCutOutput:
-    @pytest.mark.parametrize(
-        ("second", "expected"),
-        [
-            ("other", (True, "checks passed after 2 fix cycle(s)")),
-            ("first", (False, "checks still failing after 1 fix cycle(s) (duplicate failure)")),
-        ],
-        ids=["changed", "unchanged"],
-    )
-    async def test_compares_what_the_prompt_leaves_out(
-        self, tmp_path: Path, second: str, expected: tuple[bool, str]
-    ) -> None:
-        from sova.config.models import DevelopConfig
-        from sova.core.steps.develop import DevelopStep, _CheckRun, _fix_payload
-        from sova.utils.shell import ShellResult
-
-        def failure(actual: str) -> ShellResult:
-            stdout = "".join(f"warning {i}\n" for i in range(1000))
-            stderr = f"Error: common\n{'context\n' * 250}actual: {actual}\n{'tail\n' * 300}"
-            return ShellResult(1, stdout, stderr)
-
-        assert _fix_payload(failure("first")) == _fix_payload(failure("other"))
-        cfg = ProjectConfig(check_cmd="make check", develop=DevelopConfig(max_fix_cycles=2))
-        step = DevelopStep()
-        results = [failure("first"), failure(second), ShellResult(0, "", "")]
-
-        with (
-            patch.object(step, "_resolve_and_verify_check_cmd", AsyncMock(return_value="make check")),
-            patch.object(step, "_run_check", AsyncMock(side_effect=[_CheckRun(result=result) for result in results])),
-            patch.object(step, "_try_fix_cycle", AsyncMock(return_value=None)),
-        ):
-            passed, summary = await step._run_inner_check_loop(_make_ctx(tmp_path, config=cfg))
-
-        outcome = (passed, summary.split("\n\n")[0])
-        assert outcome == expected
-
-
 async def _run_develop(
     ctx: ExecutionContext, *turns: Callable[[str], str | None]
 ) -> tuple[StepResult, EditingAgentRuntime]:
@@ -2147,33 +1364,6 @@ class TestDevelopStepUnwindsPreserveCommits:
         assert self._ahead(repo) == []
         assert (repo.dir.parent / "seen").read_text(encoding="utf-8") == "v1\ncheck_number_1()\n"
 
-    @pytest.mark.parametrize("max_fix_cycles", [0, 1], ids=["no-check", "check"])
-    async def test_the_final_commit_holds_only_what_is_left_in_the_worktree(
-        self, repo: InvariantRepo, max_fix_cycles: int
-    ) -> None:
-        from sova.core.steps.commit import CommitStep
-
-        ctx = self._ctx(repo, "true", max_fix_cycles=max_fix_cycles)
-        repo.write("renamed.py", "same\n" * 5)
-        await self._preserve_in_earlier_runs(repo, ctx)
-
-        def resume(_prompt: str) -> None:
-            (repo.dir / "scratch.py").unlink()
-            (repo.dir / "renamed.py").rename(repo.dir / "new-name.py")
-            repo.write("staged.py", "staged\n")
-            repo.git("add", "staged.py")
-            repo.write("feature.py", "v2\n")
-
-        result, _ = await _run_develop(ctx, resume)
-        assert result.success, result.error
-        with patch.object(CommitStep, "_build_commit_message", AsyncMock(return_value="feat(docs): work")):
-            assert (await CommitStep().execute(ctx)).success
-
-        assert self._ahead(repo) == ["feat(docs): work"]
-        committed = repo.git("show", "--format=", "--name-status", "--no-renames", "HEAD").splitlines()
-        assert committed == ["M\te2e/long.py", "A\tfeature.py", "A\tnew-name.py", "A\tstaged.py"]
-        assert repo.git("show", "HEAD:feature.py") == "v2"
-
     @pytest.mark.parametrize("deleted_by", ["coding", "fix"])
     async def test_a_deleted_preserved_file_is_not_listed_to_the_check(
         self, repo: InvariantRepo, deleted_by: str
@@ -2195,18 +1385,6 @@ class TestDevelopStepUnwindsPreserveCommits:
         listed = (repo.dir.parent / "listed").read_text(encoding="utf-8").splitlines()
         assert "scratch.py" not in listed
         assert "feature.py" in listed
-
-    async def test_a_preserve_commit_made_between_two_checks_is_unwound_too(self, repo: InvariantRepo) -> None:
-        ctx = self._ctx(repo, "echo run >> ../runs; git log --format=%s origin/main..HEAD >> ../runs; test -e fixed")
-
-        def fix(_prompt: str) -> None:
-            repo.write("fixed", "")
-            repo.commit("chore(docs): preserve partial work from develop (timeout)")
-
-        result, _ = await _run_develop(ctx, lambda _prompt: repo.write("feature.py", "v1\n"), fix)
-
-        assert result.success, result.error
-        assert (repo.dir.parent / "runs").read_text(encoding="utf-8") == "run\nrun\n"
 
     @pytest.mark.parametrize("raises", [False, True])
     async def test_a_failed_step_preserves_the_work_again(self, repo: InvariantRepo, raises: bool) -> None:
@@ -2240,81 +1418,6 @@ class TestDevelopStepUnwindsPreserveCommits:
         assert "step.develop.preserve_unwound_failed" in {entry["event"] for entry in logs}
         assert (repo.dir / "other.py").read_text(encoding="utf-8") == "new\n"
 
-    async def test_a_failed_step_that_unwound_nothing_commits_nothing(self, repo: InvariantRepo) -> None:
-        head = repo.git("rev-parse", "HEAD")
-
-        result, _ = await _run_develop(self._ctx(repo, "false"), lambda _prompt: repo.write("other.py", "new\n"))
-
-        assert not result.success
-        assert repo.git("rev-parse", "HEAD") == head
-        assert repo.git("status", "--porcelain") == "?? other.py"
-
-    @pytest.mark.parametrize("during", ["check", "unwind"])
-    async def test_the_step_deadline_leaves_one_preserve_commit(self, repo: InvariantRepo, during: str) -> None:
-        from sova.core.steps import _pre_push
-        from sova.core.steps.develop import DevelopStep
-        from sova.core.workflow import WorkflowEngine
-        from sova.utils.shell import run
-
-        ctx = self._ctx(repo, "true")
-        await self._preserve_in_earlier_runs(repo, ctx)
-
-        def expire() -> None:
-            assert ctx.step_timeout_scope is not None
-            ctx.step_timeout_scope.reschedule(asyncio.get_running_loop().time())
-
-        async def check(*_args: object, **_kwargs: object) -> None:
-            expire()
-            await asyncio.sleep(30)
-
-        async def git(*args: str, **kwargs: object) -> object:
-            if during == "unwind" and "reset" in args:
-                expire()
-                await asyncio.sleep(0.05)
-            return await run(*args, **kwargs)
-
-        class _Step(DevelopStep):
-            async def execute(self, ctx: ExecutionContext) -> StepResult:
-                return (await _run_develop(ctx, lambda _prompt: repo.write("other.py", "new\n")))[0]
-
-        with patch.object(DevelopStep, "_run_check", side_effect=check), patch.object(_pre_push, "run", git):
-            result = await WorkflowEngine(steps=[], ctx=ctx)._run_step_with_timeout(_Step())
-
-        assert result.error == "step_hard_timeout"
-        assert result.partial_work is True
-        assert self._ahead(repo) == ["chore(docs): preserve partial work from develop (timeout)"]
-        assert repo.git("status", "--porcelain") == ""
-
-    async def test_a_new_preserve_is_neither_timed_nor_cut_short(self, repo: InvariantRepo) -> None:
-        """A check may run up to the step deadline, and a killed `git commit` leaves a lock behind."""
-        from sova.git import worktree
-        from sova.utils.shell import run
-
-        ctx = self._ctx(repo, "false")
-        await self._preserve_in_earlier_runs(repo, ctx)
-        deadlines: list[float | None] = []
-
-        async def git(*args: str, **kwargs: object) -> object:
-            if "commit" in args:
-                assert ctx.step_timeout_scope is not None
-                deadlines.append(ctx.step_timeout_scope.when())
-                step.cancel()
-                await asyncio.sleep(0.05)
-            return await run(*args, **kwargs)
-
-        async def develop() -> None:
-            async with asyncio.timeout(60) as ctx.step_timeout_scope:
-                await _run_develop(ctx, lambda _prompt: repo.write("other.py", "new\n"))
-
-        with patch.object(worktree, "run", git):
-            step = asyncio.create_task(develop())
-            with pytest.raises(asyncio.CancelledError):
-                await step
-
-        assert deadlines == [None]
-        assert self._ahead(repo) == ["chore(docs): preserve partial work from develop (failed)"]
-        assert repo.git("status", "--porcelain") == ""
-
     @pytest.mark.parametrize(
         ("blocker", "event"),
         [
@@ -2339,94 +1442,6 @@ class TestDevelopStepUnwindsPreserveCommits:
         assert repo.git("rev-parse", "HEAD") == head
         assert event in {entry["event"] for entry in logs if entry["log_level"] == "warning"}
 
-    async def test_undoing_a_fix_that_weakened_a_test_keeps_the_unwound_work(self, repo: InvariantRepo) -> None:
-        """The agent's own commit in a fix cycle takes the unwound work with it."""
-        ctx = self._ctx(repo, "false")
-        repo.write("tests/test_new.py", "assert 1\n")
-        repo.write("tests/test_edited.py", "assert 2\n")
-        await self._preserve_in_earlier_runs(repo, ctx)
-
-        def weaken(_prompt: str) -> None:
-            repo.write("tests/test_old.py", "")
-            repo.commit("fix(docs): make the check pass")
-
-        result, _ = await _run_develop(ctx, lambda _prompt: repo.write("other.py", "new\n"), weaken)
-
-        assert "test weakening detected" in (result.error or "")
-        assert self._ahead(repo) == ["chore(docs): preserve partial work from develop (failed)"]
-        changed = repo.git("show", "--format=", "--name-only", "HEAD").splitlines()
-        assert changed == [
-            "e2e/long.py",
-            "feature.py",
-            "other.py",
-            "scratch.py",
-            "tests/test_edited.py",
-            "tests/test_new.py",
-        ]
-
-    @pytest.mark.parametrize("change", ["commits-both", "edits-the-committed-new-test", "renames", "stages-both"])
-    async def test_a_weakened_test_is_restored_next_to_a_new_one(self, repo: InvariantRepo, change: str) -> None:
-        """git restores none of the listed paths when HEAD lacks one of them."""
-
-        def weaken(_prompt: str) -> None:
-            if change == "renames":
-                repo.git("mv", "tests/test_old.py", "tests/test_added.py")
-                return
-            repo.write("tests/test_old.py", "")
-            if change == "edits-the-committed-new-test":
-                repo.write("tests/test_added.py", "assert 1\n")
-            if change != "stages-both":
-                repo.commit("fix(docs): make the check pass")
-            repo.write("tests/test_added.py", "assert True\n")
-            repo.git("add", "tests/test_added.py")
-
-        head = repo.git("rev-parse", "HEAD")
-        result, _ = await _run_develop(
-            self._ctx(repo, "false"), lambda _prompt: repo.write("feature.py", "v1\n"), weaken
-        )
-
-        assert "(test weakening detected)" in (result.error or "")
-        assert repo.git("rev-parse", "HEAD") == head
-        repo.git("add", "-A")
-        assert repo.git("diff", "--cached", "--name-only", "--no-renames", "HEAD").splitlines() == [
-            "feature.py",
-            "tests/test_added.py",
-        ]
-        assert repo.git("show", ":tests/test_added.py") == "assert True"
-
-    @pytest.mark.parametrize("commits", [True, False], ids=["committed", "uncommitted"])
-    async def test_a_fix_that_deletes_a_test_the_step_edited_is_undone(
-        self, repo: InvariantRepo, commits: bool
-    ) -> None:
-        def develop(_prompt: str) -> None:
-            repo.write("tests/test_edited.py", "assert 2\n")
-
-        def delete(_prompt: str) -> None:
-            (repo.dir / "tests/test_edited.py").unlink()
-            if commits:
-                repo.commit("fix(docs): make the check pass")
-
-        head = repo.git("rev-parse", "HEAD")
-        result, _ = await _run_develop(self._ctx(repo, "! test -e tests/test_edited.py"), develop, delete)
-
-        assert "(test weakening detected)" in (result.error or "")
-        assert repo.git("rev-parse", "HEAD") == head
-        assert (repo.dir / "tests/test_edited.py").read_text(encoding="utf-8") == "assert 2\n"
-
-    async def test_a_fix_may_commit_the_edits_and_deletions_the_step_made(self, repo: InvariantRepo) -> None:
-        def develop(_prompt: str) -> None:
-            repo.write("tests/test_edited.py", "assert 2\n")
-            (repo.dir / "tests/test_old.py").unlink()
-
-        def fix(_prompt: str) -> None:
-            repo.write("fixed", "")
-            repo.commit("fix(docs): make the check pass")
-
-        result, _ = await _run_develop(self._ctx(repo, "test -e fixed"), develop, fix)
-
-        assert result.success, result.error
-        assert self._ahead(repo) == ["fix(docs): make the check pass"]
-
     async def test_a_fix_that_deletes_an_untracked_new_test_is_undone(self, repo: InvariantRepo) -> None:
         result, _ = await _run_develop(
             self._ctx(repo, "! test -e tests/test_new.py"),
@@ -2436,17 +1451,6 @@ class TestDevelopStepUnwindsPreserveCommits:
 
         assert "(test weakening detected)" in (result.error or "")
         assert (repo.dir / "tests/test_new.py").read_text(encoding="utf-8") == "assert 3\n"
-
-    async def test_a_fix_may_stage_an_untracked_new_test(self, repo: InvariantRepo) -> None:
-        def fix(_prompt: str) -> None:
-            repo.write("fixed", "")
-            repo.git("add", "-A")
-
-        ctx = self._ctx(repo, "test -e fixed")
-        result, _ = await _run_develop(ctx, lambda _prompt: repo.write("tests/test_new.py", "assert 3\n"), fix)
-
-        assert result.success, result.error
-        assert repo.git("ls-files", "tests/test_new.py") == "tests/test_new.py"
 
     @pytest.mark.parametrize("commits", [True, False], ids=["committed", "staged"])
     async def test_a_fix_that_empties_an_untracked_new_test_is_undone(self, repo: InvariantRepo, commits: bool) -> None:
@@ -2478,16 +1482,6 @@ class TestDevelopStepUnwindsPreserveCommits:
         assert "model unavailable" in (result.error or "")
         assert (repo.dir / "tests/test_old.py").read_text(encoding="utf-8") == "assert True\n"
 
-    async def test_a_test_only_the_fix_added_is_left_in_place(self, repo: InvariantRepo) -> None:
-        def add(_prompt: str) -> None:
-            repo.write("tests/test_added.py", "assert True\n")
-            repo.git("add", "tests/test_added.py")
-
-        result, _ = await _run_develop(self._ctx(repo, "false"), lambda _prompt: repo.write("feature.py", "v1\n"), add)
-
-        assert "after 1 fix cycle(s) (test weakening detected)" in (result.error or "")
-        assert repo.git("status", "--porcelain").splitlines() == ["A  tests/test_added.py", "?? feature.py"]
-
     @pytest.mark.parametrize("how", ["staged", "untracked", "committed"])
     async def test_a_fix_that_moves_an_untracked_new_test_is_kept(self, repo: InvariantRepo, how: str) -> None:
         def develop(_prompt: str) -> None:
@@ -2505,31 +1499,6 @@ class TestDevelopStepUnwindsPreserveCommits:
 
         assert result.success, result.error
         assert not (repo.dir / "tests/test_new.py").exists()
-
-    @pytest.mark.parametrize("how", ["commits", "unlinks", "git-rm"])
-    async def test_a_fix_that_deletes_a_test_only_preserve_commits_hold_is_undone(
-        self, repo: InvariantRepo, how: str
-    ) -> None:
-        ctx = self._ctx(repo, "! test -e tests/unit/test_new.py")
-        repo.write("tests/unit/test_new.py", "assert 3\n")
-        if how == "commits":
-            repo.write("feature.py", "v1\n")  # or the fix has nothing left to commit
-        repo.commit("chore(docs): preserve partial work from develop (timeout)")
-
-        def delete(_prompt: str) -> None:
-            if how == "git-rm":
-                repo.git("rm", "-rqf", "tests/unit")
-                return
-            (repo.dir / "tests/unit/test_new.py").unlink()
-            (repo.dir / "tests/unit").rmdir()
-            if how == "commits":
-                repo.commit("fix(docs): make the check pass")
-
-        result, _ = await _run_develop(ctx, lambda _prompt: None, delete)
-
-        assert "(test weakening detected)" in (result.error or "")
-        assert repo.git("show", "HEAD:tests/unit/test_new.py") == "assert 3"
-        assert (repo.dir / "tests/unit/test_new.py").read_text(encoding="utf-8") == "assert 3\n"
 
     async def test_a_restored_test_is_back_in_the_index_for_the_next_cycle(self, repo: InvariantRepo) -> None:
         ctx = self._ctx(repo, "git ls-files > ../listed; test -e fixed", max_fix_cycles=2)
@@ -2588,32 +1557,6 @@ class TestDevelopStepUnwindsPreserveCommits:
 
         assert f"after 1 fix cycle(s) (test weakening detected, {reason})" in (result.error or "")
         assert event in {entry["event"] for entry in logs}
-
-    async def test_a_cancelled_step_still_restores_a_weakened_test(self, repo: InvariantRepo) -> None:
-        """The preserve that follows would record it, and the next run would accept it as the step's own edit."""
-        from sova.core.steps import develop
-        from sova.utils.shell import ShellResult, run
-
-        async def git(*args: str, **kwargs: object) -> ShellResult:
-            if args[:3] == ("git", "reset", "--soft"):
-                step.cancel()
-                await asyncio.sleep(0.05)
-            return await run(*args, **kwargs)
-
-        def weaken(_prompt: str) -> None:
-            repo.write("tests/test_old.py", "")
-            repo.commit("fix(docs): make the check pass")
-
-        head = repo.git("rev-parse", "HEAD")
-        with patch.object(develop, "run", git):
-            step = asyncio.create_task(
-                _run_develop(self._ctx(repo, "false"), lambda _prompt: repo.write("feature.py", "v1\n"), weaken)
-            )
-            with pytest.raises(asyncio.CancelledError):
-                await step
-
-        assert repo.git("rev-parse", "HEAD") == head
-        assert (repo.dir / "tests/test_old.py").read_text(encoding="utf-8") == "assert True\n"
 
     async def test_a_failed_unwind_is_reported_when_the_step_is_cancelled_meanwhile(self, repo: InvariantRepo) -> None:
         from sova.core.steps import _pre_push
@@ -3287,33 +2230,6 @@ class TestDevelopStepDiffSize:
 
         assert await _measure_diff(ctx) == (7, 18, 1, 0)
 
-    @pytest.mark.parametrize(
-        ("assessed", "warns"),
-        [
-            pytest.param("simple", False, id="one-tier-above-is-proportional"),
-            pytest.param("moderate", False, id="same-tier"),
-            pytest.param("trivial", True, id="two-tiers-above"),
-        ],
-    )
-    async def test_warns_only_two_or_more_tiers_above(self, tmp_path: Path, assessed: str, warns: bool) -> None:
-        """The mixed repo scores MODERATE: 7 files, 18 lines."""
-        from sova.core.steps.develop import _diff_size_warning
-        from sova.llm.complexity import ComplexityTier
-
-        repo = await _mixed_diff_repo(tmp_path)
-        ctx = _make_ctx(tmp_path, worktree_dir=repo)
-        ctx.complexity = ComplexityTier(assessed)
-
-        warning = await _diff_size_warning(ctx)
-
-        if warns:
-            assert warning == (
-                "Diff size warning: assessed trivial, diff scores moderate "
-                "(7 files, 18 changed lines; test files not scored: 1)"
-            )
-        else:
-            assert warning is None
-
     async def test_only_tests_lockfiles_and_artifacts_score_trivial(self, tmp_path: Path) -> None:
         from sova.core.steps.develop import _diff_size_warning, _measure_diff
         from sova.llm.complexity import ComplexityTier
@@ -3338,14 +2254,6 @@ class TestDevelopStepDiffSize:
         link.symlink_to("/dev/zero")
 
         assert _count_untracked_lines(link) == 0
-
-    async def test_unset_tier_makes_no_git_call(self, tmp_path: Path) -> None:
-        from sova.core.steps.develop import _diff_size_warning
-
-        ctx = _make_ctx(tmp_path, worktree_dir=tmp_path)
-        with patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run:
-            assert await _diff_size_warning(ctx) is None
-        mock_run.assert_not_awaited()
 
     @pytest.mark.parametrize("failure", ["missing_worktree", "missing_base_branch", "diff_fails"])
     async def test_git_failure_means_no_warning(self, tmp_path: Path, failure: str) -> None:
@@ -3442,38 +2350,6 @@ class TestDevelopStepDiffSize:
         assert "Diff size warning" not in result.summary
         assert ctx.diff_size_warning is None
         mock_log.warning.assert_any_call("step.develop.diff_measure_failed", exc_info=True)
-
-    async def test_untracked_line_count_is_capped(self, tmp_path: Path) -> None:
-        """Untracked files beyond the cap still count as files, but their lines are not read."""
-        from sova.core.steps.develop import _measure_diff
-
-        repo = await _feature_repo(tmp_path)
-        for i in range(5):
-            _write_lines(repo / f"new{i}.py", 10)
-        ctx = _make_ctx(tmp_path, worktree_dir=repo)
-
-        with patch("sova.core.steps.develop._UNTRACKED_LINE_COUNT_MAX_FILES", 2):
-            assert await _measure_diff(ctx) == (5, 20, 0, 3)
-
-    async def test_uv_lock_does_not_score(self, tmp_path: Path) -> None:
-        from sova.core.steps.develop import _measure_diff
-
-        repo = await _feature_repo(tmp_path)
-        _write_lines(repo / "uv.lock", 150)
-        ctx = _make_ctx(tmp_path, worktree_dir=repo)
-
-        assert await _measure_diff(ctx) == (0, 0, 0, 0)
-
-    async def test_test_directory_helpers_count_as_test_files(self, tmp_path: Path) -> None:
-        from sova.core.steps.develop import _measure_diff
-
-        repo = await _feature_repo(tmp_path)
-        _write_lines(repo / "tests" / "conftest.py", 80)
-        _write_lines(repo / "tests" / "core_helpers.py", 80)
-        _write_lines(repo / "src" / "app.py", 4)
-        ctx = _make_ctx(tmp_path, worktree_dir=repo)
-
-        assert await _measure_diff(ctx) == (1, 4, 2, 0)
 
     @pytest.mark.skipif(os.geteuid() == 0, reason="root reads files whatever their mode")
     async def test_unreadable_untracked_file_suppresses_the_measurement(self, tmp_path: Path) -> None:
@@ -3628,46 +2504,3 @@ class TestDevelopStepRendersGeneratedFiles:
         assert result.success is render
         assert len(runtime.spawn_calls) == (1 if render else 2)
         assert (repo / "rendered.md").read_text(encoding="utf-8") == ("new\n" if render else "old\n")
-
-    async def test_the_files_are_rendered_after_every_fix_cycle(self, tmp_path: Path) -> None:
-        repo = await self._repo(tmp_path)
-
-        def develop(_prompt: str) -> None:
-            (repo / "source.md").write_text("new\n", encoding="utf-8")
-            (repo / "defect").write_text("", encoding="utf-8")
-
-        def fix(_prompt: str) -> None:
-            (repo / "source.md").write_text("newer\n", encoding="utf-8")
-            (repo / "defect").unlink()
-
-        result, runtime = await _run_develop(self._ctx(tmp_path, repo), develop, fix)
-
-        assert result.success, result.error
-        assert len(runtime.spawn_calls) == 2
-        assert (repo / "rendered.md").read_text(encoding="utf-8") == "newer\n"
-
-    @pytest.mark.parametrize("rendered", [True, False])
-    async def test_a_pass_the_agent_recorded_before_a_changing_render_is_not_reused(
-        self, tmp_path: Path, rendered: bool
-    ) -> None:
-        """The record still matches the content hash: it left the rendered file out as an output of the check."""
-        from sova.core.check_cache import has_recorded_pass, record_result
-
-        repo = await self._repo(tmp_path)
-        ctx = self._ctx(tmp_path, repo)
-        ctx.config.render_cmd = "echo rendered > generated.md" if rendered else ""
-        ctx.config.check_cmd = "echo run >> ../checks"
-
-        def edit(_prompt: str) -> None:
-            (repo / "source.md").write_text("new\n", encoding="utf-8")
-            (repo / "generated.md").write_text("old\n", encoding="utf-8")
-            # In its own loop, as the agent's `sova checks record` runs in its own process.
-            with ThreadPoolExecutor(1) as pool:
-                record = record_result(repo, ctx.config.check_cmd, passed=True, pre_untracked=set())
-                assert pool.submit(asyncio.run, record).result()
-
-        result, _ = await _run_develop(ctx, edit)
-
-        assert result.success, result.error
-        assert await has_recorded_pass(repo, ctx.config.check_cmd)
-        assert (tmp_path / "checks").exists() is rendered

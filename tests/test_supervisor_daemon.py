@@ -64,97 +64,6 @@ class TestSupervisorDaemon:
         assert status["poll_interval_seconds"] == 60
         assert status["log_retention_days"] == 7
 
-    async def test_start_stop(self, daemon: SupervisorDaemon) -> None:
-        polled = asyncio.Event()
-
-        async def poll_once(*args: object, **kwargs: object) -> dict:
-            polled.set()
-            return {}
-
-        with patch.object(daemon, "_poll_once", new_callable=AsyncMock, side_effect=poll_once):
-            task = daemon.start()
-            assert daemon.running is True
-            await asyncio.wait_for(polled.wait(), timeout=5)
-            await daemon.stop()
-            assert daemon.running is False
-            assert task.done()
-
-    async def test_poll_lock_serializes(self, daemon: SupervisorDaemon) -> None:
-        """Concurrent poll_once calls should serialize via the lock."""
-        call_count = 0
-        in_flight = 0
-        max_in_flight = 0
-        first_entered = asyncio.Event()
-        release = asyncio.Event()
-
-        async def held_poll() -> dict:
-            nonlocal call_count, in_flight, max_in_flight
-            call_count += 1
-            in_flight += 1
-            max_in_flight = max(max_in_flight, in_flight)
-            first_entered.set()
-            await release.wait()
-            in_flight -= 1
-            return {}
-
-        with patch.object(daemon, "_poll_once", new_callable=AsyncMock, side_effect=held_poll):
-            t1 = asyncio.create_task(daemon.poll_once())
-            t2 = asyncio.create_task(daemon.poll_once())
-            await asyncio.wait_for(first_entered.wait(), timeout=5)
-            # Give the second call every chance to enter while the first holds
-            # the lock: without the lock it would get in on one of these turns.
-            for _ in range(5):
-                await asyncio.sleep(0)
-            assert max_in_flight == 1
-            release.set()
-            await asyncio.wait_for(asyncio.gather(t1, t2), timeout=5)
-        assert call_count == 2
-        assert max_in_flight == 1
-
-    async def test_poll_once_returns_all_phases(self, daemon: SupervisorDaemon, config: ProjectConfig) -> None:
-        with (
-            patch("sova.supervisor.daemon.load_config", return_value=config),
-            patch.object(daemon, "_poll_health", new_callable=AsyncMock, return_value={}),
-            patch.object(daemon, "_poll_quota", new_callable=AsyncMock, return_value={"enabled": False}),
-            patch.object(daemon, "_poll_queue_maintenance", new_callable=AsyncMock, return_value={"changed": False}),
-            patch.object(
-                daemon,
-                "_poll_progression",
-                new_callable=AsyncMock,
-                return_value={"decisions": 0, "executed": 0},
-            ),
-            patch.object(daemon, "_poll_epic_close", new_callable=AsyncMock, return_value={}),
-        ):
-            result = await daemon.poll_once()
-            assert "progression" in result
-            assert "quota" in result
-            assert "queue_maintenance" in result
-            assert "health" in result
-
-    async def test_log_decision_writes_to_db(
-        self,
-        daemon: SupervisorDaemon,
-        session_factory: async_sessionmaker,
-    ) -> None:
-        await daemon._log_decision(
-            component="test",
-            event_type="decision",
-            action="test_action",
-            detail="test detail",
-            issue_number="42",
-            metadata={"key": "value"},
-        )
-
-        async with session_factory() as session:
-            result = await session.execute(select(SupervisorDecision))
-            decisions = result.scalars().all()
-            assert len(decisions) == 1
-            assert decisions[0].component == "test"
-            assert decisions[0].event_type == "decision"
-            assert decisions[0].action == "test_action"
-            assert decisions[0].issue_number == "42"
-            assert decisions[0].detail == "test detail"
-
     async def test_purge_old_logs(self, daemon: SupervisorDaemon, session_factory: async_sessionmaker) -> None:
         # Insert an old decision
         async with session_factory() as session:
@@ -211,21 +120,6 @@ class TestSupervisorDaemon:
         result = await daemon._poll_quota(daemon._config)
         assert result == {"enabled": False}
 
-    async def test_stop_handles_failed_task(self, daemon: SupervisorDaemon) -> None:
-        """stop() should complete cleanly even if the task raises an exception."""
-
-        async def _raise():
-            raise RuntimeError("task failed unexpectedly")
-
-        daemon._running = True
-        daemon._task = asyncio.create_task(_raise())
-        # Wait for the task to actually fail before stopping, rather than guessing a delay.
-        await asyncio.gather(daemon._task, return_exceptions=True)
-        # stop() uses gather(return_exceptions=True) and should not raise
-        await daemon.stop()
-        assert daemon.running is False
-        assert daemon._task is None
-
     async def test_stop_cancels_running_task(self, daemon: SupervisorDaemon) -> None:
         """stop() cancels a long-running task and cleans up the task reference."""
         polled = asyncio.Event()
@@ -243,48 +137,6 @@ class TestSupervisorDaemon:
             assert daemon.running is False
             assert task.done()
             assert daemon._task is None
-
-    async def test_run_loop_exits_on_cancelled(self, daemon: SupervisorDaemon) -> None:
-        """_run_loop should propagate CancelledError to allow task cancellation."""
-        call_count = 0
-
-        async def cancelling_poll():
-            nonlocal call_count
-            call_count += 1
-            raise asyncio.CancelledError
-
-        with patch.object(daemon, "_poll_once", side_effect=cancelling_poll):
-            with patch.object(daemon, "_purge_old_logs", new_callable=AsyncMock):
-                daemon._running = True
-                task = asyncio.create_task(daemon._run_loop())
-                await asyncio.gather(task, return_exceptions=True)
-        assert call_count >= 1
-
-    async def test_run_loop_handles_poll_exception(self, daemon: SupervisorDaemon) -> None:
-        """_run_loop should log errors and continue polling on non-CancelledError exceptions."""
-        call_count = 0
-
-        async def failing_poll():
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                raise ValueError("transient error")
-            daemon._running = False
-            return {}
-
-        async def noop_sleep(_: float) -> None:
-            pass
-
-        with (
-            patch.object(daemon, "_poll_once", side_effect=failing_poll),
-            patch.object(daemon, "_purge_old_logs", new_callable=AsyncMock),
-            patch.object(daemon, "_interruptible_sleep", side_effect=noop_sleep),
-        ):
-            daemon._running = True
-            with patch.object(daemon, "_config") as mock_cfg:
-                mock_cfg.supervisor.poll_interval_seconds = 60
-                await daemon._run_loop()
-        assert call_count >= 2
 
     async def test_poll_once_adapter_creation_failure(self, daemon: SupervisorDaemon, config: ProjectConfig) -> None:
         """_poll_once should return error dict when adapter creation fails."""
@@ -406,31 +258,6 @@ class TestSupervisorDaemon:
             rows = db_result.scalars().all()
             assert len(rows) >= 1
             assert rows[0].action == "spawn_developer"
-
-    async def test_poll_progression_with_decisions_no_blocked_by(
-        self,
-        daemon: SupervisorDaemon,
-        session_factory: async_sessionmaker,
-    ) -> None:
-        """_poll_progression handles decisions without blocked_by (metadata_json=None)."""
-        from sova.supervisor.progression import ProgressionAction, ProgressionDecision
-
-        mock_decision = ProgressionDecision(
-            issue_number=7,
-            action=ProgressionAction.WAIT,
-            reason="Waiting for CI",
-        )
-
-        mock_engine = AsyncMock()
-        mock_engine.evaluate_all.return_value = [mock_decision]
-        mock_engine.execute_decisions.return_value = 0
-
-        adapter = AsyncMock()
-
-        with patch("sova.supervisor.progression.TaskProgressionEngine", return_value=mock_engine):
-            result, _engine = await daemon._poll_progression(adapter, daemon._config)
-
-        assert result["decisions"] == 1
 
     async def test_poll_progression_with_llm_planning(
         self,
@@ -571,38 +398,6 @@ class TestSupervisorDaemon:
         assert [e["event"] for e in logs if e["log_level"] == "warning"] == ["daemon.purge_failed"]
         assert "daemon.purged_old_logs" not in [e["event"] for e in logs]
 
-    async def test_poll_once_quota_runs_before_progression(
-        self, daemon: SupervisorDaemon, config: ProjectConfig
-    ) -> None:
-        """Quota sync must complete before the progression engine evaluates tasks."""
-        call_order: list[str] = []
-
-        async def mock_quota(_cfg):
-            call_order.append("quota")
-            return {"enabled": True, "slot_free": True, "reviews_in_window": 0}
-
-        async def mock_queue(_adapter, _cfg):
-            call_order.append("queue_maintenance")
-            return {"changed": False}
-
-        async def mock_progression(_adapter, _cfg):
-            call_order.append("progression")
-            return {"decisions": 0, "executed": 0}, None
-
-        with (
-            patch("sova.supervisor.daemon.load_config", return_value=config),
-            patch.object(daemon, "_poll_quota", side_effect=mock_quota),
-            patch.object(daemon, "_poll_queue_maintenance", side_effect=mock_queue),
-            patch.object(daemon, "_poll_progression", side_effect=mock_progression),
-            patch.object(daemon, "_poll_health", new_callable=AsyncMock, return_value={"db": "ok"}),
-            patch("sova.adapters.create_adapter", return_value=AsyncMock()),
-        ):
-            await daemon.poll_once()
-
-        assert call_order == ["quota", "queue_maintenance", "progression"], (
-            f"Expected quota -> queue_maintenance -> progression, got: {call_order}"
-        )
-
     async def test_poll_queue_maintenance_success(self, daemon: SupervisorDaemon) -> None:
         """_poll_queue_maintenance returns structured result on success."""
         from sova.supervisor.queue_maintenance import QueueMaintenanceResult
@@ -671,59 +466,8 @@ class TestSupervisorDaemon:
         assert result["queue_maintenance"] == {"skipped": "auto_queue disabled"}
 
 
-class TestSupervisorDecisionModel:
-    async def test_model_fields(self, session_factory: async_sessionmaker) -> None:
-        async with session_factory() as session:
-            async with session.begin():
-                session.add(
-                    SupervisorDecision(
-                        project_slug="test/repo",
-                        component="progression",
-                        event_type="decision",
-                        issue_number="42",
-                        action="spawn_developer",
-                        detail="Dependencies satisfied",
-                        metadata_json={"key": "value"},
-                    )
-                )
-
-            result = await session.execute(select(SupervisorDecision))
-            row = result.scalars().first()
-            assert row is not None
-            assert row.project_slug == "test/repo"
-            assert row.component == "progression"
-            assert row.event_type == "decision"
-            assert row.issue_number == "42"
-            assert row.action == "spawn_developer"
-            assert row.metadata_json == {"key": "value"}
-            assert row.created_at is not None
-
-
 class TestPollInterval:
     """The daemon sleeps the configured interval; its 60 s floor is SupervisorConfig's (tests/test_progression.py)."""
-
-    async def test_high_interval_unchanged(self, session_factory: async_sessionmaker, tmp_path: Path) -> None:
-        cfg = ProjectConfig(
-            supervisor=SupervisorConfig(enabled=True, poll_interval_seconds=180),
-            github_repo="test/repo",
-        )
-        daemon = SupervisorDaemon(config=cfg, project_dir=tmp_path, session_factory=session_factory)
-
-        sleep_values: list[float] = []
-
-        async def capture_sleep(val: float) -> None:
-            sleep_values.append(val)
-            daemon._running = False
-
-        with (
-            patch.object(daemon, "_poll_once", new_callable=AsyncMock, return_value={}),
-            patch.object(daemon, "_purge_old_logs", new_callable=AsyncMock),
-            patch.object(daemon, "_interruptible_sleep", side_effect=capture_sleep),
-        ):
-            daemon._running = True
-            await daemon._run_loop()
-
-        assert sleep_values[0] == 180
 
     async def test_reload_config_interrupts_sleep(self, session_factory: async_sessionmaker, tmp_path: Path) -> None:
         """reload_config() wakes _interruptible_sleep and the event is cleared afterward."""

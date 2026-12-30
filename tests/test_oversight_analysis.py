@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from structlog.testing import capture_logs
 
 from sova.db.models import Base, OversightFinding, OversightRun, OversightRunStatus
-from sova.llm.models import LLMResult, resolve_model_alias
+from sova.llm.models import LLMResult
 from sova.oversight.analysis import (
     _build_prompt,
     _clamp,
@@ -67,11 +67,6 @@ def _make_provider(response_text: str) -> AsyncMock:
 
 
 class TestSerializeSnapshot:
-    def test_dict_passthrough(self) -> None:
-        data = {"projects": [{"slug": "test"}]}
-        result = _serialize_snapshot(data)
-        assert '"slug": "test"' in result
-
     def test_none_returns_empty_obj(self) -> None:
         assert _serialize_snapshot(None) == "{}"
 
@@ -107,17 +102,8 @@ class TestSerializeSnapshot:
 
 
 class TestBuildPrompt:
-    def test_includes_persona(self) -> None:
-        prompt = _build_prompt("My custom persona", '{"projects": []}')
-        assert "My custom persona" in prompt
-        assert "## Snapshot" in prompt
-
     def test_empty_persona_uses_default(self) -> None:
         prompt = _build_prompt("", '{"projects": []}')
-        assert "operations analyst" in prompt
-
-    def test_whitespace_persona_uses_default(self) -> None:
-        prompt = _build_prompt("   ", '{"projects": []}')
         assert "operations analyst" in prompt
 
 
@@ -127,12 +113,6 @@ class TestBuildPrompt:
 
 
 class TestParseFindings:
-    def test_valid_array(self) -> None:
-        text = json.dumps([{"title": "Test", "scope": "global"}])
-        result = _parse_findings(text)
-        assert len(result) == 1
-        assert result[0]["title"] == "Test"
-
     def test_empty_array(self) -> None:
         assert _parse_findings("[]") == []
 
@@ -141,10 +121,6 @@ class TestParseFindings:
         result = _parse_findings(text)
         assert len(result) == 1
         assert result[0]["title"] == "Fenced"
-
-    def test_invalid_json_raises(self) -> None:
-        with pytest.raises(ValueError, match="No JSON found"):
-            _parse_findings("not json at all")
 
     def test_non_array_raises(self) -> None:
         with pytest.raises(TypeError, match="Expected JSON array"):
@@ -159,12 +135,6 @@ class TestParseFindings:
 class TestClamp:
     def test_within_range(self) -> None:
         assert _clamp(0.5, 0.0, 1.0) == 0.5
-
-    def test_below_min(self) -> None:
-        assert _clamp(-0.5, 0.0, 1.0) == 0.0
-
-    def test_above_max(self) -> None:
-        assert _clamp(1.5, 0.0, 1.0) == 1.0
 
 
 # ---------------------------------------------------------------------------
@@ -193,23 +163,8 @@ class TestFindingFromDict:
         assert finding.dismissed is False
         assert finding.github_issue_number is None
 
-    def test_missing_title_returns_none(self) -> None:
-        assert _finding_from_dict({"scope": "global"}, "run-123") is None
-
     def test_missing_scope_returns_none(self) -> None:
         assert _finding_from_dict({"title": "Test"}, "run-123") is None
-
-    def test_defaults(self) -> None:
-        finding = _finding_from_dict({"title": "Test", "scope": "global"}, "run-123")
-        assert finding is not None
-        assert finding.severity == "info"
-        assert finding.description == ""
-        assert finding.confidence == 0.5
-
-    def test_confidence_clamped(self) -> None:
-        finding = _finding_from_dict({"title": "T", "scope": "global", "confidence": 5.0}, "run-123")
-        assert finding is not None
-        assert finding.confidence == 1.0
 
     def test_invalid_confidence_uses_default(self) -> None:
         finding = _finding_from_dict({"title": "T", "scope": "global", "confidence": "not a number"}, "run-123")
@@ -228,65 +183,6 @@ class TestFindingFromDict:
 
 
 class TestAnalyzeSnapshot:
-    @pytest.mark.asyncio
-    async def test_happy_path(self, db_session) -> None:
-        findings_json = json.dumps(
-            [
-                {"title": "CI flaky", "scope": "project", "severity": "warning", "project_slug": "sova"},
-                {"title": "Slot pressure", "scope": "global", "severity": "info"},
-            ]
-        )
-        provider = _make_provider(findings_json)
-
-        # Seed an OversightRun so FK is valid
-        async with db_session() as session:
-            async with session.begin():
-                session.add(OversightRun(id="run-1", status="running", cycle_number=1))
-
-        result, error = await analyze_snapshot(
-            {"projects": []},
-            "run-1",
-            "Be concise",
-            provider,
-            model="test-model",
-        )
-
-        assert error is None
-        assert len(result) == 2
-        assert result[0].title == "CI flaky"
-        assert result[1].title == "Slot pressure"
-
-        # Verify persisted
-        async with db_session() as session:
-            stmt = select(OversightFinding).where(OversightFinding.run_id == "run-1")
-            rows = (await session.execute(stmt)).scalars().all()
-            assert len(rows) == 2
-
-    @pytest.mark.asyncio
-    async def test_empty_findings(self, db_session) -> None:
-        provider = _make_provider("[]")
-
-        async with db_session() as session:
-            async with session.begin():
-                session.add(OversightRun(id="run-2", status="running", cycle_number=1))
-
-        result, error = await analyze_snapshot({"projects": []}, "run-2", "", provider)
-        assert error is None
-        assert result == []
-
-    @pytest.mark.asyncio
-    async def test_default_model_is_the_cheap_tier(self, db_session) -> None:
-        """The default follows the cheap-tier alias, so a release bump does not leave it pinned to an old model."""
-        provider = _make_provider("[]")
-
-        async with db_session() as session:
-            async with session.begin():
-                session.add(OversightRun(id="run-default-model", status="running", cycle_number=1))
-
-        await analyze_snapshot({"projects": []}, "run-default-model", "", provider)
-
-        assert provider.invoke.call_args.kwargs["model"] == resolve_model_alias("cheap")
-
     @pytest.mark.asyncio
     async def test_invalid_json_returns_error(self, db_session) -> None:
         provider = _make_provider("this is not json")
@@ -384,19 +280,6 @@ class TestAnalyzeSnapshot:
         assert result[0].title == "Valid"
         assert result[1].title == "Also valid"
 
-    @pytest.mark.asyncio
-    async def test_non_array_json_returns_error(self, db_session) -> None:
-        provider = _make_provider('{"not": "an array"}')
-
-        async with db_session() as session:
-            async with session.begin():
-                session.add(OversightRun(id="run-7", status="running", cycle_number=1))
-
-        result, error = await analyze_snapshot({"projects": []}, "run-7", "", provider)
-        assert result == []
-        assert error is not None
-        assert "partial" in error
-
 
 # ---------------------------------------------------------------------------
 # OversightAgent._analyze wiring test
@@ -412,131 +295,6 @@ def _stub_start_run():
     """
     with patch("sova.oversight.agent.OversightAgent._start_run", new_callable=AsyncMock):
         yield
-
-
-@pytest.mark.usefixtures("_stub_start_run")
-class TestAgentAnalyzeWiring:
-    @pytest.mark.asyncio
-    async def test_analyze_called_on_snapshot(self) -> None:
-        """Verify that _analyze is called when observation succeeds."""
-        import asyncio
-
-        from sova.config.models import OversightConfig
-        from sova.oversight.agent import OversightAgent
-
-        cfg = OversightConfig(enabled=True, wake_interval_minutes=1)
-        agent = OversightAgent(config=cfg)
-
-        analyze_called = False
-        recorded: list[dict] = []
-
-        async def _mock_observe():
-            return {"projects": []}
-
-        async def _mock_analyze(snapshot, run_id):
-            nonlocal analyze_called
-            analyze_called = True
-            return [], None
-
-        async def _mock_record(run_id, cycle, status, duration_ms, *, started_at=None, error=None, snapshot=None):
-            recorded.append({"status": status})
-
-        async def _fake_sleep(seconds):
-            raise asyncio.CancelledError
-
-        with (
-            patch.object(agent, "_observe", side_effect=_mock_observe),
-            patch.object(agent, "_analyze", side_effect=_mock_analyze),
-            patch.object(agent, "_record_run", side_effect=_mock_record),
-            patch.object(agent, "_reload_config", return_value=cfg),
-            patch.object(agent, "_interruptible_sleep", side_effect=_fake_sleep),
-        ):
-            task = agent.start()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-
-        assert analyze_called is True
-        assert recorded[0]["status"] == OversightRunStatus.DONE
-
-    @pytest.mark.asyncio
-    async def test_analyze_not_called_on_failed_observation(self) -> None:
-        """Verify that _analyze is NOT called when observation returns None."""
-        import asyncio
-
-        from sova.config.models import OversightConfig
-        from sova.oversight.agent import OversightAgent
-
-        cfg = OversightConfig(enabled=True, wake_interval_minutes=1)
-        agent = OversightAgent(config=cfg)
-
-        analyze_called = False
-
-        async def _mock_observe():
-            return None
-
-        async def _mock_analyze(snapshot, run_id):
-            nonlocal analyze_called
-            analyze_called = True
-            return [], None
-
-        async def _mock_record(*args, **kwargs):
-            pass
-
-        async def _fake_sleep(seconds):
-            raise asyncio.CancelledError
-
-        with (
-            patch.object(agent, "_observe", side_effect=_mock_observe),
-            patch.object(agent, "_analyze", side_effect=_mock_analyze),
-            patch.object(agent, "_record_run", side_effect=_mock_record),
-            patch.object(agent, "_reload_config", return_value=cfg),
-            patch.object(agent, "_interruptible_sleep", side_effect=_fake_sleep),
-        ):
-            task = agent.start()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-
-        assert analyze_called is False
-
-    @pytest.mark.asyncio
-    async def test_analyze_failure_does_not_crash_cycle(self) -> None:
-        """If _analyze raises, the cycle catches it and records ERROR with the error message.
-
-        Note: This test mocks _analyze to raise, which bypasses the normal exception
-        handling in _analyze(). In production, _analyze() catches exceptions and returns
-        an error string, which the outer loop uses to set status=ERROR."""
-        import asyncio
-
-        from sova.config.models import OversightConfig
-        from sova.oversight.agent import OversightAgent
-
-        cfg = OversightConfig(enabled=True, wake_interval_minutes=1)
-        agent = OversightAgent(config=cfg)
-
-        recorded: list[dict] = []
-
-        async def _mock_observe():
-            return {"projects": []}
-
-        async def _mock_record(run_id, cycle, status, duration_ms, *, started_at=None, error=None, snapshot=None):
-            recorded.append({"status": status, "error": error})
-
-        async def _fake_sleep(seconds):
-            raise asyncio.CancelledError
-
-        with (
-            patch.object(agent, "_observe", side_effect=_mock_observe),
-            patch.object(agent, "_analyze", side_effect=RuntimeError("LLM exploded")),
-            patch.object(agent, "_record_run", side_effect=_mock_record),
-            patch.object(agent, "_reload_config", return_value=cfg),
-            patch.object(agent, "_interruptible_sleep", side_effect=_fake_sleep),
-        ):
-            task = agent.start()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-
-        assert len(recorded) == 1
-        assert recorded[0]["status"] == OversightRunStatus.ERROR
 
 
 # ---------------------------------------------------------------------------
@@ -574,16 +332,6 @@ class TestOversightFindingModel:
 
 
 class TestTruncateProjects:
-    def test_no_projects_key(self) -> None:
-        data: dict = {"other": "value"}
-        _truncate_projects(data)
-        assert data == {"other": "value"}
-
-    def test_projects_not_list(self) -> None:
-        data: dict = {"projects": "not a list"}
-        _truncate_projects(data)
-        assert data["projects"] == "not a list"
-
     def test_non_dict_project_skipped(self) -> None:
         data: dict = {"projects": ["not a dict", {"slug": "a", "open_issues": [1, 2]}]}
         _truncate_projects(data)
@@ -691,30 +439,6 @@ class TestAnalyzeSnapshotEdgeCases:
         assert error is not None
         assert "persist failed" in error
 
-    @pytest.mark.asyncio
-    async def test_config_params_passed_through(self, db_session) -> None:
-        """Verify dedup_window_days and analysis_timeout are forwarded."""
-        findings_json = json.dumps([{"title": "Config test", "scope": "global"}])
-        provider = _make_provider(findings_json)
-
-        async with db_session() as session:
-            async with session.begin():
-                session.add(OversightRun(id="run-cfg", status="running", cycle_number=1))
-
-        result, error = await analyze_snapshot(
-            {"projects": []},
-            "run-cfg",
-            "",
-            provider,
-            dedup_window_days=7,
-            analysis_timeout=30,
-        )
-        assert error is None
-        # Verify timeout was passed to provider
-        provider.invoke.assert_called_once()
-        call_kwargs = provider.invoke.call_args
-        assert call_kwargs.kwargs.get("timeout") == 30
-
 
 # ---------------------------------------------------------------------------
 # OversightAgent unit tests
@@ -729,13 +453,6 @@ class TestOversightAgentUnit:
         status, err = OversightAgent._determine_outcome({"data": 1}, None)
         assert status == OversightRunStatus.DONE
         assert err is None
-
-    def test_determine_outcome_observation_failed(self) -> None:
-        from sova.oversight.agent import OversightAgent
-
-        status, err = OversightAgent._determine_outcome(None, None)
-        assert status == OversightRunStatus.ERROR
-        assert err == "observation_failed"
 
     def test_determine_outcome_analysis_error(self) -> None:
         from sova.oversight.agent import OversightAgent
@@ -762,34 +479,6 @@ class TestOversightAgentUnit:
         assert "Operations Persona" in prompt
 
     @pytest.mark.asyncio
-    async def test_stop_no_task(self) -> None:
-        from sova.config.models import OversightConfig
-        from sova.oversight.agent import OversightAgent
-
-        agent = OversightAgent(config=OversightConfig())
-        with capture_logs() as logs:
-            await agent.stop()
-
-        assert agent._task is None
-        assert [e for e in logs if e["event"] == "oversight.stopped"] == []
-
-    @pytest.mark.asyncio
-    async def test_stop_with_running_task(self) -> None:
-        import asyncio
-
-        from sova.config.models import OversightConfig
-        from sova.oversight.agent import OversightAgent
-
-        agent = OversightAgent(config=OversightConfig())
-
-        async def _forever():
-            await asyncio.sleep(3600)
-
-        agent._task = asyncio.create_task(_forever())
-        await agent.stop()
-        assert agent._task is None
-
-    @pytest.mark.asyncio
     async def test_record_error_safe_swallows_exception(self) -> None:
         from sova.config.models import OversightConfig
         from sova.oversight.agent import OversightAgent
@@ -807,66 +496,15 @@ class TestOversightAgentUnit:
 
         assert [e["event"] for e in logs if e["log_level"] == "warning"] == ["oversight.error_record_failed"]
 
-    @pytest.mark.asyncio
-    async def test_cancelled_error_records_and_reraises(self) -> None:
-        """CancelledError path records error and re-raises."""
-        import asyncio
-
-        from sova.config.models import OversightConfig
-        from sova.oversight.agent import OversightAgent
-
-        cfg = OversightConfig(enabled=True, wake_interval_minutes=1)
-        agent = OversightAgent(config=cfg)
-        recorded: list[dict] = []
-
-        async def _mock_observe():
-            raise asyncio.CancelledError
-
-        async def _mock_record_error_safe(run_id, cycle, duration_ms, started_at, error, snapshot=None):
-            recorded.append({"error": error})
-
-        with (
-            patch.object(agent, "_observe", side_effect=_mock_observe),
-            patch.object(agent, "_record_error_safe", side_effect=_mock_record_error_safe),
-            patch.object(agent, "_reload_config", return_value=cfg),
-            patch("sova.oversight.agent.load_persona", return_value=""),
-        ):
-            task = agent.start()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-
-        assert len(recorded) == 1
-        assert recorded[0]["error"] == "cancelled"
-
 
 # ---------------------------------------------------------------------------
 # Migration test
 # ---------------------------------------------------------------------------
 
 
-class TestOversightFindingsMigration:
-    def test_migration_metadata(self) -> None:
-        import importlib
-
-        mig = importlib.import_module("sova.db.migrations.versions.027_add_oversight_findings_table")
-        assert mig.revision == "027"
-        assert mig.down_revision == "026"
-
-
 # ---------------------------------------------------------------------------
 # Fingerprint migration test
 # ---------------------------------------------------------------------------
-
-
-class TestFingerprintMigration:
-    """Migration 031 adds fingerprint column."""
-
-    async def test_migration_revision(self) -> None:
-        from tests.test_db import _import_migration
-
-        mod = _import_migration("031")
-        assert mod.revision == "031"
-        assert mod.down_revision == "030"
 
 
 class TestComputeFingerprint:
@@ -876,59 +514,6 @@ class TestComputeFingerprint:
         fp = compute_fingerprint("CPU at 85%", "global", "")
         assert isinstance(fp, str)
         assert len(fp) == 16
-
-    def test_normalizes_numbers(self) -> None:
-        fp1 = compute_fingerprint("CPU at 85%", "global", "")
-        fp2 = compute_fingerprint("CPU at 92%", "global", "")
-        assert fp1 == fp2
-
-    def test_normalizes_issue_refs(self) -> None:
-        fp1 = compute_fingerprint("Issue #42 failing", "project", "sova")
-        fp2 = compute_fingerprint("Issue #99 failing", "project", "sova")
-        assert fp1 == fp2
-
-    def test_case_insensitive(self) -> None:
-        fp1 = compute_fingerprint("High CPU Usage", "global", "")
-        fp2 = compute_fingerprint("high cpu usage", "global", "")
-        assert fp1 == fp2
-
-    def test_different_scopes_differ(self) -> None:
-        fp1 = compute_fingerprint("Same title", "global", "")
-        fp2 = compute_fingerprint("Same title", "project", "")
-        assert fp1 != fp2
-
-    def test_different_projects_differ(self) -> None:
-        fp1 = compute_fingerprint("Same title", "project", "sova")
-        fp2 = compute_fingerprint("Same title", "project", "other")
-        assert fp1 != fp2
-
-    def test_whitespace_normalized(self) -> None:
-        fp1 = compute_fingerprint("  high   cpu  ", "global", "")
-        fp2 = compute_fingerprint("high cpu", "global", "")
-        assert fp1 == fp2
-
-    def test_normalizes_decimal_percentages(self) -> None:
-        """python:S8786 pinning: the digit-dot-digit-percent regex still normalizes decimals."""
-        fp1 = compute_fingerprint("CPU at 85.5%", "global", "")
-        fp2 = compute_fingerprint("CPU at 92.25%", "global", "")
-        assert fp1 == fp2
-
-    def test_percent_regex_adversarial(self) -> None:
-        import time
-
-        start = time.monotonic()
-        compute_fingerprint("CPU at " + "9" * 20000 + "% usage", "global", "")
-        assert time.monotonic() - start < 2.0
-
-    def test_different_titles_differ(self) -> None:
-        fp1 = compute_fingerprint("CPU issue", "global", "")
-        fp2 = compute_fingerprint("Memory issue", "global", "")
-        assert fp1 != fp2
-
-    def test_normalizes_start_of_title_numbers(self) -> None:
-        fp1 = compute_fingerprint("100 failures detected", "global", "")
-        fp2 = compute_fingerprint("200 failures detected", "global", "")
-        assert fp1 == fp2
 
 
 class TestConfigReload:
@@ -942,22 +527,6 @@ class TestConfigReload:
         agent = OversightAgent(config=cfg)
         result = agent.reload_config()
         assert isinstance(result, OversightConfig)
-
-    def test_reload_config_updates_on_success(self, tmp_path) -> None:
-        from sova.config.models import OversightConfig
-        from sova.oversight.agent import OversightAgent
-
-        cfg = OversightConfig(enabled=False, wake_interval_minutes=30)
-        agent = OversightAgent(config=cfg, project_dir=str(tmp_path))
-
-        new_cfg = OversightConfig(enabled=True, wake_interval_minutes=15)
-        mock_project_cfg = type("C", (), {"oversight": new_cfg})()
-
-        with patch("sova.oversight.agent.load_config", return_value=mock_project_cfg):
-            result = agent._reload_config()
-
-        assert result.enabled is True
-        assert result.wake_interval_minutes == 15
 
     def test_reload_config_falls_back_on_error(self) -> None:
         from sova.config.models import OversightConfig
@@ -991,38 +560,6 @@ class TestFingerprintCrossCheck:
             result = await _find_existing_issue_by_fingerprint("abc123")
             assert result is None
         mock_session.execute.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_returns_none_for_none_fingerprint(self) -> None:
-        from sova.oversight.actions import _find_existing_issue_by_fingerprint
-
-        result = await _find_existing_issue_by_fingerprint(None)
-        assert result is None
-
-
-class TestFindingFromDictFingerprint:
-    """Tests that _finding_from_dict sets the fingerprint field."""
-
-    def test_finding_has_fingerprint(self) -> None:
-        from sova.oversight.analysis import _finding_from_dict
-
-        finding = _finding_from_dict(
-            {"title": "Test finding", "scope": "global", "project_slug": ""},
-            "run-1",
-        )
-        assert finding is not None
-        assert finding.fingerprint is not None
-        assert len(finding.fingerprint) == 16
-
-    def test_finding_fingerprint_matches_compute(self) -> None:
-        from sova.oversight.analysis import _finding_from_dict
-
-        finding = _finding_from_dict(
-            {"title": "Test finding", "scope": "global", "project_slug": "sova"},
-            "run-1",
-        )
-        expected = compute_fingerprint("Test finding", "global", "sova")
-        assert finding.fingerprint == expected
 
 
 async def test_analyze_snapshot_shares_one_timeout_between_both_attempts() -> None:

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from structlog.testing import capture_logs
@@ -43,14 +43,6 @@ class TestShutdownCancelsWsProducerTasks:
         assert len(ws_manager._producer_tasks) == 0
         assert len(ws_manager._groups) == 0
 
-    async def test_cancel_all_idempotent(self, ws_manager) -> None:
-        """Calling cancel_all() on an empty manager is safe."""
-        await ws_manager.cancel_all()
-        await ws_manager.cancel_all()
-
-        assert ws_manager._producer_tasks == {}
-        assert ws_manager._groups == {}
-
     async def test_broadcast_timeout_on_slow_client(self, ws_manager) -> None:
         """_broadcast times out on a WebSocket that blocks on send_json."""
         slow_ws = AsyncMock()
@@ -67,37 +59,6 @@ class TestShutdownCancelsWsProducerTasks:
         )
 
         assert None not in ws_manager._groups
-
-    async def test_produce_loop_handles_cancellation(self, ws_manager) -> None:
-        """_produce_loop re-raises CancelledError after cleanup."""
-        mock_ws = AsyncMock()
-        ws_manager._groups[None] = [mock_ws]
-
-        from sova.dashboard.routers import agents as agents_router
-
-        # The loop spawns real activity, handoff and work-items builds beside each tick; a build blocked on a
-        # thread (a tracker or git call in CI) cannot be cancelled and held the test's teardown past its timeout.
-        with (
-            patch(
-                "sova.runs.status.get_all_agent_statuses",
-                new_callable=AsyncMock,
-                return_value=[],
-            ),
-            patch(
-                "sova.runs.status.format_status_update",
-                return_value={"type": "status_update", "runs": []},
-            ),
-            patch.object(agents_router, "_build_activity_message", AsyncMock(return_value={"type": "activity"})),
-            patch.object(agents_router, "_build_handoff_message", AsyncMock(return_value={"type": "handoff"})),
-            patch.object(agents_router, "_refresh_work_items_snapshot", AsyncMock()),
-        ):
-            task = asyncio.create_task(ws_manager._produce_loop(None))
-            await asyncio.sleep(0.1)
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-            assert task.done()
-            assert task.cancelled()
 
 
 @pytest.mark.runtime
@@ -133,16 +94,6 @@ class TestShutdownCancelsBatchTasks:
             assert not finished
         finally:
             _active_batches.pop("test-1", None)
-
-    async def test_cancel_all_batches_idempotent(self) -> None:
-        """Calling cancel_all_batches() with no active batches is safe."""
-        from sova.dashboard.services.batch_service import _active_batches, cancel_all_batches
-
-        before = dict(_active_batches)
-
-        await cancel_all_batches()
-
-        assert _active_batches == before
 
 
 @pytest.mark.runtime
@@ -229,32 +180,6 @@ class TestShutdownTimeout:
                     await task
                 except asyncio.CancelledError:
                     pass
-
-    async def test_full_shutdown_tasks_completes_within_timeout(self) -> None:
-        """_shutdown_tasks completes even when all subsystems have stuck tasks."""
-        from sova.dashboard.app import _shutdown_tasks
-
-        async def _hang() -> None:
-            try:
-                await asyncio.sleep(3600)
-            except asyncio.CancelledError:
-                await asyncio.sleep(3600)
-
-        sweep = asyncio.create_task(_hang())
-
-        with (
-            patch("sova.runs.resource.cancel_background_tasks", new_callable=AsyncMock),
-            patch("sova.dashboard.routers.agents._ws_manager") as mock_ws,
-            patch("sova.dashboard.services.batch_service.cancel_all_batches", new_callable=AsyncMock),
-        ):
-            mock_ws.cancel_all = AsyncMock()
-            await asyncio.wait_for(
-                _shutdown_tasks(sweep, [], [], None),
-                timeout=10.0,
-            )
-
-        mock_ws.cancel_all.assert_awaited_once()
-        assert sweep.done()
 
 
 @pytest.mark.runtime

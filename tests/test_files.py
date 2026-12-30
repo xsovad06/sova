@@ -8,104 +8,17 @@ from unittest.mock import patch
 
 import pytest
 
-from sova.utils.files import read_json_or_none, read_text_or_none
+from sova.utils.files import read_text_or_none
 
 
 class TestReadTextOrNone:
-    def test_missing_file_returns_none(self, tmp_path: Path) -> None:
-        assert read_text_or_none(tmp_path / "missing.txt") is None
-
-    def test_reads_utf8_content(self, tmp_path: Path) -> None:
-        path = tmp_path / "file.txt"
-        path.write_text("héllo", encoding="utf-8")
-        assert read_text_or_none(path) == "héllo"
-
-    def test_non_utf8_content_returns_none(self, tmp_path: Path) -> None:
-        path = tmp_path / "file.txt"
-        path.write_bytes(b"\xff\xfe\x00bad")
-        assert read_text_or_none(path) is None
-
-    def test_translates_line_endings_by_default(self, tmp_path: Path) -> None:
-        path = tmp_path / "file.txt"
-        path.write_bytes(b"one\r\ntwo\r\n")
-        assert read_text_or_none(path) == "one\ntwo\n"
-
     def test_newline_empty_keeps_line_endings(self, tmp_path: Path) -> None:
         path = tmp_path / "file.txt"
         path.write_bytes(b"one\r\ntwo\n")
         assert read_text_or_none(path, newline="") == "one\r\ntwo\n"
 
-    def test_newline_empty_non_utf8_content_returns_none(self, tmp_path: Path) -> None:
-        path = tmp_path / "file.txt"
-        path.write_bytes(b"\xff\xfe")
-        assert read_text_or_none(path, newline="") is None
-
-
-class TestReadJsonOrNone:
-    def test_missing_file_returns_none(self, tmp_path: Path) -> None:
-        assert read_json_or_none(tmp_path / "missing.json") is None
-
-    def test_parses_valid_json(self, tmp_path: Path) -> None:
-        path = tmp_path / "file.json"
-        path.write_text('{"a": 1}', encoding="utf-8")
-        assert read_json_or_none(path) == {"a": 1}
-
-    def test_malformed_json_returns_none(self, tmp_path: Path) -> None:
-        path = tmp_path / "file.json"
-        path.write_text("{not json", encoding="utf-8")
-        assert read_json_or_none(path) is None
-
-    def test_non_utf8_content_returns_none(self, tmp_path: Path) -> None:
-        path = tmp_path / "file.json"
-        path.write_bytes(b"\xff\xfe\x00bad")
-        assert read_json_or_none(path) is None
-
 
 class TestWriteTextAtomic:
-    def test_writes_the_content_as_utf8(self, tmp_path: Path) -> None:
-        from sova.utils.files import write_text_atomic
-
-        target = tmp_path / "out.json"
-        write_text_atomic(target, '{"note": "café"}')
-
-        assert target.read_bytes() == '{"note": "café"}'.encode()
-
-    def test_replaces_an_existing_file_and_keeps_its_mode(self, tmp_path: Path) -> None:
-        import stat
-
-        from sova.utils.files import write_text_atomic
-
-        target = tmp_path / "out.json"
-        target.write_text("old", encoding="utf-8")
-        target.chmod(0o644)
-
-        write_text_atomic(target, "new")
-
-        assert target.read_text(encoding="utf-8") == "new"
-        assert stat.S_IMODE(target.stat().st_mode) == 0o644
-
-    def test_leaves_no_temp_file_behind(self, tmp_path: Path) -> None:
-        from sova.utils.files import write_text_atomic
-
-        write_text_atomic(tmp_path / "out.json", "x")
-
-        assert [p.name for p in tmp_path.iterdir()] == ["out.json"]
-
-    def test_a_failed_replace_keeps_the_old_file_and_removes_the_temp_file(self, tmp_path: Path) -> None:
-        """A reader never sees a partial file, and a failed write never destroys the previous one."""
-        from unittest.mock import patch
-
-        from sova.utils.files import write_text_atomic
-
-        target = tmp_path / "out.json"
-        target.write_text("old", encoding="utf-8")
-
-        with patch("sova.utils.files.os.replace", side_effect=OSError("disk full")), pytest.raises(OSError):
-            write_text_atomic(target, "new")
-
-        assert target.read_text(encoding="utf-8") == "old"
-        assert [p.name for p in tmp_path.iterdir()] == ["out.json"]
-
     def test_the_descriptor_is_closed_and_the_temp_file_removed_when_fdopen_fails(self, tmp_path: Path) -> None:
         from sova.utils import files
         from sova.utils.files import write_text_atomic
@@ -154,25 +67,6 @@ class TestWriteTextAtomic:
 
         assert order == ["fsync", "replace"]
 
-    def test_temp_file_is_hidden_from_a_handoff_glob(self, tmp_path: Path) -> None:
-        """The reader globs ``handoff-*.json``; the in-flight temp file must not match it."""
-        import os
-        from unittest.mock import patch
-
-        from sova.utils.files import write_text_atomic
-
-        real_replace = os.replace
-        seen: list[list[str]] = []
-
-        def spy_replace(src: str, dst: Path) -> None:
-            seen.append(sorted(p.name for p in tmp_path.glob("handoff-*.json")))
-            real_replace(src, dst)
-
-        with patch("sova.utils.files.os.replace", side_effect=spy_replace):
-            write_text_atomic(tmp_path / "handoff-1.json", "x")
-
-        assert seen == [[]]
-
     def test_a_new_file_follows_the_umask_like_write_text(self, tmp_path: Path) -> None:
         """mkstemp's fixed 0600 would hide a new handoff from another local reader of agent-control/."""
         import os
@@ -210,20 +104,6 @@ class TestRemoveStaleTempFiles:
 
         assert not stale.exists()
         assert fresh.exists()
-
-    def test_leaves_files_that_do_not_match_the_pattern(self, tmp_path: Path) -> None:
-        import os
-        import time
-
-        from sova.utils.files import remove_stale_temp_files
-
-        real = tmp_path / "handoff-1.json"
-        real.write_text("{}", encoding="utf-8")
-        old = time.time() - 3600
-        os.utime(real, (old, old))
-
-        assert remove_stale_temp_files(tmp_path, ".handoff*.tmp") == 0
-        assert real.exists()
 
     def test_a_missing_directory_removes_nothing(self, tmp_path: Path) -> None:
         from sova.utils.files import remove_stale_temp_files

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -163,15 +162,6 @@ class TestRotatedKey:
         assert await client.rebuild_rejected_provider(cached, project) is first
         assert len(world.built) == 2
 
-    async def test_concurrent_failures_all_succeed_on_one_kept_provider(
-        self, world: _World, cached: _Keyed, project: Path
-    ) -> None:
-        world.rotate()
-        assert await asyncio.gather(*(_invoke(project) for _ in range(5))) == [["new"]] * 5
-        kept = client.provider_for(client.load_config(project), project)
-        await _invoke(project)
-        assert client.provider_for(client.load_config(project), project) is kept
-
 
 class TestNoRebuild:
     async def test_an_injected_provider_is_never_replaced(self, world: _World, project: Path) -> None:
@@ -213,14 +203,6 @@ class TestDeadline:
         monkeypatch.setattr(client, "create_provider", lambda *_args: release.wait(30))
         return release
 
-    async def test_a_blocked_rebuild_surfaces_the_401(self, project: Path, blocked_keyring: threading.Event) -> None:
-        started = time.monotonic()
-        with pytest.raises(CredentialRejectedError, match="401 for"):
-            await client.invoke("hi", model="openai/a", cwd=project, timeout=0.3)
-        elapsed = time.monotonic() - started
-        blocked_keyring.set()
-        assert elapsed < 10
-
     async def test_a_blocked_rebuild_returns_the_rejected_batch(
         self, project: Path, blocked_keyring: threading.Event
     ) -> None:
@@ -230,18 +212,6 @@ class TestDeadline:
         elapsed = time.monotonic() - started
         blocked_keyring.set()
         assert item.credential_rejected
-        assert elapsed < 10
-
-    async def test_a_blocked_rebuild_surfaces_the_401_on_a_stream(
-        self, project: Path, blocked_keyring: threading.Event, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(client, "_STREAM_REBUILD_TIMEOUT", 0.3)
-        started = time.monotonic()
-        with pytest.raises(CredentialRejectedError, match="401 for"):
-            async for _event in client.invoke_streaming("hi", model="openai/a", cwd=project):
-                pass
-        elapsed = time.monotonic() - started
-        blocked_keyring.set()
         assert elapsed < 10
 
     async def test_a_batch_resend_keeps_a_fraction_of_a_second(

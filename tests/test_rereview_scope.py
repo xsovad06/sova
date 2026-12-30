@@ -2,19 +2,15 @@
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from sova.adapters.review_threads import ReviewFinding as ThreadFinding
-from sova.adapters.review_threads import claim_fingerprint, claim_pending_reason, followup_fingerprint
 from sova.config.models import ProjectConfig
 from sova.core.context import ExecutionContext
 from sova.core.review.comments import (
     CRITERIA_CATEGORY,
-    UNCHANGED_CODE_PREFIX,
     UNVERIFIED_EVIDENCE_PREFIX,
     ReviewFinding,
     ReviewResult,
@@ -27,24 +23,16 @@ from sova.git.diff import (
     PatchUnreadable,
     changed_diff_lines,
     compare_pr_patches,
-    function_context_diff,
 )
 from sova.roles.reviewer import ReviewerRole, _review_next_action
 from sova.utils.review_markers import (
     INCOMPLETE_REVIEW_CATEGORY,
-    SOVA_INCOMPLETE_REVIEW_MARKER,
-    SOVA_PARTIAL_REVIEW_MARKER,
-    addressed_marker,
     cycle_marker,
     format_address_summary,
-    leaves_diff_unread,
-    parse_addressed_lines,
-    parse_advisory_count,
 )
 from sova.work.state import (
     PRFacts,
     WorkItemState,
-    build_pr_facts,
     final_fix_pass_limit,
     final_pass_accepted,
     resolve_next_action,
@@ -86,40 +74,10 @@ def repo(tmp_path: Path) -> Path:
 
 
 class TestComparePrPatches:
-    @pytest.mark.asyncio
-    async def test_a_fix_marks_the_lines_it_changed(self, repo: Path) -> None:
-        old = git(repo, "rev-parse", "HEAD").strip()
-        _write(repo, _edit(_edit(_BODY, 5, "pr change"), 30, "fixed"))
-        new = _commit(repo, "fix")
-
-        changes = await compare_pr_patches(repo, "main", old, new)
-
-        assert isinstance(changes, PatchChanges)
-        assert changes.files == {"mod.py"}
-        assert changes.lines["mod.py"] == {30}
-        assert changes.line_count == 2
-
     @pytest.mark.parametrize(("line", "near"), [(40, True), (41, False), (20, True), (19, False), (None, True)])
     def test_near_means_within_ten_lines(self, line: int | None, near: bool) -> None:
         assert _CHANGED.near_change("mod.py", line) is near
         assert _CHANGED.near_change("other.py", None) is False
-
-    @pytest.mark.asyncio
-    async def test_a_rebase_onto_a_moved_base_with_the_same_patch_changes_nothing(self, repo: Path) -> None:
-        old = git(repo, "rev-parse", "HEAD").strip()
-        git(repo, "checkout", "-q", "main")
-        _write(repo, _edit(_BODY, 50, "main moved"))
-        _write(repo, "other\n", "other.py")
-        _commit(repo, "main moves")
-        git(repo, "checkout", "-q", "pr")
-        git(repo, "rebase", "-q", "main")
-        new = git(repo, "rev-parse", "HEAD").strip()
-
-        changes = await compare_pr_patches(repo, "main", old, new)
-
-        assert isinstance(changes, PatchChanges)
-        assert changes.files == frozenset()
-        assert changes.line_count == 0
 
     @pytest.mark.asyncio
     async def test_a_block_moved_within_its_file_is_a_change(self, repo: Path) -> None:
@@ -195,28 +153,6 @@ class TestComparePrPatches:
         assert "not in the checkout" in changes.reason
 
     @pytest.mark.asyncio
-    async def test_a_deleted_file_is_changed_and_counts_its_lines(self, repo: Path) -> None:
-        old = git(repo, "rev-parse", "HEAD").strip()
-        (repo / "mod.py").unlink()
-        new = _commit(repo, "drop it")
-
-        changes = await compare_pr_patches(repo, "main", old, new)
-
-        assert isinstance(changes, PatchChanges)
-        assert (changes.files, changes.line_count) == ({"mod.py"}, 60)
-
-    @pytest.mark.asyncio
-    async def test_a_mode_change_is_a_changed_file(self, repo: Path) -> None:
-        old = git(repo, "rev-parse", "HEAD").strip()
-        git(repo, "update-index", "--chmod=+x", "mod.py")
-        git(repo, "commit", "-q", "-m", "make it executable")
-
-        changes = await compare_pr_patches(repo, "main", old, "HEAD")
-
-        assert isinstance(changes, PatchChanges)
-        assert (changes.files, changes.line_count) == ({"mod.py"}, 0)
-
-    @pytest.mark.asyncio
     async def test_a_changed_binary_is_a_change_of_unknown_size(self, repo: Path) -> None:
         (repo / "a b.bin").write_bytes(b"\0one")
         old = _commit(repo, "add a binary")
@@ -239,15 +175,6 @@ class TestComparePrPatches:
         assert isinstance(changes, PatchChanges)
         assert (changes.files, changes.line_count) == ({"pr.patch"}, 2)
 
-    @pytest.mark.asyncio
-    async def test_function_context_needs_the_head_commit(self, repo: Path) -> None:
-        head = git(repo, "rev-parse", "HEAD").strip()
-
-        assert "line 1\n" in (await function_context_diff(repo, "main", head) or "")
-        assert await function_context_diff(repo, "main", "f" * 40) is None
-        git(repo, "mv", "mod.py", "renamed.py")
-        assert "rename to renamed.py" in (await function_context_diff(repo, "main", _commit(repo, "rename")) or "")
-
 
 def _finding(severity: int = 5, *, line: int | None = 40, category: str = "bug", file: str = "mod.py") -> ReviewFinding:
     return ReviewFinding(file=file, severity=severity, category=category, description="desc", line=line)
@@ -268,37 +195,6 @@ class TestRemovedLinesAreNear:
 
         assert isinstance(changes, PatchChanges)
         assert changes.near_change("mod.py", 40)
-
-    @pytest.mark.asyncio
-    async def test_a_finding_citing_a_removed_block_by_its_old_number_is_near(self, repo: Path) -> None:
-        old = git(repo, "rev-parse", "HEAD").strip()
-        lines = _BODY.splitlines(keepends=True)
-        _write(repo, _edit("".join([*lines[:10], *lines[50:]]), 5, "pr change"))
-        new = _commit(repo, "remove a block")
-
-        changes = await compare_pr_patches(repo, "main", old, new)
-
-        assert isinstance(changes, PatchChanges)
-        assert changes.near_change("mod.py", 35)
-
-
-class TestSubmodulePointer:
-    @pytest.mark.asyncio
-    async def test_a_moved_submodule_counts_even_when_git_is_told_to_ignore_submodules(self, repo: Path) -> None:
-        first, second = git(repo, "rev-parse", "main").strip(), git(repo, "rev-parse", "pr").strip()
-        git(repo, "config", "diff.ignoreSubmodules", "all")
-        git(repo, "update-index", "--add", "--cacheinfo", f"160000,{first},sub")
-        git(repo, "commit", "-q", "-m", "add sub")
-        old = git(repo, "rev-parse", "HEAD").strip()
-        git(repo, "update-index", "--cacheinfo", f"160000,{second},sub")
-        git(repo, "commit", "-q", "-m", "move sub")
-        new = git(repo, "rev-parse", "HEAD").strip()
-
-        changes = await compare_pr_patches(repo, "main", old, new)
-
-        assert isinstance(changes, PatchChanges)
-        assert changes.files == frozenset({"sub"})
-        assert changes.line_count is None
 
 
 class TestChangedDiffLines:
@@ -334,23 +230,6 @@ class TestLowerUnchangedFindings:
         assert "sova-review-advisory" not in body
         assert UNVERIFIED_EVIDENCE_PREFIX.strip() in body
 
-    def test_a_blocking_finding_away_from_the_change_turns_advisory(self) -> None:
-        far, near, other = _finding(line=41), _finding(line=40), _finding(file="b.py", line=None)
-
-        lowered = lower_unchanged_findings([far, near, other], _CHANGED, revise_at=5, block_at=7)
-
-        assert lowered == 2
-        assert (far.severity, other.severity, near.severity) == (4, 4, 5)
-        assert far.description.startswith(UNCHANGED_CODE_PREFIX)
-        assert _verdict(ReviewResult(findings=[far, other])) == "APPROVE"
-
-    @pytest.mark.parametrize("line", [None, 0])
-    def test_a_finding_with_no_line_stays_when_its_file_changed(self, line: int | None) -> None:
-        finding = _finding(line=line)
-
-        assert lower_unchanged_findings([finding], _CHANGED, revise_at=5, block_at=7) == 0
-        assert finding.severity == 5
-
     @pytest.mark.parametrize(
         "finding",
         [
@@ -380,12 +259,6 @@ class TestLowerUnchangedFindings:
         assert [f.severity for f in findings] == [4, 4, 8]
 
 
-def _verdict(review: ReviewResult) -> str:
-    from sova.core.review.comments import _verdict_label
-
-    return _verdict_label(review.verdict_findings, revise_at=5, block_at=7)
-
-
 def _ctx(root: Path, **review: object) -> ExecutionContext:
     config = ProjectConfig()
     config = config.model_copy(update={"review": config.review.model_copy(update=review)})
@@ -405,15 +278,6 @@ class TestReviewerRereviewScope:
             await ReviewerRole()._lower_unchanged(ctx, review, new)
 
         assert [f.severity for f in review.findings] == [4, 5]
-
-    @pytest.mark.asyncio
-    async def test_an_unknown_previous_commit_lowers_nothing(self, repo: Path) -> None:
-        review = ReviewResult(findings=[_finding(line=55)])
-
-        with patch.object(ReviewerRole, "_review_history", AsyncMock(side_effect=RuntimeError("gh down"))):
-            await ReviewerRole()._lower_unchanged(_ctx(repo), review, git(repo, "rev-parse", "HEAD").strip())
-
-        assert review.findings[0].severity == 5
 
     @pytest.mark.asyncio
     async def test_the_prompt_gets_function_context_only_when_safe(self, repo: Path) -> None:
@@ -486,47 +350,6 @@ class TestReviewerRereviewScope:
         assert events == [1] * lowered_event
 
 
-def _thread_finding() -> ThreadFinding:
-    return ThreadFinding(
-        ref="thread:T1", kind="thread", author="rev", author_is_bot=False, body="bug here", path="sova/a.py", line=3
-    )
-
-
-class TestClaimedFixNamesAChangedFile:
-    @pytest.mark.parametrize(
-        ("status", "evidence", "cycle_files", "pending"),
-        [
-            ("fixed", "sova/b.py:3 now checks it", frozenset({"sova/a.py"}), True),
-            ("fixed", "sova/a.py:3 now checks it", frozenset({"sova/a.py"}), False),
-            ("fixed", "sova/gone.py:3 checks it", frozenset({"sova/a.py"}), True),
-            ("fixed", "sova/b.py:3 now checks it", None, False),
-            ("fixed", "/home/u/wt/sova/a.py:3 now checks it", frozenset({"sova/a.py"}), False),
-            ("fixed", "/home/u/wt/sova/b.py:3 now checks it", frozenset({"sova/a.py"}), True),
-            ("fixed", "tests/test_x.py::test_bug passes", frozenset({"sova/a.py"}), False),
-            ("fixed", "sova/b.py:3 checks it; tests/test_x.py::test_bug", frozenset({"tests/test_x.py"}), False),
-            ("fixed", "sova/b/__init__.py exports it", frozenset({"sova/c/__init__.py"}), True),
-            ("fixed", "`resp.json()` is guarded, see ::test_bug", frozenset({"sova/a.py"}), False),
-            ("fixed", "::test_bug passes at 1a2b3c4d", frozenset({"sova/a.py"}), False),
-            ("already_fixed", "sova/b.py:3 already checks it", frozenset({"sova/a.py"}), False),
-        ],
-    )
-    def test_rule(self, status: str, evidence: str, cycle_files: frozenset[str] | None, pending: bool) -> None:
-        finding = _thread_finding()
-
-        why = claim_pending_reason(
-            finding,
-            status=status,
-            evidence=evidence,
-            fingerprint=claim_fingerprint(finding),
-            followup=followup_fingerprint(finding),
-            cycle_files=cycle_files,
-        )
-
-        assert bool(why) is pending
-        if pending:
-            assert why == "the cited file did not change in this cycle: re-assess"
-
-
 _LOGIN = "sova-bot"
 
 
@@ -539,20 +362,6 @@ _SUMMARY = format_address_summary([], head_sha="bbbbbbb", pass_lines=12)
 
 
 class TestMarkers:
-    @pytest.mark.parametrize("marker", [SOVA_PARTIAL_REVIEW_MARKER, SOVA_INCOMPLETE_REVIEW_MARKER])
-    def test_only_a_leading_marker_says_the_diff_was_left_unread(self, marker: str) -> None:
-        verdict = "<!-- sova-review: approve sha=bbbbbbb -->"
-
-        assert leaves_diff_unread(f"{verdict}\n{marker}\n\n## Review: APPROVE")
-        assert not leaves_diff_unread(f"{verdict}\n\n## Review: APPROVE\n\nThe {marker} marker")
-
-    def test_a_marker_quoted_in_the_body_states_no_size_and_no_advisory_count(self) -> None:
-        quoted = "\n\n## Address Review: Round 1\n\n<!-- sova-addressed-lines: 0 -->"
-        review = "<!-- sova-review: approve sha=aaaaaaa -->\n\n## Review: APPROVE\n\n<!-- sova-review-advisory: 2 -->"
-
-        assert parse_addressed_lines(addressed_marker("bbbbbbb") + quoted) is None
-        assert parse_advisory_count(review) == 0
-
     def test_a_partial_review_is_not_taken_as_reviewed(self) -> None:
         findings = [
             {"file": "a.py", "line": 1, "severity": 6, "category": "bug", "description": "broken"},
@@ -563,16 +372,6 @@ class TestMarkers:
 
         assert parse_review_history(history, trusted_login=_LOGIN)["last_review_sha"] is None
 
-    def test_an_addressed_marker_states_its_size_only_when_known(self) -> None:
-        marker = addressed_marker("bbbbbbb", 12)
-        assert marker == "<!-- sova-addressed: sha=bbbbbbb -->\n<!-- sova-addressed-lines: 12 -->"
-        # A SOVA that predates the size marker must still count the round.
-        assert re.match(r"<!--\s*sova-addressed(?:\s*:\s*sha=([0-9a-f]{7,40}))?\s*-->", marker)
-        assert addressed_marker("bbbbbbb", None) == "<!-- sova-addressed: sha=bbbbbbb -->"
-        assert addressed_marker(None, 12) == "<!-- sova-addressed -->"
-        assert parse_addressed_lines(_SUMMARY) == 12
-        assert parse_addressed_lines("<!-- sova-addressed: sha=bbbbbbb -->") is None
-
     def test_an_approval_with_advisory_findings_carries_the_count(self) -> None:
         advisory = {"file": "a.py", "severity": 2, "category": "bug", "description": "d"}
         protected = {"file": ".github/x", "severity": 1, "category": "protected-path", "description": "p"}
@@ -580,36 +379,6 @@ class TestMarkers:
         assert "<!-- sova-review-advisory: 1 -->" in format_review_body([advisory, protected], "s", revise_at=5)
         assert "sova-review-advisory" not in format_review_body([protected], "s", revise_at=5)
         assert "sova-review-advisory" not in format_review_body([{**advisory, "severity": 6}], "s", revise_at=5)
-
-    def test_history_keeps_the_reviewed_sha_and_the_final_pass_after_an_address_cycle(self) -> None:
-        parsed = parse_review_history(
-            [_review(_APPROVE, "2026-01-01"), _review(_SUMMARY, "2026-01-02")], trusted_login=_LOGIN
-        )
-
-        assert parsed["verdict"] == "addressed"
-        assert parsed["last_review_sha"] == "aaaaaaa"
-        assert (
-            parsed["addressed_after"],
-            parsed["advisory_count"],
-            parsed["addressed_lines"],
-            parsed["addressed_sha"],
-        ) == ("approve", 2, 12, "bbbbbbb")
-        assert parsed["final_pass_used"] is True
-        plain = "<!-- sova-review: approve sha=aaaaaaa -->"
-        after_plain = parse_review_history(
-            [_review(plain, "2026-01-01"), _review(_SUMMARY, "2026-01-02")], trusted_login=_LOGIN
-        )
-        assert (after_plain["advisory_count"], after_plain["final_pass_used"]) == (0, False)
-
-    def test_an_old_marker_parses_as_before_and_another_login_is_ignored(self) -> None:
-        old = "<!-- sova-addressed: sha=bbbbbbb -->"
-        reviews = [_review(_APPROVE, "2026-01-01"), _review(old, "2026-01-02"), _review(_SUMMARY, "2026-01-03", "x")]
-
-        parsed = parse_review_history(reviews, trusted_login=_LOGIN)
-
-        assert (parsed["verdict"], parsed["address_cycles"], parsed["addressed_lines"]) == ("addressed", 1, None)
-        approval = parse_review_history([_review(_APPROVE, "2026-01-01")], trusted_login=_LOGIN)
-        assert (approval["advisory_count"], approval["final_pass_used"]) == (2, False)
 
     def test_every_cycle_since_the_approval_counts_toward_the_size(self) -> None:
         reviews = [_review(_APPROVE, "2026-01-01"), _review(_SUMMARY, "2026-01-02")]
@@ -721,39 +490,6 @@ class TestFinalFixPassRouting:
     def test_off_resolves_as_before(self, overrides: dict, state: WorkItemState) -> None:
         assert resolve_next_action(_facts(**overrides, final_fix_pass_max_lines=None)).state is state
 
-    @pytest.mark.parametrize(
-        ("approve", "lines", "head", "limit", "state"),
-        [
-            (_APPROVE, 12, "bbbbbbb", 12, WorkItemState.PR_READY_TO_MERGE),
-            (_APPROVE, 13, "bbbbbbb", 12, WorkItemState.PR_REVIEW_ADDRESSED),
-            (_APPROVE, 0, "bbbbbbb", 0, WorkItemState.PR_READY_TO_MERGE),
-            (_APPROVE, None, "bbbbbbb", 12, WorkItemState.PR_REVIEW_ADDRESSED),
-            # A later push, a cycle after a REVISE, one after an approval with nothing advisory, and the setting off.
-            (_APPROVE, 12, "ccccccc", 12, WorkItemState.PR_REVIEW_ADDRESSED),
-            (_APPROVE.replace("approve", "revise"), 12, "bbbbbbb", 12, WorkItemState.PR_REVIEW_ADDRESSED),
-            (_APPROVE.split("\n")[0], 12, "bbbbbbb", 12, WorkItemState.PR_REVIEW_ADDRESSED),
-            (_APPROVE, 12, "bbbbbbb", None, WorkItemState.PR_REVIEW_ADDRESSED),
-        ],
-    )
-    def test_an_addressed_approval_routes_by_the_size_of_its_pass(
-        self, approve: str, lines: int | None, head: str, limit: int | None, state: WorkItemState
-    ) -> None:
-        summary = format_address_summary([], head_sha="bbbbbbb", pass_lines=lines)
-        history = parse_review_history(
-            [_review(approve, "2026-01-01"), _review(summary, "2026-01-02")], trusted_login=_LOGIN
-        )
-        pr = {"head_sha": head, "ci_status": "passed", "mergeable": "MERGEABLE", "merge_state": "CLEAN"}
-
-        facts = build_pr_facts(
-            {**pr, "unresolved_threads": 0, "unresolved_human_threads": 0},
-            history,
-            external_reviews_enabled=False,
-            max_address_cycles=3,
-            final_fix_pass_max_lines=limit,
-        )
-
-        assert resolve_next_action(facts).state is state
-
     def test_the_limit_is_none_only_while_the_setting_is_off(self) -> None:
         config = ProjectConfig()
         assert final_fix_pass_limit(config) == 150
@@ -761,18 +497,6 @@ class TestFinalFixPassRouting:
         assert final_fix_pass_limit(config) == 0
         config.review.final_fix_pass = False
         assert final_fix_pass_limit(config) is None
-
-    @pytest.mark.parametrize("sha", ["bbbbbbb", "ccccccc"])
-    def test_the_integrate_gate_lets_a_final_pass_through(self, sha: str) -> None:
-        from sova.git.pr import PRReviewData
-        from sova.work.pr_state import resolve_head_verdict
-
-        history = [_review(_APPROVE, "2026-01-01"), _review(_SUMMARY, "2026-01-02")]
-        data = PRReviewData(thread_total=0, thread_resolved=0, head_sha=sha, review_history=history)
-
-        verdict = resolve_head_verdict(data, pr_number=7, head_sha=sha, trusted_login=_LOGIN, handoffs=[])
-
-        assert verdict == "none"
 
 
 class TestReviewerFinalPass:

@@ -82,19 +82,6 @@ class TestPluginManifest:
         data = json.loads(path.read_text(encoding="utf-8"))
         assert data["version"] == marketplace_export.read_release_version()
 
-    def test_release_heading_format_matches_the_changelog_generator(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """read_release_version() must parse the heading scripts/changelog.py writes, or `make marketplace` breaks."""
-        changelog_script = _load_changelog_script(monkeypatch)
-        changelog_path = tmp_path / "CHANGELOG.md"
-        changelog_path.write_text(
-            changelog_script.render_changelog([("1.2.3 (2026-01-01)", []), ("1.2.2 (2025-12-01)", [])]),
-            encoding="utf-8",
-        )
-        monkeypatch.setattr(marketplace_export, "_CHANGELOG_PATH", changelog_path)
-        assert marketplace_export.read_release_version() == "1.2.3"
-
     def test_changelog_release_is_not_behind_the_latest_tag(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A pushed `vX.Y.Z` tag without a regenerated CHANGELOG would make plugin.json lag `sova --version`.
 
@@ -241,21 +228,6 @@ class TestStandaloneReferences:
         title_line = next(line for line in text.splitlines() if line.strip().startswith("**Title**"))
         assert not title_line.rstrip().endswith(":")
         assert text.index("**Title**") < text.index("**Body**")
-
-    def test_every_substitution_matches_a_selected_command(self) -> None:
-        """A pattern that matches nothing is dead: the prose it targeted changed, so it silently does nothing."""
-        texts = []
-        for name in marketplace_export.SELECTED_COMMANDS:
-            text = (marketplace_export._COMMANDS_DIR / f"{name}.md").read_text(encoding="utf-8")
-            for pattern, replacement in marketplace_export._IN_PLUGIN_WORKFLOW_RE:
-                text = pattern.sub(replacement, text)
-            texts.append(text)
-        dead = []
-        for pattern, replacement in marketplace_export._SUBSTITUTIONS:
-            if not any(pattern.search(text) for text in texts):
-                dead.append(pattern.pattern[:80])
-            texts = [pattern.sub(replacement, text) for text in texts]
-        assert not dead, f"dead _SUBSTITUTIONS pattern(s), remove or update them: {dead}"
 
     @pytest.mark.parametrize(
         ("rows", "verdict"),

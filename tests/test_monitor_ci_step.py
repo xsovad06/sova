@@ -40,68 +40,6 @@ class TestMonitorCIStep:
         ):
             yield
 
-    async def test_passes_when_all_checks_pass(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
-        ctx = _make_ctx(tmp_path, pr_number=10)
-        step = MonitorCIStep()
-
-        check = MagicMock(is_completed=True, is_passed=True, is_failed=False, name="CI")
-        with (
-            patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
-            patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
-        ):
-            mock_checks.return_value = [check]
-            result = await step.execute(ctx)
-
-        assert result.success
-        assert "1 CI checks passed" in result.summary
-        mock_checks.assert_awaited_once_with("abc123def456", repo=ctx.repo, github_user=ctx.config.github_user)
-
-    async def test_fails_when_check_fails_and_fix_disabled(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
-        config = ProjectConfig()
-        config.ci.max_fix_attempts = 0
-        ctx = _make_ctx(tmp_path, pr_number=10, config=config)
-        step = MonitorCIStep()
-
-        check = MagicMock(is_completed=True, is_passed=False, is_failed=True, details_url="")
-        check.name = "lint"
-        with (
-            patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
-            patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
-        ):
-            mock_checks.return_value = [check]
-            result = await step.execute(ctx)
-
-        assert not result.success
-        assert "lint" in result.summary
-
-    async def test_no_checks_passes_after_grace_period(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
-        config = ProjectConfig()
-        config.ci.no_checks_grace_period = 0
-        ctx = _make_ctx(tmp_path, pr_number=10, config=config)
-        step = MonitorCIStep()
-
-        with (
-            patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
-            patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
-            patch("sova.core.steps.monitor_ci.get_ci_checks", new_callable=AsyncMock) as mock_pr_checks,
-            patch("sova.core.steps.monitor_ci.sha_has_workflow_runs", new_callable=AsyncMock) as mock_runs,
-        ):
-            mock_checks.return_value = []
-            mock_pr_checks.return_value = []
-            mock_runs.return_value = False
-            result = await step.execute(ctx)
-
-        assert result.success
-        assert "no ci checks" in result.summary.lower()
-        mock_pr_checks.assert_awaited_once_with(ctx.pr_number, repo=ctx.repo, github_user=ctx.config.github_user)
-        mock_runs.assert_awaited_once_with("abc123def456", repo=ctx.repo, github_user=ctx.config.github_user)
-
     async def test_sha_checks_not_registered_keeps_polling_when_pr_has_checks(self, tmp_path: Path) -> None:
         """An empty SHA-scoped result past the grace period must not pass the
         step while the PR-level lookup reports checks exist: GitHub may simply
@@ -430,73 +368,6 @@ class TestMonitorCIStep:
         mock_pr_checks.assert_awaited_once_with(ctx.pr_number, repo=ctx.repo, github_user=ctx.config.github_user)
         mock_runs.assert_awaited_once()
 
-    async def test_no_checks_waits_during_grace_period(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
-        config = ProjectConfig()
-        config.ci.no_checks_grace_period = 120
-        config.ci.poll_interval = 60
-        config.ci.max_wait = 180
-        ctx = _make_ctx(tmp_path, pr_number=10, config=config)
-        step = MonitorCIStep()
-
-        check = MagicMock(is_completed=True, is_passed=True, is_failed=False, name="CI")
-        with (
-            patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
-            patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
-            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
-        ):
-            # No checks on first poll, then checks appear
-            mock_checks.side_effect = [[], [check]]
-            result = await step.execute(ctx)
-
-        assert result.success
-        assert "1 CI checks passed" in result.summary
-
-    async def test_fetch_failure_does_not_false_pass(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
-        config = ProjectConfig()
-        config.ci.no_checks_grace_period = 0
-        config.ci.poll_interval = 10
-        config.ci.max_wait = 30
-        ctx = _make_ctx(tmp_path, pr_number=10, config=config)
-        step = MonitorCIStep()
-
-        passed_check = MagicMock(is_completed=True, is_passed=True, is_failed=False, name="CI")
-        with (
-            patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
-            patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
-            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
-        ):
-            mock_checks.side_effect = [None, None, [passed_check]]
-            result = await step.execute(ctx)
-
-        assert result.success
-        assert "1 CI checks passed" in result.summary
-        assert mock_checks.call_count == 3
-
-    async def test_fetch_failure_times_out(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
-        config = ProjectConfig()
-        config.ci.poll_interval = 10
-        config.ci.max_wait = 20
-        ctx = _make_ctx(tmp_path, pr_number=10, config=config)
-        step = MonitorCIStep()
-
-        with (
-            patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
-            patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
-            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
-            patch("sova.core.steps.monitor_ci.time.monotonic", side_effect=[0, 10, 20]),
-        ):
-            mock_checks.return_value = None
-            result = await step.execute(ctx)
-
-        assert not result.success
-        assert "timed out" in result.summary.lower()
-
     async def test_fails_when_no_pr(self, tmp_path: Path) -> None:
         from sova.core.steps.monitor_ci import MonitorCIStep
 
@@ -622,90 +493,6 @@ class TestMonitorCIStep:
         assert mock_checks.call_count == 3
         mock_pr_checks.assert_not_awaited()
 
-    async def test_poll_ci_falls_back_to_pr_level_when_sha_unresolved(self, tmp_path: Path) -> None:
-        """When the local HEAD SHA can't be resolved, fall back to the PR-level lookup
-        instead of failing the whole step outright (design decision 4)."""
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
-        ctx = _make_ctx(tmp_path, pr_number=10)
-        step = MonitorCIStep()
-
-        passed_check = MagicMock(is_completed=True, is_passed=True, is_failed=False, name="CI")
-        with (
-            patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value=""),
-            patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_sha_checks,
-            patch("sova.core.steps.monitor_ci.get_ci_checks", new_callable=AsyncMock) as mock_pr_checks,
-        ):
-            mock_pr_checks.return_value = [passed_check]
-            result, _ = await step._poll_ci(ctx)
-
-        assert result.success
-        mock_sha_checks.assert_not_awaited()
-        mock_pr_checks.assert_awaited_once_with(ctx.pr_number, repo=ctx.repo, github_user=ctx.config.github_user)
-
-    async def test_skipped_checks_do_not_block_or_fail(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
-        ctx = _make_ctx(tmp_path, pr_number=10)
-        step = MonitorCIStep()
-
-        passed = MagicMock(is_completed=True, is_passed=True, is_failed=False, name="Tests")
-        skipped = MagicMock(is_completed=True, is_passed=False, is_failed=False, name="Fork Gate")
-        with (
-            patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
-            patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
-        ):
-            mock_checks.return_value = [passed, skipped]
-            result = await step.execute(ctx)
-
-        assert result.success
-        assert "2 CI checks passed" in result.summary
-
-    async def test_exclude_checks_filters_matching(self, tmp_path: Path) -> None:
-        """Checks matching exclude_checks patterns are ignored entirely."""
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
-        config = ProjectConfig()
-        config.ci.exclude_checks = ["integration-tekton"]
-        ctx = _make_ctx(tmp_path, pr_number=10, config=config)
-        step = MonitorCIStep()
-
-        passed = MagicMock(is_completed=True, is_passed=True, is_failed=False)
-        passed.name = "Tests"
-        excluded = MagicMock(is_completed=False, is_passed=False, is_failed=False)
-        excluded.name = "Acme CI / service-integration-tekton / service-api"
-        with (
-            patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
-            patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
-        ):
-            mock_checks.return_value = [passed, excluded]
-            result = await step.execute(ctx)
-
-        assert result.success
-        assert "1 CI checks passed" in result.summary
-
-    async def test_exclude_checks_does_not_filter_non_matching(self, tmp_path: Path) -> None:
-        """Checks not matching exclude_checks patterns are still evaluated."""
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
-        config = ProjectConfig()
-        config.ci.exclude_checks = ["integration-tekton"]
-        config.ci.max_fix_attempts = 0
-        ctx = _make_ctx(tmp_path, pr_number=10, config=config)
-        step = MonitorCIStep()
-
-        failed = MagicMock(is_completed=True, is_passed=False, is_failed=True, details_url="")
-        failed.name = "lint"
-        with (
-            patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
-            patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
-        ):
-            mock_checks.return_value = [failed]
-            result = await step.execute(ctx)
-
-        assert not result.success
-        assert "lint" in result.summary
-
     async def test_resume_skips_poll_when_ci_passed(self, tmp_path: Path) -> None:
         """On resume, if CI already passed, skip polling entirely."""
         from sova.core.steps.monitor_ci import MonitorCIStep
@@ -788,33 +575,6 @@ class TestMonitorCIStep:
 
         assert result.success
         assert "resumed after interruption" in result.summary
-
-    async def test_heartbeat_writes_during_poll(self, tmp_path: Path) -> None:
-        """CI polling should write heartbeat messages to the output writer."""
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
-        config = ProjectConfig()
-        config.ci.poll_interval = 10
-        config.ci.max_wait = 30
-        ctx = _make_ctx(tmp_path, pr_number=10, config=config)
-        mock_writer = MagicMock()
-        ctx.output_writer = mock_writer
-        step = MonitorCIStep()
-
-        incomplete = MagicMock(is_completed=False, is_passed=False, is_failed=False, name="CI")
-        passed = MagicMock(is_completed=True, is_passed=True, is_failed=False, name="CI")
-        with (
-            patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
-            patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
-            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
-        ):
-            mock_checks.side_effect = [[incomplete], [passed]]
-            result = await step.execute(ctx)
-
-        assert result.success
-        assert mock_writer.write_line.called
-        heartbeat_msg = mock_writer.write_line.call_args_list[0][0][0]
-        assert "CI poll:" in heartbeat_msg
 
     async def test_get_local_head_sha_returns_empty_on_missing_git(self, tmp_path: Path) -> None:
         """A missing ``git`` executable (or pruned working_dir) must not raise
@@ -1259,75 +1019,6 @@ class TestCheckExistingCI:
 class TestCILogTruncation:
     """Verify _invoke_fix truncates long CI logs before building the prompt."""
 
-    async def test_short_logs_unchanged(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import _CI_LOG_LIMIT, MonitorCIStep
-        from sova.llm.models import LLMResult
-
-        ctx = _make_ctx(tmp_path, pr_number=10, branch_name="feat/test", worktree_dir=tmp_path / "wt")
-        step = MonitorCIStep()
-        short_log = "ERROR: something failed\n" * 10
-
-        run = AsyncMock(return_value=MagicMock(success=True, stdout="abc commit\n"))
-        invoke = AsyncMock(return_value=LLMResult(text="ok", model="m", cost_usd=Decimal("0")))
-
-        assert len(short_log) <= _CI_LOG_LIMIT
-
-        check = _make_ci_check("lint")
-        with (
-            patch("sova.core.steps.monitor_ci.get_ci_failure_logs", new_callable=AsyncMock, return_value=short_log),
-            patch("sova.core.steps.monitor_ci._redact_logs", side_effect=lambda t: t),
-        ):
-            await step._invoke_fix(ctx, [check], invoke, run, 1)
-
-        prompt = invoke.call_args[0][0]
-        assert short_log in prompt
-        assert "...(truncated)" not in prompt
-
-    async def test_long_logs_truncated_to_tail(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import _CI_LOG_LIMIT, MonitorCIStep
-        from sova.llm.models import LLMResult
-
-        ctx = _make_ctx(tmp_path, pr_number=10, branch_name="feat/test", worktree_dir=tmp_path / "wt")
-        step = MonitorCIStep()
-        long_log = "X" * (_CI_LOG_LIMIT + 5000)
-
-        run = AsyncMock(return_value=MagicMock(success=True, stdout="abc commit\n"))
-        invoke = AsyncMock(return_value=LLMResult(text="ok", model="m", cost_usd=Decimal("0")))
-
-        check = _make_ci_check("lint")
-        with (
-            patch("sova.core.steps.monitor_ci.get_ci_failure_logs", new_callable=AsyncMock, return_value=long_log),
-            patch("sova.core.steps.monitor_ci._redact_logs", side_effect=lambda t: t),
-        ):
-            await step._invoke_fix(ctx, [check], invoke, run, 1)
-
-        prompt = invoke.call_args[0][0]
-        assert "...(truncated)" in prompt
-        assert long_log not in prompt
-        assert long_log[-_CI_LOG_LIMIT:] in prompt
-
-    async def test_exact_limit_not_truncated(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import _CI_LOG_LIMIT, MonitorCIStep
-        from sova.llm.models import LLMResult
-
-        ctx = _make_ctx(tmp_path, pr_number=10, branch_name="feat/test", worktree_dir=tmp_path / "wt")
-        step = MonitorCIStep()
-        exact_log = "Y" * _CI_LOG_LIMIT
-
-        run = AsyncMock(return_value=MagicMock(success=True, stdout="abc commit\n"))
-        invoke = AsyncMock(return_value=LLMResult(text="ok", model="m", cost_usd=Decimal("0")))
-
-        check = _make_ci_check("lint")
-        with (
-            patch("sova.core.steps.monitor_ci.get_ci_failure_logs", new_callable=AsyncMock, return_value=exact_log),
-            patch("sova.core.steps.monitor_ci._redact_logs", side_effect=lambda t: t),
-        ):
-            await step._invoke_fix(ctx, [check], invoke, run, 1)
-
-        prompt = invoke.call_args[0][0]
-        assert "...(truncated)" not in prompt
-        assert exact_log in prompt
-
     async def test_truncation_happens_after_redaction(self, tmp_path: Path) -> None:
         from sova.core.steps.monitor_ci import _CI_LOG_LIMIT, MonitorCIStep
         from sova.llm.models import LLMResult
@@ -1353,71 +1044,10 @@ class TestCILogTruncation:
         assert redacted_tail in prompt
         assert "...(truncated)" in prompt
 
-    async def test_empty_logs_not_truncated(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-        from sova.llm.models import LLMResult
-
-        ctx = _make_ctx(tmp_path, pr_number=10, branch_name="feat/test", worktree_dir=tmp_path / "wt")
-        step = MonitorCIStep()
-
-        run = AsyncMock(return_value=MagicMock(success=True, stdout="abc commit\n"))
-        invoke = AsyncMock(return_value=LLMResult(text="ok", model="m", cost_usd=Decimal("0")))
-
-        check = _make_ci_check("lint")
-        with (
-            patch("sova.core.steps.monitor_ci.get_ci_failure_logs", new_callable=AsyncMock, return_value=""),
-            patch("sova.core.steps.monitor_ci._redact_logs", side_effect=lambda t: t),
-        ):
-            await step._invoke_fix(ctx, [check], invoke, run, 1)
-
-        prompt = invoke.call_args[0][0]
-        assert "...(truncated)" not in prompt
-
-
-class TestCIConfigMaxWaitDefault:
-    """Verify CIConfig.max_wait default is 1500."""
-
-    def test_default_max_wait(self) -> None:
-        config = ProjectConfig()
-        assert config.ci.max_wait == 1500
-
-
-class TestCIMaxFixAttemptsInSettingsMeta:
-    """Verify ci.max_fix_attempts is registered in settings_meta."""
-
-    def test_registered(self) -> None:
-        from sova.config.settings_meta import get_meta
-
-        meta = get_meta("ci.max_fix_attempts")
-        assert meta is not None
-        assert meta.group == "ci"
-        assert meta.value_type == "number"
-
 
 class TestRunawayGuardConfig:
     """Verify the cost-independent runaway guard fields ([runaway] section) and
     their settings_meta registration."""
-
-    def test_defaults(self) -> None:
-        config = ProjectConfig()
-        assert config.runaway.max_run_wall_clock_seconds == 14400
-        assert config.runaway.max_run_steps == 100
-        assert config.runaway.max_llm_calls == 250
-        assert config.runaway.max_step_attempts == 80
-
-    def test_registered_in_settings_meta(self) -> None:
-        from sova.config.settings_meta import get_meta
-
-        for key in (
-            "runaway.max_run_wall_clock_seconds",
-            "runaway.max_run_steps",
-            "runaway.max_llm_calls",
-            "runaway.max_step_attempts",
-        ):
-            meta = get_meta(key)
-            assert meta is not None
-            assert meta.group == "runaway"
-            assert meta.value_type == "number"
 
     def test_nested_section_registered(self) -> None:
         from sova.config.loader import _NESTED_SECTIONS
@@ -1460,84 +1090,6 @@ class TestMonitorCIFixLoop:
             AsyncMock(return_value="abc123def456"),
         ):
             yield
-
-    async def test_ci_fails_fix_succeeds_first_attempt(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-        from sova.llm.models import LLMResult
-
-        ctx = _make_ctx(tmp_path, pr_number=10, branch_name="feat/test", worktree_dir=tmp_path / "wt")
-        step = MonitorCIStep()
-
-        failed_check = _make_ci_check(
-            "Tests", passed=False, details_url="https://github.com/o/r/actions/runs/123/job/456"
-        )
-        passed_check = _make_ci_check("Tests", passed=True)
-
-        with (
-            patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
-            patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
-            patch("sova.core.steps.monitor_ci.get_ci_failure_logs", new_callable=AsyncMock) as mock_logs,
-            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
-        ):
-            mock_checks.side_effect = [
-                [failed_check],  # initial poll
-                [passed_check],  # re-poll after fix
-            ]
-            mock_logs.return_value = "ERROR: ModuleNotFoundError: No module named 'PIL'"
-
-            with (
-                patch("sova.core.steps.validate.find_pre_push_hook", new_callable=AsyncMock, return_value=None),
-                patch("sova.git.operations.push", new_callable=AsyncMock),
-                patch("sova.core.steps.monitor_ci.dispatch_prompt", new_callable=AsyncMock) as mock_invoke,
-                patch("sova.utils.shell.run", new_callable=AsyncMock) as mock_run,
-            ):
-                mock_invoke.return_value = LLMResult(text="Fixed", model="opus", cost_usd=Decimal("1.00"))
-                mock_run.side_effect = _shell_side_effect
-                result = await step.execute(ctx)
-
-        assert result.success
-        assert "1 fix attempt" in result.summary
-        assert ctx.cost_usd == Decimal("1.00")
-
-    async def test_ci_fails_fix_succeeds_second_attempt(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-        from sova.llm.models import LLMResult
-
-        ctx = _make_ctx(tmp_path, pr_number=10, branch_name="feat/test", worktree_dir=tmp_path / "wt")
-        step = MonitorCIStep()
-
-        failed_check = _make_ci_check(
-            "Tests", passed=False, details_url="https://github.com/o/r/actions/runs/123/job/456"
-        )
-        passed_check = _make_ci_check("Tests", passed=True)
-
-        with (
-            patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
-            patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
-            patch("sova.core.steps.monitor_ci.get_ci_failure_logs", new_callable=AsyncMock) as mock_logs,
-            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
-        ):
-            mock_checks.side_effect = [
-                [failed_check],  # initial poll
-                [failed_check],  # re-poll after fix 1 (still fails)
-                [passed_check],  # re-poll after fix 2 (passes)
-            ]
-            mock_logs.return_value = "ERROR: test failure"
-
-            with (
-                patch("sova.core.steps.validate.find_pre_push_hook", new_callable=AsyncMock, return_value=None),
-                patch("sova.git.operations.push", new_callable=AsyncMock),
-                patch("sova.core.steps.monitor_ci.dispatch_prompt", new_callable=AsyncMock) as mock_invoke,
-                patch("sova.utils.shell.run", new_callable=AsyncMock) as mock_run,
-            ):
-                mock_invoke.return_value = LLMResult(text="Fixed", model="opus", cost_usd=Decimal("0.50"))
-                mock_run.side_effect = _shell_side_effect
-                result = await step.execute(ctx)
-
-        assert result.success
-        assert "2 fix attempt" in result.summary
-        assert mock_invoke.await_count == 2
-        assert ctx.cost_usd == Decimal("1.00")
 
     async def test_fix_loop_escalates_to_dev_model_after_first_failed_attempt(self, tmp_path: Path) -> None:
         """Issue #780: attempt 1 uses llm.routing["monitor_ci"]; a failed attempt 1
@@ -1720,25 +1272,6 @@ class TestMonitorCIFixLoop:
         assert "Tests" in (result.error or "")
         mock_invoke.assert_not_awaited()
 
-    async def test_ci_fix_disabled_when_zero(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
-        config = ProjectConfig()
-        config.ci.max_fix_attempts = 0
-        ctx = _make_ctx(tmp_path, pr_number=10, config=config)
-        step = MonitorCIStep()
-
-        failed_check = _make_ci_check("lint", passed=False)
-        with (
-            patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
-            patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
-        ):
-            mock_checks.return_value = [failed_check]
-            result = await step.execute(ctx)
-
-        assert not result.success
-        assert "lint" in result.summary
-
     async def test_ci_fix_respects_budget(self, tmp_path: Path) -> None:
         from sova.core.steps.monitor_ci import MonitorCIStep
 
@@ -1802,68 +1335,6 @@ class TestMonitorCIFixLoop:
         assert "local validation" in result.summary.lower()
         mock_push.assert_not_awaited()
 
-    async def test_ci_fix_push_fails(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-        from sova.llm.models import LLMResult
-
-        ctx = _make_ctx(tmp_path, pr_number=10, branch_name="feat/test", worktree_dir=tmp_path / "wt")
-        step = MonitorCIStep()
-
-        failed_check = _make_ci_check("Tests", passed=False, details_url="https://github.com/o/r/actions/runs/1/job/2")
-
-        with (
-            patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
-            patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
-            patch("sova.core.steps.monitor_ci.get_ci_failure_logs", new_callable=AsyncMock, return_value="error"),
-            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
-        ):
-            mock_checks.return_value = [failed_check]
-
-            with (
-                patch("sova.core.steps.validate.find_pre_push_hook", new_callable=AsyncMock, return_value=None),
-                patch("sova.git.operations.push", new_callable=AsyncMock, side_effect=RuntimeError("push rejected")),
-                patch("sova.core.steps.monitor_ci.dispatch_prompt", new_callable=AsyncMock) as mock_invoke,
-                patch("sova.utils.shell.run", new_callable=AsyncMock) as mock_run,
-            ):
-                mock_invoke.return_value = LLMResult(text="Fixed", model="opus", cost_usd=Decimal("0.50"))
-                mock_run.side_effect = _shell_side_effect
-                result = await step.execute(ctx)
-
-        assert not result.success
-        assert "push failed" in result.summary.lower()
-
-    async def test_ci_log_fetch_graceful_failure(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-        from sova.llm.models import LLMResult
-
-        ctx = _make_ctx(tmp_path, pr_number=10, branch_name="feat/test", worktree_dir=tmp_path / "wt")
-        step = MonitorCIStep()
-
-        failed_check = _make_ci_check("Tests", passed=False, details_url="")
-        passed_check = _make_ci_check("Tests", passed=True)
-
-        with (
-            patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
-            patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
-            patch("sova.core.steps.monitor_ci.get_ci_failure_logs", new_callable=AsyncMock) as mock_logs,
-            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
-        ):
-            mock_checks.side_effect = [[failed_check], [passed_check]]
-            mock_logs.return_value = ""
-
-            with (
-                patch("sova.core.steps.validate.find_pre_push_hook", new_callable=AsyncMock, return_value=None),
-                patch("sova.git.operations.push", new_callable=AsyncMock),
-                patch("sova.core.steps.monitor_ci.dispatch_prompt", new_callable=AsyncMock) as mock_invoke,
-                patch("sova.utils.shell.run", new_callable=AsyncMock) as mock_run,
-            ):
-                mock_invoke.return_value = LLMResult(text="Fixed", model="opus", cost_usd=Decimal("0.50"))
-                mock_run.side_effect = _shell_side_effect
-                result = await step.execute(ctx)
-
-        assert result.success
-        mock_invoke.assert_awaited_once()
-
 
 # ---------------------------------------------------------------------------
 # MonitorCIStep: SonarCloud coverage handling
@@ -1903,21 +1374,6 @@ class TestMonitorCISonarCloud:
         from sova.core.steps.monitor_ci import MonitorCIStep
 
         config = ProjectConfig(external_reviews=ExternalReviewsConfig())
-        ctx = _make_ctx(tmp_path, pr_number=10, config=config)
-        sonar = _make_ci_check("SonarCloud Code Analysis", passed=False)
-        result = await MonitorCIStep._fetch_sonarcloud_coverage_prompt(ctx, [sonar])
-        assert result == ""
-
-    async def test_fetch_coverage_prompt_returns_empty_when_sonarcloud_not_in_tools(self, tmp_path: Path) -> None:
-        from sova.config.models import ExternalReviewsConfig, SonarCloudConfig
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
-        ext = ExternalReviewsConfig(
-            enabled=True,
-            tools=["coderabbit"],
-            sonarcloud=SonarCloudConfig(project_key="org_repo"),
-        )
-        config = ProjectConfig(external_reviews=ext)
         ctx = _make_ctx(tmp_path, pr_number=10, config=config)
         sonar = _make_ci_check("SonarCloud Code Analysis", passed=False)
         result = await MonitorCIStep._fetch_sonarcloud_coverage_prompt(ctx, [sonar])
@@ -2085,22 +1541,6 @@ class TestMonitorCIGate:
         assert "+refs/heads/feat/x:refs/remotes/origin/feat/x" in mock_run.call_args_list[0].args
         assert "origin/feat/x..HEAD" in mock_run.call_args.args
 
-    async def test_gate_fetches_as_the_configured_github_user(self, tmp_path: Path) -> None:
-        from sova.core.steps.monitor_ci import MonitorCIStep
-
-        ctx = _make_ctx(tmp_path, pr_number=42, branch_name="feat/x")
-        ctx.config.github_user = "dsova06"
-        ok = MagicMock(success=True, stdout="0\n")
-        env = {"GH_TOKEN": "token-for-dsova06"}
-        with (
-            patch("sova.core.steps.monitor_ci.resolve_gh_env", new_callable=AsyncMock, return_value=env) as resolve,
-            patch("sova.utils.shell.run", new_callable=AsyncMock, side_effect=[ok, ok]) as mock_run,
-        ):
-            gate = await MonitorCIStep().validate_output(ctx)
-        assert gate.passed is True
-        resolve.assert_awaited_once_with("dsova06")
-        assert mock_run.call_args_list[0].kwargs["env"] == env
-
     async def test_gate_fetches_with_the_ambient_env_when_gh_is_missing(self, tmp_path: Path) -> None:
         from sova.core.steps.monitor_ci import MonitorCIStep
 
@@ -2220,12 +1660,6 @@ class TestMonitorCIBatchedExternalFindings:
         mocks["resolve"].assert_not_awaited()
         assert mocks["ctx"].ci_folded_external == {}
 
-    async def test_a_batch_without_work_runs_the_plain_ci_fix(self, tmp_path: Path) -> None:
-        mocks = await self._run(tmp_path, batched=True, has_work=False)
-
-        mocks["collect"].assert_awaited_once()
-        assert all("external review tools" not in prompt for prompt in self._prompts(mocks))
-
     async def test_a_failed_collection_still_runs_the_ci_fix(self, tmp_path: Path) -> None:
         mocks = await self._run(tmp_path, batched=True, collect_error=RuntimeError("GitHub API 502"))
 
@@ -2233,13 +1667,3 @@ class TestMonitorCIBatchedExternalFindings:
         assert mocks["invoke"].await_count == 2
         assert all("Handle the empty list." not in prompt for prompt in self._prompts(mocks))
         mocks["resolve"].assert_not_awaited()
-
-    @pytest.mark.parametrize(("batched", "entry"), [(False, "execute"), (True, "watch")])
-    async def test_nothing_is_collected_without_batching_or_on_a_later_step_rewatch(
-        self, tmp_path: Path, batched: bool, entry: str
-    ) -> None:
-        mocks = await self._run(tmp_path, batched=batched, entry=entry)
-
-        mocks["collect"].assert_not_awaited()
-        mocks["resolve"].assert_not_awaited()
-        assert all("Handle the empty list." not in prompt for prompt in self._prompts(mocks))

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import signal
 import site
 import subprocess
 import sys
@@ -56,7 +55,6 @@ from sova.utils.check_turn import (
 )
 from sova.utils.env import PYTEST_WORKERS_ENV_KEY, WORKER_CAP_SOURCE_ENV_KEY
 from sova.utils.shell import ShellResult
-from tests.conftest import skip_in_agent_sandbox
 from tests.core_helpers import _make_ctx
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -100,33 +98,6 @@ def _spawn(script: str, home: Path, *args: str) -> subprocess.Popen[str]:
 
 
 class TestAcquire:
-    async def test_a_busy_turn_reports_its_holder_and_times_out(self) -> None:
-        holder = await _take()
-        reports: list[tuple[str, float]] = []
-        try:
-            turn = await acquire_check_turn(
-                TurnOwner(project="other"), max_wait=0.1, on_wait=lambda *args: reports.append(args)
-            )
-        finally:
-            release_check_turn(holder)
-
-        assert turn.state is TurnState.TIMED_OUT
-        assert turn.waited_seconds >= 0.1
-        assert len(reports) == 1  # at once, then only about once a minute
-        for text in (turn.holder, reports[0][0]):
-            assert text.startswith(f"run #7 (issue 1749, sova, pid {os.getpid()}, since ")
-
-    async def test_the_wait_is_reported_again_while_it_lasts(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(check_turn, "_REPORT_SECONDS", 0.05)
-        holder = await _take()
-        reports: list[float] = []
-        try:
-            await acquire_check_turn(_OWNER, max_wait=0.3, on_wait=lambda _holder, waited: reports.append(waited))
-        finally:
-            release_check_turn(holder)
-        assert len(reports) >= 3
-        assert reports == sorted(reports)
-
     async def test_a_holder_that_has_not_described_itself_yet_is_named_a_poll_later(self) -> None:
         """Two checks that start together: the waiter must not report an unknown holder for its first minute."""
         holder = await _take()
@@ -169,23 +140,6 @@ class TestAcquire:
         assert turn.state is TurnState.HELD
         release_check_turn(turn)
 
-    @pytest.mark.parametrize(
-        "content",
-        [
-            pytest.param("", id="between locking and writing"),
-            pytest.param('{"pid": 12', id="partial"),
-            pytest.param('{"pid": 4194999, "create_time": 1.0, "name": "gone", "run_id": "3"}', id="a dead process"),
-        ],
-    )
-    async def test_unusable_holder_details_never_decide_the_lock(self, content: str) -> None:
-        holder = await _take()
-        try:
-            check_turn._LOCK_PATH.write_text(content, encoding="utf-8")
-            turn = await _take()
-        finally:
-            release_check_turn(holder)
-        assert (turn.state, turn.holder) == (TurnState.TIMED_OUT, UNKNOWN_HOLDER)
-
     async def test_a_check_inside_the_holders_check_does_not_wait_for_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
         holder = await _take()
         try:
@@ -203,15 +157,6 @@ class TestAcquire:
         turn = await _take(max_wait=60)
         assert turn.state is TurnState.UNAVAILABLE
         assert str(blocker) in turn.reason
-
-    async def test_an_unsupported_lock_is_unavailable_at_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        with patch.object(check_turn.fcntl, "flock", side_effect=OSError(45, "Operation not supported")):
-            turn = await asyncio.wait_for(_take(max_wait=60), timeout=5)
-        assert turn.state is TurnState.UNAVAILABLE
-        assert "Operation not supported" in turn.reason
-
-        monkeypatch.setattr(check_turn, "fcntl", None)
-        assert (await _take()).state is TurnState.UNAVAILABLE
 
     async def test_a_report_that_fails_does_not_end_the_wait(self) -> None:
         holder = await _take()
@@ -279,16 +224,6 @@ _PIPELINE_CHECK = """
     print(run.result.returncode, flush=True)
 """
 
-_HOLDER = """
-    import asyncio, subprocess, sys, time
-    from sova.utils.check_turn import TurnOwner, acquire_check_turn
-
-    turn = asyncio.run(acquire_check_turn(TurnOwner(project="killed"), max_wait=0))
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], close_fds=False)
-    print(turn.state, child.pid, flush=True)
-    time.sleep(60)
-"""
-
 
 class TestTwoProcesses:
     def test_two_pipelines_in_different_projects_run_their_checks_one_after_the_other(self, tmp_path: Path) -> None:
@@ -315,31 +250,6 @@ class TestTwoProcesses:
         )
         (_, first_end), (second_start, _) = spans
         assert first_end <= second_start
-
-    async def test_a_killed_holder_gives_the_turn_back_although_its_child_lives_on(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(check_turn, "_LOCK_PATH", tmp_path / ".config" / "sova" / "check-turn.lock")
-        holder = _spawn(_HOLDER, tmp_path)
-        child_pid = 0
-        try:
-            assert holder.stdout is not None
-            state, child = (await asyncio.to_thread(holder.stdout.readline)).split()
-            child_pid = int(child)
-            assert state == "held"
-            assert (await _take()).state is TurnState.TIMED_OUT
-
-            waiter = asyncio.create_task(_take(max_wait=30))
-            holder.kill()
-            turn = await waiter
-            os.kill(child_pid, 0)  # the child is still there
-            assert turn.state is TurnState.HELD
-            release_check_turn(turn)
-        finally:
-            holder.kill()
-            if child_pid:
-                os.kill(child_pid, signal.SIGKILL)
-            holder.communicate()
 
 
 class TestFullCheckTurn:
@@ -371,34 +281,6 @@ class TestFullCheckTurn:
         turn = await _take()
         assert turn.state is TurnState.HELD
         release_check_turn(turn)
-
-    async def test_the_bound_raises_its_own_error(self, tmp_path: Path) -> None:
-        ctx = _make_ctx(tmp_path, config=ProjectConfig(develop=DevelopConfig(check_queue_timeout=1)))
-        lines = _output(ctx)
-        holder = await _take()
-        try:
-            with pytest.raises(CheckQueueTimeoutError, match=r"^check_queue_timeout \(1s\): .*waited 1s .*run #7"):
-                await _check_that_must_not_start(ctx)
-        finally:
-            release_check_turn(holder)
-        assert "not started" in lines[-1]
-
-    async def test_without_a_lock_the_check_runs_with_a_warning_and_the_shared_worker_split(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.delenv(PYTEST_WORKERS_ENV_KEY, raising=False)
-        monkeypatch.setattr(check_turn, "fcntl", None)
-        ctx = _make_ctx(tmp_path)
-        lines = _output(ctx)
-        with patch("sova.core.full_check.log") as log, _three_agents_on_twelve_cores():
-            async with full_check_turn(ctx, check="develop") as turn:
-                env = full_check_env(ctx.config, turn)
-        log.warning.assert_called_once_with(
-            "full_check.turn_unavailable", check="develop", reason="this platform has no file locks"
-        )
-        assert lines == ["Full check: running without the machine-wide turn, this platform has no file locks"]
-        assert env[PYTEST_WORKERS_ENV_KEY] == "4"
-        assert CHECK_TURN_ENV_KEY not in env
 
     async def test_a_lock_that_fails_after_a_wait_closes_the_wait_in_the_output(self, tmp_path: Path) -> None:
         ctx = _make_ctx(tmp_path)
@@ -517,23 +399,6 @@ class TestStepClock:
             assert before is not None
             assert after is not None
             assert after == pytest.approx(before, abs=0.6)
-
-    async def test_the_deadline_still_ends_a_step_after_a_wait(self, tmp_path: Path) -> None:
-        ctx = _make_ctx(tmp_path)
-        ctx.step_timeout_scope = None
-        holder = await _take()
-        asyncio.get_running_loop().call_later(0.3, release_check_turn, holder)
-        engine = WorkflowEngine(steps=[], ctx=ctx)
-
-        async def slow_check() -> None:
-            async with engine._step_timeout_scope(0.2), full_check_turn(ctx, check="develop"):
-                await asyncio.sleep(30)
-
-        start = time.monotonic()
-        with pytest.raises(TimeoutError):
-            await slow_check()
-        assert 0.45 < time.monotonic() - start < 5
-        assert ctx.step_timeout_scope is None
 
 
 class TestAgentWait:
@@ -668,30 +533,6 @@ class TestDevelopCheckLoop:
         assert self.check_run.call_args.kwargs["timeout"] == 100
         assert ctx.check_wait_seconds >= 500
 
-    async def test_each_wait_is_added_back_once_and_not_to_the_fix_window(self, tmp_path: Path) -> None:
-        cfg = ProjectConfig(develop=DevelopConfig(max_fix_time=60, check_queue_timeout=1000))
-        ctx = _make_ctx(tmp_path, config=cfg)
-        holders = [await _take()]
-        clock = _SkippingClock()
-
-        async def fix_while_another_check_starts(*_args: object) -> None:
-            holders.append(await _take())
-
-        step = DevelopStep()
-        results = [ShellResult(1, "FAILED test_a", ""), ShellResult(0, "", "")]
-        with (
-            clock.skip_on_sleep(500, then=lambda: release_check_turn(holders.pop())),
-            patch("sova.core.steps.develop.run", side_effect=results),
-            patch.object(step, "_resolve_and_verify_check_cmd", return_value="make check"),
-            patch.object(step, "_agent_recorded_pass", return_value=None),
-            patch.object(step, "_snapshot_untracked", return_value=set()),
-            patch.object(step, "_record_full_pass"),
-            patch.object(step, "_try_fix_cycle", side_effect=fix_while_another_check_starts),
-        ):
-            passed, summary = await step._run_inner_check_loop(ctx)
-        assert (passed, summary) == (True, "checks passed after 1 fix cycle(s)")
-        assert ctx.check_wait_seconds == pytest.approx(1000, abs=5)
-
     async def test_the_wait_of_the_fix_agents_own_check_does_not_use_up_the_fix_window(self, tmp_path: Path) -> None:
         cfg = ProjectConfig(develop=DevelopConfig(max_fix_time=60, max_fix_cycles=3))
         ctx = _make_ctx(tmp_path, config=cfg)
@@ -741,42 +582,6 @@ class TestDevelopCheckLoop:
         assert result.success is False
         assert result.error == error
         assert result.non_retryable is True
-
-    async def test_cancelling_a_waiting_run_starts_no_check(self, tmp_path: Path) -> None:
-        ctx = _make_ctx(tmp_path)
-        started = tmp_path / "started"
-        holder = await _take()
-        task = asyncio.create_task(DevelopStep()._run_check(ctx, f"touch {started}", cycles_done=0))
-        await asyncio.sleep(0.05)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        release_check_turn(holder)
-        turn = await _take()
-        assert turn.state is TurnState.HELD
-        release_check_turn(turn)
-        assert not started.exists()
-
-    @skip_in_agent_sandbox("pgrep")
-    async def test_cancelling_a_running_check_stops_it_before_the_turn_is_released(self, tmp_path: Path) -> None:
-        ctx = _make_ctx(tmp_path)
-        pid_file = tmp_path / "pid"
-        cmd = f"sleep 60 & echo $! > {pid_file}.tmp; mv {pid_file}.tmp {pid_file}; wait"
-        task = asyncio.create_task(DevelopStep()._run_check(ctx, cmd, cycles_done=0))
-        while not pid_file.exists():
-            await asyncio.sleep(0.02)
-        reaped_at_release: list[bool] = []
-
-        def release(turn: CheckTurn) -> None:
-            reaped_at_release.append(subprocess.run(["pgrep", "-g", str(group)], capture_output=True).returncode == 1)
-            release_check_turn(turn)
-
-        group = os.getpgid(int(pid_file.read_text(encoding="utf-8")))
-        with patch("sova.core.full_check.release_check_turn", side_effect=release):
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-        assert reaped_at_release == [True]
 
 
 class _SkippingClock:

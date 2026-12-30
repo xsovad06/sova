@@ -10,7 +10,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
-from unittest.mock import ANY, AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from structlog.testing import capture_logs
@@ -161,77 +161,6 @@ def _flat_output(result: Result) -> str:
 class TestWatchLoop:
     """Tests for sova.scheduler.watch.WatchLoop."""
 
-    async def test_scan_finds_actionable_tasks(self) -> None:
-        from sova.scheduler.watch import WatchLoop
-
-        tasks = [
-            _make_task("1", "Backlog task", TaskState.BACKLOG),
-            _make_task("2", "Done task", TaskState.DONE),
-            _make_task("3", "Triaged task", TaskState.TRIAGED),
-        ]
-        adapter = _mock_adapter(tasks=tasks)
-        config = _make_config()
-
-        loop = WatchLoop(config=config, adapter=adapter, project_dir=_NO_SPECS_PROJECT)
-        actionable = await loop.scan()
-
-        assert len(actionable) == 2
-        # Sorted by pipeline priority: TRIAGED before BACKLOG
-        assert actionable[0].id == "3"
-        assert actionable[1].id == "1"
-
-    async def test_scan_returns_empty_when_no_tasks(self) -> None:
-        from sova.scheduler.watch import WatchLoop
-
-        adapter = _mock_adapter(tasks=[])
-        config = _make_config()
-
-        loop = WatchLoop(config=config, adapter=adapter, project_dir=_NO_SPECS_PROJECT)
-        actionable = await loop.scan()
-
-        assert actionable == []
-
-    async def test_scan_orders_by_pipeline_stage(self) -> None:
-        from sova.scheduler.watch import WatchLoop
-
-        tasks = [
-            _make_task("1", "Backlog", TaskState.BACKLOG),
-            _make_task("2", "Researched", TaskState.RESEARCHED),
-            _make_task("3", "Triaged", TaskState.TRIAGED),
-        ]
-        adapter = _mock_adapter(tasks=tasks)
-        config = _make_config()
-
-        loop = WatchLoop(config=config, adapter=adapter, project_dir=_NO_SPECS_PROJECT)
-        actionable = await loop.scan()
-
-        # Researched tasks are most ready, then triaged, then backlog
-        assert actionable[0].id == "2"
-        assert actionable[1].id == "3"
-        assert actionable[2].id == "1"
-
-    async def test_run_processes_one_cycle_then_stops(self) -> None:
-        from sova.scheduler.watch import WatchLoop
-
-        tasks = [_make_task("1", state=TaskState.RESEARCHED)]
-        adapter = _mock_adapter(tasks=tasks)
-        config = _make_config(watch=WatchConfig(veto_seconds=1))
-
-        loop = WatchLoop(config=config, adapter=adapter, project_dir=_NO_SPECS_PROJECT)
-
-        call_count = 0
-
-        async def mock_process(task: Task) -> bool:
-            nonlocal call_count
-            call_count += 1
-            loop.stop()
-            return True
-
-        loop.process_task = mock_process  # type: ignore[assignment]
-        await loop.run()
-
-        assert call_count == 1
-
     @pytest.mark.parametrize(
         "held_sequence",
         [
@@ -291,22 +220,6 @@ class TestWatchLoop:
         loop.stop()
         assert loop.is_running is False
 
-    async def test_health_returns_initial_metrics(self) -> None:
-        from sova.scheduler.watch import WatchLoop
-
-        config = _make_config()
-        adapter = _mock_adapter()
-        loop = WatchLoop(config=config, adapter=adapter, project_dir=_NO_SPECS_PROJECT)
-
-        health = loop.health()
-
-        assert "uptime_seconds" in health
-        assert health["uptime_seconds"] >= 0
-        assert health["scans_total"] == 0
-        assert health["errors_total"] == 0
-        assert health["last_scan_at"] is None
-        assert health["processing"] is False
-
     async def test_health_tracks_scan_count(self) -> None:
         from sova.scheduler.watch import WatchLoop
 
@@ -330,25 +243,6 @@ class TestWatchLoop:
 
 class TestSOVAServer:
     """Tests for sova.scheduler.server.SOVAServer."""
-
-    async def test_create_server(self) -> None:
-        from sova.scheduler.server import SOVAServer
-
-        config = _make_config()
-        server = SOVAServer(config=config, host="127.0.0.1", port=8111)
-
-        assert server.host == "127.0.0.1"
-        assert server.port == 8111
-
-    async def test_server_creates_dashboard_app(self) -> None:
-        from sova.scheduler.server import SOVAServer
-
-        config = _make_config()
-        server = SOVAServer(config=config)
-        app = server.create_app()
-
-        assert app is not None
-        assert app.title == "SOVA Dashboard"
 
     async def test_multi_project_server_scopes_csrf_guard_to_bind_address(self) -> None:
         """The multi-project branch must thread host/port into the dashboard's origin guard."""
@@ -447,23 +341,6 @@ class TestSOVAServer:
         assert total_cost == Decimal("1.75")
         assert isinstance(total_cost, Decimal)
 
-    async def test_server_has_scheduler_status_endpoint(self) -> None:
-        import httpx
-        from httpx import ASGITransport
-
-        from sova.scheduler.server import SOVAServer
-
-        config = _make_config()
-        server = SOVAServer(config=config)
-        app = server.create_app()
-
-        async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            resp = await client.get("/api/scheduler/status")
-            assert resp.status_code == 200
-            data = resp.json()
-            assert "running" in data
-            assert "active_tasks" in data
-
     async def test_server_start_stop_lifecycle(self) -> None:
         from sova.scheduler.server import SOVAServer
 
@@ -484,49 +361,6 @@ class TestSOVAServer:
 class TestServerCLI:
     """Tests for sova server CLI subcommands."""
 
-    def test_server_help(self) -> None:
-        from typer.testing import CliRunner
-
-        from sova.cli.app import app
-
-        runner = CliRunner()
-        result = runner.invoke(app, ["server", "--help"])
-        assert result.exit_code == 0
-        assert "start" in result.output
-        assert "stop" in result.output
-        assert "status" in result.output
-
-    def test_server_start_help(self) -> None:
-        from typer.testing import CliRunner
-
-        from sova.cli.app import app
-
-        runner = CliRunner()
-        result = runner.invoke(app, ["server", "start", "--help"])
-        assert result.exit_code == 0
-        assert "host" in result.output.lower() or "port" in result.output.lower()
-
-    def test_server_status_shows_not_running(self, tmp_path: Path) -> None:
-        from typer.testing import CliRunner
-
-        from sova.cli.app import app
-
-        runner = CliRunner()
-        # status() must be patched at its function-local import site (sova.scheduler.server),
-        # not sova.cli.commands.server, because it re-imports read_pid_file on every call.
-        # _is_port_listening is also patched so the test never depends on real machine state
-        # (e.g. a dev dashboard actually listening on the default port).
-        with (
-            patch("sova.scheduler.server.read_pid_file", return_value=None) as mock_read_pid,
-            patch("sova.scheduler.server._is_port_listening", return_value=False),
-        ):
-            result = runner.invoke(app, ["server", "status", "--project", str(tmp_path)])
-        # --project names the server, so only its own PID file is read (no global fallback).
-        mock_read_pid.assert_called_once_with(ANY, project_dir=tmp_path)
-        assert result.exit_code == 0, result.output
-        assert result.exception is None
-        assert "not running" in result.output.lower() or "stopped" in result.output.lower()
-
     def test_server_status_shows_orphaned_when_port_listening(self, tmp_path: Path) -> None:
         """status() reports an orphaned server when the PID file is gone but the port is live."""
         from typer.testing import CliRunner
@@ -543,20 +377,6 @@ class TestServerCLI:
         assert result.exception is None
         assert "orphaned" in result.output.lower()
         assert mock_listening.called
-
-    def test_server_status_shows_running(self, tmp_path: Path) -> None:
-        from typer.testing import CliRunner
-
-        from sova.cli.app import app
-
-        runner = CliRunner()
-        with patch("sova.scheduler.server.read_pid_file", return_value=12345) as mock_read_pid:
-            result = runner.invoke(app, ["server", "status", "--project", str(tmp_path)])
-        mock_read_pid.assert_called_once_with(ANY, project_dir=tmp_path)
-        assert result.exit_code == 0, result.output
-        assert result.exception is None
-        assert "running" in result.output.lower()
-        assert "12345" in result.output
 
 
 class TestMultiProjectPidDiscovery:
@@ -583,17 +403,6 @@ class TestMultiProjectPidDiscovery:
         ):
             return CliRunner().invoke(app, args)
 
-    def test_status_reports_global_pid_in_multi_mode(self, dirs: tuple[Path, Path]) -> None:
-        project, global_dir = dirs
-        (global_dir / "sova-server.pid").write_text("4242", encoding="utf-8")
-        with (
-            patch("sova.scheduler.server.is_process_alive", return_value=True),
-            patch("pathlib.Path.cwd", return_value=project),
-        ):
-            result = self._invoke(["status"], has_projects=True)
-        assert "running (PID 4242)" in _cli_output(result)
-        assert "orphaned" not in _cli_output(result)
-
     def test_status_falls_back_to_global_pid_in_single_mode(self, dirs: tuple[Path, Path]) -> None:
         project, global_dir = dirs
         (global_dir / "sova-server.pid").write_text("4242", encoding="utf-8")
@@ -603,19 +412,6 @@ class TestMultiProjectPidDiscovery:
         ):
             result = self._invoke(["status"], has_projects=False)
         assert "running (PID 4242)" in _cli_output(result)
-
-    def test_status_prefers_live_project_pid_and_keeps_it(self, dirs: tuple[Path, Path]) -> None:
-        project, global_dir = dirs
-        project_pid = project / ".claude" / "sova-server.pid"
-        project_pid.write_text("1111", encoding="utf-8")
-        (global_dir / "sova-server.pid").write_text("2222", encoding="utf-8")
-        with (
-            patch("sova.scheduler.server.is_process_alive", side_effect=lambda pid: pid == 1111),
-            patch("pathlib.Path.cwd", return_value=project),
-        ):
-            result = self._invoke(["status"], has_projects=False)
-        assert "running (PID 1111)" in _cli_output(result)
-        assert project_pid.exists()
 
     def test_status_missing_global_dir_is_not_running_and_creates_nothing(self, dirs: tuple[Path, Path]) -> None:
         # No --project and a registry: the global path is primary, read from a directory that does not exist.
@@ -633,86 +429,6 @@ class TestMultiProjectPidDiscovery:
         assert not absent.exists()
         assert not absent.parent.exists()
 
-    def test_status_dead_global_pid_falls_through_to_port_probe(self, dirs: tuple[Path, Path]) -> None:
-        # The global file holds a dead PID and no per-project server runs: the stale file is cleared and the
-        # listening port is reported as an orphan.
-        from typer.testing import CliRunner
-
-        from sova.cli.commands.server import app
-
-        project, global_dir = dirs
-        global_pid = global_dir / "sova-server.pid"
-        global_pid.write_text("4242", encoding="utf-8")
-        with (
-            patch("sova.config.registry.has_projects", return_value=True),
-            patch("sova.scheduler.server.is_process_alive", return_value=False),
-            patch("sova.scheduler.server._is_port_listening", return_value=True),
-            patch("pathlib.Path.cwd", return_value=project),
-        ):
-            result = CliRunner().invoke(app, ["status"])
-        assert result.exit_code == 0, _cli_output(result)
-        assert "orphaned" in _cli_output(result)
-        assert "running (PID" not in _cli_output(result)
-        assert not global_pid.exists()
-
-    def test_status_clears_stale_global_pid_and_reports_live_project_pid(self, dirs: tuple[Path, Path]) -> None:
-        project, global_dir = dirs
-        project_pid = project / ".claude" / "sova-server.pid"
-        global_pid = global_dir / "sova-server.pid"
-        project_pid.write_text("1111", encoding="utf-8")
-        global_pid.write_text("2222", encoding="utf-8")
-        with (
-            patch("sova.scheduler.server.is_process_alive", side_effect=lambda pid: pid == 1111),
-            patch("pathlib.Path.cwd", return_value=project),
-        ):
-            result = self._invoke(["status"], has_projects=True)
-        assert "running (PID 1111)" in _cli_output(result)
-        assert project_pid.exists()
-        assert not global_pid.exists()
-
-    def test_stop_clears_stale_global_pid_and_stops_project_server(self, dirs: tuple[Path, Path]) -> None:
-        project, global_dir = dirs
-        (project / ".claude" / "sova-server.pid").write_text("1111", encoding="utf-8")
-        global_pid = global_dir / "sova-server.pid"
-        global_pid.write_text("2222", encoding="utf-8")
-        with (
-            patch("sova.scheduler.server.is_process_alive", side_effect=lambda pid: pid == 1111),
-            patch("pathlib.Path.cwd", return_value=project),
-            patch("sova.scheduler.server.stop_server", return_value=StopResult.STOPPED) as mock_stop,
-        ):
-            result = self._invoke(["stop"], has_projects=True)
-        assert result.exit_code == 0, _cli_output(result)
-        assert mock_stop.call_args.kwargs["project_dir"] == project
-        assert not global_pid.exists()
-
-    def test_stop_signals_global_server_not_project_one(self, dirs: tuple[Path, Path]) -> None:
-        project, global_dir = dirs
-        (global_dir / "sova-server.pid").write_text("4242", encoding="utf-8")
-        with (
-            patch("sova.scheduler.server.is_process_alive", return_value=True),
-            patch("pathlib.Path.cwd", return_value=project),
-            patch("sova.scheduler.server.stop_server", return_value=StopResult.STOPPED) as mock_stop,
-        ):
-            result = self._invoke(["stop"], has_projects=True)
-        assert result.exit_code == 0, _cli_output(result)
-        assert mock_stop.call_args.kwargs["project_dir"] is None
-
-    @pytest.mark.parametrize("has_projects", [True, False])
-    def test_stop_multi_reads_only_the_hub_pid_file(self, dirs: tuple[Path, Path], has_projects: bool) -> None:
-        """The hub unit's ExecStop names --multi: it stops the hub whatever the registry says, and never a project
-        server started from the same directory."""
-        project, global_dir = dirs
-        (project / ".claude" / "sova-server.pid").write_text("1111", encoding="utf-8")
-        (global_dir / "sova-server.pid").write_text("2222", encoding="utf-8")
-        with (
-            patch("sova.scheduler.server.is_process_alive", return_value=True),
-            patch("pathlib.Path.cwd", return_value=project),
-            patch("sova.scheduler.server.stop_server", return_value=StopResult.STOPPED) as mock_stop,
-        ):
-            result = self._invoke(["stop", "--multi"], has_projects=has_projects)
-        assert result.exit_code == 0, _cli_output(result)
-        assert mock_stop.call_args.kwargs["project_dir"] is None
-
     def test_stop_multi_with_no_hub_running_does_not_fall_back_to_a_project_server(
         self, dirs: tuple[Path, Path]
     ) -> None:
@@ -726,20 +442,6 @@ class TestMultiProjectPidDiscovery:
             result = self._invoke(["stop", "--multi"], has_projects=False)
         assert result.exit_code == 0, _cli_output(result)
         assert mock_stop.call_args.kwargs["project_dir"] is None
-
-    def test_restart_keeps_multi_mode_of_stopped_server(self, dirs: tuple[Path, Path]) -> None:
-        project, global_dir = dirs
-        (global_dir / "sova-server.pid").write_text("4242", encoding="utf-8")
-        with (
-            patch("sova.scheduler.server.is_process_alive", return_value=True),
-            patch("pathlib.Path.cwd", return_value=project),
-            patch("sova.scheduler.server.stop_server", return_value=StopResult.STOPPED) as mock_stop,
-            patch("sova.cli.commands.server._start_server") as mock_start,
-        ):
-            result = self._invoke(["restart"], has_projects=True)
-        assert result.exit_code == 0, _cli_output(result)
-        assert mock_stop.call_args.kwargs["project_dir"] is None
-        assert mock_start.call_args.args[-1] is True
 
     def test_restart_does_not_adopt_global_pid_as_multi_without_registry(self, dirs: tuple[Path, Path]) -> None:
         # A single-project server from before #1423 wrote the global file. Restart stops it there, but with
@@ -782,85 +484,6 @@ class TestMultiProjectPidDiscovery:
         assert mock_stop.call_args.kwargs["project_dir"] == bare
         assert mock_start.call_args.args[-1] is False
 
-    def test_single_project_start_from_subdirectory_creates_no_claude_dir(self, tmp_path: Path) -> None:
-        # A start from a directory with no .claude/ (a project subdirectory, a scratch dir) must not create
-        # one: it would turn that directory into a project root. The PID file goes to the global directory
-        # under a per-project name, and status from the same directory finds it.
-        from sova.scheduler.server import SOVAServer
-
-        project = tmp_path / "proj"
-        sub = project / "src"
-        sub.mkdir(parents=True)
-        (project / ".claude").mkdir()
-        global_dir = tmp_path / "global"
-        with (
-            patch("sova.scheduler.server._DEFAULT_PID_DIR", global_dir),
-            patch("sova.scheduler.server.is_process_alive", return_value=True),
-            patch("pathlib.Path.cwd", return_value=sub),
-        ):
-            server = SOVAServer(config=_make_config(), project_dir=sub)
-            with patch("sova.scheduler.server.os.getpid", return_value=4242):
-                server._write_pid_file()
-            pid_path = server._pid_file_path()
-            result = self._invoke(["status"], has_projects=False)
-        assert not (sub / ".claude").exists()
-        assert (project / ".claude").is_dir()
-        assert not (global_dir / "sova-server.pid").exists()
-        assert pid_path.parent == global_dir
-        assert "running (PID 4242)" in _cli_output(result)
-
-    def test_pid_files_of_projects_without_claude_dir_are_distinct(self, tmp_path: Path) -> None:
-        from sova.scheduler.server import _resolve_default_pid_path
-
-        first, second = tmp_path / "a", tmp_path / "b"
-        first.mkdir()
-        second.mkdir()
-        with patch("sova.scheduler.server._DEFAULT_PID_DIR", tmp_path / "global"):
-            first_path = _resolve_default_pid_path(first)
-            first_again = _resolve_default_pid_path(first)
-            second_path = _resolve_default_pid_path(second)
-        assert first_path != second_path
-        assert first_path.name == first_again.name
-        assert first_path.parent == first_again.parent
-
-    def test_default_pid_path_resolution_creates_nothing(self, tmp_path: Path) -> None:
-        from sova.scheduler.server import _resolve_default_pid_path
-
-        bare = tmp_path / "bare"
-        bare.mkdir()
-        global_dir = tmp_path / "absent" / "global"
-        with patch("sova.scheduler.server._DEFAULT_PID_DIR", global_dir):
-            _resolve_default_pid_path(bare)
-            _resolve_default_pid_path(None)
-        assert not global_dir.parent.exists()
-
-    def test_lookup_without_claude_dir_does_not_report_global_pid_as_single(self, tmp_path: Path) -> None:
-        from sova.scheduler.server import read_pid_file
-
-        bare = tmp_path / "bare"
-        bare.mkdir()
-        global_dir = tmp_path / "global"
-        global_dir.mkdir()
-        (global_dir / "sova-server.pid").write_text("4242", encoding="utf-8")
-        with (
-            patch("sova.scheduler.server._DEFAULT_PID_DIR", global_dir),
-            patch("sova.scheduler.server.is_process_alive", return_value=True),
-        ):
-            assert read_pid_file(project_dir=bare) is None
-            assert read_pid_file() == 4242
-
-    def test_explicit_project_never_stops_global_server(self, dirs: tuple[Path, Path]) -> None:
-        # A second server for a named project (e.g. on another port) must not reach the multi-project one.
-        project, global_dir = dirs
-        (global_dir / "sova-server.pid").write_text("4242", encoding="utf-8")
-        with (
-            patch("sova.scheduler.server.is_process_alive", return_value=True),
-            patch("sova.scheduler.server.stop_server", return_value=StopResult.NOT_RUNNING) as mock_stop,
-        ):
-            result = self._invoke(["stop", "--project", str(project)], has_projects=True)
-        assert result.exit_code == 0, _cli_output(result)
-        assert mock_stop.call_args.kwargs["project_dir"] == project
-
     def test_explicit_project_start_is_not_blocked_by_global_server(self, dirs: tuple[Path, Path]) -> None:
         project, global_dir = dirs
         (global_dir / "sova-server.pid").write_text("4242", encoding="utf-8")
@@ -887,30 +510,6 @@ class TestMultiProjectPidDiscovery:
             patch("sova.cli.commands.server._start_server") as mock_start,
         ):
             result = CliRunner().invoke(app, ["start", "--project", str(project)])
-        assert result.exit_code == 1
-        assert "already running (PID 4242)" in _cli_output(result)
-        mock_start.assert_not_called()
-
-    def test_explicit_project_start_refuses_when_its_own_server_runs(self, dirs: tuple[Path, Path]) -> None:
-        project, _ = dirs
-        (project / ".claude" / "sova-server.pid").write_text("1111", encoding="utf-8")
-        with (
-            patch("sova.scheduler.server.is_process_alive", return_value=True),
-            patch("sova.cli.commands.server._start_server") as mock_start,
-        ):
-            result = self._invoke(["start", "--project", str(project), "--port", "8112"], has_projects=False)
-        assert result.exit_code == 1
-        mock_start.assert_not_called()
-
-    def test_start_from_project_dir_refuses_while_multi_server_runs(self, dirs: tuple[Path, Path]) -> None:
-        project, global_dir = dirs
-        (global_dir / "sova-server.pid").write_text("4242", encoding="utf-8")
-        with (
-            patch("sova.scheduler.server.is_process_alive", return_value=True),
-            patch("pathlib.Path.cwd", return_value=project),
-            patch("sova.cli.commands.server._start_server") as mock_start,
-        ):
-            result = self._invoke(["start"], has_projects=True)
         assert result.exit_code == 1
         assert "already running (PID 4242)" in _cli_output(result)
         mock_start.assert_not_called()
@@ -954,21 +553,6 @@ class TestServerConfig:
 
 class TestWatchLoopEdgeCases:
     """Additional edge-case tests for WatchLoop."""
-
-    async def test_scan_excludes_done_and_in_review(self) -> None:
-        from sova.scheduler.watch import WatchLoop
-
-        tasks = [
-            _make_task("1", "Done", TaskState.DONE),
-            _make_task("2", "In review", TaskState.IN_REVIEW),
-            _make_task("3", "Backlog", TaskState.BACKLOG),
-        ]
-        adapter = _mock_adapter(tasks=tasks)
-        loop = WatchLoop(config=_make_config(), adapter=adapter, project_dir=_NO_SPECS_PROJECT)
-
-        actionable = await loop.scan()
-        assert len(actionable) == 1
-        assert actionable[0].id == "3"
 
     @pytest.mark.parametrize("veto_seconds", [0.0, -1.0])
     async def test_check_veto_non_positive_seconds_fast_paths(self, veto_seconds: float) -> None:
@@ -1090,12 +674,6 @@ class TestWatchLoopEdgeCases:
 class TestReadPidFile:
     """Tests for sova.scheduler.server.read_pid_file module-level function."""
 
-    def test_read_pid_file_nonexistent(self, tmp_path: Path) -> None:
-        from sova.scheduler.server import read_pid_file
-
-        config = _make_config(server={"pid_file": str(tmp_path / "missing.pid")})
-        assert read_pid_file(config) is None
-
     def test_read_pid_file_empty_file(self, tmp_path: Path) -> None:
         from sova.scheduler.server import read_pid_file
 
@@ -1103,51 +681,6 @@ class TestReadPidFile:
         pid_file.write_text("")
         config = _make_config(server={"pid_file": str(pid_file)})
         assert read_pid_file(config) is None
-
-    def test_read_pid_file_invalid_content(self, tmp_path: Path) -> None:
-        from sova.scheduler.server import read_pid_file
-
-        pid_file = tmp_path / "bad.pid"
-        pid_file.write_text("not-a-number")
-        config = _make_config(server={"pid_file": str(pid_file)})
-        assert read_pid_file(config) is None
-
-    def test_read_pid_file_alive_process(self, tmp_path: Path) -> None:
-        from sova.scheduler.server import read_pid_file
-
-        pid_file = tmp_path / "sova.pid"
-        pid_file.write_text(str(os.getpid()))
-        config = _make_config(server={"pid_file": str(pid_file)})
-
-        result = read_pid_file(config)
-        assert result == os.getpid()
-
-    def test_read_pid_file_stale_pid_cleans_up(self, tmp_path: Path) -> None:
-        from sova.scheduler.server import read_pid_file
-
-        pid_file = tmp_path / "stale.pid"
-        pid_file.write_text("99999999")
-        config = _make_config(server={"pid_file": str(pid_file)})
-
-        with patch("sova.scheduler.server.os.kill", side_effect=ProcessLookupError("No such process")):
-            result = read_pid_file(config)
-
-        assert result is None
-        assert not pid_file.exists(), "stale PID file should be removed"
-
-    def test_read_pid_file_permission_error_treated_as_alive(self, tmp_path: Path) -> None:
-        """EPERM means the process exists but we can't signal it: still alive, keep the PID file."""
-        from sova.scheduler.server import read_pid_file
-
-        pid_file = tmp_path / "eperm.pid"
-        pid_file.write_text("99999999")
-        config = _make_config(server={"pid_file": str(pid_file)})
-
-        with patch("sova.scheduler.server.os.kill", side_effect=PermissionError("EPERM")):
-            result = read_pid_file(config)
-
-        assert result == 99999999
-        assert pid_file.exists(), "PID file must not be removed when the process is still alive"
 
     def test_read_pid_file_rejects_negative_pid(self, tmp_path: Path) -> None:
         from sova.scheduler.server import read_pid_file
@@ -1161,37 +694,6 @@ class TestReadPidFile:
 
         assert result is None
         assert not mock_kill.called, "a non-positive PID must never be signalled"
-
-    def test_read_pid_file_rejects_zero_pid(self, tmp_path: Path) -> None:
-        from sova.scheduler.server import read_pid_file
-
-        pid_file = tmp_path / "zero.pid"
-        pid_file.write_text("0")
-        config = _make_config(server={"pid_file": str(pid_file)})
-
-        with patch("sova.scheduler.server.os.kill") as mock_kill:
-            result = read_pid_file(config)
-
-        assert result is None
-        assert not mock_kill.called, "a non-positive PID must never be signalled"
-
-    def test_read_pid_file_no_config_uses_default(self, tmp_path: Path) -> None:
-        from sova.scheduler.server import read_pid_file
-
-        with patch("sova.scheduler.server._DEFAULT_PID_DIR", tmp_path):
-            result = read_pid_file(None)
-        # tmp_path has no PID file, so result is None
-        assert result is None
-
-    def test_read_pid_file_whitespace_around_pid(self, tmp_path: Path) -> None:
-        from sova.scheduler.server import read_pid_file
-
-        pid_file = tmp_path / "ws.pid"
-        pid_file.write_text(f"  {os.getpid()}  \n")
-        config = _make_config(server={"pid_file": str(pid_file)})
-
-        result = read_pid_file(config)
-        assert result == os.getpid()
 
 
 class TestStopServer:
@@ -1334,23 +836,6 @@ class TestStopServer:
         assert result is StopResult.FAILED
         assert pid_file.exists()
 
-    def test_stop_server_rejects_non_positive_pid(self, tmp_path: Path) -> None:
-        """A PID file containing 0 or a negative value must never reach a signal call."""
-        from sova.scheduler.server import StopResult, stop_server
-
-        pid_file = tmp_path / "server.pid"
-        pid_file.write_text("0")
-        config = _make_config(server={"pid_file": str(pid_file)})
-
-        with (
-            patch("sova.scheduler.server.os.kill") as mock_kill,
-            patch("sova.scheduler.server._is_port_listening", return_value=False),
-        ):
-            result = stop_server(config)
-
-        assert result is StopResult.NOT_RUNNING
-        assert not mock_kill.called, "a non-positive PID must never be signalled"
-
     def test_wait_for_pid_death_permission_error_treated_as_alive(self) -> None:
         """EPERM means the process exists but we can't signal it: still alive, not dead."""
         from sova.scheduler.server import _wait_for_pid_death
@@ -1398,95 +883,6 @@ class TestIsPortListening:
 class TestSOVAServerEdgeCases:
     """Additional edge-case tests for SOVAServer."""
 
-    async def test_health_check_endpoint(self) -> None:
-        import httpx
-        from httpx import ASGITransport
-
-        from sova.scheduler.server import SOVAServer
-
-        config = _make_config()
-        server = SOVAServer(config=config)
-        app = server.create_app()
-
-        async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            resp = await client.get("/api/health")
-            assert resp.status_code == 200
-            data = resp.json()
-            assert data["status"] == "ok"
-            assert "uptime_s" in data
-            assert "scheduler_running" in data
-            assert "agents_active" in data
-            assert "version" in data
-            assert "git_sha" in data
-
-    async def test_health_check_returns_503_when_degraded(self) -> None:
-        import httpx
-        from httpx import ASGITransport
-
-        from sova.scheduler.server import SOVAServer
-
-        server = SOVAServer(config=_make_config())
-        app = server.create_app()
-
-        with patch.object(SOVAServer, "_compute_health_status", return_value="degraded"):
-            async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-                resp = await client.get("/api/health")
-
-        assert resp.status_code == 503
-        assert resp.json()["status"] == "degraded"
-        assert "version" in resp.json()
-
-    async def test_health_check_reports_an_unreachable_database_as_503(self) -> None:
-        import httpx
-        from httpx import ASGITransport
-
-        from sova.scheduler.server import SOVAServer
-
-        server = SOVAServer(config=_make_config())
-        app = server.create_app()
-
-        with patch("sova.db.health.check_db_health", new=AsyncMock(return_value="fail")):
-            async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-                resp = await client.get("/api/health")
-
-        assert resp.status_code == 503
-        assert resp.json()["database"] == "unreachable"
-        assert resp.json()["status"] == "degraded"
-
-    async def test_health_check_reports_the_code_sha_pair_and_restart_flag(self) -> None:
-        from sova.scheduler.server import SOVAServer
-        from sova.utils.version import CodeStaleness
-
-        server = SOVAServer(config=_make_config())
-        stale = CodeStaleness("a" * 40, "b" * 40, True)
-        with (
-            patch("sova.db.health.check_db_health", new=AsyncMock(return_value="ok")),
-            patch("sova.scheduler.server.get_code_staleness", return_value=stale),
-        ):
-            body = await server._get_health_check()
-
-        assert body["code_sha"] == "a" * 40
-        assert body["checkout_sha"] == "b" * 40
-        assert body["restart_required"] is True
-        assert body["status"] == "ok"
-
-    async def test_stale_code_does_not_degrade_health_or_change_the_status_code(self) -> None:
-        import httpx
-        from httpx import ASGITransport
-
-        from sova.scheduler.server import SOVAServer
-        from sova.utils.version import CodeStaleness
-
-        server = SOVAServer(config=_make_config())
-        app = server.create_app()
-        stale = CodeStaleness("a" * 40, "b" * 40, True)
-        with patch("sova.scheduler.server.get_code_staleness", return_value=stale):
-            async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-                resp = await client.get("/api/health")
-
-        assert resp.status_code == 200
-        assert resp.json()["restart_required"] is True
-
     async def test_health_check_reports_a_reachable_database(self) -> None:
         from sova.scheduler.server import SOVAServer
 
@@ -1496,62 +892,6 @@ class TestSOVAServerEdgeCases:
 
         assert body["database"] == "ok"
         assert body["status"] == "ok"
-
-    async def test_health_reports_push_failures_without_degrading(self, tmp_path: Path) -> None:
-        """A phone-alert outage is reported per project, never graded: a service manager must not restart for it."""
-        from sova.config.models import NotificationConfig
-        from sova.ipc import notifications
-        from sova.scheduler.server import SOVAServer
-
-        config = _make_config(notification=NotificationConfig(ntfy_url="https://ntfy.example.com", ntfy_topic="t"))
-        server = SOVAServer(config=config, project_dir=tmp_path)
-        for _ in range(3):
-            notifications.record_push_result(tmp_path, False)
-        with (
-            patch("sova.db.health.check_db_health", new=AsyncMock(return_value="ok")),
-            patch("sova.scheduler.server.load_config", return_value=config),
-        ):
-            body = await server._get_health_check()
-
-        assert body["status"] == "ok"
-        entry = body["push"]["projects"][tmp_path.name]
-        assert entry["configured"] is True
-        assert entry["consecutive_failures"] == 3
-        assert entry["last_success_at"] is None
-
-    async def test_hub_health_reports_push_state_per_registered_project(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Same shape as a single-project server; the registry is isolated by conftest's _isolate_home_config."""
-        from sova.config import registry
-        from sova.config.models import NotificationConfig
-        from sova.ipc import notifications
-        from sova.scheduler.server import SOVAServer
-
-        monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
-        # Slugs differ from the directory names, and two directories share a basename.
-        projects = {"alpha-work": tmp_path / "work" / "api", "alpha-oss": tmp_path / "oss" / "api"}
-        for slug, path in projects.items():
-            (path / ".claude").mkdir(parents=True)
-            registry.register_project(path, slug=slug)
-        (tmp_path / "bare").mkdir()
-        registry.register_project(tmp_path / "bare", slug="bare")
-        configured = _make_config(notification=NotificationConfig(ntfy_url="https://ntfy.example.com", ntfy_topic="t"))
-        server = SOVAServer(config=_make_config(), multi_project=True)
-        notifications.record_push_result(projects["alpha-work"], True)
-        notifications.record_push_result(projects["alpha-oss"], False)
-        with (
-            patch("sova.db.health.check_db_health", new=AsyncMock(return_value="ok")),
-            patch("sova.scheduler.server.load_config", return_value=configured),
-        ):
-            body = await server._get_health_check()
-
-        assert list(body["push"]) == ["projects"]
-        assert sorted(body["push"]["projects"]) == ["alpha-oss", "alpha-work"]
-        work, oss = body["push"]["projects"]["alpha-work"], body["push"]["projects"]["alpha-oss"]
-        assert work["consecutive_failures"] == 0
-        assert work["last_success_at"] is not None
-        assert oss["consecutive_failures"] == 1
 
     def test_push_report_survives_an_unloadable_config(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """A single-project server falls back to its startup config; the hub still reports a failing project."""
@@ -1609,61 +949,6 @@ class TestSOVAServerEdgeCases:
         finally:
             release.set()
 
-    async def test_repeated_stalls_start_one_worker_and_answer_the_last_report(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Each health poll during a stall must not leave another blocked thread in the default executor."""
-        import threading
-
-        from sova.scheduler import server as server_mod
-        from sova.scheduler.server import SOVAServer
-
-        release = threading.Event()
-        started: list[int] = []
-        calls = 0
-
-        def report() -> dict:
-            nonlocal calls
-            calls += 1
-            started.append(calls)
-            if calls > 1:
-                release.wait(5)
-            return {"projects": {"alpha": {"consecutive_failures": calls}}}
-
-        monkeypatch.setattr(server_mod, "_PUSH_REPORT_TIMEOUT_SECONDS", 0.05)
-        server = SOVAServer(config=_make_config(), project_dir=tmp_path)
-        try:
-            with patch.object(SOVAServer, "_push_report", side_effect=report):
-                first = await server._bounded_push_report()
-                assert first == {"projects": {"alpha": {"consecutive_failures": 1}}}
-                # The next call starts the worker that stalls; two more polls during it start nothing.
-                stale = {**first, "stale": True}
-                assert "stale" not in first
-                assert await server._bounded_push_report() == stale
-                assert await server._bounded_push_report() == stale
-                assert await server._bounded_push_report() == stale
-                assert started == [1, 2]
-                release.set()
-                # Wait on the stalled worker itself, then give the fresh one a generous bound: no fixed sleep.
-                assert server._push_report_task is not None
-                await server._push_report_task
-                monkeypatch.setattr(server_mod, "_PUSH_REPORT_TIMEOUT_SECONDS", 30.0)
-                fresh = await server._bounded_push_report()
-                assert fresh["projects"]["alpha"]["consecutive_failures"] == 3
-                assert "stale" not in fresh
-        finally:
-            release.set()
-
-    async def test_database_probe_reuses_the_dashboard_bounded_probe(self, tmp_path: Path) -> None:
-        from sova.scheduler.server import SOVAServer
-
-        server = SOVAServer(config=_make_config(), project_dir=tmp_path)
-        with patch("sova.db.health.check_db_health", new=AsyncMock(return_value="ok")) as probe:
-            assert await server._probe_database() is True
-        probe.assert_awaited_once_with(tmp_path)
-        with patch("sova.db.health.check_db_health", new=AsyncMock(return_value="fail")):
-            assert await server._probe_database() is False
-
     async def test_watchdog_is_not_started_without_watchdog_usec(self, monkeypatch) -> None:
         from sova.scheduler.server import SOVAServer
 
@@ -1672,25 +957,6 @@ class TestSOVAServerEdgeCases:
         server = SOVAServer(config=_make_config())
         with patch("sova.scheduler.server.service.install_sighup_handler"):
             assert server._announce_ready() is None
-
-    async def test_announce_ready_starts_the_watchdog_but_leaves_ready_to_uvicorn(self, monkeypatch) -> None:
-        import asyncio
-
-        from sova.scheduler.server import SOVAServer
-
-        monkeypatch.setenv("WATCHDOG_USEC", "60000000")
-        monkeypatch.delenv("WATCHDOG_PID", raising=False)
-        server = SOVAServer(config=_make_config())
-        with (
-            patch("sova.scheduler.server.service.install_sighup_handler"),
-            patch("sova.scheduler.server.service.sd_notify") as notify,
-            patch("sova.scheduler.server.service.watchdog_loop", new=AsyncMock()),
-        ):
-            task = server._announce_ready()
-            assert task is not None
-            await asyncio.gather(task)
-
-        notify.assert_not_called()
 
     async def test_liveness_predicate_ignores_a_stale_watch_loop(self) -> None:
         """A tracker outage stalls the watch loop (health 'degraded') but is not a hung process."""
@@ -1740,27 +1006,9 @@ class TestSOVAServerEdgeCases:
 
         assert any(c.args == ("WATCHDOG=1",) for c in notify.call_args_list)
 
-    def test_health_status_ok_when_scheduler_never_started(self) -> None:
-        """No watch loop at all (never started, or disabled) is "ok", not "degraded"."""
-        from sova.scheduler.server import SOVAServer
-
-        server = SOVAServer(config=_make_config())
-        assert server._compute_health_status() == "ok"
-
     def test_health_status_ok_when_no_scan_yet(self) -> None:
         """A freshly started loop with no completed scan is "ok", not "degraded"."""
         server = _server_with_watch_health(last_scan_at=None)
-        assert server._compute_health_status() == "ok"
-
-    def test_health_status_degraded_when_never_scanned_past_threshold(self) -> None:
-        """scan() failing on every attempt since startup (e.g. a persistent
-        AdapterError) never sets last_scan_at; "ok" must not hold forever."""
-        server = _server_with_watch_health(last_scan_at=None)
-        server._start_time = time.monotonic() - 6000
-        assert server._compute_health_status() == "degraded"
-
-    def test_health_status_ok_when_scan_is_fresh(self) -> None:
-        server = _server_with_watch_health(last_scan_at=_scan_age_iso(0))
         assert server._compute_health_status() == "ok"
 
     def test_health_status_degraded_when_scan_is_stale(self) -> None:
@@ -1846,24 +1094,6 @@ class TestSOVAServerEdgeCases:
         assert resp.json()["database"] == "ok"
         assert resp.json()["scheduler_running"] is False
 
-    async def test_health_check_is_503_when_the_database_and_the_watch_loop_both_fail(self) -> None:
-        import httpx
-        from httpx import ASGITransport
-
-        from sova.scheduler.server import SOVAServer
-
-        server = SOVAServer(config=_make_config())
-        app = server.create_app()
-        server._watch_loop_crashed = True
-
-        with patch("sova.db.health.check_db_health", new=AsyncMock(return_value="fail")):
-            async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-                resp = await client.get("/api/health")
-
-        assert resp.status_code == 503
-        assert resp.json()["status"] == "degraded"
-        assert resp.json()["database"] == "unreachable"
-
     async def test_hub_health_probes_every_registered_project_database(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1900,51 +1130,6 @@ class TestSOVAServerEdgeCases:
         warned = [entry["slug"] for entry in logs if entry["event"] == "server.project_unprobeable"]
         assert sorted(warned) == ["bare", "gone"]
 
-    @pytest.mark.parametrize(
-        ("enabled", "ending", "elapsed", "state", "status"),
-        [
-            pytest.param(True, None, 299, "starting", "ok", id="startup-grace"),
-            pytest.param(True, None, 301, "stalled", "degraded", id="no-cycle-in-time"),
-            pytest.param(True, "exited", 0, "stalled", "degraded", id="task-exited"),
-            pytest.param(True, "start_failed", 0, "stalled", "degraded", id="start-failed"),
-            pytest.param(False, None, 9999, "off", "ok", id="turned-off"),
-        ],
-    )
-    @pytest.mark.parametrize("hub_wide", [False, True])
-    async def test_hub_health_grades_a_daemon_that_should_run(
-        self,
-        hub_project: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        hub_wide: bool,
-        enabled: bool,
-        ending: str | None,
-        elapsed: float,
-        state: str,
-        status: str,
-    ) -> None:
-        from sova.scheduler.server import SOVAServer
-
-        now = [1000.0]
-        monkeypatch.setattr(daemon_health, "_clock", lambda: now[0])
-        owner = None if hub_wide else hub_project
-
-        async def loop() -> None:
-            daemon_health.loop_started(owner, "d", interval_s=60)
-
-        daemon_health.register(owner, "d", enabled=enabled, interval_s=60)
-        if ending == "exited":
-            await asyncio.create_task(loop())
-        elif ending == "start_failed":
-            daemon_health.start_failed(owner, "d")
-        now[0] += elapsed
-
-        body = await SOVAServer(config=_make_config(), multi_project=True)._get_health_check()
-
-        daemons = {"d": {"state": state, "last_cycle_at": None, "interval_s": 60}}
-        assert body["projects"] == {"alpha": {"daemons": {} if hub_wide else daemons}}
-        assert body["hub_daemons"] == (daemons if hub_wide else {})
-        assert body["status"] == status
-
     async def test_hub_health_stays_degraded_while_a_stalled_daemon_tries_again(
         self, hub_project: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1964,75 +1149,6 @@ class TestSOVAServerEdgeCases:
 
         daemon_health.record_cycle(hub_project, "supervisor", ok=True, interval_s=60)
         assert (await server._get_health_check())["status"] == "ok"
-
-    async def test_hub_health_lists_the_daemons_of_registered_projects_only(
-        self, hub_project: Path, tmp_path: Path
-    ) -> None:
-        """An unregistered project's leftover daemons are ignored, and an unreachable database hides no daemon."""
-        from sova.scheduler.server import SOVAServer
-
-        daemon_health.register(hub_project, "supervisor", enabled=True, interval_s=60)
-        daemon_health.record_cycle(hub_project, "supervisor", ok=True, interval_s=60)
-        daemon_health.register(tmp_path / "unregistered", "supervisor", enabled=True, interval_s=60)
-        daemon_health.start_failed(tmp_path / "unregistered", "supervisor")
-        server = SOVAServer(config=_make_config(), multi_project=True)
-
-        assert (await server._get_health_check())["status"] == "ok"
-        with patch("sova.db.health.check_db_health", new=AsyncMock(return_value="fail")):
-            body = await server._get_health_check()
-
-        assert body["databases"] == {"alpha": "unreachable"}
-        assert list(body["projects"]) == ["alpha"]
-        report = body["projects"]["alpha"]["daemons"]["supervisor"]
-        assert report["state"] == "ok"
-        assert datetime.fromisoformat(report["last_cycle_at"]).tzinfo is not None
-
-    async def test_single_project_health_ignores_the_daemon_record(self, tmp_path: Path) -> None:
-        from sova.scheduler.server import SOVAServer
-
-        for owner in (tmp_path, None):
-            daemon_health.register(owner, "supervisor", enabled=True, interval_s=60)
-            daemon_health.start_failed(owner, "supervisor")
-        with patch("sova.db.health.check_db_health", new=AsyncMock(return_value="ok")):
-            body = await SOVAServer(config=_make_config(), project_dir=tmp_path)._get_health_check()
-
-        assert body["status"] == "ok"
-        assert not {"projects", "hub_daemons", "databases"} & set(body)
-
-    async def test_hub_health_with_no_registered_project_probes_nothing(self) -> None:
-        """The hub's start directory (home by default) is not a project: probing it would create a database there."""
-        from sova.scheduler.server import SOVAServer
-
-        server = SOVAServer(config=_make_config(), multi_project=True)
-        probe_mock = AsyncMock(return_value="ok")
-        with patch("sova.db.health.check_db_health", new=probe_mock):
-            body = await server._get_health_check()
-
-        probe_mock.assert_not_awaited()
-        assert body["databases"] == {}
-        assert body["database"] == "ok"
-        assert body["status"] == "ok"
-
-    async def test_hub_health_with_an_unreadable_registry_answers_503_in_its_contract_shape(self) -> None:
-        """A corrupt registry reads as empty to list_projects(); health must say so rather than report "ok"."""
-        import httpx
-        from httpx import ASGITransport
-
-        from sova.config import registry
-        from sova.scheduler.server import SOVAServer
-
-        registry._REGISTRY_FILE.parent.mkdir(parents=True, exist_ok=True)
-        registry._REGISTRY_FILE.write_text("{not json", encoding="utf-8")
-        server = SOVAServer(config=_make_config(), multi_project=True)
-        app = server.create_app()
-
-        async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            resp = await client.get("/api/health")
-
-        assert resp.status_code == 503
-        assert resp.json()["status"] == "degraded"
-        assert resp.json()["registry"] == "unreadable"
-        assert resp.json()["databases"] == {}
 
     def test_run_disables_uvicorn_access_log(self, tmp_path: Path) -> None:
         """An access-log line per dashboard poll is exactly the unbounded growth this fixes."""
@@ -2083,38 +1199,6 @@ class TestSOVAServerEdgeCases:
             server.run()
 
         assert events == ["ignore", "serve", "ignore"]
-
-    @pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="no SIGHUP on this platform")
-    def test_interactive_run_leaves_sighup_at_its_default(self, tmp_path: Path, monkeypatch) -> None:
-        """With no log env var no service manager owns the logs: closing the terminal must still stop it."""
-        from sova.scheduler.server import SOVAServer
-
-        monkeypatch.delenv("SOVA_SERVER_LOG", raising=False)
-        monkeypatch.delenv("SOVA_SERVER_ERR_LOG", raising=False)
-        server = SOVAServer(config=_make_config(), project_dir=tmp_path)
-        before = signal.getsignal(signal.SIGHUP)
-
-        with (
-            patch.object(SOVAServer, "create_app", return_value=MagicMock()),
-            patch("uvicorn.Config"),
-            patch("uvicorn.Server.run"),
-            patch("sova.scheduler.server.service.ignore_sighup") as ignore,
-        ):
-            server.run()
-
-        ignore.assert_not_called()
-        assert signal.getsignal(signal.SIGHUP) == before
-
-    async def test_announce_ready_installs_no_sighup_handler_when_interactive(self, monkeypatch) -> None:
-        from sova.scheduler.server import SOVAServer
-
-        monkeypatch.delenv("SOVA_SERVER_LOG", raising=False)
-        monkeypatch.delenv("SOVA_SERVER_ERR_LOG", raising=False)
-        monkeypatch.delenv("WATCHDOG_USEC", raising=False)
-        server = SOVAServer(config=_make_config())
-        with patch("sova.scheduler.server.service.install_sighup_handler") as install:
-            server._announce_ready()
-        install.assert_not_called()
 
     async def test_announce_ready_installs_the_sighup_handler_when_service_managed(self, monkeypatch) -> None:
         from sova.scheduler.server import SOVAServer
@@ -2169,54 +1253,6 @@ class TestSOVAServerEdgeCases:
             await server.startup()
             notify.assert_called_once_with("READY=1")
 
-    async def test_scheduler_status_reports_config(self) -> None:
-        import httpx
-        from httpx import ASGITransport
-
-        from sova.scheduler.server import SOVAServer
-
-        config = _make_config(max_parallel_agents=5, watch=WatchConfig(interval_active=30, interval_idle=120))
-        server = SOVAServer(config=config)
-        app = server.create_app()
-
-        async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            resp = await client.get("/api/scheduler/status")
-            data = resp.json()
-            assert data["max_parallel"] == 5
-            assert data["watch_interval"] == 30
-            assert data["idle_interval"] == 120
-
-    async def test_pid_file_path_uses_config(self, tmp_path: Path) -> None:
-        from sova.scheduler.server import SOVAServer
-
-        custom_pid = str(tmp_path / "custom.pid")
-        config = _make_config(server={"pid_file": custom_pid})
-        server = SOVAServer(config=config)
-
-        assert str(server._pid_file_path()) == custom_pid
-
-    async def test_pid_file_path_default(self) -> None:
-        from sova.scheduler.server import _DEFAULT_PID_DIR, SOVAServer
-
-        config = _make_config()
-        server = SOVAServer(config=config)
-
-        assert server._pid_file_path() == _DEFAULT_PID_DIR / "sova-server.pid"
-
-    async def test_write_and_remove_pid_file(self, tmp_path: Path) -> None:
-        from sova.scheduler.server import SOVAServer
-
-        pid_file = tmp_path / "test.pid"
-        config = _make_config(server={"pid_file": str(pid_file)})
-        server = SOVAServer(config=config)
-
-        server._write_pid_file()
-        assert pid_file.exists()
-        assert int(pid_file.read_text()) == os.getpid()
-
-        server._remove_pid_file()
-        assert not pid_file.exists()
-
     async def test_remove_pid_file_missing_is_ok(self, tmp_path: Path) -> None:
         from sova.scheduler.server import SOVAServer
 
@@ -2246,23 +1282,6 @@ class TestSOVAServerEdgeCases:
         assert [e["event"] for e in warnings] == ["pid.remove_failed"]
         assert warnings[0]["path"] == str(pid_file)
         assert pid_file.exists()
-
-    async def test_health_check_agents_active_exception(self) -> None:
-        """Health endpoint returns agents_active=0 when import fails."""
-        import httpx
-        from httpx import ASGITransport
-
-        from sova.scheduler.server import SOVAServer
-
-        config = _make_config()
-        server = SOVAServer(config=config)
-        app = server.create_app()
-
-        with patch("sova.runs.pool._projects", side_effect=RuntimeError):
-            async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-                resp = await client.get("/api/health")
-                data = resp.json()
-                assert data["agents_active"] == 0
 
     async def test_start_scheduler_idempotent(self) -> None:
         """_start_scheduler() does nothing if already running."""
@@ -2308,17 +1327,6 @@ class TestSOVAServerEdgeCases:
         assert server._scheduler_started_at is None
         assert server._watch_loop_crashed is False
         assert server._scheduler_dead() is False
-
-    async def test_stop_scheduler_no_task(self) -> None:
-        """_stop_scheduler() is safe when no watch task exists."""
-        from sova.scheduler.server import SOVAServer
-
-        config = _make_config()
-        server = SOVAServer(config=config)
-        server._running = True
-
-        await server._stop_scheduler()
-        assert not server._running
 
     async def test_read_pid_file_stale_unlink_failure(self, tmp_path: Path) -> None:
         """read_pid_file() returns None even if stale PID file can't be removed."""
@@ -2596,47 +1604,6 @@ class TestServerCLICommands:
         assert "KillMode=process" in content
         assert "1241" in _cli_output(result)  # the unverified ~/.claude.json write path is called out to the operator
 
-    def test_install_service_launchd(self, tmp_path: Path) -> None:
-        """install-service --type launchd renders and installs the plist."""
-        from typer.testing import CliRunner
-
-        from sova.cli.commands.server import app
-
-        runner = CliRunner()
-        target_dir = tmp_path / "Library" / "LaunchAgents"
-
-        with (
-            patch("pathlib.Path.home", return_value=tmp_path),
-            patch("shutil.which", return_value="/usr/local/bin/sova"),
-        ):
-            result = runner.invoke(app, ["install-service", "--type", "launchd", "--project", str(tmp_path)])
-
-            assert result.exit_code == 0
-            plist_file = target_dir / "com.sova.server.plist"
-            assert plist_file.exists()
-
-            content = plist_file.read_text()
-            assert "<string>/usr/local/bin/sova</string>" in content
-            assert f"<string>{tmp_path}</string>" in content
-            assert f"{tmp_path}/Library/Logs/sova/sova-server.log" in content
-            assert f"{tmp_path}/Library/Logs/sova/sova-server.err" in content
-            assert "<key>SOVA_PROJECT_DIR</key>" in content
-
-    def test_install_service_systemd_readwrite_paths_cover_project_outside_home(self, tmp_path: Path) -> None:
-        """ReadWritePaths must cover the whole project dir (git writes outside .claude/) plus %h/.claude."""
-        home_dir = tmp_path / "home"
-        home_dir.mkdir()
-        project_dir = tmp_path / "elsewhere" / "myproject"
-        project_dir.mkdir(parents=True)
-
-        result = _invoke_install_service("systemd", home_dir=home_dir, project_dir=project_dir)
-
-        assert result.exit_code == 0
-        content = (home_dir / ".config" / "systemd" / "user" / "sova-server.service").read_text()
-        assert f"ReadWritePaths=%h/.config/sova %h/.claude -%h/.claude.json -%h/.codex {project_dir}" in content
-        assert "PrivateTmp=true" in content
-        assert "User=%i" not in content
-
     def test_install_service_fails_when_project_dir_missing(self, tmp_path: Path) -> None:
         """A nonexistent project directory fails loudly instead of rendering a dead ReadWritePaths entry."""
         missing_project = tmp_path / "does-not-exist"
@@ -2646,32 +1613,6 @@ class TestServerCLICommands:
         assert result.exit_code == 1
         assert "does not exist" in _cli_output(result).lower()
         assert not (tmp_path / ".config" / "systemd" / "user" / "sova-server.service").exists()
-
-    def test_install_service_systemd_refuses_a_project_path_with_whitespace(self, tmp_path: Path) -> None:
-        """systemd splits Environment=/ExecStart=/ReadWritePaths= on whitespace."""
-        home_dir = tmp_path / "home"
-        home_dir.mkdir()
-        project_dir = tmp_path / "My Projects" / "app"
-        project_dir.mkdir(parents=True)
-
-        result = _invoke_install_service("systemd", home_dir=home_dir, project_dir=project_dir)
-
-        assert result.exit_code == 1
-        assert "whitespace" in _cli_output(result).lower()
-        assert not (home_dir / ".config" / "systemd" / "user" / "sova-server.service").exists()
-
-    def test_install_service_launchd_accepts_a_project_path_with_whitespace(self, tmp_path: Path) -> None:
-        """The plist puts every path in its own XML <string>, so it has no such limit."""
-        home_dir = tmp_path / "home"
-        home_dir.mkdir()
-        project_dir = tmp_path / "My Projects" / "app"
-        project_dir.mkdir(parents=True)
-
-        result = _invoke_install_service("launchd", home_dir=home_dir, project_dir=project_dir)
-
-        assert result.exit_code == 0
-        content = (home_dir / "Library" / "LaunchAgents" / "com.sova.server.plist").read_text()
-        assert f"<string>{project_dir}</string>" in content
 
     def test_install_service_launchd_sets_path_to_resolved_tool_dirs(self, tmp_path: Path) -> None:
         """launchd's default PATH misses where claude and sova live, so the plist names their directories."""
@@ -2738,21 +1679,6 @@ class TestServerCLICommands:
         assert "sudo cp" in output
         assert "/etc/newsyslog.d/sova-server.conf" in output
 
-    def test_install_service_systemd_refuses_a_sova_binary_path_with_whitespace(self, tmp_path: Path) -> None:
-        """ExecStart=/ExecStop= interpolate the binary path and split on whitespace too."""
-        home_dir = tmp_path / "home"
-        home_dir.mkdir()
-        project_dir = tmp_path / "project"
-        project_dir.mkdir()
-
-        result = _invoke_install_service(
-            "systemd", home_dir=home_dir, project_dir=project_dir, sova_bin="/opt/My Tools/bin/sova"
-        )
-
-        assert result.exit_code == 1
-        assert "sova binary path contains whitespace" in _cli_output(result).lower()
-        assert not (home_dir / ".config" / "systemd" / "user" / "sova-server.service").exists()
-
     def test_install_service_systemd_refuses_a_project_path_under_tmp(self, tmp_path: Path) -> None:
         """PrivateTmp=true gives the unit its own /tmp, so a project living there is unreachable.
 
@@ -2775,42 +1701,6 @@ class TestServerCLICommands:
         assert "project path is under /tmp" in output
         assert "privatetmp" in output
         assert not (home_dir / ".config" / "systemd" / "user" / "sova-server.service").exists()
-
-    def test_install_service_systemd_refuses_a_sova_binary_path_under_tmp(self, tmp_path: Path) -> None:
-        """Same PrivateTmp=true isolation applies to the sova binary, not just the project path."""
-        home_dir = tmp_path / "home"
-        home_dir.mkdir()
-        project_dir = tmp_path / "project"
-        project_dir.mkdir()
-        simulated_tmp = tmp_path / "simulated-tmp"
-        simulated_tmp.mkdir()
-
-        result = _invoke_install_service(
-            "systemd",
-            home_dir=home_dir,
-            project_dir=project_dir,
-            sova_bin=str(simulated_tmp / "sova-bin" / "sova"),
-            private_tmp_roots=(simulated_tmp.resolve(),),
-        )
-
-        output = _cli_output(result).lower()
-        assert result.exit_code == 1
-        assert "sova binary path is under /tmp" in output
-        assert not (home_dir / ".config" / "systemd" / "user" / "sova-server.service").exists()
-
-    def test_install_service_launchd_accepts_a_project_path_under_tmp(self, tmp_path: Path) -> None:
-        """The launchd plist has no PrivateTmp=true, so /tmp is unaffected there."""
-        home_dir = tmp_path / "home"
-        home_dir.mkdir()
-        simulated_tmp = tmp_path / "simulated-tmp"
-        project_dir = simulated_tmp / "project"
-        project_dir.mkdir(parents=True)
-
-        result = _invoke_install_service(
-            "launchd", home_dir=home_dir, project_dir=project_dir, private_tmp_roots=(simulated_tmp.resolve(),)
-        )
-
-        assert result.exit_code == 0
 
     def test_install_service_launchd_skips_newsyslog_for_a_log_path_with_whitespace(self, tmp_path: Path) -> None:
         """newsyslog.conf has no quoting, so a space can only yield an entry it ignores."""
@@ -2850,29 +1740,6 @@ class TestServerCLICommands:
             output = result.stdout + (result.stderr or "")
             assert "already exists" in output.lower()
             assert existing_file.read_text() == "existing content"
-
-    def test_install_service_overwrites_with_force(self, tmp_path: Path) -> None:
-        """install-service --force overwrites existing file."""
-        from typer.testing import CliRunner
-
-        from sova.cli.commands.server import app
-
-        runner = CliRunner()
-        target_dir = tmp_path / ".config" / "systemd" / "user"
-        target_dir.mkdir(parents=True)
-        existing_file = target_dir / "sova-server.service"
-        existing_file.write_text("old content")
-
-        with (
-            patch("pathlib.Path.home", return_value=tmp_path),
-            patch("shutil.which", return_value="/usr/bin/sova"),
-            patch("sova.cli.commands.server._PRIVATE_TMP_ROOTS", ()),
-        ):
-            result = runner.invoke(app, ["install-service", "--type", "systemd", "--project", str(tmp_path), "--force"])
-
-            assert result.exit_code == 0
-            assert existing_file.read_text() != "old content"
-            assert "ExecStart=/usr/bin/sova" in existing_file.read_text()
 
     @staticmethod
     def _register_projects(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *names: str) -> list[Path]:

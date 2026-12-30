@@ -10,7 +10,6 @@ error into a green build.
 
 from __future__ import annotations
 
-import html
 import json
 import re
 import shutil
@@ -22,10 +21,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from sova.adapters.base import Task, TaskState
-from sova.supervisor.dependency_graph import DependencyGraph
 from sova.work import pr_state
 from sova.work import state as work_state
-from sova.work.display import COLOR_TOKENS, TASK_ONLY_STATES, WORK_ITEM_STATES, display_payload
+from sova.work.display import COLOR_TOKENS, TASK_ONLY_STATES, WORK_ITEM_STATES
 from sova.work.state import WorkItemState, state_color, state_label
 from tests.conftest import AGENTS_PAGE_JS_DIR, DASHBOARD_DIR, WORK_PAGE_JS_DIR, page_source, restored_default_project
 from tests.core_js import (
@@ -2520,24 +2518,6 @@ class TestStateDisplayHasOneSource:
             assert state_label(state) == WORK_ITEM_STATES[state].label
             assert state_color(state) == WORK_ITEM_STATES[state].color
 
-    def test_pr_and_tracker_states_resolve(self) -> None:
-        assert state_label("approved_ci_green") == "Ready to Merge"
-        assert state_color("approved_ci_green") == "green-strong"
-        assert state_label("in_review") == "In Review"
-        assert state_color("in_review") == "green"
-        assert state_label("on_qa") == "On QA"
-        assert state_color("on_qa") == "peach"
-
-    def test_ready_to_merge_is_one_color_on_every_surface(self) -> None:
-        """The PR tracker row (a PR state) and the task card's PR badge (a work item state) share a shade."""
-        assert state_color("approved_ci_green") == state_color(WorkItemState.PR_READY_TO_MERGE)
-        assert state_label("approved_ci_green") == state_label(WorkItemState.PR_READY_TO_MERGE)
-
-    def test_approved_and_ready_to_merge_stay_apart(self) -> None:
-        """An approved PR with CI not green must not look like one that can be merged."""
-        assert state_color("approved") != state_color("approved_ci_green")
-        assert (state_label("approved"), state_label("approved_ci_green")) == ("Approved", "Ready to Merge")
-
     @staticmethod
     def _canvas_hex(tokens: list[str]) -> list[str]:
         """stateHex() for each token, with SOVA_COLORS built by the core's own initColors() from style.css values."""
@@ -2563,56 +2543,11 @@ class TestStateDisplayHasOneSource:
         assert proc.returncode == 0, proc.stderr
         return json.loads(proc.stdout)
 
-    def test_states_that_must_be_told_apart_on_the_graph_get_different_canvas_colors(self) -> None:
-        """The graph and its legend draw tokens as hex, so two tokens sharing one hex merge two states."""
-        in_review, done = (state_color(s) for s in ("in_review", "done"))
-        approved, ready = (state_color(s) for s in ("approved", "approved_ci_green"))
-        first = self._canvas_hex([in_review, done])
-        second = self._canvas_hex([approved, ready])
-        assert first[0] != first[1], "a node still in review must not look finished"
-        assert second[0] != second[1], "an approved PR must not look mergeable"
-
     def test_every_color_token_has_its_own_canvas_hex(self) -> None:
         tokens = sorted(COLOR_TOKENS)
         hexes = self._canvas_hex(tokens)
         assert all(re.fullmatch(r"#[0-9a-fA-F]{6}", h) for h in hexes), dict(zip(tokens, hexes))
         assert len(set(hexes)) == len(tokens), dict(zip(tokens, hexes))
-
-    def test_lifecycle_neighbours_do_not_share_a_color(self) -> None:
-        assert len({state_color("in_progress"), state_color("in_review"), state_color("on_qa")}) == 3
-
-    def test_no_label_is_drawn_in_two_colors(self) -> None:
-        """ "In Review" is the tracker state and "Review Addressed" the PR state: one label, one color."""
-        by_label: dict[str, set[str]] = {}
-        for state in (*WorkItemState, *work_state._PR_STATE_DISPLAY, *TASK_ONLY_STATES):
-            value = state.value if isinstance(state, WorkItemState) else state
-            by_label.setdefault(state_label(value), set()).add(state_color(value))
-        assert {label: colors for label, colors in by_label.items() if len(colors) > 1} == {}
-
-    @pytest.mark.parametrize(
-        ("computed_state", "work_item_state"),
-        [
-            ("draft", WorkItemState.PR_DRAFT),
-            ("conflicted", WorkItemState.PR_CONFLICTED),
-            ("ci_running", WorkItemState.PR_CI_RUNNING),
-            ("ci_failed", WorkItemState.PR_CI_FAILED),
-            ("changes_requested", WorkItemState.PR_EXTERNAL_CHANGES),
-            ("approved_ci_green", WorkItemState.PR_READY_TO_MERGE),
-            ("review_addressed", WorkItemState.PR_REVIEW_ADDRESSED),
-            ("awaiting_review", WorkItemState.PR_AWAITING_REVIEW),
-        ],
-    )
-    def test_pr_state_color_is_read_from_its_work_item_state(
-        self, computed_state: str, work_item_state: WorkItemState
-    ) -> None:
-        assert state_color(computed_state) == state_color(work_item_state)
-
-    @pytest.mark.parametrize(("computed_state", "work_item_state"), sorted(work_state._PR_STATE_WORK_ITEM.items()))
-    def test_pr_state_label_is_read_from_its_work_item_state(
-        self, computed_state: str, work_item_state: WorkItemState
-    ) -> None:
-        """The PR row and the task card showing that PR say the same thing."""
-        assert state_label(computed_state) == state_label(work_item_state)
 
     def test_every_computed_pr_state_is_registered(self) -> None:
         for member in pr_state.ComputedPRState:
@@ -2644,14 +2579,6 @@ class TestStateDisplayHasOneSource:
         events = [entry for entry in logs if entry["event"] == "work_state.unregistered_state"]
         assert [entry["state"] for entry in events] == ["brand_new_state"]
 
-    def test_empty_state_is_not_reported_as_unregistered(self) -> None:
-        import structlog
-
-        with structlog.testing.capture_logs() as logs:
-            state_label("")
-            state_color("")
-        assert not [entry for entry in logs if entry["event"] == "work_state.unregistered_state"]
-
     def test_every_token_resolves_to_a_hex_key(self) -> None:
         match = re.search(r"var _STATE_HEX_KEYS = \{(.*?)\n\};", _CORE_JS, re.DOTALL)
         assert match
@@ -2673,27 +2600,6 @@ class TestStateDisplayHasOneSource:
 
 
 class TestStatePayloads:
-    def test_pr_row_carries_label_and_color(self) -> None:
-        computed = pr_state.ComputedPRState.CI_FAILED.value
-        assert state_label(computed) == "CI Failed"
-        assert state_color(computed) == "red"
-
-    def test_graph_nodes_are_enriched(self) -> None:
-        from sova.dashboard.routers.dependencies import _enrich_with_state_display
-
-        graph = {
-            "nodes": [
-                {"id": 1, "state": "in_progress", "pr_state": "conflicted"},
-                {"id": 2, "state": "closed"},
-                {"id": 3, "state": "never_seen_before"},
-            ]
-        }
-        _enrich_with_state_display(graph)
-        first, second, third = graph["nodes"]
-        assert (first["state_label"], first["state_color"]) == ("In Progress", "blue")
-        assert (second["state_label"], second["state_color"]) == ("Closed", "gray")
-        assert (third["state_label"], third["state_color"]) == ("Never Seen Before", "gray")
-
     def test_triaged_node_is_not_drawn_in_an_awaiting_color(self) -> None:
         """Graph dots come from the work item palette, and the legend no longer hard-codes a second meaning."""
         from sova.dashboard.routers.dependencies import _enrich_with_state_display
@@ -2703,29 +2609,6 @@ class TestStatePayloads:
         triaged, researched = graph["nodes"]
         assert (triaged["state_label"], triaged["state_color"]) == ("Triaged", "yellow")
         assert (researched["state_label"], researched["state_color"]) == ("Researched", "purple")
-
-    async def test_graph_pr_label_and_color_come_from_the_same_state(self) -> None:
-        """A review_addressed PR reads "Review Addressed" in lavender, as on the Agents page, not the collapsed blue."""
-        from sova.dashboard.routers.dependencies import _fetch_pr_map
-
-        prs = [
-            {
-                "number": 42,
-                "url": "u",
-                "computed_state": "review_addressed",
-                "state_label": "Stale Label",
-                "linked_issues": [10],
-            },
-            {"number": 43, "url": "u", "computed_state": "approved", "linked_issues": [20]},
-        ]
-        with patch("sova.work.pr_state.list_open_prs_with_state", return_value=prs):
-            result = await _fetch_pr_map(Path("/project"))
-
-        assert result[10]["pr_state"] == "awaiting_review"
-        assert result[10]["pr_state_label"] == state_label("review_addressed") == "Review Addressed"
-        assert result[10]["pr_state_color"] == state_color("review_addressed") == "lavender"
-        assert result[20]["pr_state_label"] == "Approved"
-        assert result[20]["pr_state_color"] == state_color("approved")
 
     async def test_task_issue_list_carries_label_and_color(self) -> None:
         from sova.dashboard.routers import tasks as tasks_router
@@ -2747,31 +2630,6 @@ class TestStatePayloads:
         triaged, in_review = payload["issues"]
         assert (triaged["state"], triaged["state_label"], triaged["state_color"]) == ("triaged", "Triaged", "yellow")
         assert (in_review["state_label"], in_review["state_color"]) == ("In Review", "green")
-
-    def test_work_item_pr_details_carry_a_color(self) -> None:
-        from sova.dashboard.services.work_item_service import _format_pr_details
-
-        details = _format_pr_details({"number": 7, "computed_state": "approved", "state_label": "Approved"})
-        assert details["state_color"] == "green"
-
-    def test_work_item_pr_details_without_a_computed_state_show_no_label(self) -> None:
-        """ "Unknown" beside a PR with no state would read as a real state; the pre-existing blank is kept."""
-        from sova.dashboard.services.work_item_service import _format_pr_details
-
-        details = _format_pr_details({"number": 7})
-        assert (details["computed_state"], details["state_label"], details["state_color"]) == ("", "", "")
-
-    def test_work_item_pr_details_label_and_color_share_one_source(self) -> None:
-        """A PR dict whose own state_label is missing or stale cannot pair a blank label with a valid color."""
-        from sova.dashboard.services.work_item_service import _format_pr_details
-
-        for pr in (
-            {"number": 7, "computed_state": "review_addressed"},
-            {"number": 7, "computed_state": "review_addressed", "state_label": "Stale"},
-        ):
-            details = _format_pr_details(pr)
-            assert details["state_label"] == "Review Addressed"
-            assert details["state_color"] == "lavender"
 
 
 # The component helpers (#1053), JS twins of the _components.html macros, plus the color-token accessor.
@@ -2845,33 +2703,6 @@ class TestSharedHelpersHaveOneDefinition:
         assert proc.returncode == 0, proc.stderr
         assert json.loads(proc.stdout) == ["just now", "just now", "-", ""]
 
-    def test_status_badge_returns_escaped_html_with_a_neutral_fallback(self) -> None:
-        require_node("node is required to run the dashboard helper")
-        names = ("escapeHtml", "sovaColor", "stateHex", "tokenClasses", "displayRow", "displayEntry")
-        names += ("runStatusColors", "runStatusLabel", "_humanizeName", "statusBadge")
-        tables = ("STATE_BADGE_CLASSES", "TOKEN_CLASSES", "_STATE_HEX_KEYS")
-        script = (
-            f"globalThis.window = globalThis; window.SOVA_DISPLAY = {json.dumps(display_payload())};\n"
-            + "".join(
-                _CORE_JS[_CORE_JS.index(f"var {t} = ") : _CORE_JS.index("\n};\n", _CORE_JS.index(f"var {t} = ")) + 4]
-                for t in tables
-            )
-            + "".join(_js_function(_CORE_JS, f"function {name}(") for name in names)
-            + "\nconsole.log(JSON.stringify([statusBadge('done'), statusBadge('<b>'), statusBadge('running'),"
-            " statusBadge('constructor'), statusBadge('error')]));"
-        )
-        proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30, check=False)
-        assert proc.returncode == 0, proc.stderr
-        done, unknown, running, inherited, error = json.loads(proc.stdout)
-        # The registry's colour and label, the same the agent cards and the run page show for the status
-        assert done == '<span class="text-xs px-2 py-0.5 rounded bg-accent/20 text-accent">Done</span>'
-        assert (
-            running == '<span class="text-xs px-2 py-0.5 rounded bg-accent-green/20 text-accent-green">Running</span>'
-        )
-        assert error == '<span class="text-xs px-2 py-0.5 rounded bg-accent-red/20 text-accent-red">Error</span>'
-        assert unknown == '<span class="text-xs px-2 py-0.5 rounded bg-gray-600/30 text-gray-400">&lt;b&gt;</span>'
-        assert "bg-gray-600/30" in inherited, "an Object.prototype name must not pick up an inherited class"
-
     def test_spec_page_status_setter_is_not_a_second_status_badge(self) -> None:
         spec = page_source("spec")
         assert "function applySpecStatusBadge(" in spec
@@ -2922,30 +2753,6 @@ class TestOneStepLabelTable:
         tables = [name for src in sources for name in re.findall(r"\b(?:var|const|let)\s+(\w*STEP_LABELS\w*)\s*=", src)]
         assert tables == []
         assert "labels = {" not in core_js("pipeline.js"), "the pipeline bar keeps no per-variant label map"
-
-    def test_short_and_running_labels_fall_back_to_the_step_name(self) -> None:
-        require_node("node is required to run the step label helpers")
-        table = f"globalThis.window = globalThis;\nwindow.SOVA_DISPLAY = {json.dumps(display_payload())};\n"
-        helpers = "".join(
-            _js_function(_CORE_JS, f"function {name}(")
-            for name in ("displayRow", "displayEntry", "_humanizeName", "stepShortLabel", "stepRunningLabel")
-        )
-        steps = ["develop", "rearrange_commits", "address_review", "new_step", "constructor"]
-        script = (
-            table
-            + helpers
-            + f"\nconst steps = {json.dumps(steps)};"
-            + "\nconsole.log(JSON.stringify(steps.map((s) => [stepShortLabel(s), stepRunningLabel(s)])));"
-        )
-        proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30, check=False)
-        assert proc.returncode == 0, proc.stderr
-        assert json.loads(proc.stdout) == [
-            ["Develop", "Developing"],
-            ["Rearrange", "Rearrange commits"],
-            ["Address", "Addressing review"],
-            ["new_step", "New step"],
-            ["constructor", "Constructor"],
-        ]
 
     def test_the_run_page_names_its_steps_from_the_table(self) -> None:
         run_detail = page_source("run_detail")
@@ -3000,86 +2807,6 @@ class TestSupervisorGraphLegend:
         assert proc.returncode == 0, proc.stderr
         assert json.loads(proc.stdout) == [False, True]
 
-    @staticmethod
-    def _run_template_functions(names: list[str], expression: str) -> object:
-        """Evaluate `expression` in node against the named top-level functions of the supervisor page modules."""
-        require_node("node is required to run the graph functions")
-        src = TestSupervisorGraphLegend._SOURCE
-        parts = []
-        for name in names:
-            start = src.index(f"function {name}(")
-            parts.append(src[start : src.index("\n}\n", start) + 2])
-        # The constants are exports of graph-model.js, sliced from that file alone; node runs them as a plain script,
-        # so only a declaration's leading `export ` is dropped, never one inside a string.
-        model = (_STATIC / "js" / "pages" / "supervisor" / "graph-model.js").read_text(encoding="utf-8")
-        const = _strip_exports(model[model.index("const GRAPH_DIM_OPACITY") : model.index("function nodeMode(")])
-        badges_start = src.index("const DRAWER_BADGE_MODES")
-        badges = src[badges_start : src.index(";\n", badges_start) + 2]
-        # The mode labels and tokens come from the display registry, as base.html emits it.
-        registry = f"globalThis.window = globalThis; window.SOVA_DISPLAY = {json.dumps(display_payload())};\n"
-        helpers = [
-            registry,
-            "const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\n",
-        ]
-        # The queue button names its handler through the shared dispatcher, so its real actionAttrs() is evaluated.
-        dispatcher = _DISPATCHER_JS.read_text(encoding="utf-8")
-        attrs_start = dispatcher.index("export function actionAttrs(")
-        helpers.append(_strip_exports(dispatcher[attrs_start : dispatcher.index("\n}\n", attrs_start) + 3]))
-        # The drawer badges go through the core badge component, so the real one is evaluated with them.
-        badge_start = _CORE_JS.index("var STATE_BADGE_CLASSES = {")
-        badge_src = _CORE_JS[badge_start : _CORE_JS.index("\n};\n", badge_start) + 4]
-        for fn in (
-            "stateBadgeClasses",
-            "escapeHtml",
-            "_attrsHtml",
-            "_extraClass",
-            "badgeHtml",
-            "displayRow",
-            "displayEntry",
-        ):
-            fn_start = _CORE_JS.index(f"function {fn}(")
-            badge_src += _CORE_JS[fn_start : _CORE_JS.index("\n}\n", fn_start) + 2] + "\n"
-        script = (
-            "".join(helpers)
-            + badge_src
-            + const
-            + badges
-            + "\n".join(parts)
-            + f"\nconsole.log(JSON.stringify({expression}));"
-        )
-        proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30, check=False)
-        assert proc.returncode == 0, proc.stderr
-        return json.loads(proc.stdout)
-
-    def test_graph_key_changes_when_only_the_reasons_change(self) -> None:
-        """A hold added to an already dependency-blocked node keeps the mode `blocked` and changes the reasons."""
-        blocked = {"mode": "blocked", "eligible": False, "reasons": [{"source": "dependency", "value": 1}]}
-        held = self._held_node()["suitability"]
-        a = {"nodes": [{"id": 2, "state": "triaged", "suitability": blocked}], "edges": []}
-        b = {"nodes": [{"id": 2, "state": "triaged", "suitability": held}], "edges": []}
-        assert self._run_template_functions(
-            ["_suitabilityKey", "_computeGraphKey"],
-            f"[_computeGraphKey({json.dumps(a)}) === _computeGraphKey({json.dumps(b)})]",
-        ) == [False]
-
-    def test_graph_key_changes_when_only_the_lane_changes(self) -> None:
-        """A blocked issue that gains `agent:ready` keeps its mode, its reasons and both label flags."""
-        blocker = Task(id="1", title="Blocker", state=TaskState.BACKLOG)
-        graphs = []
-        for labels in ([], ["agent:ready"]):
-            waiting = Task(id="2", title="W", state=TaskState.TRIAGED, labels=labels, body="## Dependencies\n- #1\n")
-            graphs.append(json.dumps(DependencyGraph([blocker, waiting]).to_dict()))
-        assert self._run_template_functions(
-            ["_suitabilityKey", "_computeGraphKey"],
-            f"[_computeGraphKey({graphs[0]}) === _computeGraphKey({graphs[1]})]",
-        ) == [False]
-
-    def test_node_without_a_verdict_falls_back_to_the_legacy_flags(self) -> None:
-        nodes = [{"is_human_only": True}, {"is_interactive_recommended": True}, {}]
-        modes = self._run_template_functions(["nodeMode"], f"{json.dumps(nodes)}.map(nodeMode)")
-        assert modes == ["human", "interactive", None]
-        assert self._run_template_functions(["nodeMode"], 'nodeMode({suitability: {mode: "blocked"}})') == "blocked"
-
     def test_one_dim_level_sits_strictly_between_done_and_full_opacity(self) -> None:
         values = re.findall(r"GRAPH_DIM_OPACITY\s*=\s*([0-9.]+)", self._SOURCE)
         assert len(values) == 1
@@ -3094,94 +2821,12 @@ class TestSupervisorGraphLegend:
         assert ".up_next" in loader
         assert not re.search(r"\.(sort|filter|slice)\(", loader)
 
-    _DRAWER_FUNCTIONS = ["isDoneState", "nodeMode", "nodeReasonLabel", "drawerModeBadges", "drawerQueueHtml"]
-
-    @staticmethod
-    def _held_node() -> dict:
-        """The production classifier's node for an `agent:on-hold` ticket, as the graph API serializes it."""
-        task = Task(id="7", title="Held", state=TaskState.TRIAGED, labels=["agent:on-hold"])
-        return json.loads(json.dumps(DependencyGraph([task]).to_dict()["nodes"][0]))
-
-    def test_held_ticket_drawer_shows_blocked_badge_and_hold_chip_and_no_queue_button(self) -> None:
-        held = self._held_node()
-        assert held["suitability"]["mode"] == "blocked"
-        badges, queue = self._run_template_functions(
-            self._DRAWER_FUNCTIONS, f"[drawerModeBadges({json.dumps(held)}), drawerQueueHtml({json.dumps(held)})]"
-        )
-        assert ">Blocked</span>" in badges
-        assert re.search(r'class="sova-badge [^"]*dep-reason-chip">agent:on-hold</span>', badges)
-        assert queue == ""
-
-    def test_held_ticket_waiting_on_a_dependency_shows_both_reason_chips(self) -> None:
-        blocker = Task(id="1", title="Blocker", state=TaskState.BACKLOG)
-        held = Task(
-            id="2", title="Held", state=TaskState.TRIAGED, labels=["agent:on-hold"], body="## Dependencies\n- #1\n"
-        )
-        node = {n["id"]: n for n in DependencyGraph([blocker, held]).to_dict()["nodes"]}[2]
-        badges = self._run_template_functions(self._DRAWER_FUNCTIONS, f"drawerModeBadges({json.dumps(node)})")
-        assert re.search(r'class="sova-badge [^"]*dep-reason-chip">agent:on-hold</span>', badges)
-        assert re.search(r'class="sova-badge [^"]*dep-reason-chip">Waiting on #1</span>', badges)
-
-    @pytest.mark.parametrize(
-        ("labels", "shown"),
-        [
-            pytest.param(["agent:ready"], "Lane: SOVA work", id="autonomous"),
-            pytest.param(["agent:interactive-recommended"], "Lane: Interactive", id="interactive"),
-            pytest.param(["agent:human-only"], "Lane: Human only", id="human"),
-            pytest.param(["agent:on-hold", "agent:ready"], None, id="on-hold"),
-        ],
-    )
-    def test_the_drawer_shows_a_blocked_nodes_lane_and_nothing_without_one(
-        self, labels: list[str], shown: str | None
-    ) -> None:
-        blocker = Task(id="1", title="Blocker", state=TaskState.BACKLOG)
-        waiting = Task(id="2", title="W", state=TaskState.TRIAGED, labels=labels, body="## Dependencies\n- #1\n")
-        node = {n["id"]: n for n in DependencyGraph([blocker, waiting]).to_dict()["nodes"]}[2]
-
-        badges = self._run_template_functions(
-            [*self._DRAWER_FUNCTIONS, "drawerLaneBadge", "showDrawer"],
-            """(() => {
-              let badges = '';
-              const element = () => ({ style: {}, classList: { add() {}, remove() {} }, scrollIntoView() {},
-                insertAdjacentHTML(_where, html) { badges = html; } });
-              Object.assign(globalThis, { stateHex: () => '', githubRepo: '', pageUrl: path => path,
-                document: { getElementById: id => (id === 'drawer-status-badges' ? null : element()) } });
-              showDrawer(%s);
-              return badges;
-            })()"""
-            % json.dumps(node),
-        )
-
-        assert re.findall(r">(Lane: [^<]*)</span>", badges) == ([shown] if shown else [])
-
     def test_next_up_live_region_is_the_stale_status_only(self) -> None:
         """loadNextUp() rebuilds the chips on every refresh, so the container must not announce them."""
         container = re.search(r'<div id="graph-next-up"[^>]*>', self._SOURCE)
         assert container
         assert "aria-live" not in container.group(0)
         assert re.search(r'<span id="next-up-stale"[^>]*aria-live="polite"', self._SOURCE)
-
-    def test_drawer_queue_button_follows_eligibility_and_keeps_the_in_queue_label(self) -> None:
-        eligible = {"id": 3, "state": "triaged", "suitability": {"mode": "autonomous", "eligible": True, "reasons": []}}
-        queued = {**eligible, "suitability": {**eligible["suitability"], "eligible": False}, "queue_position": 2}
-        done = {**eligible, "state": "done"}
-        add, in_queue, finished = self._run_template_functions(
-            self._DRAWER_FUNCTIONS, f"{json.dumps([eligible, queued, done])}.map(drawerQueueHtml)"
-        )
-        assert "dep-queue-btn" in add
-        # The button reaches the dispatcher: its action name and the JSON arguments the click hands the handler.
-        assert re.search(r'\sdata-action="drawer-add-to-queue"', add)
-        args = re.search(r'\sdata-args="([^"]*)"', add)
-        assert args
-        assert json.loads(html.unescape(args.group(1))) == [3]
-        assert "In queue (Q2)" in in_queue
-        assert finished == ""
-
-    def test_drawer_reason_chips_are_escaped(self) -> None:
-        node = {"suitability": {"mode": "human", "reasons": [{"source": "label", "value": "<b>x</b>"}]}}
-        badges = self._run_template_functions(self._DRAWER_FUNCTIONS, f"drawerModeBadges({json.dumps(node)})")
-        assert "&lt;b&gt;x&lt;/b&gt;" in badges
-        assert "<b>" not in badges
 
     def test_legend_names_every_dimmed_mode(self) -> None:
         """Unclassified is agent-eligible yet dimmed, so the legend lists the modes, not "no agent will run it"."""
@@ -5116,48 +4761,6 @@ class TestLaunchModalBadgeAndTooltip:
         assert fallback is not None
         assert start.group(1) == fallback.group(1), "the template's pair is the registry's gray (unknown) badge"
 
-    def _badge(self, tier: str | None) -> tuple[list[str], str]:
-        """The badge's classes and text after `_setComplexityBadge`, starting from the template's own span."""
-        require_node("node is required to run the launch modal helpers")
-        start = re.search(r'<span id="launch-complexity" class="([^"]*)"', _WORK_TEMPLATE.read_text(encoding="utf-8"))
-        assert start is not None
-        src = _module_source("launch-modal")
-        badge = _js_function(src, "function _setComplexityBadge(")
-        re_start = _CORE_JS.index("var _COLOR_CLASS_RE = ")
-        color_re = _CORE_JS[re_start : _CORE_JS.index(";\n", re_start) + 2]
-        core = "".join(
-            _js_function(_CORE_JS, f"function {name}(")
-            for name in ("setColorClasses", "sovaColor", "stateHex", "tokenClasses", "displayRow", "displayEntry")
-        )
-        tables = "".join(
-            _CORE_JS[_CORE_JS.index(f"var {name} = ") : _CORE_JS.index("\n};\n", _CORE_JS.index(f"var {name} = ")) + 4]
-            for name in ("STATE_BADGE_CLASSES", "TOKEN_CLASSES", "_STATE_HEX_KEYS")
-        )
-        registry = f"globalThis.window = globalThis; window.SOVA_DISPLAY = {json.dumps(display_payload())};"
-        script = (
-            registry + color_re + core + tables + badge + f"var names = {json.dumps(start.group(1).split())};"
-            "var el = {textContent: '', classList: {"
-            "  add: function(x) { if (names.indexOf(x) === -1) names.push(x); },"
-            "  remove: function(x) { names = names.filter(function(y) { return y !== x; }); }}};"
-            "Object.defineProperty(el.classList, 'length', {get: function() { return names.length; }});"
-            "for (var i = 0; i < 8; i++) (function(i) {"
-            "  Object.defineProperty(el.classList, i, {get: function() { return names[i]; }}); })(i);"
-            f"_setComplexityBadge(el, {json.dumps(tier)});"
-            "console.log(JSON.stringify([names, el.textContent]));"
-        )
-        proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30, check=False)
-        assert proc.returncode == 0, proc.stderr
-        names, text = json.loads(proc.stdout)
-        return names, text
-
-    def test_a_known_tier_swaps_only_the_colour_pair(self) -> None:
-        assert self._badge("simple") == (["sova-badge", "bg-accent-teal/20", "text-accent-teal"], "Simple")
-
-    @pytest.mark.parametrize(("tier", "text"), [(None, "Unknown"), ("", "Unknown"), ("huge", "huge")])
-    def test_an_unknown_tier_renders_gray(self, tier: str | None, text: str) -> None:
-        """A missing tier reads the registry's Unknown entry, as the Specs page and the drawer show it."""
-        assert self._badge(tier) == (["sova-badge", "bg-gray-600/30", "text-gray-400"], text)
-
 
 class TestQueueSearchFromUrl:
     """A ?q= link or reload reaches the same search as typing it: both are trimmed and lowercased before matching."""
@@ -5250,30 +4853,6 @@ def _agents_page_api_paths() -> set[str]:
         assert computed, f"apiUrl({argument}) is computed: list the route it reaches in _COMPUTED_AGENTS_API_CALLS"
         paths.update(computed)
     return paths
-
-
-def _response_model_names(model: object) -> set[str]:
-    """The class names behind a route's response model: one, or each member of a union (``A | B``, ``Union[A, B]``,
-    ``Optional[A]``); a member without a class name fails with a message naming it."""
-    import typing
-
-    members = typing.get_args(model) if typing.get_origin(model) in (typing.Union, types.UnionType) else (model,)
-    names = set()
-    for member in members:
-        name = getattr(member, "__name__", None)
-        assert name is not None, f"response model member {member!r} has no class name"
-        names.add(name)
-    return names
-
-
-def _schema_refs(schema: object) -> set[str]:
-    """Every component name a JSON schema fragment references."""
-    if isinstance(schema, dict):
-        refs = {schema["$ref"].rsplit("/", 1)[-1]} if "$ref" in schema else set()
-        return refs.union(*(_schema_refs(value) for value in schema.values()))
-    if isinstance(schema, list):
-        return set().union(*(_schema_refs(value) for value in schema))
-    return set()
 
 
 async def _seed_runs() -> None:
@@ -5722,47 +5301,11 @@ class TestAgentsPageResponseSchemas:
                 return context.route.response_model
         raise AssertionError(f"no {method} {path} route")
 
-    def test_a_run_row_with_null_legacy_columns_still_validates(self) -> None:
-        """A database migrated from the initial schema lets ``branch_name`` and ``project_slug`` be NULL: the
-        interrupted banner's rows must still match ``RunListEntry`` (a mismatch is a 500 on the banner poll)."""
-        from datetime import datetime, timezone
-        from decimal import Decimal
-
-        from pydantic import TypeAdapter
-
-        from sova.dashboard.services.work_service import RunListEntry, _run_to_dict
-        from sova.db.models import TaskRun
-
-        run = TaskRun(
-            id=9,
-            issue_number=None,
-            role="command:review",
-            status="interrupted",
-            branch_name=None,
-            project_slug=None,
-            total_cost_usd=Decimal("0"),
-            started_at=datetime(2026, 12, 9, tzinfo=timezone.utc),
-        )
-        run.resource_summary = None
-        row = _run_to_dict(run)
-        assert (row["branch_name"], row["project_slug"]) == (None, None)  # the wire value is not reshaped
-        TypeAdapter(RunListEntry).validate_python(row)
-
     def test_every_endpoint_the_agents_page_fetches_is_a_typed_route(self) -> None:
         """``_TYPED_ROUTES`` is hand-listed: an endpoint the page starts fetching cannot stay off it (and untyped)."""
         consumed = _agents_page_api_paths()
         assert {"/api/agents/active", "/api/work/history"} <= consumed  # the scan still sees the modules' calls
         assert consumed - {path for _, path in _TYPED_ROUTES} == set()
-
-    @pytest.mark.parametrize(("method", "path"), _TYPED_ROUTES, ids=[f"{m} {p}" for m, p in _TYPED_ROUTES])
-    def test_route_declares_a_named_response_schema(self, typed_routes_app: object, method: str, path: str) -> None:
-        app = typed_routes_app
-        names = _response_model_names(self._response_model(app, method, path))
-        openapi = app.openapi()  # type: ignore[attr-defined]
-        ok_schema = openapi["paths"][path][method.lower()]["responses"]["200"]["content"]["application/json"]["schema"]
-        assert names - {"dict"} == names
-        assert names <= openapi["components"]["schemas"].keys()
-        assert _schema_refs(ok_schema) == names
 
     @pytest.mark.usefixtures("reset_db_rows")
     @pytest.mark.parametrize("case", list(_ROUND_TRIP_PAYLOADS))

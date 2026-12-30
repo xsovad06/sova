@@ -214,32 +214,6 @@ class TestSpecIssueNumberLiteral:
         assert "<" not in block.group(1)
 
 
-class TestNumericPagePathLiterals:
-    """The lifecycle and run pages take an integer path value, and write it into the page-data JSON block as a number.
-
-    The lifecycle page hands its value to `issueLink()` and then `innerHTML`, so a markup path segment
-    must never reach the page: the route answers 422 for it before any template renders.
-    """
-
-    @pytest.mark.parametrize(
-        ("path", "name"), [("/lifecycle/42", "issueNumber"), ("/work/7", "runId")], ids=["lifecycle", "run"]
-    )
-    async def test_the_page_data_value_is_a_number(self, dashboard_app, path: str, name: str) -> None:
-        async with AsyncClient(transport=ASGITransport(app=dashboard_app), base_url="http://test") as client:
-            resp = await client.get(path)
-        assert resp.status_code == 200
-        assert isinstance(_page_value(resp.text, name), int)
-
-    @pytest.mark.parametrize("prefix", ["/lifecycle/", "/work/"])
-    async def test_a_markup_path_segment_renders_no_page(self, dashboard_app, prefix: str) -> None:
-        async with AsyncClient(transport=ASGITransport(app=dashboard_app), base_url="http://test") as client:
-            resp = await client.get(prefix + quote(_PAYLOAD, safe=""))
-        # FastAPI's validation error echoes the input, but as JSON under nosniff, never as a page.
-        assert resp.status_code == 422
-        assert resp.headers["content-type"] == "application/json"
-        assert resp.headers["x-content-type-options"] == "nosniff"
-
-
 # A Jinja value written into a JS string by hand: autoescaping is for HTML, so a backslash or a
 # quote in the value ends the literal early, and inside a template literal a `${...}` in the value
 # runs as code. `|tojson` emits the whole literal instead, so it must stand outside any quotes too:

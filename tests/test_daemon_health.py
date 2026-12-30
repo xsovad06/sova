@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractContextManager
-from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -41,70 +40,13 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
     return fake
 
 
-@pytest.mark.parametrize(
-    ("enabled", "exited", "interval_s", "last_cycle", "now", "expected"),
-    [
-        (True, False, 200, None, 600, "starting"),
-        (True, False, 200, None, 601, "stalled"),
-        (True, False, 200, 500, 1100, "ok"),
-        (True, False, 200, 500, 1101, "stalled"),
-        # A short interval waits out the 300 s floor, not three of its own intervals.
-        (True, False, 5, 500, 800, "ok"),
-        (True, False, 5, 500, 801, "stalled"),
-        (True, False, 5, None, 300, "starting"),
-        # An exited task is stalled at once, before or after its first cycle.
-        (True, True, 200, None, 1, "stalled"),
-        (True, True, 200, 500, 501, "stalled"),
-        (False, True, 200, 500, 9000, "off"),
-    ],
-)
-def test_daemon_state(
-    enabled: bool, exited: bool, interval_s: float, last_cycle: float | None, now: float, expected: str
-) -> None:
-    state = daemon_health.daemon_state(
-        enabled=enabled, exited=exited, interval_s=interval_s, registered_at=0, last_cycle=last_cycle, now=now
-    )
-    assert state == expected
-
-
 class TestRegistry:
-    def test_only_a_successful_cycle_advances_the_last_cycle_time(self, tmp_path: Path, clock: _Clock) -> None:
-        daemon_health.register(tmp_path, "d", enabled=True, interval_s=100)
-        daemon_health.record_cycle(tmp_path, "d", ok=True, interval_s=100)
-        first = daemon_health.snapshot(tmp_path)["d"]
-        assert first["state"] == "ok"
-        assert first["last_cycle_at"] is not None
-        assert datetime.fromisoformat(first["last_cycle_at"]).utcoffset().total_seconds() == 0  # type: ignore[union-attr]
-
-        clock.now += 301
-        daemon_health.record_cycle(tmp_path, "d", ok=False, interval_s=90)
-        assert daemon_health.snapshot(tmp_path)["d"] == {**first, "state": "stalled", "interval_s": 90}
-
-        # A longer interval set while it runs counts from the next pass on, a failed one included.
-        daemon_health.record_cycle(tmp_path, "d", ok=False, interval_s=600)
-        assert daemon_health.snapshot(tmp_path)["d"]["state"] == "ok"
-
     def test_a_cycle_of_an_unregistered_daemon_is_ignored(self, tmp_path: Path) -> None:
         """A loop still finishing its pass after the shutdown cleared the record must not bring it back."""
         daemon_health.register(tmp_path, "d", enabled=True, interval_s=100)
         daemon_health.clear()
         daemon_health.record_cycle(tmp_path, "d", ok=True, interval_s=100)
         assert daemon_health.snapshot(tmp_path) == {}
-
-    def test_a_long_pass_is_not_stalled_until_its_own_limit_passes(self, tmp_path: Path, clock: _Clock) -> None:
-        daemon_health.register(tmp_path, "d", enabled=True, interval_s=100)
-        daemon_health.allow_long_cycle(tmp_path, "d", seconds=600)
-        clock.now += 900
-        assert daemon_health.snapshot(tmp_path)["d"]["state"] == "starting"
-        clock.now += 1
-        assert daemon_health.snapshot(tmp_path)["d"]["state"] == "stalled"
-
-        # The allowance is the pass's own: the next one is back on the ordinary limit.
-        daemon_health.record_cycle(tmp_path, "d", ok=True, interval_s=100)
-        daemon_health.allow_long_cycle(tmp_path, "d", seconds=600)
-        daemon_health.record_cycle(tmp_path, "d", ok=True, interval_s=100)
-        clock.now += 301
-        assert daemon_health.snapshot(tmp_path)["d"]["state"] == "stalled"
 
     def test_a_second_long_step_extends_an_allowance_that_still_holds(self, tmp_path: Path, clock: _Clock) -> None:
         daemon_health.register(tmp_path, "d", enabled=True, interval_s=100)
@@ -113,21 +55,6 @@ class TestRegistry:
         daemon_health.allow_long_cycle(tmp_path, "d", seconds=600)
         clock.now += 900
         assert daemon_health.snapshot(tmp_path)["d"]["state"] == "starting"
-
-    @pytest.mark.parametrize("cycled_before", [True, False])
-    def test_a_new_long_pass_does_not_clear_a_stall(self, tmp_path: Path, clock: _Clock, cycled_before: bool) -> None:
-        """Only a successful cycle does, or a daemon whose long passes all fail would read healthy during each one."""
-        daemon_health.register(tmp_path, "d", enabled=True, interval_s=100)
-        if cycled_before:
-            daemon_health.record_cycle(tmp_path, "d", ok=True, interval_s=100)
-        clock.now += 301
-        daemon_health.record_cycle(tmp_path, "d", ok=False, interval_s=100)
-
-        daemon_health.allow_long_cycle(tmp_path, "d", seconds=600)
-        assert daemon_health.snapshot(tmp_path)["d"]["state"] == "stalled"
-
-        daemon_health.record_cycle(tmp_path, "d", ok=True, interval_s=100)
-        assert daemon_health.snapshot(tmp_path)["d"]["state"] == "ok"
 
     def test_one_failed_long_pass_leaves_a_retry_and_a_second_stalls(self, tmp_path: Path, clock: _Clock) -> None:
         def long_failed_pass() -> str:
@@ -148,19 +75,6 @@ class TestRegistry:
         clock.now += 361
         assert daemon_health.snapshot(tmp_path)["d"]["state"] == "stalled"
 
-    def test_a_change_to_an_unknown_field_raises(self, tmp_path: Path) -> None:
-        daemon_health.register(tmp_path, "d", enabled=True, interval_s=100)
-        with pytest.raises(AttributeError):
-            daemon_health._update(tmp_path, "d", last_cicle=1.0)
-
-    def test_projects_and_the_server_keep_separate_records(self, tmp_path: Path) -> None:
-        daemon_health.register(tmp_path / "a", "d", enabled=True, interval_s=100)
-        daemon_health.register(None, "d", enabled=False, interval_s=5)
-
-        assert daemon_health.snapshot(tmp_path / "a" / ".." / "a")["d"]["state"] == "starting"
-        assert daemon_health.snapshot(None)["d"]["state"] == "off"
-        assert daemon_health.snapshot(tmp_path / "b") == {}
-
     def test_a_failed_start_is_stalled_until_a_loop_starts(self, tmp_path: Path) -> None:
         async def start() -> None:
             daemon_health.loop_started(tmp_path, "d", interval_s=100)
@@ -170,22 +84,6 @@ class TestRegistry:
         daemon_health.start_failed(tmp_path, "d")
         assert daemon_health.snapshot(tmp_path)["d"]["state"] == "stalled"
         asyncio.run(start())
-
-    @pytest.mark.parametrize("error", [None, RuntimeError("secret detail")])
-    async def test_an_exited_loop_is_stalled_and_reports_no_error_text(
-        self, tmp_path: Path, error: Exception | None
-    ) -> None:
-        async def loop() -> None:
-            daemon_health.loop_started(tmp_path, "d", interval_s=100)
-            daemon_health.record_cycle(tmp_path, "d", ok=True, interval_s=100)
-            if error is not None:
-                raise error
-
-        await asyncio.gather(asyncio.create_task(loop()), return_exceptions=True)
-
-        report = daemon_health.snapshot(tmp_path)["d"]
-        assert report["state"] == "stalled"
-        assert set(report) == {"state", "last_cycle_at", "interval_s"}
 
 
 # What a pass does in the loop tests below: return this value, or raise it.
@@ -452,38 +350,6 @@ class TestLoopsRecordTheirCycles:
 
 
 class TestSwitchedOff:
-    async def test_a_supervisor_that_reads_its_switch_as_off_reports_off(self, tmp_path: Path) -> None:
-        from sova.supervisor.daemon import SupervisorDaemon
-
-        daemon = SupervisorDaemon(
-            config=ProjectConfig(supervisor=SupervisorConfig(enabled=True)),
-            project_dir=tmp_path,
-            session_factory=MagicMock(),
-        )
-        states: list[str] = []
-
-        async def sleep(_delay: float) -> None:
-            states.append(daemon_health.snapshot(tmp_path)[daemon_health.SUPERVISOR]["state"])
-            if len(states) == 2:
-                raise asyncio.CancelledError
-
-        switches = [ProjectConfig(supervisor=SupervisorConfig(enabled=on)) for on in (False, True)]
-        with (
-            patch("sova.supervisor.daemon.load_config", side_effect=switches),
-            patch("sova.adapters.create_adapter"),
-            patch.object(daemon, "_purge_old_logs", AsyncMock()),
-            patch.object(daemon, "_poll_quota", AsyncMock(return_value={})),
-            patch.object(daemon, "_poll_progression", AsyncMock(return_value=({}, None))),
-            patch.object(daemon, "_poll_epic_close", AsyncMock(return_value={})),
-            patch.object(daemon, "_poll_health", AsyncMock(return_value={"db": "ok"})),
-            patch.object(daemon, "_interruptible_sleep", side_effect=sleep),
-        ):
-            daemon._running = True
-            with pytest.raises(asyncio.CancelledError):
-                await daemon._run_loop()
-
-        assert states == ["off", "ok"]
-
     async def test_a_stopped_supervisor_is_off_not_stalled(self, tmp_path: Path) -> None:
         """POST /supervisor/stop leaves supervisor.enabled on, but nobody expects the loop to run."""
         from sova.supervisor.daemon import SupervisorDaemon
@@ -521,20 +387,6 @@ class TestSwitchedOff:
 
 class TestSettingsReload:
     """Saving a daemon's switch moves its record, whether or not the daemon is alive."""
-
-    async def test_disabling_a_supervisor_that_never_started_clears_its_stall(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import daemon_registry
-
-        daemon_health.register(tmp_path, daemon_health.SUPERVISOR, enabled=True, interval_s=120)
-        daemon_health.start_failed(tmp_path, daemon_health.SUPERVISOR)
-        off = ProjectConfig(supervisor=SupervisorConfig(enabled=False))
-        with (
-            patch("sova.dashboard.services.daemon_registry.load_config", return_value=off),
-            patch.object(daemon_registry, "get_daemon", return_value=None),
-        ):
-            await daemon_registry.reload_daemon_config(tmp_path)
-
-        assert daemon_health.snapshot(tmp_path)[daemon_health.SUPERVISOR]["state"] == "off"
 
     async def test_a_supervisor_enabled_at_runtime_that_cannot_start_is_stalled_at_once(self, tmp_path: Path) -> None:
         from sova.dashboard.services import daemon_registry

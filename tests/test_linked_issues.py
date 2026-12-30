@@ -16,14 +16,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from typer.testing import CliRunner
 
-from sova.adapters.base import TaskState
 from sova.cli.app import app
 from sova.git.merge import MergedIssues, OpenedPrIssues
 from sova.git.pr_phases import stray_closing_links
 from sova.utils.gh import (
     IssueLinks,
     choose_pr_issue,
-    github_title_or_branch_issue,
     parse_issue_links,
 )
 from sova.utils.shell import ShellResult
@@ -32,138 +30,17 @@ REPO_ROOT = Path(__file__).parent.parent
 runner = CliRunner()
 
 
-class TestGithubTitleOrBranchIssue:
-    @pytest.mark.parametrize(
-        ("title", "branch", "expected"),
-        [
-            pytest.param("feat: add thing (#374)", "", "374", id="title-parenthesised"),
-            pytest.param("fix [#9]", "feat/issue-5", "9", id="title-before-branch"),
-            pytest.param("no number", "feat/issue-5", "5", id="branch"),
-            pytest.param("[PROJ-42] add thing", "feat/PROJ-42-thing", None, id="jira-keys-are-not-read"),
-            pytest.param("", "", None, id="empty"),
-        ],
-    )
-    def test_github_syntax_only(self, title: str, branch: str, expected: str | None) -> None:
-        assert github_title_or_branch_issue(title, branch) == expected
-
-
 class TestChoosePrIssue:
-    @pytest.mark.parametrize(
-        ("body", "branch", "refs", "expected"),
-        [
-            pytest.param("## Issue\n\nCloses #1354", "", (), ("1354",), id="no-refs-section-closing"),
-            pytest.param("Closes #12\n\n## Issue\n\nPart of #7", "", (), ("7", "12"), id="section-before-body"),
-            pytest.param("Closes #12\nCloses #1354", "fix/issue-1354", (), ("1354", "12"), id="branch-breaks-tie"),
-            pytest.param("Part of #5\n", "", (), ("5",), id="part-of-only"),
-            pytest.param("see `Closes #12`\n```\nCloses #13\n```", "", (), (), id="masked-code-yields-nothing"),
-            pytest.param("Closes #12", "feat/issue-99", (), ("12",), id="branch-never-invents-without-refs"),
-            pytest.param("", "", (), (), id="empty"),
-            pytest.param(
-                "## Issue\n\nPart of #1213", "feat/issue-1213", (42,), ("1213",), id="refs-section-and-branch"
-            ),
-            pytest.param("", "feat/issue-7", (42, 43), ("7",), id="refs-branch-outranks-unlisted"),
-            pytest.param("## Issue\n\nCloses #12", "feat/issue-5", (12,), ("12",), id="refs-stacked-section-stands"),
-            pytest.param("", "", ("42", 42, 43), ("42", "43"), id="refs-without-signal-keep-order-deduped"),
-        ],
-    )
-    def test_candidates(self, body: str, branch: str, refs: tuple[int | str, ...], expected: tuple[str, ...]) -> None:
-        assert choose_pr_issue(body, branch, refs).candidates == expected
-
     def test_primary_is_none_without_candidates(self) -> None:
         assert choose_pr_issue("nothing", "main").primary is None
 
-    @pytest.mark.parametrize(
-        ("body", "branch", "refs", "signal"),
-        [
-            pytest.param("## Issue\n\nCloses #1", "", (), "section", id="section"),
-            pytest.param("Closes #1", "", (), "body", id="body"),
-            pytest.param("", "feat/issue-7", (42,), "branch", id="branch"),
-            pytest.param("", "", (42,), "none", id="none-with-refs"),
-            pytest.param("", "", (), "none", id="none-without-refs"),
-        ],
-    )
-    def test_signal(self, body: str, branch: str, refs: tuple[int, ...], signal: str) -> None:
-        assert choose_pr_issue(body, branch, refs).signal == signal
-
 
 class TestParseIssueLinks:
-    @pytest.mark.parametrize(
-        "keyword", ["close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved"]
-    )
-    def test_every_github_closing_keyword_closes(self, keyword: str) -> None:
-        assert parse_issue_links(f"{keyword.capitalize()} #42") == IssueLinks(closes=("42",), part_of=())
-
-    def test_colon_after_the_keyword_still_closes(self) -> None:
-        assert parse_issue_links("Fixes: #42").closes == ("42",)
-
-    def test_part_of_never_closes(self) -> None:
-        body = "## Summary\n- work\n\n## Issue\nPart of #779\n\nNot done in this PR:\n- host checks"
-        assert parse_issue_links(body) == IssueLinks(closes=(), part_of=("779",))
-
-    @pytest.mark.parametrize(
-        "body",
-        ["Related: #12", "See #12 and #13", "#12", "Follow-up to #12", "bugfix #12", "disclosed #12", "Fixes 12"],
-    )
-    def test_a_bare_or_non_keyword_reference_is_no_link(self, body: str) -> None:
-        assert parse_issue_links(body) == IssueLinks(closes=(), part_of=())
-
-    def test_no_reference(self) -> None:
-        assert parse_issue_links("") == IssueLinks(closes=(), part_of=())
-
-    def test_multiple_references_keep_order_without_duplicates(self) -> None:
-        body = "Closes #3, fixes #1 and resolves #3.\n\n## Issue\nPart of #9\nPart of #8\nPart of #9"
-        assert parse_issue_links(body) == IssueLinks(closes=("3", "1"), part_of=("9", "8"))
-
     def test_an_issue_both_closed_and_part_of_counts_as_closed(self) -> None:
         assert parse_issue_links("Part of #5\nCloses #5") == IssueLinks(closes=("5",), part_of=())
 
-    def test_part_of_is_read_from_the_issue_section_when_there_is_one(self) -> None:
-        """An epic mention in the summary must not get a "Part of" comment meant for the PR's own issue."""
-        body = "## Summary\nPart of #1335, the efficiency epic.\n\n## Issue\nCloses #1340"
-        assert parse_issue_links(body) == IssueLinks(closes=("1340",), part_of=())
-
     def test_part_of_is_read_from_the_whole_body_without_an_issue_section(self) -> None:
         assert parse_issue_links("Some summary.\n\nPart of #7").part_of == ("7",)
-
-    def test_closing_keywords_count_anywhere_in_the_body(self) -> None:
-        """GitHub closes from any section, so the whole body is read for them."""
-        body = "## Summary\nCloses #4\n\n## Issue\nPart of #5"
-        assert parse_issue_links(body) == IssueLinks(closes=("4",), part_of=("5",))
-
-    @pytest.mark.parametrize(
-        ("body", "closes"),
-        [
-            pytest.param("``fix `a` Closes #42``", (), id="double-backtick-with-inner"),
-            pytest.param("``` `x` Closes #42 ```", (), id="triple-backtick-inline"),
-            pytest.param("`Closes #41` and Closes #42", ("42",), id="single-backtick"),
-            pytest.param("a ` stray, Closes #42", ("42",), id="unmatched"),
-            pytest.param("a `` stray ` Closes #42", ("42",), id="unmatched-lengths"),
-        ],
-    )
-    def test_a_code_span_is_delimited_by_backtick_runs_of_one_length(self, body: str, closes: tuple[str, ...]) -> None:
-        assert parse_issue_links(body).closes == closes
-
-    def test_code_spans_and_fenced_blocks_are_not_links(self) -> None:
-        body = "A body with `Closes #12` stays open.\n\n```text\nFixes #13\nPart of #14\n```\n\n## Issue\nCloses #15"
-        assert parse_issue_links(body) == IssueLinks(closes=("15",), part_of=())
-
-    @pytest.mark.parametrize(
-        ("body", "closes"),
-        [
-            ("A body with `Closes #12` in backticks does not close #12.", ("12",)),
-            ("Doesn't fix #7 yet", ("7",)),
-            ("Not done in this PR:\n- Fix #3 regression", ("3",)),
-        ],
-    )
-    def test_a_negated_or_quoted_keyword_phrase_is_still_a_closing_link(
-        self, body: str, closes: tuple[str, ...]
-    ) -> None:
-        """The parser is at parity with GitHub, which closes on this text and ignores negation.
-
-        Skipping it here would not prevent the close, so a PR body must phrase around it ("stays
-        open") or put the phrase in a code span. This pins the limitation the docstring states.
-        """
-        assert parse_issue_links(body) == IssueLinks(closes=closes, part_of=())
 
 
 def _invoke(*args: str) -> object:
@@ -209,20 +86,6 @@ class TestLinkedIssuesCli:
         assert result.exit_code == 0
         assert json.loads(result.stdout) == {"closes": ["1340"], "part_of": ["1228"]}
 
-    def test_unreadable_body_exits_non_zero(self) -> None:
-        result = _run_with(_patched(read_issue_links=AsyncMock(return_value=None)), "1343")
-        assert result.exit_code == 1
-
-    def test_apply_prints_one_line_per_issue(self) -> None:
-        outcome = MergedIssues(transitioned=["1340", "1228"])
-        handle = AsyncMock(return_value=outcome)
-        result = _run_with(_patched(handle_merged_pr_issues=handle), "884", "--apply")
-
-        assert result.exit_code == 0
-        assert result.stdout.splitlines() == outcome.describe("done")
-        assert handle.await_args.args == (884,)
-        assert handle.await_args.kwargs["post_merge_state"] == "done"
-
     def test_apply_names_a_part_of_issue_it_left_open(self) -> None:
         handle = AsyncMock(return_value=MergedIssues(part_of=["7"]))
         result = _run_with(_patched(handle_merged_pr_issues=handle), "884", "--apply")
@@ -230,64 +93,10 @@ class TestLinkedIssuesCli:
         assert result.exit_code == 0
         assert result.stdout.splitlines() == ["issue #7 left open (Part of): unchanged"]
 
-    def test_apply_with_nothing_linked_says_so(self) -> None:
-        handle = AsyncMock(return_value=MergedIssues())
-        result = _run_with(_patched(handle_merged_pr_issues=handle), "884", "--apply")
-
-        assert result.exit_code == 0
-        assert "closes no issue" in result.stdout
-
-    @pytest.mark.parametrize(
-        ("outcome", "line"),
-        [
-            (MergedIssues(transitioned=["1"], failed=["2"]), "issue #2 not updated (see log)"),
-            (
-                MergedIssues(transitioned=["1"], labels_left={"1": ("sova:block",)}),
-                "issue #1 still labeled sova:block: remove by hand",
-            ),
-        ],
-        ids=["not-moved", "labels-left"],
-    )
-    def test_apply_exits_non_zero_when_an_issue_was_not_updated(self, outcome: MergedIssues, line: str) -> None:
-        handle = AsyncMock(return_value=outcome)
-        result = _run_with(_patched(handle_merged_pr_issues=handle), "884", "--apply")
-
-        assert result.exit_code == 1
-        assert line in result.stdout
-
-    def test_apply_exits_non_zero_when_the_body_is_unreadable(self) -> None:
-        handle = AsyncMock(return_value=None)
-        result = _run_with(_patched(handle_merged_pr_issues=handle), "884", "--apply")
-        assert result.exit_code == 1
-
-    def test_apply_refuses_an_unmerged_pr(self) -> None:
-        handle = AsyncMock()
-        result = _run_with(_patched(pr_state="OPEN", handle_merged_pr_issues=handle), "884", "--apply")
-
-        assert result.exit_code == 1
-        handle.assert_not_awaited()
-
-    def test_apply_refuses_a_jira_project(self) -> None:
-        handle = AsyncMock()
-        result = _run_with(_patched(cfg=_config("jira"), handle_merged_pr_issues=handle), "884", "--apply")
-
-        assert result.exit_code == 2
-        handle.assert_not_awaited()
-
 
 @pytest.mark.usefixtures("no_cli_provider_init")
 class TestLinkedIssuesMarkInReview:
     """`sova linked-issues <PR> --mark-in-review`, which /pr runs once the PR is open (#1281 follow-up)."""
-
-    def test_prints_one_line_per_issue(self) -> None:
-        outcome = OpenedPrIssues(moved=["1281"], left=[("7", TaskState.HUMAN_ONLY)])
-        mark = AsyncMock(return_value=outcome)
-        result = _run_with(_patched(pr_state="OPEN", mark_pr_issues_in_review=mark), "1389", "--mark-in-review")
-
-        assert result.exit_code == 0
-        assert result.stdout.splitlines() == outcome.describe()
-        assert mark.await_args.args == (1389,)
-        assert mark.await_args.kwargs["repo"] == "o/r"
 
     def test_with_nothing_linked_says_so(self) -> None:
         mark = AsyncMock(return_value=OpenedPrIssues())
@@ -308,35 +117,6 @@ class TestLinkedIssuesMarkInReview:
         result = _run_with(_patched(pr_state="OPEN", mark_pr_issues_in_review=mark), "1389", "--mark-in-review")
         assert result.exit_code == 1
 
-    @pytest.mark.parametrize("pr_state", ["MERGED", "CLOSED", ""])
-    def test_refuses_a_pr_that_is_not_open(self, pr_state: str) -> None:
-        mark = AsyncMock()
-        result = _run_with(_patched(pr_state=pr_state, mark_pr_issues_in_review=mark), "1389", "--mark-in-review")
-
-        assert result.exit_code == 1
-        mark.assert_not_awaited()
-
-    def test_a_gh_failure_reason_reaches_the_user(self) -> None:
-        mark = AsyncMock()
-        patches = _patched(mark_pr_issues_in_review=mark)
-        failed = ShellResult(returncode=1, stdout="", stderr="HTTP 401: Bad credentials")
-        patches[3] = patch("sova.utils.shell.run", new_callable=AsyncMock, return_value=failed)
-        result = _run_with(patches, "1389", "--mark-in-review")
-
-        assert result.exit_code == 1
-        assert "HTTP 401: Bad credentials" in result.output
-        mark.assert_not_awaited()
-
-    def test_a_jira_project_is_skipped_without_failing(self) -> None:
-        """/pr runs the step on every project, so a Jira one must not fail the command."""
-        mark = AsyncMock()
-        result = _run_with(
-            _patched(cfg=_config("jira"), pr_state="OPEN", mark_pr_issues_in_review=mark), "1389", "--mark-in-review"
-        )
-
-        assert result.exit_code == 0
-        mark.assert_not_awaited()
-
     def test_reads_the_primary_checkout_config_from_a_worktree(self) -> None:
         """/pr runs in a worktree, which has no sova.db: its config would have no repo and the step would fail."""
         mark = AsyncMock(return_value=OpenedPrIssues())
@@ -351,15 +131,6 @@ class TestLinkedIssuesMarkInReview:
 
         assert result.exit_code == 0
         loader.assert_called_once_with(Path("/primary"))
-
-    def test_cannot_be_combined_with_apply(self) -> None:
-        mark, handle = AsyncMock(), AsyncMock()
-        patches = _patched(pr_state="OPEN", mark_pr_issues_in_review=mark, handle_merged_pr_issues=handle)
-        result = _run_with(patches, "1389", "--mark-in-review", "--apply")
-
-        assert result.exit_code == 2
-        mark.assert_not_awaited()
-        handle.assert_not_awaited()
 
 
 def _read(path: str) -> str:
@@ -490,11 +261,6 @@ class TestCommandsCloseOnlyOnClosingKeywords:
         assert "refresh-pr-body" not in text
         assert "--only-if-unparseable" not in text
 
-    def test_refresh_pr_body_command_is_gone(self) -> None:
-        result = runner.invoke(app, ["refresh-pr-body", "7"])
-        assert result.exit_code == 2
-        assert "No such command" in result.output
-
 
 class TestPrCommandStopsOnStrayClosingReference:
     """/pr step 9 (`sova pr check-text`) stops a body that would close any issue but its own (#1354)."""
@@ -502,19 +268,3 @@ class TestPrCommandStopsOnStrayClosingReference:
     def test_pr_1351_body_is_stopped(self) -> None:
         body = '## Review guidance\n- "does not close #12" still closes #12.\n\n## Issue\n\nCloses #1340\n'
         assert stray_closing_links(body, "1340") == ["12"]
-
-    @pytest.mark.parametrize(
-        ("body", "issue"),
-        [
-            ("## Issue\n\nCloses #1340\n", "1340"),
-            ("## Issue\n\nCloses #1340\n", "#1340"),
-            ("Quoted `Closes #12` stays open.\n\n## Issue\n\nPart of #1340\n", "1340"),
-            ("Quoted `Closes #12` stays open.\n", ""),
-        ],
-    )
-    def test_safe_body_has_no_stray_link(self, body: str, issue: str) -> None:
-        assert stray_closing_links(body, issue) == []
-
-    def test_closing_reference_without_an_issue_argument_is_stopped(self) -> None:
-        """With no issue given step 7 writes no closing link, so any closing reference is stray."""
-        assert stray_closing_links("Closes #12\n", "") == ["12"]

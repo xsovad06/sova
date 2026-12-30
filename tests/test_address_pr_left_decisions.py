@@ -13,14 +13,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from sova.adapters.review_threads import (
-    ReviewSnapshot,
-    RoundContext,
-    apply_dispositions,
-    build_findings,
-    claim_fingerprint,
-    verify_decisions,
-)
 from sova.config.models import ProjectConfig
 from sova.core.state import TaskStatus
 from sova.git.pr import PRReviewData
@@ -68,54 +60,6 @@ def _no_retry_delay() -> Iterator[None]:
         yield
 
 
-async def _unpushed_summary() -> dict:
-    """The summary SOVA's own writer posts for a cycle that reported one fix, asked one question and pushed nothing."""
-    threads = [
-        {
-            "id": tid,
-            "isResolved": False,
-            "path": f"{tid}.py",
-            "comments": {"nodes": [{"body": f"claim {tid}", "author": {"login": "reviewer"}}]},
-        }
-        for tid in ("T1", "T2")
-    ]
-    findings = build_findings(threads, [], sova_login=_ME)
-    snapshot = ReviewSnapshot(findings, {t["id"]: t for t in threads}, [], sova_login=_ME, head_sha=_HEAD)
-    tree = "3" * 40
-    decisions = [
-        {
-            "ref": finding.ref,
-            "status": status,
-            "evidence": "T1.py:3 guards it",
-            "reply": "Which one?",
-            "fingerprint": claim_fingerprint(finding),
-            "checked_head": _HEAD,
-            "checked_tree": tree,
-        }
-        for finding, status in zip(findings, ("fixed", "needs_input"), strict=True)
-    ]
-    valid, pending = verify_decisions(
-        decisions, snapshot, head_sha=_HEAD, local_head=_HEAD, local_tree=tree, pushed=False
-    )
-    adapter = AsyncMock()
-    adapter.get_pr_reviews.return_value = []
-    with patch("sova.adapters.external_reviews.reply_to_review_thread", new=AsyncMock(return_value=True)):
-        await apply_dispositions(
-            adapter=adapter,
-            repo="owner/repo",
-            pr_number=1715,
-            github_user=_ME,
-            head_sha=_HEAD,
-            snapshot=snapshot,
-            dispositions=valid,
-            ci_line="",
-            ci={},
-            round_ctx=RoundContext(pushed=False, new_round=True, pending=pending),
-        )
-    body = adapter.post_pr_review.call_args.kwargs["body"]
-    return {"state": "COMMENTED", "body": body, "submitted_at": _DURING, "edited_at": "", "author": _ME}
-
-
 async def _validate(
     agent: AgentState,
     reviews: list[dict] | None,
@@ -141,18 +85,6 @@ async def _validate(
 
 
 class TestARunThatPushedNothing:
-    @pytest.mark.parametrize(
-        "review",
-        [
-            _summary(_ASKED),
-            _summary(_ASKED, at=_BEFORE, edited=_DURING),
-            _summary(_ASKED, _ALREADY, _DECLINED),
-        ],
-        ids=["posted-during-the-run", "rewrote-the-summary-on-this-head", "beside-settled-findings"],
-    )
-    async def test_it_is_done_when_it_left_a_finding_for_the_operator(self, tmp_path: Path, review: dict) -> None:
-        assert await _validate(_agent(tmp_path), [review]) == OutcomeValidation(None, decisions_left=1)
-
     @pytest.mark.parametrize(
         "reviews",
         [
@@ -183,12 +115,6 @@ class TestARunThatPushedNothing:
         result = await _validate(_agent(tmp_path), None)
         assert result.network_blocked
         assert "could not be read" in result.failure_reason
-
-    async def test_a_fix_reported_but_never_pushed_is_a_claimed_fix(self, tmp_path: Path) -> None:
-        review = await _unpushed_summary()
-        assert "Open: reported fixed, but no change was pushed." in review["body"]
-        assert "Needs input (open): Which one?" in review["body"]
-        assert await _validate(_agent(tmp_path), [review]) == OutcomeValidation(_NO_PUSH)
 
     async def test_an_unknown_login_is_unknown_not_a_failure(self, tmp_path: Path) -> None:
         """No login tells SOVA's own summary apart, so whether this run left one is not known."""

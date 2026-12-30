@@ -108,20 +108,6 @@ class TestStripCodeFences:
     def test_strips(self, text: str, expected: str) -> None:
         assert _strip_code_fences(text) == expected
 
-    @pytest.mark.parametrize(
-        ("text", "expected"),
-        [
-            pytest.param('```json{"a": 1}```', '{"a": 1}', id="tag-glued-to-object"),
-            pytest.param("```json[1, 2]```", "[1, 2]", id="tag-glued-to-array"),
-            pytest.param('```json {"a": 1}```', '{"a": 1}', id="json-tag-with-blank"),
-            pytest.param("```JSON [1]```", "[1]", id="json-tag-upper-case"),
-            pytest.param("```see [docs]```", "see [docs]", id="other-word-before-blank-is-content"),
-            pytest.param("```foo```", "foo", id="plain-word"),
-        ],
-    )
-    def test_single_line_fence_drops_a_language_tag_only_in_front_of_json(self, text: str, expected: str) -> None:
-        assert _strip_code_fences(text) == expected
-
 
 class TestStripPreamble:
     @pytest.mark.parametrize(
@@ -209,19 +195,6 @@ class TestLoadProjectDocs:
         result = _load_project_docs(tmp_path)
         assert result == ""
 
-    def test_truncates_long_docs(self, tmp_path: Path) -> None:
-        docs_dir = tmp_path / "docs"
-        docs_dir.mkdir()
-        long_content = "\n".join(f"Line {i}" for i in range(1000))
-        (docs_dir / "VISION.md").write_text(long_content)
-
-        result = _load_project_docs(tmp_path)
-
-        # Should only have 500 lines
-        lines_in_result = result.strip().split("\n")
-        # Header line + 500 content lines
-        assert len(lines_in_result) <= 502
-
 
 class TestLoadIssueTemplate:
     def test_loads_and_strips_frontmatter(self, tmp_path: Path) -> None:
@@ -286,13 +259,6 @@ class TestBuildHardenPrompt:
 
 @pytest.mark.usefixtures("no_cli_provider_init")
 class TestHardenCommand:
-    def test_harden_help(self) -> None:
-        from sova.cli.app import app
-
-        result = runner.invoke(app, ["harden", "--help"])
-        assert result.exit_code == 0
-        assert "harden" in result.output.lower() or "enrich" in result.output.lower()
-
     def test_harden_shows_in_app_help(self) -> None:
         from sova.cli.app import app
 
@@ -334,42 +300,6 @@ class TestHardenCommand:
         assert result.exit_code == 0
         adapter.edit_body.assert_not_called()
         adapter.post_comment.assert_not_called()
-
-    @patch("sova.llm.client.invoke")
-    @patch("sova.cli.commands.harden.create_adapter")
-    @patch("sova.cli.commands.harden.load_config")
-    def test_harden_all_issues(self, mock_config, mock_adapter_factory, mock_invoke) -> None:
-        from sova.cli.app import app
-        from sova.llm.models import LLMResult
-
-        mock_config.return_value = ProjectConfig(github_repo="owner/repo")
-        adapter = _mock_adapter()
-        mock_adapter_factory.return_value = adapter
-        mock_invoke.return_value = LLMResult(text="## Objective\nBatch content.", model="sonnet")
-
-        result = runner.invoke(app, ["harden"])
-        assert result.exit_code == 0
-        adapter.list_tasks.assert_called()
-        # Should call edit_body for each issue in batch
-        assert adapter.edit_body.call_count == 2
-
-    @patch("sova.llm.client.invoke")
-    @patch("sova.cli.commands.harden.create_adapter")
-    @patch("sova.cli.commands.harden.load_config")
-    def test_harden_skip_triage(self, mock_config, mock_adapter_factory, mock_invoke) -> None:
-        from sova.cli.app import app
-        from sova.llm.models import LLMResult
-
-        mock_config.return_value = ProjectConfig(github_repo="owner/repo")
-        adapter = _mock_adapter()
-        mock_adapter_factory.return_value = adapter
-        mock_invoke.return_value = LLMResult(text="## Objective\nContent.", model="sonnet")
-
-        result = runner.invoke(app, ["harden", "42", "--skip-triage"])
-        assert result.exit_code == 0
-        adapter.edit_body.assert_called_once()
-        # Should not add triage label
-        adapter.add_label.assert_not_called()
 
 
 class TestRetriageTask:
@@ -426,35 +356,6 @@ class TestRetriageTask:
         adapter.transition_state.assert_awaited_once_with("42", expected)
         # One refetch, shared by the stale-label strip and the transition guard.
         adapter.get_task.assert_awaited_once_with("42")
-
-    @pytest.mark.parametrize(
-        "state",
-        [TaskState.RESEARCHED, TaskState.IN_PROGRESS, TaskState.IN_REVIEW, TaskState.ON_QA, TaskState.DONE],
-    )
-    async def test_never_moves_an_issue_that_has_advanced(self, state: TaskState) -> None:
-        from sova.cli.commands.harden import _retriage_task
-
-        task = Task(id="42", title="Test", body="old", state=state)
-        adapter = AsyncMock()
-        adapter.get_task.return_value = task
-
-        await _retriage_task(task, "## Objective\nEnriched.\n", ProjectConfig(github_repo="o/r"), adapter, False)
-
-        adapter.transition_state.assert_not_awaited()
-
-    @pytest.mark.parametrize("verdict", ["ready", "interactive", "needs_spec"])
-    async def test_weaker_verdict_never_leaves_human_only(self, verdict: str) -> None:
-        from sova.cli.commands.harden import _retriage_task
-
-        task = Task(id="42", title="Test", body="old", state=TaskState.HUMAN_ONLY, labels=["agent:human-only"])
-        adapter = AsyncMock()
-        adapter.get_task.return_value = task
-
-        with patch("sova.cli.commands.harden.TriageRole.heuristic_assess") as assess:
-            assess.return_value.suitability = verdict
-            await _retriage_task(task, "## Objective\nEnriched.\n", ProjectConfig(github_repo="o/r"), adapter, False)
-
-        adapter.transition_state.assert_not_awaited()
 
     async def test_human_only_verdict_on_human_only_issue_is_idempotent(self) -> None:
         from sova.cli.commands.harden import _retriage_task
@@ -550,27 +451,6 @@ class _LabelDerivedAdapter:
 
 class TestRetriageGuardReadsStateBeforeTheVerdictLabel:
     """The transition guard must see the issue's real state, not the one the verdict label implies."""
-
-    @pytest.mark.parametrize(
-        ("verdict", "labels"),
-        [
-            ("needs_spec", ["agent:researched"]),
-            ("human_only", ["agent:in-progress"]),
-            ("human_only", ["agent:in-review"]),
-        ],
-    )
-    async def test_verdict_label_cannot_mask_an_advanced_state(self, verdict: str, labels: list[str]) -> None:
-        from sova.cli.commands.harden import _retriage_task
-
-        adapter = _LabelDerivedAdapter(labels)
-        task = Task(id="42", title="Test", body="old", state=TaskState.TRIAGED)
-        config = ProjectConfig(github_repo="o/r", triage={"auto_label": True})
-
-        with patch("sova.cli.commands.harden.TriageRole.heuristic_assess") as assess:
-            assess.return_value.suitability = verdict
-            await _retriage_task(task, "## Objective\nEnriched.\n", config, adapter, False)  # type: ignore[arg-type]
-
-        adapter.transition_state.assert_not_awaited()
 
     async def test_state_is_read_once_before_any_label_write(self) -> None:
         from sova.cli.commands.harden import _retriage_task

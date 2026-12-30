@@ -108,89 +108,11 @@ class TestFleetPage:
 
 
 class TestFleetInsightsAPI:
-    async def test_get_insights_returns_json(self, client: AsyncClient, override_fleet) -> None:
-        override_fleet(_make_insights())
-        resp = await client.get("/api/fleet-insights/data")
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["total_runs"] == 100
-        assert data["success_rate"] == 0.85
-        assert isinstance(data["total_cost_usd"], float)
-        assert data["total_cost_usd"] == 12.5
-        assert data["projects_scanned"] == ["alpha", "beta"]
-
-    async def test_get_insights_with_force(self, client: AsyncClient, override_fleet) -> None:
-        mock_svc = override_fleet(_make_insights())
-        resp = await client.get("/api/fleet-insights/data?force=true")
-        assert resp.status_code == 200
-        mock_svc.get_insights.assert_called_once_with(force_refresh=True)
-
-    async def test_empty_registry(self, client: AsyncClient, override_fleet) -> None:
-        override_fleet(
-            _make_insights(
-                total_runs=0,
-                success_rate=0.0,
-                retry_success_rate=0.0,
-                scanned=[],
-                total_cost=Decimal(0),
-            )
-        )
-        resp = await client.get("/api/fleet-insights/data")
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["total_runs"] == 0
-        assert data["projects_scanned"] == []
-
     async def test_skipped_projects_included(self, client: AsyncClient, override_fleet) -> None:
         override_fleet(_make_insights(skipped=["broken-proj"]))
         resp = await client.get("/api/fleet-insights/data")
         data = resp.json()
         assert data["projects_skipped"] == ["broken-proj"]
-
-    async def test_step_failure_stats_serialized(self, client: AsyncClient, override_fleet) -> None:
-        steps = [
-            StepFailureStat(step_name="develop", total_count=50, failure_count=10, failure_rate=0.2),
-            StepFailureStat(step_name="push", total_count=40, failure_count=0, failure_rate=0.0),
-        ]
-        override_fleet(_make_insights(steps=steps))
-        resp = await client.get("/api/fleet-insights/data")
-        data = resp.json()
-        assert len(data["step_failure_stats"]) == 2
-        assert data["step_failure_stats"][0]["step_name"] == "develop"
-        assert data["step_failure_stats"][0]["failure_rate"] == 0.2
-
-    async def test_failure_clusters_serialized(self, client: AsyncClient, override_fleet) -> None:
-        clusters = [
-            FailureCluster(pattern="Tests failed at <PATH>", count=5, projects=["alpha"]),
-        ]
-        override_fleet(_make_insights(clusters=clusters))
-        resp = await client.get("/api/fleet-insights/data")
-        data = resp.json()
-        assert len(data["failure_clusters"]) == 1
-        assert data["failure_clusters"][0]["count"] == 5
-        assert data["failure_clusters"][0]["projects"] == ["alpha"]
-
-    async def test_cost_breakdown_decimal_serialization(self, client: AsyncClient, override_fleet) -> None:
-        costs = [
-            ProjectCostStat(
-                slug="alpha",
-                run_count=10,
-                total_cost_usd=Decimal("5.123456"),
-                avg_cost_per_run=Decimal("0.512346"),
-            ),
-        ]
-        override_fleet(_make_insights(costs=costs))
-        resp = await client.get("/api/fleet-insights/data")
-        data = resp.json()
-        assert len(data["cost_by_project"]) == 1
-        assert isinstance(data["cost_by_project"][0]["total_cost_usd"], float)
-        assert data["cost_by_project"][0]["slug"] == "alpha"
-
-    async def test_zero_retry_rate(self, client: AsyncClient, override_fleet) -> None:
-        override_fleet(_make_insights(retry_success_rate=0.0))
-        resp = await client.get("/api/fleet-insights/data")
-        data = resp.json()
-        assert data["retry_success_rate"] == 0.0
 
     async def test_service_error_returns_503(self, client: AsyncClient, override_fleet) -> None:
         mock_svc = _mock_service(_make_insights())

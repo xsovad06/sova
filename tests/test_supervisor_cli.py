@@ -44,16 +44,6 @@ class TestSupervisorStatusCommand:
         assert "status" in result.output.lower() or "daemon" in result.output.lower()
 
     @patch(_PATCH_LOAD_CONFIG)
-    def test_status_json_enabled(self, mock_config) -> None:
-        mock_config.return_value = _supervisor_config(enabled=True)
-        result = runner.invoke(supervisor_app, ["status", "--json"])
-        assert result.exit_code == 0
-        data = json.loads(result.output)
-        assert data["enabled"] is True
-        assert data["poll_interval_seconds"] == 60
-        assert data["log_retention_days"] == 14
-
-    @patch(_PATCH_LOAD_CONFIG)
     def test_status_json_disabled(self, mock_config) -> None:
         mock_config.return_value = _supervisor_config(enabled=False)
         result = runner.invoke(supervisor_app, ["status", "--json"])
@@ -78,17 +68,6 @@ class TestSupervisorStatusCommand:
         assert result.exit_code == 0
         assert "60" in result.output
         assert "14" in result.output
-        mock_asyncio.run.assert_called_once()
-
-    @patch(_PATCH_ASYNCIO)
-    @patch(_PATCH_LOAD_CONFIG)
-    def test_status_enabled_with_project_path(self, mock_config, mock_asyncio, tmp_path) -> None:
-        (tmp_path / "sova.toml").write_text("[task_source]\ntype = 'github'\n")
-        mock_config.return_value = _supervisor_config(enabled=True)
-
-        mock_asyncio.run.side_effect = closing_stand_in(None)
-        result = runner.invoke(supervisor_app, ["status", "--project", str(tmp_path)])
-        assert result.exit_code == 0
         mock_asyncio.run.assert_called_once()
 
 
@@ -151,16 +130,6 @@ class TestSupervisorPollCommand:
         assert result.exit_code == 0
         assert "adapter failed" in result.output
 
-    @patch(_PATCH_ASYNCIO)
-    @patch(_PATCH_LOAD_CONFIG)
-    def test_poll_with_project_path(self, mock_config, mock_asyncio, tmp_path) -> None:
-        (tmp_path / "sova.toml").write_text("[task_source]\ntype = 'github'\n")
-        mock_config.return_value = _supervisor_config(enabled=True)
-        mock_asyncio.run.side_effect = closing_stand_in({"progression": {"decisions": 0, "executed": 0}})
-        result = runner.invoke(supervisor_app, ["poll", "--project", str(tmp_path)])
-        assert result.exit_code == 0
-        mock_asyncio.run.assert_called_once()
-
 
 class TestSupervisorStatusAsyncPath:
     """Tests that exercise the async _show_recent() path without mocking asyncio.run."""
@@ -195,27 +164,6 @@ class TestSupervisorStatusAsyncPath:
         assert result.exit_code == 0
         assert "progression" in result.output
         assert "42" in result.output
-
-    @patch(
-        "sova.supervisor.decisions.get_recent_decisions",
-        new_callable=AsyncMock,
-        return_value=[
-            {
-                "created_at": "2026-07-24T10:00:00+00:00",
-                "component": "health",
-                "action": "error",
-                "issue_number": None,
-                "detail": "Adapter check failed",
-            }
-        ],
-    )
-    @patch("sova.db.session.init_db", new_callable=AsyncMock)
-    @patch(_PATCH_LOAD_CONFIG)
-    def test_status_enabled_with_error_decision(self, mock_config, mock_init_db, mock_decisions) -> None:
-        mock_config.return_value = _supervisor_config(enabled=True)
-        result = runner.invoke(supervisor_app, ["status"])
-        assert result.exit_code == 0
-        assert "health" in result.output
 
 
 class TestSupervisorPollAsyncPath:

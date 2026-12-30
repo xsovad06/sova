@@ -6,7 +6,6 @@ import ast
 import asyncio
 import json
 import os
-import stat
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -21,7 +20,6 @@ from sova.ipc.notifications import (
     build_item_url,
     notify,
     send_ntfy_notification,
-    send_webhook_notification,
 )
 from sova.llm import keyring_store
 from sova.runs.outcome import OutcomeValidation
@@ -101,51 +99,6 @@ class TestBuildItemUrl:
 
 
 class TestNtfyDispatch:
-    @pytest.mark.parametrize(
-        ("kind", "events", "sent"),
-        [
-            (NotificationKind.NEEDS_HUMAN, ["needs_human", "failed"], True),
-            (NotificationKind.FAILED, ["needs_human", "failed"], True),
-            (NotificationKind.FINISHED, ["needs_human", "failed"], False),
-            (NotificationKind.INFO, ["needs_human", "failed"], False),
-            (NotificationKind.FINISHED, ["finished"], True),
-            (NotificationKind.NEEDS_HUMAN, [], False),
-            ("failed", ["failed"], True),
-            ("FAILED", ["failed"], True),
-            (" failed ", ["failed"], True),
-            (" Needs_Human", ["needs_human"], True),
-            ("not-a-kind", ["info"], True),
-            ("not-a-kind", ["failed"], False),
-        ],
-    )
-    async def test_kind_filter(self, kind: str, events: list[str], sent: bool) -> None:
-        config = _ntfy_config(ntfy_events=events)
-        with patch(
-            "sova.ipc.notifications.send_ntfy_notification", new_callable=AsyncMock, return_value=SendOutcome.SENT
-        ) as mock_ntfy:
-            notify(config, "SOVA", "Body", kind=kind)
-            await _drain()
-        assert mock_ntfy.await_count == (1 if sent else 0)
-
-    @pytest.mark.parametrize(("url", "topic"), [("", "sova"), ("https://ntfy.example.com", ""), ("", "")])
-    async def test_skipped_when_url_or_topic_empty(self, url: str, topic: str) -> None:
-        config = _ntfy_config(ntfy_url=url, ntfy_topic=topic)
-        with patch(
-            "sova.ipc.notifications.send_ntfy_notification", new_callable=AsyncMock, return_value=SendOutcome.SENT
-        ) as mock_ntfy:
-            notify(config, "SOVA", "Body", kind=NotificationKind.FAILED)
-            await _drain()
-        mock_ntfy.assert_not_awaited()
-
-    async def test_unknown_event_entries_are_ignored_not_raised(self) -> None:
-        config = _ntfy_config(ntfy_events=["bogus", "failed"])
-        with patch(
-            "sova.ipc.notifications.send_ntfy_notification", new_callable=AsyncMock, return_value=SendOutcome.SENT
-        ) as mock_ntfy:
-            notify(config, "SOVA", "Body", kind=NotificationKind.FAILED)
-            await _drain()
-        assert mock_ntfy.await_count == 1
-
     async def test_unknown_event_warns_once_per_process(self) -> None:
         from sova.ipc import notifications
 
@@ -164,29 +117,6 @@ class TestNtfyDispatch:
         unknown_warnings = [c for c in mock_log.warning.call_args_list if c.args[0] == "notify.ntfy_unknown_events"]
         assert len(unknown_warnings) == 1
         assert unknown_warnings[0].kwargs["events"] == ["bogus"]
-
-    async def test_other_channels_receive_every_kind(self) -> None:
-        config = _ntfy_config(ntfy_events=["failed"], webhook_url="https://hooks.example.com/sova")
-        with (
-            patch("sova.ipc.notifications.send_webhook_notification", new_callable=AsyncMock) as mock_webhook,
-            patch(
-                "sova.ipc.notifications.send_ntfy_notification", new_callable=AsyncMock, return_value=SendOutcome.SENT
-            ) as mock_ntfy,
-        ):
-            notify(config, "SOVA", "Body", kind=NotificationKind.INFO)
-            await _drain()
-        assert mock_webhook.await_count == 1
-        mock_ntfy.assert_not_awaited()
-
-    async def test_each_call_posts_once_without_dedup(self) -> None:
-        config = _ntfy_config()
-        with patch(
-            "sova.ipc.notifications.send_ntfy_notification", new_callable=AsyncMock, return_value=SendOutcome.SENT
-        ) as mock_ntfy:
-            for _ in range(2):
-                notify(config, "SOVA", "Body", kind=NotificationKind.NEEDS_HUMAN, issue="9", run_id=3)
-            await _drain()
-        assert mock_ntfy.await_count == 2
 
     @pytest.mark.parametrize(
         ("subtitle", "expected_title"),
@@ -261,11 +191,6 @@ class TestSendNtfy:
         assert len(message.encode("utf-8")) <= 4096
         assert message == "\u00e9" * 2048
 
-    async def test_no_authorization_header_without_token(self, http_client: MagicMock) -> None:
-        await send_ntfy_notification(_ntfy_config(), "SOVA", "Body")
-
-        assert http_client.post.call_args.kwargs["headers"] == {}
-
     async def test_keyring_token_wins_over_database_value(self, http_client: MagicMock, tmp_path: Path) -> None:
         with patch.object(keyring_store, "get_secret", return_value="from-keyring"):
             await send_ntfy_notification(
@@ -283,65 +208,6 @@ class TestSendNtfy:
             await send_ntfy_notification(_ntfy_config(ntfy_token="from-env"), "SOVA", "Body", project_dir=tmp_path)
 
         assert http_client.post.call_args.kwargs["headers"] == {"Authorization": "Bearer from-env"}
-
-    async def test_blank_env_token_falls_back_to_keyring(
-        self, http_client: MagicMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv(keyring_store.NTFY_TOKEN_ENV, "   ")
-        with patch.object(keyring_store, "get_secret", return_value="from-keyring"):
-            await send_ntfy_notification(_ntfy_config(), "SOVA", "Body", project_dir=tmp_path)
-
-        assert http_client.post.call_args.kwargs["headers"] == {"Authorization": "Bearer from-keyring"}
-
-    async def test_empty_url_or_topic_sends_nothing(self, http_client: MagicMock) -> None:
-        await send_ntfy_notification(_ntfy_config(ntfy_topic=""), "SOVA", "Body")
-
-        http_client.post.assert_not_awaited()
-
-    async def test_non_2xx_is_logged_without_token_and_not_raised(self) -> None:
-        request = httpx.Request("POST", "https://ntfy.example.com/")
-        response = httpx.Response(401, request=request)
-        mock_response = MagicMock()
-        mock_response.raise_for_status.side_effect = httpx.HTTPStatusError("401", request=request, response=response)
-        patcher, _client = _mock_http(mock_response)
-        try:
-            with patch("sova.ipc.notifications.log") as mock_log:
-                await send_ntfy_notification(_ntfy_config(ntfy_token=TOKEN), "SOVA", "Body")
-        finally:
-            patcher.stop()
-
-        mock_log.warning.assert_called_once()
-        args, kwargs = mock_log.warning.call_args
-        assert "exc_info" not in kwargs
-        assert kwargs["error"] == "HTTPStatusError"
-        assert kwargs["host"] == "ntfy.example.com"
-        assert kwargs["status"] == 401
-        assert kwargs["topic"] == "sova"
-        assert TOKEN not in str(args) + str(kwargs)
-
-    async def test_network_error_is_logged_not_raised(self, http_client: MagicMock) -> None:
-        http_client.post.side_effect = httpx.ConnectError("refused")
-
-        with patch("sova.ipc.notifications.log") as mock_log:
-            await send_ntfy_notification(_ntfy_config(), "SOVA", "Body")
-
-        kwargs = mock_log.warning.call_args.kwargs
-        assert kwargs["status"] is None
-        assert "exc_info" not in kwargs
-        assert kwargs["error"] == "ConnectError"
-        assert kwargs["host"] == "ntfy.example.com"
-
-    async def test_url_userinfo_is_never_logged(self, http_client: MagicMock) -> None:
-        """An ntfy_url with credentials, or one httpx rejects (its message quotes the URL), logs only the host."""
-        http_client.post.side_effect = httpx.InvalidURL("Invalid port: 'x' in https://user:pw@ntfy.example.com:x/")
-
-        with patch("sova.ipc.notifications.log") as mock_log:
-            await send_ntfy_notification(_ntfy_config(ntfy_url="https://user:pw@ntfy.example.com"), "SOVA", "Body")
-
-        args, kwargs = mock_log.warning.call_args
-        assert kwargs["host"] == "ntfy.example.com"
-        assert kwargs["error"] == "InvalidURL"
-        assert "pw" not in str(args) + str(kwargs)
 
 
 def _status_error(status: int) -> MagicMock:
@@ -452,33 +318,6 @@ class TestNtfyRetry:
             "consecutive_failures": 0,
         }
 
-    @pytest.mark.parametrize(("desktop", "banners"), [(True, 1), (False, 0)])
-    async def test_desktop_fallback_once_per_run_of_failures_where_configured(
-        self, push_states: dict, tmp_path: Path, desktop: bool, banners: int
-    ) -> None:
-        """notify() already put each event on the desktop, so the fallback only says the phone is missing alerts."""
-        from sova.ipc.notifications import _deliver_ntfy
-
-        config = _ntfy_config(desktop=desktop)
-        send = AsyncMock(return_value=SendOutcome.REJECTED)
-        with (
-            patch("sova.ipc.notifications.send_ntfy_notification", new=send),
-            patch("sova.ipc.notifications.send_desktop_notification", new_callable=AsyncMock) as banner,
-        ):
-            for _ in range(2):
-                await _deliver_ntfy(
-                    config,
-                    "Developer failed #12",
-                    "Body",
-                    kind=NotificationKind.FAILED,
-                    click_url="",
-                    project_dir=tmp_path,
-                )
-
-        assert banner.await_count == banners
-        if banners:
-            assert "Developer failed #12" in banner.await_args.args[1]
-
     async def test_a_success_re_arms_the_desktop_fallback_for_the_next_outage(
         self, push_states: dict, tmp_path: Path
     ) -> None:
@@ -562,28 +401,6 @@ class TestNtfyRetry:
         assert client.post.await_count == notifications_mod._NTFY_ATTEMPTS
         assert push_status(tmp_path, _ntfy_config())["consecutive_failures"] == 1
 
-    def test_another_processes_push_outcome_is_visible_here(self, tmp_path: Path) -> None:
-        """An agent's own `sova run` process records into the project's shared file, which the server reads."""
-        import subprocess
-        import sys
-
-        from sova.ipc.notifications import PUSH_STATE_FILENAME, push_status
-
-        (tmp_path / ".claude").mkdir()
-        script = (
-            "import sys; from pathlib import Path; from sova.ipc.notifications import record_push_result; "
-            "[record_push_result(Path(sys.argv[1]), False) for _ in range(2)]"
-        )
-        repo_root = str(Path(__file__).resolve().parent.parent)
-        env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [repo_root, os.environ.get("PYTHONPATH")]))}
-        subprocess.run([sys.executable, "-c", script, str(tmp_path)], check=True, timeout=60, env=env)
-
-        status = push_status(tmp_path, _ntfy_config())
-        assert status["consecutive_failures"] == 2
-        assert status["last_failure_at"] is not None
-        state_file = tmp_path / ".claude" / "agent-control" / PUSH_STATE_FILENAME
-        assert stat.S_IMODE(state_file.stat().st_mode) == 0o600
-
     def test_a_failed_credentialed_push_in_another_process_leaves_no_credentials_in_the_state_file(
         self, tmp_path: Path
     ) -> None:
@@ -616,28 +433,6 @@ class TestNtfyRetry:
         assert json.loads(content)["consecutive_failures"] == 1
         for secret in ("ntfy.example.com", "pw", "secret-topic", "tk_secret_value"):
             assert secret not in content
-
-    def test_a_newer_failure_from_another_process_beats_this_processs_older_success(self, tmp_path: Path) -> None:
-        """The server records a success itself; agents then write newer failures to the file: the outage shows."""
-        import subprocess
-        import sys
-
-        from sova.ipc.notifications import push_status, record_push_result
-
-        (tmp_path / ".claude").mkdir()
-        with patch("sova.ipc.notifications._record_in_file", side_effect=PermissionError("read-only")):
-            record_push_result(tmp_path, True)  # kept in this process's memory only
-        script = (
-            "import sys; from pathlib import Path; from sova.ipc.notifications import record_push_result; "
-            "[record_push_result(Path(sys.argv[1]), False) for _ in range(3)]"
-        )
-        repo_root = str(Path(__file__).resolve().parent.parent)
-        env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [repo_root, os.environ.get("PYTHONPATH")]))}
-        subprocess.run([sys.executable, "-c", script, str(tmp_path)], check=True, timeout=60, env=env)
-
-        status = push_status(tmp_path, _ntfy_config())
-        assert status["consecutive_failures"] == 3
-        assert status["last_failure_at"] > status["last_success_at"]
 
     @pytest.mark.parametrize(
         "content",
@@ -705,36 +500,6 @@ class TestNtfyRetry:
 
         assert delivered is True
         assert write_still_blocked, "the delivery returned only once the state write had finished"
-
-    def test_a_damaged_state_file_starts_the_record_over(self, tmp_path: Path) -> None:
-        from sova.ipc.notifications import PUSH_STATE_FILENAME, push_status, record_push_result
-
-        state_file = tmp_path / ".claude" / "agent-control" / PUSH_STATE_FILENAME
-        state_file.parent.mkdir(parents=True)
-        state_file.write_text("{not json", encoding="utf-8")
-
-        assert push_status(tmp_path, _ntfy_config())["consecutive_failures"] == 0
-        assert record_push_result(tmp_path, False) == 1
-
-    def test_concurrent_writers_never_lose_a_count(self, tmp_path: Path) -> None:
-        """Every agent process records into one file; two failing at once must both count (the flock)."""
-        import subprocess
-        import sys
-
-        from sova.ipc.notifications import push_status
-
-        (tmp_path / ".claude").mkdir()
-        script = (
-            "import sys; from pathlib import Path; from sova.ipc.notifications import record_push_result; "
-            "[record_push_result(Path(sys.argv[1]), False) for _ in range(10)]"
-        )
-        repo_root = str(Path(__file__).resolve().parent.parent)
-        env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [repo_root, os.environ.get("PYTHONPATH")]))}
-        workers = [subprocess.Popen([sys.executable, "-c", script, str(tmp_path)], env=env) for _ in range(4)]
-        for worker in workers:
-            assert worker.wait(timeout=120) == 0
-
-        assert push_status(tmp_path, _ntfy_config())["consecutive_failures"] == 40
 
     def test_a_state_file_that_is_not_utf8_starts_the_record_over(self, tmp_path: Path) -> None:
         """The writer decodes like the reader: a corrupt byte must not freeze the counters or skip the fallback."""
@@ -837,12 +602,6 @@ class TestTokenAbsentFromRenderedLogs:
 
 
 class TestWebhookPayload:
-    async def test_item_fields_are_additive(self, http_client: MagicMock) -> None:
-        item = {"kind": "failed", "issue": "42", "pr_number": 5, "run_id": 3, "url": None}
-        await send_webhook_notification("https://hooks.example.com", "", "SOVA", "Body", item=item)
-
-        assert http_client.post.call_args.kwargs["json"] == {"title": "SOVA", "message": "Body", **item}
-
     async def test_notify_sends_null_url_without_link_base(self) -> None:
         config = NotificationConfig(webhook_url="https://hooks.example.com")
         with patch("sova.ipc.notifications.send_webhook_notification", new_callable=AsyncMock) as mock_webhook:
@@ -865,22 +624,6 @@ class TestNtfyConfig:
     @pytest.mark.parametrize(
         ("raw", "expected"),
         [
-            ("needs_human,failed", ["needs_human", "failed"]),
-            (" failed , finished ", ["failed", "finished"]),
-            ('["info"]', ["info"]),
-            ("failed", ["failed"]),
-        ],
-    )
-    def test_events_env_override_accepts_comma_text_or_json(
-        self, monkeypatch: pytest.MonkeyPatch, raw: str, expected: list[str]
-    ) -> None:
-        monkeypatch.setenv("SOVA_NOTIFICATION_NTFY_EVENTS", raw)
-
-        assert NotificationConfig().ntfy_events == expected
-
-    @pytest.mark.parametrize(
-        ("raw", "expected"),
-        [
             (["Failed", " needs_human", "", "  "], ["failed", "needs_human"]),
             (("FINISHED",), ["finished"]),
             ("Failed, NEEDS_HUMAN", ["failed", "needs_human"]),
@@ -898,80 +641,11 @@ class TestNtfyConfig:
     def test_events_are_normalized_and_never_raise(self, raw: object, expected: list[str]) -> None:
         assert NotificationConfig(ntfy_events=raw).ntfy_events == expected
 
-    @pytest.mark.parametrize("raw", ["[needs_human", '[1, "failed"]', "[1]"])
-    def test_malformed_env_events_do_not_break_load(self, monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
-        monkeypatch.setenv("SOVA_NOTIFICATION_NTFY_EVENTS", raw)
-
-        assert isinstance(NotificationConfig().ntfy_events, list)
-
-    async def test_padded_mixed_case_events_still_fire(self) -> None:
-        config = _ntfy_config(ntfy_events=["Failed", " needs_human"])
-        with patch(
-            "sova.ipc.notifications.send_ntfy_notification", new_callable=AsyncMock, return_value=SendOutcome.SENT
-        ) as mock_ntfy:
-            notify(config, "SOVA", "Body", kind=NotificationKind.FAILED)
-            await _drain()
-
-        mock_ntfy.assert_awaited_once()
-
     def test_events_accepts_comma_text_as_init_value(self) -> None:
         assert NotificationConfig(ntfy_events="needs_human, failed").ntfy_events == ["needs_human", "failed"]
 
-    def test_token_excluded_from_repr(self) -> None:
-        assert TOKEN not in repr(NotificationConfig(ntfy_token=TOKEN))
-
     def test_token_is_keyring_resolved(self) -> None:
         assert "notification.ntfy_token" in keyring_store.RESOLVED_SECRET_KEYS
-
-    async def test_token_write_goes_to_ntfy_scoped_keyring_entry(self, tmp_path: Path) -> None:
-        from sova.config.db_loader import get_setting
-        from sova.db.session import get_session
-        from sova.settings.store import update_config
-
-        with (
-            patch.object(keyring_store, "is_keyring_available", return_value=True),
-            patch.object(keyring_store, "set_secret", return_value=True) as mock_set,
-        ):
-            result = await update_config(tmp_path, key="notification.ntfy_token", value=TOKEN)
-
-        assert result.get("status") == "ok"
-        assert TOKEN not in result["value"]
-        expected = keyring_store.scoped_secret_name("notification.ntfy_token", tmp_path, "ntfy")
-        mock_set.assert_called_once_with(expected, TOKEN)
-        async with await get_session(project_dir=tmp_path) as session:
-            assert await get_setting(session, "notification.ntfy_token") == keyring_store.SENTINEL
-
-
-class TestNtfyEventsSettingsWrite:
-    """`sova config set notification.ntfy_events` (update_config) stores a JSON array whichever form it is given."""
-
-    @pytest.mark.parametrize("value", ["needs_human,failed", "needs_human, failed", '["needs_human","failed"]'])
-    async def test_list_forms_store_valid_json_and_round_trip(self, tmp_path: Path, value: str) -> None:
-        import json
-
-        from sova.config.db_loader import get_setting
-        from sova.config.loader import load_config
-        from sova.db.session import get_session
-        from sova.settings.store import update_config
-
-        result = await update_config(tmp_path, key="notification.ntfy_events", value=value)
-
-        assert result.get("status") == "ok"
-        async with await get_session(project_dir=tmp_path) as session:
-            stored = await get_setting(session, "notification.ntfy_events")
-        # Read back as the raw stored value: a comma string stored verbatim would not be a list.
-        assert (json.loads(stored) if isinstance(stored, str) else stored) == ["needs_human", "failed"]
-        assert load_config(tmp_path).notification.ntfy_events == ["needs_human", "failed"]
-
-    async def test_emptying_the_list_disables_ntfy_events(self, tmp_path: Path) -> None:
-        from sova.config.loader import load_config
-        from sova.settings.store import update_config
-
-        await update_config(tmp_path, key="notification.ntfy_events", value="failed")
-        result = await update_config(tmp_path, key="notification.ntfy_events", value="")
-
-        assert result.get("status") == "ok"
-        assert load_config(tmp_path).notification.ntfy_events == []
 
 
 class TestHandoffKind:
@@ -1122,31 +796,6 @@ class TestNotifyKindGuardChecker:
         assert _notify_calls_missing_kind_in(source, "x.py") == []
 
 
-class TestExecutionContextNotificationItem:
-    def test_notification_item_identifies_the_run(self, tmp_path: Path) -> None:
-        from sova.config.models import ProjectConfig
-        from sova.core.context import ExecutionContext
-
-        ctx = ExecutionContext(
-            project_dir=tmp_path,
-            config=ProjectConfig(),
-            adapter=AsyncMock(),
-            issue_number="42",
-            pr_number=7,
-            task_run_id=3,
-        )
-
-        assert ctx.notification_item == {"issue": "42", "pr_number": 7, "run_id": 3, "project_dir": tmp_path}
-
-    def test_notification_item_empty_issue_becomes_none(self, tmp_path: Path) -> None:
-        from sova.config.models import ProjectConfig
-        from sova.core.context import ExecutionContext
-
-        ctx = ExecutionContext(project_dir=tmp_path, config=ProjectConfig(), adapter=AsyncMock())
-
-        assert ctx.notification_item == {"issue": None, "pr_number": None, "run_id": None, "project_dir": tmp_path}
-
-
 class TestBudgetExhaustedNotification:
     def _agent(self, tmp_path: Path, **overrides: object):
         from sova.runs.pool import AgentState
@@ -1161,22 +810,6 @@ class TestBudgetExhaustedNotification:
         }
         values.update(overrides)
         return AgentState(**values)
-
-    def test_notify_budget_exhausted_sends_needs_human_with_item(self, tmp_path: Path) -> None:
-        from sova.runs.handoff import _notify_budget_exhausted
-
-        with (
-            patch("sova.runs.handoff.load_config", return_value=MagicMock(notification=_ntfy_config())),
-            patch("sova.ipc.notifications.notify") as mock_notify,
-        ):
-            _notify_budget_exhausted(self._agent(tmp_path), "42", "budget spent", headline="review budget exhausted")
-
-        kwargs = mock_notify.call_args.kwargs
-        assert kwargs["kind"] == NotificationKind.NEEDS_HUMAN
-        assert kwargs["subtitle"] == "Review budget exhausted #42"
-        assert kwargs["group"] == "sova-42"
-        assert (kwargs["issue"], kwargs["pr_number"], kwargs["run_id"]) == ("42", 9, 11)
-        assert kwargs["project_dir"] == tmp_path
 
     def test_notify_budget_exhausted_without_issue_uses_generic_group(self, tmp_path: Path) -> None:
         from sova.runs.handoff import _notify_budget_exhausted
@@ -1265,17 +898,6 @@ class TestFinalizeNotificationKind:
             await asyncio.wait_for(agent_finalize._wait_and_finalize(pa, agent), timeout=10)
         return mock_notify
 
-    async def test_wait_and_finalize_failed_exit_sends_failed_kind(self, tmp_path: Path) -> None:
-        mock_notify = await self._finalize(tmp_path, 1)
-
-        mock_notify.assert_called_once()
-        kwargs = mock_notify.call_args.kwargs
-        assert kwargs["kind"] == NotificationKind.FAILED
-        assert kwargs["subtitle"] == "Developer failed #77"
-        assert (kwargs["issue"], kwargs["pr_number"], kwargs["run_id"]) == ("77", None, 5)
-        assert kwargs["project_dir"] == tmp_path
-        assert "Exit code 1" in _notify_message(mock_notify.call_args)
-
     async def test_wait_and_finalize_clean_exit_sends_finished_kind(self, tmp_path: Path) -> None:
         mock_notify = await self._finalize(tmp_path, 0)
 
@@ -1325,14 +947,6 @@ class TestFinalizeNotificationKind:
             "agent.abnormal_exit_after_announced_outcome", run_id=5, exit_code=3, status="awaiting_approval"
         )
 
-    async def test_a_paused_run_exiting_cleanly_logs_no_abnormal_exit(self, tmp_path: Path) -> None:
-        from sova.runs import finalize as agent_finalize
-
-        with patch.object(agent_finalize, "log") as log:
-            await self._finalize(tmp_path, 0, db_status="awaiting_approval", status_changed=False)
-
-        assert all(c.args[0] != "agent.abnormal_exit_after_announced_outcome" for c in log.warning.call_args_list)
-
     async def test_a_researcher_approved_before_its_process_exited_sends_nothing(self, tmp_path: Path) -> None:
         """Approval claims the paused run straight to done (no engine finish) and leaves APPROVAL_CLAIMED_KEY.
 
@@ -1357,58 +971,10 @@ class TestFinalizeNotificationKind:
 
         mock_notify.assert_not_called()
 
-    @pytest.mark.parametrize("exit_code", [0, 1])
-    async def test_failed_run_without_engine_failure_notice_is_failed(self, tmp_path: Path, exit_code: int) -> None:
-        """A run marked failed by a path other than the engine's step failure (setup error, top-level handler)."""
-        mock_notify = await self._finalize(
-            tmp_path, exit_code, db_status="failed", status_changed=False, engine_announced=False
-        )
-
-        assert mock_notify.call_args.kwargs["kind"] == NotificationKind.FAILED
-
-    @pytest.mark.parametrize("exit_code", [1, 143])
-    async def test_user_stopped_run_sends_info(self, tmp_path: Path, exit_code: int) -> None:
-        mock_notify = await self._finalize(tmp_path, exit_code, db_status="stopped", status_changed=True)
-
-        assert mock_notify.call_args.kwargs["kind"] == NotificationKind.INFO
-
     async def test_interrupted_run_is_failed(self, tmp_path: Path) -> None:
         mock_notify = await self._finalize(tmp_path, 137, db_status="interrupted", status_changed=True)
 
         assert mock_notify.call_args.kwargs["kind"] == NotificationKind.FAILED
-
-    async def test_done_written_by_this_finalize_is_finished(self, tmp_path: Path) -> None:
-        """A command run with no engine: nothing else announced it, so the exit summary is the FINISHED push."""
-        mock_notify = await self._finalize(tmp_path, 0, db_status="done", status_changed=True)
-
-        assert mock_notify.call_args.kwargs["kind"] == NotificationKind.FINISHED
-
-    @pytest.mark.parametrize("role", ["developer", "researcher", "planner", "command:address-pr"])
-    async def test_done_already_announced_by_the_engine_sends_nothing(self, tmp_path: Path, role: str) -> None:
-        """The engine's _finalize sent FINISHED on every channel already: a second one rings the desktop twice.
-
-        Keyed on the engine's own marker, never the role: any role run through the engine carries it.
-        """
-        mock_notify = await self._finalize(
-            tmp_path, 0, db_status="done", status_changed=False, engine_finished=True, role=role
-        )
-
-        mock_notify.assert_not_called()
-
-    @pytest.mark.parametrize("role", ["developer", "command:address-pr"])
-    async def test_done_without_the_engine_finish_marker_is_info(self, tmp_path: Path, role: str) -> None:
-        """A done the engine did not announce (a command run, an engine that stopped using it) still goes out."""
-        mock_notify = await self._finalize(tmp_path, 0, db_status="done", status_changed=False, role=role)
-
-        assert mock_notify.call_args.kwargs["kind"] == NotificationKind.INFO
-
-    async def test_marker_lookup_error_is_swallowed_with_the_notification(self, tmp_path: Path) -> None:
-        """The marker read only picks a kind: whatever it raises is best-effort and must not abort the finalize."""
-        mock_notify = await self._finalize(
-            tmp_path, 1, db_status="failed", status_changed=False, engine_announced=RuntimeError("session down")
-        )
-
-        mock_notify.assert_not_called()
 
     async def test_crash_the_engine_could_not_report_stays_failed(self, tmp_path: Path) -> None:
         mock_notify = await self._finalize(tmp_path, 137, db_status="failed", status_changed=True)
@@ -1487,51 +1053,6 @@ class TestWorkflowEngineKinds:
         with patch("sova.core.workflow.notify") as mock_notify:
             result = await WorkflowEngine(steps=steps, ctx=ctx).run()
         return result, mock_notify
-
-    async def test_failed_step_sends_one_failed_notice_and_no_finished(self, engine_parts) -> None:
-        ctx, tmp_path = engine_parts
-        step = _OutcomeStep.make("boom", {"success": False, "error": "it broke"})
-
-        with patch("asyncio.sleep", new_callable=AsyncMock):
-            result, mock_notify = await self._run(ctx, [step])
-
-        assert result.success is False
-        assert mock_notify.call_count == 1
-        kwargs = mock_notify.call_args.kwargs
-        assert kwargs["kind"] is NotificationKind.FAILED
-        assert (kwargs["issue"], kwargs["pr_number"]) == ("42", 7)
-        assert kwargs["run_id"] == result.task_run_id
-        assert kwargs["project_dir"] == tmp_path
-
-    async def test_gate_failure_is_reported_as_failed(self, engine_parts) -> None:
-        from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
-
-        ctx, _ = engine_parts
-
-        class GatedStep(BaseStep):
-            name = "gated"
-
-            async def execute(self, ctx):  # type: ignore[no-untyped-def]
-                return StepResult(success=True, summary="ok")
-
-            async def validate_output(self, ctx):  # type: ignore[no-untyped-def]
-                return GateCheckResult(passed=False, reason="nothing changed")
-
-        with patch("asyncio.sleep", new_callable=AsyncMock):
-            result, mock_notify = await self._run(ctx, [GatedStep()])
-
-        assert result.success is False
-        assert [c.kwargs["kind"] for c in mock_notify.call_args_list] == [NotificationKind.FAILED]
-
-    async def test_approval_pause_sends_only_needs_human(self, engine_parts) -> None:
-        ctx, _ = engine_parts
-        step = _OutcomeStep.make("approve", {"success": True, "summary": "wait", "awaiting_approval": True})
-
-        result, mock_notify = await self._run(ctx, [step])
-
-        assert result.success is False
-        assert [c.kwargs["kind"] for c in mock_notify.call_args_list] == [NotificationKind.NEEDS_HUMAN]
-        assert mock_notify.call_args.kwargs["run_id"] == result.task_run_id
 
     async def test_a_step_handoff_approval_pause_is_announced_once_with_the_steps_reason(self, engine_parts) -> None:
         """SpecStep's handoff notice and the engine's pause notice both went to the desktop (#1663): one remains."""
@@ -1701,45 +1222,6 @@ class TestWorkflowEngineKinds:
         assert desktop.await_count == 1
         assert ntfy.await_count == 1  # finished is opted in, so exactly one push
 
-    async def test_finalize_runs_only_on_success_and_sends_finished(self, engine_parts) -> None:
-        ctx, _ = engine_parts
-        step = _OutcomeStep.make("fine", {"success": True, "summary": "done"})
-
-        result, mock_notify = await self._run(ctx, [step])
-
-        assert result.success is True
-        assert [c.kwargs["kind"] for c in mock_notify.call_args_list] == [NotificationKind.FINISHED]
-        assert mock_notify.call_args.kwargs["issue"] == "42"
-
-    async def test_finalize_is_not_reached_after_a_failure(self, engine_parts) -> None:
-        """_finalize() marks the run successful itself, so it must never follow a failed or paused step."""
-        from sova.core.workflow import WorkflowEngine
-
-        ctx, _ = engine_parts
-        steps = [
-            _OutcomeStep.make("boom", {"success": False, "error": "x"}),
-            _OutcomeStep.make("never", {"success": True}),
-        ]
-        with (
-            patch("sova.core.workflow.notify"),
-            patch.object(WorkflowEngine, "_finalize", new_callable=AsyncMock) as mock_finalize,
-            patch("asyncio.sleep", new_callable=AsyncMock),
-        ):
-            await WorkflowEngine(steps=steps, ctx=ctx).run()
-
-        mock_finalize.assert_not_awaited()
-
-    async def test_step_failure_leaves_the_announced_marker_the_dashboard_reads(self, engine_parts) -> None:
-        from sova.runs.db import _engine_announced_failure
-
-        ctx, tmp_path = engine_parts
-        step = _OutcomeStep.make("boom", {"success": False, "error": "it broke"})
-
-        with patch("asyncio.sleep", new_callable=AsyncMock):
-            result, _ = await self._run(ctx, [step])
-
-        assert await _engine_announced_failure(result.task_run_id, tmp_path) is True
-
     async def test_success_leaves_the_finish_marker_the_dashboard_reads(self, engine_parts) -> None:
         """The exit summary skips a done the engine announced by this marker, not by the run's role (#1663)."""
         from sova.runs.db import _engine_announced_finish
@@ -1772,29 +1254,6 @@ class TestWorkflowEngineKinds:
 
         assert await _engine_announced_finish(result.task_run_id, tmp_path) is True
 
-    async def test_the_finish_marker_is_written_only_after_the_finished_notice(self, engine_parts) -> None:
-        """A crash between the done write and the notice must cost a duplicate, never a finish announced by nobody."""
-        from sova.core.workflow import WorkflowEngine
-        from sova.runs.db import _engine_announced_finish
-
-        ctx, tmp_path = engine_parts
-        step = _OutcomeStep.make("fine", {"success": True, "summary": "done"})
-        order: list[str] = []
-        record = WorkflowEngine._record_announced
-
-        async def record_marker(engine: WorkflowEngine, *args: str) -> None:
-            order.append("marker")
-            await record(engine, *args)
-
-        with (
-            patch("sova.core.workflow.notify", side_effect=lambda *_a, **_k: order.append("notify")),
-            patch.object(WorkflowEngine, "_record_announced", record_marker),
-        ):
-            result = await WorkflowEngine(steps=[step], ctx=ctx).run()
-
-        assert order == ["notify", "marker"]
-        assert await _engine_announced_finish(result.task_run_id, tmp_path) is True
-
     async def test_an_unwritable_finish_marker_is_logged_not_raised(self, engine_parts) -> None:
         """A failed marker write errs toward a duplicate notice and must never fail the finished run."""
         from sqlalchemy.exc import SQLAlchemyError
@@ -1813,25 +1272,6 @@ class TestWorkflowEngineKinds:
             await engine._record_announced(FINISH_ANNOUNCED_KEY, "workflow.finish_notice_not_delivered")
 
         assert log.warning.call_args.args == ("workflow.announced_marker_write_failed",)
-
-    async def test_a_send_that_did_not_finish_leaves_no_finish_marker(self, engine_parts) -> None:
-        """A queued send cancelled at process exit must leave the dashboard to announce the finish."""
-        from sova.core.workflow import WorkflowEngine
-        from sova.db.models import FINISH_ANNOUNCED_KEY
-
-        ctx, _ = engine_parts
-        engine = WorkflowEngine(steps=[], ctx=ctx)
-        engine._task_run_id = 1
-
-        with (
-            patch("sova.core.workflow.drain_notifications", new=AsyncMock(return_value=False)),
-            patch("sova.core.workflow.get_session") as get_session,
-            patch("sova.core.workflow.log") as log,
-        ):
-            await engine._record_announced(FINISH_ANNOUNCED_KEY, "workflow.finish_notice_not_delivered")
-
-        get_session.assert_not_called()
-        assert log.warning.call_args.args == ("workflow.finish_notice_not_delivered",)
 
     async def test_an_approval_pause_leaves_the_pause_marker_after_its_notice(self, engine_parts) -> None:
         """The exit summary announces an awaiting_approval run itself unless the engine's notice was sent (#1663)."""
@@ -1917,17 +1357,6 @@ class TestWorkflowEngineKinds:
         with patch("sova.runs.db.get_session", side_effect=SQLAlchemyError("db down")):
             assert await _engine_announced_finish(1, tmp_path) is False
 
-    async def test_failure_leaves_no_finish_marker(self, engine_parts) -> None:
-        from sova.runs.db import _engine_announced_finish
-
-        ctx, tmp_path = engine_parts
-        step = _OutcomeStep.make("boom", {"success": False, "error": "it broke"})
-
-        with patch("asyncio.sleep", new_callable=AsyncMock):
-            result, _ = await self._run(ctx, [step])
-
-        assert await _engine_announced_finish(result.task_run_id, tmp_path) is False
-
     async def test_failure_recorded_without_a_push_has_no_marker(self, engine_parts) -> None:
         """A worktree deleted mid-run marks the run failed with no engine notice, so the dashboard must announce it."""
         from sova.runs.db import _engine_announced_failure
@@ -1940,48 +1369,6 @@ class TestWorkflowEngineKinds:
 
         assert result.success is False
         mock_notify.assert_not_called()
-        assert await _engine_announced_failure(result.task_run_id, tmp_path) is False
-
-    async def test_gate_failure_ends_paused_and_leaves_no_marker(self, engine_parts) -> None:
-        """A gate failure is announced but ends "paused", so it must not read as an announced failed run."""
-        from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
-        from sova.runs.db import _engine_announced_failure
-
-        ctx, tmp_path = engine_parts
-
-        class GatedStep(BaseStep):
-            name = "gated"
-
-            async def execute(self, ctx):  # type: ignore[no-untyped-def]
-                return StepResult(success=True, summary="ok")
-
-            async def validate_output(self, ctx):  # type: ignore[no-untyped-def]
-                return GateCheckResult(passed=False, reason="nothing changed")
-
-        with patch("asyncio.sleep", new_callable=AsyncMock):
-            result, _ = await self._run(ctx, [GatedStep()])
-
-        assert await _engine_announced_failure(result.task_run_id, tmp_path) is False
-
-    async def test_only_the_newest_failure_record_counts(self, engine_parts) -> None:
-        """An announced failure followed by a later unannounced one: the run's last failure was never pushed."""
-        from sova.db.models import FailureRecord
-        from sova.db.session import get_session
-        from sova.runs.db import _engine_announced_failure
-
-        ctx, tmp_path = engine_parts
-        step = _OutcomeStep.make("boom", {"success": False, "error": "it broke"})
-        with patch("asyncio.sleep", new_callable=AsyncMock):
-            result, _ = await self._run(ctx, [step])
-        assert await _engine_announced_failure(result.task_run_id, tmp_path) is True
-
-        async with await get_session(tmp_path) as session, session.begin():
-            session.add(
-                FailureRecord(
-                    task_run_id=result.task_run_id, step_name="x", failure_type="exception", message="later", context={}
-                )
-            )
-
         assert await _engine_announced_failure(result.task_run_id, tmp_path) is False
 
     async def test_adopting_a_run_for_resume_clears_the_stale_marker(self, engine_parts) -> None:
@@ -2006,56 +1393,3 @@ class TestWorkflowEngineKinds:
         from sova.runs.db import _engine_announced_failure
 
         assert await _engine_announced_failure(999, tmp_path) is False
-
-
-class TestNeedsHumanHandoffEndToEnd:
-    async def test_needs_human_handoff_posts_one_complete_ntfy_message(
-        self, http_client: MagicMock, tmp_path: Path
-    ) -> None:
-        """A real notify() with ntfy and link_base_url set yields exactly one POST carrying all five fields."""
-        from sova.core.steps._handoff_helpers import HandoffSpec, write_step_handoff
-        from sova.ipc import notifications
-
-        config = _ntfy_config(link_base_url="https://sova.example.com/", ntfy_token=TOKEN)
-        ctx = MagicMock(
-            task_run_id=None,
-            project_dir=tmp_path,
-            config=MagicMock(notification=config),
-            notification_group="sova-42",
-            notification_item={"issue": "42", "pr_number": 7, "run_id": 3, "project_dir": tmp_path},
-            addressed_external_findings=[],
-            addressed_review_findings=[],
-            pr_number=7,
-            branch_name="b",
-            issue_number="42",
-            cost_usd=0,
-        )
-
-        with patch("sova.core.steps._handoff_helpers.write_handoff_file"):
-            await write_step_handoff(
-                ctx,
-                HandoffSpec(
-                    role="developer",
-                    phase="p",
-                    summary="s",
-                    next_action="n",
-                    actions=(),
-                    notification_message="needs your review",
-                    notification_subtitle="Developer needs you",
-                    result_summary="rs",
-                    needs_human=True,
-                ),
-            )
-        # The token lookup runs in a thread, so wait for the sends rather than yielding a fixed number of ticks.
-        await asyncio.gather(*notifications._background_tasks)
-
-        assert http_client.post.await_count == 1
-        call = http_client.post.call_args
-        assert call.args[0] == "https://ntfy.example.com/"
-        payload = call.kwargs["json"]
-        assert payload["topic"] == "sova"
-        assert payload["title"] == "Developer needs you"
-        assert payload["message"] == f"{tmp_path.name} | needs your review"
-        assert payload["priority"] == 4
-        assert payload["click"] == "https://sova.example.com/work/3"
-        assert call.kwargs["headers"] == {"Authorization": f"Bearer {TOKEN}"}

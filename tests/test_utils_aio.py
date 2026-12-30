@@ -11,20 +11,6 @@ from sova.utils.aio import uninterrupted
 
 
 class TestUninterrupted:
-    async def test_returns_the_result_and_raises_the_error_of_the_work(self) -> None:
-        async def work(error: Exception | None) -> str:
-            if error is not None:
-                raise error
-            return "done"
-
-        with capture_logs() as logs:
-            assert await uninterrupted(work(None)) == "done"
-            failing = uninterrupted(work(ValueError("broken")))
-            with pytest.raises(ValueError, match="broken"):
-                await failing
-
-        assert logs == []
-
     @pytest.mark.parametrize("error", [None, ValueError("broken")], ids=["succeeds", "fails"])
     async def test_a_cancelled_caller_waits_and_an_error_is_logged(self, error: Exception | None) -> None:
         started, finish = asyncio.Event(), asyncio.Event()

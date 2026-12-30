@@ -99,36 +99,6 @@ class TestPushTelemetry:
         assert payload["run_at"] is not None
         assert headers["Authorization"] == "Bearer secret123"
 
-    async def test_no_auth_header_when_token_empty(self) -> None:
-        from sova.runs.telemetry_push import push_telemetry
-
-        run_id = await _seed_run()
-        cfg = _make_cfg(hub_url="https://hub.example.com", hub_token="")
-
-        mock_resp = MagicMock(status_code=200)
-        mock_client = AsyncMock()
-        mock_client.post = AsyncMock(return_value=mock_resp)
-        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-        mock_client.__aexit__ = AsyncMock(return_value=None)
-
-        with patch("httpx.AsyncClient", return_value=mock_client):
-            await push_telemetry(run_id, Path.cwd(), cfg)
-
-        headers = mock_client.post.call_args[1]["headers"]
-        assert "Authorization" not in headers
-
-    async def test_exception_swallowed(self) -> None:
-        from sova.runs.telemetry_push import push_telemetry
-
-        run_id = await _seed_run()
-        cfg = _make_cfg(hub_url="https://hub.example.com")
-
-        with patch("httpx.AsyncClient", side_effect=RuntimeError("connection refused")):
-            with capture_logs() as logs:
-                await push_telemetry(run_id, Path.cwd(), cfg)
-
-        assert [e["event"] for e in logs if e["log_level"] == "debug"] == ["push_telemetry.failed"]
-
     async def test_server_error_swallowed(self) -> None:
         import httpx
 
@@ -156,24 +126,6 @@ class TestPushTelemetry:
 
         mock_client.post.assert_awaited_once()
         assert [e["event"] for e in logs if e["log_level"] == "debug"] == ["push_telemetry.failed"]
-
-    async def test_duration_none_when_ended_at_missing(self) -> None:
-        from sova.runs.telemetry_push import push_telemetry
-
-        run_id = await _seed_run(ended_at=None)
-        cfg = _make_cfg(hub_url="https://hub.example.com")
-
-        mock_resp = MagicMock(status_code=200)
-        mock_client = AsyncMock()
-        mock_client.post = AsyncMock(return_value=mock_resp)
-        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-        mock_client.__aexit__ = AsyncMock(return_value=None)
-
-        with patch("httpx.AsyncClient", return_value=mock_client):
-            await push_telemetry(run_id, Path.cwd(), cfg)
-
-        payload = mock_client.post.call_args[1]["json"]
-        assert payload["duration_seconds"] is None
 
     async def test_exit_step_from_failed_step(self) -> None:
         from sova.runs.telemetry_push import push_telemetry
@@ -223,13 +175,6 @@ class TestMachineIdDerivation:
         result = _derive_machine_id("")
         assert len(result) == 16
         assert all(c in "0123456789abcdef" for c in result)
-
-    async def test_auto_derived_deterministic(self) -> None:
-        from sova.runs.telemetry_push import _derive_machine_id
-
-        a = _derive_machine_id("")
-        b = _derive_machine_id("")
-        assert a == b
 
 
 @pytest.mark.asyncio

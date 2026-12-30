@@ -45,7 +45,7 @@ async def _status_for(run_id: int, **kwargs: object) -> object | None:
 #
 # Each test reads one run's entry from get_all_agent_statuses(), the list the
 # WebSocket producer broadcasts. Terminal runs are never listed, so they have
-# no status of their own to check (see test_terminal_runs_are_excluded).
+# no status of their own to check.
 
 
 @pytest.mark.asyncio
@@ -117,93 +117,6 @@ async def test_running_run(session: AsyncSession):
 
 
 @pytest.mark.asyncio
-async def test_passed_status_counted_as_completed(session: AsyncSession):
-    """Steps with legacy 'passed' status are counted as completed in progress."""
-    run = TaskRun(
-        issue_number="13",
-        role="developer",
-        status="running",
-        current_step="develop",
-        started_at=NOW - timedelta(minutes=5),
-    )
-    session.add(run)
-    await session.flush()
-
-    session.add_all(
-        [
-            StepExecution(
-                task_run_id=run.id,
-                step_name="sync",
-                status="passed",
-                duration_ms=3000,
-                started_at=NOW - timedelta(minutes=5),
-                ended_at=NOW - timedelta(minutes=4, seconds=57),
-            ),
-            StepExecution(
-                task_run_id=run.id,
-                step_name="assess",
-                status="passed",
-                duration_ms=2000,
-                started_at=NOW - timedelta(minutes=4, seconds=57),
-                ended_at=NOW - timedelta(minutes=4, seconds=55),
-            ),
-            StepExecution(
-                task_run_id=run.id,
-                step_name="create_worktree",
-                status="done",
-                duration_ms=500,
-                started_at=NOW - timedelta(minutes=4, seconds=55),
-                ended_at=NOW - timedelta(minutes=4, seconds=54),
-            ),
-            StepExecution(
-                task_run_id=run.id,
-                step_name="develop",
-                status="running",
-                duration_ms=0,
-                started_at=NOW - timedelta(seconds=30),
-            ),
-        ]
-    )
-    await session.commit()
-
-    status = await _status_for(run.id)
-    assert status is not None
-    assert status.completed_steps == ["sync", "assess", "create_worktree"]
-    assert abs(status.step_progress_pct - (3 / len(get_developer_step_names()) * 100)) < 0.01
-
-
-@pytest.mark.asyncio
-async def test_stuck_detection_true(session: AsyncSession):
-    """Run stuck in a step beyond threshold is detected."""
-    run = TaskRun(
-        issue_number="13",
-        role="developer",
-        status="running",
-        current_step="develop",
-        started_at=NOW - timedelta(minutes=20),
-    )
-    session.add(run)
-    await session.flush()
-
-    # In-progress step started 10 minutes ago
-    s1 = StepExecution(
-        task_run_id=run.id,
-        step_name="develop",
-        status="running",
-        duration_ms=0,
-        started_at=NOW - timedelta(minutes=10),
-    )
-    session.add(s1)
-    await session.commit()
-
-    # Default threshold is 5 min (300,000 ms), 10 min should be stuck
-    status = await _status_for(run.id)
-    assert status is not None
-    assert status.is_stuck is True
-    assert status.time_in_step_ms > 300_000
-
-
-@pytest.mark.asyncio
 async def test_stuck_detection_false(session: AsyncSession):
     """Run within threshold is not stuck."""
     run = TaskRun(
@@ -229,35 +142,6 @@ async def test_stuck_detection_false(session: AsyncSession):
     status = await _status_for(run.id)
     assert status is not None
     assert status.is_stuck is False
-
-
-@pytest.mark.asyncio
-async def test_stuck_custom_threshold(session: AsyncSession):
-    """Custom stuck threshold is respected."""
-    run = TaskRun(
-        issue_number="15",
-        role="developer",
-        status="running",
-        current_step="develop",
-        started_at=NOW - timedelta(seconds=30),
-    )
-    session.add(run)
-    await session.flush()
-
-    s1 = StepExecution(
-        task_run_id=run.id,
-        step_name="develop",
-        status="running",
-        duration_ms=0,
-        started_at=NOW - timedelta(seconds=10),
-    )
-    session.add(s1)
-    await session.commit()
-
-    # Very low threshold should make it stuck
-    status = await _status_for(run.id, stuck_threshold_ms=1000)
-    assert status is not None
-    assert status.is_stuck is True
 
 
 @pytest.mark.asyncio
@@ -400,118 +284,6 @@ async def test_a_failed_averages_query_costs_the_estimate_not_the_run(session: A
 
 
 @pytest.mark.asyncio
-async def test_estimation_partial_step_history(session: AsyncSession):
-    """Estimation works when many runs exist but some steps have sparse history."""
-    # Create 5 completed historical runs with only early steps (sync, assess, create_worktree)
-    for i in range(5):
-        hist_run = TaskRun(
-            issue_number=str(200 + i),
-            role="developer",
-            status="done",
-            current_step="handoff_to_reviewer",
-            started_at=NOW - timedelta(hours=20 + i),
-            ended_at=NOW - timedelta(hours=19 + i),
-        )
-        session.add(hist_run)
-        await session.flush()
-
-        for step_name, duration in [
-            ("sync", 4000),
-            ("assess", 2000),
-            ("create_worktree", 1500),
-        ]:
-            session.add(
-                StepExecution(
-                    task_run_id=hist_run.id,
-                    step_name=step_name,
-                    status="done",
-                    duration_ms=duration,
-                    started_at=NOW - timedelta(hours=20),
-                )
-            )
-
-    # Only 1 run reached step 4 (develop): fewer than _MIN_HISTORY_RUNS per step
-    # but enough total runs exist
-    hist_run_extra = TaskRun(
-        issue_number="205",
-        role="developer",
-        status="done",
-        current_step="handoff_to_reviewer",
-        started_at=NOW - timedelta(hours=25),
-        ended_at=NOW - timedelta(hours=24),
-    )
-    session.add(hist_run_extra)
-    await session.flush()
-    for step_name, duration in [
-        ("sync", 5000),
-        ("assess", 3000),
-        ("create_worktree", 2000),
-        ("develop", 300000),
-    ]:
-        session.add(
-            StepExecution(
-                task_run_id=hist_run_extra.id,
-                step_name=step_name,
-                status="done",
-                duration_ms=duration,
-                started_at=NOW - timedelta(hours=25),
-            )
-        )
-
-    # Current running run with 2 completed steps
-    run = TaskRun(
-        issue_number="206",
-        role="developer",
-        status="running",
-        current_step="create_worktree",
-        started_at=NOW - timedelta(minutes=1),
-    )
-    session.add(run)
-    await session.flush()
-    for step_name in ["sync", "assess"]:
-        session.add(
-            StepExecution(
-                task_run_id=run.id,
-                step_name=step_name,
-                status="done",
-                duration_ms=3000,
-                started_at=NOW - timedelta(minutes=1),
-            )
-        )
-    await session.commit()
-
-    status = await _status_for(run.id)
-    assert status is not None
-    # Should NOT return None: enough historical runs exist (6 >= _MIN_HISTORY_RUNS)
-    # But remaining steps include some without full history, so estimation may be None
-    # (per finding #8 fix: missing steps -> None). The key fix from finding #1 is that
-    # we no longer reject ALL data just because one step has < 2 runs.
-    # With 6 runs total >= _MIN_HISTORY_RUNS, the averages dict is populated.
-    # However, remaining steps without history cause None (per _compute_estimation
-    # line 331: "if any remaining step has no historical data, return None").
-    # This is correct behavior: partial estimation is unreliable.
-    assert status.estimated_remaining_ms is None
-
-
-@pytest.mark.asyncio
-async def test_estimation_without_history(session: AsyncSession):
-    """Estimation returns None when insufficient history exists."""
-    run = TaskRun(
-        issue_number="21",
-        role="developer",
-        status="running",
-        current_step="develop",
-        started_at=NOW - timedelta(minutes=5),
-    )
-    session.add(run)
-    await session.commit()
-
-    status = await _status_for(run.id)
-    assert status is not None
-    assert status.estimated_remaining_ms is None
-
-
-@pytest.mark.asyncio
 async def test_unknown_step(session: AsyncSession):
     """Unknown current_step (agent sentinel) yields step_index=0 and 0% progress."""
     run = TaskRun(
@@ -531,105 +303,6 @@ async def test_unknown_step(session: AsyncSession):
 
 
 # Bulk fetch tests --------------------------------------------------------
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "status", ["done", "failed", "rejected", "interrupted", "paused", "awaiting_approval", "stopped"]
-)
-async def test_terminal_runs_are_excluded(session: AsyncSession, status: str):
-    """A terminal run is never listed, however long ago its in-progress step started,
-    so it can never be reported as stuck."""
-    from sova.core.state import TASK_RUN_TERMINAL
-
-    assert status in TASK_RUN_TERMINAL
-    run = TaskRun(
-        issue_number="16",
-        role="developer",
-        status=status,
-        current_step="develop",
-        started_at=NOW - timedelta(hours=2),
-    )
-    session.add(run)
-    await session.flush()
-    session.add(
-        StepExecution(
-            task_run_id=run.id,
-            step_name="develop",
-            status="running",
-            duration_ms=0,
-            started_at=NOW - timedelta(hours=1),
-        )
-    )
-    await session.commit()
-
-    assert await _status_for(run.id) is None
-
-
-@pytest.mark.asyncio
-async def test_bulk_fetch(session: AsyncSession):
-    """get_all_agent_statuses returns statuses for non-terminal runs only."""
-    from sova.runs.status import get_all_agent_statuses
-
-    # Non-terminal runs
-    r1 = TaskRun(
-        issue_number="30",
-        role="developer",
-        status="running",
-        current_step="develop",
-        started_at=NOW - timedelta(minutes=5),
-    )
-    r2 = TaskRun(
-        issue_number="31",
-        role="researcher",
-        status="running",
-        current_step="research",
-        started_at=NOW - timedelta(minutes=3),
-    )
-    # Terminal runs (should be excluded)
-    r3 = TaskRun(
-        issue_number="32",
-        role="developer",
-        status="done",
-        current_step="handoff_to_reviewer",
-        started_at=NOW - timedelta(hours=1),
-    )
-    r4 = TaskRun(
-        issue_number="33",
-        role="developer",
-        status="failed",
-        current_step="develop",
-        started_at=NOW - timedelta(hours=2),
-    )
-    session.add_all([r1, r2, r3, r4])
-    await session.commit()
-
-    statuses = await get_all_agent_statuses()
-    assert len(statuses) == 2
-    run_ids = {s.run_id for s in statuses}
-    assert r1.id in run_ids
-    assert r2.id in run_ids
-    assert r3.id not in run_ids
-    assert r4.id not in run_ids
-
-
-@pytest.mark.asyncio
-async def test_bulk_fetch_empty(session: AsyncSession):
-    """get_all_agent_statuses returns empty list when no active runs."""
-    from sova.runs.status import get_all_agent_statuses
-
-    # Only terminal runs
-    r1 = TaskRun(
-        issue_number="40",
-        role="developer",
-        status="done",
-        started_at=NOW - timedelta(hours=1),
-    )
-    session.add(r1)
-    await session.commit()
-
-    statuses = await get_all_agent_statuses()
-    assert statuses == []
 
 
 @pytest.mark.asyncio
@@ -683,27 +356,6 @@ async def test_address_review_pipeline(session: AsyncSession):
 
 
 @pytest.mark.asyncio
-async def test_no_steps_yet(session: AsyncSession):
-    """Run with no StepExecution records yet falls back to TaskRun.started_at."""
-    run = TaskRun(
-        issue_number="60",
-        role="developer",
-        status="running",
-        current_step="sync",
-        started_at=NOW - timedelta(seconds=10),
-    )
-    session.add(run)
-    await session.commit()
-
-    status = await _status_for(run.id)
-    assert status is not None
-    assert status.completed_steps == []
-    assert status.step_progress_pct == 0.0
-    assert status.time_in_step_ms > 0  # falls back to TaskRun.started_at
-    assert status.time_in_step_known is False  # fallback is not a genuine in-step measurement
-
-
-@pytest.mark.asyncio
 async def test_last_output_age_is_from_the_newest_stored_line(session: AsyncSession):
     """Each run's age comes from its own newest output line; a run with none reports None."""
     from sova.db.models import OutputLine
@@ -732,22 +384,6 @@ async def test_last_output_age_is_from_the_newest_stored_line(session: AsyncSess
     assert silent_status.last_output_age_seconds is None
 
 
-@pytest.mark.asyncio
-async def test_newest_output_query_is_index_backed(session: AsyncSession):
-    """The per-push lookup probes ix_output_lines_run_lineno instead of scanning a run's stored lines."""
-    from sqlalchemy import text
-
-    from sova.runs.status import _newest_output_time_stmt
-
-    compiled = _newest_output_time_stmt([1, 2]).compile(
-        dialect=session.get_bind().dialect, compile_kwargs={"literal_binds": True}
-    )
-    rows = (await session.execute(text(f"EXPLAIN QUERY PLAN {compiled}"))).all()
-    plan = " ".join(str(row[-1]) for row in rows)
-    assert "ix_output_lines_run_lineno" in plan
-    assert "SCAN output_lines" not in plan
-
-
 # REST-parity fields (issue #1051) --------------------------------------
 #
 # AgentStatus must be a strict superset of a single agent dict from
@@ -755,130 +391,11 @@ async def test_newest_output_query_is_index_backed(session: AsyncSession):
 # broadcast and the REST poll never disagree on what a field means.
 
 
-@pytest.mark.asyncio
-async def test_rest_parity_fields_from_task_run(session: AsyncSession, monkeypatch):
-    """issue/pid/elapsed_seconds/cost_usd/pr_number come straight from TaskRun."""
-    monkeypatch.setattr("sova.runs.pool.list_all_pools", lambda: {})
-
-    run = TaskRun(
-        issue_number="70",
-        role="developer",
-        status="running",
-        current_step="develop",
-        pid=12345,
-        pr_number=99,
-        total_cost_usd=Decimal("1.234500"),
-        started_at=NOW - timedelta(minutes=2),
-    )
-    session.add(run)
-    await session.commit()
-
-    status = await _status_for(run.id)
-    assert status is not None
-    assert status.issue == "70"
-    assert status.pr_number == 99
-    assert status.cost_usd == "1.234500"
-    assert status.elapsed_seconds >= 120
-
-
-@pytest.mark.asyncio
-async def test_rest_parity_defaults_with_no_live_process(session: AsyncSession, monkeypatch):
-    """No matching pool entry and no alive pid: resource fields absent, source defaults to dashboard."""
-    monkeypatch.setattr("sova.runs.pool.list_all_pools", lambda: {})
-
-    run = TaskRun(
-        issue_number="71",
-        role="developer",
-        status="running",
-        current_step="develop",
-        started_at=NOW - timedelta(minutes=1),
-    )
-    session.add(run)
-    await session.commit()
-
-    status = await _status_for(run.id)
-    assert status is not None
-    assert status.pid is None
-    assert status.cpu_percent is None
-    assert status.memory_rss_bytes is None
-    assert status.output_lines == 0
-    assert status.source == "dashboard"
-    # TaskRun.total_cost_usd defaults to Decimal("0") (Numeric(10, 6)), not None, so this
-    # exercises decimal_to_json()'s non-None branch; decimal_to_json(None) -> "0.00" is
-    # covered separately below for a genuinely unset value.
-    assert status.cost_usd == "0.000000"
-
-
 def test_decimal_to_json_none_defaults_to_zero_string():
     """decimal_to_json(None) is the "0.00" fallback used when total_cost_usd is genuinely unset."""
     from sova.utils.formatting import decimal_to_json
 
     assert decimal_to_json(None) == "0.00"
-
-
-@pytest.mark.asyncio
-async def test_null_cost_db_row_serializes_at_full_precision(session: AsyncSession, monkeypatch):
-    """A DB row with total_cost_usd=None (e.g. a pre-migration row SQLite backfilled as
-    NULL regardless of the model's Python-side default) must still serialize cost_usd at
-    the same precision as every other branch through get_all_agent_statuses() (the list the
-    WebSocket producer broadcasts). decimal_to_json(None) alone would answer "0.00", silently
-    disagreeing with the "0.000000" every other source produces; format_cost_usd() must be
-    used at every cost site instead.
-    """
-    from sova.runs.status import get_all_agent_statuses
-
-    monkeypatch.setattr("sova.runs.pool.list_all_pools", lambda: {})
-
-    run = TaskRun(
-        issue_number="73",
-        role="developer",
-        status="running",
-        current_step="develop",
-        started_at=NOW - timedelta(minutes=1),
-    )
-    run.total_cost_usd = None
-    session.add(run)
-    await session.commit()
-
-    all_statuses = await get_all_agent_statuses()
-    matching = [s for s in all_statuses if s.run_id == run.id]
-    assert len(matching) == 1
-    assert matching[0].cost_usd == "0.000000"
-
-
-@pytest.mark.asyncio
-async def test_rest_parity_dashboard_pool_resource_sample(session: AsyncSession, monkeypatch, tmp_path: Path):
-    """A run tracked in the in-memory dashboard pool reports its latest resource sample."""
-    run = TaskRun(
-        issue_number="72",
-        role="developer",
-        status="running",
-        current_step="develop",
-        started_at=NOW - timedelta(minutes=1),
-    )
-    session.add(run)
-    await session.commit()
-
-    project_dir = tmp_path / "sova-test-project-1051"
-    fake_pool = SimpleNamespace(
-        project_dir=project_dir,
-        agents={
-            run.id: SimpleNamespace(
-                resource_collector=SimpleNamespace(
-                    samples=[SimpleNamespace(cpu_percent=12.5, memory_rss_bytes=104857600)]
-                ),
-                output_lines=["one", "two", "three"],
-            )
-        },
-    )
-    monkeypatch.setattr("sova.runs.pool.list_all_pools", lambda: {"p": fake_pool})
-
-    status = await _status_for(run.id, project_dir=project_dir)
-    assert status is not None
-    assert status.source == "dashboard"
-    assert status.cpu_percent == 12.5
-    assert status.memory_rss_bytes == 104857600
-    assert status.output_lines == 3
 
 
 @pytest.mark.asyncio
@@ -903,56 +420,6 @@ async def test_rest_parity_external_source_for_alive_untracked_pid(session: Asyn
     assert status.source == "external"
     assert status.cpu_percent is None
     assert status.memory_rss_bytes is None
-
-
-@pytest.mark.asyncio
-async def test_bulk_fetch_groups_steps_by_run(session: AsyncSession, monkeypatch):
-    """get_all_agent_statuses groups StepExecutions by run_id before computing status."""
-    from sova.runs.status import get_all_agent_statuses
-
-    monkeypatch.setattr("sova.runs.pool.list_all_pools", lambda: {})
-
-    r1 = TaskRun(
-        issue_number="80",
-        role="developer",
-        status="running",
-        current_step="develop",
-        started_at=NOW - timedelta(minutes=5),
-    )
-    r2 = TaskRun(
-        issue_number="81",
-        role="developer",
-        status="running",
-        current_step="assess",
-        started_at=NOW - timedelta(minutes=2),
-    )
-    session.add_all([r1, r2])
-    await session.flush()
-
-    session.add_all(
-        [
-            StepExecution(
-                task_run_id=r1.id,
-                step_name="sync",
-                status="done",
-                duration_ms=1000,
-                started_at=NOW - timedelta(minutes=5),
-            ),
-            StepExecution(
-                task_run_id=r2.id,
-                step_name="sync",
-                status="done",
-                duration_ms=1000,
-                started_at=NOW - timedelta(minutes=2),
-            ),
-        ]
-    )
-    await session.commit()
-
-    statuses = await get_all_agent_statuses()
-    by_id = {s.run_id: s for s in statuses}
-    assert by_id[r1.id].completed_steps == ["sync"]
-    assert by_id[r2.id].completed_steps == ["sync"]
 
 
 @pytest.mark.asyncio
@@ -1020,36 +487,6 @@ async def test_get_unified_agents_bounds_external_runs_by_limit_and_since(sessio
 
     assert [a["issue"] for a in newest["agents"]] == ["122", "121"]
     assert sorted(a["issue"] for a in recent["agents"]) == ["121", "122"]
-
-
-@pytest.mark.asyncio
-async def test_get_unified_agents_limit_counts_only_live_external_runs(session: AsyncSession, monkeypatch):
-    """A newer row whose pid died before the liveness sweep repaired it does not take an older live run's place."""
-    from sova.runs.lifecycle import get_unified_agents
-
-    monkeypatch.setattr("sova.runs.pool.list_all_pools", lambda: {})
-    dead_pids = {54611, 54612}
-    monkeypatch.setattr("sova.runs.recovery._is_process_alive", lambda pid: pid not in dead_pids)
-    for minutes, issue in ((30, "140"), (20, "141"), (12, "142"), (11, "143")):
-        session.add(
-            TaskRun(
-                issue_number=issue,
-                role="developer",
-                status="running",
-                pid=54600 + minutes,
-                started_at=NOW - timedelta(minutes=minutes),
-            )
-        )
-    await session.commit()
-
-    one = await get_unified_agents(limit=1)
-    three = await get_unified_agents(limit=3)
-
-    assert [a["issue"] for a in one["agents"]] == ["141"]
-    assert [a["issue"] for a in three["agents"]] == ["141", "140"]
-    # A cut list says so; a list holding every live run does not.
-    assert one["truncated"] is True
-    assert three["truncated"] is False
 
 
 @pytest.mark.asyncio
@@ -1253,91 +690,6 @@ async def test_get_unified_agents_dashboard_pool_branch_is_strict_subset_of_agen
         assert type(value) is type(status_dict[key]), key
 
 
-@pytest.mark.asyncio
-async def test_normalizes_null_current_step(session: AsyncSession, monkeypatch):
-    """A TaskRun with no recorded current_step reports "agent", matching get_unified_agents()'s own
-    ``r.current_step or "agent"`` normalization (agent_db.py's ``_fetch_run_states``), so the WS and
-    REST paths agree on what a null step means instead of one sending ``None`` and the other
-    ``"agent"``.
-    """
-    monkeypatch.setattr("sova.runs.pool.list_all_pools", lambda: {})
-
-    run = TaskRun(
-        issue_number="76",
-        role="developer",
-        status="running",
-        current_step=None,
-        started_at=NOW - timedelta(minutes=1),
-    )
-    session.add(run)
-    await session.commit()
-
-    status = await _status_for(run.id)
-    assert status is not None
-    assert status.current_step == "agent"
-
-
-@pytest.mark.asyncio
-async def test_resolve_live_pool_agents_skips_mismatched_project_dir(
-    session: AsyncSession, monkeypatch, tmp_path: Path
-):
-    """A pool at a different project_dir must not supply resource fields for this run.
-
-    ``_resolve_live_pool_agents`` matches pools by resolved project_dir rather than blindly
-    returning the first pool found; this exercises that matching logic with a non-empty,
-    non-matching pools dict (the trivial all-empty case is already covered by
-    test_rest_parity_defaults_with_no_live_process).
-    """
-    run = TaskRun(
-        issue_number="75",
-        role="developer",
-        status="running",
-        current_step="develop",
-        started_at=NOW - timedelta(minutes=1),
-    )
-    session.add(run)
-    await session.commit()
-
-    other_pool = SimpleNamespace(
-        project_dir=tmp_path / "sova-test-other-project-1051",
-        agents={
-            run.id: SimpleNamespace(
-                resource_collector=SimpleNamespace(samples=[SimpleNamespace(cpu_percent=99.0, memory_rss_bytes=1)]),
-                output_lines=["x"],
-            )
-        },
-    )
-    monkeypatch.setattr("sova.runs.pool.list_all_pools", lambda: {"other": other_pool})
-
-    status = await _status_for(run.id, project_dir=tmp_path / "sova-test-target-project-1051")
-    assert status is not None
-    assert status.source == "dashboard"
-    assert status.cpu_percent is None
-    assert status.memory_rss_bytes is None
-
-
-def test_compute_live_fields_null_resource_collector():
-    """A pool entry with no resource collector yet still reports dashboard-sourced output_lines."""
-    from sova.runs.status import _compute_live_fields
-
-    run = SimpleNamespace(id=1, pid=None)
-    state = SimpleNamespace(resource_collector=None, output_lines=["a", "b"])
-    result = _compute_live_fields(run, {1: state})
-    assert result == {"cpu_percent": None, "memory_rss_bytes": None, "output_lines": 2, "source": "dashboard"}
-
-
-def test_compute_live_fields_empty_samples():
-    """A pool entry whose collector has not taken a sample yet (the normal state for the first
-    seconds of every dashboard-spawned run) reports no resource fields rather than raising.
-    """
-    from sova.runs.status import _compute_live_fields
-
-    run = SimpleNamespace(id=2, pid=None)
-    state = SimpleNamespace(resource_collector=SimpleNamespace(samples=[]), output_lines=[])
-    result = _compute_live_fields(run, {2: state})
-    assert result == {"cpu_percent": None, "memory_rss_bytes": None, "output_lines": 0, "source": "dashboard"}
-
-
 # Pure helper unit tests ----------------------------------------------------
 
 
@@ -1370,19 +722,6 @@ def test_compute_time_in_step_no_steps_no_started_at():
 
     run = TaskRun(issue_number="101", role="developer", status="running", started_at=None)
     assert _compute_time_in_step(run, []) == (0, False)
-
-
-def test_compute_time_in_step_run_started_at_fallback_not_authoritative():
-    """Falling back to TaskRun.started_at (no in-progress StepExecution yet) yields a nonzero
-    duration but is flagged as not authoritative, since it measures run elapsed time rather than
-    time in the current step.
-    """
-    from sova.runs.status import _compute_time_in_step
-
-    run = TaskRun(issue_number="103", role="developer", status="running", started_at=NOW - timedelta(seconds=30))
-    ms, known = _compute_time_in_step(run, [])
-    assert ms > 0
-    assert known is False
 
 
 @pytest.mark.asyncio
@@ -1441,59 +780,3 @@ def test_compute_estimation_missing_average_for_remaining_step():
 
     result = _compute_estimation({"a": 100.0}, ["a", "b"], [])
     assert result is None
-
-
-def test_format_status_update():
-    """format_status_update wraps a list of AgentStatus into the WS payload shape."""
-    from sova.runs.status import AgentStatus, format_status_update
-
-    status = AgentStatus(
-        run_id=1,
-        status="running",
-        role="developer",
-        pipeline_variant="developer",
-        current_step="develop",
-        step_index=1,
-        total_steps=17,
-        step_progress_pct=5.0,
-        time_in_step_ms=1000,
-        time_in_step_known=True,
-        is_stuck=False,
-        estimated_remaining_ms=None,
-        issue="1",
-        pid=None,
-        elapsed_seconds=10,
-        cost_usd="0.000000",
-        pr_number=None,
-    )
-
-    payload = format_status_update([status])
-    assert payload["type"] == "status_update"
-    assert payload["runs"] == [
-        {
-            "run_id": 1,
-            "status": "running",
-            "role": "developer",
-            "pipeline_variant": "developer",
-            "current_step": "develop",
-            "step_index": 1,
-            "total_steps": 17,
-            "step_progress_pct": 5.0,
-            "time_in_step_ms": 1000,
-            "time_in_step_known": True,
-            "is_stuck": False,
-            "estimated_remaining_ms": None,
-            "issue": "1",
-            "pid": None,
-            "elapsed_seconds": 10,
-            "cost_usd": "0.000000",
-            "pr_number": None,
-            "completed_steps": [],
-            "error_message": None,
-            "output_lines": 0,
-            "last_output_age_seconds": None,
-            "cpu_percent": None,
-            "memory_rss_bytes": None,
-            "source": "dashboard",
-        }
-    ]

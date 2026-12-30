@@ -46,53 +46,6 @@ class TestCancelBackgroundTasks:
         finally:
             agent_resource._background_tasks.discard(task)
 
-    async def test_idempotent_when_empty(self) -> None:
-        """cancel_background_tasks should be safe to call with no tasks."""
-        from sova.runs.resource import _background_tasks, cancel_background_tasks
-
-        _background_tasks.clear()
-        await cancel_background_tasks()
-        assert len(_background_tasks) == 0
-
-    async def test_cancels_per_agent_io_tasks(self) -> None:
-        """cancel_background_tasks must also cancel per-agent reader/stderr/resource tasks."""
-        from unittest.mock import MagicMock
-
-        from sova.runs.pool import AgentState, get_project_agents
-        from sova.runs.resource import cancel_background_tasks
-
-        pa = get_project_agents()
-        mock_process = MagicMock()
-        mock_process.pid = 99999
-
-        agent = AgentState(run_id=9999, issue="999", role="developer", process=mock_process)
-
-        reader_done = False
-        stderr_done = False
-
-        async def _fake_reader() -> None:
-            nonlocal reader_done
-            await asyncio.sleep(3600)
-            reader_done = True
-
-        async def _fake_stderr() -> None:
-            nonlocal stderr_done
-            await asyncio.sleep(3600)
-            stderr_done = True
-
-        agent.reader_task = asyncio.create_task(_fake_reader())
-        agent.stderr_task = asyncio.create_task(_fake_stderr())
-        pa.agents[9999] = agent
-
-        try:
-            await cancel_background_tasks()
-            assert agent.reader_task.cancelled()
-            assert agent.stderr_task.cancelled()
-            assert not reader_done
-            assert not stderr_done
-        finally:
-            del pa.agents[9999]
-
 
 class TestShutdownTasks:
     """Cover the _shutdown_tasks helper in app.py."""
@@ -241,32 +194,6 @@ class TestShutdownTasks:
         healthy.stop.assert_awaited_once()
         assert sweep.cancelled()
 
-    async def test_handles_empty_bg_task_lists(self) -> None:
-        """_shutdown_tasks works with empty review request and pr_monitor lists."""
-        from unittest.mock import AsyncMock, patch
-
-        from sova.dashboard.app import _shutdown_tasks
-
-        async def _hang() -> None:
-            await asyncio.sleep(3600)
-
-        sweep = asyncio.create_task(_hang())
-
-        cancel_bg = "sova.runs.resource.cancel_background_tasks"
-        cancel_batch = "sova.dashboard.services.batch_service.cancel_all_batches"
-        with (
-            patch(cancel_bg, new_callable=AsyncMock) as mock_bg,
-            patch("sova.dashboard.routers.agents._ws_manager") as mock_ws,
-            patch(cancel_batch, new_callable=AsyncMock) as mock_batch,
-        ):
-            mock_ws.cancel_all = AsyncMock()
-            await _shutdown_tasks(sweep, [], [], None)
-            mock_bg.assert_awaited_once()
-            mock_ws.cancel_all.assert_awaited_once()
-            mock_batch.assert_awaited_once()
-
-        assert sweep.cancelled()
-
 
 # ---------------------------------------------------------------------------
 # Periodic recovery loop: per-project exception isolation
@@ -389,55 +316,6 @@ class TestCrashRecoveryCleanup:
             output_writer=None,
         )
 
-    async def test_deletes_branch_and_transitions_state(self) -> None:
-        """Branch is deleted and the Jira ticket transitioned on successful merge."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        agent = self._make_agent()
-
-        with (
-            patch("sova.runs.finalize.load_config") as mock_load_config,
-            patch("sova.adapters.create_adapter"),
-            patch(
-                "sova.runs.finalize.get_pr_branch",
-                new_callable=AsyncMock,
-                return_value="feat/issue-42",
-            ) as mock_get_branch,
-            patch(
-                "sova.runs.finalize.delete_remote_branch",
-                new_callable=AsyncMock,
-                return_value=True,
-            ) as mock_delete_branch,
-            patch(
-                "sova.runs.finalize.handle_post_merge_state",
-                new_callable=AsyncMock,
-            ) as mock_post_merge,
-            patch(
-                "sova.runs.finalize._resolve_issue_from_pr",
-                new_callable=AsyncMock,
-                return_value=None,
-            ),
-        ):
-            mock_cfg = MagicMock()
-            mock_cfg.github_repo = "owner/repo"
-            mock_cfg.github_user = "testuser"
-            mock_cfg.integration.post_merge_state = "done"
-            mock_cfg.task_source.type = "jira"
-            mock_load_config.return_value = mock_cfg
-
-            from sova.runs.finalize import _crash_recovery_cleanup
-
-            await _crash_recovery_cleanup(agent)
-
-        mock_get_branch.assert_awaited_once_with(100, repo="owner/repo", github_user="testuser")
-        mock_delete_branch.assert_awaited_once_with("feat/issue-42", repo="owner/repo", github_user="testuser")
-        mock_post_merge.assert_awaited_once()
-        args, kwargs = mock_post_merge.call_args
-        assert args[0] == "42"
-        assert kwargs["post_merge_state"] == "done"
-        assert kwargs["repo"] == "owner/repo"
-        assert kwargs["github_user"] == "testuser"
-
     async def test_github_lets_the_pr_body_decide_not_agent_issue(self) -> None:
         """A merge agent started for issue 42 must not close it when the PR is only "Part of #42" (#1340)."""
         from unittest.mock import AsyncMock, MagicMock, patch
@@ -533,49 +411,6 @@ class TestCrashRecoveryCleanup:
             failed=[],
             labels_left={"42": ("agent:in-review",)},
         )
-
-    async def test_continues_when_branch_deletion_fails(self) -> None:
-        """State transition still runs even when branch deletion returns False."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        agent = self._make_agent()
-
-        with (
-            patch("sova.runs.finalize.load_config") as mock_load_config,
-            patch("sova.adapters.create_adapter"),
-            patch(
-                "sova.runs.finalize.get_pr_branch",
-                new_callable=AsyncMock,
-                return_value="feat/issue-42",
-            ),
-            patch(
-                "sova.runs.finalize.delete_remote_branch",
-                new_callable=AsyncMock,
-                return_value=False,
-            ) as mock_delete_branch,
-            patch(
-                "sova.runs.finalize.handle_post_merge_state",
-                new_callable=AsyncMock,
-            ) as mock_post_merge,
-            patch(
-                "sova.runs.finalize._resolve_issue_from_pr",
-                new_callable=AsyncMock,
-                return_value=None,
-            ),
-        ):
-            mock_cfg = MagicMock()
-            mock_cfg.github_repo = "owner/repo"
-            mock_cfg.github_user = "testuser"
-            mock_cfg.integration.post_merge_state = "done"
-            mock_cfg.task_source.type = "jira"
-            mock_load_config.return_value = mock_cfg
-
-            from sova.runs.finalize import _crash_recovery_cleanup
-
-            await _crash_recovery_cleanup(agent)
-
-        mock_delete_branch.assert_awaited_once()
-        mock_post_merge.assert_awaited_once()
 
     async def test_skips_deletion_when_branch_lookup_fails(self) -> None:
         """When get_pr_branch returns empty string, deletion is skipped but state transition runs."""

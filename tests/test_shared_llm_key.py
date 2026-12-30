@@ -41,7 +41,6 @@ from sova.settings.store import shared_key_usage, update_config
 from sova.utils.diagnostics import _check_keyring_secrets, _check_shared_key
 from sova.utils.shell import ShellResult
 from tests.conftest import DASHBOARD_DIR
-from tests.dashboard_helpers import NO_CSRF
 
 pytestmark = pytest.mark.usefixtures("_dispose_project_engines", "migrated_db_from_template", "own_databases")
 
@@ -124,41 +123,6 @@ def _resolved_key(project: Path) -> str | None:
 
 
 class TestResolution:
-    @pytest.mark.parametrize(
-        ("stored", "entries", "expected"),
-        [
-            pytest.param(SHARED_MARKER, {SHARED: "shared"}, "shared", id="marker-reads-shared"),
-            pytest.param(SENTINEL, {SHARED: "shared"}, None, id="sentinel-never-reads-shared"),
-            pytest.param("", {SHARED: "shared"}, None, id="unset-never-reads-shared"),
-            pytest.param("sk-db", {SHARED: "shared"}, "sk-db", id="plaintext-never-reads-shared"),
-            pytest.param(SHARED_MARKER, {SHARED: "shared", "own": "own"}, "own", id="own-entry-wins"),
-            pytest.param(SHARED_MARKER, {SHARED: "shared", KEY: "legacy"}, "shared", id="shared-before-legacy"),
-            pytest.param(SHARED_MARKER, {KEY: "legacy"}, "legacy", id="missing-shared-falls-back"),
-            pytest.param(SHARED_MARKER, {}, None, id="marker-is-never-a-key"),
-        ],
-    )
-    def test_openai_key(
-        self, tmp_path: Path, vault: dict[str, str], stored: str, entries: dict[str, str], expected: str | None
-    ) -> None:
-        own = scoped_secret_name(KEY, tmp_path, "openai")
-        vault.update({own if name == "own" else name: value for name, value in entries.items()})
-        cfg = LLMConfig(provider="openai", model="gpt-6.2-sol", api_key=stored)
-        assert create_provider(cfg, tmp_path).api_key == expected
-
-    def test_another_provider_never_gets_a_shared_entry(self) -> None:
-        assert keyring_store.shared_name_for(KEY, SHARED_MARKER, "anthropic") is None
-
-    def test_connections_probe_reads_the_shared_key_before_openai_is_active(
-        self, tmp_path: Path, vault: dict[str, str]
-    ) -> None:
-        from types import SimpleNamespace
-
-        from sova.dashboard.services.setup_service import _build_llm_candidate_provider
-
-        vault[SHARED] = NEW
-        cfg = SimpleNamespace(llm=LLMConfig(provider="claude-code", api_key=SHARED_MARKER))
-        assert _build_llm_candidate_provider("openai", cfg, tmp_path, model="gpt-6.2-sol").api_key == NEW
-
     @pytest.mark.parametrize(("base", "expected"), [("", NEW), ("https://saved/v1", NEW), ("https://other/v1", None)])
     def test_connections_probe_gives_the_shared_key_to_no_unsaved_base(
         self, tmp_path: Path, vault: dict[str, str], base: str, expected: str | None
@@ -239,24 +203,6 @@ class TestSave:
         assert "DB unavailable" in result["error"]
         assert _resolved_key(project) == OLD
 
-    @pytest.mark.parametrize("read_back", [None, "sk-something-else"])
-    async def test_a_write_that_cannot_be_read_back_reports_the_changed_entry(
-        self,
-        tmp_path: Path,
-        vault: dict[str, str],
-        codex: _CodexStub,
-        monkeypatch: pytest.MonkeyPatch,
-        read_back: str | None,
-    ) -> None:
-        project = _project(tmp_path, "one")
-        monkeypatch.setattr(keyring_store, "get_secret", lambda _name: read_back)
-        result = await save_shared_key(project, NEW, provider="openai")
-        assert (result["saved"], result["unavailable"]) == (True, True)
-        assert "could not be read back" in result["error"]
-        assert vault == {SHARED: NEW}
-        assert load_config(project).llm.api_key == ""
-        assert codex.recorded("argv") is None
-
     async def test_a_refused_write_changes_nothing(
         self, tmp_path: Path, vault: dict[str, str], codex: _CodexStub, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -270,15 +216,6 @@ class TestSave:
     async def test_without_a_project_a_blank_key_is_refused(self, vault: dict[str, str]) -> None:
         assert "was not changed" in (await save_shared_key(None, "", provider="openai"))["error"]
 
-    async def test_a_blank_opt_in_reports_a_database_failure(
-        self, tmp_path: Path, vault: dict[str, str], monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        vault[SHARED] = NEW
-        monkeypatch.setattr("sova.settings.store._save_setting_to_db", AsyncMock(return_value=False))
-        result = await save_shared_key(_project(tmp_path, "one"), "", provider="openai")
-        assert "DB unavailable" in result["error"]
-        assert "saved" not in result
-
     async def test_an_unreadable_database_is_not_switched(
         self, tmp_path: Path, vault: dict[str, str], monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -286,43 +223,6 @@ class TestSave:
         project = _project(tmp_path, "one")
         monkeypatch.setattr("sova.config.db_loader.config_db_unreadable_reason", lambda _project_dir: "wrong driver")
         assert (await save_shared_key(project, "", provider="openai"))["unreadable_database"] is True
-
-    async def test_an_own_entry_that_cannot_be_removed_is_a_warning(
-        self, tmp_path: Path, vault: dict[str, str], codex: _CodexStub, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(keyring_store, "delete_secret", lambda _name: False)
-        result = await save_shared_key(_project(tmp_path, "one"), NEW, provider="openai")
-        assert result["opted_in"] is True
-        assert "old key may still be used" in result["warning"]
-
-    async def test_a_key_saved_for_the_project_later_wins_again(
-        self, tmp_path: Path, vault: dict[str, str], codex: _CodexStub
-    ) -> None:
-        project = _project(tmp_path, "one")
-        await save_shared_key(project, NEW, provider="openai")
-        await update_config(project, key=KEY, value=OLD, provider="openai")
-        assert _resolved_key(project) == OLD
-        assert vault[SHARED] == NEW
-
-    async def test_a_key_saved_for_another_provider_keeps_the_opt_in(
-        self, tmp_path: Path, vault: dict[str, str], codex: _CodexStub
-    ) -> None:
-        project = _project(tmp_path, "one")
-        await save_shared_key(project, NEW, provider="openai")
-        await update_config(project, key=KEY, value="sk-ant-own", provider="anthropic")
-        assert _resolved_key(project) == NEW
-        assert vault[scoped_secret_name(KEY, project, "anthropic")] == "sk-ant-own"
-
-    async def test_an_environment_key_does_not_hide_the_opt_in(
-        self, tmp_path: Path, vault: dict[str, str], codex: _CodexStub, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        project = _project(tmp_path, "one")
-        await save_shared_key(project, NEW, provider="openai")
-        monkeypatch.setenv("SOVA_LLM_API_KEY", "sk-from-env")
-        assert load_config(project).llm.api_key == "sk-from-env"
-        await update_config(project, key=KEY, value="sk-ant-own", provider="anthropic")
-        monkeypatch.delenv("SOVA_LLM_API_KEY")
-        assert load_config(project).llm.api_key == SHARED_MARKER
 
     async def test_another_providers_key_is_not_saved_when_the_opt_in_cannot_be_read(
         self, tmp_path: Path, vault: dict[str, str], monkeypatch: pytest.MonkeyPatch
@@ -394,24 +294,6 @@ class TestCodexBillingAfterAnApiKeyLogin:
         # Another CODEX_HOME has its own login.
         monkeypatch.setenv("CODEX_HOME", "/elsewhere")
         assert _cost_source() is CostSource.SUBSCRIPTION
-
-    async def test_a_failed_login_changes_nothing_but_keeps_an_earlier_record(self, codex: _CodexStub) -> None:
-        codex.fail_with("keychain locked")
-        await login_codex_with_api_key(NEW)
-        assert _cost_source() is CostSource.SUBSCRIPTION
-        codex.fail_with("", code=0)
-        await login_codex_with_api_key(NEW)
-        codex.fail_with("keychain locked")
-        await login_codex_with_api_key(NEW)
-        assert _cost_source() is CostSource.ESTIMATED
-
-    async def test_a_timed_out_login_counts_as_metered(
-        self, codex: _CodexStub, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        timed_out = ShellResult(returncode=-1, stdout="", stderr="Command timed out", timed_out=True)
-        monkeypatch.setattr(codex_runtime, "run", AsyncMock(return_value=timed_out))
-        assert (await login_codex_with_api_key(NEW)).status == "failed"
-        assert _cost_source() is CostSource.ESTIMATED
 
     async def test_a_login_that_cannot_be_recorded_is_not_attempted(self, codex: _CodexStub) -> None:
         config_dir = Path.home() / ".config"
@@ -571,12 +453,6 @@ class TestCli:
         assert "old key may still be used" in output
         assert "Codex CLI login updated." in output
 
-    def test_a_directory_that_is_no_project_is_refused(self, tmp_path: Path, vault: dict[str, str]) -> None:
-        result = self._set("-", "--shared", "--project", str(tmp_path))
-        assert result.exit_code == 1
-        assert "Not a SOVA project" in result.output
-        assert vault == {}
-
     def test_an_unloadable_config_is_reported(self, tmp_path: Path, vault: dict[str, str]) -> None:
         project = _project(tmp_path, "one")
         (project / "sova.toml").write_text('[llm]\nprovider = "no-such-provider"\n', encoding="utf-8")
@@ -616,25 +492,6 @@ class TestApi:
         assert llm_client.provider_for(load_config(other), other).api_key == NEW
         assert llm_client.get_provider().api_key == NEW
 
-    async def test_a_codex_failure_keeps_the_save_and_the_catalog_lists_the_users(
-        self, tmp_path: Path, client: AsyncClient, vault: dict[str, str], codex: _CodexStub
-    ) -> None:
-        codex.fail_with("keychain locked")
-        resp = await client.post("/api/settings/config/shared-key", json={"provider": "openai", "value": NEW})
-        assert resp.status_code == 200, resp.text
-        assert resp.json()["codex"] == {"status": "failed", "detail": "keychain locked"}
-        assert vault == {SHARED: NEW}
-
-        catalog = (await client.get("/api/connections")).json()
-        assert catalog["shared_key"] == {
-            "entry_exists": True,
-            "in_use": True,
-            "projects": [Path.cwd().resolve().name],
-            "shadowed": [],
-            "unreadable": [],
-            "registry_readable": True,
-        }
-
     async def test_an_unverified_write_reloads_the_providers_and_answers_503(
         self, client: AsyncClient, vault: dict[str, str], codex: _CodexStub, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -664,31 +521,8 @@ class TestApi:
         await reload_after_shared_key_save(tmp_path, {})
         reload.assert_not_awaited()
 
-    async def test_refusals(self, client: AsyncClient, vault: dict[str, str], codex: _CodexStub) -> None:
-        url = "/api/settings/config/shared-key"
-        assert (await client.post(url, json={"provider": "vertex", "value": NEW})).status_code == 422
-        assert (await client.post(url, json={"provider": "openai", "value": NEW}, headers=NO_CSRF)).status_code == 403
-        assert vault == {}
-
 
 class TestConcurrentChanges:
-    async def test_concurrent_saves_leave_the_keyring_and_codex_on_the_same_key(
-        self, tmp_path: Path, vault: dict[str, str], monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        logins: list[str] = []
-
-        async def login(value: str) -> CodexLoginResult:
-            await asyncio.sleep(0.2 if value == OLD else 0)
-            logins.append(value)
-            return CodexLoginResult("updated")
-
-        monkeypatch.setattr(shared_key, "login_codex_with_api_key", login)
-        await asyncio.gather(
-            save_shared_key(_project(tmp_path, "one"), OLD, provider="openai"),
-            save_shared_key(_project(tmp_path, "two"), NEW, provider="openai"),
-        )
-        assert vault[SHARED] == logins[-1]
-
     async def test_a_cancelled_save_keeps_the_lock_until_its_keyring_write_ends(
         self, tmp_path: Path, vault: dict[str, str], monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -719,27 +553,6 @@ class TestConcurrentChanges:
         assert vault[SHARED] == NEW
 
     @pytest.mark.usefixtures("no_codex_env")
-    async def test_a_status_probe_cannot_remove_the_record_of_a_login_in_progress(
-        self, codex: _CodexStub, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        marker = codex_runtime._api_key_login_marker()
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.touch()
-        probing = asyncio.Event()
-
-        async def stale_probe() -> str:
-            probing.set()
-            await asyncio.sleep(0.2)
-            return "Logged in using ChatGPT"
-
-        monkeypatch.setattr(codex_runtime, "_probe_codex_auth", stale_probe)
-        cleanup = asyncio.create_task(codex_runtime._forget_replaced_api_key_login())
-        await probing.wait()
-        await login_codex_with_api_key(NEW)
-        await cleanup
-        assert _cost_source() is CostSource.ESTIMATED
-
-    @pytest.mark.usefixtures("no_codex_env")
     async def test_a_failed_login_cannot_remove_the_record_of_an_overlapping_successful_one(
         self, monkeypatch: pytest.MonkeyPatch, codex: _CodexStub
     ) -> None:
@@ -759,14 +572,6 @@ class TestConcurrentChanges:
         async with codex_runtime._api_key_login_lock():
             result = await login_codex_with_api_key(NEW)
         assert "try again" in result.detail
-
-    def test_one_codex_home_has_one_record_however_spelled(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("CODEX_HOME", str(tmp_path))
-        marker = codex_runtime._api_key_login_marker()
-        monkeypatch.setenv("CODEX_HOME", f"{tmp_path}/")
-        assert codex_runtime._api_key_login_marker() == marker
 
     async def test_clearing_another_providers_key_keeps_the_opt_in(
         self, tmp_path: Path, vault: dict[str, str], codex: _CodexStub

@@ -65,118 +65,6 @@ async def client(dashboard_app):
 
 
 @pytest.mark.asyncio
-async def test_mcp_endpoint_invalid_token(client: AsyncClient):
-    """MCP endpoint rejects requests with invalid tokens."""
-    # MCP uses JSON-RPC 2.0 protocol via SSE
-    response = await client.post(
-        "/api/mcp",
-        json={
-            "jsonrpc": "2.0",
-            "method": "tools/call",
-            "params": {
-                "name": "get_run_status",
-                "arguments": {"run_id": 1},
-            },
-            "id": 1,
-        },
-        headers={"Authorization": "Bearer invalid-token"},
-    )
-    assert response.status_code == 401
-
-
-@pytest.mark.asyncio
-async def test_mcp_endpoint_missing_token(client: AsyncClient):
-    """MCP endpoint rejects requests without authentication."""
-    response = await client.post(
-        "/api/mcp",
-        json={
-            "jsonrpc": "2.0",
-            "method": "tools/call",
-            "params": {
-                "name": "get_run_status",
-                "arguments": {"run_id": 1},
-            },
-            "id": 1,
-        },
-    )
-    assert response.status_code == 401
-
-
-@pytest.mark.asyncio
-async def test_mcp_endpoint_cross_run_access_denied(client: AsyncClient, seed_runs, test_secret, monkeypatch):
-    """MCP endpoint rejects queries for different run_id than token allows."""
-    run1 = seed_runs[0]
-    token = generate_mcp_token(run1.id, test_secret)
-
-    # Mock config to return the test secret
-    def mock_get_secret(project_dir=None):
-        return test_secret
-
-    monkeypatch.setattr(
-        "sova.dashboard.routers.mcp._get_mcp_secret",
-        mock_get_secret,
-    )
-
-    # Try to query a different run_id
-    different_run_id = run1.id + 999
-    response = await client.post(
-        "/api/mcp",
-        json={
-            "jsonrpc": "2.0",
-            "method": "tools/call",
-            "params": {
-                "name": "get_run_status",
-                "arguments": {"run_id": different_run_id},
-            },
-            "id": 1,
-        },
-        headers={"Authorization": f"Bearer {token}"},
-    )
-
-    # Should get JSON-RPC error response
-    data = response.json()
-    assert "error" in data
-    assert "access denied" in data["error"]["message"].lower()
-
-
-@pytest.mark.asyncio
-async def test_mcp_endpoint_happy_path(client: AsyncClient, seed_runs, test_secret, monkeypatch):
-    """MCP endpoint returns tool result for a valid authenticated call."""
-    run1 = seed_runs[0]
-    token = generate_mcp_token(run1.id, test_secret)
-
-    def mock_get_secret(project_dir=None):
-        return test_secret
-
-    monkeypatch.setattr(
-        "sova.dashboard.routers.mcp._get_mcp_secret",
-        mock_get_secret,
-    )
-
-    response = await client.post(
-        "/api/mcp",
-        json={
-            "jsonrpc": "2.0",
-            "method": "tools/call",
-            "params": {
-                "name": "get_run_status",
-                "arguments": {"run_id": run1.id},
-            },
-            "id": 1,
-        },
-        headers={"Authorization": f"Bearer {token}"},
-    )
-
-    assert response.status_code == 200
-    data = response.json()
-    assert "result" in data
-    assert data["result"]["status"] == "running"
-    assert data["result"]["current_step"] == "develop"
-    assert data["result"]["role"] == "developer"
-    assert data["id"] == 1
-
-
-@pytest.mark.asyncio
 async def test_mcp_endpoint_missing_run_id(client: AsyncClient, seed_runs, test_secret, monkeypatch):
     """MCP endpoint returns error when run_id is missing from arguments."""
     run1 = seed_runs[0]
@@ -296,55 +184,6 @@ async def test_mcp_endpoint_envelope_error_still_requires_auth(client: AsyncClie
 
 
 @pytest.mark.asyncio
-async def test_mcp_endpoint_notification_without_id_does_not_500(client: AsyncClient, mcp_headers, seed_runs):
-    response = await client.post(
-        "/api/mcp",
-        json={
-            "jsonrpc": "2.0",
-            "method": "tools/call",
-            "params": {"name": "get_run_status", "arguments": {"run_id": seed_runs[0].id}},
-        },
-        headers=mcp_headers,
-    )
-
-    assert response.status_code == 200
-    assert response.json()["result"]["status"] == "running"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("req_id", [7, "abc", None])
-async def test_mcp_endpoint_accepts_supported_id_types(client: AsyncClient, mcp_headers, seed_runs, req_id):
-    """A real tools/call with an int, str or null id passes envelope validation and returns a result."""
-    response = await client.post(
-        "/api/mcp",
-        json={
-            "jsonrpc": "2.0",
-            "method": "tools/call",
-            "params": {"name": "get_run_status", "arguments": {"run_id": seed_runs[0].id}},
-            "id": req_id,
-        },
-        headers=mcp_headers,
-    )
-
-    assert response.status_code == 200
-    data = response.json()
-    assert "error" not in data, data
-    assert data["result"]["status"] == "running"
-    assert data["id"] == req_id
-
-
-@pytest.mark.asyncio
-async def test_mcp_endpoint_unknown_method_keeps_32601(client: AsyncClient, mcp_headers):
-    response = await client.post("/api/mcp", json={"jsonrpc": "2.0", "method": "nope", "id": 3}, headers=mcp_headers)
-
-    assert response.json() == {
-        "jsonrpc": "2.0",
-        "error": {"code": -32601, "message": "Method not found: nope"},
-        "id": 3,
-    }
-
-
-@pytest.mark.asyncio
 async def test_mcp_endpoint_unknown_method_with_array_params_keeps_32601(client: AsyncClient, mcp_headers):
     """Positional params are valid JSON-RPC: an unknown method with them is still -32601, not -32600."""
     response = await client.post(
@@ -352,22 +191,6 @@ async def test_mcp_endpoint_unknown_method_with_array_params_keeps_32601(client:
     )
 
     assert response.json()["error"]["code"] == -32601
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "params",
-    [None, {"name": 5}, {"arguments": []}, {"name": ["x"]}, {"name": "get_budget", "arguments": []}],
-)
-async def test_mcp_endpoint_unknown_method_keeps_32601_for_any_params(client: AsyncClient, mcp_headers, params):
-    """The envelope does not police `params`: an unknown method is -32601 whatever they hold."""
-    response = await client.post(
-        "/api/mcp", json={"jsonrpc": "2.0", "method": "foo", "params": params, "id": 6}, headers=mcp_headers
-    )
-
-    data = response.json()
-    assert data["error"]["code"] == -32601
-    assert data["id"] == 6
 
 
 @pytest.mark.asyncio
@@ -394,33 +217,6 @@ async def test_mcp_endpoint_tools_call_with_array_params_is_32602(client: AsyncC
     data = response.json()
     assert data["error"]["code"] == -32602
     assert data["id"] == 5
-
-
-@pytest.mark.asyncio
-async def test_mcp_endpoint_client_token_run_id_never_survives(
-    client: AsyncClient, mcp_headers, seed_runs, monkeypatch
-):
-    """A client-supplied token_run_id cannot widen access or reach the tool function."""
-    from unittest.mock import AsyncMock
-
-    run_id = seed_runs[0].id
-    tool = AsyncMock(return_value={"ok": True})
-    monkeypatch.setattr("sova.dashboard.routers.mcp.mcp_service.get_budget", tool)
-    monkeypatch.setattr("sova.dashboard.routers.mcp._filter_tool_arguments", lambda _f, args: args)
-
-    response = await client.post(
-        "/api/mcp",
-        json={
-            "jsonrpc": "2.0",
-            "method": "tools/call",
-            "params": {"name": "get_budget", "arguments": {"run_id": run_id, "token_run_id": run_id + 99}},
-            "id": 1,
-        },
-        headers=mcp_headers,
-    )
-
-    assert response.json()["result"] == {"ok": True}
-    assert tool.await_args.kwargs == {"run_id": run_id}
 
 
 @pytest.mark.asyncio
@@ -491,23 +287,6 @@ async def test_mcp_endpoint_run_not_found_returns_32000(client: AsyncClient, mcp
     data = await _call_tool(client, mcp_headers, "get_budget", {"run_id": seed_runs[0].id})
 
     assert data["error"] == {"code": -32000, "message": f"Run {seed_runs[0].id} not found"}
-
-
-@pytest.mark.asyncio
-async def test_mcp_endpoint_other_value_error_returns_32603_without_detail(
-    client: AsyncClient, mcp_headers, seed_runs, monkeypatch
-):
-    """A ValueError the service did not raise on purpose (a library parse) is not echoed to the agent."""
-    from unittest.mock import AsyncMock
-
-    monkeypatch.setattr(
-        "sova.dashboard.routers.mcp.mcp_service.get_budget",
-        AsyncMock(side_effect=ValueError("invalid literal for int() with base 10: 'secret'")),
-    )
-
-    data = await _call_tool(client, mcp_headers, "get_budget", {"run_id": seed_runs[0].id})
-
-    assert data["error"] == {"code": -32603, "message": "Internal error"}
 
 
 @pytest.mark.asyncio

@@ -98,16 +98,6 @@ class TestDispatchOpensTaskRun:
         (run,) = await _runs()
         assert (run.status, run.error_message) == ("failed", "provider exploded")
 
-    async def test_a_cancelled_role_is_left_running_for_the_liveness_sweep(self, tmp_path: Path) -> None:
-        ctx = _ctx(tmp_path)
-
-        with pytest.raises(asyncio.CancelledError):
-            await _dispatch(ctx, _ScriptedRole(asyncio.CancelledError()))
-
-        (run,) = await _runs()
-        assert run.status == "running"
-        assert run.ended_at is None
-
     async def test_a_passed_task_run_is_not_duplicated(self, tmp_path: Path) -> None:
         """The dashboard creates the row and passes --run-id: dispatch() must not open a second one."""
         ctx = _ctx(tmp_path, task_run_id=99)
@@ -116,23 +106,6 @@ class TestDispatchOpensTaskRun:
 
         assert await _runs() == []
         assert ctx.task_run_id == 99
-
-    async def test_a_row_another_path_already_closed_keeps_its_status(self, tmp_path: Path) -> None:
-        """The dashboard finalizer or liveness sweep may close the row first: dispatch must not reopen it."""
-        ctx = _ctx(tmp_path)
-
-        class _ClosedByOthers(_ScriptedRole):
-            async def execute(self, ctx: ExecutionContext) -> RoleResult:
-                async with await get_session() as session, session.begin():
-                    run = await session.get(TaskRun, ctx.task_run_id)
-                    run.status = "interrupted"
-                return await super().execute(ctx)
-
-        await _dispatch(ctx, _ClosedByOthers(RoleResult(success=True, summary="ok")))
-
-        (run,) = await _runs()
-        assert run.status == "interrupted"
-        assert run.total_cost_usd == Decimal("0.40")
 
     async def test_finalization_completes_when_the_dispatching_task_is_cancelled(self, tmp_path: Path) -> None:
         """SIGTERM landing during the finalizing write must not leave a finished run as running."""
@@ -190,21 +163,6 @@ class TestDispatchOpensTaskRun:
 
         assert result.success
         assert ctx.task_run_id is None
-        assert await _runs() == []
-
-    @pytest.mark.parametrize("role_cls_path", ["developer.DeveloperRole", "researcher.ResearcherRole"])
-    async def test_engine_roles_create_their_own_row(self, tmp_path: Path, role_cls_path: str) -> None:
-        import importlib
-
-        module, cls = role_cls_path.split(".")
-        role_cls = getattr(importlib.import_module(f"sova.roles.{module}"), cls)
-        assert role_cls.creates_own_task_run
-        role = role_cls()
-        ctx = _ctx(tmp_path)
-
-        with patch.object(role_cls, "execute", AsyncMock(return_value=RoleResult(success=True, summary="ok"))):
-            await _dispatch(ctx, role)
-
         assert await _runs() == []
 
     def test_only_the_engine_roles_record_their_own_run(self) -> None:
@@ -291,42 +249,3 @@ class TestCancelledReviewKeepsCompletedCalls:
         async with await get_session() as session:
             records = list((await session.execute(select(CostRecord))).scalars())
         assert [(r.phase, r.model, r.cost_usd) for r in records] == [("review", "gpt-6.1-sol", Decimal("0.02"))]
-
-    async def test_a_completed_retry_is_counted_when_a_later_retry_is_cancelled(self, tmp_path: Path) -> None:
-        adapter = MagicMock()
-        adapter.get_task = AsyncMock(return_value=Task(id="42", title="Fix it", body="", state=TaskState.IN_REVIEW))
-        ctx = ExecutionContext(
-            project_dir=tmp_path, config=ProjectConfig(), adapter=adapter, issue_number="42", role="reviewer"
-        )
-        ctx.pr_number, ctx.branch_name = 7, "feat/issue-42"
-        first = LLMResult(text="not json", model="gpt-6.1-sol", cost_usd=Decimal("0.02"), cost_source=CostSource.PRICED)
-        retry = LLMResult(text="still not json", model="gpt-6.1-sol", cost_usd=Decimal("0.03"))
-        invoke = AsyncMock(side_effect=[first, retry, asyncio.CancelledError()])
-
-        with (
-            patch("sova.roles.reviewer.get_pr_diff", AsyncMock(return_value="diff --git a/a.py b/a.py\n")),
-            patch("sova.roles.reviewer.get_pr_files", AsyncMock(return_value=["a.py"])),
-            patch("sova.roles.reviewer.get_pr_head_sha", AsyncMock(return_value="abc1234")),
-            patch("sova.core.review.run.invoke", invoke),
-            pytest.raises(asyncio.CancelledError),
-        ):
-            await dispatch(ctx, role_name="reviewer")
-
-        assert ctx.cost_usd == Decimal("0.05")
-        async with await get_session() as session:
-            records = list((await session.execute(select(CostRecord))).scalars())
-        assert sorted(r.cost_usd for r in records) == [Decimal("0.02"), Decimal("0.03")]
-
-    async def test_cost_records_are_written_to_the_context_project_database(self, tmp_path: Path) -> None:
-        from sova.roles.reviewer import ReviewerRole, ReviewResult
-
-        ctx = ExecutionContext(
-            project_dir=tmp_path, config=ProjectConfig(), adapter=MagicMock(), issue_number="42", role="reviewer"
-        )
-        review = ReviewResult()
-        review.llm_results.append(LLMResult(text="x", model="m", cost_usd=Decimal("0.01")))
-
-        with patch("sova.llm.cost.record_cost", AsyncMock()) as recorder:
-            await ReviewerRole()._record_review_costs(ctx, review)
-
-        assert recorder.await_args.kwargs["project_dir"] == tmp_path

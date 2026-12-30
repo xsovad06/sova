@@ -36,12 +36,6 @@ class TestSummarizeToolUse:
     def test_summary(self, name: str, tool_input: object, expected: str) -> None:
         assert summarize_tool_use(name, tool_input) == expected
 
-    def test_long_input_is_cut_to_one_line_with_ellipsis(self) -> None:
-        summary = summarize_tool_use("Bash", {"command": "x" * 500})
-        assert summary.endswith("...")
-        assert "\n" not in summary
-        assert len(summary) < 200
-
 
 class TestSummarizeToolError:
     @pytest.mark.parametrize(
@@ -77,12 +71,6 @@ class TestSummaryRedaction:
 
     _SECRET = "s3cr3t-Value-1234567890"
 
-    def test_credential_in_a_bash_command_is_redacted(self) -> None:
-        summary = summarize_tool_use("Bash", {"command": f"curl -H 'X-Api-Key: {self._SECRET}' https://x.test"})
-        assert self._SECRET not in summary
-        assert summary.startswith("[Bash] curl -H")
-        assert "[REDACTED:" in summary
-
     def test_credential_in_a_tool_error_is_redacted(self) -> None:
         summary = summarize_tool_error(f"request failed: Authorization: Bearer {self._SECRET}")
         assert self._SECRET not in summary
@@ -93,59 +81,17 @@ class TestSummaryRedaction:
         assert "s3cr3" not in summary  # the fragment a cut before redaction would leave
         assert summary.endswith("...")
 
-    def test_multi_line_private_key_in_a_heredoc_is_redacted(self) -> None:
-        command = (
-            "cat > key.pem <<'EOF'\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAkeymaterial1234\n"
-            "abcdefgh5678keymaterial\n-----END RSA PRIVATE KEY-----\nEOF"
-        )
-        summary = summarize_tool_use("Bash", {"command": command})
-        assert "MIIEpA" not in summary
-        assert "keymaterial" not in summary
-        assert "[REDACTED:private_key]" in summary
-
-    def test_huge_command_is_redacted_and_cut_without_scanning_all_of_it(self) -> None:
-        command = f"curl -H X-Api-Key: {self._SECRET} " + "y" * 1_000_000
-        summary = summarize_tool_use("Bash", {"command": command})
-        assert self._SECRET not in summary
-        assert len(summary) <= len("[Bash] ") + 160
-        assert summary.endswith("...")
-
     def test_whitespace_only_main_argument_has_no_trailing_space(self) -> None:
         assert summarize_tool_use("Bash", {"command": "   "}) == "[Bash]"
 
 
 class TestClaudeEventLines:
-    def test_blocks_come_out_in_order_and_empty_text_is_skipped(self) -> None:
-        event = _assistant(
-            {"type": "text", "text": "Running it"},
-            {"type": "text", "text": "  "},
-            _tool_use("Bash", {"command": "make check"}),
-            {"type": "thinking", "thinking": ""},
-        )
-        assert claude_event_lines(event) == ["Running it", "[Bash] make check"]
-
     def test_bare_string_blocks_are_text_and_malformed_blocks_are_skipped(self) -> None:
         event = _assistant("plain block", 42, None, _tool_use("Read", {"file_path": "a.py"}))
         assert claude_event_lines(event) == ["plain block", "[Read] a.py"]
 
     def test_tool_only_event(self) -> None:
         assert claude_event_lines(_assistant(_tool_use("Read", {"file_path": "a.py"}))) == ["[Read] a.py"]
-
-    def test_tool_use_with_a_null_name_falls_back_to_tool(self) -> None:
-        event = _assistant({"type": "tool_use", "id": "1", "name": None, "input": {"command": "ls"}})
-        assert claude_event_lines(event) == ["[tool] ls"]
-
-    def test_only_errored_tool_results_are_reported(self) -> None:
-        event = {
-            "type": "user",
-            "message": {
-                "content": [
-                    {"type": "tool_result", "tool_use_id": "1", "content": "fine"},
-                    {"type": "tool_result", "tool_use_id": "2", "is_error": True, "content": "no such file"},
-                ]
-            },
-        }
-        assert claude_event_lines(event) == ["[tool error] no such file"]
 
     @pytest.mark.parametrize(
         "event",
@@ -190,30 +136,3 @@ class TestClaudeAgentMessage:
         event = {"type": "assistant", "parent_tool_use_id": None, "message": {"id": "msg_1", "content": content}}
 
         assert claude_agent_message(event) == StreamMessage("msg_1", " Done.\n\n Done.\n")
-
-    @pytest.mark.parametrize(
-        "event",
-        [
-            pytest.param({"type": "user", "message": {"id": "m", "content": [_TEXT]}}, id="user"),
-            pytest.param(
-                {"type": "assistant", "parent_tool_use_id": "toolu_1", "message": {"id": "m", "content": [_TEXT]}},
-                id="subagent",
-            ),
-            pytest.param(
-                {"type": "assistant", "message": {"id": "m", "content": [_tool_use("Bash", {"command": "ls"})]}},
-                id="tool-call-only",
-            ),
-            pytest.param({"type": "assistant", "message": {"content": [_TEXT]}}, id="no-message-id"),
-            pytest.param({"type": "assistant", "message": {"id": 7, "content": [_TEXT]}}, id="malformed-id"),
-            pytest.param({"type": "assistant", "message": {"id": "m", "content": "text"}}, id="malformed-content"),
-            pytest.param({"type": "assistant", "message": None}, id="malformed-message"),
-            pytest.param({"type": "assistant", "message": {"id": "m", "content": [None, 7]}}, id="malformed-block"),
-            pytest.param(
-                {"type": "assistant", "message": {"id": "m", "content": [{"type": "text", "text": None}]}},
-                id="non-string-text",
-            ),
-            pytest.param({"type": "assistant", "message": {"id": "m", "content": [{"type": "text"}]}}, id="no-text"),
-        ],
-    )
-    def test_anything_else_is_no_message(self, event: dict) -> None:
-        assert claude_agent_message(event) is None

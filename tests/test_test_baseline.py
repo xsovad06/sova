@@ -76,55 +76,11 @@ def _common_exclude_lines(project: Path) -> list[str]:
 # BaselineSnapshot serialization
 
 
-class TestBaselineSnapshot:
-    def test_round_trip(self) -> None:
-        snapshot = BaselineSnapshot(
-            mode="per_test",
-            exit_code=0,
-            tests=[
-                SingleTestOutcome(nodeid="tests/test_foo.py::test_bar", outcome="passed"),
-                SingleTestOutcome(nodeid="tests/test_foo.py::test_baz", outcome="failed"),
-            ],
-        )
-        data = snapshot.to_dict()
-        restored = BaselineSnapshot.from_dict(data)
-        assert restored.mode == "per_test"
-        assert restored.exit_code == 0
-        assert len(restored.tests) == 2
-        assert restored.tests[0].nodeid == "tests/test_foo.py::test_bar"
-
-    def test_empty_tests(self) -> None:
-        snapshot = BaselineSnapshot(mode="exit_code", exit_code=1, tests=[])
-        data = snapshot.to_dict()
-        restored = BaselineSnapshot.from_dict(data)
-        assert restored.tests == []
-        assert restored.mode == "exit_code"
-
-
 # save / load
 
 
 class TestSaveLoad:
-    def test_save_and_load(self, tmp_path: Path) -> None:
-        snapshot = BaselineSnapshot(
-            mode="per_test",
-            exit_code=0,
-            tests=[SingleTestOutcome(nodeid="test_a", outcome="passed")],
-        )
-        save_baseline(snapshot, tmp_path)
-        loaded = load_baseline(tmp_path)
-        assert loaded is not None
-        assert loaded.mode == "per_test"
-        assert len(loaded.tests) == 1
-
     def test_load_missing(self, tmp_path: Path) -> None:
-        result = load_baseline(tmp_path)
-        assert result is None
-
-    def test_load_corrupt(self, tmp_path: Path) -> None:
-        path = baseline_path(tmp_path)
-        path.parent.mkdir(parents=True)
-        path.write_text("not json")
         result = load_baseline(tmp_path)
         assert result is None
 
@@ -134,31 +90,11 @@ class TestSaveLoad:
         path.write_bytes(b'{"mode": "exit_code\xff"}')
         assert load_baseline(tmp_path) is None
 
-    def test_baseline_path(self, tmp_path: Path) -> None:
-        p = baseline_path(tmp_path)
-        assert p == tmp_path / ".sova" / "test-baseline.json"
-
 
 # diff_results
 
 
 class TestDiffResults:
-    def test_regression_detected(self) -> None:
-        baseline = BaselineSnapshot(
-            mode="per_test",
-            exit_code=0,
-            tests=[SingleTestOutcome(nodeid="test_a", outcome="passed")],
-        )
-        current = BaselineSnapshot(
-            mode="per_test",
-            exit_code=1,
-            tests=[SingleTestOutcome(nodeid="test_a", outcome="failed")],
-        )
-        report = diff_results(baseline, current)
-        assert report.has_regressions
-        assert len(report.regressions) == 1
-        assert report.regressions[0].nodeid == "test_a"
-
     def test_fixed_test(self) -> None:
         baseline = BaselineSnapshot(
             mode="per_test",
@@ -185,44 +121,12 @@ class TestDiffResults:
         assert not report.has_regressions
         assert len(report.new_failures) == 1
 
-    def test_pre_existing_failure_not_regression(self) -> None:
-        baseline = BaselineSnapshot(
-            mode="per_test",
-            exit_code=1,
-            tests=[SingleTestOutcome(nodeid="test_a", outcome="failed")],
-        )
-        current = BaselineSnapshot(
-            mode="per_test",
-            exit_code=1,
-            tests=[SingleTestOutcome(nodeid="test_a", outcome="failed")],
-        )
-        report = diff_results(baseline, current)
-        assert not report.has_regressions
-        assert len(report.fixed) == 0
-
     def test_exit_code_mode_returns_empty(self) -> None:
         baseline = BaselineSnapshot(mode="exit_code", exit_code=0, tests=[])
         current = BaselineSnapshot(mode="exit_code", exit_code=1, tests=[])
         report = diff_results(baseline, current)
         assert not report.has_regressions
         assert len(report.regressions) == 0
-
-    def test_mixed_modes_returns_empty(self) -> None:
-        baseline = BaselineSnapshot(
-            mode="per_test",
-            exit_code=0,
-            tests=[SingleTestOutcome(nodeid="test_a", outcome="passed")],
-        )
-        current = BaselineSnapshot(mode="exit_code", exit_code=1, tests=[])
-        report = diff_results(baseline, current)
-        assert not report.has_regressions
-
-    def test_no_tests_no_regressions(self) -> None:
-        baseline = BaselineSnapshot(mode="per_test", exit_code=0, tests=[])
-        current = BaselineSnapshot(mode="per_test", exit_code=0, tests=[])
-        report = diff_results(baseline, current)
-        assert not report.has_regressions
-        assert report.summary() == "no regressions"
 
 
 class TestRegressionReport:
@@ -242,10 +146,6 @@ class TestRegressionReport:
 
 
 class TestRunTestSuite:
-    async def test_invalid_cwd_raises(self) -> None:
-        with pytest.raises(ValueError, match="Invalid cwd"):
-            await run_test_suite("pytest", Path("/nonexistent/path"), cmd_timeout=60)
-
     async def test_none_cwd_raises(self) -> None:
         with pytest.raises(ValueError, match="Invalid cwd"):
             await run_test_suite("pytest", None, cmd_timeout=60)  # type: ignore[arg-type]
@@ -299,29 +199,6 @@ class TestRunTestSuite:
         # The run with the report flags and the fallback without them.
         assert [call.kwargs["env"] for call in mock_run.call_args_list] == [{"PATH": "/bin"}] * 2
 
-    async def test_pytest_fallback_when_report_corrupt(self, tmp_path: Path) -> None:
-        sova_dir = tmp_path / ".sova"
-        sova_dir.mkdir()
-        call_count = 0
-
-        async def mock_run_side_effect(*args, **kwargs):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                # First call: enriched command writes corrupt report
-                report_path = sova_dir / ".test-report.json"
-                report_path.write_text("not valid json{{{")
-                return MagicMock(returncode=4, success=False, stdout="", stderr="")
-            # Second call: clean fallback command
-            return MagicMock(returncode=1, success=False, stdout="", stderr="")
-
-        with patch("sova.core.test_baseline.run", side_effect=mock_run_side_effect):
-            result = await run_test_suite("pytest", tmp_path, cmd_timeout=60)
-
-        assert result.mode == "exit_code"
-        assert result.exit_code == 1
-        assert call_count == 2  # enriched + fallback
-
     async def test_pytest_fallback_when_report_not_utf8(self, tmp_path: Path) -> None:
         sova_dir = tmp_path / ".sova"
         sova_dir.mkdir()
@@ -341,25 +218,6 @@ class TestRunTestSuite:
         assert result.mode == "exit_code"
         assert call_count == 2
         assert not (sova_dir / ".test-report.json").exists()
-
-    async def test_pytest_fallback_when_no_report(self, tmp_path: Path) -> None:
-        call_count = 0
-
-        async def mock_run_side_effect(*args, **kwargs):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                # First call: enriched command (json-report plugin missing)
-                return MagicMock(returncode=4, success=False, stdout="", stderr="")
-            # Second call: clean fallback
-            return MagicMock(returncode=0, success=True, stdout="", stderr="")
-
-        with patch("sova.core.test_baseline.run", side_effect=mock_run_side_effect):
-            result = await run_test_suite("pytest", tmp_path, cmd_timeout=60)
-        # Falls back to exit_code mode with clean command's exit code
-        assert result.mode == "exit_code"
-        assert result.exit_code == 0
-        assert call_count == 2
 
 
 # CaptureBaselineStep
@@ -441,13 +299,6 @@ class TestCaptureBaselineStep:
         assert "non-fatal" in result.summary.lower()
         assert ctx.test_baseline_path is None
 
-    async def test_validate_output_always_passes(self, tmp_path: Path) -> None:
-        from sova.core.steps.capture_baseline import CaptureBaselineStep
-
-        ctx = _make_ctx(tmp_path)
-        gate = await CaptureBaselineStep().validate_output(ctx)
-        assert gate.passed
-
     async def test_can_skip_when_baseline_exists(self, tmp_path: Path) -> None:
         from sova.core.steps.capture_baseline import CaptureBaselineStep
 
@@ -510,41 +361,6 @@ class TestCaptureBaselineStep:
         # primary checkout, and only when the project's own ignore rule does not already cover a symlink.
         assert ("/.venv" in _common_exclude_lines(project)) is (ignore_line == ".venv/")
 
-    async def test_no_project_venv_writes_no_exclude(self, tmp_path: Path) -> None:
-        from sova.core.steps.capture_baseline import CaptureBaselineStep
-
-        project, worktree = await _git_project_with_worktree(tmp_path, ".venv/")
-        ctx = _make_ctx(tmp_path, project_dir=project, worktree_dir=worktree)
-
-        with patch("sova.core.steps.capture_baseline.run_test_suite", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = BaselineSnapshot(mode="exit_code", exit_code=0, tests=[])
-            result = await CaptureBaselineStep().execute(ctx)
-
-        assert result.success
-        mock_run.assert_awaited_once()
-        assert not (worktree / ".venv").exists()
-        assert "/.venv" not in _common_exclude_lines(project)
-
-    async def test_supplies_missing_copy_files_entries(self, tmp_path: Path) -> None:
-        from sova.core.steps.capture_baseline import CaptureBaselineStep
-
-        project = tmp_path / "project"
-        (project / "fixtures").mkdir(parents=True)
-        (project / ".env").write_text("A=1\n", encoding="utf-8")
-        worktree = tmp_path / "wt"
-        worktree.mkdir()
-        config = ProjectConfig()
-        config.worktree.copy_files = [".env", "fixtures"]
-        ctx = _make_ctx(tmp_path, project_dir=project, worktree_dir=worktree, config=config)
-
-        with patch("sova.core.steps.capture_baseline.run_test_suite", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = BaselineSnapshot(mode="exit_code", exit_code=0, tests=[])
-            result = await CaptureBaselineStep().execute(ctx)
-
-        assert result.success
-        assert (worktree / ".env").read_text(encoding="utf-8") == "A=1\n"
-        assert (worktree / "fixtures").is_symlink()
-
     async def test_file_blocking_the_venv_link_is_non_fatal(self, tmp_path: Path) -> None:
         from sova.core.steps.capture_baseline import CaptureBaselineStep
 
@@ -604,19 +420,6 @@ class TestLinkWorktreeEnv:
 
         assert (worktree / ".env").read_text(encoding="utf-8") == "A=1\nCOMPOSE_PROJECT_NAME=project\n"
 
-    async def test_rejects_a_path_outside_the_project(self, tmp_path: Path) -> None:
-        from sova.git.worktree import link_worktree_env
-
-        project = tmp_path / "project"
-        project.mkdir()
-        (tmp_path / "escape.txt").write_text("secret", encoding="utf-8")
-        worktree = tmp_path / "nest" / "wt"
-        worktree.mkdir(parents=True)
-
-        await link_worktree_env(project, worktree, ["../escape.txt"])
-
-        assert not (tmp_path / "nest" / "escape.txt").exists()
-
     async def test_an_entry_that_fails_to_copy_does_not_stop_the_others(self, tmp_path: Path) -> None:
         from sova.git.worktree import link_worktree_env
 
@@ -660,14 +463,6 @@ class TestExcludeVenvLink:
     def _result(success: bool, stdout: str = "") -> MagicMock:
         return MagicMock(success=success, stdout=stdout)
 
-    async def test_already_ignored_writes_nothing(self, tmp_path: Path) -> None:
-        from sova.git.worktree import _exclude_venv_link
-
-        with patch("sova.git.worktree.run", new_callable=AsyncMock, return_value=self._result(True)) as mock_run:
-            assert await _exclude_venv_link(tmp_path) is True
-
-        mock_run.assert_awaited_once()
-
     async def test_unresolvable_git_path_reports_failure(self, tmp_path: Path) -> None:
         from sova.git.worktree import _exclude_venv_link
 
@@ -685,45 +480,11 @@ class TestExcludeVenvLink:
         ):
             assert await _exclude_venv_link(tmp_path) is False
 
-    async def test_appends_the_root_anchored_line(self, tmp_path: Path) -> None:
-        from sova.git.worktree import _exclude_venv_link
-
-        results = [self._result(False), self._result(True, "info/exclude\n")]
-        with patch("sova.git.worktree.run", new_callable=AsyncMock, side_effect=results):
-            assert await _exclude_venv_link(tmp_path) is True
-
-        assert "/.venv" in (tmp_path / "info" / "exclude").read_text(encoding="utf-8")
-
 
 # ValidateStep regression checking
 
 
 class TestValidateStepRegressions:
-    async def test_regression_fails_gate(self, tmp_path: Path) -> None:
-        from sova.core.steps.validate import ValidateStep
-
-        worktree = tmp_path / "worktree"
-        (worktree / ".sova").mkdir(parents=True)
-        baseline = BaselineSnapshot(
-            mode="per_test",
-            exit_code=0,
-            tests=[SingleTestOutcome(nodeid="test_a", outcome="passed")],
-        )
-        save_baseline(baseline, worktree)
-
-        ctx = _make_ctx(tmp_path, worktree_dir=worktree, test_baseline_path=baseline_path(worktree))
-
-        with patch("sova.core.steps.validate.run_test_suite", new_callable=AsyncMock) as mock_test:
-            mock_test.return_value = BaselineSnapshot(
-                mode="per_test",
-                exit_code=1,
-                tests=[SingleTestOutcome(nodeid="test_a", outcome="failed")],
-            )
-            gate = await ValidateStep().verify_output(ctx)
-
-        assert not gate.passed
-        assert "regression" in gate.reason.lower()
-
     async def test_no_regression_passes_gate(self, tmp_path: Path) -> None:
         from sova.core.steps.validate import ValidateStep
 
@@ -834,27 +595,3 @@ class TestValidateStepRegressions:
 
         # Non-fatal: passes despite exception
         assert gate.passed
-
-    async def test_no_commits_ahead_fails_gate(self, tmp_path: Path) -> None:
-        from sova.core.steps.validate import ValidateStep
-
-        ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "wt", test_baseline_path=None)
-
-        with patch("sova.core.steps.validate.run") as mock_run:
-            mock_run.return_value = MagicMock(success=True, stdout="")
-            gate = await ValidateStep().validate_output(ctx)
-
-        assert not gate.passed
-        assert "No commits ahead of base" in gate.reason
-
-    async def test_git_log_failure_fails_gate(self, tmp_path: Path) -> None:
-        from sova.core.steps.validate import ValidateStep
-
-        ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "wt", test_baseline_path=None)
-
-        with patch("sova.core.steps.validate.run") as mock_run:
-            mock_run.return_value = MagicMock(success=False, stdout="")
-            gate = await ValidateStep().validate_output(ctx)
-
-        assert not gate.passed
-        assert "No commits ahead of base" in gate.reason

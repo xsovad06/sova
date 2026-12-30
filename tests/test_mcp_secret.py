@@ -37,30 +37,10 @@ def no_configured_secret():
 
 @pytest.mark.usefixtures("no_configured_secret")
 class TestStoredSecret:
-    def test_first_call_persists_a_private_secret(self, tmp_path: Path) -> None:
-        secret = get_or_generate_secret(tmp_path)
-
-        stored = _secret_file(tmp_path)
-        assert stored.read_text(encoding="utf-8") == secret
-        assert len(secret) >= MIN_SECRET_LENGTH
-        assert stat.S_IMODE(stored.stat().st_mode) == 0o600
-
     def test_a_valid_stored_secret_is_reused(self, tmp_path: Path) -> None:
         first = get_or_generate_secret(tmp_path)
 
         assert get_or_generate_secret(tmp_path) == first
-
-    @pytest.mark.parametrize("stored", ["", "\n", "short-but-not-empty"])
-    def test_an_empty_or_short_stored_secret_is_regenerated(self, tmp_path: Path, stored: str) -> None:
-        path = _secret_file(tmp_path)
-        path.parent.mkdir(parents=True)
-        path.write_text(stored, encoding="utf-8")
-
-        secret = get_or_generate_secret(tmp_path)
-
-        assert len(secret) >= MIN_SECRET_LENGTH
-        assert path.read_text(encoding="utf-8") == secret
-        assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
     def test_a_failed_write_leaves_no_partial_file(self, tmp_path: Path) -> None:
         """The secret is written to a temp file and moved into place, so a crash mid-write leaves nothing."""

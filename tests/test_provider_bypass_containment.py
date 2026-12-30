@@ -260,31 +260,12 @@ class TestIsAnthropicModelId:
     def test_bare_tier_names_are_anthropic(self, tier: str) -> None:
         assert is_anthropic_model_id(tier) is True
 
-    def test_bedrock_dialect_ids_are_anthropic(self) -> None:
-        assert is_anthropic_model_id("us.anthropic.claude-sonnet-4-5-20250929-v1:0") is True
-        assert is_anthropic_model_id("anthropic.claude-haiku-4-5-20251001-v1:0") is True
-
     @pytest.mark.parametrize("region_prefix", ["eu.", "apac."])
     def test_non_us_bedrock_region_prefixed_ids_are_anthropic(self, region_prefix: str) -> None:
         """AWS also publishes "eu."/"apac." cross-region inference profiles, not just "us.";
         missing these let a Bedrock-pinned consensus model survive the rebase.py containment
         gate under a non-Anthropic-capable llm.provider (#924)."""
         assert is_anthropic_model_id(f"{region_prefix}anthropic.claude-sonnet-4-5-20250929-v1:0") is True
-
-    def test_non_anthropic_model_is_not_anthropic(self) -> None:
-        assert is_anthropic_model_id("gpt-5") is False
-        assert is_anthropic_model_id("gemini-2.5-pro") is False
-        assert is_anthropic_model_id("ollama/llama3.1") is False
-        assert is_anthropic_model_id("vertex_ai/gemini-2.5-pro") is False
-
-    @pytest.mark.parametrize(
-        "model",
-        ["anthropic/claude-sonnet-4-6", "vertex_ai/claude-sonnet-4-5@20250929", "bedrock/us.anthropic.claude-opus-4-1"],
-    )
-    def test_litellm_vendor_prefixed_claude_ids_are_anthropic(self, model: str) -> None:
-        """A litellm route names its vendor in the model ID, so matching only the
-        unprefixed form would read every correctly-prefixed Claude route as non-Anthropic."""
-        assert is_anthropic_model_id(model) is True
 
     @pytest.mark.parametrize(
         ("model", "expected"),

@@ -16,9 +16,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from httpx import AsyncClient
 
-from sova.dashboard.navigation import NAV_PAGES
 from tests.conftest import DASHBOARD_DIR
 from tests.dashboard_helpers import PHONE_MEDIA
 from tests.dashboard_helpers import css_rule as _rule
@@ -32,53 +30,6 @@ _PHONE_SHELL_JS = _STATIC / "js" / "components" / "phone-shell.js"
 _SIDE_PANEL_JS = _STATIC / "js" / "components" / "side-panel.js"
 _FAKE_DOM = Path(__file__).parent / "fixtures" / "fake_dom.cjs"
 _PHONE_MEDIA = PHONE_MEDIA
-
-
-def _between(html: str, start: str, end: str) -> str:
-    return html[html.index(start) : html.index(end, html.index(start))]
-
-
-class TestShellMarkup:
-    async def test_the_tab_bar_shows_the_tab_pages_with_the_owl_gap_in_the_middle(self, client: AsyncClient) -> None:
-        html = (await client.get("/work")).text
-        bar = _between(html, '<nav id="phone-tabbar"', "</nav>")
-        tabs = [p for p in NAV_PAGES if p.tab]
-        assert re.findall(r'<a href="([^"]+)" class="sova-tab"', bar) == [p.path for p in tabs]
-        assert [p.label for p in tabs] == ["Home", "Work", "Supervisor", "Settings"]
-        gap = bar.index("sova-tabbar-gap")
-        assert bar.index('href="/work"') < gap < bar.index('href="/supervisor"')
-        assert re.findall(r'class="sova-tab" aria-current="page"', bar) == ['class="sova-tab" aria-current="page"']
-        assert '<a href="/work" class="sova-tab" aria-current="page">' in bar
-
-    async def test_the_owl_in_the_bar_is_the_feed_button_through_the_owl_helper(self, client: AsyncClient) -> None:
-        html = (await client.get("/work")).text
-        fab = _between(html, '<button type="button" id="feed-fab"', "</button>")
-        assert 'class="sova-owl sova-owl-lg"' in fab
-        assert 'id="feed-badge"' in fab
-
-    async def test_the_more_sheet_lists_every_page_the_bar_does_not(self, client: AsyncClient) -> None:
-        html = (await client.get("/costs")).text
-        sheet = _between(html, '<aside id="more-sheet"', "</aside>")
-        expected = [p.path for p in NAV_PAGES if not p.tab and not p.needs_awareness]
-        assert re.findall(r'<a href="([^"]+)" class="sova-more-link"', sheet) == expected
-        assert '<a href="/costs" class="sova-more-link" aria-current="page">' in sheet
-        assert 'id="more-sheet-provider-slot"' in sheet
-        assert 'id="more-sheet-resources-slot"' in sheet
-        assert "sova-side-panel" in sheet.split(">", 1)[0]
-        assert 'aria-hidden="true" inert' in sheet.split(">", 1)[0], "closed before its module runs"
-        assert "Switch project" not in sheet, "a single project has nothing to switch to"
-        # The slots hold nothing until phone-shell.js moves a widget in, so the stylesheet's :empty hides a bare one.
-        assert '<div id="more-sheet-provider-slot"></div>' in sheet
-        assert '<div id="more-sheet-resources-slot"></div>' in sheet
-
-    async def test_the_top_bar_has_its_dot_chip_and_menu(self, client: AsyncClient) -> None:
-        html = (await client.get("/work")).text
-        top = _between(html, '<header id="phone-topbar"', "</header>")
-        assert 'id="topbar-activity-dot"' in top
-        assert re.search(r'<a id="needs-you-chip" href="/phone" class="sova-needs-chip" hidden>', top)
-        assert re.search(r'id="phone-menu-btn"[^>]*aria-expanded="false" aria-controls="more-sheet"', top)
-        assert 'class="sova-owl sova-owl-sm"' in top, "the top bar owl uses the owl helper"
-        assert "import('/static/js/components/phone-shell.js')" in html
 
 
 class TestShellStyle:

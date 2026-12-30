@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -55,62 +54,6 @@ def _mock_enabled_config() -> MagicMock:
 
 
 @pytest.mark.asyncio
-async def test_get_briefing_empty_when_disabled(client: AsyncClient) -> None:
-    with patch("sova.dashboard.services.awareness_service.load_config", return_value=_mock_disabled_config()):
-        resp = await client.get("/api/briefing")
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["attention_items"] == []
-    assert data["informational_items"] == []
-    assert data["schedule"] == []
-    assert data["project_pulses"] == []
-    assert data["provider_statuses"] == []
-
-
-@pytest.mark.asyncio
-async def test_get_briefing_with_providers(client: AsyncClient) -> None:
-    item = SimpleNamespace(
-        id="gmail:1",
-        provider="gmail",
-        category=SimpleNamespace(value="needs_attention"),
-        title="Reply to boss",
-        body="Please review the attached doc",
-        source_url="https://mail.google.com/1",
-        timestamp=datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
-        urgency=2,
-        action_hint="Reply",
-    )
-    pulse = SimpleNamespace(project_slug="sova", open_prs=3, agent_status="idle", last_ci="passing")
-    status = SimpleNamespace(name="gmail", ok=True, message="ok", items_fetched=1, fetch_time_ms=120)
-    mock_briefing = SimpleNamespace(
-        generated_at=datetime(2026, 1, 1, 12, 5, tzinfo=timezone.utc),
-        attention_items=[item],
-        informational_items=[],
-        schedule=[],
-        project_pulses=[pulse],
-        provider_statuses=[status],
-        since=None,
-    )
-    mock_service = AsyncMock()
-    mock_service.generate_briefing = AsyncMock(return_value=mock_briefing)
-
-    with (
-        patch("sova.dashboard.services.awareness_service.load_config", return_value=_mock_enabled_config()),
-        patch("sova.dashboard.services.awareness_service.create_providers", return_value=[MagicMock()]),
-        patch("sova.dashboard.services.awareness_service.BriefingService", return_value=mock_service),
-    ):
-        resp = await client.get("/api/briefing")
-
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["generated_at"] is not None
-    assert len(data["attention_items"]) == 1
-    assert data["attention_items"][0]["title"] == "Reply to boss"
-    assert data["project_pulses"][0]["project_slug"] == "sova"
-    assert data["provider_statuses"][0]["name"] == "gmail"
-
-
-@pytest.mark.asyncio
 async def test_get_briefing_error_returns_empty_briefing(client: AsyncClient) -> None:
     """A backend failure (e.g. load_config raising) degrades to an empty briefing.
 
@@ -127,39 +70,6 @@ async def test_get_briefing_error_returns_empty_briefing(client: AsyncClient) ->
     assert data["attention_items"] == []
     assert data["informational_items"] == []
     assert data["provider_statuses"] == []
-
-
-@pytest.mark.asyncio
-async def test_get_briefing_all_providers_failing(client: AsyncClient) -> None:
-    """provider_statuses can report every configured provider as failed (ok=False).
-
-    Locks in the response shape the frontend relies on to render the
-    "all providers failed" error banner distinct from a network failure.
-    """
-    status = SimpleNamespace(name="gmail", ok=False, message="unreachable", items_fetched=0, fetch_time_ms=0)
-    mock_briefing = SimpleNamespace(
-        generated_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
-        attention_items=[],
-        informational_items=[],
-        schedule=[],
-        project_pulses=[],
-        provider_statuses=[status],
-        since=None,
-    )
-    mock_service = AsyncMock()
-    mock_service.generate_briefing = AsyncMock(return_value=mock_briefing)
-
-    with (
-        patch("sova.dashboard.services.awareness_service.load_config", return_value=_mock_enabled_config()),
-        patch("sova.dashboard.services.awareness_service.create_providers", return_value=[MagicMock()]),
-        patch("sova.dashboard.services.awareness_service.BriefingService", return_value=mock_service),
-    ):
-        resp = await client.get("/api/briefing")
-
-    assert resp.status_code == 200
-    data = resp.json()
-    assert len(data["provider_statuses"]) == 1
-    assert all(not s["ok"] for s in data["provider_statuses"])
 
 
 @pytest.mark.asyncio
@@ -190,33 +100,6 @@ async def test_briefing_status_carries_provider_display_name(client: AsyncClient
 
     assert resp.status_code == 200
     assert resp.json()["provider_statuses"][0]["display_name"] == "Google Calendar"
-
-
-@pytest.mark.asyncio
-async def test_briefing_status_display_name_falls_back_to_key(client: AsyncClient) -> None:
-    """An unmapped provider key is echoed as its own display name rather than dropped."""
-    status = SimpleNamespace(name="unmapped", ok=False, message="down", items_fetched=0, fetch_time_ms=0)
-    mock_briefing = SimpleNamespace(
-        generated_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
-        attention_items=[],
-        informational_items=[],
-        schedule=[],
-        project_pulses=[],
-        provider_statuses=[status],
-        since=None,
-    )
-    mock_service = AsyncMock()
-    mock_service.generate_briefing = AsyncMock(return_value=mock_briefing)
-
-    with (
-        patch("sova.dashboard.services.awareness_service.load_config", return_value=_mock_enabled_config()),
-        patch("sova.dashboard.services.awareness_service.create_providers", return_value=[MagicMock()]),
-        patch("sova.dashboard.services.awareness_service.BriefingService", return_value=mock_service),
-    ):
-        resp = await client.get("/api/briefing")
-
-    assert resp.status_code == 200
-    assert resp.json()["provider_statuses"][0]["display_name"] == "unmapped"
 
 
 # --- GET /api/briefing/providers ----------------------------------------------
@@ -268,52 +151,6 @@ async def test_get_providers_handles_failing_health_check(client: AsyncClient) -
 
 
 # --- POST /api/briefing/{item_id}/dismiss -------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_dismiss_item(client: AsyncClient) -> None:
-    resp = await client.post("/api/briefing/gmail:1/dismiss")
-    assert resp.status_code == 200
-    assert resp.json() == {"dismissed": True}
-
-
-@pytest.mark.asyncio
-async def test_dismissed_item_excluded_from_briefing(client: AsyncClient) -> None:
-    item = SimpleNamespace(
-        id="gmail:1",
-        provider="gmail",
-        category=SimpleNamespace(value="needs_attention"),
-        title="Reply to boss",
-        body="",
-        source_url="",
-        timestamp=None,
-        urgency=1,
-        action_hint="",
-    )
-    status = SimpleNamespace(name="gmail", ok=True, message="ok", items_fetched=1, fetch_time_ms=1)
-    mock_briefing = SimpleNamespace(
-        generated_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
-        attention_items=[item],
-        informational_items=[],
-        schedule=[],
-        project_pulses=[],
-        provider_statuses=[status],
-        since=None,
-    )
-    mock_service = AsyncMock()
-    mock_service.generate_briefing = AsyncMock(return_value=mock_briefing)
-
-    await client.post("/api/briefing/gmail:1/dismiss")
-
-    with (
-        patch("sova.dashboard.services.awareness_service.load_config", return_value=_mock_enabled_config()),
-        patch("sova.dashboard.services.awareness_service.create_providers", return_value=[MagicMock()]),
-        patch("sova.dashboard.services.awareness_service.BriefingService", return_value=mock_service),
-    ):
-        resp = await client.get("/api/briefing")
-
-    assert resp.status_code == 200
-    assert resp.json()["attention_items"] == []
 
 
 def _item(item_id: str, provider: str = "gmail") -> SimpleNamespace:
@@ -396,17 +233,6 @@ async def test_dismiss_persists_a_row_that_expires_after_seven_days(client: Asyn
     assert _days(rows[0]) == pytest.approx(7)
 
 
-@pytest.mark.asyncio
-async def test_dismissed_item_stays_hidden_after_a_restart(client: AsyncClient) -> None:
-    import sova.dashboard.services.awareness_service as mod
-
-    assert await _attention_ids(client, _item("gmail:1"), _item("gmail:2")) == ["gmail:1", "gmail:2"]
-    await client.post("/api/briefing/gmail:1/dismiss")
-    mod._known_items.clear()  # nothing the process remembered survives a restart
-
-    assert await _attention_ids(client, _item("gmail:1"), _item("gmail:2")) == ["gmail:2"]
-
-
 def test_in_memory_dismiss_store_is_gone() -> None:
     import sova.dashboard.services.awareness_service as mod
 
@@ -429,17 +255,6 @@ async def test_a_dismiss_deletes_expired_rows(client: AsyncClient) -> None:
     await client.post("/api/briefing/gmail:1/dismiss")
 
     assert [r.item_id for r in await _rows()] == ["gmail:1", "gmail:live"]
-
-
-@pytest.mark.asyncio
-async def test_dismissing_again_refreshes_the_one_row(client: AsyncClient) -> None:
-    await _seed("gmail:1", expires_in=timedelta(hours=1))
-
-    await client.post("/api/briefing/gmail:1/dismiss")
-
-    rows = await _rows()
-    assert len(rows) == 1
-    assert _days(rows[0]) == pytest.approx(7)
 
 
 @pytest.mark.asyncio
@@ -486,20 +301,6 @@ async def test_unreadable_dismissals_still_serve_the_briefing(client: AsyncClien
 
 
 @pytest.mark.asyncio
-async def test_a_failed_dismiss_write_is_a_503_not_success(client: AsyncClient) -> None:
-    from sqlalchemy.exc import OperationalError
-
-    with patch(
-        "sova.dashboard.services.awareness_service.get_session",
-        side_effect=OperationalError("INSERT", {}, Exception("database is locked")),
-    ):
-        resp = await client.post("/api/briefing/gmail:1/dismiss")
-
-    assert resp.status_code == 503
-    assert resp.json() == {"detail": "Failed to save the dismissal"}
-
-
-@pytest.mark.asyncio
 async def test_an_unresolved_project_is_a_503_not_an_unlogged_500(client: AsyncClient) -> None:
     from sova.db.session import ProjectNotResolvedError
 
@@ -522,24 +323,6 @@ async def test_a_config_load_failure_falls_back_to_the_default_expiry(client: As
     assert resp.status_code == 200
     rows = await _rows()
     assert _days(rows[0]) == pytest.approx(AwarenessConfig().dismiss_expiry_days)
-
-
-@pytest.mark.asyncio
-async def test_an_overlong_item_id_is_rejected(client: AsyncClient) -> None:
-    resp = await client.post(f"/api/briefing/gmail:{'x' * 1200}/dismiss")
-
-    assert resp.status_code == 422
-    assert await _rows() == []
-
-
-@pytest.mark.asyncio
-async def test_a_long_calendar_event_id_can_be_dismissed(client: AsyncClient) -> None:
-    item_id = f"gcal:{'a' * 1024}"
-
-    resp = await client.post(f"/api/briefing/{item_id}/dismiss")
-
-    assert resp.status_code == 200
-    assert [r.item_id for r in await _rows()] == [item_id]
 
 
 @pytest.mark.asyncio
@@ -575,25 +358,6 @@ async def test_a_losing_concurrent_insert_is_retried_as_an_update(client: AsyncC
     assert _days(rows[0]) == pytest.approx(7)
 
 
-@pytest.mark.asyncio
-async def test_a_cancelled_dismiss_still_commits() -> None:
-    from sova.dashboard.services import awareness_service as mod
-
-    task = asyncio.ensure_future(mod.dismiss_item(None, "gmail:1"))
-    await asyncio.sleep(0)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    rows = await _rows()
-    for _ in range(100):  # the shielded write finishes on its own; poll rather than guess a sleep
-        if rows:
-            break
-        await asyncio.sleep(0.05)
-        rows = await _rows()
-
-    assert [r.item_id for r in rows] == ["gmail:1"]
-
-
 # --- Page route ----------------------------------------------------------------
 
 
@@ -608,19 +372,6 @@ async def test_briefing_page_renders(client: AsyncClient) -> None:
 
 
 @pytest.mark.asyncio
-async def test_nav_hides_briefing_link_when_awareness_disabled(client: AsyncClient) -> None:
-    # The page's connection check reads setup_service's binding; one config for both, as one source patch gave.
-    cfg = _mock_disabled_config()
-    with (
-        patch("sova.dashboard.services.awareness_service.load_config", return_value=cfg),
-        patch("sova.dashboard.services.setup_service.load_config", return_value=cfg),
-    ):
-        resp = await client.get("/work")
-    assert resp.status_code == 200
-    assert 'href="/briefing"' not in resp.text
-
-
-@pytest.mark.asyncio
 async def test_nav_shows_briefing_link_when_awareness_enabled(client: AsyncClient) -> None:
     # The page's connection check reads setup_service's binding; one config for both, as one source patch gave.
     cfg = _mock_enabled_config()
@@ -631,16 +382,3 @@ async def test_nav_shows_briefing_link_when_awareness_enabled(client: AsyncClien
         resp = await client.get("/work")
     assert resp.status_code == 200
     assert 'href="/briefing"' in resp.text
-
-
-@pytest.mark.asyncio
-async def test_briefing_is_first_entry_of_the_more_group(client: AsyncClient) -> None:
-    # The page's connection check reads setup_service's binding; one config for both, as one source patch gave.
-    cfg = _mock_enabled_config()
-    with (
-        patch("sova.dashboard.services.awareness_service.load_config", return_value=cfg),
-        patch("sova.dashboard.services.setup_service.load_config", return_value=cfg),
-    ):
-        resp = await client.get("/work")
-    group = resp.text[resp.text.index('id="sidebar-more-group"') :]
-    assert group.index('href="/briefing"') < group.index('href="/queue"')

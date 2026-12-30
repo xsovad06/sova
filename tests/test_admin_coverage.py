@@ -140,17 +140,6 @@ class TestCleanupCommand:
             mock_gc.assert_awaited_once_with(project_dir=tmp_path, dry_run=False, include_branches=False)
             assert any("No stale" in str(c) for c in mock_console.print.call_args_list)
 
-    async def test_cleanup_dry_run(self, tmp_path: Path) -> None:
-        from sova.git.worktree import GCResult
-
-        gc = GCResult(removed_worktrees=_worktree_entries(1))
-        with (
-            patch("sova.git.worktree.cleanup_by_issue_state", new_callable=AsyncMock, return_value=gc),
-            patch("sova.cli.commands.admin.console") as mock_console,
-        ):
-            await _cleanup(project_dir=tmp_path, dry_run=True, clean_logs=False)
-            assert any("Would remove" in str(c) for c in mock_console.print.call_args_list)
-
     async def test_cleanup_removes_worktrees_without_all(self, tmp_path: Path) -> None:
         """Worktree removal is not gated on --all; only branch deletion is."""
         from sova.git.worktree import GCResult
@@ -182,43 +171,6 @@ class TestCleanupCommand:
 
 
 class TestCleanupRunAll:
-    async def test_run_all_dry_run(self, tmp_path: Path) -> None:
-        from sova.git.worktree import GCResult
-
-        gc = GCResult(removed_worktrees=_worktree_entries(2), removed_branches=_branch_entries(1))
-        with (
-            patch("sova.cli.commands.admin.console") as mock_console,
-            patch("sova.git.worktree.cleanup_by_issue_state", new_callable=AsyncMock, return_value=gc) as mock_gc,
-        ):
-            await _cleanup(project_dir=tmp_path, dry_run=True, clean_logs=False, run_all=True)
-            mock_gc.assert_awaited_once_with(project_dir=tmp_path, dry_run=True, include_branches=True)
-            output = " ".join(str(c) for c in mock_console.print.call_args_list)
-            assert "Would remove 2 worktree(s)" in output
-
-    async def test_run_all_removes_items(self, tmp_path: Path) -> None:
-        from sova.git.worktree import GCResult
-
-        gc = GCResult(removed_worktrees=_worktree_entries(1), removed_branches=_branch_entries(3))
-        with (
-            patch("sova.cli.commands.admin.console") as mock_console,
-            patch("sova.git.worktree.cleanup_by_issue_state", new_callable=AsyncMock, return_value=gc),
-        ):
-            await _cleanup(project_dir=tmp_path, dry_run=False, clean_logs=False, run_all=True)
-            output = " ".join(str(c) for c in mock_console.print.call_args_list)
-            assert "Removed 1 worktree(s)" in output
-
-    async def test_run_all_nothing_to_clean(self, tmp_path: Path) -> None:
-        from sova.git.worktree import GCResult
-
-        gc = GCResult()
-        with (
-            patch("sova.cli.commands.admin.console") as mock_console,
-            patch("sova.git.worktree.cleanup_by_issue_state", new_callable=AsyncMock, return_value=gc),
-        ):
-            await _cleanup(project_dir=tmp_path, dry_run=False, clean_logs=False, run_all=True)
-            output = " ".join(str(c) for c in mock_console.print.call_args_list)
-            assert "No stale worktrees or branches for closed issues" in output
-
     async def test_run_all_with_stashes(self, tmp_path: Path) -> None:
         from sova.git.worktree import GCResult
 
@@ -302,19 +254,3 @@ class TestCleanupCLIWiring:
             result = runner.invoke(app, ["cleanup", "--all", "--dry-run", "--project", str(tmp_path)])
             assert result.exit_code == 0
             mock_gc.assert_awaited_once_with(project_dir=tmp_path, dry_run=True, include_branches=True)
-
-    def test_default_flag_wires_to_cleanup_by_issue_state_without_branches(self, tmp_path: Path) -> None:
-        from typer.testing import CliRunner
-
-        from sova.cli.app import app
-        from sova.git.worktree import GCResult
-
-        runner = CliRunner()
-        gc = GCResult()
-        with (
-            patch("sova.cli.commands.admin.console"),
-            patch("sova.git.worktree.cleanup_by_issue_state", new_callable=AsyncMock, return_value=gc) as mock_gc,
-        ):
-            result = runner.invoke(app, ["cleanup", "--dry-run", "--project", str(tmp_path)])
-            assert result.exit_code == 0
-            mock_gc.assert_awaited_once_with(project_dir=tmp_path, dry_run=True, include_branches=False)

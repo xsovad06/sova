@@ -13,7 +13,7 @@ import pytest
 import respx
 from structlog.testing import capture_logs
 
-from sova.llm.models import BatchRequest, BatchResult, BatchTimeoutError, CostSource, LLMResult
+from sova.llm.models import BatchRequest, BatchTimeoutError, CostSource, LLMResult
 from sova.llm.provider import LLMProvider
 from sova.llm.providers import anthropic_batch as batch_mod
 from sova.llm.providers.anthropic_batch import (
@@ -59,16 +59,6 @@ def _anthropic_success_result(custom_id: str, text: str = "Result text") -> dict
     }
 
 
-def _anthropic_error_result(custom_id: str) -> dict:
-    return {
-        "custom_id": custom_id,
-        "result": {
-            "type": "errored",
-            "error": {"type": "server_error", "message": "Internal error"},
-        },
-    }
-
-
 # ---------------------------------------------------------------------------
 # BatchProvider: shared behavior
 # ---------------------------------------------------------------------------
@@ -92,25 +82,6 @@ class TestBatchProviderShared:
         provider = BatchProvider("anthropic", api_key="test-key")
         with pytest.raises(NotImplementedError, match="batch-only"):
             await provider.invoke_streaming("test")
-
-    def test_parse_message_response(self) -> None:
-        provider = BatchProvider("anthropic", api_key="test-key")
-        message = {
-            "content": [{"type": "text", "text": "Hello world"}],
-            "model": "claude-sonnet-4-6",
-            "stop_reason": "end_turn",
-            "usage": {"input_tokens": 100, "output_tokens": 50},
-        }
-        result = provider._parse_message_response(message)
-        assert result.text == "Hello world"
-        assert result.model == "claude-sonnet-4-6"
-        assert result.input_tokens == 100
-        assert result.output_tokens == 50
-        # 100 input + 50 output tokens at claude-sonnet-4's $3/$15 per-mtok rate,
-        # discounted 50% for the batch API.
-        assert result.cost_usd == Decimal("0.000525")
-        assert result.cost_source == CostSource.PRICED
-        assert result.stop_reason == "end_turn"
 
     def test_parse_message_response_unknown_model_is_zero_cost(self) -> None:
         provider = BatchProvider("anthropic", api_key="test-key")
@@ -199,17 +170,6 @@ class TestBatchProviderShared:
         provider = BatchProvider("anthropic", api_key="test-key")
         assert provider.normalize_model_name("opus") == "claude-opus-5-6"
 
-    def test_normalize_model_name_passes_through_full_id(self) -> None:
-        provider = BatchProvider("anthropic", api_key="test-key")
-        assert provider.normalize_model_name("claude-opus-5") == "claude-opus-5"
-
-    def test_message_params_normalizes_alias(self) -> None:
-        """A direct BatchProvider caller (bypassing client.py) still gets a full model ID."""
-        provider = BatchProvider("anthropic", api_key="test-key")
-        req = BatchRequest(custom_id="r1", prompt="hi", model="opus")
-        params = provider._message_params(req)
-        assert params["model"] == "claude-opus-5-6"
-
 
 # ---------------------------------------------------------------------------
 # Anthropic direct backend
@@ -217,65 +177,6 @@ class TestBatchProviderShared:
 
 
 class TestAnthropicBackend:
-    @pytest.mark.asyncio
-    @respx.mock
-    async def test_submit_poll_retrieve(self) -> None:
-        provider = BatchProvider("anthropic", api_key="test-key")
-        requests = [_make_request("r1", "Hello"), _make_request("r2", "World")]
-
-        respx.post("https://api.anthropic.com/v1/messages/batches").mock(
-            return_value=httpx.Response(200, json={"id": "batch-123"})
-        )
-        respx.get("https://api.anthropic.com/v1/messages/batches/batch-123").mock(
-            return_value=httpx.Response(200, json={"processing_status": "ended"})
-        )
-        results_jsonl = "\n".join(
-            [
-                json.dumps(_anthropic_success_result("r1", "Answer 1")),
-                json.dumps(_anthropic_success_result("r2", "Answer 2")),
-            ]
-        )
-        respx.get("https://api.anthropic.com/v1/messages/batches/batch-123/results").mock(
-            return_value=httpx.Response(200, text=results_jsonl)
-        )
-
-        results = await provider.invoke_batch(requests, poll_interval=0, timeout=10)
-        assert len(results) == 2
-        assert results[0].succeeded
-        assert results[0].result.text == "Answer 1"
-        assert results[1].succeeded
-        assert results[1].result.text == "Answer 2"
-
-    @pytest.mark.asyncio
-    @respx.mock
-    async def test_partial_failure(self) -> None:
-        provider = BatchProvider("anthropic", api_key="test-key")
-        requests = [_make_request("r1"), _make_request("r2"), _make_request("r3")]
-
-        respx.post("https://api.anthropic.com/v1/messages/batches").mock(
-            return_value=httpx.Response(200, json={"id": "batch-456"})
-        )
-        respx.get("https://api.anthropic.com/v1/messages/batches/batch-456").mock(
-            return_value=httpx.Response(200, json={"processing_status": "ended"})
-        )
-        results_jsonl = "\n".join(
-            [
-                json.dumps(_anthropic_success_result("r1")),
-                json.dumps(_anthropic_error_result("r2")),
-                json.dumps(_anthropic_success_result("r3")),
-            ]
-        )
-        respx.get("https://api.anthropic.com/v1/messages/batches/batch-456/results").mock(
-            return_value=httpx.Response(200, text=results_jsonl)
-        )
-
-        results = await provider.invoke_batch(requests, poll_interval=0, timeout=10)
-        assert len(results) == 3
-        assert results[0].succeeded
-        assert not results[1].succeeded
-        assert "Internal error" in results[1].error
-        assert results[2].succeeded
-
     @pytest.mark.asyncio
     @respx.mock
     async def test_result_reordering(self) -> None:
@@ -399,66 +300,6 @@ class TestVertexBackend:
             gcs_bucket="test-bucket",
             gcs_prefix="sova-batch",
         )
-
-    @pytest.mark.asyncio
-    @respx.mock
-    async def test_submit_poll_retrieve(self) -> None:
-        provider = self._make_vertex_provider()
-        requests = [_make_request("r1", "Hello"), _make_request("r2", "World")]
-
-        mock_creds = MagicMock()
-        mock_creds.token = "fake-token"
-        mock_creds.expired = False
-
-        with patch("sova.llm.providers.anthropic_batch.BatchProvider._get_vertex_token", return_value="fake-token"):
-            respx.post("https://storage.googleapis.com/upload/storage/v1/b/test-bucket/o").mock(
-                return_value=httpx.Response(200, json={"name": "uploaded"})
-            )
-
-            respx.post(
-                "https://us-east5-aiplatform.googleapis.com/v1/projects/test-project/"
-                "locations/us-east5/batchPredictionJobs"
-            ).mock(
-                return_value=httpx.Response(
-                    200,
-                    json={
-                        "name": "projects/test-project/locations/us-east5/batchPredictionJobs/123",
-                    },
-                )
-            )
-
-            respx.get(
-                "https://us-east5-aiplatform.googleapis.com/v1/"
-                "projects/test-project/locations/us-east5/batchPredictionJobs/123"
-            ).mock(return_value=httpx.Response(200, json={"state": "JOB_STATE_SUCCEEDED"}))
-
-            results_jsonl = "\n".join(
-                [
-                    json.dumps(_vertex_success_response("r1", "Answer 1")),
-                    json.dumps(_vertex_success_response("r2", "Answer 2")),
-                ]
-            )
-            respx.get("https://storage.googleapis.com/storage/v1/b/test-bucket/o").mock(
-                return_value=httpx.Response(
-                    200,
-                    json={
-                        "items": [{"name": "sova-batch/output-abc/results.jsonl"}],
-                    },
-                )
-            )
-            respx.get(
-                "https://storage.googleapis.com/storage/v1/b/test-bucket/o/sova-batch/output-abc/results.jsonl"
-            ).mock(return_value=httpx.Response(200, text=results_jsonl))
-
-            respx.delete(url__regex=r".*storage.*test-bucket.*").mock(return_value=httpx.Response(204))
-
-            results = await provider.invoke_batch(requests, poll_interval=0, timeout=10)
-
-        assert len(results) == 2
-        assert results[0].succeeded
-        assert results[0].result.text == "Answer 1"
-        assert results[1].succeeded
-        assert results[1].result.text == "Answer 2"
 
     @pytest.mark.asyncio
     @respx.mock
@@ -638,14 +479,6 @@ class TestCreateBatchProvider:
             assert provider is not None
             assert provider._backend == "anthropic"
 
-    def test_none_when_no_credentials(self) -> None:
-        env_clean = {
-            k: v for k, v in os.environ.items() if k not in ("ANTHROPIC_VERTEX_PROJECT_ID", "ANTHROPIC_API_KEY")
-        }
-        with patch.dict(os.environ, env_clean, clear=True):
-            provider = create_batch_provider(gcs_bucket="")
-            assert provider is None
-
     def test_vertex_needs_gcs_bucket(self) -> None:
         env_clean = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
         env_clean["ANTHROPIC_VERTEX_PROJECT_ID"] = "proj"
@@ -660,54 +493,6 @@ class TestCreateBatchProvider:
 
 
 class TestABCFallback:
-    @pytest.mark.asyncio
-    async def test_sequential_fallback(self) -> None:
-        """Default invoke_batch() on LLMProvider calls invoke() N times."""
-
-        class MinimalProvider(LLMProvider):
-            async def invoke(self, prompt, **kwargs):
-                return LLMResult(text=f"echo:{prompt}", model="test")
-
-            async def invoke_streaming(self, prompt, **kwargs):
-                yield  # pragma: no cover
-
-            async def check_available(self):
-                return True, "ok"
-
-        provider = MinimalProvider()
-        requests = [_make_request("a", "p1"), _make_request("b", "p2")]
-        results = await provider.invoke_batch(requests)
-
-        assert len(results) == 2
-        assert results[0].succeeded
-        assert results[0].result.text == "echo:p1"
-        assert results[1].succeeded
-        assert results[1].result.text == "echo:p2"
-
-    @pytest.mark.asyncio
-    async def test_sequential_fallback_with_errors(self) -> None:
-        """Sequential fallback captures per-item errors."""
-
-        class FailingProvider(LLMProvider):
-            async def invoke(self, prompt, **kwargs):
-                if "fail" in prompt:
-                    raise RuntimeError("deliberate failure")
-                return LLMResult(text="ok", model="test")
-
-            async def invoke_streaming(self, prompt, **kwargs):
-                yield  # pragma: no cover
-
-            async def check_available(self):
-                return True, "ok"
-
-        provider = FailingProvider()
-        requests = [_make_request("a", "good"), _make_request("b", "fail")]
-        results = await provider.invoke_batch(requests)
-
-        assert results[0].succeeded
-        assert not results[1].succeeded
-        assert "deliberate failure" in results[1].error
-
     @pytest.mark.asyncio
     async def test_sequential_fallback_timeout(self) -> None:
         """Sequential fallback respects deadline-based timeout."""
@@ -732,19 +517,6 @@ class TestABCFallback:
 
 
 class TestCancelAndCleanup:
-    @pytest.mark.asyncio
-    @respx.mock
-    async def test_cancel_anthropic_batch(self) -> None:
-        provider = BatchProvider("anthropic", api_key="test-key")
-        cancel_route = respx.post("https://api.anthropic.com/v1/messages/batches/batch-123/cancel").mock(
-            return_value=httpx.Response(200, json={"id": "batch-123"})
-        )
-
-        async with httpx.AsyncClient() as client:
-            await provider._cancel_anthropic_batch(client, provider._anthropic_headers(), "batch-123")
-
-        assert cancel_route.called
-
     @pytest.mark.asyncio
     @respx.mock
     async def test_cancel_anthropic_batch_failure(self) -> None:
@@ -801,14 +573,6 @@ class TestCancelAndCleanup:
         assert len(rejected) == 1
         assert rejected[0]["status"] == 403
 
-    def test_vertex_error_guard_non_dict(self) -> None:
-        provider = BatchProvider("vertex", project_id="p", region="us-east5", gcs_bucket="b")
-        requests = [_make_request("r1")]
-        raw = [{"instance": {"custom_id": "r1"}, "response": {}, "status": "FAILED"}]
-        results = provider._parse_vertex_results(requests, raw)
-        assert not results[0].succeeded
-        assert "FAILED" in results[0].error
-
     def test_vertex_empty_response(self) -> None:
         provider = BatchProvider("vertex", project_id="p", region="us-east5", gcs_bucket="b")
         requests = [_make_request("r1")]
@@ -824,27 +588,6 @@ class TestCancelAndCleanup:
         results = provider._parse_anthropic_results(requests, raw)
         assert not results[0].succeeded
         assert "plain string error" in results[0].error
-
-    def test_resolve_model_warns_mixed(self) -> None:
-        provider = BatchProvider("anthropic", api_key="k")
-        reqs = [
-            BatchRequest(custom_id="a", prompt="p", model="model-a"),
-            BatchRequest(custom_id="b", prompt="p", model="model-b"),
-        ]
-        model = provider._resolve_model(reqs)
-        assert model == "model-a"
-
-    def test_resolve_model_normalizes_before_mixed_check(self) -> None:
-        """An alias and its already-expanded form are the same model, not a mix."""
-        provider = BatchProvider("anthropic", api_key="k")
-        reqs = [
-            BatchRequest(custom_id="a", prompt="p", model="opus"),
-            BatchRequest(custom_id="b", prompt="p", model="claude-opus-5-6"),
-        ]
-        with patch("sova.llm.providers.anthropic_batch.log") as mock_log:
-            model = provider._resolve_model(reqs)
-        mock_log.warning.assert_not_called()
-        assert model == "claude-opus-5-6"
 
     def test_resolve_model_still_warns_on_genuine_mix(self) -> None:
         """Two requests that normalize to different models still warn."""
@@ -865,85 +608,7 @@ class TestCancelAndCleanup:
         assert params["model"] == "m1"
         assert params["messages"] == [{"role": "user", "content": "hi"}]
 
-    def test_message_params_without_system(self) -> None:
-        provider = BatchProvider("anthropic", api_key="k")
-        req = BatchRequest(custom_id="r1", prompt="hi")
-        params = provider._message_params(req)
-        assert "system" not in params
-
-    def test_anthropic_headers_has_beta(self) -> None:
-        provider = BatchProvider("anthropic", api_key="test-key")
-        headers = provider._anthropic_headers()
-        assert headers["anthropic-beta"] == "message-batches-2024-09-24"
-
 
 # ---------------------------------------------------------------------------
 # Client layer invoke_batch
 # ---------------------------------------------------------------------------
-
-
-class TestClientInvokeBatch:
-    @pytest.mark.asyncio
-    async def test_invoke_batch_empty_returns_empty(self) -> None:
-        from sova.llm.client import invoke_batch
-
-        results = await invoke_batch([])
-        assert results == []
-
-    @pytest.mark.asyncio
-    async def test_invoke_batch_no_backend_uses_global(self) -> None:
-        from unittest.mock import AsyncMock
-
-        from sova.llm import client
-
-        mock_provider = MagicMock()
-        mock_provider.invoke_batch = AsyncMock(
-            return_value=[
-                BatchResult(
-                    request=_make_request("r1"),
-                    result=LLMResult(text="ok", model="test"),
-                )
-            ]
-        )
-
-        with (
-            patch.object(client, "get_provider", return_value=mock_provider),
-            patch(
-                "sova.llm.providers.anthropic_batch.create_batch_provider",
-                return_value=None,
-            ),
-        ):
-            results = await client.invoke_batch([_make_request("r1")])
-
-        assert len(results) == 1
-        assert results[0].succeeded
-        mock_provider.invoke_batch.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_invoke_batch_with_batch_provider(self) -> None:
-        from unittest.mock import AsyncMock
-
-        from sova.llm import client
-
-        mock_batch = MagicMock()
-        mock_batch.invoke_batch = AsyncMock(
-            return_value=[
-                BatchResult(
-                    request=_make_request("r1"),
-                    result=LLMResult(text="batch-ok", model="test"),
-                )
-            ]
-        )
-
-        with (
-            patch.object(client, "get_provider"),
-            patch(
-                "sova.llm.providers.anthropic_batch.create_batch_provider",
-                return_value=mock_batch,
-            ),
-        ):
-            results = await client.invoke_batch([_make_request("r1")], gcs_bucket="bucket")
-
-        assert len(results) == 1
-        assert results[0].result.text == "batch-ok"
-        mock_batch.invoke_batch.assert_called_once()

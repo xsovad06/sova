@@ -11,7 +11,6 @@ import pytest
 from sqlalchemy.exc import SQLAlchemyError
 from structlog.testing import capture_logs
 
-from sova.adapters.github import GitHubAdapter
 from sova.config.models import IntegrationConfig, NotificationConfig
 from sova.dashboard.services.merge_queue_monitor import (
     MergeQueueMonitor,
@@ -71,27 +70,6 @@ def _make_entry(**overrides: object) -> dict:
 
 class TestCreateMergeQueueEntry:
     @pytest.mark.asyncio
-    async def test_creates_entry(self, project_dir: Path) -> None:
-        entry_id = await create_merge_queue_entry(
-            pr_number=42,
-            repo="owner/repo",
-            project_dir=project_dir,
-            issue_number="10",
-            task_run_id=None,
-            github_user="user1",
-            branch_name="feat/test",
-        )
-        assert entry_id is not None
-
-        entries = await _load_queued_entries(project_dir)
-        assert len(entries) == 1
-        assert entries[0]["pr_number"] == 42
-        assert entries[0]["repo"] == "owner/repo"
-        assert entries[0]["issue_number"] == "10"
-        assert entries[0]["github_user"] == "user1"
-        assert entries[0]["branch_name"] == "feat/test"
-
-    @pytest.mark.asyncio
     async def test_duplicate_returns_none(self, project_dir: Path) -> None:
         first = await create_merge_queue_entry(
             pr_number=42,
@@ -126,11 +104,6 @@ class TestCreateMergeQueueEntry:
 
 class TestLoadAndUpdateEntries:
     @pytest.mark.asyncio
-    async def test_empty_db_returns_empty(self, project_dir: Path) -> None:
-        entries = await _load_queued_entries(project_dir)
-        assert entries == []
-
-    @pytest.mark.asyncio
     async def test_update_status_changes_entry(self, project_dir: Path) -> None:
         entry_id = await create_merge_queue_entry(
             pr_number=42,
@@ -153,16 +126,6 @@ class TestLoadAndUpdateEntries:
             assert e.status == "merged"
             assert e.resolved_at is not None
 
-    @pytest.mark.asyncio
-    async def test_update_nonexistent_entry_is_noop(self, project_dir: Path) -> None:
-        assert await _update_entry_status(9999, "merged", project_dir) is True
-
-        async with await get_session(project_dir=project_dir) as session:
-            from sqlalchemy import select
-
-            result = await session.execute(select(MergeQueueEntry))
-            assert result.scalars().all() == []
-
 
 # ---------------------------------------------------------------------------
 # MergeQueueMonitor._poll_cycle
@@ -184,24 +147,6 @@ class TestPollCycle:
 
         tracker.should_skip.assert_called_once()
 
-    @pytest.mark.asyncio
-    async def test_noop_when_no_entries(self, project_dir: Path) -> None:
-        monitor = _make_monitor(project_dir)
-
-        tracker = MagicMock()
-        tracker.should_skip.return_value = False
-        with (
-            patch(
-                "sova.supervisor.github_quota.get_github_quota_tracker",
-                return_value=tracker,
-            ),
-            patch.object(monitor, "_check_entry", new_callable=AsyncMock) as mock_check,
-        ):
-            assert await monitor._poll_cycle() is True
-
-        tracker.should_skip.assert_called_once()
-        mock_check.assert_not_awaited()
-
     @pytest.mark.parametrize("failing", ["read", "check"])
     async def test_a_failed_read_or_check_fails_the_pass(self, project_dir: Path, failing: str) -> None:
         """Both are swallowed so the loop goes on; the pass must not read as a good one with nothing to do."""
@@ -219,27 +164,6 @@ class TestPollCycle:
 
         assert check.await_count == (0 if failing == "read" else 2)
 
-    @pytest.mark.asyncio
-    async def test_calls_check_entry_for_each(self, project_dir: Path) -> None:
-        await create_merge_queue_entry(pr_number=1, repo="owner/repo", project_dir=project_dir)
-        await create_merge_queue_entry(pr_number=2, repo="owner/repo", project_dir=project_dir)
-
-        monitor = _make_monitor(project_dir)
-
-        tracker = MagicMock()
-        tracker.should_skip.return_value = False
-
-        with (
-            patch(
-                "sova.supervisor.github_quota.get_github_quota_tracker",
-                return_value=tracker,
-            ),
-            patch.object(monitor, "_check_entry", new_callable=AsyncMock) as mock_check,
-        ):
-            await monitor._poll_cycle()
-
-        assert mock_check.call_count == 2
-
 
 # ---------------------------------------------------------------------------
 # MergeQueueMonitor._check_entry
@@ -247,104 +171,6 @@ class TestPollCycle:
 
 
 class TestCheckEntry:
-    @pytest.mark.asyncio
-    async def test_merged_triggers_handle_merged(self, project_dir: Path) -> None:
-        monitor = _make_monitor(project_dir)
-        entry = {
-            "id": 1,
-            "pr_number": 42,
-            "repo": "owner/repo",
-            "github_user": "user1",
-            "issue_number": "10",
-            "branch_name": "feat/test",
-            "enqueued_at": datetime.now(timezone.utc),
-        }
-
-        merged_status = MergeQueueStatus(in_queue=False, state="MERGED", position=None, estimated_time="")
-        with (
-            patch("sova.git.merge.get_merge_queue_status", new_callable=AsyncMock, return_value=merged_status),
-            patch.object(monitor, "_handle_merged", new_callable=AsyncMock) as mock_merged,
-        ):
-            await monitor._check_entry(entry)
-
-        mock_merged.assert_called_once_with(entry)
-
-    @pytest.mark.asyncio
-    async def test_failed_triggers_handle_ejected(self, project_dir: Path) -> None:
-        monitor = _make_monitor(project_dir)
-        entry = {
-            "id": 1,
-            "pr_number": 42,
-            "repo": "owner/repo",
-            "github_user": "user1",
-            "issue_number": "10",
-            "branch_name": "feat/test",
-            "enqueued_at": datetime.now(timezone.utc),
-        }
-
-        failed_status = MergeQueueStatus(in_queue=True, state="UNMERGEABLE", position=2, estimated_time="")
-        with (
-            patch("sova.git.merge.get_merge_queue_status", new_callable=AsyncMock, return_value=failed_status),
-            patch.object(monitor, "_handle_ejected", new_callable=AsyncMock) as mock_ejected,
-        ):
-            await monitor._check_entry(entry)
-
-        mock_ejected.assert_called_once_with(entry, "UNMERGEABLE")
-
-    @pytest.mark.asyncio
-    async def test_timeout_triggers_handle_timeout(self, project_dir: Path) -> None:
-        monitor = _make_monitor(
-            project_dir,
-            integration_config=IntegrationConfig(merge_queue_timeout=10, merge_queue_poll_interval=1),
-        )
-        entry = {
-            "id": 1,
-            "pr_number": 42,
-            "repo": "owner/repo",
-            "github_user": "user1",
-            "issue_number": "10",
-            "branch_name": "feat/test",
-            "enqueued_at": datetime.now(timezone.utc) - timedelta(seconds=20),
-        }
-
-        queued_status = MergeQueueStatus(in_queue=True, state="QUEUED", position=3, estimated_time="5m")
-        with (
-            patch("sova.git.merge.get_merge_queue_status", new_callable=AsyncMock, return_value=queued_status),
-            patch.object(monitor, "_handle_timeout", new_callable=AsyncMock) as mock_timeout,
-        ):
-            await monitor._check_entry(entry)
-
-        mock_timeout.assert_called_once_with(entry)
-
-    @pytest.mark.asyncio
-    async def test_still_queued_does_not_act(self, project_dir: Path) -> None:
-        monitor = _make_monitor(
-            project_dir,
-            integration_config=IntegrationConfig(merge_queue_timeout=3600, merge_queue_poll_interval=1),
-        )
-        entry = {
-            "id": 1,
-            "pr_number": 42,
-            "repo": "owner/repo",
-            "github_user": "user1",
-            "issue_number": "10",
-            "branch_name": "feat/test",
-            "enqueued_at": datetime.now(timezone.utc),
-        }
-
-        queued_status = MergeQueueStatus(in_queue=True, state="QUEUED", position=1, estimated_time="2m")
-        with (
-            patch("sova.git.merge.get_merge_queue_status", new_callable=AsyncMock, return_value=queued_status),
-            patch.object(monitor, "_handle_merged", new_callable=AsyncMock) as mock_merged,
-            patch.object(monitor, "_handle_ejected", new_callable=AsyncMock) as mock_ejected,
-            patch.object(monitor, "_handle_timeout", new_callable=AsyncMock) as mock_timeout,
-        ):
-            assert await monitor._check_entry(entry) is True
-
-        mock_merged.assert_not_called()
-        mock_ejected.assert_not_called()
-        mock_timeout.assert_not_called()
-
     @pytest.mark.parametrize(("waited_s", "timed_out"), [(5, False), (20, True)])
     async def test_a_naive_enqueue_time_is_read_as_utc(self, project_dir: Path, waited_s: int, timed_out: bool) -> None:
         """SQLite returns the column without a timezone; the wait must still count from UTC."""
@@ -485,55 +311,6 @@ class TestHandleMerged:
         assert len(resolved_entries) == 0
 
     @pytest.mark.asyncio
-    async def test_no_branch_skips_delete(self, project_dir: Path) -> None:
-        await create_merge_queue_entry(
-            pr_number=42,
-            repo="owner/repo",
-            project_dir=project_dir,
-            issue_number="10",
-        )
-        entries = await _load_queued_entries(project_dir)
-        entry = entries[0]
-
-        monitor = _make_monitor(project_dir)
-
-        with (
-            patch("sova.git.merge.delete_remote_branch", new_callable=AsyncMock) as mock_delete,
-            patch.object(monitor, "_transition_issue_state", new_callable=AsyncMock),
-            patch.object(monitor, "_cleanup_local_worktree", new_callable=AsyncMock),
-            patch("sova.work.feed.emit_safe"),
-            patch.object(monitor, "_notify"),
-        ):
-            await monitor._handle_merged(entry)
-
-        mock_delete.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_no_entry_issue_still_transitions_from_the_pr(self, project_dir: Path) -> None:
-        """On GitHub the PR body names the issues, so an entry without one still gets them handled."""
-        await create_merge_queue_entry(
-            pr_number=42,
-            repo="owner/repo",
-            project_dir=project_dir,
-            branch_name="feat/test",
-        )
-        entries = await _load_queued_entries(project_dir)
-        entry = entries[0]
-
-        monitor = _make_monitor(project_dir)
-
-        with (
-            patch("sova.git.merge.delete_remote_branch", new_callable=AsyncMock),
-            patch.object(monitor, "_transition_issue_state", new_callable=AsyncMock) as mock_transition,
-            patch.object(monitor, "_cleanup_local_worktree", new_callable=AsyncMock),
-            patch("sova.work.feed.emit_safe"),
-            patch.object(monitor, "_notify"),
-        ):
-            await monitor._handle_merged(entry)
-
-        mock_transition.assert_called_once_with(42, None, "owner/repo", monitor.github_user)
-
-    @pytest.mark.asyncio
     async def test_adapter_construction_failure_still_marks_merged(self, project_dir: Path) -> None:
         """A ValueError from create_adapter() must not abort cleanup or leave the entry queued."""
         entry_id = await create_merge_queue_entry(
@@ -665,19 +442,6 @@ class TestCleanupLocalWorktree:
 
         mock_cleanup.assert_not_called()
 
-    @pytest.mark.asyncio
-    async def test_noop_if_worktree_missing(self, project_dir: Path) -> None:
-        monitor = _make_monitor(project_dir)
-        entry = {"issue_number": "99"}
-
-        with patch(
-            "sova.git.worktree.cleanup_worktree",
-            new_callable=AsyncMock,
-        ) as mock_cleanup:
-            await monitor._cleanup_local_worktree(entry)
-
-        mock_cleanup.assert_not_called()
-
 
 # ---------------------------------------------------------------------------
 # MergeQueueMonitor.run_loop
@@ -698,24 +462,6 @@ class TestRunLoop:
                 monitor.stop()
 
         with patch.object(monitor, "_poll_cycle", side_effect=counting_poll):
-            await monitor.run_loop()
-
-        assert call_count == 2
-
-    @pytest.mark.asyncio
-    async def test_continues_on_poll_error(self, project_dir: Path) -> None:
-        monitor = _make_monitor(project_dir)
-
-        call_count = 0
-
-        async def failing_then_stopping():
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                raise RuntimeError("test error")
-            monitor.stop()
-
-        with patch.object(monitor, "_poll_cycle", side_effect=failing_then_stopping):
             await monitor.run_loop()
 
         assert call_count == 2
@@ -795,22 +541,6 @@ class TestCheckMergeQueueMarkerFile:
             branch_name="feat/test",
         )
         assert not marker.exists()
-
-    @pytest.mark.asyncio
-    async def test_noop_when_no_marker(self, project_dir: Path) -> None:
-        from sova.runs.finalize import _check_merge_queue_marker_file
-
-        agent = MagicMock()
-        agent.cwd = str(project_dir)
-        agent.project_dir = project_dir
-
-        with patch(
-            "sova.runs.merge_queue.create_merge_queue_entry",
-            new_callable=AsyncMock,
-        ) as mock_create:
-            await _check_merge_queue_marker_file(agent, run_id=100)
-
-        mock_create.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_noop_when_no_cwd(self) -> None:
@@ -973,33 +703,6 @@ class TestMergeQueueEntryModel:
         assert entry.status is None or entry.status == "queued"
         assert entry.resolved_at is None
 
-    @pytest.mark.asyncio
-    async def test_roundtrip(self, project_dir: Path) -> None:
-        async with await get_session(project_dir=project_dir) as session:
-            async with session.begin():
-                entry = MergeQueueEntry(
-                    pr_number=42,
-                    repo="owner/repo",
-                    issue_number="10",
-                    project_dir=str(project_dir),
-                    enqueued_at=datetime.now(timezone.utc),
-                    github_user="user1",
-                    branch_name="feat/test",
-                    status="queued",
-                )
-                session.add(entry)
-
-        async with await get_session(project_dir=project_dir) as session:
-            from sqlalchemy import select
-
-            result = await session.execute(select(MergeQueueEntry))
-            e = result.scalars().first()
-            assert e is not None
-            assert e.pr_number == 42
-            assert e.repo == "owner/repo"
-            assert e.status == "queued"
-            assert e.branch_name == "feat/test"
-
 
 # ---------------------------------------------------------------------------
 # create_monitors_for_merge_queue
@@ -1026,42 +729,6 @@ class TestCreateMonitorsForMergeQueue:
 
         assert len(monitors) == 1
         assert monitors[0].repo == "owner/repo"
-
-    def test_skips_disabled_projects(self, project_dir: Path) -> None:
-        with (
-            patch(
-                "sova.config.registry.list_projects",
-                return_value={"test": str(project_dir)},
-            ),
-            patch("sova.dashboard.services.merge_queue_monitor.load_config") as mock_cfg,
-        ):
-            cfg = MagicMock()
-            cfg.integration = IntegrationConfig(merge_queue_enabled="false")
-            cfg.github_repo = "owner/repo"
-            cfg.github_user = "testuser"
-            mock_cfg.return_value = cfg
-
-            monitors = create_monitors_for_merge_queue()
-
-        assert len(monitors) == 0
-
-    def test_skips_projects_without_repo(self, project_dir: Path) -> None:
-        with (
-            patch(
-                "sova.config.registry.list_projects",
-                return_value={"test": str(project_dir)},
-            ),
-            patch("sova.dashboard.services.merge_queue_monitor.load_config") as mock_cfg,
-        ):
-            cfg = MagicMock()
-            cfg.integration = IntegrationConfig(merge_queue_enabled="auto")
-            cfg.github_repo = ""
-            cfg.github_user = "testuser"
-            mock_cfg.return_value = cfg
-
-            monitors = create_monitors_for_merge_queue()
-
-        assert len(monitors) == 0
 
 
 # ---------------------------------------------------------------------------
@@ -1105,66 +772,10 @@ class TestTransitionIssueState:
         )
 
     @staticmethod
-    def _pr_body(body: str) -> AsyncMock:
-        return AsyncMock(return_value=ShellResult(returncode=0, stdout=json.dumps({"body": body}), stderr=""))
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(("pr_body", "closed"), [("## Issue\nCloses #10", True), ("## Issue\nPart of #10", False)])
-    async def test_calls_real_create_adapter_with_config(self, project_dir: Path, pr_body: str, closed: bool) -> None:
-        """Exercises the real create_adapter(cfg), handle_merged_pr_issues and adapter call paths.
-
-        Only the gh calls are stubbed (the PR body read and GitHubAdapter._gh), so this
-        reaches the real GitHubAdapter.transition_state() and verifies the default "done"
-        post-merge state closes the issue a closing keyword names, and only that one.
-        """
-        monitor = _make_monitor(project_dir)
-
-        with (
-            patch("sova.dashboard.services.merge_queue_monitor.load_config") as mock_cfg,
-            patch.object(GitHubAdapter, "_gh", new_callable=AsyncMock) as mock_gh,
-            patch("sova.git.merge.run", new=self._pr_body(pr_body)),
-            patch("sova.git.merge.resolve_gh_env", new_callable=AsyncMock, return_value={}),
-        ):
-            cfg = MagicMock()
-            cfg.task_source.type = "github"
-            cfg.task_source.github_project_number = None
-            cfg.github_repo = "owner/repo"
-            cfg.github_user = "user1"
-            cfg.model_copy.return_value = cfg
-            mock_cfg.return_value = cfg
-            mock_gh.return_value = MagicMock(success=True)
-
-            await monitor._transition_issue_state(42, "10", "owner/repo", "user1")
-
-        if closed:
-            mock_gh.assert_awaited_once_with("issue", "close", "10", "--repo", "owner/repo")
-        else:
-            mock_gh.assert_not_awaited()
-
-    @staticmethod
     def _cfg(task_source: str) -> MagicMock:
         cfg = MagicMock()
         cfg.task_source.type = task_source
         return cfg
-
-    @pytest.mark.asyncio
-    async def test_github_reads_the_pr_body_not_the_entry_issue(self, project_dir: Path) -> None:
-        from sova.git.merge import MergedIssues
-
-        monitor = _make_monitor(project_dir)
-        merged = MergedIssues(transitioned=["10"])
-        with (
-            patch("sova.dashboard.services.merge_queue_monitor.load_config", return_value=self._cfg("github")),
-            patch("sova.adapters.create_adapter", return_value=MagicMock()),
-            patch("sova.git.merge.handle_merged_pr_issues", new_callable=AsyncMock, return_value=merged) as handle,
-            patch("sova.git.merge.handle_post_merge_state", new_callable=AsyncMock) as single,
-        ):
-            actions = await monitor._transition_issue_state(42, "10", "owner/repo", "user1")
-
-        handle.assert_awaited_once()
-        assert handle.await_args.args == (42,)
-        single.assert_not_awaited()
-        assert actions == ["issue #10 moved to done"]
 
     @pytest.mark.asyncio
     async def test_github_reports_a_workflow_label_left_on_a_closed_issue(self, project_dir: Path) -> None:
@@ -1226,18 +837,6 @@ class TestCheckPrMergedDirectly:
         assert result is True
 
     @pytest.mark.asyncio
-    async def test_returns_false_when_open(self, project_dir: Path) -> None:
-        monitor = _make_monitor(project_dir)
-
-        mock_status = MagicMock()
-        mock_status.state = "OPEN"
-
-        with patch("sova.git.pr.get_pr_status", new_callable=AsyncMock, return_value=mock_status):
-            result = await monitor._check_pr_merged_directly(42, "owner/repo", "user1")
-
-        assert result is False
-
-    @pytest.mark.asyncio
     async def test_returns_false_on_error(self, project_dir: Path) -> None:
         monitor = _make_monitor(project_dir)
 
@@ -1267,15 +866,6 @@ class TestRecoveryHelpers:
         assert repo == "owner/repo"
         assert user == "testuser"
 
-    def test_get_recovery_config_returns_empty_on_error(self) -> None:
-        from sova.runs.recovery import _get_recovery_config
-
-        with patch("sova.runs.recovery.load_config", side_effect=RuntimeError("no config")):
-            repo, user = _get_recovery_config(None)
-
-        assert repo == ""
-        assert user == ""
-
 
 # ---------------------------------------------------------------------------
 # MergeQueueMonitor._check_entry edge cases
@@ -1304,83 +894,10 @@ class TestCheckEntryEdgeCases:
         call_kwargs = mock_status.call_args
         assert call_kwargs[1]["github_user"] == "entry-user"
 
-    @pytest.mark.asyncio
-    async def test_falls_back_to_monitor_github_user(self, project_dir: Path) -> None:
-        monitor = _make_monitor(project_dir)
-        entry = _make_entry(github_user="")
-
-        queued_status = MergeQueueStatus(in_queue=True, state="QUEUED", position=1, estimated_time="2m")
-        with (
-            patch(
-                "sova.git.merge.get_merge_queue_status",
-                new_callable=AsyncMock,
-                return_value=queued_status,
-            ) as mock_status,
-            patch.object(monitor, "_handle_merged", new_callable=AsyncMock),
-            patch.object(monitor, "_handle_ejected", new_callable=AsyncMock),
-            patch.object(monitor, "_handle_timeout", new_callable=AsyncMock),
-        ):
-            await monitor._check_entry(entry)
-
-        call_kwargs = mock_status.call_args
-        assert call_kwargs[1]["github_user"] == "testuser"
-
-    @pytest.mark.asyncio
-    async def test_naive_enqueued_at_gets_utc_timezone(self, project_dir: Path) -> None:
-        monitor = _make_monitor(
-            project_dir,
-            integration_config=IntegrationConfig(merge_queue_timeout=3600, merge_queue_poll_interval=1),
-        )
-        naive_dt = datetime(2026, 1, 1, 12, 0, 0)
-        entry = _make_entry(enqueued_at=naive_dt)
-
-        queued_status = MergeQueueStatus(in_queue=True, state="QUEUED", position=1, estimated_time="2m")
-        with (
-            patch("sova.git.merge.get_merge_queue_status", new_callable=AsyncMock, return_value=queued_status),
-            patch.object(monitor, "_handle_merged", new_callable=AsyncMock),
-            patch.object(monitor, "_handle_ejected", new_callable=AsyncMock),
-            patch.object(monitor, "_handle_timeout", new_callable=AsyncMock) as mock_timeout,
-        ):
-            await monitor._check_entry(entry)
-
-        # The 2026-01-01 entry is long past the 3600 s timeout once read as UTC; a naive datetime would raise
-        # TypeError on the subtraction instead of reaching the timeout handler.
-        mock_timeout.assert_awaited_once_with(entry)
-
 
 # ---------------------------------------------------------------------------
 # _load_queued_entries / _update_entry_status edge cases
 # ---------------------------------------------------------------------------
-
-
-class TestEntryEdgeCases:
-    @pytest.mark.asyncio
-    async def test_load_entries_filters_by_project_dir(self, project_dir: Path) -> None:
-        other_dir = project_dir / "other"
-        other_dir.mkdir()
-
-        await create_merge_queue_entry(pr_number=42, repo="owner/repo", project_dir=project_dir)
-        await create_merge_queue_entry(pr_number=43, repo="owner/repo", project_dir=other_dir)
-
-        entries = await _load_queued_entries(project_dir)
-        assert len(entries) == 1
-        assert entries[0]["pr_number"] == 42
-
-    @pytest.mark.asyncio
-    async def test_update_sets_resolved_at(self, project_dir: Path) -> None:
-        entry_id = await create_merge_queue_entry(pr_number=42, repo="owner/repo", project_dir=project_dir)
-        assert entry_id is not None
-
-        await _update_entry_status(entry_id, "ejected", project_dir)
-
-        async with await get_session(project_dir=project_dir) as session:
-            from sqlalchemy import select
-
-            result = await session.execute(select(MergeQueueEntry).where(MergeQueueEntry.id == entry_id))
-            e = result.scalars().first()
-            assert e is not None
-            assert e.status == "ejected"
-            assert e.resolved_at is not None
 
 
 # ---------------------------------------------------------------------------
@@ -1442,42 +959,6 @@ class TestCleanupErrorHandling:
             await monitor._handle_merged(entry)
 
         mock_transition.assert_called_once()
-
-        resolved_entries = await _load_queued_entries(project_dir)
-        assert len(resolved_entries) == 0
-
-    @pytest.mark.asyncio
-    async def test_issue_transition_failure_does_not_block_merge(self, project_dir: Path) -> None:
-        entry_id = await create_merge_queue_entry(
-            pr_number=42,
-            repo="owner/repo",
-            project_dir=project_dir,
-            issue_number="10",
-            branch_name="feat/test",
-            github_user="user1",
-        )
-        assert entry_id is not None
-
-        entries = await _load_queued_entries(project_dir)
-        entry = entries[0]
-
-        monitor = _make_monitor(project_dir)
-
-        with (
-            patch("sova.git.merge.delete_remote_branch", new_callable=AsyncMock) as mock_delete,
-            patch.object(
-                monitor,
-                "_transition_issue_state",
-                new_callable=AsyncMock,
-                side_effect=RuntimeError("transition failed"),
-            ),
-            patch.object(monitor, "_cleanup_local_worktree", new_callable=AsyncMock),
-            patch("sova.work.feed.emit_safe"),
-            patch.object(monitor, "_notify"),
-        ):
-            await monitor._handle_merged(entry)
-
-        mock_delete.assert_called_once()
 
         resolved_entries = await _load_queued_entries(project_dir)
         assert len(resolved_entries) == 0

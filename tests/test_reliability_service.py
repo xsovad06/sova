@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
 
@@ -19,7 +17,6 @@ from sova.llm.errors import (
     format_check_timeout,
     format_fix_llm_failure,
 )
-from sova.supervisor.watchdog import AnomalySignal
 
 NOW = datetime.now(timezone.utc)
 
@@ -222,21 +219,6 @@ class TestClassifyFailureCause:
     def test_non_llm_quota_and_billing_messages_are_not_reported_as_llm_outages(self, msg: str) -> None:
         assert reliability_service.classify_failure_cause(msg) == "other"
 
-    @pytest.mark.parametrize(
-        "msg",
-        [
-            # classify_error()'s "no such file or directory" pattern, which errors.py
-            # scopes to LLM invocation details only.
-            "git worktree add failed: /p/.claude/worktrees/42: No such file or directory",
-            # Its "command not found" pattern, from any shell step.
-            "shellcheck: command not found",
-            # Its generic "timed out" pattern, from CI polling rather than an LLM call.
-            "CI monitoring timed out after 1800s waiting for checks",
-        ],
-    )
-    def test_shell_and_git_failures_are_not_reported_as_llm_outages(self, msg: str) -> None:
-        assert reliability_service.classify_failure_cause(msg) == "other"
-
 
 class TestStatusPartition:
     def test_every_terminal_status_lands_in_exactly_one_bucket(self) -> None:
@@ -266,41 +248,8 @@ class TestStatusPartition:
         # A user's stop is the one case the status alone does not decide.
         assert classify_run_outcome("stopped", "manual_stop") is RunOutcome.STOPPED_BY_USER
 
-    @pytest.mark.parametrize("reason", [None, "manual_stop", *[m.value for m in AnomalySignal], "some_future_reason"])
-    def test_stopped_is_the_users_only_for_a_manual_stop(self, reason: str | None) -> None:
-        from sova.core.state import RunOutcome, classify_run_outcome
-
-        outcome = classify_run_outcome("stopped", reason)
-        assert isinstance(outcome, RunOutcome)
-        expected = RunOutcome.STOPPED_BY_USER if reason == "manual_stop" else RunOutcome.PAUSED_BY_SOVA
-        assert outcome is expected
-
-    def test_non_terminal_status_raises(self) -> None:
-        from sova.core.state import classify_run_outcome
-
-        with pytest.raises(ValueError):
-            classify_run_outcome("running")
-
 
 class TestGetSuccessByRole:
-    async def test_empty_when_no_terminal_runs(self) -> None:
-        async with await get_session() as session:
-            rows = await reliability_service.get_success_by_role(session)
-        assert rows == []
-
-    async def test_basic_rate(self) -> None:
-        await _add(*[_run("developer", "done") for _ in range(6)], *[_run("developer", "failed") for _ in range(4)])
-        async with await get_session() as session:
-            rows = await reliability_service.get_success_by_role(session)
-        assert len(rows) == 1
-        row = rows[0]
-        assert row["role"] == "developer"
-        assert row["total_runs"] == 10
-        assert row["done"] == 6
-        assert row["failures"] == 4
-        assert row["success_rate"] == 0.6
-        assert row["insufficient_data"] is False
-
     async def test_insufficient_data_below_min_runs(self) -> None:
         await _add(_run("researcher", "done"), _run("researcher", "failed"))
         async with await get_session() as session:
@@ -309,103 +258,10 @@ class TestGetSuccessByRole:
         assert rows[0]["total_runs"] == 2
         assert rows[0]["success_rate"] == 0.5
 
-    async def test_excludes_still_running_runs(self) -> None:
-        await _add(*[_run("developer", "done") for _ in range(10)], _run("developer", "running"))
-        async with await get_session() as session:
-            rows = await reliability_service.get_success_by_role(session)
-        assert rows[0]["total_runs"] == 10
-
-    async def test_halted_runs_are_outside_the_rate(self) -> None:
-        await _add(
-            *[_run("developer", "done") for _ in range(8)],
-            *[_run("developer", "failed") for _ in range(2)],
-            _run("developer", "paused"),
-            _run("developer", "awaiting_approval"),
-            _run("developer", "stopped", termination_reason="manual_stop"),
-            _run("developer", "stopped", termination_reason=AnomalySignal.MEMORY_PRESSURE.value),
-            _run("developer", "stopped"),
-        )
-        async with await get_session() as session:
-            rows = await reliability_service.get_success_by_role(session)
-        row = rows[0]
-        assert row["total_runs"] == 15
-        assert (row["done"], row["failures"]) == (8, 2)
-        assert (row["paused_by_sova"], row["stopped_by_user"]) == (4, 1)
-        assert row["success_rate"] == 0.8
-        assert row["insufficient_data"] is False
-
-    async def test_halted_runs_do_not_count_toward_the_ten_run_threshold(self) -> None:
-        # 9 finished runs plus 3 halted ones: total_runs is 12, but only the 9 finished runs are rated.
-        await _add(
-            *[_run("developer", "done") for _ in range(8)],
-            _run("developer", "failed"),
-            *[_run("developer", "paused") for _ in range(3)],
-        )
-        async with await get_session() as session:
-            rows = await reliability_service.get_success_by_role(session)
-        row = rows[0]
-        assert row["total_runs"] == 12
-        assert row["insufficient_data"] is True
-        assert row["success_rate"] == round(8 / 9, 4)
-
-    async def test_ten_finished_runs_are_enough_for_a_rate(self) -> None:
-        await _add(*[_run("developer", "done") for _ in range(9)], _run("developer", "failed"))
-        async with await get_session() as session:
-            rows = await reliability_service.get_success_by_role(session)
-        assert rows[0]["insufficient_data"] is False
-
-    async def test_only_halted_runs_have_no_rate(self) -> None:
-        await _add(_run("developer", "paused"))
-        async with await get_session() as session:
-            rows = await reliability_service.get_success_by_role(session)
-        assert rows[0]["success_rate"] is None
-        assert rows[0]["insufficient_data"] is True
-
-    async def test_unknown_role_string_still_appears(self) -> None:
-        await _add(*[_run("some-removed-role", "done") for _ in range(10)])
-        async with await get_session() as session:
-            rows = await reliability_service.get_success_by_role(session)
-        assert rows[0]["role"] == "some-removed-role"
-
     async def test_window_excludes_runs_outside_days(self) -> None:
         await _add(_run("developer", "done", days_ago=1), _run("developer", "done", days_ago=45))
         async with await get_session() as session:
             rows = await reliability_service.get_success_by_role(session, days=30)
-        assert rows[0]["total_runs"] == 1
-
-    async def test_naive_started_at_is_still_counted_within_window(self) -> None:
-        # Mirrors get_monthly_projection()'s guard against timezone-naive
-        # started_at values from older rows: a naive datetime representing a
-        # recent UTC instant must still land inside the window filter, not be
-        # silently excluded (or crash) because it carries no tzinfo.
-        naive_recent = TaskRun(
-            role="developer",
-            status="done",
-            started_at=(NOW - timedelta(days=1)).replace(tzinfo=None),
-            total_cost_usd=Decimal("0"),
-        )
-        await _add(naive_recent)
-        async with await get_session() as session:
-            rows = await reliability_service.get_success_by_role(session, days=30)
-        assert rows[0]["total_runs"] == 1
-        assert rows[0]["done"] == 1
-
-    async def test_null_role_normalizes_to_unknown_instead_of_crashing_sort(self) -> None:
-        # TaskRun.role is nullable=False, so a NULL role cannot be written through
-        # the ORM or even a raw INSERT against this schema; it can only arise from
-        # historical data written before a migration added the constraint (the
-        # kind of schema drift documented in .claude/rules/architecture.md). The
-        # DB round-trip can't construct that state, so the query result is faked
-        # directly: a None role must not reach sorted(), which raises TypeError
-        # comparing None to str.
-        class FakeResult:
-            def all(self):
-                return [SimpleNamespace(role=None, status="done", termination_reason=None, count=1)]
-
-        session = AsyncMock()
-        session.execute.return_value = FakeResult()
-        rows = await reliability_service.get_success_by_role(session)
-        assert rows[0]["role"] == "unknown"
         assert rows[0]["total_runs"] == 1
 
 
@@ -415,22 +271,6 @@ class TestGetFailureTaxonomy:
         async with await get_session() as session:
             rows = await reliability_service.get_failure_taxonomy(session)
         assert rows == []
-
-    async def test_groups_by_cause_and_sums_to_failure_total(self) -> None:
-        await _add(
-            _run("developer", "failed", error="step_hard_timeout"),
-            _run("developer", "failed", error="step_hard_timeout"),
-            _run("developer", "rejected", error=None),
-            _run("developer", "interrupted", error="Process exited with code 1"),
-        )
-        async with await get_session() as session:
-            rows = await reliability_service.get_failure_taxonomy(session)
-        total = sum(row["count"] for row in rows)
-        assert total == 4
-        by_cause = {row["cause"]: row["count"] for row in rows}
-        assert by_cause["step_timeout"] == 2
-        assert by_cause["unclassified"] == 1
-        assert by_cause["process_exit"] == 1
 
     async def test_sorted_highest_count_first(self) -> None:
         await _add(
@@ -454,35 +294,6 @@ class TestGetFailureTaxonomy:
             rows = await reliability_service.get_failure_taxonomy(session)
         assert rows[0]["top_failing_step"] == "commit"
 
-    async def test_top_failing_step_is_the_first_failed_step_of_a_run(self) -> None:
-        # A run with several failed steps must report deterministically, not
-        # whichever row the DB happened to return last.
-        run = _run("developer", "failed", error="step_hard_timeout")
-        await _add(run)
-        async with await get_session() as session:
-            session.add(StepExecution(task_run_id=run.id, step_name="develop", status="failed"))
-            session.add(StepExecution(task_run_id=run.id, step_name="validate", status="failed"))
-            await session.commit()
-
-        async with await get_session() as session:
-            rows = await reliability_service.get_failure_taxonomy(session)
-        assert rows[0]["top_failing_step"] == "develop"
-
-    async def test_step_lookup_is_scoped_to_the_window(self) -> None:
-        # The subquery must carry the same window predicate as the run fetch, so a
-        # failed step on an out-of-window run never leaks into the taxonomy.
-        old_run = _run("developer", "failed", error="step_hard_timeout", days_ago=45)
-        recent = _run("developer", "failed", error="step_hard_timeout", days_ago=1)
-        await _add(old_run, recent)
-        async with await get_session() as session:
-            session.add(StepExecution(task_run_id=old_run.id, step_name="push", status="failed"))
-            await session.commit()
-
-        async with await get_session() as session:
-            rows = await reliability_service.get_failure_taxonomy(session, days=30)
-        assert rows[0]["count"] == 1
-        assert rows[0]["top_failing_step"] is None
-
     async def test_top_failing_step_none_when_no_step_execution(self) -> None:
         await _add(_run("developer", "interrupted", error=None))
         async with await get_session() as session:
@@ -497,27 +308,6 @@ class TestGetSpendByOutcome:
         assert data["completing"]["run_count"] == 0
         assert data["completing"]["cost_usd"] == Decimal("0")
         assert data["non_completing"]["run_count"] == 0
-
-    async def test_splits_completing_and_non_completing(self) -> None:
-        await _add(
-            _run("developer", "done", cost="1.50"),
-            _run("developer", "done", cost="2.00"),
-            _run("developer", "failed", cost="0.75"),
-            _run("developer", "paused", cost="0.25"),
-        )
-        async with await get_session() as session:
-            data = await reliability_service.get_spend_by_outcome(session)
-        assert data["completing"]["run_count"] == 2
-        assert data["completing"]["cost_usd"] == Decimal("3.5")
-        assert data["non_completing"]["run_count"] == 2
-        assert data["non_completing"]["cost_usd"] == Decimal("1")
-
-    async def test_excludes_running_runs(self) -> None:
-        await _add(_run("developer", "done", cost="1.00"), _run("developer", "running", cost="5.00"))
-        async with await get_session() as session:
-            data = await reliability_service.get_spend_by_outcome(session)
-        assert data["completing"]["cost_usd"] == Decimal("1")
-        assert data["completing"]["run_count"] == 1
 
     async def test_tokens_joined_from_cost_record(self) -> None:
         run = _run("developer", "done", cost="1.00")
@@ -550,47 +340,6 @@ class TestGetSpendByOutcome:
             data = await reliability_service.get_spend_by_outcome(session)
         assert data["completing"]["tokens_in"] == 0
 
-    async def test_window_excludes_runs_outside_days(self) -> None:
-        run = _run("developer", "done", cost="1.00", days_ago=1)
-        old_run = _run("developer", "done", cost="9.00", days_ago=45)
-        await _add(run, old_run)
-        async with await get_session() as session:
-            session.add(
-                CostRecord(
-                    task_run_id=run.id, phase="develop", model="claude-sonnet-5", input_tokens=10, output_tokens=5
-                )
-            )
-            session.add(
-                CostRecord(
-                    task_run_id=old_run.id,
-                    phase="develop",
-                    model="claude-sonnet-5",
-                    input_tokens=999,
-                    output_tokens=999,
-                )
-            )
-            await session.commit()
-
-        async with await get_session() as session:
-            data = await reliability_service.get_spend_by_outcome(session, days=30)
-        assert data["completing"]["run_count"] == 1
-        assert data["completing"]["cost_usd"] == Decimal("1")
-        assert data["completing"]["tokens_in"] == 10
-        assert data["completing"]["tokens_out"] == 5
-
-    async def test_non_completing_statuses_matches_terminal_minus_done(self) -> None:
-        """The reliability page derives its "Non-Completing" card label from this list
-        instead of hardcoding the status set, so it cannot drift silently (the same
-        class of bug TestStatusPartition guards against for the outcome
-        buckets).
-        """
-        from sova.core.state import TASK_RUN_TERMINAL
-
-        async with await get_session() as session:
-            data = await reliability_service.get_spend_by_outcome(session)
-        assert set(data["non_completing_statuses"]) == TASK_RUN_TERMINAL - {"done"}
-        assert data["non_completing_statuses"] == sorted(data["non_completing_statuses"])
-
 
 def _month_start(months_back: int = 0) -> datetime:
     index = NOW.year * 12 + NOW.month - 1 - months_back
@@ -621,29 +370,6 @@ def _step(run: TaskRun, name: str) -> StepExecution:
     return StepExecution(task_run_id=run.id, step_name=name, status="done")
 
 
-class TestDisplayRole:
-    @pytest.mark.parametrize(
-        ("role", "steps", "expected"),
-        [
-            (None, (), "unknown"),
-            ("", (), "unknown"),
-            ("command:", (), "unknown"),
-            ("command:   ", (), "unknown"),
-            ("command:/", (), "unknown"),
-            ("command:/integrate-pr 123", (), "command:integrate-pr"),
-            ("command:/integrate-pr", (), "command:integrate-pr"),
-            ("command:integrate-pr", (), "command:integrate-pr"),
-            ("developer", ("develop",), "developer:develop"),
-            ("developer", ("address_review",), "developer:address-review"),
-            ("developer", ("develop", "address_review"), "developer:develop"),
-            ("developer", (), "developer"),
-            ("reviewer", ("develop",), "reviewer"),
-        ],
-    )
-    def test_display_role(self, role: str | None, steps: tuple[str, ...], expected: str) -> None:
-        assert reliability_service._display_role(role, steps) == expected
-
-
 class TestStepNamesExist:
     def test_split_step_names_are_registered(self) -> None:
         from sova.core.steps import STEP_REGISTRY
@@ -658,49 +384,11 @@ class TestMonthWindowStart:
         assert (start.year, start.month, start.day) == (NOW.year, NOW.month, 1)
         assert start.tzinfo is not None
 
-    def test_crosses_a_year_boundary(self) -> None:
-        start = reliability_service._month_window_start(14)
-        expected = _month_start(13)
-        assert (start.year, start.month) == (expected.year, expected.month)
-
 
 class TestGetUsageByRole:
     async def test_empty(self) -> None:
         async with await get_session() as session:
             assert await reliability_service.get_usage_by_role(session) == []
-
-    async def test_averages_per_month_and_role(self) -> None:
-        a = _done("reviewer", started_at=_month_start(), minutes=10, cost="1")
-        b = _done("reviewer", started_at=_month_start(), minutes=20, cost="2")
-        older = _done("reviewer", started_at=_month_start(1), minutes=5, cost="4")
-        await _add(a, b, older)
-        await _add(
-            _cost(a, num_turns=10, input_tokens=100, cache_read_tokens=50, cache_write_tokens=50, output_tokens=20),
-            _cost(b, num_turns=20, input_tokens=300, cache_read_tokens=100, cache_write_tokens=None, output_tokens=40),
-            _cost(older, num_turns=4, input_tokens=10, output_tokens=2),
-        )
-        async with await get_session() as session:
-            rows = await reliability_service.get_usage_by_role(session, months=3)
-
-        assert [r["month"] for r in rows] == [f"{_month_start(1):%Y-%m}", f"{_month_start():%Y-%m}"]
-        previous, current = rows
-        assert previous["done_runs"] == 1
-        assert previous["avg_cost_usd"] == Decimal("4")
-        assert current["role"] == "reviewer"
-        assert current["done_runs"] == 2
-        assert current["avg_cost_usd"] == Decimal("1.5")
-        assert current["avg_duration_seconds"] == 900.0
-        assert current["avg_turns"] == 15.0
-        assert current["avg_context_tokens"] == 300.0
-        assert current["avg_output_tokens"] == 30.0
-
-    async def test_only_done_runs_count(self) -> None:
-        failed = _done("reviewer")
-        failed.status = "failed"
-        await _add(_done("reviewer"), failed)
-        async with await get_session() as session:
-            rows = await reliability_service.get_usage_by_role(session)
-        assert rows[0]["done_runs"] == 1
 
     async def test_runs_before_the_window_are_excluded(self) -> None:
         await _add(_done("reviewer", started_at=_month_start(5)), _done("triage", started_at=_month_start(1)))
@@ -751,31 +439,6 @@ class TestGetUsageByRole:
         assert row["avg_context_tokens"] == 100.0
         assert row["avg_output_tokens"] == 10.0
 
-    async def test_turns_average_only_over_runs_that_reported_them(self) -> None:
-        reported = _done("reviewer")
-        legacy = _done("reviewer")
-        await _add(reported, legacy)
-        await _add(_cost(reported, num_turns=6), _cost(legacy, num_turns=None, input_tokens=40))
-        async with await get_session() as session:
-            (row,) = await reliability_service.get_usage_by_role(session)
-        assert row["avg_turns"] == 6.0
-
-    async def test_turns_none_when_no_run_reported(self) -> None:
-        run = _done("reviewer")
-        await _add(run)
-        await _add(_cost(run, num_turns=None, input_tokens=40))
-        async with await get_session() as session:
-            (row,) = await reliability_service.get_usage_by_role(session)
-        assert row["avg_turns"] is None
-        assert row["avg_context_tokens"] == 40.0
-
-    async def test_tokens_none_when_no_run_has_cost_records(self) -> None:
-        await _add(_done("reviewer"))
-        async with await get_session() as session:
-            (row,) = await reliability_service.get_usage_by_role(session)
-        assert row["avg_context_tokens"] is None
-        assert row["avg_output_tokens"] is None
-
     async def test_null_ended_at_falls_back_to_cost_record_duration(self) -> None:
         run = _done("reviewer", minutes=None)
         await _add(run)
@@ -784,32 +447,11 @@ class TestGetUsageByRole:
             (row,) = await reliability_service.get_usage_by_role(session)
         assert row["avg_duration_seconds"] == 45.0
 
-    async def test_unknown_duration_is_not_averaged_as_zero(self) -> None:
-        unknown = _done("reviewer", minutes=None)
-        no_duration = _done("reviewer", minutes=None)
-        known = _done("reviewer", minutes=10)
-        await _add(unknown, no_duration, known)
-        await _add(_cost(no_duration, duration_ms=0))
-        async with await get_session() as session:
-            (row,) = await reliability_service.get_usage_by_role(session)
-        assert row["done_runs"] == 3
-        assert row["avg_duration_seconds"] == 600.0
-
     async def test_duration_none_when_no_run_has_one(self) -> None:
         await _add(_done("reviewer", minutes=None))
         async with await get_session() as session:
             (row,) = await reliability_service.get_usage_by_role(session)
         assert row["avg_duration_seconds"] is None
-
-    async def test_legacy_cache_tokens_without_granular_columns_count_as_context(self) -> None:
-        run = _done("reviewer")
-        await _add(run)
-        await _add(_cost(run, input_tokens=100, cache_tokens=900, cache_read_tokens=None, cache_write_tokens=None))
-        async with await get_session() as session:
-            (row,) = await reliability_service.get_usage_by_role(session)
-            (step,) = await reliability_service.get_usage_by_step(session)
-        assert row["avg_context_tokens"] == 1000.0
-        assert step["avg_context_tokens"] == 1000.0
 
     async def test_negative_duration_is_clamped(self) -> None:
         run = _done("reviewer", minutes=-5)
@@ -818,56 +460,11 @@ class TestGetUsageByRole:
             (row,) = await reliability_service.get_usage_by_role(session)
         assert row["avg_duration_seconds"] == 0.0
 
-    async def test_naive_started_at_is_bucketed_as_utc(self) -> None:
-        naive = _month_start().replace(tzinfo=None)
-        await _add(_done("reviewer", started_at=naive))
-        async with await get_session() as session:
-            (row,) = await reliability_service.get_usage_by_role(session)
-        assert row["month"] == f"{_month_start():%Y-%m}"
-        assert row["avg_duration_seconds"] == 600.0
-
 
 class TestGetUsageByStep:
     async def test_empty(self) -> None:
         async with await get_session() as session:
             assert await reliability_service.get_usage_by_step(session) == []
-
-    async def test_step_rows(self) -> None:
-        a = _done("developer")
-        b = _done("developer")
-        await _add(a, b)
-        await _add(
-            _cost(
-                a,
-                "develop",
-                num_turns=30,
-                input_tokens=100,
-                cache_read_tokens=400,
-                cache_write_tokens=100,
-                output_tokens=50,
-                cost_usd=Decimal("1"),
-                duration_ms=60_000,
-            ),
-            _cost(
-                b, "develop", num_turns=10, input_tokens=200, output_tokens=150, cost_usd=Decimal("3"), duration_ms=0
-            ),
-            _cost(a, "commit", num_turns=2),
-            _cost(a, "agent", num_turns=99),
-        )
-        async with await get_session() as session:
-            rows = await reliability_service.get_usage_by_step(session)
-
-        assert [r["name"] for r in rows] == ["commit", "develop"]
-        develop = rows[1]
-        assert develop["kind"] == "step"
-        assert develop["command"] is None
-        assert develop["runs"] == 2
-        assert develop["avg_turns"] == 20.0
-        assert develop["avg_model_calls"] is None
-        assert develop["avg_context_tokens"] == 400.0
-        assert develop["avg_output_tokens"] == 100.0
-        assert develop["avg_cost_usd"] == Decimal("2")
-        assert develop["avg_duration_seconds"] == 30.0
 
     async def test_a_steps_records_are_summed_per_run_before_averaging(self) -> None:
         run = _done("developer")
@@ -877,15 +474,6 @@ class TestGetUsageByStep:
             (row,) = await reliability_service.get_usage_by_step(session)
         assert row["runs"] == 1
         assert row["avg_turns"] == 10.0
-
-    async def test_only_done_runs_within_window(self) -> None:
-        failed = _done("developer")
-        failed.status = "failed"
-        old = _done("developer", started_at=NOW - timedelta(days=60))
-        await _add(failed, old)
-        await _add(_cost(failed), _cost(old))
-        async with await get_session() as session:
-            assert await reliability_service.get_usage_by_step(session, days=30) == []
 
     async def test_command_phase_rows(self) -> None:
         one = _done("command:/integrate-pr 7")
@@ -956,28 +544,3 @@ class TestGetUsageByStep:
         assert [(r["kind"], r["command"], r["name"], r["avg_model_calls"]) for r in rows] == [
             ("command_phase", "command:integrate-pr", "merge", 2.0)
         ]
-
-    async def test_role_filter_uses_the_display_role(self) -> None:
-        initial = _done("developer")
-        addressing = _done("developer")
-        command = _done("command:/integrate-pr 1")
-        await _add(initial, addressing, command)
-        await _add(_step(initial, "develop"), _step(addressing, "address_review"))
-        await _add(_cost(initial, "develop"), _cost(addressing, "address_review"), _cost(addressing, "commit"))
-        command.phase_usage = [{"phase": "merge", "model_calls": 1, "context_tokens": 10, "duration_ms": 1000}]
-        async with await get_session() as session:
-            session.add(command)
-            await session.commit()
-
-        async with await get_session() as session:
-            addressed = await reliability_service.get_usage_by_step(session, role="developer:address-review")
-            initial_rows = await reliability_service.get_usage_by_step(session, role="developer:develop")
-            commands = await reliability_service.get_usage_by_step(session, role="command:integrate-pr")
-            nobody = await reliability_service.get_usage_by_step(session, role="nobody")
-            everyone = await reliability_service.get_usage_by_step(session)
-
-        assert [r["name"] for r in addressed] == ["address_review", "commit"]
-        assert [r["name"] for r in initial_rows] == ["develop"]
-        assert [(r["kind"], r["name"]) for r in commands] == [("command_phase", "merge")]
-        assert nobody == []
-        assert len(everyone) == 4

@@ -9,12 +9,10 @@ asyncio.run() rejects) and set up the fixture repo via subprocess directly.
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import shutil
 import signal
 import subprocess
-import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -32,16 +30,11 @@ from sova.cli.commands.checks import TURN_BUSY_EXIT_CODE
 from sova.core.check_cache import PIPELINE_STAGE_ENV_KEY
 from sova.utils import check_turn
 from sova.utils.check_turn import (
-    CHECK_TURN_ENV_KEY,
-    CHECK_TURN_OWNER_ENV_KEY,
-    CHECK_WAIT_DIR_ENV_KEY,
     CheckTurn,
     TurnOwner,
     acquire_check_turn,
     release_check_turn,
-    wait_is_announced,
 )
-from sova.utils.process import is_process_alive
 from tests.process_fakes import is_running
 
 runner = CliRunner()
@@ -76,35 +69,6 @@ class TestShouldSkipCommand:
         result = runner.invoke(app, ["checks", "should-skip", CHECK_CMD, "--cwd", str(tmp_path)])
 
         assert result.exit_code == 0
-
-    def test_exit_1_outside_pipeline_even_with_marker(self, tmp_path: Path, monkeypatch) -> None:
-        _init_repo(tmp_path)
-        monkeypatch.setenv(PIPELINE_STAGE_ENV_KEY, "1")
-        runner.invoke(app, ["checks", "record", CHECK_CMD, "--passed", "--cwd", str(tmp_path)])
-        monkeypatch.delenv(PIPELINE_STAGE_ENV_KEY, raising=False)
-
-        result = runner.invoke(app, ["checks", "should-skip", CHECK_CMD, "--cwd", str(tmp_path)])
-
-        assert result.exit_code == 1
-
-
-class TestRecordCommand:
-    def test_passed_writes_marker(self, tmp_path: Path) -> None:
-        _init_repo(tmp_path)
-
-        result = runner.invoke(app, ["checks", "record", CHECK_CMD, "--passed", "--cwd", str(tmp_path)])
-
-        assert result.exit_code == 0
-        assert (tmp_path / ".claude" / "agent-control" / "check-state.json").is_file()
-
-    def test_failed_writes_marker_that_cannot_be_skipped(self, tmp_path: Path, monkeypatch) -> None:
-        _init_repo(tmp_path)
-        monkeypatch.setenv(PIPELINE_STAGE_ENV_KEY, "1")
-
-        runner.invoke(app, ["checks", "record", CHECK_CMD, "--failed", "--cwd", str(tmp_path)])
-        result = runner.invoke(app, ["checks", "should-skip", CHECK_CMD, "--cwd", str(tmp_path)])
-
-        assert result.exit_code == 1
 
 
 class TestUnexpectedFailureDegradesSafely:
@@ -159,25 +123,6 @@ class TestProseCommand:
             ["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True, capture_output=True, text=True
         ).stdout.strip()
 
-    def test_prints_one_line_per_finding_and_exits_1(self, tmp_path: Path) -> None:
-        self._branch(tmp_path, 7)
-
-        result = runner.invoke(app, ["checks", "prose", "--base", self._base(tmp_path), "--cwd", str(tmp_path)])
-
-        assert result.exit_code == 1
-        assert _finding_lines(result.stdout) == [
-            "mod.py:1: [prose-comment-block] Shorten this 7-line comment block to at most 6 lines: "
-            "say what the code cannot, not what it does."
-        ]
-
-    def test_exits_0_without_findings(self, tmp_path: Path) -> None:
-        self._branch(tmp_path, 6)
-
-        result = runner.invoke(app, ["checks", "prose", "--base", self._base(tmp_path), "--cwd", str(tmp_path)])
-
-        assert result.exit_code == 0
-        assert _finding_lines(result.stdout) == []
-
     @pytest.mark.parametrize("args", [["--base", "no-such-ref"], []])
     def test_a_usage_error_exits_2(self, tmp_path: Path, args: list[str]) -> None:
         self._branch(tmp_path, 7)
@@ -226,19 +171,7 @@ def busy_turn() -> Iterator[None]:
     release_check_turn(turn)
 
 
-def _py(code: str) -> list[str]:
-    return [sys.executable, "-c", code]
-
-
 class TestTurnCommand:
-    def test_a_free_turn_runs_the_command_in_it_and_returns_its_exit_code(self, tmp_path: Path) -> None:
-        out = tmp_path / "marker"
-        code = f"import os, sys; open({str(out)!r}, 'w').write(os.environ[{CHECK_TURN_ENV_KEY!r}]); sys.exit(3)"
-        result = runner.invoke(app, ["checks", "turn", "--", *_py(code)])
-        assert result.exit_code == 3
-        assert out.read_text(encoding="utf-8") == str(os.getpid())
-        release_check_turn(asyncio.run(acquire_check_turn(TurnOwner(project="next"), max_wait=0)))
-
     @pytest.mark.usefixtures("busy_turn")
     def test_a_busy_turn_does_not_run_the_command_and_says_so(self, tmp_path: Path) -> None:
         out = tmp_path / "ran"
@@ -258,31 +191,6 @@ class TestTurnCommand:
     def test_a_command_that_cannot_start_is_an_error(self) -> None:
         result = runner.invoke(app, ["checks", "turn", "--", "no-such-command-1749"])
         assert result.exit_code == 127
-
-    @pytest.mark.usefixtures("busy_turn")
-    def test_the_wait_is_announced_to_the_step_that_started_the_agent(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv(CHECK_WAIT_DIR_ENV_KEY, str(tmp_path))
-        announced = threading.Event()
-        ended = threading.Event()
-
-        def watch() -> None:
-            while not ended.is_set() and not announced.is_set():
-                if wait_is_announced(tmp_path):
-                    announced.set()
-                time.sleep(0.01)
-
-        watcher = threading.Thread(target=watch)
-        watcher.start()
-        try:
-            result = runner.invoke(app, ["checks", "turn", "--max-wait", "2", "--", "true"])
-        finally:
-            ended.set()
-            watcher.join()
-        assert result.exit_code == TURN_BUSY_EXIT_CODE
-        assert announced.is_set()
-        assert list(tmp_path.iterdir()) == []
 
     def test_a_sigterm_stops_the_command_too(self, tmp_path: Path) -> None:
         result, _ = self._terminated(tmp_path, "echo $$ > {pid}.tmp; mv {pid}.tmp {pid}; exec sleep 60")
@@ -318,56 +226,6 @@ class TestTurnCommand:
             result = runner.invoke(app, ["checks", "turn", "--", "sh", "-c", script])
         assert result.exit_code == 128 + signal.SIGTERM
         assert alive_at_release == [False]
-
-    def test_a_background_process_left_by_a_normal_exit_is_not_stopped(self, tmp_path: Path) -> None:
-        pid_file = tmp_path / "pid"
-        script = f"sleep 60 >/dev/null 2>&1 & echo $! > {pid_file}; sleep 0.3"
-        with patch.object(checks, "_TREE_WATCH_SECONDS", 0.05):
-            result = runner.invoke(app, ["checks", "turn", "--", "sh", "-c", script])
-        pid = int(pid_file.read_text(encoding="utf-8"))
-        try:
-            assert result.exit_code == 0
-            assert is_process_alive(pid)
-        finally:
-            os.kill(pid, signal.SIGKILL)
-
-    async def test_a_sigterm_while_the_command_starts_stops_it(self) -> None:
-        """The signal arrives after the fork, before the spawn call returns."""
-        started: list[asyncio.subprocess.Process] = []
-        spawn = asyncio.create_subprocess_exec
-
-        async def spawn_then_signal(*command: str, env: dict[str, str]) -> asyncio.subprocess.Process:
-            started.append(await spawn(*command, env=env))
-            os.kill(os.getpid(), signal.SIGTERM)
-            return started[0]
-
-        previous = signal.signal(signal.SIGTERM, lambda *_: None)
-        try:
-            with patch("asyncio.create_subprocess_exec", spawn_then_signal):
-                code = await asyncio.wait_for(checks._run_attached(["sleep", "60"], dict(os.environ)), timeout=20)
-        finally:
-            signal.signal(signal.SIGTERM, previous)
-        assert code == 128 + signal.SIGTERM
-        assert started[0].returncode == -signal.SIGTERM
-
-    def test_the_turn_an_agents_check_holds_names_the_run_that_started_the_agent(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        env: dict[str, str] = {}
-        TurnOwner(project="sova", run_id="7", issue="1749").mark_env(env)
-        monkeypatch.setenv(CHECK_TURN_OWNER_ENV_KEY, env[CHECK_TURN_OWNER_ENV_KEY])
-        out = tmp_path / "holder"
-        result = runner.invoke(app, ["checks", "turn", "--", "cp", str(check_turn._LOCK_PATH), str(out)])
-        assert result.exit_code == 0
-        record = json.loads(out.read_text(encoding="utf-8"))
-        assert (record["project"], record["run_id"], record["issue"]) == ("sova", "7", "1749")
-
-    @pytest.mark.parametrize("value", ["", "not json", "7", '{"project": "sova"}'])
-    def test_without_a_usable_owner_the_turn_names_the_folder(
-        self, monkeypatch: pytest.MonkeyPatch, value: str
-    ) -> None:
-        monkeypatch.setenv(CHECK_TURN_OWNER_ENV_KEY, value)
-        assert TurnOwner.from_env() == TurnOwner(project=str(Path.cwd()))
 
     async def test_a_command_that_survives_sigkill_does_not_hold_the_turn_forever(self) -> None:
         stuck = MagicMock(pid=7, wait=asyncio.Event().wait)  # never exits

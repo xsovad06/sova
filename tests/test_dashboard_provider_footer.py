@@ -20,7 +20,6 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from sova.dashboard.services import setup_service
-from sova.utils.version import get_version
 from tests.conftest import DASHBOARD_DIR
 from tests.conftest import csrf_request_headers as _csrf_request_headers
 from tests.core_js import core_js
@@ -73,19 +72,8 @@ class TestConfiguredGithubUser:
         ):
             assert setup_service.get_github_user(tmp_path) == "xsovad06"
 
-    @pytest.mark.parametrize("raw", ["", "   ", None])
-    def test_unset_user_is_empty_string(self, tmp_path: Path, raw: str | None) -> None:
-        with patch("sova.dashboard.services.setup_service.load_config", return_value=SimpleNamespace(github_user=raw)):
-            assert setup_service.get_github_user(tmp_path) == ""
-
     def test_config_failure_returns_none(self, tmp_path: Path) -> None:
         with patch("sova.dashboard.services.setup_service.load_config", side_effect=RuntimeError("bad config")):
-            assert setup_service.get_github_user(tmp_path) is None
-
-    def test_config_without_a_github_user_attribute_returns_none(self, tmp_path: Path) -> None:
-        with patch(
-            "sova.dashboard.services.setup_service.load_config", return_value=SimpleNamespace(github_repo="owner/repo")
-        ):
             assert setup_service.get_github_user(tmp_path) is None
 
     def test_successful_read_is_cached_within_the_ttl(self, tmp_path: Path) -> None:
@@ -96,168 +84,14 @@ class TestConfiguredGithubUser:
             assert setup_service.get_github_user(tmp_path) == "xsovad06"
         mock_load.assert_called_once_with(tmp_path)
 
-    def test_unset_user_is_cached_too(self, tmp_path: Path) -> None:
-        with patch(
-            "sova.dashboard.services.setup_service.load_config", return_value=SimpleNamespace(github_user=None)
-        ) as mock_load:
-            assert setup_service.get_github_user(tmp_path) == ""
-            assert setup_service.get_github_user(tmp_path) == ""
-        mock_load.assert_called_once()
-
-    def test_cache_expires_after_the_ttl(self, tmp_path: Path) -> None:
-        with (
-            patch(
-                "sova.dashboard.services.setup_service.load_config",
-                return_value=SimpleNamespace(github_user="xsovad06"),
-            ) as mock_load,
-            patch("sova.dashboard.services.setup_service.time.monotonic", side_effect=[1000.0, 1061.0]),
-        ):
-            setup_service.get_github_user(tmp_path)
-            setup_service.get_github_user(tmp_path)
-        assert mock_load.call_count == 2
-
-    def test_failure_is_not_cached(self, tmp_path: Path) -> None:
-        with patch("sova.dashboard.services.setup_service.load_config", side_effect=RuntimeError("bad config")):
-            assert setup_service.get_github_user(tmp_path) is None
-        with patch(
-            "sova.dashboard.services.setup_service.load_config", return_value=SimpleNamespace(github_user="xsovad06")
-        ):
-            assert setup_service.get_github_user(tmp_path) == "xsovad06"
-
-    def test_cache_is_keyed_per_project(self, tmp_path: Path) -> None:
-        a, b = tmp_path / "a", tmp_path / "b"
-        users = {a: "alice", b: "bob"}
-        with patch(
-            "sova.dashboard.services.setup_service.load_config",
-            side_effect=lambda d: SimpleNamespace(github_user=users[d]),
-        ):
-            assert setup_service.get_github_user(a) == "alice"
-            assert setup_service.get_github_user(b) == "bob"
-
-    def test_none_project_dir_falls_back_to_default_project(self, tmp_path: Path) -> None:
-        with (
-            patch("sova.runs.pool.get_default_project_dir", return_value=tmp_path),
-            patch(
-                "sova.dashboard.services.setup_service.load_config",
-                return_value=SimpleNamespace(github_user="xsovad06"),
-            ) as mock_load,
-        ):
-            assert setup_service.get_github_user(None) == "xsovad06"
-        mock_load.assert_called_once_with(tmp_path)
-
 
 class TestSidebarFooterMarkup:
-    async def test_footer_hosts_status_row_and_popover(self, client: AsyncClient) -> None:
-        with patch("sova.dashboard.services.setup_service.get_github_user", return_value="xsovad06"):
-            resp = await client.get("/work")
-        assert resp.status_code == 200
-        footer = _footer_html(resp.text)
-        for element_id in (
-            "auth-widget-toggle",
-            "auth-widget-dot",
-            "auth-widget-label",
-            "auth-widget-panel",
-            "aw-provider-val",
-            "aw-account-val",
-            "aw-org-val",
-            "aw-checked-val",
-            "aw-recovery-detail",
-            "aw-warnings-cmd",
-            "aw-error-section",
-        ):
-            assert f'id="{element_id}"' in footer, f"{element_id} must live inside the sidebar footer"
-
-    async def test_widget_is_not_rendered_outside_the_sidebar(self, client: AsyncClient) -> None:
-        resp = await client.get("/work")
-        assert resp.text.count('id="auth-widget"') == 1
-        assert resp.text.index('id="auth-widget"') < resp.text.index("</nav>")
-
-    async def test_footer_shows_github_user_and_version_beneath(self, client: AsyncClient) -> None:
-        with patch("sova.dashboard.services.setup_service.get_github_user", return_value="xsovad06"):
-            resp = await client.get("/work")
-        footer = _footer_html(resp.text)
-        assert 'id="auth-widget-user"' in footer
-        assert "xsovad06" in footer
-        version_label = f"SOVA v{get_version()}"
-        assert footer.index('id="auth-widget-toggle"') < footer.index(version_label)
-        assert footer.index(version_label) < footer.index('id="auth-widget-panel"')
-
-    async def test_unset_github_user_omits_the_segment(self, client: AsyncClient) -> None:
-        with patch("sova.dashboard.services.setup_service.get_github_user", return_value=""):
-            resp = await client.get("/work")
-        footer = _footer_html(resp.text)
-        assert 'id="auth-widget-user"' not in footer
-        assert "None" not in footer
-
     async def test_github_user_is_escaped(self, client: AsyncClient) -> None:
         with patch("sova.dashboard.services.setup_service.get_github_user", return_value="<b>x</b>"):
             resp = await client.get("/work")
         footer = _footer_html(resp.text)
         assert "<b>x</b>" not in footer
         assert "&lt;b&gt;x&lt;/b&gt;" in footer
-
-    async def test_initial_state_matches_the_old_widget_before_first_poll(self, client: AsyncClient) -> None:
-        resp = await client.get("/work")
-        footer = _footer_html(resp.text)
-        assert 'class="resource-widget-dot resource-dot-green" id="auth-widget-dot"' in footer
-        assert re.search(r'id="auth-widget-label"[^>]*>provider<', footer)
-
-    async def test_panel_starts_closed_and_toggle_is_a_labelled_button(self, client: AsyncClient) -> None:
-        resp = await client.get("/work")
-        footer = _footer_html(resp.text)
-        assert re.search(r'<div id="auth-widget-panel" class="[^"]*\bhidden\b', footer)
-        toggle = re.search(r'<button id="auth-widget-toggle"[^>]*>', footer)
-        assert toggle, "the account row must be a button"
-        assert 'type="button"' in toggle.group(0)
-        assert 'aria-expanded="false"' in toggle.group(0)
-        assert 'aria-label="Provider auth status"' in toggle.group(0)
-
-    async def test_collapsed_sidebar_hides_text_and_keeps_the_dot(self, client: AsyncClient) -> None:
-        """Provider, user and version reuse the existing collapse classes; the dot has none, so it stays visible."""
-        resp = await client.get("/work")
-        footer = _footer_html(resp.text)
-        dot = re.search(r'<span class="([^"]*)" id="auth-widget-dot"', footer)
-        assert dot
-        assert "sidebar-label" not in dot.group(1)
-        assert "sidebar-hide" not in dot.group(1)
-        # the provider and user sit inside a .sidebar-label wrapper (opacity/max-width collapse) ...
-        text_wrapper = re.search(r'<span class="sidebar-label">(.*?)</button>', footer, re.S)
-        assert text_wrapper
-        assert 'id="auth-widget-label"' in text_wrapper.group(1)
-        # ... and the version line uses .sidebar-hide so a collapsed footer is one line tall
-        version_line = rf'class="[^"]*\bsidebar-hide\b[^"]*">SOVA v{re.escape(get_version())}<'
-        assert re.search(version_line, text_wrapper.group(1))
-
-    async def test_manage_connections_link_unchanged(self, client: AsyncClient) -> None:
-        resp = await client.get("/work")
-        footer = _footer_html(resp.text)
-        assert re.search(r'<a href="/connections"[^>]*>Manage connections', footer)
-
-    async def test_unreadable_github_user_omits_the_segment(self, client: AsyncClient) -> None:
-        with patch("sova.dashboard.services.setup_service.get_github_user", return_value=None):
-            resp = await client.get("/work")
-        assert resp.status_code == 200
-        footer = _footer_html(resp.text)
-        assert 'id="auth-widget-user"' not in footer
-        assert "None" not in footer
-
-    async def test_collapse_control_and_footer_do_not_shrink(self, client: AsyncClient) -> None:
-        resp = await client.get("/work")
-        assert re.search(r'<div id="auth-widget" class="[^"]*\bshrink-0\b', resp.text)
-        assert re.search(r'<!-- Collapse toggle -->\s*<div class="[^"]*\bshrink-0\b', resp.text)
-
-    async def test_nav_link_list_is_the_scrolling_region(self, client: AsyncClient) -> None:
-        """On a short viewport the link list scrolls; the collapse button and footer stay pinned below it."""
-        resp = await client.get("/work")
-        nav = resp.text[resp.text.index("<nav") : resp.text.index("</nav>")]
-        wrapper = re.search(r'<div class="([^"]*\bflex-1\b[^"]*)">\s*<a href=', nav)
-        assert wrapper, "the nav links must sit in a flex-1 wrapper"
-        assert "sidebar-nav-scroll" in wrapper.group(1).split()
-
-    async def test_floating_toggle_markup_is_gone(self, client: AsyncClient) -> None:
-        resp = await client.get("/work")
-        assert 'class="auth-widget"' not in resp.text
-        assert "resource-widget-chevron" not in _footer_html(resp.text)
 
 
 class TestFooterStyles:

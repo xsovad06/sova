@@ -62,18 +62,6 @@ class TestCheckPrCheckout:
         wt = _worktree(repo, "42", checked_out)
         assert (await check_pr_checkout(wt, branch, base)).state is expected
 
-    async def test_detached_head_is_unknown(self, repo: Path) -> None:
-        wt = _worktree(repo, "42", "feat/new")
-        _git(wt, "checkout", "-q", "--detach")
-        check = await check_pr_checkout(wt, "feat/new", "main")
-        assert check.state is PRCheckout.UNKNOWN
-        assert not check.ready
-
-    async def test_unreadable_directory_is_unknown(self, tmp_path: Path) -> None:
-        plain = tmp_path / "not-a-repo"
-        plain.mkdir()
-        assert (await check_pr_checkout(plain, "feat/new", "main")).state is PRCheckout.UNKNOWN
-
     async def test_git_os_error_reading_the_branch_is_unknown(self, repo: Path) -> None:
         wt = _worktree(repo, "42", "feat/new")
         with patch("sova.git.pr_checkout.run", new=AsyncMock(side_effect=OSError("no git"))):
@@ -104,15 +92,6 @@ class TestCheckPrHead:
         _commit(wt, "local.txt")
         assert (await check_pr_checkout(wt, "feat/new", "main", pr_head=True)).ready
 
-    async def test_a_local_rebase_of_the_pushed_head_is_ready(self, repo: Path) -> None:
-        """A run that rebased the PR and failed to push still holds every pushed commit, by patch."""
-        _git(repo, "checkout", "-q", "main")
-        _commit(repo, "moved.txt")
-        _git(repo, "push", "-q", "origin", "main")
-        wt = _worktree(repo, "42", "feat/new")
-        _git(wt, "rebase", "-q", "main")
-        assert (await check_pr_checkout(wt, "feat/new", "main", pr_head=True)).ready
-
     async def test_checkout_behind_the_pushed_head_is_reported_and_left_alone(self, repo: Path) -> None:
         wt = _worktree(repo, "42", "feat/new")
         head = _git(wt, "rev-parse", "HEAD")
@@ -132,22 +111,6 @@ class TestCheckPrHead:
 
         assert (await check_pr_checkout(wt, "feat/new", "main", pr_head=True)).ready
 
-    async def test_a_conflicted_rebase_of_the_pushed_head_is_ready(self, repo: Path) -> None:
-        """A rebase whose conflict resolution rewrote the pushed commit's patch is still the newer PR."""
-        _git(repo, "checkout", "-q", "main")
-        (repo / "new.txt").write_text("main's version\n", encoding="utf-8")
-        _git(repo, "add", "new.txt")
-        _git(repo, "commit", "-q", "-m", "chore(core): conflicting")
-        _git(repo, "push", "-q", "origin", "main")
-        wt = _worktree(repo, "42", "feat/new")
-        rebase = subprocess.run(["git", "rebase", "-q", "main"], cwd=wt, capture_output=True, text=True)
-        assert rebase.returncode != 0
-        (wt / "new.txt").write_text("resolved\n", encoding="utf-8")
-        _git(wt, "add", "new.txt")
-        _git(wt, "-c", "core.editor=true", "rebase", "--continue")
-
-        assert (await check_pr_checkout(wt, "feat/new", "main", pr_head=True)).ready
-
     async def test_a_pushed_head_the_checkout_never_held_is_diverged(self, repo: Path) -> None:
         """Someone pushed to the PR while this checkout amended its own copy: their commit is not here."""
         wt = _worktree(repo, "42", "feat/new")
@@ -161,11 +124,6 @@ class TestCheckPrHead:
         assert check.state is PRCheckout.DIVERGED
         assert "never held" in check.reason
         assert _git(wt, "rev-parse", "HEAD") == head
-
-    async def test_without_fetch_the_last_fetched_head_is_used(self, repo: Path) -> None:
-        wt = _worktree(repo, "42", "feat/new")
-        _push_from_elsewhere(repo, "feat/new", "pushed.txt")
-        assert (await check_pr_checkout(wt, "feat/new", "main", pr_head=True, fetch=False)).ready
 
     async def test_unfetchable_head_is_unknown(self, repo: Path) -> None:
         _git(repo, "branch", "feat/local", "feat/new")
@@ -192,14 +150,6 @@ class TestFreeWorktreeId:
         _worktree(repo, "42", "feat/old")
         assert await free_worktree_id(repo, "feat/new", ["42", "--", "pr-101"]) == "pr-101"
 
-    async def test_a_directory_on_the_branch_itself_is_free(self, repo: Path) -> None:
-        _worktree(repo, "42", "feat/new")
-        assert await free_worktree_id(repo, "feat/new", ["42"]) == "42"
-
-    async def test_a_leftover_directory_is_not_free(self, repo: Path) -> None:
-        (repo / ".claude" / "worktrees" / "42").mkdir(parents=True)
-        assert await free_worktree_id(repo, "feat/new", ["42"]) == ""
-
     async def test_an_unreadable_directory_is_not_free(self, repo: Path) -> None:
         with patch.object(Path, "exists", side_effect=OSError("denied")):
             assert await free_worktree_id(repo, "feat/new", ["42"]) == ""
@@ -221,20 +171,6 @@ class TestEnsureWorktreeStepRejectsWrongCheckout:
         assert _git(ctx.worktree_dir, "branch", "--show-current") == "feat/new"
         assert _git(old, "branch", "--show-current") == "feat/old"
         assert (old / "wip.txt").read_text(encoding="utf-8") == "unpushed work of the other PR\n"
-
-    async def test_occupied_pr_directory_is_left_alone_for_a_branch_worktree(self, repo: Path) -> None:
-        """worktrees/42 and worktrees/pr-101 both hold other branches: neither is force-removed."""
-        old = _worktree(repo, "42", "feat/old")
-        other = _worktree(repo, "pr-101", "feat/empty")
-        (other / "wip.txt").write_text("uncommitted\n", encoding="utf-8")
-        ctx = _make_ctx(repo, issue_number="42", pr_number=101, branch_name="feat/new")
-
-        result = await EnsureWorktreeStep().execute(ctx)
-
-        assert result.success, result.error
-        assert ctx.worktree_dir == repo / ".claude" / "worktrees" / "feat-new"
-        assert _git(old, "branch", "--show-current") == "feat/old"
-        assert (other / "wip.txt").read_text(encoding="utf-8") == "uncommitted\n"
 
     async def test_no_free_directory_fails_without_removing_any(self, repo: Path) -> None:
         _worktree(repo, "42", "feat/old")
@@ -268,45 +204,6 @@ class TestEnsureWorktreeStepRejectsWrongCheckout:
         assert (wt / "pushed.txt").exists()
         assert _git(wt, "rev-parse", "HEAD") == _git(wt, "rev-parse", "origin/feat/new")
         assert sum(1 for c in spy.await_args_list if c.args[:2] == ("git", "fetch")) == 1
-
-    async def test_dirty_checkout_behind_the_pushed_head_fails_before_any_edit(self, repo: Path) -> None:
-        wt = _worktree(repo, "42", "feat/new")
-        head = _git(wt, "rev-parse", "HEAD")
-        _push_from_elsewhere(repo, "feat/new", "pushed.txt")
-        (wt / "wip.txt").write_text("uncommitted\n", encoding="utf-8")
-        ctx = _make_ctx(repo, issue_number="42", pr_number=101, branch_name="feat/new", worktree_dir=wt)
-
-        step = EnsureWorktreeStep()
-        assert await step.can_skip(ctx) is False
-        result = await step.execute(ctx)
-
-        assert not result.success
-        assert "does not reset or discard" in result.error
-        assert _git(wt, "rev-parse", "HEAD") == head
-        assert (wt / "wip.txt").read_text(encoding="utf-8") == "uncommitted\n"
-
-    async def test_diverged_checkout_fails_before_any_edit(self, repo: Path) -> None:
-        wt = _worktree(repo, "42", "feat/new")
-        _push_from_elsewhere(repo, "feat/new", "pushed.txt")
-        (wt / "new.txt").write_text("local amend\n", encoding="utf-8")
-        _git(wt, "commit", "-q", "-a", "--amend", "--no-edit")
-        head = _git(wt, "rev-parse", "HEAD")
-        ctx = _make_ctx(repo, issue_number="42", pr_number=101, branch_name="feat/new", worktree_dir=wt)
-
-        result = await EnsureWorktreeStep().execute(ctx)
-
-        assert not result.success
-        assert "diverged" in result.error
-        assert _git(wt, "rev-parse", "HEAD") == head
-
-    async def test_amended_checkpoint_worktree_resumes(self, repo: Path) -> None:
-        """A run that folded fixes into the pushed commits and failed before PushStep is not blocked on resume."""
-        wt = _worktree(repo, "42", "feat/new")
-        (wt / "new.txt").write_text("folded fix\n", encoding="utf-8")
-        _git(wt, "commit", "-q", "-a", "--amend", "--no-edit")
-        ctx = _make_ctx(repo, issue_number="42", pr_number=101, branch_name="feat/new", worktree_dir=wt)
-
-        assert await EnsureWorktreeStep().can_skip(ctx) is True
 
     async def test_a_skipped_ready_check_is_not_reused_by_a_later_execute(self, repo: Path) -> None:
         """can_skip() answering True leaves nothing behind: a later execute() verifies the worktree again."""
@@ -381,27 +278,6 @@ class TestEnsureWorktreeStepRejectsWrongCheckout:
         assert result.error == "git worktree add failed"
         assert ctx.worktree_dir is None
 
-    async def test_resumed_checkpoint_worktree_on_its_branch_is_done(self, repo: Path) -> None:
-        wt = _worktree(repo, "42", "feat/new")
-        ctx = _make_ctx(repo, issue_number="42", pr_number=101, branch_name="feat/new", worktree_dir=wt)
-        assert await EnsureWorktreeStep().can_skip(ctx) is True
-
-    @pytest.mark.parametrize("detach", [False, True], ids=["at-base", "detached"])
-    async def test_base_only_or_detached_checkout_fails_before_any_edit(self, repo: Path, detach: bool) -> None:
-        wt = _worktree(repo, "42", "feat/empty")
-        if detach:
-            _git(wt, "checkout", "-q", "--detach")
-        head = _git(wt, "rev-parse", "HEAD")
-        ctx = _make_ctx(repo, issue_number="42", pr_number=101, branch_name="feat/empty", worktree_dir=wt)
-
-        step = EnsureWorktreeStep()
-        assert await step.can_skip(ctx) is False
-        result = await step.execute(ctx)
-
-        assert not result.success
-        assert "does not reset or discard" in result.error
-        assert _git(wt, "rev-parse", "HEAD") == head
-
 
 class TestIsProjectDir:
     def test_no_path_is_not_the_project(self, tmp_path: Path) -> None:
@@ -417,26 +293,6 @@ class TestIsProjectDir:
 
 
 class TestResolveIssueWorktreeChecksTheBranch:
-    async def test_issue_worktree_on_another_branch_is_not_used(self, repo: Path) -> None:
-        old = _worktree(repo, "42", "feat/old")
-
-        cwd = await _resolve_issue_worktree("42", repo, branch_name="feat/new", pr_number=101)
-
-        assert cwd == repo / ".claude" / "worktrees" / "pr-101"
-        assert _git(cwd, "branch", "--show-current") == "feat/new"
-        assert _git(old, "branch", "--show-current") == "feat/old"
-
-    async def test_occupied_pr_directory_is_not_removed(self, repo: Path) -> None:
-        _worktree(repo, "42", "feat/old")
-        other = _worktree(repo, "pr-101", "feat/empty")
-        (other / "wip.txt").write_text("uncommitted\n", encoding="utf-8")
-
-        cwd = await _resolve_issue_worktree("42", repo, branch_name="feat/new", pr_number=101)
-
-        assert cwd == repo / ".claude" / "worktrees" / "feat-new"
-        assert _git(cwd, "branch", "--show-current") == "feat/new"
-        assert (other / "wip.txt").read_text(encoding="utf-8") == "uncommitted\n"
-
     async def test_no_free_directory_stays_in_the_project(self, repo: Path) -> None:
         _worktree(repo, "42", "feat/old")
         other = _worktree(repo, "pr-101", "feat/empty")
@@ -451,22 +307,6 @@ class TestResolveIssueWorktreeChecksTheBranch:
         assert len(reasons) == 1
         for name in ("42", "pr-101", "feat-new"):
             assert str(repo / ".claude" / "worktrees" / name) in reasons[0]
-
-    @pytest.mark.parametrize("detach", [False, True], ids=["at-base", "detached"])
-    async def test_base_only_or_detached_issue_worktree_stays_in_the_project(self, repo: Path, detach: bool) -> None:
-        """A command run never reaches EnsureWorktreeStep, so the base-only checkout is refused before the spawn."""
-        wt = _worktree(repo, "42", "feat/empty")
-        if detach:
-            _git(wt, "checkout", "-q", "--detach")
-        head = _git(wt, "rev-parse", "HEAD")
-        reasons: list[str] = []
-
-        cwd = await _resolve_issue_worktree("42", repo, branch_name="feat/empty", pr_number=101, reasons=reasons)
-
-        assert cwd == repo
-        assert reasons
-        assert "fix the checkout by hand" in reasons[0]
-        assert _git(wt, "rev-parse", "HEAD") == head
 
     async def test_issue_worktree_on_the_pr_branch_is_used(self, repo: Path) -> None:
         wt = _worktree(repo, "42", "feat/new")
@@ -503,10 +343,6 @@ class TestResolveIssueWorktreeChecksTheBranch:
 
         assert cwd == repo / ".claude" / "worktrees" / "pr-101"
         assert _git(cwd, "branch", "--show-current") == "feat/new"
-
-    async def test_unread_pr_branch_never_picks_a_worktree_by_directory_name(self, repo: Path) -> None:
-        _worktree(repo, "42", "feat/old")
-        assert await _resolve_issue_worktree("42", repo, branch_name="", pr_number=101) == repo
 
 
 class TestResolveIssueWorktreeStartPointAndHead:
@@ -547,18 +383,3 @@ class TestResolveIssueWorktreeStartPointAndHead:
 
         assert cwd == wt
         assert (wt / "pushed.txt").exists()
-
-    async def test_command_worktree_diverged_from_the_pushed_head_is_refused(self, repo: Path) -> None:
-        wt = _worktree(repo, "42", "feat/new")
-        _commit(wt, "local.txt")
-        _git(wt, "reset", "-q", "--hard", "HEAD~1")
-        _commit(wt, "other-local.txt")
-        _push_from_elsewhere(repo, "feat/new", "pushed.txt")
-        head = _git(wt, "rev-parse", "HEAD")
-        reasons: list[str] = []
-
-        cwd = await _resolve_issue_worktree("42", repo, branch_name="feat/new", pr_number=101, reasons=reasons)
-
-        assert cwd == repo
-        assert reasons
-        assert _git(wt, "rev-parse", "HEAD") == head

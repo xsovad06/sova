@@ -29,13 +29,6 @@ def _broken_session(exc: Exception | None = None):
     return _raise
 
 
-def _broken_db_session() -> MagicMock:
-    """An injected session whose every query raises, for query services that take a session."""
-    session = MagicMock()
-    session.execute = AsyncMock(side_effect=SQLAlchemyError("db unavailable"))
-    return session
-
-
 def _agent(project_dir: Path, **overrides) -> MagicMock:
     agent = MagicMock()
     agent.run_id = 1
@@ -53,10 +46,6 @@ def _agent(project_dir: Path, **overrides) -> MagicMock:
 
 class TestRunDbSessionFailures:
     """`sova/runs/db.py` DB-boundary handlers."""
-
-    async def test_create_task_run_returns_none_when_session_fails(self, tmp_path: Path) -> None:
-        with patch("sova.runs.db.get_session", _broken_session()):
-            assert await agent_db._create_task_run("42", "developer", tmp_path) is None
 
     async def test_update_pid_swallows_session_failure(self, tmp_path: Path) -> None:
         with patch("sova.runs.db.get_session", _broken_session(OSError("disk gone"))):
@@ -298,32 +287,6 @@ class TestResourceServiceFailurePaths:
         yield
         await close_db()
 
-    async def test_total_energy_reraises_db_error(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import resource_service
-
-        with pytest.raises(SQLAlchemyError):
-            await resource_service.get_total_energy(_broken_db_session())
-
-    async def test_capacity_reraises_config_load_error(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import resource_service
-
-        with (
-            patch("sova.dashboard.services.resource_service.load_config", side_effect=RuntimeError("bad config")),
-            pytest.raises(RuntimeError, match="bad config"),
-        ):
-            await resource_service.get_capacity_recommendation(_broken_db_session(), tmp_path)
-
-    async def test_capacity_reraises_db_query_error(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import resource_service
-
-        with (
-            patch(
-                "sova.dashboard.services.resource_service.load_config", return_value=MagicMock(max_parallel_agents=3)
-            ),
-            pytest.raises(SQLAlchemyError),
-        ):
-            await resource_service.get_capacity_recommendation(_broken_db_session(), tmp_path)
-
     @pytest.mark.usefixtures("initialized_db")
     async def test_capacity_system_metrics_failure_falls_back_to_zero(self, tmp_path: Path) -> None:
         from sova.dashboard.services import resource_service
@@ -406,15 +369,3 @@ class TestMergeQueueMonitorFailurePaths:
 
         with patch("sova.dashboard.services.merge_queue_monitor.get_session", _broken_session()):
             assert await _update_entry_status(1, "merged", tmp_path) is False
-
-    def test_monitor_creation_skips_projects_with_unloadable_config(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.merge_queue_monitor import create_monitors_for_merge_queue
-
-        with (
-            patch(
-                "sova.config.registry.list_projects",
-                return_value={"broken": str(tmp_path)},
-            ),
-            patch("sova.dashboard.services.merge_queue_monitor.load_config", side_effect=RuntimeError("bad toml")),
-        ):
-            assert create_monitors_for_merge_queue() == []

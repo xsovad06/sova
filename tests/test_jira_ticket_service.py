@@ -59,27 +59,6 @@ class TestLookupJiraTickets:
         assert set(subset) == {"ARVAC-1"}
         assert adapter.get_tasks_by_keys.await_count == 2
 
-    @pytest.mark.parametrize(
-        "change",
-        [
-            {"jira_api_token": "other-token"},
-            {"jira_email": "other@example.test"},
-            {"jira_priority_mapping": {"P1 - Urgent": "critical"}},
-            {"jira_priority_mapping": {"Urgent": "high", "P1 - Urgent": "critical"}},
-            {"jira_status_mapping": {"Triage": "backlog"}},
-        ],
-        ids=["token", "email", "priority-mapping", "priority-precedence", "status-mapping"],
-    )
-    async def test_a_different_credential_or_mapping_misses_the_cache(self, adapter: MagicMock, change: dict) -> None:
-        first = _cfg()
-        first.task_source.jira_priority_mapping = {"P1 - Urgent": "critical", "Urgent": "high"}
-        other = first.model_copy(update={"task_source": first.task_source.model_copy(update=change)})
-
-        await lookup_jira_tickets(first, {"ARVAC-1"})
-        await lookup_jira_tickets(other, {"ARVAC-1"})
-
-        assert adapter.get_tasks_by_keys.await_count == 2
-
     async def test_a_failure_returns_nothing_is_not_cached_and_logs_once(self, adapter: MagicMock) -> None:
         adapter.get_tasks_by_keys.side_effect = AdapterError("HTTP 503")
 

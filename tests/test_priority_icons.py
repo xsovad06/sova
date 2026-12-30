@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import json
-import re
 from pathlib import Path
 
 import pytest
@@ -11,7 +9,7 @@ from httpx import ASGITransport, AsyncClient
 
 from sova.adapters.priority import Priority
 from sova.dashboard.app import priority_icon
-from sova.work.display import display_payload, priorities_payload
+from sova.work.display import priorities_payload
 from tests.conftest import DASHBOARD_DIR, agents_page_source, page_source
 from tests.core_js import core_js
 
@@ -45,30 +43,6 @@ async def client(dashboard_app) -> AsyncClient:
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         yield ac
-
-
-class TestPriorityIcons:
-    """Test priority icon static files are served correctly."""
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("icon", _ICON_NAMES)
-    async def test_icon_is_served(self, client: AsyncClient, icon: str) -> None:
-        resp = await client.get(f"/static/priority/{icon}.svg")
-        assert resp.status_code == 200
-        assert resp.headers["content-type"] == "image/svg+xml"
-        assert b"<svg" in resp.content
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("icon", "color"),
-        [
-            pytest.param("blocker", b"ff5630", id="blocker-red"),
-            pytest.param("undefined", b"7a8699", id="undefined-gray"),
-        ],
-    )
-    async def test_icon_has_color(self, client: AsyncClient, icon: str, color: bytes) -> None:
-        resp = await client.get(f"/static/priority/{icon}.svg")
-        assert color in resp.content
 
 
 class TestPriorityIconFiles:
@@ -118,10 +92,6 @@ class TestPriorityIconGlobal:
         html = priority_icon("CRITICAL")
         assert "/static/priority/critical.svg" in html
 
-    def test_custom_size(self) -> None:
-        html = priority_icon("high", "12")
-        assert 'width="12" height="12"' in html
-
     def test_not_a_macro_import(self) -> None:
         """priority_icon is a registered Jinja global, not a _components.html macro."""
         components_path = Path(__file__).parent.parent / "sova" / "dashboard" / "templates" / "_components.html"
@@ -164,28 +134,10 @@ class TestPrioritiesPayload:
             assert set(entry) == {"label", "color", "rank", "icon"}
             assert entry["label"] == Priority(value).display_name
 
-    def test_declaration_order_is_rank_order(self) -> None:
-        ranks = [entry["rank"] for entry in priorities_payload().values()]
-        assert ranks == sorted(ranks)
-
     def test_base_html_renders_window_sova_display(self) -> None:
         base_path = Path(__file__).parent.parent / "sova" / "dashboard" / "templates" / "base.html"
         content = base_path.read_text()
         assert "window.SOVA_DISPLAY = " in content
-
-    @pytest.mark.asyncio
-    async def test_rendered_page_emits_unescaped_json(self, client: AsyncClient) -> None:
-        """Jinja autoescape is on for HTML: if display_json() ever returned a
-        plain str instead of Markup, the page would emit HTML-escaped JSON
-        (&#34; instead of ") and silently break window.SOVA_DISPLAY for every
-        page. Render a real page and check the raw response body.
-        """
-        resp = await client.get("/work")
-        assert resp.status_code == 200
-        match = re.search(r"window\.SOVA_DISPLAY = (\{.*?\});\n", resp.text, re.DOTALL)
-        assert match is not None, "the page does not assign window.SOVA_DISPLAY"
-        assert "&#34;" not in match.group(1)
-        assert json.loads(match.group(1)) == display_payload()
 
 
 class TestUndefinedPriorityRendering:

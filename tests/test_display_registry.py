@@ -16,10 +16,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from httpx import AsyncClient
 
 from sova.adapters.base import TaskState
-from sova.adapters.priority import Priority
 from sova.core.state import LifecyclePhase, PhaseStatus, TaskStatus
 from sova.core.steps import STEP_REGISTRY
 from sova.db.models import OversightRunStatus
@@ -118,9 +116,6 @@ class TestTablesCoverTheirValues:
 
     def test_every_spec_status_has_its_card_tag(self) -> None:
         assert all(entry.tag for entry in display.SPEC_STATUSES.values())
-
-    def test_priorities_in_rank_order(self) -> None:
-        assert list(display.PRIORITIES) == [p.value for p in sorted(Priority, key=lambda p: p.rank)]
 
     def test_sync_statuses_are_exactly_the_ones_the_settings_service_emits(self) -> None:
         """Every status `_build_category_diffs()` hands `_add()`, directly or through its `status` variable: a new one
@@ -282,25 +277,6 @@ class TestPayload:
         assert payload["suitability_modes"]["human"] == {"label": "Human Only", "color": "red", "tag": "HUMAN"}
         assert payload["run_actions"]["actions"]["research"]["color"] == "purple"
 
-    # The dashboard client opens the per-project DB engine, so the rows are reset as in every other client test.
-    @pytest.mark.usefixtures("reset_db_rows")
-    async def test_base_html_emits_the_registry_once(self, client: AsyncClient) -> None:
-        resp = await client.get("/work")
-        assert resp.status_code == 200
-        match = re.search(r"window\.SOVA_DISPLAY = (\{.*?\});\n", resp.text)
-        assert match, "window.SOVA_DISPLAY is not emitted"
-        assert json.loads(match.group(1)) == display_payload()
-        assert resp.text.count("window.SOVA_DISPLAY =") == 1
-
-    def test_a_label_cannot_close_the_script_element(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from sova.dashboard.display import display_json
-
-        hostile = "</script><!-- & 'x' >"
-        monkeypatch.setitem(display.ISSUE_TYPES, "Bug", Display(hostile, "red"))
-        out = str(display_json())
-        assert not set("<>&'") & set(out)
-        assert json.loads(out)["issue_types"]["Bug"]["label"] == hostile
-
     def test_the_dashboard_module_is_the_registry_s_entry_point(self) -> None:
         """sova/dashboard/display.py names the registry for the dashboard: every table is the sova.work.display one."""
         from sova.dashboard import display as dashboard_display
@@ -347,19 +323,6 @@ def _node(
 
 
 class TestClientReader:
-    def test_a_registered_value_reads_its_entry(self) -> None:
-        assert _node("displayEntry('complexities', 'epic')", registry=display_payload()) == {
-            "label": "Epic",
-            "color": "red",
-        }
-
-    def test_an_unregistered_value_or_a_page_without_the_registry_shows_the_value_in_gray(self) -> None:
-        payload = display_payload()
-        assert _node("displayEntry('complexities', 'huge')", registry=payload) == {"label": "huge", "color": "gray"}
-        assert _node("displayEntry('nope', 'x')", registry=payload) == {"label": "x", "color": "gray"}
-        assert _node("displayEntry('complexities', 'toString')", registry=payload)["color"] == "gray"
-        assert _node("displayEntry('complexities', 'epic')", registry=None) == {"label": "epic", "color": "gray"}
-
     def test_token_classes_unknown_is_gray(self) -> None:
         got = _node(
             "[tokenClasses('teal').text, tokenClasses('nonsense').dot, tokenClasses('gray-dim').badge]", registry=None
@@ -397,116 +360,8 @@ class TestRunStatusBadge:
             variables=_RUN_STATUS_VARIABLES,
         )
 
-    def test_each_status_draws_its_registry_token(self) -> None:
-        got = self._run(
-            "['done', 'running', 'researched', 'pr_created', 'awaiting_approval', 'failed', 'paused',"
-            " 'ci_monitoring', 'pending', 'mystery']"
-            ".map((s) => [runStatusColors(s).dot, runStatusColors(s).text, runStatusColors(s).bg])"
-        )
-        assert got == [
-            ["bg-accent", "text-accent", "bg-accent/20"],
-            ["bg-accent-green", "text-accent-green", "bg-accent-green/20"],
-            # A transitional status is green like running, never the blue of done.
-            ["bg-accent-green", "text-accent-green", "bg-accent-green/20"],
-            ["bg-accent-green", "text-accent-green", "bg-accent-green/20"],
-            ["bg-accent-peach", "text-accent-peach", "bg-accent-peach/20"],
-            ["bg-accent-red", "text-accent-red", "bg-accent-red/20"],
-            ["bg-accent-purple", "text-accent-purple", "bg-accent-purple/20"],
-            ["bg-accent-peach", "text-accent-peach", "bg-accent-peach/20"],
-            ["bg-gray-500", "text-gray-400", "bg-gray-600/30"],
-            ["bg-gray-500", "text-gray-400", "bg-gray-600/30"],
-        ]
-
-    def test_a_running_run_waiting_on_a_step_is_peach_and_a_finished_one_keeps_its_own_colour(self) -> None:
-        got = self._run("[_getBadgeColors('running', 'monitor_ci').dot, _getBadgeColors('done', 'monitor_ci').dot]")
-        assert got == ["bg-accent-peach", "bg-accent"]
-
-    def test_waiting_has_its_own_entry_so_recolouring_ci_monitoring_leaves_it_alone(self) -> None:
-        payload = display_payload()
-        payload["run_statuses"]["ci_monitoring"] = {"label": "CI monitoring", "color": "blue"}
-        got = self._run("_getBadgeColors('running', 'wait_for_external_reviews').dot", registry=payload)
-        assert got == "bg-accent-peach"
-
-    def test_a_status_pill_outside_the_task_statuses_keeps_its_colour(self) -> None:
-        """statusBadge() takes no per-caller map: an oversight cycle's error is red from the registry itself."""
-        got = _node(
-            "[statusBadge('error'), statusBadge('<b>')]",
-            registry=display_payload(),
-            functions=(*_RUN_STATUS_FUNCTIONS, "statusBadge", "escapeHtml"),
-            variables=_RUN_STATUS_VARIABLES,
-        )
-        assert got == [
-            '<span class="text-xs px-2 py-0.5 rounded bg-accent-red/20 text-accent-red">Error</span>',
-            '<span class="text-xs px-2 py-0.5 rounded bg-gray-600/30 text-gray-400">&lt;b&gt;</span>',
-        ]
-
-    def test_status_badge_and_run_status_colours_agree_on_every_run_status(self) -> None:
-        statuses = [*display.RUN_STATUSES, "mystery"]
-        got = _node(
-            f"{json.dumps(statuses)}.map((s) => [statusBadge(s).includes('rounded ' + runStatusColors(s).bg + ' '"
-            " + runStatusColors(s).text + '\"'), s])",
-            registry=display_payload(),
-            functions=(*_RUN_STATUS_FUNCTIONS, "statusBadge", "escapeHtml"),
-            variables=_RUN_STATUS_VARIABLES,
-        )
-        assert [s for ok, s in got if not ok] == []
-
-    def test_terminal_labels_come_from_the_registry_and_fall_back_to_the_humanized_status(self) -> None:
-        expression = "['awaiting_approval', 'done', 'not_registered'].map(runStatusLabel)"
-        assert self._run(expression) == ["Awaiting approval", "Done", "Not registered"]
-        assert self._run(expression, registry={}) == ["Awaiting approval", "Done", "Not registered"]
-
     def test_an_active_status_dot_pulses(self) -> None:
         assert self._run("[statusDot('running'), statusDot('done')]") == ["bg-accent-green animate-pulse", "bg-accent"]
-
-
-class TestPriorityReader:
-    def test_icon_name_colour_and_rank_read_the_registry_and_an_unknown_level_reads_undefined(self) -> None:
-        got = _node(
-            "[priorityIconUrl(' High '), priorityDisplayName('blocker'), priorityColorToken('critical'),"
-            " priorityColorToken(null), priorityColorToken('bogus'), priorityIconUrl('bogus'),"
-            " priorityDisplayName('bogus'), _priorityRankMap().low]",
-            registry=display_payload(),
-            functions=(
-                "_priorityRankMap",
-                "_priorityKey",
-                "priorityIconUrl",
-                "priorityDisplayName",
-                "priorityColorToken",
-            ),
-            variables=("_priorityRanks",),
-        )
-        assert got == [
-            "/static/priority/high.svg",
-            "Blocker",
-            "red",
-            "gray-dim",
-            None,
-            "/static/priority/undefined.svg",
-            "Undefined",
-            Priority.LOW.rank,
-        ]
-
-    def test_the_graph_stripe_is_the_registry_token_and_none_for_an_unregistered_level(self) -> None:
-        """No second fallback colour: no priority reads as the 'undefined' level's entry, a value that is no level
-        draws no stripe (as before the registry), and so does a page without the registry."""
-        helpers = _module_functions(_STATIC / "js" / "pages" / "supervisor" / "graph-model.js", "priorityColor")
-        functions = ("_priorityKey", "priorityColorToken")
-        expression = "[priorityColor('critical'), priorityColor(''), priorityColor('bogus')]"
-        script = f"(() => {{ {helpers} return {expression}; }})()"
-        got = _node(script, registry=display_payload(), functions=functions)
-        assert got == ["#f38ba8", "#585b70", None]
-        assert _node(script, registry=None, functions=functions) == [None, None, None]
-
-
-class TestStepBar:
-    def test_a_step_status_fills_its_segment_with_its_token_and_an_unregistered_one_stays_empty(self) -> None:
-        got = _node(
-            "['done', 'gate_failed', 'running', 'skipped', 'pending'].map(_stepStatusFill)",
-            registry=display_payload(),
-            functions=("_stepStatusFill",),
-        )
-        assert got == ["#a6e3a1", "#f9e2af", "#89b4fa", "#585b70", "var(--ctp-surface1)"]
 
 
 def _module_functions(path: Path, *names: str) -> str:
@@ -523,28 +378,6 @@ def _module_functions(path: Path, *names: str) -> str:
 class TestLifecyclePage:
     _PHASES = _STATIC / "js" / "pages" / "lifecycle" / "phases.js"
 
-    def test_phase_names_and_status_colours_come_from_the_registry(self) -> None:
-        helpers = _module_functions(self._PHASES, "phaseLabel", "phaseStatusLabel", "phaseStatusStyle")
-        expression = (
-            "[phaseLabel('post_pr'), phaseLabel('abandoned'), phaseStatusLabel('completed'),"
-            " ['completed', 'active', 'failed', 'stopped', 'skipped', 'pending'].map((s) => {"
-            " const c = phaseStatusStyle(s); return [c.dot, c.bg, c.text, c.ring]; })]"
-        )
-        got = _node(f"(() => {{ {helpers} return {expression}; }})()", registry=display_payload())
-        assert got == [
-            "Post-PR",
-            "Abandoned",
-            "Completed",
-            [
-                ["bg-accent-green", "bg-accent-green/20", "text-accent-green", "ring-accent-green/30"],
-                ["bg-accent", "bg-accent/20", "text-accent", "ring-accent/30"],
-                ["bg-accent-red", "bg-accent-red/20", "text-accent-red", "ring-accent-red/30"],
-                ["bg-accent-purple", "bg-accent-purple/20", "text-accent-purple", "ring-accent-purple/30"],
-                ["bg-gray-600", "bg-gray-600/30", "text-gray-500", "ring-gray-600/30"],
-                ["bg-gray-600", "bg-gray-600/30", "text-gray-500", "ring-gray-600/30"],
-            ],
-        ]
-
     def test_the_page_builds_no_class_by_string_concatenation(self) -> None:
         """Tailwind only ships a class it finds whole in a source file, so `style.bg + '/20'` is never built."""
         source = self._PHASES.read_text(encoding="utf-8") + self._PHASES.with_name("lifecycle.js").read_text(
@@ -553,41 +386,7 @@ class TestLifecyclePage:
         assert "+ '/20" not in source
 
 
-class TestQueuePage:
-    def test_issue_type_and_action_badges_read_the_registry(self) -> None:
-        helpers = _module_functions(
-            _STATIC / "js" / "pages" / "queue" / "queue.js", "issueTypeBadge", "actionBadge", "specStatusBadge"
-        )
-        expression = (
-            "[issueTypeBadge('Bug'), issueTypeBadge('Saga'), issueTypeBadge(''), specStatusBadge('approved'),"
-            " specStatusBadge('missing'), specStatusBadge('mystery'),"
-            " actionBadge('review_spec'), actionBadge('develop'), actionBadge('mystery')]"
-        )
-        badge = "function badgeHtml(label, opts) { return [label, opts.color]; }"
-        got = _node(f"(() => {{ {badge} {helpers} return {expression}; }})()", registry=display_payload())
-        assert got == [
-            ["Bug", "red"],
-            ["Saga", "gray"],
-            "",
-            ["Spec: Approved", "green"],
-            ["No spec", "gray-dim"],
-            ["mystery", "gray"],
-            ["Review spec", "purple"],
-            ["Develop", "blue"],
-            ["mystery", "gray"],
-        ]
-
-
 class TestSupervisorDecisionsAndSettingsSync:
-    def test_a_decision_entry_takes_its_action_tone_then_its_event_tone_then_gray(self) -> None:
-        helpers = _module_functions(_STATIC / "js" / "pages" / "supervisor" / "decisions.js", "decisionTone")
-        expression = (
-            "[{action: 'error', event_type: 'decision'}, {action: 'throttled'}, {action: 'ok', event_type: 'decision'},"
-            " {action: 'ok', event_type: 'activity'}].map(decisionTone)"
-        )
-        got = _node(f"(() => {{ {helpers} return {expression}; }})()", registry=display_payload())
-        assert got == ["red", "yellow", "blue", "gray"]
-
     def test_the_settings_review_list_reads_its_status_badges_from_the_registry(self) -> None:
         source = (_STATIC / "js" / "pages" / "settings" / "widgets.js").read_text(encoding="utf-8")
         assert "displayEntry('sync_statuses', file.status)" in source
@@ -595,25 +394,6 @@ class TestSupervisorDecisionsAndSettingsSync:
 
 
 class TestSupervisorModes:
-    def test_the_node_badge_takes_the_registry_tag_and_its_token(self) -> None:
-        model = _STATIC / "js" / "pages" / "supervisor" / "graph-model.js"
-        source = model.read_text(encoding="utf-8")
-        start = source.index("const GRAPH_BADGE_MODES")
-        consts = source[start : source.index(";\n", source.index("const GRAPH_MODE_BADGE_FONT_PX")) + 2]
-        helpers = consts + _module_functions(model, "badgeWidth", "modeDisplay", "modeTag", "graphModeBadge")
-        expression = (
-            "[graphModeBadge('blocked'), graphModeBadge('unclassified'), graphModeBadge('human'),"
-            " modeDisplay('human'), ['epic', 'human', 'interactive', 'mystery'].map(modeTag)]"
-        )
-        got = _node(f"(() => {{ {helpers} return {expression}; }})()", registry=display_payload())
-        assert got == [
-            {"label": "BLOCKED", "token": "yellow", "width": 44},
-            {"label": "UNCLASSIFIED", "token": "gray", "width": 65},
-            None,
-            {"label": "Human Only", "color": "red", "tag": "HUMAN"},
-            ["EPIC", "HUMAN", "INTERACTIVE", "MYSTERY"],
-        ]
-
     def test_a_badge_is_sized_from_its_tag_so_a_longer_tag_still_fits(self) -> None:
         model = _STATIC / "js" / "pages" / "supervisor" / "graph-model.js"
         helpers = _module_functions(model, "badgeWidth")

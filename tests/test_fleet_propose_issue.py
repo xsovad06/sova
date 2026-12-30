@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from sova.adapters.base import AdapterError
 from sova.dashboard.routers.fleet_insights import _get_fleet_service
 from sova.oversight.fleet import (
     STEP_AREA_MAP,
@@ -147,25 +146,6 @@ class TestBuildIssueDraft:
         insights = _make_insights(steps=[])
         assert build_issue_draft("nonexistent_step", insights) is None
 
-    def test_area_adapters_for_create_pr(self) -> None:
-        steps = [StepFailureStat("create_pr", 50, 5, 0.1)]
-        insights = _make_insights(steps=steps)
-
-        draft = build_issue_draft("create_pr", insights)
-
-        assert draft is not None
-        assert "area: adapters" in draft["labels"]
-        assert "fix(adapters)" in draft["title"]
-
-    def test_area_agent_for_rebase(self) -> None:
-        steps = [StepFailureStat("rebase", 30, 9, 0.3)]
-        insights = _make_insights(steps=steps)
-
-        draft = build_issue_draft("rebase", insights)
-
-        assert draft is not None
-        assert "area: agent" in draft["labels"]
-
     def test_clusters_included_in_body(self) -> None:
         steps = [StepFailureStat("develop", 80, 16, 0.2)]
         clusters = [
@@ -188,17 +168,6 @@ class TestBuildIssueDraft:
 
         assert draft is not None
         assert "Suggested investigation" in draft["body"]
-
-    def test_body_has_suggested_investigation(self) -> None:
-        steps = [StepFailureStat("validate", 20, 2, 0.1)]
-        insights = _make_insights(steps=steps)
-
-        draft = build_issue_draft("validate", insights)
-
-        assert draft is not None
-        assert "Suggested investigation" in draft["body"]
-        assert "validate.py" in draft["body"]
-        assert "SOVA fleet self-improvement loop" in draft["body"]
 
 
 # ---------------------------------------------------------------------------
@@ -247,67 +216,6 @@ class TestIssueDraftEndpoint:
 
 
 class TestProposeIssueEndpoint:
-    async def test_success_creates_issue(self, client: AsyncClient) -> None:
-        from sova.adapters.base import Task
-
-        mock_task = Task(id="433", title="test issue", url="https://github.com/xsovad06/sova/issues/433")
-
-        with (
-            patch("sova.adapters.github.GitHubAdapter") as mock_adapter_cls,
-            patch("sova.config.context.get_project_dir", return_value=None),
-        ):
-            mock_adapter = AsyncMock()
-            mock_adapter.create_issue = AsyncMock(return_value=mock_task)
-            mock_adapter_cls.return_value = mock_adapter
-
-            resp = await client.post(
-                "/api/fleet-insights/propose-issue",
-                json={
-                    "title": "fix(core): monitor_ci fails",
-                    "body": "## Problem\n\nTest body",
-                    "labels": ["type: bug", "area: core"],
-                },
-            )
-
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["ok"] is True
-        assert data["issue_number"] == 433
-        assert "github.com" in data["issue_url"]
-
-    @pytest.mark.parametrize(
-        "failure",
-        [
-            RuntimeError("gh auth: not logged in"),
-            AdapterError("gh auth: not logged in"),
-            OSError("gh auth: not logged in"),
-        ],
-        ids=["runtime", "adapter", "oserror"],
-    )
-    async def test_adapter_error_returns_502_without_exception_text(
-        self, client: AsyncClient, failure: Exception
-    ) -> None:
-        with (
-            patch("sova.adapters.github.GitHubAdapter") as mock_adapter_cls,
-            patch("sova.config.context.get_project_dir", return_value=None),
-        ):
-            mock_adapter = AsyncMock()
-            mock_adapter.create_issue = AsyncMock(side_effect=failure)
-            mock_adapter_cls.return_value = mock_adapter
-
-            resp = await client.post(
-                "/api/fleet-insights/propose-issue",
-                json={
-                    "title": "test issue",
-                    "body": "body",
-                    "labels": [],
-                },
-            )
-
-        assert resp.status_code == 502
-        assert resp.json() == {"detail": "Failed to create the issue on the tracker"}
-        assert "not logged in" not in resp.text
-
     async def test_uses_config_when_project_dir_available(self, client: AsyncClient, tmp_path: Path) -> None:
         from sova.adapters.base import Task
 

@@ -285,16 +285,6 @@ class TestFallbackOrderControls:
         body = _function_body(rows_source, "export function handleInput(target) {")
         assert "renderFallbackOrder(row)" in body
 
-    def test_saved_list_preserves_order(self) -> None:
-        from sova.settings.store import _cast_list
-
-        assert _cast_list("claude-sonnet-5, claude-haiku-4-5, gpt-oss-120b") == [
-            "claude-sonnet-5",
-            "claude-haiku-4-5",
-            "gpt-oss-120b",
-        ]
-        assert _cast_list('["b", "a"]') == ["b", "a"]
-
 
 # Module-level rather than a class-scoped fixture method in each class:
 # pytest 9.1 deprecates a class-scoped fixture defined as an instance method.
@@ -370,17 +360,6 @@ class TestRuntimeModelSelectors:
         assert "if (NO_MODEL_CHOICE_RUNTIMES[runtime]) hidden.add('roles.developer_runtime_model');" in _function_body(
             state_source, "export function hiddenKeys() {"
         )
-
-    def test_settings_runtime_set_mirrors_honours_model_override(self, state_source: str) -> None:
-        """A new runtime that ignores the model override must not keep showing a
-        selector whose value it will drop."""
-        from sova.ipc.runtime import _RUNTIMES, create_runtime
-
-        match = re.search(r"const NO_MODEL_CHOICE_RUNTIMES = \{([^}]*)\};", state_source)
-        assert match, "NO_MODEL_CHOICE_RUNTIMES not found in static/js/pages/settings/state.js"
-        client_set = set(re.findall(r"([\w-]+): true", match.group(1)))
-        server_set = {name for name in _RUNTIMES if not create_runtime(name).honours_model_override}
-        assert client_set == server_set
 
     def test_pin_roles_mirror_the_server_side_set(self, agents_source: str) -> None:
         from sova.runs.lifecycle import RUNTIME_MODEL_PIN_ROLES

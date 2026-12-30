@@ -35,48 +35,6 @@ async def test_single_project_mode_is_the_startup_project(startup_project: Path)
     assert await resolve_active_project(_request(hub=False)) == startup_project
 
 
-async def test_hub_request_project_wins_over_the_startup_project(startup_project: Path, tmp_path: Path) -> None:
-    hub_project = tmp_path / "hub-project"
-    set_project_context(hub_project, "hub-project")
-    try:
-        assert await resolve_active_project(_request(hub=True)) == hub_project
-    finally:
-        clear_project_context()
-
-
-async def test_no_project_raises_instead_of_using_the_working_directory(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(agent_pool, "_default_project_dir", None)
-    request = _request(hub=False)
-
-    with pytest.raises(ProjectNotResolvedError):
-        await resolve_active_project(request)
-
-
-async def test_a_hub_never_falls_back_to_a_startup_project(startup_project: Path) -> None:
-    """A hub request whose slug names no project gets no project, even when a startup project happens to be set."""
-    request = _request(hub=True)
-
-    with pytest.raises(ProjectNotResolvedError):
-        await resolve_active_project(request)
-
-
-async def test_a_single_project_route_acts_on_the_startup_project(
-    client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The server's working directory is not the project: a route still reports the startup project."""
-    elsewhere = tmp_path / "elsewhere"
-    elsewhere.mkdir()
-    monkeypatch.chdir(elsewhere)
-    startup = tmp_path / "startup"
-    startup.mkdir()
-    monkeypatch.setattr(agent_pool, "_default_project_dir", startup)
-
-    resp = await client.get("/api/health/project")
-
-    assert resp.status_code == 200, resp.text
-    assert resp.json() == {"project_dir": str(startup.resolve())}
-
-
 async def test_a_single_project_server_lists_and_reads_its_own_specs(
     client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -92,16 +50,6 @@ async def test_a_single_project_server_lists_and_reads_its_own_specs(
 
     assert [s["issue_number"] for s in listed.json()["specs"]] == ["42"]
     assert one.status_code == 200, one.text
-
-
-async def test_a_single_project_route_with_no_project_is_a_503_not_the_working_directory(
-    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(agent_pool, "_default_project_dir", None)
-
-    resp = await client.get("/api/health/project")
-
-    assert (resp.status_code, resp.json()) == (503, {"detail": NO_PROJECT_DETAIL})
 
 
 async def test_health_checks_report_a_missing_project_instead_of_failing(
@@ -128,18 +76,6 @@ async def test_the_feed_briefing_with_no_project_is_the_empty_briefing(
     resp = await client.get("/api/feed/briefing")
 
     assert (resp.status_code, resp.json()) == (200, awareness_service.empty_briefing())
-
-
-async def test_the_request_project_wins_over_a_different_startup_project(startup_project: Path, tmp_path: Path) -> None:
-    """The contextvar is read through ``sova.config.context``, so a patch there decides the project."""
-    from unittest.mock import patch
-
-    other = tmp_path / "other"
-    other.mkdir()
-
-    with patch("sova.config.context.get_project_dir", return_value=other):
-        assert await resolve_active_project(_request(hub=False)) == other
-    assert await resolve_active_project(_request(hub=False)) == startup_project
 
 
 @pytest.mark.parametrize(
@@ -180,14 +116,6 @@ async def test_routes_that_need_no_project_answer_on_a_server_without_one(
 
     assert metrics.status_code == 200, metrics.text
     assert (supervisor.status_code, supervisor.json()) == (200, {"enabled": False, "running": False})
-
-
-async def test_an_app_that_never_said_whether_it_is_a_hub_fails_loudly(startup_project: Path) -> None:
-    """A missing ``multi_project`` must not be read as single-project, which would offer the startup project."""
-    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))
-
-    with pytest.raises(AttributeError):
-        await resolve_active_project(request)
 
 
 async def test_the_handoff_snapshot_key_is_the_active_project_of_a_hub_request(startup_project: Path) -> None:

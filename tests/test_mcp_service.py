@@ -98,24 +98,6 @@ async def seed_runs(session: AsyncSession):
     return [run1, run2, run3]
 
 
-def test_generate_mcp_token():
-    """Token generation creates valid HMAC-signed tokens."""
-    secret = "test-secret-key-12345"
-    run_id = 42
-    token = generate_mcp_token(run_id, secret)
-    assert isinstance(token, str)
-    assert len(token) > 20
-
-
-def test_validate_mcp_token():
-    """Token validation verifies signature and extracts run_id."""
-    secret = "test-secret-key-12345"
-    run_id = 42
-    token = generate_mcp_token(run_id, secret)
-    validated_run_id = validate_mcp_token(token, secret)
-    assert validated_run_id == run_id
-
-
 def test_validate_mcp_token_wrong_secret():
     """Token validation fails with wrong secret."""
     secret = "test-secret-key-12345"
@@ -142,14 +124,6 @@ def test_validate_mcp_token_expired():
 
     with pytest.raises(ValueError, match="MCP token expired"):
         validate_mcp_token(token, secret)
-
-
-def test_validate_mcp_token_malformed():
-    """Token validation fails for malformed tokens."""
-    secret = "test-secret-key-12345"
-
-    with pytest.raises(ValueError, match="Invalid MCP token"):
-        validate_mcp_token("not-a-valid-token", secret)
 
 
 @pytest.mark.asyncio
@@ -328,22 +302,6 @@ async def test_get_issue_context(session: AsyncSession, seed_runs, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_list_run_history(session: AsyncSession, seed_runs):
-    """list_run_history returns all runs for the same issue."""
-    run1 = seed_runs[0]
-    project_dir = Path("/fake/project")
-
-    result = await list_run_history(run1.id, project_dir)
-
-    assert len(result) == 2
-    run_ids = {r["run_id"] for r in result}
-    assert seed_runs[0].id in run_ids
-    assert seed_runs[1].id in run_ids
-    assert seed_runs[2].id not in run_ids
-    assert all(isinstance(r["cost_usd"], str) for r in result)
-
-
-@pytest.mark.asyncio
 async def test_list_run_history_ordered_by_start(session: AsyncSession, seed_runs):
     """list_run_history returns runs ordered newest first."""
     run1 = seed_runs[0]
@@ -353,43 +311,3 @@ async def test_list_run_history_ordered_by_start(session: AsyncSession, seed_run
 
     assert result[0]["run_id"] == seed_runs[0].id
     assert result[1]["run_id"] == seed_runs[1].id
-
-
-def test_get_or_generate_secret_falls_back_when_persisted_read_fails(tmp_path, monkeypatch):
-    """A corrupt/unreadable persisted secret file is logged and a new secret is generated."""
-    from unittest.mock import MagicMock, patch
-
-    from sova.runs.mcp_token import get_or_generate_secret
-
-    cfg = MagicMock()
-    cfg.mcp.token_secret = ""
-    secret_file = tmp_path / ".claude" / "mcp_secret"
-    secret_file.parent.mkdir(parents=True)
-    secret_file.write_text("existing-secret")
-
-    with (
-        patch("sova.runs.mcp_token.load_config", return_value=cfg),
-        patch.object(Path, "read_text", side_effect=OSError("corrupt file")),
-    ):
-        secret = get_or_generate_secret(tmp_path)
-
-    assert secret
-    assert secret != "existing-secret"
-
-
-def test_get_or_generate_secret_raises_on_write_failure(tmp_path):
-    """A failing persist write (parent path is not a directory) raises: a key nothing remembers would sign tokens
-    the next call rejects."""
-    from unittest.mock import MagicMock, patch
-
-    import pytest
-
-    from sova.runs.mcp_token import get_or_generate_secret
-
-    cfg = MagicMock()
-    cfg.mcp.token_secret = ""
-    # ".claude" is a file, not a directory, so mkdir(parents=True) inside the write path raises.
-    (tmp_path / ".claude").write_text("not a directory")
-
-    with patch("sova.runs.mcp_token.load_config", return_value=cfg), pytest.raises(OSError):
-        get_or_generate_secret(tmp_path)

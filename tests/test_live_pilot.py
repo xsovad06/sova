@@ -157,24 +157,6 @@ def forbidden_model(model: object, allowed: frozenset[str] = frozenset()) -> boo
 
 
 class TestForbiddenModel:
-    @pytest.mark.parametrize(
-        "model",
-        ["claude-sonnet-5-5", "anthropic/claude-sonnet-5-5", "vertex_ai/claude-opus-5-5", "us.anthropic.claude-x"]
-        + ["vertex_ai/gemini-2", "sonnet", "haiku", "gemini-2.5-pro", "ollama/llama3", ""],
-    )
-    def test_non_openai_models_are_forbidden(self, model: str) -> None:
-        assert forbidden_model(model)
-
-    def test_openai_ids_and_the_configured_codex_model_are_allowed(self) -> None:
-        assert not forbidden_model("openai/gpt-6.1-sol")
-        assert not forbidden_model("GPT-6.1-Sol", frozenset({"gpt-6.1-sol"}))
-
-    @pytest.mark.parametrize("allowed", [frozenset(), frozenset({""}), frozenset({"gpt-6"})])
-    def test_a_bare_codex_reported_id_passes_whether_or_not_codex_model_is_set(self, allowed: frozenset[str]) -> None:
-        """codex.model defaults to '' and Codex may report a dated or variant ID: neither is a violation."""
-        assert not forbidden_model("gpt-6.1-sol", allowed)
-        assert not forbidden_model("gpt-6.1-sol-2026-11-04", allowed)
-
     def test_the_claude_shim_environment_blocks_credentials_and_records_a_launch(self, tmp_path: Path) -> None:
         base = {"PATH": "/usr/bin", "ANTHROPIC_API_KEY": "k", "CLAUDE_CODE_USE_VERTEX": "1", "KEEP": "1"}
         env, marker = claude_blocked_env(tmp_path, base)

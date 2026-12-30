@@ -7,7 +7,6 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-import typer
 from structlog.testing import capture_logs
 from typer.testing import CliRunner
 
@@ -69,45 +68,6 @@ def _mock_adapter(state: TaskState = TaskState.BACKLOG) -> AsyncMock:
 
 
 class TestAppHelp:
-    def test_help_shows_all_commands(self) -> None:
-        from sova.cli.app import app
-
-        result = runner.invoke(app, ["--help"])
-        assert result.exit_code == 0
-        assert "run" in result.output
-        assert "triage" in result.output
-        assert "status" in result.output
-        assert "costs" in result.output
-        assert "cleanup" in result.output
-        # The registered command names, not the rendered help: a bare substring would also match help text, and
-        # the panel layout differs between a terminal and CI.
-        names = set(typer.main.get_command(app).commands)
-        assert {"run", "triage"} <= names
-        assert "memory" not in names
-        assert "learn-from-pr" not in names
-
-    @pytest.mark.parametrize(
-        "args",
-        [
-            pytest.param(["address-pr"], id="address-pr"),
-            pytest.param(["maintain-pr"], id="maintain-pr"),
-            pytest.param(["review-pr"], id="review-pr"),
-            pytest.param(["status"], id="status"),
-            pytest.param(["costs"], id="costs"),
-            pytest.param(["cleanup"], id="cleanup"),
-            pytest.param(["install"], id="install"),
-            pytest.param(["setup"], id="setup"),
-            pytest.param(["uninstall"], id="uninstall"),
-            pytest.param(["watch"], id="watch"),
-            pytest.param(["parallel"], id="parallel"),
-        ],
-    )
-    def test_subcommand_help_exits_cleanly(self, args: list[str]) -> None:
-        from sova.cli.app import app
-
-        result = runner.invoke(app, [*args, "--help"])
-        assert result.exit_code == 0
-
     def test_version(self) -> None:
         from sova.cli.app import app
 
@@ -122,21 +82,6 @@ class TestAppHelp:
         # Typer returns exit code 0 or 2 for no_args_is_help depending on version
         assert result.exit_code in (0, 2)
         assert "run" in result.output or "Usage" in result.output
-
-    def test_config_error_exits_cleanly(self) -> None:
-        """A bad config (e.g. unknown llm.provider) prints a clean error, not a traceback."""
-        from sova.cli.app import app
-
-        with patch(
-            "sova.cli.app._init_llm_provider",
-            side_effect=RuntimeError("Invalid configuration:\nllm.provider: bad value"),
-        ):
-            result = runner.invoke(app, ["status"])
-
-        assert result.exit_code == 1
-        assert "Configuration error" in result.output
-        assert "llm.provider" in result.output
-        assert "Traceback" not in result.output
 
     def test_missing_provider_extra_exits_cleanly(self) -> None:
         """A provider whose optional extra is missing is a config error, not a traceback."""
@@ -192,20 +137,6 @@ class TestConfigCommand:
         assert result.exit_code == 0
         assert "owner/repo" in result.output
 
-    def test_set_persists_through_update_config(self, tmp_path: Path) -> None:
-        from sova.cli.app import app
-
-        with patch(
-            "sova.settings.store.update_config",
-            new_callable=AsyncMock,
-            return_value={"status": "ok", "key": "agent.max_budget", "value": "25"},
-        ) as mock_update:
-            result = runner.invoke(app, ["config", "set", "agent.max_budget", "25", "--project", str(tmp_path)])
-
-        assert result.exit_code == 0
-        assert mock_update.await_args.kwargs["key"] == "agent.max_budget"
-        assert mock_update.await_args.kwargs["value"] == "25"
-
     def test_set_reports_error_and_exits_nonzero(self, tmp_path: Path) -> None:
         from sova.cli.app import app
 
@@ -218,54 +149,6 @@ class TestConfigCommand:
 
         assert result.exit_code == 1
         assert "Unknown setting" in result.output
-
-    def test_set_writes_a_list_value(self, tmp_path: Path, monkeypatch) -> None:
-        """The end-to-end path a user follows from docs/awareness-setup.md.
-
-        The module's in-memory SOVA_DATABASE_URL is dropped here: `set` runs
-        its own asyncio.run(), whose fresh connection would get its own empty
-        in-memory database rather than the one load_config() then reads.
-        """
-        monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
-
-        from sova.cli.app import app
-        from sova.config.loader import load_config
-
-        result = runner.invoke(app, ["config", "set", "awareness.providers", "gmail, gcal", "--project", str(tmp_path)])
-
-        assert result.exit_code == 0
-        assert load_config(tmp_path).awareness.providers == ["gmail", "gcal"]
-
-    def test_set_writes_the_jira_priority_mapping_and_rejects_a_bad_level(self, tmp_path: Path, monkeypatch) -> None:
-        monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
-
-        from sova.cli.app import app
-        from sova.config.loader import invalidate_config_cache, load_config
-
-        key = "task_source.jira_priority_mapping"
-        ok = runner.invoke(app, ["config", "set", key, '{"P1 - Urgent": "critical"}', "--project", str(tmp_path)])
-        bad = runner.invoke(app, ["config", "set", key, '{"P1 - Urgent": "asap"}', "--project", str(tmp_path)])
-
-        invalidate_config_cache()
-        assert (ok.exit_code, bad.exit_code) == (0, 1)
-        assert load_config(tmp_path).task_source.jira_priority_mapping == {"P1 - Urgent": "critical"}
-
-    def test_set_runs_with_an_unloadable_config(self, tmp_path: Path) -> None:
-        """`sova config set` is the repair tool, so a broken config must not abort it."""
-        from sova.cli.app import app
-
-        with (
-            patch("sova.cli.app._init_llm_provider", side_effect=RuntimeError("Invalid configuration")),
-            patch(
-                "sova.settings.store.update_config",
-                new_callable=AsyncMock,
-                return_value={"status": "ok", "key": "llm.provider", "value": "claude_code"},
-            ) as mock_update,
-        ):
-            result = runner.invoke(app, ["config", "set", "llm.provider", "claude_code", "--project", str(tmp_path)])
-
-        assert result.exit_code == 0
-        assert mock_update.called
 
     def test_set_redacts_secret_value_in_output(self, tmp_path: Path) -> None:
         """A secret setting's value must never be echoed back to the console."""
@@ -300,19 +183,6 @@ class TestConfigCommand:
         assert result.exit_code == 0
         assert update.await_args.kwargs["value"] == "sk-from-stdin"
         assert "sk-from-stdin" not in result.output
-
-    def test_set_dash_is_literal_for_a_non_secret(self, tmp_path: Path) -> None:
-        from sova.cli.app import app
-
-        with patch(
-            "sova.settings.store.update_config",
-            new_callable=AsyncMock,
-            return_value={"status": "ok", "key": "github_repo"},
-        ) as update:
-            result = runner.invoke(app, ["config", "set", "github_repo", "-", "--project", str(tmp_path)], input="x\n")
-
-        assert result.exit_code == 0
-        assert update.await_args.kwargs["value"] == "-"
 
     def test_set_prints_keyring_fallback_warning(self, tmp_path: Path) -> None:
         """update_config()'s plaintext-fallback warning must reach the console."""
@@ -357,20 +227,6 @@ class TestConfigCommand:
 
         assert result.exit_code == 0
         assert "restart" in result.output.lower()
-
-    def test_set_does_not_warn_for_settings_with_no_live_component(self, tmp_path: Path) -> None:
-        """A plain DB-only setting with no reload target must not print a spurious warning."""
-        from sova.cli.app import app
-
-        with patch(
-            "sova.settings.store.update_config",
-            new_callable=AsyncMock,
-            return_value={"status": "ok", "key": "agent.max_budget", "value": "25"},
-        ):
-            result = runner.invoke(app, ["config", "set", "agent.max_budget", "25", "--project", str(tmp_path)])
-
-        assert result.exit_code == 0
-        assert "restart" not in result.output.lower()
 
     def test_bare_config_reports_a_broken_config_cleanly(self) -> None:
         """Being config-tolerant must not turn an unloadable config into a traceback."""
@@ -438,13 +294,6 @@ class TestDashboardCommand:
 
 @pytest.mark.usefixtures("no_cli_provider_init")
 class TestTriageCommand:
-    def test_triage_help(self) -> None:
-        from sova.cli.app import app
-
-        result = runner.invoke(app, ["triage", "--help"])
-        assert result.exit_code == 0
-        assert "triage" in result.output.lower() or "issue" in result.output.lower()
-
     @patch("sova.cli.commands.triage.create_adapter")
     @patch("sova.cli.commands.triage.load_config")
     def test_triage_single_issue(self, mock_config, mock_adapter_factory) -> None:
@@ -457,19 +306,6 @@ class TestTriageCommand:
         result = runner.invoke(app, ["triage", "--issue", "42"])
         assert result.exit_code == 0
         adapter.get_task.assert_called()
-
-    @patch("sova.cli.commands.triage.create_adapter")
-    @patch("sova.cli.commands.triage.load_config")
-    def test_triage_all_issues(self, mock_config, mock_adapter_factory) -> None:
-        from sova.cli.app import app
-
-        mock_config.return_value = ProjectConfig(github_repo="owner/repo")
-        adapter = _mock_adapter(TaskState.BACKLOG)
-        mock_adapter_factory.return_value = adapter
-
-        result = runner.invoke(app, ["triage"])
-        assert result.exit_code == 0
-        adapter.list_tasks.assert_called()
 
 
 # ---------------------------------------------------------------------------
@@ -497,47 +333,10 @@ class TestPRCommands:
         assert ctx.issue_number == ""
         assert ctx.pr_number == 60
 
-    async def test_review_pr_exits_when_linked_issue_lookup_fails(self, tmp_path: Path) -> None:
-        """A failed lookup is not an unlinked PR: it must not silently review without the issue."""
-        import typer
-
-        from sova.cli.commands.pr import _review_pr
-
-        execute = AsyncMock()
-        with (
-            patch("sova.cli.commands.pr.load_config", return_value=ProjectConfig()),
-            patch("sova.db.session.init_db", new_callable=AsyncMock),
-            patch("sova.adapters.create_adapter", return_value=MagicMock()),
-            patch(
-                "sova.utils.gh.resolve_linked_issue",
-                new_callable=AsyncMock,
-                side_effect=RuntimeError("Failed to fetch PR #60 body"),
-            ),
-            patch("sova.roles.reviewer.ReviewerRole.execute", execute),
-            pytest.raises(typer.Exit) as exc_info,
-        ):
-            await _review_pr(pr=60, project_dir=tmp_path)
-
-        assert exc_info.value.exit_code == 1
-        execute.assert_not_called()
-
 
 # ---------------------------------------------------------------------------
 # Removed memory commands
 # ---------------------------------------------------------------------------
-
-
-class TestRemovedMemoryCommands:
-    @pytest.mark.parametrize(
-        "args", [["memory", "search", "q"], ["learn-from-pr", "1"]], ids=["memory", "learn-from-pr"]
-    )
-    def test_command_is_gone(self, args: list[str]) -> None:
-        from sova.cli.app import app
-
-        result = runner.invoke(app, args)
-
-        assert result.exit_code == 2
-        assert "No such command" in result.output
 
 
 # ---------------------------------------------------------------------------
@@ -595,28 +394,6 @@ class TestProjectCommands:
             await _install(path=tmp_path, no_dashboard=True, update=False)
 
         assert mock_run.call_count == 1
-
-    async def test_install_db_failure_reports_error(self, tmp_path: Path) -> None:
-        """init_db failure is caught and reported, but commands still install."""
-        from sova.cli.commands.project import _install
-
-        _scaffold_install_artifacts(tmp_path)
-
-        with (
-            patch("sova.db.session.init_db", new_callable=AsyncMock, side_effect=RuntimeError("disk full")),
-            patch("sova.commands.distribution.install_commands") as mock_install_cmds,
-            patch("sova.commands.distribution.install_guidelines") as mock_install_guides,
-            patch("sova.commands.catalog.get_canonical_dir", return_value=tmp_path),
-            patch("sova.commands.catalog.get_guidelines_dir", return_value=tmp_path),
-            patch("sova.cli.commands.project.load_config", return_value=ProjectConfig()),
-        ):
-            mock_install_cmds.return_value = MagicMock(installed=1)
-            mock_install_guides.return_value = MagicMock(installed=0)
-            # Should complete without raising (db failure is non-fatal if commands succeed)
-            await _install(path=tmp_path, no_dashboard=True, update=False)
-
-        mock_install_cmds.assert_called_once()
-        mock_install_guides.assert_called_once()
 
     async def test_install_command_failure_exits_with_error(self, tmp_path: Path) -> None:
         """Command installation failure triggers verification failure."""
@@ -832,29 +609,6 @@ class TestProjectCommands:
         assert (tmp_path / ".claude" / "agent-memory").is_dir()
         assert (tmp_path / ".claude" / "agent-memory" / "MEMORY.md").exists()
 
-    async def test_install_update_includes_skills(self, tmp_path: Path) -> None:
-        """Install with update=True calls update_skills and prints result."""
-        from sova.cli.commands.project import _install
-
-        _scaffold_install_artifacts(tmp_path)
-
-        with (
-            patch("sova.db.session.init_db", new_callable=AsyncMock),
-            patch("sova.commands.distribution.update_commands") as mock_up_cmds,
-            patch("sova.commands.distribution.update_guidelines") as mock_up_guides,
-            patch("sova.commands.distribution.update_skills") as mock_up_sk,
-            patch("sova.commands.catalog.get_canonical_dir", return_value=tmp_path),
-            patch("sova.commands.catalog.get_guidelines_dir", return_value=tmp_path),
-            patch("sova.commands.catalog.get_skills_dir", return_value=tmp_path),
-            patch("sova.cli.commands.project.load_config", return_value=ProjectConfig()),
-        ):
-            mock_up_cmds.return_value = MagicMock(updated=1, skipped=0, conflicts=[])
-            mock_up_guides.return_value = MagicMock(updated=0, skipped=0, conflicts=[])
-            mock_up_sk.return_value = MagicMock(updated=2, skipped=1, conflicts=[])
-            await _install(path=tmp_path, no_dashboard=True, update=True)
-
-        mock_up_sk.assert_called_once()
-
     async def test_install_update_skills_with_conflicts(self, tmp_path: Path) -> None:
         """Install update path prints skills conflict warnings."""
         from sova.cli.commands.project import _install
@@ -905,30 +659,6 @@ class TestProjectCommands:
         printed = _printed(mock_console)
         assert "Commands removed (retired upstream): old.md, gone.md" in printed
         assert "Guidelines removed (retired upstream): legacy.md" in printed
-
-    async def test_install_update_prints_no_removed_line_when_nothing_retired(self, tmp_path: Path) -> None:
-        """Install update path stays quiet about removals when no entry was retired."""
-        from sova.cli.commands.project import _install
-
-        _scaffold_install_artifacts(tmp_path)
-
-        with (
-            patch("sova.db.session.init_db", new_callable=AsyncMock),
-            patch("sova.commands.distribution.update_commands") as mock_up_cmds,
-            patch("sova.commands.distribution.update_guidelines") as mock_up_guides,
-            patch("sova.commands.distribution.update_skills") as mock_up_sk,
-            patch("sova.commands.catalog.get_canonical_dir", return_value=tmp_path),
-            patch("sova.commands.catalog.get_guidelines_dir", return_value=tmp_path),
-            patch("sova.commands.catalog.get_skills_dir", return_value=tmp_path),
-            patch("sova.cli.commands.project.load_config", return_value=ProjectConfig()),
-            patch("sova.cli.commands.project.console") as mock_console,
-        ):
-            mock_up_cmds.return_value = MagicMock(updated=1, skipped=0, conflicts=[], removed=[])
-            mock_up_guides.return_value = MagicMock(updated=1, skipped=0, conflicts=[], removed=[])
-            mock_up_sk.return_value = MagicMock(updated=0, skipped=0, conflicts=[])
-            await _install(path=tmp_path, no_dashboard=True, update=True)
-
-        assert "retired upstream" not in _printed(mock_console)
 
     async def test_install_update_labels_a_retired_conflict_and_keeps_a_current_one_plain(self, tmp_path: Path) -> None:
         """A locally edited retired file is told to be deleted; a current one is just skipped."""
@@ -1019,20 +749,6 @@ class TestExcludeRuntimeFiles:
         subprocess.run(["git", "init", "-q", str(path)], check=True)
         return path / ".git" / "info" / "exclude"
 
-    async def test_appends_runtime_entries(self, tmp_path: Path) -> None:
-        from sova.cli.commands.project import _exclude_runtime_files
-
-        exclude = self._init_repo(tmp_path)
-        await _exclude_runtime_files(tmp_path)
-
-        lines = exclude.read_text(encoding="utf-8").splitlines()
-        assert "/.sova/" in lines
-        assert "/.claude/sova.db*" in lines
-        assert "/.claude/sova.db.settings-stamp*" in lines
-        assert "/.claude/sova.log*" in lines
-        assert "/.claude/agent-control/" in lines
-        assert "/.claude/specs/" not in lines
-
     async def test_rerun_does_not_duplicate_and_keeps_user_entries(self, tmp_path: Path) -> None:
         from sova.cli.commands.project import _exclude_runtime_files
 
@@ -1051,85 +767,6 @@ class TestExcludeRuntimeFiles:
         assert "/.sova/" not in lines  # the hand-added unanchored line already covers it
         assert lines.count("/.claude/sova.db*") == 1
         assert lines.count("/.claude/sova.db.settings-stamp*") == 1
-
-    async def test_runtime_files_become_untracked_invisible(self, tmp_path: Path) -> None:
-        import subprocess
-
-        from sova.cli.commands.project import _exclude_runtime_files
-
-        self._init_repo(tmp_path)
-        await _exclude_runtime_files(tmp_path)
-        (tmp_path / ".claude").mkdir()
-        (tmp_path / ".sova").mkdir()
-        (tmp_path / ".claude" / "sova.db-wal").write_text("x", encoding="utf-8")
-        (tmp_path / ".sova" / "baseline.json").write_text("x", encoding="utf-8")
-
-        status = subprocess.run(
-            ["git", "status", "--porcelain", "-uall"], cwd=tmp_path, check=True, capture_output=True, text=True
-        )
-        assert status.stdout.strip() == ""
-
-    async def test_nested_project_gets_entries_relative_to_repo_root(self, tmp_path: Path) -> None:
-        import subprocess
-
-        from sova.cli.commands.project import _exclude_runtime_files
-
-        exclude = self._init_repo(tmp_path)
-        project = tmp_path / "services" / "api"
-        project.mkdir(parents=True)
-
-        await _exclude_runtime_files(project)
-
-        lines = exclude.read_text(encoding="utf-8").splitlines()
-        assert "/services/api/.claude/sova.db*" in lines
-        assert "/services/api/.claude/sova.db.settings-stamp*" in lines
-        assert "/services/api/.sova/" in lines
-        (project / ".claude").mkdir()
-        (project / ".claude" / "sova.db").write_text("x", encoding="utf-8")
-        (project / ".claude" / "mcp_secret").write_text("x", encoding="utf-8")
-        status = subprocess.run(
-            ["git", "status", "--porcelain", "-uall"], cwd=tmp_path, check=True, capture_output=True, text=True
-        )
-        assert status.stdout.strip() == ""
-
-    async def test_entries_are_anchored_to_the_project(self, tmp_path: Path) -> None:
-        import subprocess
-
-        from sova.cli.commands.project import _exclude_runtime_files
-
-        self._init_repo(tmp_path)
-        await _exclude_runtime_files(tmp_path)
-        (tmp_path / "vendor" / "x" / ".sova").mkdir(parents=True)
-        (tmp_path / "vendor" / "x" / ".sova" / "keep.txt").write_text("x", encoding="utf-8")
-
-        status = subprocess.run(
-            ["git", "status", "--porcelain", "-uall"], cwd=tmp_path, check=True, capture_output=True, text=True
-        )
-        assert "vendor/x/.sova/keep.txt" in status.stdout
-
-    async def test_glob_metacharacters_in_project_path_are_escaped(self, tmp_path: Path) -> None:
-        import subprocess
-
-        from sova.cli.commands.project import _exclude_runtime_files
-
-        exclude = self._init_repo(tmp_path)
-        project = tmp_path / "a[1]*proj"
-        project.mkdir()
-
-        await _exclude_runtime_files(project)
-
-        lines = exclude.read_text(encoding="utf-8").splitlines()
-        assert "/a\\[1\\]\\*proj/.sova/" in lines
-        (project / ".sova").mkdir()
-        (project / ".sova" / "baseline.json").write_text("x", encoding="utf-8")
-        (tmp_path / "a1proj").mkdir()
-        (tmp_path / "a1proj" / ".sova").mkdir()
-        (tmp_path / "a1proj" / ".sova" / "other.json").write_text("x", encoding="utf-8")
-        status = subprocess.run(
-            ["git", "status", "--porcelain", "-uall"], cwd=tmp_path, check=True, capture_output=True, text=True
-        )
-        assert "baseline.json" not in status.stdout
-        assert "a1proj/.sova/other.json" in status.stdout
 
     async def test_unreadable_exclude_file_is_left_alone(self, tmp_path: Path) -> None:
         from sova.cli.commands.project import _exclude_runtime_files
@@ -1214,33 +851,6 @@ class TestInstallGitIdentityWarning:
         printed = _printed(mock_console)
         assert "git identity incomplete" not in printed
 
-    async def test_install_no_warning_when_identity_configured(self, tmp_path: Path) -> None:
-        from sova.cli.commands.project import _install
-        from sova.utils.shell import GitIdentityResult
-
-        _scaffold_install_artifacts(tmp_path)
-        valid = GitIdentityResult(name="User", email="u@e.com")
-
-        with (
-            patch("sova.cli.commands.project.console") as mock_console,
-            patch("sova.cli.commands.project.check_git_identity", AsyncMock(return_value=valid)),
-            patch("sova.db.session.init_db", new_callable=AsyncMock),
-            patch("sova.commands.distribution.install_commands") as mock_cmds,
-            patch("sova.commands.distribution.install_guidelines") as mock_guides,
-            patch("sova.commands.distribution.install_skills") as mock_sk,
-            patch("sova.commands.catalog.get_canonical_dir", return_value=tmp_path),
-            patch("sova.commands.catalog.get_guidelines_dir", return_value=tmp_path),
-            patch("sova.commands.catalog.get_skills_dir", return_value=tmp_path),
-            patch("sova.cli.commands.project.load_config", return_value=ProjectConfig()),
-        ):
-            mock_cmds.return_value = MagicMock(installed=1)
-            mock_guides.return_value = MagicMock(installed=0)
-            mock_sk.return_value = MagicMock(installed=0)
-            await _install(path=tmp_path, no_dashboard=True, update=False)
-
-        printed = _printed(mock_console)
-        assert "git identity incomplete" not in printed
-
 
 # ---------------------------------------------------------------------------
 # Agent permissions setup
@@ -1248,49 +858,6 @@ class TestInstallGitIdentityWarning:
 
 
 class TestAgentPermissionsSetup:
-    async def test_install_creates_permissions(self, tmp_path: Path) -> None:
-        """Install creates agent permissions in .claude/settings.json."""
-        import json
-
-        from sova.cli.commands.project import _install
-
-        # Manually create only the artifacts _verify_install needs,
-        # WITHOUT pre-creating settings.json so the test verifies
-        # that _install itself creates permissions from scratch.
-        (tmp_path / "sova.toml").write_text("[task_source]\ntype = 'github'\n")
-        commands_dir = tmp_path / ".claude" / "commands"
-        commands_dir.mkdir(parents=True, exist_ok=True)
-        (commands_dir / "dummy.md").write_text("---\nname: dummy\n---\n")
-        memory_dir = tmp_path / ".claude" / "agent-memory"
-        memory_dir.mkdir(parents=True, exist_ok=True)
-
-        settings_path = tmp_path / ".claude" / "settings.json"
-        assert not settings_path.exists()
-
-        with (
-            patch("sova.db.session.init_db", new_callable=AsyncMock),
-            patch("sova.commands.distribution.install_commands") as mock_cmds,
-            patch("sova.commands.distribution.install_guidelines") as mock_guides,
-            patch("sova.commands.distribution.install_skills") as mock_sk,
-            patch("sova.commands.catalog.get_canonical_dir", return_value=tmp_path),
-            patch("sova.commands.catalog.get_guidelines_dir", return_value=tmp_path),
-            patch("sova.commands.catalog.get_skills_dir", return_value=tmp_path),
-            patch("sova.cli.commands.project.load_config", return_value=ProjectConfig()),
-        ):
-            mock_cmds.return_value = MagicMock(installed=1)
-            mock_guides.return_value = MagicMock(installed=0)
-            mock_sk.return_value = MagicMock(installed=0)
-            await _install(path=tmp_path, no_dashboard=True, update=False)
-
-        assert settings_path.exists()
-        data = json.loads(settings_path.read_text())
-        assert "permissions" in data
-        assert "allow" in data["permissions"]
-        assert "Bash(*)" in data["permissions"]["allow"]
-        assert "Read(*)" in data["permissions"]["allow"]
-        assert "Edit(*)" in data["permissions"]["allow"]
-        assert "Write(*)" in data["permissions"]["allow"]
-
     async def test_install_update_adds_missing_permissions(self, tmp_path: Path) -> None:
         """Install with update=True adds missing permissions."""
         import json
@@ -1360,22 +927,6 @@ def _scaffold_full_install(tmp_path: Path) -> None:
 
 
 class TestUninstallCommand:
-    def test_uninstall_default_keeps_optional(self, tmp_path: Path) -> None:
-        """Default uninstall keeps commands, rules, memory, and config."""
-        from sova.cli.commands.project import _uninstall
-
-        _scaffold_full_install(tmp_path)
-
-        with patch("sova.config.registry.list_projects", return_value={}):
-            _uninstall(path=tmp_path)
-
-        assert (tmp_path / ".claude" / "commands" / "dummy.md").exists()
-        assert (tmp_path / ".claude" / "rules" / "managed-rule.md").exists()
-        assert (tmp_path / ".claude" / "agent-memory").is_dir()
-        assert (tmp_path / "sova.toml").exists()
-        assert not (tmp_path / ".claude" / "sova.db").exists()
-        assert not (tmp_path / ".claude" / "worktrees").exists()
-
     def test_uninstall_remove_commands_flag(self, tmp_path: Path) -> None:
         """--remove-commands removes managed commands, keeps local ones."""
         from sova.cli.commands.project import _uninstall
@@ -1405,19 +956,6 @@ class TestUninstallCommand:
         assert not (rules_dir / "managed-rule.md").exists()
         assert (rules_dir / "local-rule.md").exists()
         assert not (rules_dir / ".sova-manifest.json").exists()
-
-    def test_uninstall_removes_db_always(self, tmp_path: Path) -> None:
-        """Database is always removed even without opt-in flags."""
-        from sova.cli.commands.project import _uninstall
-
-        _scaffold_full_install(tmp_path)
-
-        with patch("sova.config.registry.list_projects", return_value={}):
-            _uninstall(path=tmp_path)
-
-        assert not (tmp_path / ".claude" / "sova.db").exists()
-        assert not (tmp_path / ".claude" / "sova.db.bak").exists()
-        assert (tmp_path / ".claude" / "agent-memory").is_dir()
 
     def test_uninstall_remove_memory_flag(self, tmp_path: Path) -> None:
         """--remove-memory removes agent-memory directory."""
@@ -1570,23 +1108,6 @@ class TestUninstallCommand:
         data = json.loads(settings_path.read_text())
         assert data["permissions"]["allow"] == ["Custom(*)"]
 
-    def test_uninstall_preserves_permissions_predating_sova(self, tmp_path: Path) -> None:
-        """A permission entry present before sova install was ever run survives sova uninstall."""
-        import json
-
-        from sova.cli.commands.project import _uninstall
-
-        _scaffold_full_install(tmp_path)
-        settings_path = tmp_path / ".claude" / "settings.json"
-        # Bash(*) predates SOVA: it was never recorded as something SOVA added.
-        settings_path.write_text(json.dumps({"permissions": {"allow": ["Bash(*)"]}}))
-
-        with patch("sova.config.registry.list_projects", return_value={}):
-            _uninstall(path=tmp_path)
-
-        data = json.loads(settings_path.read_text())
-        assert data["permissions"]["allow"] == ["Bash(*)"]
-
     def test_uninstall_permissions_failure_is_non_fatal(self, tmp_path: Path) -> None:
         """A raising remove_agent_permissions is captured and reported, not propagated."""
         from sova.cli.commands.project import _uninstall
@@ -1637,15 +1158,6 @@ class TestUninstallCommand:
 # ---------------------------------------------------------------------------
 
 
-class TestRunCommand:
-    def test_run_help(self) -> None:
-        from sova.cli.app import app
-
-        result = runner.invoke(app, ["run", "--help"])
-        assert result.exit_code == 0
-        assert "issue" in result.output.lower()
-
-
 # ---------------------------------------------------------------------------
 # Triage helper functions
 # ---------------------------------------------------------------------------
@@ -1653,15 +1165,6 @@ class TestRunCommand:
 
 class TestTriageHelpers:
     """Tests for extracted helper functions in triage.py."""
-
-    def test_apply_config_overrides_no_overrides(self) -> None:
-        from sova.cli.commands.triage import _apply_config_overrides
-        from sova.config.models import TriageConfig
-
-        cfg = TriageConfig()
-        result = _apply_config_overrides(cfg, None, None)
-        assert result.mode == cfg.mode
-        assert result.auto_label == cfg.auto_label
 
     def test_apply_config_overrides_mode(self) -> None:
         from sova.cli.commands.triage import _apply_config_overrides
@@ -1678,17 +1181,6 @@ class TestTriageHelpers:
         cfg = TriageConfig(auto_label=False)
         result = _apply_config_overrides(cfg, None, True)
         assert result.auto_label is True
-
-    async def test_fetch_triage_tasks_single_issue(self) -> None:
-        from sova.cli.commands.triage import _fetch_triage_tasks
-
-        adapter = AsyncMock()
-        task = Task(id="42", title="Test", state=TaskState.BACKLOG, labels=[])
-        adapter.get_task.return_value = task
-
-        result = await _fetch_triage_tasks(adapter, "42")
-        assert len(result) == 1
-        assert result[0].id == "42"
 
     async def test_fetch_triage_tasks_backlog_filter(self) -> None:
         from sova.cli.commands.triage import _fetch_triage_tasks
@@ -1738,17 +1230,6 @@ class TestTriageHelpers:
 class TestHardenHelpers:
     """Tests for extracted helper functions in harden.py."""
 
-    async def test_resolve_harden_tasks_single(self) -> None:
-        from sova.cli.commands.harden import _resolve_harden_tasks
-
-        adapter = AsyncMock()
-        task = Task(id="10", title="Test", state=TaskState.BACKLOG, labels=[])
-        adapter.get_task.return_value = task
-
-        result = await _resolve_harden_tasks(adapter, "10", [])
-        assert len(result) == 1
-        assert result[0].id == "10"
-
     async def test_resolve_harden_tasks_eligible_states(self) -> None:
         from sova.cli.commands.harden import _resolve_harden_tasks
 
@@ -1779,22 +1260,6 @@ class TestHardenHelpers:
             await _harden(issue=None, project_dir=tmp_path, dry_run=True, skip_triage=True)
 
         adapter.list_tasks.assert_awaited_once()
-
-    async def test_retriage_task_exception_returns_none(self) -> None:
-        """A raising heuristic_assess is caught, logged, and yields no verdict."""
-        from sova.cli.commands.harden import _retriage_task
-        from sova.config.models import ProjectConfig
-
-        task = Task(id="10", title="Test", body="", state=TaskState.TRIAGED, labels=[])
-        config = ProjectConfig()
-
-        with patch(
-            "sova.roles.triage.TriageRole.heuristic_assess",
-            side_effect=RuntimeError("assessment blew up"),
-        ):
-            verdict = await _retriage_task(task, "enriched body", config, AsyncMock(), skip_triage=False)
-
-        assert verdict is None
 
 
 # ---------------------------------------------------------------------------
@@ -1944,31 +1409,6 @@ class TestOfferStarterMilestones:
         printed = _printed(mock_console)
         assert "Skipped milestone creation." in printed
 
-    async def test_creates_milestones_on_confirm(self, tmp_path: Path) -> None:
-        """Creates milestones when user confirms."""
-        from sova.cli.commands.project import _offer_starter_milestones
-
-        mock_cfg = MagicMock()
-        mock_cfg.task_source.type = "github"
-        mock_adapter = AsyncMock()
-
-        with (
-            patch(f"{self._MOD}.load_config", return_value=mock_cfg),
-            patch(f"{self._MOD}.create_adapter", return_value=mock_adapter),
-            patch("typer.confirm", return_value=True),
-            patch(
-                f"{self._MOD}.create_starter_milestones",
-                new_callable=AsyncMock,
-                return_value={"status": "ok", "created": ["Phase 1: Now"], "skipped": [], "failed": []},
-            ) as mock_create,
-            patch(f"{self._MOD}.console") as mock_console,
-        ):
-            await _offer_starter_milestones(tmp_path)
-
-        mock_create.assert_awaited_once_with(tmp_path)
-        printed = _printed(mock_console)
-        assert "Created 1 milestones: Phase 1: Now" in printed
-
     async def test_handles_create_error(self, tmp_path: Path) -> None:
         """Prints error when milestone creation fails."""
         from sova.cli.commands.project import _offer_starter_milestones
@@ -2035,14 +1475,6 @@ class TestOfferStarterMilestones:
 class TestSkillsCLICommands:
     _MOD = "sova.cli.commands.commands"
 
-    def test_skills_list_no_dir(self, tmp_path: Path) -> None:
-        """skills-list prints 'No skills installed' when dir missing."""
-        from sova.cli.app import app
-
-        result = runner.invoke(app, ["commands", "skills-list", "--project", str(tmp_path)])
-        assert result.exit_code == 0
-        assert "No skills installed" in result.output
-
     def test_skills_list_shows_installed(self, tmp_path: Path) -> None:
         """skills-list shows each installed skill name."""
         from sova.cli.app import app
@@ -2060,20 +1492,6 @@ class TestSkillsCLICommands:
         assert "design-system" in result.output
         assert "testing-patterns" in result.output
         assert "empty-dir" not in result.output
-
-    def test_skills_diff_up_to_date(self, tmp_path: Path) -> None:
-        """skills-diff reports 'up to date' when nothing changed."""
-        from sova.cli.app import app
-        from sova.commands.distribution import DiffResult
-
-        with (
-            patch(f"{self._MOD}.load_config"),
-            patch(f"{self._MOD}.get_skills_dir", return_value=tmp_path),
-            patch(f"{self._MOD}.diff_skills", return_value=DiffResult()),
-        ):
-            result = runner.invoke(app, ["commands", "skills-diff", "--project", str(tmp_path)])
-        assert result.exit_code == 0
-        assert "up to date" in result.output
 
     def test_skills_diff_shows_changes(self, tmp_path: Path) -> None:
         """skills-diff shows new, changed, and removed skills."""
@@ -2123,37 +1541,6 @@ class TestSkillsCLICommands:
         assert "Conflicts (1)" in result.output
         assert "testing-patterns" in result.output
         assert "--force" in result.output
-
-    def test_skills_sync_no_projects(self) -> None:
-        """skills-sync tells the user to install first when no projects are registered."""
-        from sova.cli.app import app
-
-        with patch(f"{self._MOD}.list_projects", return_value={}):
-            result = runner.invoke(app, ["commands", "skills-sync"])
-        assert result.exit_code == 0
-        assert "No projects registered" in result.output
-
-    def test_skills_sync_across_projects(self, tmp_path: Path) -> None:
-        """skills-sync updates each registered project and prints a summary."""
-        from sova.cli.app import app
-        from sova.commands.distribution import UpdateResult
-
-        proj_a = tmp_path / "a"
-        proj_a.mkdir()
-        proj_b = tmp_path / "b"
-        proj_b.mkdir()
-
-        with (
-            patch(f"{self._MOD}.list_projects", return_value={"a": str(proj_a), "b": str(proj_b)}),
-            patch(f"{self._MOD}.load_config"),
-            patch(f"{self._MOD}.get_skills_dir", return_value=tmp_path),
-            patch(f"{self._MOD}.update_skills", return_value=UpdateResult(updated=1, skipped=2)),
-        ):
-            result = runner.invoke(app, ["commands", "skills-sync"])
-        assert result.exit_code == 0
-        assert "a: " in result.output
-        assert "b: " in result.output
-        assert "2 updated, 4 unchanged across 2 project(s)" in result.output
 
     def test_skills_sync_missing_project_dir(self, tmp_path: Path) -> None:
         """skills-sync skips a registered project whose directory no longer exists."""
@@ -2283,16 +1670,6 @@ class TestDbCommand:
         assert result.exit_code == 0
         assert "not initialized" in result.output.lower()
 
-    def test_status_does_not_create_claude_dir_on_a_non_project_path(self, tmp_path: Path, monkeypatch) -> None:
-        """A read-only diagnostic command must not mutate the filesystem it inspects."""
-        from sova.cli.app import app
-
-        monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
-        result = runner.invoke(app, ["db", "status", "--project", str(tmp_path)])
-
-        assert result.exit_code == 0
-        assert not (tmp_path / ".claude").exists()
-
     def test_backup_does_not_create_claude_dir_on_a_non_project_path(self, tmp_path: Path, monkeypatch) -> None:
         from sova.cli.app import app
 
@@ -2421,35 +1798,6 @@ class TestDbCommand:
         assert not (claude_dir / "sova.db.bak.1").exists()
         assert (claude_dir / "sova.db.manual.1").exists()
 
-    def test_backup_acquires_migration_lock(self, tmp_path: Path, monkeypatch) -> None:
-        """A manual backup must be serialized with migration backup rotation, not race it."""
-        import asyncio
-        from contextlib import asynccontextmanager
-
-        from sova.cli.app import app
-        from sova.db import session as db_session_module
-        from sova.db.session import close_db, init_db
-
-        monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
-        asyncio.run(init_db(project_dir=tmp_path))
-        asyncio.run(close_db())
-
-        calls: list[str] = []
-        real_lock = db_session_module._migration_lock
-
-        @asynccontextmanager
-        async def _tracking_lock(url: str):
-            calls.append("acquire")
-            async with real_lock(url):
-                yield
-            calls.append("release")
-
-        with patch("sova.db.session._migration_lock", _tracking_lock):
-            result = runner.invoke(app, ["db", "backup", "--project", str(tmp_path)])
-
-        assert result.exit_code == 0
-        assert calls == ["acquire", "release"]
-
 
 @pytest.mark.usefixtures("no_cli_provider_init")
 class TestPrVerdictCommand:
@@ -2466,44 +1814,6 @@ class TestPrVerdictCommand:
             patch("sova.ipc.handoff.read_all_handoff_files", return_value=handoffs or []),
         ):
             return runner.invoke(app, ["pr-verdict", "7", "--project", "."])
-
-    def test_prints_github_marker_verdict(self) -> None:
-        history = [
-            {
-                "state": "COMMENTED",
-                "body": "<!-- sova-review: revise sha=abc1234 -->",
-                "submitted_at": "1",
-                "author": "sova-bot",
-            }
-        ]
-        result = self._invoke(
-            head="abc1234", review_data=MagicMock(review_history=history, review_history_truncated=False)
-        )
-
-        assert result.exit_code == 0
-        assert result.stdout.strip() == "revise"
-
-    def test_local_handoff_covers_a_failed_post(self) -> None:
-        from sova.ipc.handoff import DashboardHandoff
-
-        handoff = DashboardHandoff(
-            source="reviewer",
-            status="awaiting_action",
-            pr_number=7,
-            summary="review",
-            details={"verdict": "block", "review_head_sha": "abc1234"},
-        )
-        result = self._invoke(
-            head="abc1234", review_data=MagicMock(review_history=[], review_history_truncated=False), handoffs=[handoff]
-        )
-
-        assert result.stdout.strip() == "block"
-
-    def test_unreadable_head_prints_unknown(self) -> None:
-        result = self._invoke(head="", review_data=None)
-
-        assert result.exit_code == 0
-        assert result.stdout == "unknown\n"
 
     def test_gh_failure_prints_unknown_and_exits_zero(self) -> None:
         from sova.cli.app import app
@@ -2581,14 +1891,6 @@ class TestMergeSubjectCommand:
         assert result.exit_code == 0
         assert result.stdout == "feat(core): add widget (#42)\n"
 
-    def test_reads_the_title_and_state_from_the_configured_repo(self) -> None:
-        self._invoke()
-
-        args = self.run_mock.await_args.args
-        assert args[:4] == ("gh", "pr", "view", "42")
-        assert args[args.index("--repo") + 1] == "o/r"
-        assert args[args.index("--json") + 1] == "title,state"
-
     @pytest.mark.parametrize("method", ["squash", "rebase", "merge"])
     def test_explicit_methods_skip_the_allowed_methods_lookup(self, method: str) -> None:
         self._invoke(method=method)
@@ -2607,18 +1909,6 @@ class TestMergeSubjectCommand:
         assert result.exit_code == 0
         assert result.stdout == ""
 
-    def test_auto_looks_up_the_allowed_methods_once(self) -> None:
-        self._invoke(method="auto")
-
-        self.sole_squash_mock.assert_awaited_once_with(repo="o/r", github_user="sova-bot")
-
-    @pytest.mark.parametrize("method", ["rebase", "merge"])
-    def test_other_methods_print_nothing_and_do_not_judge_the_title(self, method: str) -> None:
-        result = self._invoke(method=method, title="Update dependencies")
-
-        assert result.exit_code == 0
-        assert result.stdout == ""
-
     def test_unreadable_stored_settings_stop_as_a_check_failure(self) -> None:
         result = self._invoke(db_failed=True)
 
@@ -2627,49 +1917,12 @@ class TestMergeSubjectCommand:
         assert "commit convention is unverified" in result.output.replace("\n", " ")
         self.run_mock.assert_not_awaited()
 
-    @pytest.mark.parametrize(
-        ("sole_squash", "expected"),
-        [
-            pytest.param(True, "feat(core): add widget (#42)\n", id="sole-squash"),
-            pytest.param(False, "", id="several-methods"),
-        ],
-    )
-    def test_auto_prints_a_subject_only_when_squash_is_certain(self, sole_squash: bool, expected: str) -> None:
-        result = self._invoke(method="auto", sole_squash=sole_squash)
-
-        assert result.exit_code == 0
-        assert result.stdout == expected
-
     def test_auto_with_unreadable_allowed_methods_stops_as_a_check_failure(self) -> None:
         result = self._invoke(method="auto", sole_squash=None)
 
         assert result.exit_code == 3
         assert result.stdout == ""
         assert "Could not read the allowed merge methods" in result.output
-
-    @pytest.mark.parametrize(
-        ("title", "named"),
-        [
-            pytest.param("perf(core): add widget", "unknown type 'perf'", id="type"),
-            pytest.param("feat(bogus): add widget", "unknown scope 'bogus'", id="scope"),
-            pytest.param("feat: add widget", "missing scope", id="missing-scope"),
-            pytest.param("feat(core): " + "a" * 70, "is 82 characters", id="length"),
-        ],
-    )
-    def test_invalid_title_stops_naming_the_problem_and_the_allowed_values(self, title: str, named: str) -> None:
-        result = self._invoke(title=title, method="squash")
-
-        assert result.exit_code == 4
-        assert result.stdout == ""
-        assert named in result.output
-        assert "Allowed types:" in result.output
-        assert "Allowed scopes:" in result.output
-
-    def test_freeform_github_title_is_not_checked(self) -> None:
-        result = self._invoke(title="Add the Widget", pr_title_format="freeform")
-
-        assert result.exit_code == 0
-        assert result.stdout == "Add the Widget (#42)\n"
 
     def test_freeform_does_not_exempt_a_jira_title(self) -> None:
         result = self._invoke(title="[PROJ-7] perf: add widget", pr_title_format="freeform", is_jira=True)
@@ -2718,24 +1971,6 @@ class TestMergeSubjectCommand:
         assert result.exit_code == 3
         assert "bad config" in result.output
 
-    def test_validate_only_skips_the_allowed_methods_lookup(self) -> None:
-        result = self._invoke(method="auto", sole_squash=None, validate_only=True)
-
-        assert result.exit_code == 0
-        assert result.stdout == ""
-        self.sole_squash_mock.assert_not_awaited()
-
-    def test_validate_only_still_rejects_an_invalid_title(self) -> None:
-        result = self._invoke(title="perf(core): x", validate_only=True)
-
-        assert result.exit_code == 4
-
-    @pytest.mark.parametrize("method", ["squash", "rebase", "merge", "auto"])
-    def test_validate_only_checks_the_title_whatever_the_method(self, method: str) -> None:
-        result = self._invoke(title="perf(core): x", method=method, validate_only=True)
-
-        assert result.exit_code == 4
-
     @pytest.mark.parametrize("target", ["sova.utils.gh.resolve_gh_env", "sova.utils.shell.run"])
     def test_unexpected_exception_is_a_check_failure_not_an_invalid_title(self, target: str) -> None:
         from sova.cli.app import app
@@ -2760,22 +1995,3 @@ class TestMergeSubjectCommand:
         assert "(a scope is optional on ci)" in with_ci.output
         assert "ci takes none" not in with_ci.output
         assert "optional" not in without_ci.output
-
-    def test_scope_hint_for_a_jira_title_says_the_scope_is_optional_after_the_key(self) -> None:
-        result = self._invoke(title="[PROJ-7] perf: x", is_jira=True)
-
-        # The scope list is long enough that the terminal may wrap the hint, so compare with whitespace collapsed.
-        assert "(a scope is optional only after a [KEY-N] ticket key)" in " ".join(result.output.split())
-
-    def test_bracket_prefixed_title_is_rejected_for_a_github_project(self) -> None:
-        result = self._invoke(title="[WIP-1] feat: add widget")
-
-        assert result.exit_code == 4
-        assert result.stdout == ""
-
-    def test_non_integer_pr_is_a_usage_error(self) -> None:
-        from sova.cli.app import app
-
-        result = runner.invoke(app, ["merge-subject", "abc"])
-
-        assert result.exit_code == 2

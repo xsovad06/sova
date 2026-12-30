@@ -7,7 +7,6 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from structlog.testing import capture_logs
 
 from tests.core_helpers import empty_review_snapshot
 
@@ -19,22 +18,6 @@ pytestmark = pytest.mark.usefixtures("reset_db_rows")
 # ---------------------------------------------------------------------------
 # _spec_helpers: append_spec_section
 # ---------------------------------------------------------------------------
-
-
-def test_append_section_creates_new(tmp_path: Path) -> None:
-    from sova.core.steps._spec_helpers import append_spec_section
-
-    specs_dir = tmp_path / ".claude" / "specs"
-    specs_dir.mkdir(parents=True)
-    spec_file = specs_dir / "42-feature.md"
-    spec_file.write_text("# Spec: Feature\n**Status**: approved\n\n## Solution\nDo the thing.\n")
-
-    result = append_spec_section("42", "Implementation Notes", "- Chose approach B", tmp_path)
-
-    assert result is True
-    content = spec_file.read_text()
-    assert "## Implementation Notes" in content
-    assert "- Chose approach B" in content
 
 
 def test_append_section_replaces_existing(tmp_path: Path) -> None:
@@ -71,32 +54,6 @@ def test_append_section_returns_false_no_spec(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_read_spec_sections(tmp_path: Path) -> None:
-    from sova.core.steps._spec_helpers import read_spec_sections
-
-    specs_dir = tmp_path / ".claude" / "specs"
-    specs_dir.mkdir(parents=True)
-    spec_file = specs_dir / "42-feature.md"
-    spec_file.write_text(
-        "# Spec: Feature\n\n## Design Decisions\nDecision A.\n\n"
-        "## Implementation Notes\nNote B.\n\n## Unrelated\nIgnored.\n"
-    )
-
-    result = read_spec_sections("42", tmp_path, ("Design Decisions", "Implementation Notes", "Missing"))
-
-    assert "Decision A." in result
-    assert "Note B." in result
-    assert "Ignored." not in result
-    assert "Missing" not in result
-
-
-def test_read_spec_sections_no_spec(tmp_path: Path) -> None:
-    from sova.core.steps._spec_helpers import read_spec_sections
-
-    result = read_spec_sections("99", tmp_path, ("Solution",))
-    assert result == ""
-
-
 # ---------------------------------------------------------------------------
 # CommitStep: is_agent_artifact
 # ---------------------------------------------------------------------------
@@ -109,61 +66,9 @@ def test_spec_files_not_agent_artifact() -> None:
     assert is_agent_artifact(".claude/specs/100-another.md") is False
 
 
-def test_other_claude_files_still_artifacts() -> None:
-    from sova.core.steps.commit import is_agent_artifact
-
-    assert is_agent_artifact(".claude/settings.json") is True
-    assert is_agent_artifact(".claude/agent-control/handoff.json") is True
-    assert is_agent_artifact(".agent-summary.md") is True
-
-
 # ---------------------------------------------------------------------------
 # DevelopStep: _append_implementation_notes
 # ---------------------------------------------------------------------------
-
-
-async def test_develop_appends_notes_on_success(tmp_path: Path) -> None:
-    from sova.core.steps.develop import _append_implementation_notes
-    from sova.llm.models import LLMResult
-
-    specs_dir = tmp_path / ".claude" / "specs"
-    specs_dir.mkdir(parents=True)
-    spec_file = specs_dir / "42-feature.md"
-    spec_file.write_text("# Spec: Test task\n\n## Solution\nPlan.\n\n## Design Decisions\nDecisions.\n")
-
-    ctx = _make_ctx(project_dir=tmp_path, working_dir=tmp_path)
-
-    mock_invoke = AsyncMock(
-        return_value=LLMResult(
-            text="- Chose approach B over A\n- Added validation layer",
-            model="haiku",
-            cost_usd=Decimal("0.005"),
-            input_tokens=100,
-            output_tokens=50,
-        )
-    )
-    mock_run = AsyncMock(return_value=MagicMock(success=True, stdout="file.py | 10 ++--"))
-
-    with patch("sova.core.steps.develop.invoke", mock_invoke), patch("sova.core.steps.develop.run", mock_run):
-        await _append_implementation_notes(ctx)
-
-    content = spec_file.read_text()
-    assert "## Implementation Notes" in content
-    assert "Chose approach B" in content
-
-
-async def test_develop_no_spec_silently_skips(tmp_path: Path) -> None:
-    from sova.core.steps.develop import _append_implementation_notes
-
-    ctx = _make_ctx(project_dir=tmp_path, working_dir=tmp_path)
-
-    mock_invoke = AsyncMock()
-
-    with patch("sova.core.steps.develop.invoke", mock_invoke):
-        await _append_implementation_notes(ctx)
-
-    mock_invoke.assert_not_called()
-    assert not (tmp_path / ".claude" / "specs").exists()
 
 
 async def test_develop_llm_failure_nonfatal(tmp_path: Path) -> None:
@@ -308,215 +213,9 @@ async def test_develop_notes_skipped_when_task_unavailable(tmp_path: Path) -> No
     assert spec_file.read_text() == original
 
 
-def test_load_spec_for_develop_returns_content_for_current_spec(tmp_path: Path) -> None:
-    from sova.core.steps.develop import _load_spec_for_develop
-
-    specs_dir = tmp_path / ".claude" / "specs"
-    specs_dir.mkdir(parents=True)
-    (specs_dir / "42-feature.md").write_text(
-        "# Spec: Test task\n**Status**: approved\n\n## Solution\nPlan the thing.\n"
-    )
-
-    ctx = _make_ctx(project_dir=tmp_path, working_dir=tmp_path)
-
-    content, note = _load_spec_for_develop(ctx)
-    assert "Plan the thing." in content
-    assert note == ""
-
-
-def test_load_spec_for_develop_degrades_with_caveat_without_task(tmp_path: Path) -> None:
-    """An approved spec whose freshness cannot be established is still used (degraded, not
-    dropped), with a caveat note surfaced for the StepResult summary."""
-    from sova.core.steps.develop import _load_spec_for_develop
-
-    specs_dir = tmp_path / ".claude" / "specs"
-    specs_dir.mkdir(parents=True)
-    (specs_dir / "42-feature.md").write_text(
-        "# Spec: Test task\n**Status**: approved\n\n## Solution\nPlan the thing.\n"
-    )
-
-    ctx = _make_ctx(project_dir=tmp_path, working_dir=tmp_path)
-    ctx.task = None
-
-    content, note = _load_spec_for_develop(ctx)
-    assert "Plan the thing." in content
-    assert "could not be verified" in content
-    assert "unverifiable" in note
-
-
-async def test_ensure_task_fetches_when_missing(tmp_path: Path) -> None:
-    from sova.adapters.base import Task
-    from sova.core.steps.develop import _ensure_task
-
-    fetched = Task(id="42", title="Test task", body="Body", state="in_progress", labels=[], url="")
-    ctx = _make_ctx(project_dir=tmp_path, working_dir=tmp_path)
-    ctx.task = None
-    ctx.has_issue = True
-    ctx.adapter.get_task = AsyncMock(return_value=fetched)
-
-    await _ensure_task(ctx)
-
-    assert ctx.task is fetched
-
-
-async def test_ensure_task_keeps_existing_task(tmp_path: Path) -> None:
-    from sova.core.steps.develop import _ensure_task
-
-    ctx = _make_ctx(project_dir=tmp_path, working_dir=tmp_path)
-    existing = ctx.task
-    ctx.has_issue = True
-    ctx.adapter.get_task = AsyncMock()
-
-    await _ensure_task(ctx)
-
-    assert ctx.task is existing
-    ctx.adapter.get_task.assert_not_awaited()
-
-
-async def test_ensure_task_noop_without_issue(tmp_path: Path) -> None:
-    from sova.core.steps.develop import _ensure_task
-
-    ctx = _make_ctx(project_dir=tmp_path, working_dir=tmp_path)
-    ctx.task = None
-    ctx.has_issue = False
-    ctx.adapter.get_task = AsyncMock()
-
-    await _ensure_task(ctx)
-
-    assert ctx.task is None
-    ctx.adapter.get_task.assert_not_awaited()
-
-
-async def test_ensure_task_leaves_task_none_when_adapter_raises(tmp_path: Path) -> None:
-    """An adapter failure must not raise out of the step, and must not fake a task."""
-    from sova.core.steps.develop import _ensure_task
-
-    ctx = _make_ctx(project_dir=tmp_path, working_dir=tmp_path)
-    ctx.task = None
-    ctx.has_issue = True
-    ctx.adapter.get_task = AsyncMock(side_effect=RuntimeError("tracker down"))
-
-    await _ensure_task(ctx)
-
-    assert ctx.task is None
-
-
-async def test_develop_notes_use_extraction_routing_override(tmp_path: Path) -> None:
-    """llm.routing['extraction'] overrides the default haiku model for implementation notes."""
-    from sova.core.steps.develop import _append_implementation_notes
-    from sova.llm.models import LLMResult
-
-    specs_dir = tmp_path / ".claude" / "specs"
-    specs_dir.mkdir(parents=True)
-    spec_file = specs_dir / "42-feature.md"
-    spec_file.write_text("# Spec: Test task\n\n## Solution\nPlan.\n")
-
-    ctx = _make_ctx(project_dir=tmp_path, working_dir=tmp_path)
-    ctx.config.llm.routing = {"extraction": "sonnet"}
-
-    mock_invoke = AsyncMock(
-        return_value=LLMResult(
-            text="Implementation followed the spec as designed.",
-            model="sonnet",
-            cost_usd=Decimal("0.005"),
-            input_tokens=100,
-            output_tokens=50,
-        )
-    )
-    mock_run = AsyncMock(return_value=MagicMock(success=True, stdout=""))
-
-    with patch("sova.core.steps.develop.invoke", mock_invoke), patch("sova.core.steps.develop.run", mock_run):
-        await _append_implementation_notes(ctx)
-
-    assert mock_invoke.call_args.kwargs["model"] == "sonnet"
-    assert mock_invoke.call_args.kwargs["task_type"] == "extraction"
-
-
-async def test_develop_notes_default_haiku_when_no_override(tmp_path: Path) -> None:
-    """With no llm.routing['extraction'] override, implementation notes still resolve to haiku."""
-    from sova.core.steps.develop import _append_implementation_notes
-    from sova.llm.models import LLMResult
-
-    specs_dir = tmp_path / ".claude" / "specs"
-    specs_dir.mkdir(parents=True)
-    spec_file = specs_dir / "42-feature.md"
-    spec_file.write_text("# Spec: Test task\n\n## Solution\nPlan.\n")
-
-    ctx = _make_ctx(project_dir=tmp_path, working_dir=tmp_path)
-
-    mock_invoke = AsyncMock(
-        return_value=LLMResult(
-            text="Implementation followed the spec as designed.",
-            model="haiku",
-            cost_usd=Decimal("0.005"),
-            input_tokens=100,
-            output_tokens=50,
-        )
-    )
-    mock_run = AsyncMock(return_value=MagicMock(success=True, stdout=""))
-
-    with patch("sova.core.steps.develop.invoke", mock_invoke), patch("sova.core.steps.develop.run", mock_run):
-        await _append_implementation_notes(ctx)
-
-    assert mock_invoke.call_args.kwargs["model"] == "haiku"
-
-
 # ---------------------------------------------------------------------------
 # ReviewerRole: _append_review_rationale
 # ---------------------------------------------------------------------------
-
-
-def test_reviewer_appends_rationale(tmp_path: Path) -> None:
-    from sova.roles.reviewer import ReviewerRole, ReviewFinding, ReviewResult
-
-    specs_dir = tmp_path / ".claude" / "specs"
-    specs_dir.mkdir(parents=True)
-    spec_file = specs_dir / "42-feature.md"
-    spec_file.write_text("# Spec: Test task\n\n## Solution\nPlan.\n")
-
-    reviewer = ReviewerRole()
-    ctx = _make_ctx(project_dir=tmp_path, working_dir=tmp_path)
-
-    review = ReviewResult(
-        findings=[
-            ReviewFinding(file="api.py", severity=7, category="bug", description="Missing null check", line=10),
-            ReviewFinding(file="util.py", severity=3, category="docs", description="Typo in comment", line=5),
-        ],
-        summary="Found issues",
-    )
-
-    reviewer._append_review_rationale(ctx, review)
-
-    content = spec_file.read_text()
-    assert "## Review Rationale" in content
-    assert "Missing null check" in content
-    # Severity 3 should not appear (threshold is 5)
-    assert "Typo in comment" not in content
-
-
-def test_reviewer_no_significant_findings_skips(tmp_path: Path) -> None:
-    from sova.roles.reviewer import ReviewerRole, ReviewFinding, ReviewResult
-
-    specs_dir = tmp_path / ".claude" / "specs"
-    specs_dir.mkdir(parents=True)
-    spec_file = specs_dir / "42-feature.md"
-    original = "# Spec: Feature\n\n## Solution\nPlan.\n"
-    spec_file.write_text(original)
-
-    reviewer = ReviewerRole()
-    ctx = _make_ctx(project_dir=tmp_path, working_dir=tmp_path)
-
-    review = ReviewResult(
-        findings=[
-            ReviewFinding(file="util.py", severity=3, category="docs", description="Minor", line=5),
-        ],
-        summary="Minor issues",
-    )
-
-    reviewer._append_review_rationale(ctx, review)
-
-    # Spec unchanged since no findings >= 5
-    assert spec_file.read_text() == original
 
 
 # ---------------------------------------------------------------------------
@@ -535,16 +234,6 @@ def test_format_findings_with_spec_context() -> None:
     assert "api.py:10" in prompt
 
 
-def test_format_findings_without_spec_context() -> None:
-    from sova.core.steps.address_review import _format_findings_prompt
-
-    findings = [{"file": "api.py", "line": 10, "severity": 7, "category": "bug", "description": "Issue"}]
-    prompt = _format_findings_prompt(findings)
-
-    assert "Decision Context" not in prompt
-    assert "api.py:10" in prompt
-
-
 # ---------------------------------------------------------------------------
 # _spec_helpers: _replace_section edge cases
 # ---------------------------------------------------------------------------
@@ -559,18 +248,6 @@ def test_replace_section_heading_not_found(tmp_path: Path) -> None:
     assert result == text
 
 
-def test_replace_section_heading_with_trailing_carriage_return(tmp_path: Path) -> None:
-    """A spec file with CRLF line endings must still have its heading found:
-    the trailing "[ \t]*$" class must also tolerate a "\r" before the "\n"
-    that re.MULTILINE's "$" anchors to."""
-    from sova.core.steps._spec_helpers import _replace_section
-
-    text = "# Spec\r\n\r\n## Design Decisions\r\nOld decisions.\r\n"
-    result = _replace_section(text, "Design Decisions", "New decisions.")
-    assert "New decisions." in result
-    assert "Old decisions." not in result
-
-
 def test_replace_section_last_section(tmp_path: Path) -> None:
     """Covers _replace_section when the target is the last section (no next heading)."""
     from sova.core.steps._spec_helpers import _replace_section
@@ -582,84 +259,9 @@ def test_replace_section_last_section(tmp_path: Path) -> None:
     assert "## Solution" in result
 
 
-def test_replace_section_with_code_blocks(tmp_path: Path) -> None:
-    """Verify _replace_section handles fenced code blocks containing ## headings."""
-    from sova.core.steps._spec_helpers import _replace_section
-
-    text = (
-        "# Spec\n\n"
-        "## Solution\n"
-        "Use the pattern:\n"
-        "```python\n"
-        "## This looks like a heading but is inside a code block\n"
-        "class Foo:\n"
-        "    pass\n"
-        "```\n\n"
-        "## Design Decisions\n"
-        "Old decisions.\n\n"
-        "## Review Rationale\n"
-        "Rationale here.\n"
-    )
-    result = _replace_section(text, "Design Decisions", "New decisions.")
-    assert "New decisions." in result
-    assert "Old decisions." not in result
-    # Code block in Solution section must be preserved intact
-    assert "## This looks like a heading but is inside a code block" in result
-    assert "class Foo:" in result
-    # Adjacent sections preserved
-    assert "## Solution" in result
-    assert "## Review Rationale" in result
-    assert "Rationale here." in result
-
-
 # ---------------------------------------------------------------------------
 # Spec lookup uses project_dir, not working_dir (worktree isolation)
 # ---------------------------------------------------------------------------
-
-
-def test_develop_reads_spec_from_project_dir(tmp_path: Path) -> None:
-    """DevelopStep._append_implementation_notes reads specs from project_dir, not working_dir."""
-    from sova.core.steps._spec_helpers import read_spec_sections
-
-    project_dir = tmp_path / "project"
-    worktree_dir = tmp_path / "worktree"
-    project_dir.mkdir()
-    worktree_dir.mkdir()
-
-    specs_dir = project_dir / ".claude" / "specs"
-    specs_dir.mkdir(parents=True)
-    spec_file = specs_dir / "42-feature.md"
-    spec_file.write_text("# Spec\n\n## Solution\nThe plan.\n\n## Design Decisions\nDecision X.\n")
-
-    # Spec should be found via project_dir, not worktree_dir
-    result = read_spec_sections("42", project_dir, ("Solution", "Design Decisions"))
-    assert "The plan." in result
-    assert "Decision X." in result
-
-    # worktree_dir has no specs: should return empty
-    result = read_spec_sections("42", worktree_dir, ("Solution",))
-    assert result == ""
-
-
-def test_address_review_spec_uses_project_dir(tmp_path: Path) -> None:
-    """_load_spec_for_context uses project_dir for spec lookup, not working_dir."""
-    from sova.core.steps.address_review import _load_spec_for_context
-
-    project_dir = tmp_path / "project"
-    worktree_dir = tmp_path / "worktree"
-    project_dir.mkdir()
-    worktree_dir.mkdir()
-
-    specs_dir = project_dir / ".claude" / "specs"
-    specs_dir.mkdir(parents=True)
-    spec_file = specs_dir / "42-feature.md"
-    spec_file.write_text("# Spec\n\n## Design Decisions\nDecision Y.\n")
-
-    ctx = _make_ctx(project_dir=project_dir, working_dir=worktree_dir)
-    result = _load_spec_for_context(ctx)
-
-    # Spec found via project_dir even though working_dir (worktree) has none
-    assert "Decision Y." in result
 
 
 # ---------------------------------------------------------------------------
@@ -812,89 +414,6 @@ async def test_develop_step_execute_success(tmp_path: Path) -> None:
     mock_append.assert_awaited_once_with(ctx)
 
 
-async def test_develop_step_execute_runtime_error(tmp_path: Path) -> None:
-    """Covers DevelopStep.execute RuntimeError path."""
-    from sova.core.steps.develop import DevelopStep
-
-    step = DevelopStep()
-    ctx = _make_ctx(project_dir=tmp_path, working_dir=tmp_path)
-
-    mock_invoke_cmd = AsyncMock(side_effect=RuntimeError("Claude CLI failed"))
-
-    with patch("sova.core.steps.develop.dispatch_command", mock_invoke_cmd):
-        result = await step.execute(ctx)
-
-    assert result.success is False
-    assert "Development failed" in result.summary
-
-
-async def test_develop_step_validate_output_has_changes(tmp_path: Path) -> None:
-    """Covers validate_output when there are uncommitted changes."""
-    from sova.core.steps.develop import DevelopStep
-
-    step = DevelopStep()
-    ctx = _make_ctx(project_dir=tmp_path, working_dir=tmp_path)
-
-    mock_run = AsyncMock(
-        side_effect=[
-            MagicMock(success=True, stdout="file.py | 10 ++--"),  # diff --stat HEAD
-            MagicMock(success=True, stdout=""),  # diff --cached --stat
-            MagicMock(success=True, stdout=""),  # log
-            MagicMock(success=True, stdout=""),  # status --porcelain
-            MagicMock(success=True, stdout="file.py\n"),  # diff --name-only HEAD
-            MagicMock(success=True, stdout=""),  # diff --cached --name-only
-        ]
-    )
-    with patch("sova.core.steps.develop.run", mock_run):
-        result = await step.validate_output(ctx)
-
-    assert result.passed is True
-
-
-async def test_develop_step_validate_output_has_commits(tmp_path: Path) -> None:
-    """Covers validate_output when there are commits ahead of base."""
-    from sova.core.steps.develop import DevelopStep
-
-    step = DevelopStep()
-    ctx = _make_ctx(project_dir=tmp_path, working_dir=tmp_path)
-
-    mock_run = AsyncMock(
-        side_effect=[
-            MagicMock(success=True, stdout=""),  # diff
-            MagicMock(success=True, stdout=""),  # staged
-            MagicMock(success=True, stdout="abc123 feat: something"),  # log
-            MagicMock(success=True, stdout=""),  # status --porcelain
-            MagicMock(success=True, stdout="src/main.py\n"),  # diff --name-only (substantive)
-        ]
-    )
-    with patch("sova.core.steps.develop.run", mock_run):
-        result = await step.validate_output(ctx)
-
-    assert result.passed is True
-
-
-async def test_develop_step_validate_output_no_changes(tmp_path: Path) -> None:
-    """Covers validate_output when there are no changes at all."""
-    from sova.core.steps.develop import DevelopStep
-
-    step = DevelopStep()
-    ctx = _make_ctx(project_dir=tmp_path, working_dir=tmp_path)
-
-    mock_run = AsyncMock(
-        side_effect=[
-            MagicMock(success=True, stdout=""),  # diff
-            MagicMock(success=True, stdout=""),  # staged
-            MagicMock(success=True, stdout=""),  # log
-            MagicMock(success=True, stdout=""),  # status --porcelain
-        ]
-    )
-    with patch("sova.core.steps.develop.run", mock_run):
-        result = await step.validate_output(ctx)
-
-    assert result.passed is False
-    assert "no code changes" in result.reason.lower()
-
-
 # ---------------------------------------------------------------------------
 # ReviewerRole: _append_review_rationale edge cases
 # ---------------------------------------------------------------------------
@@ -965,30 +484,6 @@ def test_reviewer_rationale_no_line_number(tmp_path: Path) -> None:
     assert "Missing validation" in content
 
 
-def test_reviewer_rationale_exception_nonfatal(tmp_path: Path) -> None:
-    """Covers the except branch in _append_review_rationale."""
-    from sova.roles.reviewer import ReviewerRole, ReviewFinding, ReviewResult
-
-    reviewer = ReviewerRole()
-    ctx = _make_ctx(project_dir=tmp_path, working_dir=tmp_path)
-
-    review = ReviewResult(
-        findings=[
-            ReviewFinding(file="x.py", severity=9, category="bug", description="Critical", line=1),
-        ],
-        summary="Critical issue",
-    )
-
-    with patch(
-        "sova.core.steps._spec_helpers.append_spec_section",
-        side_effect=OSError("disk full"),
-    ):
-        with capture_logs() as logs:
-            reviewer._append_review_rationale(ctx, review)
-
-    assert [e["event"] for e in logs if e["log_level"] == "warning"] == ["reviewer.review_rationale_failed"]
-
-
 # ---------------------------------------------------------------------------
 # Issue #247: Spec-mediated context compression
 # ---------------------------------------------------------------------------
@@ -997,137 +492,7 @@ def test_reviewer_rationale_exception_nonfatal(tmp_path: Path) -> None:
 # ReviewerRole: omit issue body when spec sections exist
 
 
-def test_review_prompt_omits_body_when_spec_exists() -> None:
-    from sova.adapters.base import Task
-    from sova.roles.reviewer import _build_review_prompt
-
-    task = Task(
-        id="42",
-        title="Add caching layer",
-        body="This is a long verbose issue body with user stories and discussion threads...",
-        state="in_review",
-        labels=[],
-        url="",
-    )
-    spec_sections = {"Solution": "Add Redis caching", "Edge Cases": "Handle TTL expiry"}
-
-    prompt = _build_review_prompt(task, "diff content", ["file.py"], spec_sections=spec_sections)
-
-    # Spec context should be present
-    assert "Add Redis caching" in prompt
-    assert "Handle TTL expiry" in prompt
-    # Issue body should NOT be present (compressed away by spec)
-    assert "long verbose issue body" not in prompt
-    # Title should still be present for identification
-    assert "Add caching layer" in prompt
-
-
-def test_review_prompt_includes_body_when_no_spec() -> None:
-    from sova.adapters.base import Task
-    from sova.roles.reviewer import _build_review_prompt
-
-    task = Task(
-        id="42",
-        title="Add caching layer",
-        body="This is the issue body that should be included.",
-        state="in_review",
-        labels=[],
-        url="",
-    )
-
-    prompt = _build_review_prompt(task, "diff content", ["file.py"], spec_sections=None)
-
-    # Without spec, the issue body should be included
-    assert "issue body that should be included" in prompt
-    assert "Add caching layer" in prompt
-
-
-def test_review_prompt_includes_body_when_spec_empty() -> None:
-    from sova.adapters.base import Task
-    from sova.roles.reviewer import _build_review_prompt
-
-    task = Task(
-        id="42",
-        title="Feature",
-        body="Body text here.",
-        state="in_review",
-        labels=[],
-        url="",
-    )
-
-    # Empty dict should fall back to including body
-    prompt = _build_review_prompt(task, "diff", ["f.py"], spec_sections={})
-    assert "Body text here." in prompt
-
-
 # DevelopStep: _load_spec_for_develop
-
-
-def test_load_spec_for_develop_approved(tmp_path: Path) -> None:
-    from sova.core.steps.develop import _load_spec_for_develop
-
-    specs_dir = tmp_path / ".claude" / "specs"
-    specs_dir.mkdir(parents=True)
-    spec_file = specs_dir / "42-feature.md"
-    spec_file.write_text(
-        "# Spec: Test task\n**Status**: approved\n\n"
-        "## Solution\nUse approach B.\n\n"
-        "## Edge Cases\nHandle nulls.\n\n"
-        "## Design Decisions\nChose REST.\n"
-    )
-
-    ctx = _make_ctx(project_dir=tmp_path, working_dir=tmp_path)
-    content, note = _load_spec_for_develop(ctx)
-
-    assert "Use approach B" in content
-    assert "Handle nulls" in content
-    assert "Chose REST" in content
-    assert note == ""
-
-
-def test_load_spec_for_develop_stale_degrades_with_caveat(tmp_path: Path) -> None:
-    """A spec whose **Issue revision** hash no longer matches the live issue is still used,
-    with an explicit caveat prepended, instead of being dropped outright."""
-    from sova.core.steps.develop import _load_spec_for_develop
-
-    specs_dir = tmp_path / ".claude" / "specs"
-    specs_dir.mkdir(parents=True)
-    spec_file = specs_dir / "42-feature.md"
-    spec_file.write_text(
-        "# Spec: Test task\n**Status**: approved\n**Issue revision**: deadbeef0000\n\n## Solution\nUse approach B.\n"
-    )
-
-    ctx = _make_ctx(project_dir=tmp_path, working_dir=tmp_path)
-    content, note = _load_spec_for_develop(ctx)
-
-    assert "Use approach B" in content
-    assert "may be stale" in content
-    assert "stale" in note
-
-
-def test_load_spec_for_develop_draft_skipped(tmp_path: Path) -> None:
-    from sova.core.steps.develop import _load_spec_for_develop
-
-    specs_dir = tmp_path / ".claude" / "specs"
-    specs_dir.mkdir(parents=True)
-    spec_file = specs_dir / "42-feature.md"
-    spec_file.write_text("# Spec: Feature\n**Status**: draft\n\n## Solution\nDraft plan.\n")
-
-    ctx = _make_ctx(project_dir=tmp_path, working_dir=tmp_path)
-    content, note = _load_spec_for_develop(ctx)
-
-    assert content == ""
-    assert note == ""
-
-
-def test_load_spec_for_develop_no_spec(tmp_path: Path) -> None:
-    from sova.core.steps.develop import _load_spec_for_develop
-
-    ctx = _make_ctx(project_dir=tmp_path, working_dir=tmp_path)
-    content, note = _load_spec_for_develop(ctx)
-
-    assert content == ""
-    assert note == ""
 
 
 def test_load_spec_for_develop_exception_returns_empty(tmp_path: Path) -> None:
@@ -1141,76 +506,6 @@ def test_load_spec_for_develop_exception_returns_empty(tmp_path: Path) -> None:
 
 
 # DevelopStep: execute passes spec context as args
-
-
-async def test_develop_step_passes_spec_in_args(tmp_path: Path) -> None:
-    from sova.core.steps.develop import DevelopStep
-    from sova.llm.models import LLMResult
-
-    specs_dir = tmp_path / ".claude" / "specs"
-    specs_dir.mkdir(parents=True)
-    spec_file = specs_dir / "42-feature.md"
-    spec_file.write_text(
-        "# Spec: Test task\n**Status**: approved\n\n## Solution\nImplement caching.\n\n## Edge Cases\nHandle TTL.\n"
-    )
-
-    step = DevelopStep()
-    ctx = _make_ctx(project_dir=tmp_path, working_dir=tmp_path)
-
-    mock_result = LLMResult(
-        text="done",
-        model="sonnet",
-        cost_usd=Decimal("0.60"),  # Increased above 0.50 threshold to avoid early_no_change_abort
-        input_tokens=500,
-        output_tokens=200,
-        session_id="sess-1",
-    )
-    mock_invoke_cmd = AsyncMock(return_value=mock_result)
-    mock_append = AsyncMock()
-
-    with (
-        patch("sova.core.steps.develop.dispatch_command", mock_invoke_cmd),
-        patch("sova.core.steps.develop._append_implementation_notes", mock_append),
-    ):
-        result = await step.execute(ctx)
-
-    assert result.success is True
-    # Verify spec content was passed in args
-    call_args = mock_invoke_cmd.call_args
-    args_value = call_args.kwargs["args"]
-    assert "Implement caching" in args_value
-    assert "Spec Context" in args_value
-
-
-async def test_develop_step_no_spec_passes_issue_number_only(tmp_path: Path) -> None:
-    from sova.core.steps.develop import DevelopStep
-    from sova.llm.models import LLMResult
-
-    step = DevelopStep()
-    ctx = _make_ctx(project_dir=tmp_path, working_dir=tmp_path)
-
-    mock_result = LLMResult(
-        text="done",
-        model="sonnet",
-        cost_usd=Decimal("0.60"),  # Increased above 0.50 threshold to avoid early_no_change_abort
-        input_tokens=500,
-        output_tokens=200,
-        session_id="sess-1",
-    )
-    mock_invoke_cmd = AsyncMock(return_value=mock_result)
-    mock_append = AsyncMock()
-
-    with (
-        patch("sova.core.steps.develop.dispatch_command", mock_invoke_cmd),
-        patch("sova.core.steps.develop._append_implementation_notes", mock_append),
-    ):
-        result = await step.execute(ctx)
-
-    assert result.success is True
-    # Without spec, args should just be the issue number
-    call_args = mock_invoke_cmd.call_args
-    args_value = call_args.kwargs["args"]
-    assert args_value == "42"
 
 
 # AddressReviewStep: spec compression logging

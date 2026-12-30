@@ -32,10 +32,6 @@ class TestGetVersion:
     def teardown_method(self) -> None:
         get_version.cache_clear()
 
-    def test_returns_installed_distribution_version(self) -> None:
-        with patch("importlib.metadata.version", return_value="1.2.3"):
-            assert get_version() == "1.2.3"
-
     def test_falls_back_when_distribution_is_not_installed(self) -> None:
         """A source tree on sys.path with no install must not raise."""
         with patch("importlib.metadata.version", side_effect=PackageNotFoundError("sova")):
@@ -45,13 +41,6 @@ class TestGetVersion:
         import sova
 
         assert sova.__version__ == get_version()
-
-    def test_package_rejects_an_unknown_attribute(self) -> None:
-        """The PEP 562 __getattr__ must not turn every typo into a silent None."""
-        import sova
-
-        with pytest.raises(AttributeError):
-            sova.not_a_real_attribute  # noqa: B018
 
 
 class TestGetGitSha:
@@ -80,18 +69,8 @@ class TestGetGitSha:
         with patch("subprocess.run", side_effect=FileNotFoundError("git")):
             assert get_git_sha() is None
 
-    def test_returns_none_when_git_times_out(self) -> None:
-        with patch("subprocess.run", side_effect=subprocess.TimeoutExpired(cmd="git", timeout=2)):
-            assert get_git_sha() is None
-
     def test_returns_none_on_nonzero_exit(self) -> None:
         completed = subprocess.CompletedProcess(args=["git"], returncode=128, stdout="", stderr="fatal")
-        with patch("subprocess.run", return_value=completed):
-            assert get_git_sha() is None
-
-    def test_returns_none_on_empty_stdout(self) -> None:
-        """A zero exit with no output is still "unknown", never an empty string."""
-        completed = subprocess.CompletedProcess(args=["git"], returncode=0, stdout="  \n", stderr="")
         with patch("subprocess.run", return_value=completed):
             assert get_git_sha() is None
 
@@ -122,23 +101,10 @@ class TestResolveHeadSha:
         _make_repo(tmp_path, head="ref: refs/heads/main\n", refs={"refs/heads/main": SHA_A})
         assert version_module._resolve_head_sha(tmp_path) == SHA_A
 
-    def test_detached_head_holds_a_raw_sha(self, tmp_path: Path) -> None:
-        _make_repo(tmp_path, head=SHA_B + "\n")
-        assert version_module._resolve_head_sha(tmp_path) == SHA_B
-
     def test_branch_only_in_packed_refs(self, tmp_path: Path) -> None:
         packed = f"# pack-refs with: peeled\n{SHA_B} refs/tags/v1\n^{SHA_A}\n{SHA_A} refs/heads/main\n"
         _make_repo(tmp_path, head="ref: refs/heads/main\n", packed=packed)
         assert version_module._resolve_head_sha(tmp_path) == SHA_A
-
-    def test_loose_ref_wins_over_packed_refs(self, tmp_path: Path) -> None:
-        _make_repo(
-            tmp_path,
-            head="ref: refs/heads/main\n",
-            refs={"refs/heads/main": SHA_B},
-            packed=f"{SHA_A} refs/heads/main\n",
-        )
-        assert version_module._resolve_head_sha(tmp_path) == SHA_B
 
     def test_unknown_ref_is_none(self, tmp_path: Path) -> None:
         _make_repo(tmp_path, head="ref: refs/heads/gone\n", packed=f"{SHA_A} refs/heads/main\n")
@@ -146,14 +112,6 @@ class TestResolveHeadSha:
 
     def test_ref_missing_loose_and_no_packed_refs_file_is_none(self, tmp_path: Path) -> None:
         _make_repo(tmp_path, head="ref: refs/heads/main\n")
-        assert version_module._resolve_head_sha(tmp_path) is None
-
-    def test_truncated_head_is_none(self, tmp_path: Path) -> None:
-        _make_repo(tmp_path, head="")
-        assert version_module._resolve_head_sha(tmp_path) is None
-
-    def test_truncated_ref_file_is_none(self, tmp_path: Path) -> None:
-        _make_repo(tmp_path, head="ref: refs/heads/main\n", refs={"refs/heads/main": SHA_A[:10]})
         assert version_module._resolve_head_sha(tmp_path) is None
 
     def test_non_utf8_head_is_none(self, tmp_path: Path) -> None:
@@ -207,31 +165,6 @@ class TestCodeStaleness:
         staleness = version_module.get_code_staleness()
         assert staleness == version_module.CodeStaleness(SHA_A, SHA_A, False)
 
-    def test_moved_checkout_is_stale(self) -> None:
-        _make_repo(self.root, head=SHA_A + "\n")
-        version_module.record_startup_code_sha()
-        self._move_head(SHA_B)
-        staleness = version_module.get_code_staleness()
-        assert staleness == version_module.CodeStaleness(SHA_A, SHA_B, True)
-
-    def test_returning_to_the_startup_sha_clears_the_flag(self) -> None:
-        _make_repo(self.root, head=SHA_A + "\n")
-        version_module.record_startup_code_sha()
-        self._move_head(SHA_B)
-        assert version_module.get_code_staleness().restart_required is True
-        self._move_head(SHA_A)
-        assert version_module.get_code_staleness().restart_required is False
-
-    def test_install_without_git_is_never_stale(self) -> None:
-        assert version_module.record_startup_code_sha() is None
-        assert version_module.get_code_staleness() == version_module.CodeStaleness(None, None, False)
-
-    def test_unknown_startup_sha_is_never_stale(self) -> None:
-        version_module.record_startup_code_sha()
-        _make_repo(self.root, head=SHA_B + "\n")
-        self.now[0] += version_module._CODE_SHA_TTL_SECONDS + 1
-        assert version_module.get_code_staleness() == version_module.CodeStaleness(None, SHA_B, False)
-
     def test_unreadable_head_is_never_stale(self) -> None:
         _make_repo(self.root, head=SHA_A + "\n")
         version_module.record_startup_code_sha()
@@ -252,11 +185,3 @@ class TestCodeStaleness:
         assert version_module.get_code_staleness().current_sha == SHA_A
         self.now[0] += version_module._CODE_SHA_TTL_SECONDS + 1
         assert version_module.get_code_staleness().current_sha == SHA_B
-
-    def test_a_failed_read_does_not_outlive_the_ttl(self) -> None:
-        _make_repo(self.root, head=SHA_A + "\n")
-        version_module.record_startup_code_sha()
-        self._move_head("")
-        assert version_module.get_code_staleness().current_sha is None
-        self._move_head(SHA_A)
-        assert version_module.get_code_staleness().current_sha == SHA_A

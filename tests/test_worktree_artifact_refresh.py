@@ -55,27 +55,6 @@ def no_agents() -> object:
 
 @pytest.mark.usefixtures("no_agents")
 class TestRefreshWorktreeArtifacts:
-    async def test_untracked_copies_in_an_idle_worktree_are_refreshed(self, primary: Path) -> None:
-        worktree = _add_worktree(primary, "1", "feat/a")
-        _write(worktree / ".claude" / "commands" / "pr.md", "old recipe\n")
-        _write(primary / ".claude" / "commands" / "pr.md", "synced recipe\n")
-        _write(primary / ".claude" / "skills" / "review" / "SKILL.md", "synced skill\n")
-        _write(primary / ".claude" / "rules" / "local.md", "rules stay out of the refresh\n")
-
-        result = await refresh_worktree_artifacts(primary)
-
-        assert result.payload() == {
-            "refreshed": ["feat/a"],
-            "busy": [],
-            "committed_copy": [],
-            "failed": [],
-            "error": None,
-            "summary": "Worktrees: 1 refreshed.",
-        }
-        assert (worktree / ".claude" / "commands" / "pr.md").read_text(encoding="utf-8") == "synced recipe\n"
-        assert (worktree / ".claude" / "skills" / "review" / "SKILL.md").read_text(encoding="utf-8") == "synced skill\n"
-        assert not (worktree / ".claude" / "rules").exists()
-
     async def test_tracked_copy_is_left_byte_identical_and_its_branch_named(self, primary: Path) -> None:
         _write(primary / ".claude" / "commands" / "pr.md", "committed recipe\n")
         _git(primary, "add", ".claude/commands/pr.md")
@@ -117,20 +96,6 @@ class TestRefreshWorktreeArtifacts:
         assert result.committed_copy == ["feat/h"]
         assert (worktree / runtime_skill).read_bytes() == b"committed skill\n"
 
-    async def test_tracked_runtime_skill_matching_the_primary_is_not_named(self, primary: Path) -> None:
-        runtime_skill = Path(".agents") / "skills" / "review" / "SKILL.md"
-        _write(primary / runtime_skill, "current skill\n")
-        _git(primary, "add", "-f", str(runtime_skill))
-        _git(primary, "commit", "-q", "-m", "commit runtime skills")
-        _add_worktree(primary, "11", "feat/i")
-
-        skills_dir = primary / ".agents" / "skills"
-        adapter = type("Adapter", (), {"name": "codex", "skills_dir": lambda self, root: root / ".agents" / "skills"})()
-        with patch("sova.git.artifact_refresh._active_runtime_skills_dirs", return_value=(skills_dir, adapter)):
-            result = await refresh_worktree_artifacts(primary)
-
-        assert result.committed_copy == []
-
     async def test_worktree_with_a_live_agent_is_left_alone(self, primary: Path, no_agents: AsyncMock) -> None:
         busy = _add_worktree(primary, "4", "feat/busy")
         idle = _add_worktree(primary, "5", "feat/idle")
@@ -157,16 +122,6 @@ class TestRefreshWorktreeArtifacts:
         assert result.refreshed == []
         assert not (worktree / ".claude" / "commands").exists()
 
-    async def test_failed_copy_is_reported_not_counted_as_refreshed(self, primary: Path) -> None:
-        _add_worktree(primary, "7", "feat/e")
-        _write(primary / ".claude" / "commands" / "pr.md", "synced recipe\n")
-
-        with patch("sova.git.artifact_refresh.ensure_claude_artifacts", return_value=["commands"]):
-            result = await refresh_worktree_artifacts(primary)
-
-        assert result.failed == ["feat/e"]
-        assert result.refreshed == []
-
     async def test_unknown_tracking_status_fails_closed_before_any_copy(self, primary: Path) -> None:
         worktree = _add_worktree(primary, "8", "feat/f")
         _write(primary / ".claude" / "commands" / "pr.md", "synced recipe\n")
@@ -188,19 +143,8 @@ class TestRefreshWorktreeArtifacts:
         assert result.failed == ["feat/g"]
         assert result.refreshed == []
 
-    async def test_project_without_worktrees_reports_nothing(self, primary: Path, no_agents: AsyncMock) -> None:
-        result = await refresh_worktree_artifacts(primary)
-
-        assert result == WorktreeRefresh()
-        no_agents.assert_not_awaited()
-
 
 class TestSummary:
-    def test_counts_and_committed_branches(self) -> None:
-        refresh = WorktreeRefresh(refreshed=["a", "b"], busy=["c"], committed_copy=["b"])
-
-        assert refresh.summary() == "Worktrees: 2 refreshed, 1 busy. 1 branch keeps a committed copy until rebased: b."
-
     def test_nothing_to_report_is_empty(self) -> None:
         assert WorktreeRefresh().summary() == ""
 

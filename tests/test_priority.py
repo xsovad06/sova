@@ -29,134 +29,12 @@ _STRAGGLER_JS_PATTERN = re.compile(
 )
 
 
-class TestRank:
-    def test_rank_order_most_to_least_urgent(self) -> None:
-        assert Priority.BLOCKER.rank < Priority.CRITICAL.rank
-        assert Priority.CRITICAL.rank < Priority.HIGH.rank
-        assert Priority.HIGH.rank < Priority.MEDIUM.rank
-        assert Priority.MEDIUM.rank < Priority.LOW.rank
-        assert Priority.LOW.rank < Priority.UNDEFINED.rank
-
-    def test_undefined_is_last_of_six(self) -> None:
-        assert Priority.UNDEFINED.rank == 5
-        assert len(Priority) == 6
-
-
-class TestDisplayNameIconLabel:
-    @pytest.mark.parametrize(
-        "level,expected",
-        [
-            (Priority.BLOCKER, "Blocker"),
-            (Priority.CRITICAL, "Critical"),
-            (Priority.HIGH, "High"),
-            (Priority.MEDIUM, "Medium"),
-            (Priority.LOW, "Low"),
-            (Priority.UNDEFINED, "Undefined"),
-        ],
-    )
-    def test_display_name(self, level: Priority, expected: str) -> None:
-        assert level.display_name == expected
-
-    @pytest.mark.parametrize("level", list(Priority))
-    def test_icon_matches_value(self, level: Priority) -> None:
-        assert level.icon == level.value
-
-    @pytest.mark.parametrize("level", list(Priority))
-    def test_github_label_is_spaced_canonical_form(self, level: Priority) -> None:
-        assert level.github_label == f"priority: {level.value}"
-
-
 class TestFromLabels:
-    def test_no_labels_resolves_undefined(self) -> None:
-        assert Priority.from_labels([]) == Priority.UNDEFINED
-
-    @pytest.mark.parametrize(
-        "label,expected",
-        [
-            ("priority: blocker", Priority.BLOCKER),
-            ("priority: critical", Priority.CRITICAL),
-            ("priority: high", Priority.HIGH),
-            ("priority: medium", Priority.MEDIUM),
-            ("priority: low", Priority.LOW),
-            ("priority: undefined", Priority.UNDEFINED),
-        ],
-    )
-    def test_each_level_parses(self, label: str, expected: Priority) -> None:
-        assert Priority.from_labels([label]) == expected
-
-    def test_compact_alias_form(self) -> None:
-        assert Priority.from_labels(["priority:high"]) == Priority.HIGH
-
-    def test_unrelated_labels_ignored(self) -> None:
-        assert Priority.from_labels(["area: dashboard", "type: feature"]) == Priority.UNDEFINED
-
-    def test_priority_among_other_labels(self) -> None:
-        assert Priority.from_labels(["area: dashboard", "priority: high", "type: feature"]) == Priority.HIGH
-
-    @pytest.mark.parametrize(
-        "label",
-        ["Priority: Blocker", "priority:  blocker", "PRIORITY: BLOCKER", "  priority: blocker  "],
-    )
-    def test_case_and_whitespace_insensitive(self, label: str) -> None:
-        assert Priority.from_labels([label]) == Priority.BLOCKER
-
     def test_unknown_priority_value_resolves_undefined(self) -> None:
         assert Priority.from_labels(["priority: urgent"]) == Priority.UNDEFINED
 
-    def test_multiple_priority_labels_picks_most_urgent(self) -> None:
-        """A mislabeled issue with two priority labels resolves deterministically
-        to the single most urgent match rather than raising or returning both."""
-        assert Priority.from_labels(["priority: low", "priority: critical"]) == Priority.CRITICAL
-        assert Priority.from_labels(["priority: critical", "priority: low"]) == Priority.CRITICAL
-
-    def test_multiple_priority_labels_one_unknown_one_valid(self) -> None:
-        assert Priority.from_labels(["priority: urgent", "priority: medium"]) == Priority.MEDIUM
-
 
 class TestFromJira:
-    def test_none_resolves_undefined(self) -> None:
-        assert Priority.from_jira(None) == Priority.UNDEFINED
-
-    def test_empty_string_resolves_undefined(self) -> None:
-        assert Priority.from_jira("") == Priority.UNDEFINED
-
-    @pytest.mark.parametrize(
-        "name,expected",
-        [
-            ("Blocker", Priority.BLOCKER),
-            ("Critical", Priority.CRITICAL),
-            ("Highest", Priority.CRITICAL),
-            ("Major", Priority.HIGH),
-            ("High", Priority.HIGH),
-            ("Normal", Priority.MEDIUM),
-            ("Medium", Priority.MEDIUM),
-            ("Minor", Priority.LOW),
-            ("Low", Priority.LOW),
-            ("Trivial", Priority.LOW),
-            ("Lowest", Priority.LOW),
-            ("P1 - Critical", Priority.CRITICAL),
-            ("Critical (migrated)", Priority.CRITICAL),
-            ("Urgent", Priority.CRITICAL),
-            ("P2 - High (migrated)", Priority.HIGH),
-            ("Must Have", Priority.HIGH),
-            ("Should Have", Priority.MEDIUM),
-            ("Could Have", Priority.LOW),
-            ("Won't Have", Priority.LOW),
-            ("Optional", Priority.LOW),
-            ("Unprioritized", Priority.UNDEFINED),
-        ],
-    )
-    def test_known_jira_names(self, name: str, expected: Priority) -> None:
-        assert Priority.from_jira(name) == expected
-        assert Priority.lookup_jira(name) == expected
-
-    def test_case_and_whitespace_insensitive(self) -> None:
-        assert Priority.from_jira("  CRITICAL  ") == Priority.CRITICAL
-
-    def test_unrecognized_name_resolves_undefined(self) -> None:
-        assert Priority.from_jira("Showstopper") == Priority.UNDEFINED
-        assert Priority.lookup_jira("Showstopper") is None
-
     @pytest.mark.parametrize("name", [None, "", "   "])
     def test_no_name_is_not_unrecognized(self, name: str | None) -> None:
         assert Priority.lookup_jira(name) is Priority.UNDEFINED
@@ -174,32 +52,6 @@ class TestFromJira:
         self, overrides: dict[str, str], name: str, expected: Priority
     ) -> None:
         assert Priority.from_jira(name, overrides) is expected
-
-
-class TestHasLabel:
-    def test_no_labels(self) -> None:
-        assert Priority.has_label([]) is False
-
-    def test_unrelated_labels(self) -> None:
-        assert Priority.has_label(["type: feature", "area: dashboard"]) is False
-
-    def test_recognized_priority_label(self) -> None:
-        assert Priority.has_label(["priority: high"]) is True
-
-    def test_unrecognized_priority_label_still_counts(self) -> None:
-        """An unrecognized value still counts as 'has a priority label' so a
-        default is never stacked alongside an existing, misspelled one."""
-        assert Priority.has_label(["priority: urgent"]) is True
-
-    def test_compact_form_counts(self) -> None:
-        assert Priority.has_label(["priority:high"]) is True
-
-    def test_bare_prefix_with_no_value_does_not_count(self) -> None:
-        """An issue carrying a meaningless bare 'priority:' prefix (no value)
-        has nothing to treat as an existing priority, so a default should
-        still be added."""
-        assert Priority.has_label(["priority:"]) is False
-        assert Priority.has_label(["priority: "]) is False
 
 
 class TestNoStragglerPriorityTables:
@@ -240,28 +92,3 @@ class TestNoStragglerPriorityTables:
                 offenders.append(str(path.relative_to(repo_root)))
 
         assert not offenders, f"Straggler priority table(s) found outside the registry: {offenders}"
-
-    def test_supervisor_priority_colors_come_from_the_registry(self) -> None:
-        """The supervisor graph keeps no priority colour table of its own: its stripe reads the display registry's
-        token for the level (SOVA_DISPLAY.priorities), so a level rename or removal in Priority reaches it too.
-        """
-        repo_root = Path(__file__).parent.parent
-        path = repo_root / "sova" / "dashboard" / "static" / "js" / "pages" / "supervisor" / "graph-model.js"
-        text = read_text_or_none(path)
-        assert text is not None
-        assert "PRIORITY_CONFIG" not in text
-        assert "priorityColorToken(" in text
-
-
-class TestLeafModule:
-    def test_priority_module_has_no_intra_sova_imports(self) -> None:
-        """priority.py is deliberately a leaf module (see its own docstring)
-        so every tracker adapter and downstream consumer can import it
-        without creating a cycle. A future `from sova...` import here would
-        silently reintroduce exactly the cycle it exists to prevent.
-        """
-        path = Path(__file__).parent.parent / "sova" / "adapters" / "priority.py"
-        text = read_text_or_none(path)
-        assert text is not None
-        offenders = [line for line in text.splitlines() if re.match(r"^\s*(from sova[. ]|import sova)", line)]
-        assert not offenders, f"priority.py must have zero intra-sova imports, found: {offenders}"

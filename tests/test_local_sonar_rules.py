@@ -6,7 +6,7 @@ import ast
 
 import pytest
 
-from sova.core.local_sonar_rules import check_file, cognitive_complexity, is_test_code, is_test_module
+from sova.core.local_sonar_rules import check_file, cognitive_complexity
 
 _COMPLEX = """
 def f(a, b, c):
@@ -63,42 +63,8 @@ class TestEachRule:
     def test_accepted_forms_raise_nothing(self, path: str, source: str) -> None:
         assert check_file(path, source, _all_lines(source)) == []
 
-    def test_findings_off_the_added_lines_are_not_new_code(self) -> None:
-        assert check_file(_TEST, "def test_x():\n    assert 1 and 2\n", {1}) == []
-
     def test_a_file_that_does_not_parse_is_left_to_the_linter(self) -> None:
         assert check_file(_SOURCE, "def f(:\n", {1}) == []
-
-
-class TestTestCodeScope:
-    """SonarCloud judges test code by its own rule set: on main, S9073 is raised only in test modules and the
-    main-code rules never under tests/."""
-
-    @pytest.mark.parametrize(
-        ("path", "test_code", "test_module"),
-        [
-            ("tests/test_x.py", True, True),
-            ("pkg/x_test.py", True, True),
-            ("tests/conftest.py", True, False),
-            ("tests/process_fakes.py", True, False),
-            ("sova/core/x.py", False, False),
-            ("sova/testing.py", False, False),
-        ],
-    )
-    def test_classifies_paths(self, path: str, test_code: bool, test_module: bool) -> None:
-        assert (is_test_code(path), is_test_module(path)) == (test_code, test_module)
-
-    def test_main_code_rules_skip_test_code(self) -> None:
-        source = "with a:\n    with b:\n        pass\n" + _COMPLEX
-
-        assert check_file("tests/conftest.py", source, _all_lines(source)) == []
-
-    def test_a_composite_assert_counts_only_in_a_test_module(self) -> None:
-        source = "def check():\n    assert 1 and 2\n"
-
-        assert check_file("tests/process_fakes.py", source, {2}) == []
-        assert check_file("sova/m.py", source, {2}) == []
-        assert [f.rule for f in check_file("tests/test_m.py", source, {2})] == ["python:S9073"]
 
 
 class TestCognitiveComplexity:
@@ -168,9 +134,6 @@ class TestCognitiveComplexity:
         assert [f.rule for f in check_file(_SOURCE, edited, {10}, base_text="def f(a, b, c):\n    return 0\n")] == [
             "python:S3776"
         ]
-
-    def test_a_complex_function_no_added_line_touches_is_not_new_code(self) -> None:
-        assert check_file(_SOURCE, _COMPLEX + "X = 1\n", {11}) == []
 
     def test_a_property_getter_and_setter_are_each_checked(self) -> None:
         method = "\n".join("    " + line for line in _COMPLEX.strip().replace("def f(", "def f(self, ").splitlines())

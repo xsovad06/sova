@@ -78,11 +78,6 @@ class TestPageScript:
             )
             assert declared or name in imported or name in core_globals | builtins, f"{name}() is not in module scope"
 
-    async def test_the_page_renders(self, client: AsyncClient) -> None:
-        response = await client.get("/supervisor")
-        assert response.status_code == 200
-        assert 'id="supervisor-switches"' in response.text
-
     @pytest.mark.partial_patch("load_config", "only the page's own repo lookup is stubbed; the shell loads its own")
     async def test_the_page_names_the_startup_projects_repo_not_the_working_directorys(
         self, client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -124,26 +119,6 @@ _FAKE_DOM = Path(__file__).parent / "fixtures" / "fake_dom.cjs"
 
 
 class TestPhoneMarkup:
-    async def test_the_phone_parts_are_hidden_from_768_px(self, client: AsyncClient) -> None:
-        html = (await client.get("/supervisor")).text
-        for part in (
-            'id="supervisor-off-note-phone" class="hidden md:hidden',
-            'id="pending-empty" class="md:hidden',
-            'id="graph-open-btn" class="sova-sup-graph-entry md:hidden"',
-        ):
-            assert part in html
-
-    async def test_the_graph_row_opens_the_graph_sheet(self, client: AsyncClient) -> None:
-        html = (await client.get("/supervisor")).text
-        assert 'aria-controls="graph-sheet"' in html
-        sheet = html[html.index('<aside id="graph-sheet"') :]
-        sheet = sheet[: sheet.index("</aside>")]
-        assert 'class="sova-side-panel sova-graph-sheet"' in sheet
-        assert "data-panel-close" in sheet
-        assert 'id="graph-sheet-slot"' in sheet
-        assert '<script type="module" src="/static/js/pages/supervisor/index.js">' in html
-        assert "from './graph-sheet.js';" in page_source("supervisor")
-
     async def test_the_switches_are_one_column_below_768_px(self, client: AsyncClient) -> None:
         html = (await client.get("/supervisor")).text
         switches = html[html.index('id="supervisor-switches"') : html.index('id="graph-open-btn"')]

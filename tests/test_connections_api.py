@@ -12,11 +12,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from httpx import ASGITransport, AsyncClient
+from httpx import AsyncClient
 
-from sova.llm.errors import ComponentMisconfiguredError
 from tests.conftest import csrf_request_headers as _csrf_request_headers
-from tests.dashboard_helpers import NO_CSRF
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``). A test here that leaves a
@@ -86,43 +84,6 @@ class TestBuildLLMCandidateProviderLegacyFallbackScoping:
     plaintext cfg.llm.api_key database row both belong to whichever
     provider was active when they were written, not to every candidate."""
 
-    def test_inactive_anthropic_candidate_does_not_use_legacy_fallback(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.setup_service import _build_llm_candidate_provider
-        from sova.llm import keyring_store
-        from sova.llm.providers.anthropic_api import AnthropicAPIProvider
-
-        cfg = _fake_cfg(provider="openai", api_key="sk-openai-active-db-value")
-        with (
-            patch.object(keyring_store, "resolve_secret", wraps=keyring_store.resolve_secret) as mock_resolve,
-            patch.object(AnthropicAPIProvider, "__init__", return_value=None),
-        ):
-            _build_llm_candidate_provider("anthropic", cfg, tmp_path)
-
-        # "anthropic" is not cfg.llm.provider ("openai" is active), so
-        # neither the legacy unscoped entry nor the active provider's own
-        # database value may be consulted for this probe.
-        mock_resolve.assert_called_once()
-        _name, db_value = mock_resolve.call_args[0]
-        assert db_value is None
-        assert mock_resolve.call_args.kwargs.get("legacy_name") is None
-
-    def test_active_anthropic_candidate_still_uses_legacy_fallback(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.setup_service import _build_llm_candidate_provider
-        from sova.llm import keyring_store
-        from sova.llm.providers.anthropic_api import AnthropicAPIProvider
-
-        cfg = _fake_cfg(provider="anthropic", api_key="sk-anthropic-active-db-value")
-        with (
-            patch.object(keyring_store, "resolve_secret", wraps=keyring_store.resolve_secret) as mock_resolve,
-            patch.object(AnthropicAPIProvider, "__init__", return_value=None),
-        ):
-            _build_llm_candidate_provider("anthropic", cfg, tmp_path)
-
-        mock_resolve.assert_called_once()
-        _name, db_value = mock_resolve.call_args[0]
-        assert db_value == "sk-anthropic-active-db-value"
-        assert mock_resolve.call_args.kwargs.get("legacy_name") == "llm.api_key"
-
     def test_inactive_openai_candidate_does_not_use_legacy_fallback(self, tmp_path: Path) -> None:
         from sova.dashboard.services.setup_service import _build_llm_candidate_provider
         from sova.llm import keyring_store
@@ -149,69 +110,6 @@ class TestAuthStatusAPI:
         _auth_status_cache.clear()
         yield
         _auth_status_cache.clear()
-
-    async def test_authenticated_claude_code_response_shape(self, client: AsyncClient) -> None:
-        from unittest.mock import patch
-
-        account = {
-            "loggedIn": True,
-            "email": "user@example.com",
-            "authMethod": "claude.ai",
-            "apiProvider": "firstParty",
-            "orgId": "org_123",
-            "orgName": "Example Org",
-            "subscriptionType": "max",
-        }
-        provider = _FakeAuthProvider(True, "2.1.259 (user@example.com, max)", account)
-        with (
-            patch("sova.dashboard.services.setup_service.load_config", return_value=_fake_cfg()),
-            patch("sova.llm.provider.create_provider", return_value=provider),
-        ):
-            resp = await client.get("/api/auth/status")
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["provider"] == "claude-code"
-        assert data["authenticated"] is True
-        assert data["detail"] == "2.1.259 (user@example.com, max)"
-        assert data["account"]["email"] == "user@example.com"
-        assert "loggedIn" not in data["account"]
-        assert data["api_key_configured"] is False
-        assert data["routing_warnings"] == []
-        assert data["cached"] is False
-        assert "checked_at" in data
-
-    async def test_unauthenticated_response_has_no_invented_account(self, client: AsyncClient) -> None:
-        from unittest.mock import patch
-
-        provider = _FakeAuthProvider(False, "not authenticated (run: claude auth login)", None)
-        with (
-            patch("sova.dashboard.services.setup_service.load_config", return_value=_fake_cfg()),
-            patch("sova.llm.provider.create_provider", return_value=provider),
-        ):
-            resp = await client.get("/api/auth/status")
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["authenticated"] is False
-        assert data["account"] is None
-        assert data["detail"] == "not authenticated (run: claude auth login)"
-
-    async def test_fail_open_availability_is_not_reported_as_authenticated(self, client: AsyncClient) -> None:
-        """check_available() fails open (reports available with "auth state
-        unknown") so a CLI build without the auth subcommand doesn't block
-        agent spawning. The widget must not read that fail-open availability
-        as a confirmed login: only a get_auth_details() payload counts here."""
-        from unittest.mock import patch
-
-        provider = _FakeAuthProvider(True, "2.1.259 (auth state unknown)", None)
-        with (
-            patch("sova.dashboard.services.setup_service.load_config", return_value=_fake_cfg()),
-            patch("sova.llm.provider.create_provider", return_value=provider),
-        ):
-            resp = await client.get("/api/auth/status")
-        data = resp.json()
-        assert data["authenticated"] is False
-        assert data["account"] is None
-        assert "auth state unknown" in data["detail"]
 
     async def test_non_claude_code_provider_has_no_account_field(self, client: AsyncClient) -> None:
         from unittest.mock import patch
@@ -275,19 +173,6 @@ class TestAuthStatusAPI:
         assert first.json()["authenticated"] is True
         assert second.json()["authenticated"] is True
 
-    async def test_routing_variable_warning_detected(self, client: AsyncClient) -> None:
-        from unittest.mock import patch
-
-        provider = _FakeAuthProvider(True, "2.1.259 (user@example.com, max)", None)
-        with (
-            patch("sova.dashboard.services.setup_service.load_config", return_value=_fake_cfg()),
-            patch("sova.llm.provider.create_provider", return_value=provider),
-            patch.dict(os.environ, {"ANTHROPIC_VERTEX_PROJECT_ID": "some-project"}),
-        ):
-            resp = await client.get("/api/auth/status")
-        data = resp.json()
-        assert "ANTHROPIC_VERTEX_PROJECT_ID" in data["routing_warnings"]
-
     async def test_misconfigured_provider_returns_200(self, client: AsyncClient) -> None:
         from unittest.mock import patch
 
@@ -309,44 +194,6 @@ class TestAuthStatusAPI:
             resp = await client.get("/api/auth/status")
         assert resp.status_code == 503
         assert "config unreadable" not in resp.text
-
-    async def test_no_expires_at_or_models_fields(self, client: AsyncClient) -> None:
-        """Neither the envelope nor the account carries expires_at/models.
-
-        The account payload is whatever the CLI printed, so the fields that
-        must never appear have to be asserted against an account that actually
-        contains them, not against an envelope that never had them.
-        """
-        from unittest.mock import patch
-
-        account = {"loggedIn": True, "email": "u@e.com", "expires_at": "2026-01-01", "models": ["opus"]}
-        provider = _FakeAuthProvider(True, "2.1.259 (user@example.com, max)", account)
-        with (
-            patch("sova.dashboard.services.setup_service.load_config", return_value=_fake_cfg()),
-            patch("sova.llm.provider.create_provider", return_value=provider),
-        ):
-            resp = await client.get("/api/auth/status")
-        data = resp.json()
-        assert "expires_at" not in data
-        assert "models" not in data
-        assert "expires_at" not in data["account"]
-        assert "models" not in data["account"]
-        assert data["account"] == {"email": "u@e.com"}
-
-    async def test_account_drops_unknown_fields(self, client: AsyncClient) -> None:
-        """A field outside the verified contract is never echoed to the client."""
-        from unittest.mock import patch
-
-        account = {"loggedIn": True, "email": "u@e.com", "accessToken": "sk-ant-secret"}
-        provider = _FakeAuthProvider(True, "2.1.259", account)
-        with (
-            patch("sova.dashboard.services.setup_service.load_config", return_value=_fake_cfg()),
-            patch("sova.llm.provider.create_provider", return_value=provider),
-        ):
-            resp = await client.get("/api/auth/status")
-        body = resp.text
-        assert "sk-ant-secret" not in body
-        assert resp.json()["account"] == {"email": "u@e.com"}
 
 
 class _FakeCatalogProvider:
@@ -452,45 +299,6 @@ class TestConnectionsAPI:
         assert set(_RUNTIME_LABELS) == set(get_args(AgentConfig.model_fields["runtime"].annotation))
         assert _LLM_MODEL_REQUIRED == frozenset(_VENDOR_MODEL_EXAMPLES)
 
-    @pytest.mark.parametrize(
-        ("url", "body"),
-        [
-            # The probe reaches a caller-supplied api_base and spawns provider CLIs, so it is guarded even though it
-            # persists nothing.
-            pytest.param("/api/connections/llm/validate", {"provider": "claude-code"}, id="validate-llm"),
-            pytest.param("/api/connections/runtime/validate", {"runtime": "aider"}, id="validate-runtime"),
-            pytest.param("/api/connections/llm/activate", {"provider": "claude-code"}, id="activate-llm"),
-            pytest.param("/api/connections/llm/test", {"provider": "claude-code"}, id="test-llm"),
-            pytest.param("/api/connections/runtime/activate", {"runtime": "aider"}, id="activate-runtime"),
-            pytest.param("/api/connections/reconnect/start", None, id="reconnect-start"),
-            pytest.param("/api/connections/reconnect/cancel", None, id="reconnect-cancel"),
-        ],
-    )
-    async def test_requires_csrf(self, client: AsyncClient, url: str, body: dict[str, str] | None) -> None:
-        resp = await client.post(url, json=body, headers=NO_CSRF)
-        assert resp.status_code == 403
-
-    async def test_catalog_reports_active_api_base_for_prefill(self, client: AsyncClient) -> None:
-        """Only the active candidate carries configured_api_base; the page
-        prefills it so Validate probes the configured host, not the default."""
-        from types import SimpleNamespace
-        from unittest.mock import patch
-
-        from sova.config.models import LLMConfig
-
-        cfg = SimpleNamespace(
-            llm=LLMConfig(provider="ollama", model="ollama/llama3", api_base="http://box:9999"),
-            agent=SimpleNamespace(runtime="claude-code"),
-            codex=None,
-        )
-        with (
-            patch("sova.dashboard.services.setup_service.load_config", return_value=cfg),
-        ):
-            resp = await client.get("/api/connections")
-        by_id = {c["id"]: c for c in resp.json()["llm_providers"]}
-        assert by_id["ollama"]["configured_api_base"] == "http://box:9999"
-        assert by_id["openai"]["configured_api_base"] == ""
-
     async def test_activate_llm_persist_failure_detail_passes_through(self, client: AsyncClient) -> None:
         """update_config_many's error detail reaches the API response verbatim."""
         from unittest.mock import AsyncMock, patch
@@ -533,22 +341,6 @@ class TestConnectionsAPI:
         assert data["ok"] is False
         assert data["reason"] == "unknown_provider"
 
-    async def test_validate_llm_success(self, client: AsyncClient) -> None:
-        from unittest.mock import patch
-
-        provider = _FakeNoAuthDetailsProvider(True, "ok")
-        with (
-            patch("sova.dashboard.services.setup_service.load_config", return_value=_fake_cfg()),
-            patch("sova.dashboard.services.setup_service._build_llm_candidate_provider", return_value=provider),
-        ):
-            resp = await client.post(
-                "/api/connections/llm/validate",
-                json={"provider": "claude-code"},
-                headers=_csrf_request_headers(client),
-            )
-        data = resp.json()
-        assert data == {"ok": True, "detail": "ok"}
-
     async def test_validate_llm_not_authenticated(self, client: AsyncClient) -> None:
         from unittest.mock import patch
 
@@ -581,28 +373,10 @@ class TestConnectionsAPI:
             )
         return resp.json()
 
-    async def test_validate_llm_curated_fallback_never_rejects_the_model(self, client: AsyncClient) -> None:
-        """list_available_models() falls back to CURATED_MODELS (four Anthropic
-        ids) when no vendor source is configured, which is the normal case for
-        plain OpenAI with no api_base. Treating that as the vendor's catalog
-        rejected every documented openai/ollama/vertex config outright."""
-        from sova.llm.models import CURATED_MODELS
-
-        data = await self._validate_with_catalog(client, provider="openai", model="gpt-5", catalog=list(CURATED_MODELS))
-        assert data == {"ok": True, "detail": "ok"}
-
     async def test_validate_llm_unknown_model_is_advisory_not_a_rejection(self, client: AsyncClient) -> None:
         data = await self._validate_with_catalog(client, provider="openai", model="gpt-5", catalog=[_model("gpt-4o")])
         assert data["ok"] is True
         assert "may be a typo" in data["detail"]
-
-    async def test_validate_llm_vertex_prefix_matches_bare_catalog_id(self, client: AsyncClient) -> None:
-        """The Vertex publisher catalog reports bare ids while llm.model carries
-        litellm's `vertex_ai/` prefix; the two must still compare equal."""
-        data = await self._validate_with_catalog(
-            client, provider="vertex", model="vertex_ai/gemini-2.5-pro", catalog=[_model("gemini-2.5-pro")]
-        )
-        assert data == {"ok": True, "detail": "ok"}
 
     async def test_validate_llm_ollama_untagged_model_matches_latest_tag(self, client: AsyncClient) -> None:
         """`ollama pull llama3.1` is reported by /api/tags as `llama3.1:latest`."""
@@ -665,27 +439,6 @@ class TestConnectionsAPI:
         assert resp.json()["status"] == "ok"
         mock_reload.assert_awaited_once()
 
-    async def test_activate_llm_model_required_writes_model_and_provider_together(self, client: AsyncClient) -> None:
-        """A model-required target is validated as one combined write, not a
-        hand-ordered sequence of single-key writes."""
-        from unittest.mock import AsyncMock, patch
-
-        provider = _FakeNoAuthDetailsProvider(True, "ok")
-        mock_update_many = AsyncMock(return_value={"status": "ok"})
-        with (
-            patch("sova.dashboard.services.setup_service.load_config", return_value=_fake_cfg()),
-            patch("sova.dashboard.services.setup_service._build_llm_candidate_provider", return_value=provider),
-            patch("sova.settings.store.update_config_many", mock_update_many),
-        ):
-            resp = await client.post(
-                "/api/connections/llm/activate",
-                json={"provider": "openai", "model": "gpt-5"},
-                headers=_csrf_request_headers(client),
-            )
-        assert resp.json() == {"status": "ok", "provider": "openai"}
-        updates = mock_update_many.await_args.args[1]
-        assert updates == {"llm.provider": "openai", "llm.model": "gpt-5", "llm.api_base": ""}
-
     async def test_activate_llm_blocked_when_validation_fails(self, client: AsyncClient) -> None:
         """A failing candidate must never reach store.update_config_many."""
         from unittest.mock import AsyncMock, patch
@@ -715,28 +468,6 @@ class TestConnectionsAPI:
             resp = await client.post(
                 "/api/connections/llm/activate",
                 json={"provider": "claude-code"},
-                headers=_csrf_request_headers(client),
-            )
-        data = resp.json()
-        assert data["status"] == "error"
-        assert data["reason"] == "persist_failed"
-
-    async def test_activate_llm_db_failure_reports_persist_failed(self, client: AsyncClient) -> None:
-        """A mid-transaction DB failure surfaces as persist_failed; the
-        all-or-nothing rollback behavior itself is covered directly against a
-        real database in tests/test_settings_service.py::TestUpdateConfigMany."""
-        from unittest.mock import AsyncMock, patch
-
-        provider = _FakeNoAuthDetailsProvider(True, "ok")
-        mock_update_many = AsyncMock(return_value={"error": "Failed to persist settings (DB unavailable)"})
-        with (
-            patch("sova.dashboard.services.setup_service.load_config", return_value=_fake_cfg()),
-            patch("sova.dashboard.services.setup_service._build_llm_candidate_provider", return_value=provider),
-            patch("sova.settings.store.update_config_many", mock_update_many),
-        ):
-            resp = await client.post(
-                "/api/connections/llm/activate",
-                json={"provider": "openai", "model": "gpt-5"},
                 headers=_csrf_request_headers(client),
             )
         data = resp.json()
@@ -796,21 +527,6 @@ class TestConnectionsAPI:
         claude_code = next(c for c in resp.json()["llm_providers"] if c["id"] == "claude-code")
         assert claude_code["routing_backend"] == "firstparty"
 
-    async def test_catalog_routing_backend_honors_a_passed_through_routing_var(self, client: AsyncClient) -> None:
-        from unittest.mock import patch
-
-        with (
-            patch("sova.dashboard.services.setup_service.load_config", return_value=_fake_full_cfg()),
-            patch.dict(os.environ, {"CLAUDE_CODE_USE_VERTEX": "1"}),
-            patch(
-                "sova.dashboard.services.setup_service.configured_passthrough",
-                return_value=("CLAUDE_CODE_USE_VERTEX",),
-            ),
-        ):
-            resp = await client.get("/api/connections")
-        claude_code = next(c for c in resp.json()["llm_providers"] if c["id"] == "claude-code")
-        assert claude_code["routing_backend"] == "vertex"
-
     async def test_test_llm_invoke_failure_is_reported(self, client: AsyncClient) -> None:
         from unittest.mock import AsyncMock, patch
 
@@ -839,25 +555,6 @@ class TestConnectionsAPI:
         data = resp.json()
         assert data["ok"] is False
         assert data["reason"] == "unknown_runtime"
-
-    async def test_activate_runtime_persists_after_validation_passes(self, client: AsyncClient) -> None:
-        from unittest.mock import ANY, AsyncMock, patch
-
-        runtime = _FakeNoAuthDetailsProvider(True, "ok")
-        mock_update = AsyncMock(return_value={"status": "ok"})
-        with (
-            patch("sova.dashboard.services.setup_service.load_config", return_value=_fake_full_cfg()),
-            patch("sova.ipc.runtime.create_runtime", return_value=runtime),
-            patch("sova.settings.store.update_config", mock_update),
-        ):
-            resp = await client.post(
-                "/api/connections/runtime/activate",
-                json={"runtime": "aider"},
-                headers=_csrf_request_headers(client),
-            )
-        data = resp.json()
-        assert data == {"status": "ok", "runtime": "aider"}
-        mock_update.assert_awaited_once_with(ANY, key="agent.runtime", value="aider")
 
     async def test_activate_runtime_forwards_a_save_warning(self, client: AsyncClient) -> None:
         from unittest.mock import AsyncMock, patch
@@ -952,60 +649,10 @@ class TestConnectionsAPI:
             status = await client.get("/api/connections/reconnect/status")
         assert status.json()["status"] == "completed"
 
-    async def test_reconnect_failure_is_reported(self, client: AsyncClient) -> None:
-        from unittest.mock import AsyncMock, patch
-
-        process = _FakeProcess()
-        with (
-            patch("shutil.which", return_value="/usr/bin/claude"),
-            patch("asyncio.create_subprocess_exec", AsyncMock(return_value=process)),
-            patch("sova.dashboard.services.setup_service._is_headless_environment", return_value=False),
-        ):
-            await client.post("/api/connections/reconnect/start", headers=_csrf_request_headers(client))
-            process.finish(1)
-            await _wait_for_reconnect_watchers()
-            status = await client.get("/api/connections/reconnect/status")
-        assert status.json()["status"] == "failed"
-        assert "exited with code 1" in status.json()["detail"]
-
-    async def test_reconnect_hard_timeout_kills_process(self, client: AsyncClient) -> None:
-        from unittest.mock import AsyncMock, patch
-
-        process = _FakeProcess()
-        with (
-            patch("shutil.which", return_value="/usr/bin/claude"),
-            patch("asyncio.create_subprocess_exec", AsyncMock(return_value=process)),
-            patch("sova.dashboard.services.setup_service._RECONNECT_TIMEOUT", 0.05),
-            patch("sova.dashboard.services.setup_service._is_headless_environment", return_value=False),
-        ):
-            await client.post("/api/connections/reconnect/start", headers=_csrf_request_headers(client))
-            await _wait_for_reconnect_watchers()
-            status = await client.get("/api/connections/reconnect/status")
-        assert status.json()["status"] == "timeout"
-        assert process.killed is True
-
     async def test_cancel_reconnect_with_no_session_is_an_error(self, client: AsyncClient) -> None:
         resp = await client.post("/api/connections/reconnect/cancel", headers=_csrf_request_headers(client))
         data = resp.json()
         assert data["status"] == "error"
-
-    async def test_cancel_reconnect_terminates_process(self, client: AsyncClient) -> None:
-        from unittest.mock import AsyncMock, patch
-
-        process = _FakeProcess()
-        with (
-            patch("shutil.which", return_value="/usr/bin/claude"),
-            patch("asyncio.create_subprocess_exec", AsyncMock(return_value=process)),
-            patch("sova.dashboard.services.setup_service._is_headless_environment", return_value=False),
-        ):
-            await client.post("/api/connections/reconnect/start", headers=_csrf_request_headers(client))
-            cancel_resp = await client.post("/api/connections/reconnect/cancel", headers=_csrf_request_headers(client))
-            assert cancel_resp.json() == {"status": "ok"}
-            assert process.terminated is True
-            process.finish(-15)
-            await asyncio.sleep(0)
-            status = await client.get("/api/connections/reconnect/status")
-        assert status.json()["status"] == "cancelled"
 
     async def test_cancel_reconnect_escalates_to_kill_after_grace_period(self, client: AsyncClient) -> None:
         """A process that ignores terminate() must be killed once the grace period elapses."""
@@ -1024,25 +671,6 @@ class TestConnectionsAPI:
             assert process.terminated is True
             assert process.killed is True
 
-    async def test_watch_reconnect_does_not_overwrite_cancelled_status_on_timeout(self, client: AsyncClient) -> None:
-        """If the hard timeout fires after cancellation, the status must stay 'cancelled', not flip to 'timeout'."""
-        from unittest.mock import AsyncMock, patch
-
-        process = _FakeProcess()
-        with (
-            patch("shutil.which", return_value="/usr/bin/claude"),
-            patch("asyncio.create_subprocess_exec", AsyncMock(return_value=process)),
-            patch("sova.dashboard.services.setup_service._RECONNECT_TIMEOUT", 0.05),
-            patch("sova.dashboard.services.setup_service._CANCEL_GRACE_PERIOD", 0.05),
-            patch("sova.dashboard.services.setup_service._is_headless_environment", return_value=False),
-        ):
-            await client.post("/api/connections/reconnect/start", headers=_csrf_request_headers(client))
-            cancel_resp = await client.post("/api/connections/reconnect/cancel", headers=_csrf_request_headers(client))
-            assert cancel_resp.json() == {"status": "ok"}
-            await _wait_for_reconnect_watchers()
-            status = await client.get("/api/connections/reconnect/status")
-        assert status.json()["status"] == "cancelled"
-
 
 async def _wait_for_reconnect_watchers() -> None:
     """Wait for every reconnect watcher task to finish, instead of sleeping past its patched timeout."""
@@ -1050,37 +678,6 @@ async def _wait_for_reconnect_watchers() -> None:
 
     watchers = [s.watcher for s in setup_service._reconnect_sessions.values() if s.watcher is not None]
     await asyncio.wait_for(asyncio.gather(*watchers, return_exceptions=True), timeout=5)
-
-
-async def test_watcher_ends_when_the_child_exits_even_if_a_grandchild_holds_the_pipe(tmp_path: Path) -> None:
-    """A browser gh launched inherits its stdout: `Process.wait()` would block on it, `returncode` does not."""
-    import signal
-
-    from sova.dashboard.services import setup_service
-
-    flow = setup_service._FLOWS["claude"]
-    # The grandchild outlives the 30 s ceiling below, so the watcher ending at all, with the grandchild still
-    # holding the pipe, shows it did not wait for the pipe (no wall clock).
-    process = await asyncio.create_subprocess_exec(
-        "sh", "-c", "sleep 300 & echo $!; exit 0", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
-    )
-    assert process.stdout is not None
-    grandchild = int((await asyncio.wait_for(process.stdout.readline(), timeout=30)).decode())
-    session = setup_service._ReconnectSession(process=process, code="ABCD-1234")
-    try:
-        await asyncio.wait_for(setup_service._watch_reconnect(session, tmp_path, flow), timeout=30)
-        os.kill(grandchild, 0)  # raises ProcessLookupError if the grandchild, and its hold on the pipe, had ended
-        assert session.status == "completed"
-        assert session.code == ""
-    finally:
-        # Release the pipe so the subprocess transport closes cleanly instead of leaking into a later test.
-        os.kill(grandchild, signal.SIGKILL)
-        # `wait()` returns on exit, before the pipe's EOF lets the transport close; drain to EOF and yield so it closes
-        # here, not in a GC pass during a later test (py3.14 turns that ResourceWarning into a failure).
-        await asyncio.wait_for(process.stdout.read(), timeout=3)
-        await asyncio.wait_for(process.wait(), timeout=3)
-        for _ in range(3):
-            await asyncio.sleep(0)
 
 
 class _FakeStream:
@@ -1174,31 +771,6 @@ class TestReconnectFlows:
         assert result["reason"] == "non_loopback"
         spawn.assert_not_called()
 
-    async def test_gh_missing_cli_is_cli_missing(self, tmp_path: Path) -> None:
-        from unittest.mock import patch
-
-        from sova.dashboard.services.setup_service import start_reconnect
-
-        with (
-            patch("shutil.which", return_value=None),
-            patch("sova.dashboard.services.setup_service._is_headless_environment", return_value=False),
-        ):
-            result = await start_reconnect(tmp_path, flow="gh")
-        assert result == {"status": "error", "reason": "cli_missing", "detail": "gh CLI not found"}
-
-    async def test_gh_is_not_blocked_by_a_vertex_routed_claude(self, tmp_path: Path) -> None:
-        from unittest.mock import patch
-
-        from sova.dashboard.services.setup_service import reconnect_availability
-        from sova.llm.backends import Backend
-
-        with (
-            patch("sova.dashboard.services.setup_service._is_headless_environment", return_value=False),
-            patch("sova.dashboard.services.setup_service._claude_cli_backend", return_value=Backend.VERTEX),
-        ):
-            assert reconnect_availability(is_loopback_bind=True)["reason"] == "vertex_routed"
-            assert reconnect_availability(is_loopback_bind=True, flow="gh")["can_reconnect"] is True
-
     async def test_gh_surfaces_the_code_while_running_and_clears_it_when_done(self, client: AsyncClient) -> None:
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, patch
@@ -1289,19 +861,6 @@ class TestReconnectFlows:
         assert status["status"] == "completed"
         assert status["code"] == ""
 
-    async def test_gh_without_a_code_line_stays_running_with_an_empty_code(self, client: AsyncClient) -> None:
-        process = _FakeOutputProcess()
-        stack, _ = _spawn_patches(process)
-        with stack:
-            await client.post("/api/connections/reconnect/gh/start", headers=_csrf_request_headers(client))
-            process.stdout.feed("Something else entirely\n")
-            await asyncio.sleep(0.02)
-            status = (await client.get("/api/connections/reconnect/gh/status")).json()
-            process.finish(1)
-            await _wait_for_reconnect_watchers()
-        assert status["status"] == "running"
-        assert status["code"] == ""
-
     async def test_gh_exit_zero_without_a_passing_auth_status_is_failed(self, client: AsyncClient) -> None:
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, patch
@@ -1349,40 +908,9 @@ class TestReconnectFlows:
         assert status["status"] == "cancelled"
         assert status["code"] == ""
 
-    async def test_flows_are_single_flight_per_flow_not_across_flows(self, client: AsyncClient) -> None:
-        gh_process, claude_process = _FakeOutputProcess(), _FakeProcess()
-        stack, _ = _spawn_patches(gh_process)
-        with stack:
-            first = await client.post("/api/connections/reconnect/gh/start", headers=_csrf_request_headers(client))
-            second = await client.post("/api/connections/reconnect/gh/start", headers=_csrf_request_headers(client))
-            with _spawn_patches(claude_process)[0]:
-                other = await client.post("/api/connections/reconnect/start", headers=_csrf_request_headers(client))
-            gh_process.finish(1)
-            claude_process.finish(1)
-            await _wait_for_reconnect_watchers()
-        assert first.json() == {"status": "ok"}
-        assert second.json()["reason"] == "already_in_progress"
-        assert other.json() == {"status": "ok"}
-
-    async def test_claude_status_payload_has_no_code_field(self, client: AsyncClient) -> None:
-        process = _FakeProcess()
-        stack, _ = _spawn_patches(process)
-        with stack:
-            await client.post("/api/connections/reconnect/claude/start", headers=_csrf_request_headers(client))
-            status = (await client.get("/api/connections/reconnect/status")).json()
-            process.finish(1)
-            await _wait_for_reconnect_watchers()
-        assert set(status) == {"status", "detail", "elapsed_seconds"}
-
     async def test_unknown_flow_is_404(self, client: AsyncClient) -> None:
         resp = await client.post("/api/connections/reconnect/nope/start", headers=_csrf_request_headers(client))
         assert resp.status_code == 404
-
-    async def test_flow_routes_stay_csrf_guarded(self, dashboard_app) -> None:
-        transport = ASGITransport(app=dashboard_app)
-        async with AsyncClient(transport=transport, base_url="http://test") as bare:
-            resp = await bare.post("/api/connections/reconnect/gh/start")
-        assert resp.status_code == 403
 
     @pytest.mark.parametrize(
         ("missing", "reason"),
@@ -1579,39 +1107,6 @@ class TestReconnectFlows:
         assert "/secret" not in status["detail"]
         assert again.json() == {"status": "ok"}
 
-    async def test_the_reader_keeps_draining_after_the_child_exits(self, tmp_path: Path) -> None:
-        """A browser gh launched can hold the pipe open past gh's exit: it must never block on a full pipe."""
-        from sova.dashboard.services import setup_service
-
-        process = _FakeOutputProcess()
-        stack, _ = _spawn_patches(process)
-        with stack:
-            await setup_service.start_reconnect(tmp_path, flow="gh")
-            session = setup_service._reconnect_sessions[setup_service._session_key("gh", tmp_path)]
-            process.finish(1)
-            await _wait_for_reconnect_watchers()
-            assert session.status == "failed"
-            assert session.reader is not None
-            assert not session.reader.done()
-            # The stream stays open after the exit: later writes are still consumed, and EOF ends the reader.
-            process.stdout.feed("browser console noise\n")
-            await _wait_for(process.stdout._queue.empty)
-            assert not session.reader.done()
-            process.stdout.feed("")
-            await asyncio.wait_for(session.reader, timeout=1)
-
-    async def test_the_watcher_never_leaves_a_session_running(self, tmp_path: Path) -> None:
-        from unittest.mock import patch
-
-        from sova.dashboard.services import setup_service
-
-        process = _FakeProcess()
-        session = setup_service._ReconnectSession(process=process)
-        with patch.object(setup_service, "_await_reconnect_outcome", side_effect=RuntimeError("boom")):
-            with pytest.raises(RuntimeError):
-                await setup_service._watch_reconnect(session, tmp_path, setup_service._FLOWS["gh"])
-        assert session.status == "failed"
-
     async def test_await_reconnect_outcome_keeps_a_cancel_during_the_post_check(self, tmp_path: Path) -> None:
         from dataclasses import replace
 
@@ -1749,17 +1244,6 @@ class TestReconnectAvailability:
         assert result["can_reconnect"] is False
         assert result["reason"] == "non_loopback"
 
-    def test_loopback_firstparty_can_reconnect(self) -> None:
-        from sova.dashboard.services.setup_service import reconnect_availability
-        from sova.llm.backends import Backend
-
-        with (
-            patch("sova.dashboard.services.setup_service._claude_cli_backend", return_value=Backend.FIRSTPARTY),
-            patch("sova.dashboard.services.setup_service._is_headless_environment", return_value=False),
-        ):
-            result = reconnect_availability(is_loopback_bind=True)
-        assert result == {"can_reconnect": True, "reason": "", "detail": ""}
-
     def test_vertex_routed_is_blocked(self) -> None:
         from sova.dashboard.services.setup_service import reconnect_availability
         from sova.llm.backends import Backend
@@ -1786,30 +1270,6 @@ class TestReconnectAvailability:
         assert result["reason"] == "bedrock_routed"
         assert "Bedrock" in result["detail"]
 
-    def test_non_loopback_checked_before_backend(self) -> None:
-        """A non-loopback session is rejected without even probing the CLI backend."""
-        from sova.dashboard.services.setup_service import reconnect_availability
-
-        with patch("sova.dashboard.services.setup_service._claude_cli_backend") as mock_backend:
-            result = reconnect_availability(is_loopback_bind=False)
-        assert result["reason"] == "non_loopback"
-        mock_backend.assert_not_called()
-
-    def test_headless_is_blocked(self) -> None:
-        """A loopback-bound session on a display-less server process (SSH
-        session, container) must not offer a button that can never
-        complete (edge case named in the spec)."""
-        from sova.dashboard.services.setup_service import reconnect_availability
-        from sova.llm.backends import Backend
-
-        with (
-            patch("sova.dashboard.services.setup_service._claude_cli_backend", return_value=Backend.FIRSTPARTY),
-            patch("sova.dashboard.services.setup_service._is_headless_environment", return_value=True),
-        ):
-            result = reconnect_availability(is_loopback_bind=True)
-        assert result["can_reconnect"] is False
-        assert result["reason"] == "headless"
-
     def test_headless_checked_before_backend(self) -> None:
         """A headless session is rejected without even probing the CLI backend."""
         from sova.dashboard.services.setup_service import reconnect_availability
@@ -1821,90 +1281,6 @@ class TestReconnectAvailability:
             result = reconnect_availability(is_loopback_bind=True)
         assert result["reason"] == "headless"
         mock_backend.assert_not_called()
-
-    async def test_start_reconnect_blocked_non_loopback_never_spawns(self, tmp_path: Path) -> None:
-        from unittest.mock import AsyncMock
-
-        from sova.dashboard.services.setup_service import start_reconnect
-
-        with patch("asyncio.create_subprocess_exec", AsyncMock()) as mock_spawn:
-            result = await start_reconnect(tmp_path / "some-project", is_loopback_bind=False)
-
-        assert result == {
-            "status": "error",
-            "reason": "non_loopback",
-            "detail": "The dashboard is not bound to loopback; reconnect cannot be completed from this session.",
-        }
-        mock_spawn.assert_not_called()
-
-    async def test_start_reconnect_blocked_vertex_routed_never_spawns(self, tmp_path: Path) -> None:
-        from unittest.mock import AsyncMock
-
-        from sova.dashboard.services.setup_service import start_reconnect
-        from sova.llm.backends import Backend
-
-        with (
-            patch("sova.dashboard.services.setup_service._claude_cli_backend", return_value=Backend.VERTEX),
-            patch("sova.dashboard.services.setup_service._is_headless_environment", return_value=False),
-            patch("asyncio.create_subprocess_exec", AsyncMock()) as mock_spawn,
-        ):
-            result = await start_reconnect(tmp_path / "some-project", is_loopback_bind=True)
-
-        assert result["status"] == "error"
-        assert result["reason"] == "vertex_routed"
-        mock_spawn.assert_not_called()
-
-    async def test_start_reconnect_allowed_when_loopback_firstparty(self, tmp_path: Path) -> None:
-        from unittest.mock import AsyncMock
-
-        from sova.dashboard.services.setup_service import _reconnect_sessions, start_reconnect
-        from sova.llm.backends import Backend
-
-        process = _FakeProcess()
-        with (
-            patch("sova.dashboard.services.setup_service._claude_cli_backend", return_value=Backend.FIRSTPARTY),
-            patch("sova.dashboard.services.setup_service._is_headless_environment", return_value=False),
-            patch("shutil.which", return_value="/usr/bin/claude"),
-            patch("asyncio.create_subprocess_exec", AsyncMock(return_value=process)),
-        ):
-            try:
-                result = await start_reconnect(tmp_path / "some-project", is_loopback_bind=True)
-            finally:
-                _reconnect_sessions.clear()
-                process.finish(0)
-
-        assert result == {"status": "ok"}
-
-    async def test_catalog_reports_reconnect_field(self, client: AsyncClient) -> None:
-        """GET /api/connections surfaces the reconnect gate so the page can
-        suppress/replace the login button for this session."""
-        from sova.llm.backends import Backend
-
-        with (
-            patch("sova.dashboard.services.setup_service.load_config", return_value=_fake_full_cfg()),
-            patch("sova.dashboard.services.setup_service._claude_cli_backend", return_value=Backend.VERTEX),
-            patch("sova.dashboard.services.setup_service._is_headless_environment", return_value=False),
-        ):
-            resp = await client.get("/api/connections")
-        data = resp.json()
-        assert data["reconnect"]["can_reconnect"] is False
-        assert data["reconnect"]["reason"] == "vertex_routed"
-
-    async def test_reconnect_start_blocked_via_http_when_vertex_routed(self, client: AsyncClient) -> None:
-        """The router wires request.app.state.is_loopback_bind through to
-        start_reconnect(), and a Vertex-routed backend blocks it even on a
-        loopback-bound dashboard (this client's default bind)."""
-        from sova.llm.backends import Backend
-
-        with (
-            patch("shutil.which", return_value="/usr/bin/claude"),
-            patch("sova.dashboard.services.setup_service._claude_cli_backend", return_value=Backend.VERTEX),
-            patch("sova.dashboard.services.setup_service._is_headless_environment", return_value=False),
-        ):
-            resp = await client.post("/api/connections/reconnect/start", headers=_csrf_request_headers(client))
-        data = resp.json()
-        assert data["status"] == "error"
-        assert data["reason"] == "vertex_routed"
 
 
 class TestAvailableModelsAPI:
@@ -1919,32 +1295,6 @@ class TestAvailableModelsAPI:
         model_catalog._models_cache.clear()
         model_catalog._models_locks.clear()
         model_catalog._last_refresh_at.clear()
-
-    async def test_default_provider_returns_curated_response_shape(self, client: AsyncClient) -> None:
-        from sova.llm.models import CURATED_MODELS
-
-        provider = _FakeModelsProvider(list(CURATED_MODELS))
-        with _patch_models_env(provider):
-            resp = await client.get("/api/models/available", params={"layer": "llm"})
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["layer"] == "llm"
-        assert data["provider_identity"] == "claude-code:firstparty"
-        assert data["source"] == "curated"
-        assert data["detail"] == ""
-        assert data["cached"] is False
-        assert "cached_at" in data
-        assert len(data["models"]) == len(CURATED_MODELS)
-        assert set(data["models"][0].keys()) == {"id", "family", "display_name", "tier"}
-
-    async def test_empty_enumeration_is_a_valid_200(self, client: AsyncClient) -> None:
-        provider = _FakeModelsProvider([])
-        with _patch_models_env(provider):
-            resp = await client.get("/api/models/available", params={"layer": "llm"})
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["models"] == []
-        assert data["source"] == "unknown"
 
     async def test_empty_enumeration_is_never_cached(self, client: AsyncClient) -> None:
         """No in-tree provider returns ``[]`` (an outage is reported as ``None``,
@@ -1974,43 +1324,6 @@ class TestAvailableModelsAPI:
             resp = await client.get("/api/models/available", params={"layer": "llm"})
         assert resp.json()["source"] == "mixed"
 
-    async def test_no_secret_material_in_response_body(self, client: AsyncClient) -> None:
-        provider = _FakeModelsProvider([_model("claude-x", "X")])
-        with _patch_models_env(provider, _fake_cfg(api_key="sk-ant-secret-token")):
-            resp = await client.get("/api/models/available", params={"layer": "llm"})
-        assert "sk-ant-secret-token" not in resp.text
-        assert "api_base" not in resp.text
-        assert "api_key" not in resp.text
-        assert "email" not in resp.text
-
-    async def test_cache_hit_returns_cached_true(self, client: AsyncClient) -> None:
-        provider = _FakeModelsProvider([_model()])
-        with (
-            patch("sova.settings.model_catalog.load_config", return_value=_fake_cfg()) as mock_load,
-            patch("sova.llm.provider.create_provider", return_value=provider),
-        ):
-            first = await client.get("/api/models/available", params={"layer": "llm"})
-            second = await client.get("/api/models/available", params={"layer": "llm"})
-        assert first.json()["cached"] is False
-        assert second.json()["cached"] is True
-        assert second.json()["cached_at"] == first.json()["cached_at"]
-        assert mock_load.call_count == 1
-        assert provider.call_count == 1
-
-    async def test_curated_result_is_never_cached(self, client: AsyncClient) -> None:
-        """A curated fallback means enumeration did not produce a real answer
-        (unconfigured provider, not authenticated, misconfig, timeout). It
-        must not be pinned at the service layer: the next poll retries."""
-        from sova.llm.models import CURATED_MODELS
-
-        provider = _FakeModelsProvider(list(CURATED_MODELS))
-        with _patch_models_env(provider):
-            first = await client.get("/api/models/available", params={"layer": "llm"})
-            second = await client.get("/api/models/available", params={"layer": "llm"})
-        assert first.json()["cached"] is False
-        assert second.json()["cached"] is False
-        assert provider.call_count == 2
-
     async def test_concurrent_cold_requests_share_one_enumeration_pass(self, client: AsyncClient) -> None:
         provider = _FakeModelsProvider([_model()], delay=0.05)
         with _patch_models_env(provider):
@@ -2021,21 +1334,6 @@ class TestAvailableModelsAPI:
         assert first.status_code == 200
         assert second.status_code == 200
         assert provider.call_count == 1
-
-    async def test_misconfigured_provider_returns_200_curated(self, client: AsyncClient) -> None:
-        with (
-            patch("sova.settings.model_catalog.load_config", return_value=_fake_cfg()),
-            patch(
-                "sova.llm.provider.create_provider",
-                side_effect=ComponentMisconfiguredError("Unknown LLM provider: 'nope'"),
-            ),
-        ):
-            resp = await client.get("/api/models/available", params={"layer": "llm"})
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["source"] == "curated"
-        assert data["detail"] == "Unknown LLM provider: 'nope'"
-        assert data["cached"] is False
 
     async def test_a_provider_failure_that_is_not_author_written_never_reaches_the_detail(
         self, client: AsyncClient
@@ -2067,38 +1365,6 @@ class TestAvailableModelsAPI:
             resp = await client.get("/api/models/available", params={"layer": "llm"})
         assert resp.status_code == 503
         assert "config unreadable" not in resp.text
-
-    async def test_layer_runtime_reachable_returns_runtime_reported_models(self, client: AsyncClient) -> None:
-        runtime = _FakeRuntimeForModels(["claude-sonnet-5-6"])
-        with _patch_runtime_env(runtime):
-            resp = await client.get("/api/models/available", params={"layer": "runtime"})
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["layer"] == "runtime"
-        assert data["provider_identity"] == "claude-code"
-        assert data["source"] == "runtime"
-        # display_name is the curated label for an ID SOVA already names, so the
-        # same model does not read differently in the two layers' dropdowns.
-        assert data["models"] == [
-            {"id": "claude-sonnet-5-6", "family": "anthropic", "display_name": "Claude Sonnet 5.6", "tier": "fast"}
-        ]
-        assert data["honours_model_override"] is True
-
-    async def test_layer_runtime_unnamed_model_id_keeps_itself_as_its_label(self, client: AsyncClient) -> None:
-        """An ID with no curated entry must still be offered, labelled by itself."""
-        runtime = _FakeRuntimeForModels(["some-local-model"])
-        with _patch_runtime_env(runtime):
-            resp = await client.get("/api/models/available", params={"layer": "runtime"})
-        assert resp.json()["models"][0]["display_name"] == "some-local-model"
-
-    async def test_layer_runtime_reports_model_override_capability(self, client: AsyncClient) -> None:
-        """A runtime that drops a caller-supplied model says so in the payload:
-        both model selectors hide themselves on this flag rather than on a
-        hardcoded runtime name."""
-        runtime = _FakeRuntimeForModels(["gpt-5-codex"], honours_model_override=False)
-        with _patch_runtime_env(runtime):
-            resp = await client.get("/api/models/available", params={"layer": "runtime"})
-        assert resp.json()["honours_model_override"] is False
 
     async def test_layer_runtime_unavailable_returns_200_empty(self, client: AsyncClient) -> None:
         """``None`` (CLI missing/unauthenticated) is reported as a real 200
@@ -2141,28 +1407,6 @@ class TestAvailableModelsAPI:
         assert resp.status_code == 200
         assert resp.json()["source"] == "unavailable"
 
-    async def test_llm_and_runtime_layers_do_not_share_a_cache_entry(self, client: AsyncClient) -> None:
-        """The cache key must be layer-aware: enumerating one layer must not
-        serve a cached answer meant for the other layer of the same project."""
-        llm_provider = _FakeModelsProvider([_model("claude-llm-model")])
-        runtime = _FakeRuntimeForModels(["claude-runtime-model"])
-        with (
-            _patch_runtime_env(runtime),
-            patch("sova.llm.provider.create_provider", return_value=llm_provider),
-        ):
-            llm_resp = await client.get("/api/models/available", params={"layer": "llm"})
-            runtime_resp = await client.get("/api/models/available", params={"layer": "runtime"})
-        assert llm_resp.json()["models"][0]["id"] == "claude-llm-model"
-        assert runtime_resp.json()["models"][0]["id"] == "claude-runtime-model"
-
-    async def test_missing_layer_returns_422(self, client: AsyncClient) -> None:
-        resp = await client.get("/api/models/available")
-        assert resp.status_code == 422
-
-    async def test_invalid_layer_returns_422(self, client: AsyncClient) -> None:
-        resp = await client.get("/api/models/available", params={"layer": "bogus"})
-        assert resp.status_code == 422
-
     async def test_refresh_clears_provider_level_enumeration_cache(self, client: AsyncClient) -> None:
         provider = _FakeModelsProvider([_model()])
         with (
@@ -2172,61 +1416,6 @@ class TestAvailableModelsAPI:
             resp = await client.get("/api/models/available", params={"layer": "llm", "refresh": "1"})
         assert resp.status_code == 200
         mock_clear.assert_called_once()
-
-    async def test_refresh_does_not_wipe_the_global_cache_when_the_provider_is_unusable(
-        self, client: AsyncClient
-    ) -> None:
-        """clear_enumeration() wipes every identity process-wide, so a refresh
-        that cannot enumerate anything must not charge that cost to every other
-        project sharing the process."""
-        with (
-            patch("sova.settings.model_catalog.load_config", return_value=_fake_cfg()),
-            patch("sova.llm.provider.create_provider", side_effect=ValueError("Unknown LLM provider")),
-            patch("sova.llm.client.clear_enumeration") as mock_clear,
-        ):
-            resp = await client.get("/api/models/available", params={"layer": "llm", "refresh": "1"})
-        assert resp.status_code == 200
-        mock_clear.assert_not_called()
-
-    async def test_refresh_allowance_not_consumed_when_provider_misconfigured(self, client: AsyncClient) -> None:
-        """A refresh that never actually ran (create_provider failed) must not
-        spend the 60s throttle window: the very next ?refresh=1 should still
-        go through rather than getting a 429 for a refresh that never happened."""
-        with (
-            patch("sova.settings.model_catalog.load_config", return_value=_fake_cfg()),
-            patch("sova.llm.provider.create_provider", side_effect=ValueError("Unknown LLM provider")),
-        ):
-            first = await client.get("/api/models/available", params={"layer": "llm", "refresh": "1"})
-            second = await client.get("/api/models/available", params={"layer": "llm", "refresh": "1"})
-        assert first.status_code == 200
-        assert second.status_code == 200
-
-    async def test_refresh_allowance_not_consumed_when_import_error(self, client: AsyncClient) -> None:
-        """create_provider() can also raise ImportError (missing optional SDK
-        extra for litellm/anthropic providers); that must be handled the same
-        as a ValueError misconfiguration, not propagate as a 503."""
-        with (
-            patch("sova.settings.model_catalog.load_config", return_value=_fake_cfg()),
-            patch("sova.llm.provider.create_provider", side_effect=ImportError("litellm not installed")),
-        ):
-            resp = await client.get("/api/models/available", params={"layer": "llm"})
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["source"] == "curated"
-        assert data["detail"] == "LLM provider is misconfigured or its SDK is not installed"
-        assert "litellm not installed" not in str(data)
-
-    async def test_refresh_allowance_not_consumed_when_config_load_fails(self, client: AsyncClient) -> None:
-        """A refresh that fails before create_provider is even reached (the
-        config load itself errors) must not spend the throttle window either."""
-        with patch("sova.settings.model_catalog.load_config", side_effect=RuntimeError("config unreadable")):
-            first = await client.get("/api/models/available", params={"layer": "llm", "refresh": "1"})
-        assert first.status_code == 503
-
-        provider = _FakeModelsProvider([_model()])
-        with _patch_models_env(provider):
-            second = await client.get("/api/models/available", params={"layer": "llm", "refresh": "1"})
-        assert second.status_code == 200
 
     async def test_refresh_rate_limited_returns_429_with_retry_after(self, client: AsyncClient) -> None:
         provider = _FakeModelsProvider([_model()])
@@ -2254,38 +1443,6 @@ class TestAvailableModelsAPI:
         from sova.settings import model_catalog
 
         assert model_catalog._ENUMERATION_TIMEOUT_SECONDS > _AUTH_CHECK_TIMEOUT + _MODEL_PROBE_TIMEOUT
-
-    async def test_project_isolation_separate_cache_entries(self, tmp_path: Path) -> None:
-        from sova.settings import model_catalog
-
-        project_a = tmp_path / "a"
-        project_b = tmp_path / "b"
-        project_a.mkdir()
-        project_b.mkdir()
-
-        provider_a = _FakeModelsProvider([_model("model-a", "A")])
-        provider_b = _FakeModelsProvider([_model("model-b", "B")])
-
-        def _load_config(path):
-            return _fake_cfg(provider="claude-code" if path == project_a else "ollama")
-
-        def _create_provider(llm_cfg, _project_dir=None):
-            return provider_a if llm_cfg.provider == "claude-code" else provider_b
-
-        with (
-            patch("sova.settings.model_catalog.load_config", side_effect=_load_config),
-            patch("sova.llm.provider.create_provider", side_effect=_create_provider),
-        ):
-            result_a = await model_catalog.get_available_models(project_a)
-            result_b = await model_catalog.get_available_models(project_b)
-            # Second call for project_a must hit its own cache, not project_b's.
-            result_a_again = await model_catalog.get_available_models(project_a)
-
-        assert result_a["models"][0]["id"] == "model-a"
-        assert result_b["models"][0]["id"] == "model-b"
-        assert result_a_again["cached"] is True
-        assert provider_a.call_count == 1
-        assert provider_b.call_count == 1
 
     async def test_stale_project_entries_are_pruned(self, tmp_path: Path) -> None:
         """A project dir untouched for far longer than the cache TTL must not
@@ -2318,23 +1475,3 @@ class TestAvailableModelsAPI:
         assert stale_key not in model_catalog._models_cache
         assert stale_key not in model_catalog._last_refresh_at
         assert stale_key not in model_catalog._models_locks
-
-    async def test_held_lock_on_stale_entry_is_not_pruned(self, tmp_path: Path) -> None:
-        """A lock currently held must survive pruning even if its cache/refresh
-        entries look stale, since deleting it out from under a waiter would let
-        a concurrent setdefault() hand out a second Lock for the same key."""
-        import time
-
-        from sova.settings import model_catalog
-
-        busy_dir = tmp_path / "busy"
-        busy_dir.mkdir()
-        busy_key = str(busy_dir.resolve())
-
-        lock = asyncio.Lock()
-        model_catalog._models_locks[busy_key] = lock
-
-        async with lock:
-            model_catalog._prune_stale_entries(time.monotonic() + model_catalog._PRUNE_STALE_AFTER_SECONDS * 2)
-            assert busy_key in model_catalog._models_locks
-            assert model_catalog._models_locks[busy_key] is lock

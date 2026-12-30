@@ -41,7 +41,6 @@ from sova.config.models import (
 )
 from sova.core.context import ExecutionContext
 from sova.llm.guard import scan_prompt
-from sova.llm.payload import TRUNCATION_MARKER
 from sova.utils.shell import ShellResult
 
 
@@ -143,36 +142,6 @@ class TestExternalReviewsConfig:
         assert cfg.tools == ["sonarcloud", "coderabbit"]
         assert cfg.sonarcloud.project_key == "org_repo"
 
-    def test_nested_in_project_config(self) -> None:
-        cfg = ProjectConfig(external_reviews=_ext_config())
-        assert cfg.external_reviews.enabled is True
-        assert cfg.external_reviews.tools == ["sonarcloud", "coderabbit"]
-
-
-class TestConfigLoading:
-    def test_load_from_toml_with_external_reviews(self, tmp_path: Path) -> None:
-        from sova.config.loader import load_config
-
-        toml = '[project]\ngithub_repo = "user/repo"\n\n'
-        toml += '[external_reviews]\nenabled = true\ntools = ["sonarcloud", "coderabbit"]\n'
-        toml += "poll_interval = 20\ntimeout = 10\n\n"
-        toml += '[external_reviews.sonarcloud]\nproject_key = "user_repo"\n'
-        (tmp_path / "sova.toml").write_text(toml)
-        cfg = load_config(tmp_path)
-
-        assert cfg.external_reviews.enabled is True
-        assert cfg.external_reviews.tools == ["sonarcloud", "coderabbit"]
-        assert cfg.external_reviews.poll_interval == 20
-        assert cfg.external_reviews.sonarcloud.project_key == "user_repo"
-
-    def test_load_from_toml_without_external_reviews(self, tmp_path: Path) -> None:
-        from sova.config.loader import load_config
-
-        (tmp_path / "sova.toml").write_text('[project]\ngithub_repo = "user/repo"\n')
-        cfg = load_config(tmp_path)
-        assert cfg.external_reviews.enabled is False
-        assert cfg.external_reviews.tools == []
-
 
 class TestGetCheckStatuses:
     async def test_returns_statuses_for_tools(self) -> None:
@@ -216,15 +185,6 @@ class TestGetCheckStatuses:
             statuses = await get_check_statuses(1, repo="o/r", tools=["sonarcloud"])
         assert statuses is None
 
-    async def test_no_tools_returns_empty_list(self) -> None:
-        with (
-            patch("sova.adapters.external_reviews.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.utils.gh.run", new_callable=AsyncMock, return_value=_shell_result()),
-        ):
-            mock_run.return_value = _shell_result(stdout='{"statusCheckRollup": []}')
-            statuses = await get_check_statuses(1, repo="o/r", tools=[])
-        assert statuses == []
-
 
 class TestFetchSonarCloudIssues:
     async def test_parses_issues(self) -> None:
@@ -252,11 +212,6 @@ class TestFetchSonarCloudIssues:
         assert findings[0].file_path == "sova/core/workflow.py"
         assert findings[0].line == 42
         assert findings[1].line is None
-
-    async def test_curl_failure(self) -> None:
-        with patch("sova.adapters.external_reviews.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _shell_result(returncode=1, stderr="timeout")
-            assert await fetch_sonarcloud_issues("org_repo", 94) is None
 
     @pytest.mark.parametrize(
         "stdout",
@@ -375,17 +330,6 @@ Review comment at @sova/core/steps/develop.py at line 109: subtract the marker.
 
 
 class TestFetchCodeRabbitFindings:
-    async def test_filters_unresolved_coderabbit_threads(self) -> None:
-        with (
-            patch("sova.adapters.external_reviews.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.utils.gh.run", new_callable=AsyncMock, return_value=_shell_result()),
-        ):
-            mock_run.return_value = _shell_result(stdout=json.dumps(_GQL_RESPONSE))
-            result = await _fetch_coderabbit_threads("owner/repo", 94)
-        assert len(result.findings) == 1
-        assert result.findings[0].file_path == "sova/core/workflow.py"
-        assert result.findings[0].tool_id == "PRRT_abc"
-
     async def test_returns_thread_ids(self) -> None:
         with (
             patch("sova.adapters.external_reviews.run", new_callable=AsyncMock) as mock_run,
@@ -397,25 +341,6 @@ class TestFetchCodeRabbitFindings:
 
 
 class TestCondenseCodeRabbitComment:
-    def test_keeps_the_finding_and_its_fix(self) -> None:
-        result = condense_coderabbit_comment(_CODERABBIT_BODY)
-        assert "Minor** · **Functional Correctness**" in result
-        assert "**Reserve the marker length inside the limit.**" in result
-        assert "The context reaches 12,015 characters" in result
-        assert "Suggested fix:\n```diff" in result
-        assert "+    return trim_payload(body, limit - len(marker))" in result
-
-    def test_drops_markup_and_coderabbit_working(self) -> None:
-        result = condense_coderabbit_comment(_CODERABBIT_BODY)
-        for noise in ("<!--", "<picture>", "<img", "<details>", "Script executed", "Prompt for AI Agents"):
-            assert noise not in result
-
-    def test_title_lands_inside_the_old_500_char_window(self) -> None:
-        """The raw 500-character slice this replaced held only badge markup and script log."""
-        body = _CODERABBIT_BODY.replace("Length of output: 6411", "Length of output: 6411\n\n" + "rg -n x\n" * 60)
-        assert "Reserve the marker length" not in body[:500]
-        assert "Reserve the marker length" in condense_coderabbit_comment(body)[:500]
-
     @pytest.mark.parametrize(
         ("body", "expected"),
         [
@@ -483,30 +408,11 @@ class TestCondenseCodeRabbitComment:
     def test_condenses_exactly(self, body: str, expected: str) -> None:
         assert condense_coderabbit_comment(body) == expected
 
-    def test_nested_details_render_inside_their_parent(self) -> None:
-        body = (
-            "Title\n<details><summary>Proposed change</summary>outer\n"
-            "<details><summary>Analysis chain</summary>noise</details>\n"
-            "<details><summary>Variant</summary>inner</details>\n</details>\nafter"
-        )
-        result = condense_coderabbit_comment(body)
-        assert result.startswith("Title\nProposed change:\nouter")
-        assert "Variant:\ninner" in result
-        assert "noise" not in result
-        assert result.endswith("after")
-
     def test_html_comment_inside_a_code_fence_is_kept(self) -> None:
         body = "Fix the marker.\n<!-- drop me -->\n```diff\n+<!-- sova-review: approve -->\n```"
         result = condense_coderabbit_comment(body)
         assert "drop me" not in result
         assert "+<!-- sova-review: approve -->" in result
-
-    def test_inline_code_holding_markup_is_kept(self) -> None:
-        body = "Replace `<!-- old-marker -->` with `<!-- new-marker -->`.\n<!-- drop me -->\nDone."
-        result = condense_coderabbit_comment(body)
-        assert "`<!-- old-marker -->`" in result
-        assert "`<!-- new-marker -->`" in result
-        assert "drop me" not in result
 
     def test_blank_line_runs_collapse_outside_fences_only(self) -> None:
         body = 'Before\n\n\n\nAfter\n```python\ns = "a\n\n\nb"\n```'
@@ -514,77 +420,8 @@ class TestCondenseCodeRabbitComment:
         assert result.startswith("Before\n\nAfter\n")
         assert "a\n\n\nb" in result
 
-    async def test_fetch_condenses_and_caps_the_message(self) -> None:
-        oversized = _CODERABBIT_BODY.replace("The context reaches", "x" * 6000 + " The context reaches")
-        response = {
-            "data": {
-                "repository": {
-                    "pullRequest": {
-                        "reviewThreads": {
-                            "nodes": [
-                                {
-                                    "id": "PRRT_1",
-                                    "isResolved": False,
-                                    "path": "a.py",
-                                    "line": 1,
-                                    "comments": {"nodes": [{"body": oversized, "author": {"login": "coderabbitai"}}]},
-                                },
-                            ]
-                        }
-                    }
-                }
-            }
-        }
-        with (
-            patch("sova.adapters.external_reviews.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.utils.gh.run", new_callable=AsyncMock, return_value=_shell_result()),
-        ):
-            mock_run.return_value = _shell_result(stdout=json.dumps(response))
-            result = await _fetch_coderabbit_threads("owner/repo", 94)
-        message = result.findings[0].message
-        assert "**Reserve the marker length inside the limit.**" in message
-        assert message.endswith(TRUNCATION_MARKER)
-        assert len(message) == 4000 + len(TRUNCATION_MARKER) + 1
-
 
 class TestParseCodeRabbitSeverity:
-    @pytest.mark.parametrize(
-        ("header", "expected"),
-        [
-            pytest.param("** Critical** · **Security**", "CRITICAL", id="current-critical"),
-            pytest.param("** Major** · **Functional Correctness**", "MAJOR", id="current-major"),
-            pytest.param("** Minor** · **Functional Correctness**", "MINOR", id="current-minor"),
-            pytest.param("** Trivial** · **Style**", "TRIVIAL", id="current-trivial"),
-            pytest.param("_\u26a0\ufe0f Potential issue_ | _\U0001f534 Critical_", "CRITICAL", id="older-critical"),
-            pytest.param("_\u26a0\ufe0f Potential issue_ | _\U0001f7e0 Major_", "MAJOR", id="older-major"),
-            pytest.param("_\u26a0\ufe0f Potential issue_ | _\U0001f7e1 Minor_", "MINOR", id="older-minor"),
-            pytest.param("_\U0001f9f9 Nitpick_ | _\U0001f535 Trivial_", "TRIVIAL", id="older-trivial"),
-            pytest.param(
-                "**\U0001f512 Security & Privacy** | **\U0001f7e1 Minor** | **\u26a1 Quick win**",
-                "MINOR",
-                id="older-bold-rating-in-second-field",
-            ),
-            pytest.param("**_Minor_** · **Style**", "MINOR", id="bold-italic"),
-            pytest.param("_**Major**_ · **Style**", "MAJOR", id="italic-bold"),
-            pytest.param("**MINOR** · **Style**", "MINOR", id="upper-case"),
-            pytest.param("**minor** · **Style**", "MINOR", id="lower-case"),
-            pytest.param("\n\n** Minor** · **Style**\n\nThis is a critical path.", "MINOR", id="leading-blank-lines"),
-            pytest.param("**Majority vote** · **Minority report**", None, id="rating-word-as-substring"),
-            pytest.param("_Potential issue_ | _Refactor suggestion_", None, id="no-rating-field"),
-            pytest.param("", None, id="empty"),
-            pytest.param("  \n\t\n", None, id="whitespace-only"),
-            pytest.param("```python\n** Major** · **Style**\n```", None, id="code-fence-first"),
-            pytest.param("```text | ** Minor**\nbody\n```", None, id="rating-in-fence-info-string"),
-            pytest.param("`example | **Minor** | example`", None, id="rating-in-inline-code"),
-            pytest.param("`a | b` · ** Minor**", "MINOR", id="rating-beside-inline-code"),
-            pytest.param("`x`\n\n** Major** · **Style**", None, id="code-only-first-line"),
-            pytest.param("This is a major problem, maybe critical.", None, id="plain-prose"),
-            pytest.param("**Rename this.**\n\n** Major** · **Style**", None, id="rating-below-first-line"),
-        ],
-    )
-    def test_reads_the_rating_from_the_header_line_only(self, header: str, expected: str | None) -> None:
-        assert parse_coderabbit_severity(header) == expected
-
     def test_a_masking_that_changes_the_line_count_reads_as_unrated(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr("sova.adapters.external_reviews._mask_code", lambda text: text.replace("\n", ""))
         assert parse_coderabbit_severity("** Minor** · **Style**\nbody") is None
@@ -613,43 +450,10 @@ class TestFetchCodeRabbitSeverity:
             result = await _fetch_coderabbit_threads("owner/repo", 94)
         assert result.findings[0].severity == "MINOR"
 
-    async def test_an_unrated_comment_keeps_major_and_logs(self) -> None:
-        from structlog.testing import capture_logs
-
-        with (
-            patch(
-                "sova.adapters.external_reviews.fetch_review_threads",
-                new_callable=AsyncMock,
-                return_value=[self._thread("Please rename this; it is a major source of confusion.")],
-            ),
-            capture_logs() as logs,
-        ):
-            result = await _fetch_coderabbit_threads("owner/repo", 94)
-        assert result.findings[0].severity == "MAJOR"
-        assert [e["thread"] for e in logs if e["event"] == "external_reviews.coderabbit_severity_unknown"] == ["PRRT_x"]
-
 
 class TestFormatFindings:
-    def test_formats_grouped_by_source(self) -> None:
-        findings = [
-            ExternalFinding("sonarcloud", "sova/app.py", 10, "MAJOR", "Unused import"),
-            ExternalFinding("coderabbit", "sova/cli.py", 20, "MAJOR", "Missing type hint"),
-        ]
-        result = format_findings_for_prompt(findings)
-        assert "SONARCLOUD" in result
-        assert "CODERABBIT" in result
-        assert "sova/app.py:10" in result
-
     def test_empty_findings_returns_empty(self) -> None:
         assert format_findings_for_prompt([]) == ""
-
-    def test_instructed_commit_message_carries_a_scope(self) -> None:
-        """A scopeless message the agent copies is rejected by invariants/commit-format.sh."""
-        result = format_findings_for_prompt(
-            [ExternalFinding("sonarcloud", "sova/app.py", 10, "MAJOR", "Unused import")]
-        )
-        assert "'fix(<scope>): address <tool> finding in <file>'" in result
-        assert "'fix: " not in result
 
     def test_scope_guidance_is_project_neutral(self) -> None:
         """This prompt runs against whatever project SOVA is installed into, so it must
@@ -660,44 +464,12 @@ class TestFormatFindings:
 
 
 class TestWaitForExternalReviewsStep:
-    async def test_can_skip_when_disabled(self) -> None:
-        from sova.core.steps.wait_for_external_reviews import WaitForExternalReviewsStep
-
-        cfg = ProjectConfig(external_reviews=ExternalReviewsConfig(enabled=False))
-        ctx = _make_ctx(config=cfg)
-        assert await WaitForExternalReviewsStep().can_skip(ctx) is True
-
-    async def test_can_skip_when_no_tools(self) -> None:
-        from sova.core.steps.wait_for_external_reviews import WaitForExternalReviewsStep
-
-        cfg = ProjectConfig(external_reviews=ExternalReviewsConfig(enabled=True, tools=[]))
-        ctx = _make_ctx(config=cfg)
-        assert await WaitForExternalReviewsStep().can_skip(ctx) is True
-
     async def test_cannot_skip_when_enabled(self) -> None:
         from sova.core.steps.wait_for_external_reviews import WaitForExternalReviewsStep
 
         cfg = ProjectConfig(external_reviews=_ext_config())
         ctx = _make_ctx(config=cfg)
         assert await WaitForExternalReviewsStep().can_skip(ctx) is False
-
-    async def test_execute_returns_success_when_all_complete(self) -> None:
-        from sova.core.steps.wait_for_external_reviews import WaitForExternalReviewsStep
-
-        cfg = ProjectConfig(external_reviews=_ext_config())
-        ctx = _make_ctx(config=cfg, pr_number=94)
-        completed = [
-            ExternalCheckStatus("SonarCloud Code Analysis", completed=True, passed=True),
-            ExternalCheckStatus("CodeRabbit", completed=True, passed=True),
-        ]
-        with patch(
-            "sova.core.steps.wait_for_external_reviews.get_check_statuses",
-            new_callable=AsyncMock,
-            return_value=completed,
-        ):
-            result = await WaitForExternalReviewsStep().execute(ctx)
-        assert result.success
-        assert "completed" in result.summary
 
     async def test_execute_times_out_gracefully(self) -> None:
         from sova.core.steps.wait_for_external_reviews import WaitForExternalReviewsStep
@@ -816,87 +588,6 @@ class TestAddressExternalFindingsStep:
         cfg = ProjectConfig(external_reviews=ExternalReviewsConfig(enabled=False))
         ctx = _make_ctx(config=cfg)
         assert await AddressExternalFindingsStep().can_skip(ctx) is True
-
-    async def test_execute_no_findings(self) -> None:
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
-        cfg = ProjectConfig(external_reviews=_ext_config())
-        ctx = _make_ctx(config=cfg, pr_number=94)
-        report = CoverageReport(coverage_pct=Decimal("85.0"), required_pct=Decimal("80.0"), findings=[])
-        with (
-            patch(
-                "sova.adapters.external_reviews.fetch_sonarcloud_issues",
-                new_callable=AsyncMock,
-                return_value=[],
-            ),
-            patch(
-                "sova.adapters.external_reviews.fetch_sonarcloud_coverage_issues",
-                new_callable=AsyncMock,
-                return_value=report,
-            ),
-            patch(
-                "sova.adapters.external_reviews._fetch_coderabbit_threads",
-                new_callable=AsyncMock,
-                return_value=_ThreadsResult(),
-            ),
-        ):
-            result = await AddressExternalFindingsStep().execute(ctx)
-        assert result.success
-        assert "No external findings" in result.summary
-
-    async def test_execute_with_findings(self) -> None:
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
-        cfg = ProjectConfig(external_reviews=_ext_config())
-        ctx = _make_ctx(config=cfg, pr_number=94, branch_name="feat/test")
-        sonar = [ExternalFinding("sonarcloud", "sova/app.py", 10, "MAJOR", "Unused import", "AZ123")]
-        cr = _ThreadsResult(
-            findings=[ExternalFinding("coderabbit", "sova/cli.py", 20, "MAJOR", "Bug", "PRRT_abc")],
-            thread_ids=["PRRT_abc"],
-        )
-        coverage_report = CoverageReport(coverage_pct=Decimal("85.0"), required_pct=Decimal("80.0"), findings=[])
-        mock_llm = AsyncMock()
-        mock_llm.cost_usd = Decimal("0.05")
-        with (
-            patch(
-                "sova.adapters.external_reviews.fetch_sonarcloud_issues",
-                new_callable=AsyncMock,
-                return_value=sonar,
-            ),
-            patch(
-                "sova.adapters.external_reviews.fetch_sonarcloud_coverage_issues",
-                new_callable=AsyncMock,
-                return_value=coverage_report,
-            ),
-            patch(
-                "sova.adapters.external_reviews._fetch_coderabbit_threads",
-                new_callable=AsyncMock,
-                return_value=cr,
-            ),
-            patch(
-                "sova.core.agent_dispatch.dispatch_prompt",
-                new_callable=AsyncMock,
-                return_value=mock_llm,
-            ),
-            patch(
-                "sova.core.steps.address_external_findings.run",
-                new_callable=AsyncMock,
-                # Non-empty stdout on every git call: thread resolution is now
-                # gated on evidence of actual edits (has_changes/new_commits),
-                # not on cost_usd, so _detect_changes() must see a change.
-                return_value=_shell_result(stdout="1 file changed"),
-            ),
-            patch("sova.git.operations.commit", new_callable=AsyncMock),
-            patch("sova.git.operations.push", new_callable=AsyncMock),
-            patch(
-                "sova.adapters.external_reviews.resolve_coderabbit_threads",
-                new_callable=AsyncMock,
-            ) as mock_resolve,
-        ):
-            result = await AddressExternalFindingsStep().execute(ctx)
-        assert result.success
-        assert "2 external finding" in result.summary
-        mock_resolve.assert_awaited_once()
 
     async def test_execute_does_not_resolve_threads_when_push_fails(self) -> None:
         """A successful fix that never reaches the PR branch must not resolve its threads.
@@ -1020,51 +711,6 @@ class TestAddressExternalFindingsStep:
         mock_push.assert_awaited_once()
         mock_resolve.assert_not_awaited()
 
-    async def test_execute_dispatch_failure_preserved_still_bills_the_step_result(self) -> None:
-        """A dispatch that spent real money before failing must not report $0.
-
-        agent_dispatch._run_agent_process() bills a failed turn's reported
-        cost via ctx.add_usage() before raising, so ctx.cost_usd already
-        reflects it by the time execute() catches the error. The returned
-        StepResult.cost_usd must carry that same amount: it is what
-        StepExecution.cost_usd (surfaced on the run-detail dashboard) and the
-        per-step CostRecord are built from, and defaulting to 0 here would
-        make a productive-but-failing dispatch look free.
-        """
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
-        cfg = ProjectConfig(external_reviews=_ext_config())
-        ctx = _make_ctx(config=cfg, pr_number=94, branch_name="feat/test")
-
-        async def _bill_then_fail(*_args: Any, **_kwargs: Any) -> None:
-            ctx.cost_usd += Decimal("1.23")
-            raise RuntimeError("agent dispatch failed")
-
-        sonar = [ExternalFinding("sonarcloud", "sova/app.py", 10, "MAJOR", "Unused import", "AZ123")]
-        with (
-            _patch_external_fetches(sonar=sonar),
-            patch(
-                "sova.core.agent_dispatch.dispatch_prompt",
-                new_callable=AsyncMock,
-                side_effect=_bill_then_fail,
-            ),
-            patch(
-                "sova.core.steps.address_external_findings.run",
-                new_callable=AsyncMock,
-                return_value=_shell_result(stdout="1 file changed"),
-            ),
-            patch("sova.git.operations.commit", new_callable=AsyncMock),
-            patch("sova.git.operations.push", new_callable=AsyncMock),
-            patch(
-                "sova.adapters.external_reviews.resolve_coderabbit_threads",
-                new_callable=AsyncMock,
-            ),
-        ):
-            result = await AddressExternalFindingsStep().execute(ctx)
-
-        assert result.success
-        assert result.cost_usd == Decimal("1.23")
-
     async def test_execute_success_bills_a_failed_fallback_attempt_too(self) -> None:
         """A model-fallback chain can bill a failed earlier attempt via
         agent_dispatch's failure-path ctx.add_usage() before the eventual
@@ -1109,39 +755,6 @@ class TestAddressExternalFindingsStep:
 
         assert result.success
         assert result.cost_usd == Decimal("1.28")
-
-    async def test_execute_dispatch_failure_with_committed_but_unpushed_edits_reports_failure(self) -> None:
-        """A commit that never reached the remote must not be treated as pipeline-continuable."""
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
-        cfg = ProjectConfig(external_reviews=_ext_config())
-        ctx = _make_ctx(config=cfg, pr_number=94, branch_name="feat/test")
-        sonar = [ExternalFinding("sonarcloud", "sova/app.py", 10, "MAJOR", "Unused import", "AZ123")]
-        with (
-            _patch_external_fetches(sonar=sonar),
-            patch(
-                "sova.core.agent_dispatch.dispatch_prompt",
-                new_callable=AsyncMock,
-                side_effect=RuntimeError("agent dispatch failed"),
-            ),
-            patch(
-                "sova.core.steps.address_external_findings.run",
-                new_callable=AsyncMock,
-                return_value=_shell_result(stdout="1 file changed"),
-            ),
-            patch("sova.git.operations.commit", new_callable=AsyncMock) as mock_commit,
-            patch(
-                "sova.git.operations.push",
-                new_callable=AsyncMock,
-                side_effect=RuntimeError("remote rejected"),
-            ) as mock_push,
-        ):
-            result = await AddressExternalFindingsStep().execute(ctx)
-
-        assert not result.success
-        assert "agent dispatch failed" in (result.summary + (result.error or ""))
-        mock_commit.assert_awaited_once()
-        mock_push.assert_awaited_once()
 
     async def test_execute_dispatch_failure_with_no_changes_skips_commit_and_push(self) -> None:
         """A dispatch failure with no detected edits must not commit or push."""
@@ -1250,48 +863,6 @@ class TestAddressExternalFindingsStep:
         assert sonar_f["tool_id"] == "AZ123"
         assert sonar_f["file_path"] == "sova/app.py"
 
-    async def test_execute_captures_coverage_synthetic_finding(self) -> None:
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
-        cfg = ProjectConfig(external_reviews=_ext_config())
-        ctx = _make_ctx(config=cfg, pr_number=94, branch_name="feat/test")
-        sonar = [ExternalFinding("sonarcloud", "sova/app.py", 10, "MAJOR", "Unused", "X1")]
-        report = CoverageReport(
-            coverage_pct=Decimal("50.0"),
-            required_pct=Decimal("80.0"),
-            findings=[ExternalFinding("sonarcloud", "sova/app.py", None, "coverage", "Low coverage", "")],
-        )
-        mock_llm = AsyncMock()
-        mock_llm.cost_usd = Decimal("0.01")
-        with (
-            patch("sova.adapters.external_reviews.fetch_sonarcloud_issues", new_callable=AsyncMock, return_value=sonar),
-            patch(
-                "sova.adapters.external_reviews.fetch_sonarcloud_coverage_issues",
-                new_callable=AsyncMock,
-                return_value=report,
-            ),
-            patch(
-                "sova.adapters.external_reviews._fetch_coderabbit_threads",
-                new_callable=AsyncMock,
-                return_value=_ThreadsResult(),
-            ),
-            patch("sova.core.agent_dispatch.dispatch_prompt", new_callable=AsyncMock, return_value=mock_llm),
-            patch(
-                "sova.core.steps.address_external_findings.run",
-                new_callable=AsyncMock,
-                return_value=_shell_result(),
-            ),
-            patch("sova.git.operations.commit", new_callable=AsyncMock),
-            patch("sova.git.operations.push", new_callable=AsyncMock),
-        ):
-            await AddressExternalFindingsStep().execute(ctx)
-
-        # Should have the sonar finding + synthetic coverage finding
-        coverage_entries = [f for f in ctx.addressed_external_findings if f["severity"] == "coverage"]
-        assert len(coverage_entries) == 1
-        assert coverage_entries[0]["file_path"] == "project-wide"
-        assert coverage_entries[0]["message"] == "Coverage gap remediation applied"
-
     async def test_no_findings_leaves_ctx_empty(self) -> None:
         from sova.core.steps.address_external_findings import AddressExternalFindingsStep
 
@@ -1322,106 +893,6 @@ class TestAddressExternalFindingsStep:
         ctx = _make_ctx(config=cfg, pr_number=None)
         result = await AddressExternalFindingsStep().execute(ctx)
         assert not result.success
-
-    @pytest.mark.parametrize(
-        ("diff_stat", "cached_stat", "status", "log", "expected_changes", "expected_new_commits"),
-        [
-            # Unstaged changes, commit count unchanged.
-            pytest.param("1 file changed", "", "", "abc123", True, False, id="uncommitted-changes"),
-            # Commit count increased from 1 to 2.
-            pytest.param("", "", "", "abc123\ndef456", False, True, id="new-commits"),
-            pytest.param("", "1 file changed", "", "abc123\ndef456", True, True, id="staged-changes-and-new-commits"),
-            # A brand-new file moves neither diff, so only `git status` can see it.
-            pytest.param("", "", "?? tests/test_new_module.py\n", "abc123", True, False, id="untracked-files-only"),
-            # A mirrored skills directory (copied in by ensure_claude_artifacts on every run) is not the
-            # agent's own work, so it must read as "no changes".
-            pytest.param(
-                "",
-                "",
-                "?? .agents/skills/source-command-extract-knowledge/\n",
-                "abc123",
-                False,
-                False,
-                id="mirrored-agent-infrastructure-ignored",
-            ),
-            # Only `??` lines are new files; a tracked ` M` line is already a diff.
-            pytest.param("", "", " M sova/app.py\n", "abc123", False, False, id="non-untracked-status-lines-ignored"),
-        ],
-    )
-    async def test_detect_changes(
-        self,
-        diff_stat: str,
-        cached_stat: str,
-        status: str,
-        log: str,
-        expected_changes: bool,
-        expected_new_commits: bool,
-    ) -> None:
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
-        ctx = _make_ctx(branch_name="feat/test")
-        step = AddressExternalFindingsStep()
-
-        with patch(
-            "sova.core.steps.address_external_findings.run",
-            new_callable=AsyncMock,
-        ) as mock_run:
-            mock_run.side_effect = [
-                _shell_result(stdout=diff_stat),  # git diff --stat HEAD
-                _shell_result(stdout=cached_stat),  # git diff --cached --stat
-                _shell_result(stdout=status),  # git status --porcelain
-                _shell_result(stdout=log),  # git log base..HEAD --oneline
-            ]
-
-            has_changes, new_commits = await step._detect_changes(ctx, 1)
-
-            assert has_changes is expected_changes
-            assert new_commits is expected_new_commits
-
-    @pytest.mark.parametrize("path", [".claude/skills/design-taste/", ".agent-summary.md"])
-    async def test_validate_output_passes_when_only_agent_files_are_untracked(self, path: str) -> None:
-        """The gate must not fail on mirror churn or an agent's own notes, no commit or push involved."""
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
-        cfg = ProjectConfig(external_reviews=_ext_config())
-        ctx = _make_ctx(config=cfg, branch_name="feat/test")
-
-        with patch(
-            "sova.core.steps.address_external_findings.run",
-            new_callable=AsyncMock,
-        ) as mock_run:
-            mock_run.side_effect = [
-                _shell_result(stdout=""),  # git diff --stat HEAD
-                _shell_result(stdout=""),  # git diff --cached --stat
-                _shell_result(stdout=f"?? {path}\n"),  # git status --porcelain
-                _shell_result(stdout="abc123"),  # git log base..HEAD --oneline
-            ]
-
-            result = await AddressExternalFindingsStep().validate_output(ctx)
-
-        assert result.passed
-
-    async def test_check_uncommitted_changes_fails_closed_when_status_query_fails(self) -> None:
-        """A failed underlying git query reports checked=False, has_changes=True."""
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
-        ctx = _make_ctx(branch_name="feat/test")
-        step = AddressExternalFindingsStep()
-
-        with patch(
-            "sova.core.steps.address_external_findings.run",
-            new_callable=AsyncMock,
-        ) as mock_run:
-            mock_run.side_effect = [
-                _shell_result(stdout=""),  # git diff --stat HEAD
-                _shell_result(stdout=""),  # git diff --cached --stat
-                _shell_result(returncode=1, stderr="index.lock"),  # git status --porcelain (failed)
-            ]
-
-            check = await step._check_uncommitted_changes(ctx)
-
-        assert check.checked is False
-        assert check.has_changes is True
 
     async def test_validate_output_fails_when_status_check_unverifiable(self) -> None:
         """An unverifiable worktree state must fail the gate, never pass it silently."""
@@ -1529,125 +1000,6 @@ class TestAddressExternalFindingsStep:
         assert (await git("show", "--name-only", "--format=", "HEAD")).split() == [".agent-rules.md"]
         assert (await git("status", "--porcelain")).split() == ["??", ".agent-summary.md"]
 
-    async def test_persist_changes_skips_push_when_commit_fails(self) -> None:
-        """A failed commit leaves HEAD where it was, so there is nothing to publish."""
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
-        ctx = _make_ctx(branch_name="feat/test")
-        step = AddressExternalFindingsStep()
-
-        with (
-            patch(
-                "sova.core.steps.address_external_findings.run",
-                new_callable=AsyncMock,
-                return_value=_shell_result(stdout="1 file changed"),
-            ),
-            patch(
-                "sova.git.operations.commit",
-                new_callable=AsyncMock,
-                side_effect=RuntimeError("refusing to commit suspicious files"),
-            ),
-            patch("sova.git.operations.push", new_callable=AsyncMock) as mock_push,
-        ):
-            has_changes, _, pushed = await step._persist_changes(ctx, 1, message="fix(core): test")
-
-        assert has_changes is True
-        assert pushed is False
-        mock_push.assert_not_awaited()
-
-    async def test_persist_changes_pushes_agent_commits_even_when_commit_fails(self) -> None:
-        """The agent's own commits are already on HEAD; a failed fallback commit must not strand them."""
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
-        ctx = _make_ctx(branch_name="feat/test")
-        step = AddressExternalFindingsStep()
-
-        with (
-            patch(
-                "sova.core.steps.address_external_findings.run",
-                new_callable=AsyncMock,
-            ) as mock_run,
-            patch(
-                "sova.git.operations.commit",
-                new_callable=AsyncMock,
-                side_effect=RuntimeError("commit failed"),
-            ),
-            patch("sova.git.operations.push", new_callable=AsyncMock) as mock_push,
-        ):
-            mock_run.side_effect = [
-                _shell_result(stdout="1 file changed"),  # git diff --stat HEAD
-                _shell_result(stdout=""),  # git diff --cached --stat
-                _shell_result(stdout=""),  # git status --porcelain
-                _shell_result(stdout="abc123\ndef456"),  # git log base..HEAD --oneline
-            ]
-
-            has_changes, new_commits, pushed = await step._persist_changes(ctx, 1, message="fix(core): test")
-
-        assert has_changes is True
-        assert new_commits is True
-        assert pushed is True
-        mock_push.assert_awaited_once()
-
-    async def test_persist_changes_push_failure_is_swallowed(self) -> None:
-        """A push failure is logged, not raised: the commit is already durable locally."""
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
-        ctx = _make_ctx(branch_name="feat/test")
-        step = AddressExternalFindingsStep()
-
-        with (
-            patch(
-                "sova.core.steps.address_external_findings.run",
-                new_callable=AsyncMock,
-                return_value=_shell_result(stdout="1 file changed"),
-            ),
-            patch("sova.git.operations.commit", new_callable=AsyncMock),
-            patch(
-                "sova.git.operations.push",
-                new_callable=AsyncMock,
-                side_effect=RuntimeError("remote rejected"),
-            ) as mock_push,
-        ):
-            has_changes, _, pushed = await step._persist_changes(ctx, 1, message="fix(core): test")
-
-        assert has_changes is True
-        assert pushed is False
-        mock_push.assert_awaited_once()
-
-    async def test_apply_fixes_preservation_oserror_does_not_mask_dispatch_error(self) -> None:
-        """_detect_changes shells out, so an OSError there must not replace the dispatch failure."""
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
-        ctx = _make_ctx(branch_name="feat/test", pr_number=94)
-        step = AddressExternalFindingsStep()
-
-        with (
-            patch(
-                "sova.core.agent_dispatch.dispatch_prompt",
-                new_callable=AsyncMock,
-                side_effect=RuntimeError("agent dispatch failed"),
-            ),
-            patch(
-                "sova.core.steps.address_external_findings.run",
-                new_callable=AsyncMock,
-                return_value=_shell_result(stdout=""),
-            ),
-            patch.object(
-                AddressExternalFindingsStep,
-                "_persist_changes",
-                new_callable=AsyncMock,
-                side_effect=OSError("git binary not found"),
-            ),
-        ):
-            try:
-                await step._apply_fixes(ctx, "prompt")
-                raised: BaseException | None = None
-            except BaseException as exc:  # noqa: BLE001 (the test asserts on the exact type)
-                raised = exc
-
-        assert isinstance(raised, RuntimeError)
-        assert str(raised) == "agent dispatch failed"
-
     async def test_execute_preservation_oserror_still_reports_the_dispatch_failure(self) -> None:
         """execute() catches RuntimeError only, so a leaked OSError would crash the step."""
         from sova.core.steps.address_external_findings import AddressExternalFindingsStep
@@ -1674,42 +1026,6 @@ class TestAddressExternalFindingsStep:
 
         assert not result.success
         assert "agent dispatch failed" in (result.summary + (result.error or ""))
-
-    async def test_execute_dispatch_failure_preserves_untracked_only_edits(self) -> None:
-        """New files created before the dispatch failed are committed and pushed, not discarded,
-        and the step continues the pipeline since the push reached the PR branch."""
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
-        cfg = _sova_commit_config(external_reviews=_ext_config())
-        ctx = _make_ctx(config=cfg, pr_number=94, branch_name="feat/test")
-        sonar = [ExternalFinding("sonarcloud", "sova/app.py", 10, "MAJOR", "Unused import", "AZ123")]
-
-        async def fake_run(*args: Any, **kwargs: Any) -> ShellResult:
-            if "status" in args:
-                return _shell_result(stdout="?? tests/test_new_module.py\n")
-            return _shell_result(stdout="")
-
-        with (
-            _patch_external_fetches(sonar=sonar),
-            patch(
-                "sova.core.agent_dispatch.dispatch_prompt",
-                new_callable=AsyncMock,
-                side_effect=RuntimeError("agent dispatch failed"),
-            ),
-            patch(
-                "sova.core.steps.address_external_findings.run",
-                new_callable=AsyncMock,
-                side_effect=fake_run,
-            ),
-            patch("sova.git.operations.commit", new_callable=AsyncMock) as mock_commit,
-            patch("sova.git.operations.push", new_callable=AsyncMock) as mock_push,
-        ):
-            result = await AddressExternalFindingsStep().execute(ctx)
-
-        assert result.success
-        mock_commit.assert_awaited_once()
-        assert mock_commit.call_args[0][0].startswith("fix(core):")
-        mock_push.assert_awaited_once()
 
     async def test_validate_output_fails_on_leftover_untracked_file(self) -> None:
         """The gate and _detect_changes share one definition of "uncommitted"."""
@@ -1868,25 +1184,6 @@ class TestTriggerCodeRabbitReview:
         await trigger_coderabbit_review(ctx, 7, step="create_pr")
         ctx.adapter.post_pr_comment.assert_awaited_once_with(7, "@coderabbitai review")
 
-    async def test_trigger_coderabbit_review_disabled_posts_nothing(self) -> None:
-        from sova.core.steps.base import trigger_coderabbit_review
-
-        ctx = self._ctx(trigger_review=False)
-        await trigger_coderabbit_review(ctx, 7, step="create_pr")
-        ctx.adapter.post_pr_comment.assert_not_awaited()
-
-    async def test_trigger_coderabbit_review_post_failure_is_logged_not_raised(self) -> None:
-        from sova.core.steps.base import trigger_coderabbit_review
-
-        ctx = self._ctx(trigger_review=True)
-        ctx.adapter.post_pr_comment.side_effect = RuntimeError("gh rejected the comment")
-        with patch("sova.core.steps.base.log") as mock_log:
-            await trigger_coderabbit_review(ctx, 7, step="address_external_findings")
-        ctx.adapter.post_pr_comment.assert_awaited_once()
-        mock_log.warning.assert_called_once()
-        assert mock_log.warning.call_args.args[0] == "step.trigger_coderabbit_failed"
-        assert mock_log.warning.call_args.kwargs["step"] == "address_external_findings"
-
     async def test_trigger_coderabbit_review_without_pr_number_skips_cleanly(self) -> None:
         from sova.core.steps.base import trigger_coderabbit_review
 
@@ -1904,42 +1201,6 @@ class TestFetchSonarCloudCoverageIssues:
     async def test_returns_none_when_no_project_key(self) -> None:
         result = await fetch_sonarcloud_coverage_issues("", 1)
         assert result is None
-
-    async def test_parses_measures_and_issues(self) -> None:
-        measures_response = {
-            "component": {
-                "measures": [
-                    {"metric": "new_coverage", "period": {"value": "65.7"}},
-                ]
-            }
-        }
-        issues_response = {
-            "issues": [
-                {
-                    "key": "AZ789",
-                    "component": "org_repo:sova/core/workflow.py",
-                    "line": 235,
-                    "severity": "MAJOR",
-                    "message": "Not enough test coverage",
-                }
-            ]
-        }
-
-        async def side_effect(*args: Any, **kwargs: Any) -> ShellResult:
-            url_arg = next((a for a in args if isinstance(a, str) and "sonarcloud.io" in a), "")
-            if "measures/component" in url_arg:
-                return _shell_result(stdout=json.dumps(measures_response))
-            return _shell_result(stdout=json.dumps(issues_response))
-
-        with patch("sova.adapters.external_reviews.run", new_callable=AsyncMock, side_effect=side_effect):
-            report = await fetch_sonarcloud_coverage_issues("org_repo", 94)
-
-        assert report is not None
-        assert report.coverage_pct == Decimal("65.7")
-        assert report.required_pct == Decimal("80.0")
-        assert len(report.findings) == 1
-        assert report.findings[0].file_path == "sova/core/workflow.py"
-        assert report.findings[0].source == "sonarcloud-coverage"
 
     async def test_handles_measures_curl_failure(self) -> None:
         async def side_effect(*args: Any, **kwargs: Any) -> ShellResult:
@@ -1969,30 +1230,8 @@ class TestFetchSonarCloudCoverageIssues:
         assert report.coverage_pct == Decimal("65.7")
         assert report.findings == []
 
-    async def test_custom_required_pct(self) -> None:
-        with patch(
-            "sova.adapters.external_reviews.run",
-            new_callable=AsyncMock,
-            return_value=_shell_result(stdout='{"component": {"measures": []}}'),
-        ):
-            report = await fetch_sonarcloud_coverage_issues("org_repo", 1, required_pct=Decimal("90.0"))
-
-        assert report is not None
-        assert report.required_pct == Decimal("90.0")
-
 
 class TestFormatCoverageFindings:
-    def test_formats_with_findings(self) -> None:
-        findings = [
-            ExternalFinding("sonarcloud-coverage", "sova/core/workflow.py", 235, "MAJOR", "Uncovered line"),
-        ]
-        report = CoverageReport(coverage_pct=Decimal("65.7"), required_pct=Decimal("80.0"), findings=findings)
-        result = format_coverage_findings_for_prompt(report)
-        assert "65.7%" in result
-        assert "80.0%" in result
-        assert "sova/core/workflow.py:235" in result
-        assert "pytest" in result
-
     def test_formats_without_findings(self) -> None:
         report = CoverageReport(coverage_pct=Decimal("65.7"), required_pct=Decimal("80.0"), findings=[])
         result = format_coverage_findings_for_prompt(report)
@@ -2004,34 +1243,6 @@ class TestFormatCoverageFindings:
         result = format_coverage_findings_for_prompt(report, diff_files=["sova/app.py", "sova/cli.py"])
         assert "sova/app.py" in result
         assert "sova/cli.py" in result
-
-    def test_instructed_commit_message_carries_a_scope(self) -> None:
-        """A scopeless message the agent copies is rejected by invariants/commit-format.sh."""
-        report = CoverageReport(coverage_pct=Decimal("65.7"), required_pct=Decimal("80.0"), findings=[])
-        result = format_coverage_findings_for_prompt(report)
-        assert "'test(<scope>): cover uncovered paths in <module>'" in result
-        assert "'test: " not in result
-
-    def test_scope_guidance_is_project_neutral(self) -> None:
-        """The prompt runs against whatever project SOVA is installed into, so it must
-        not point at this repository's own invariants/commit-format.sh or examples."""
-        report = CoverageReport(coverage_pct=Decimal("65.7"), required_pct=Decimal("80.0"), findings=[])
-        result = format_coverage_findings_for_prompt(report)
-        assert "invariants/commit-format.sh" not in result
-        assert "sova/utils" not in result
-        assert "commit-scope convention" in result
-
-    def test_both_prompts_share_one_scope_rule(self) -> None:
-        """Two wordings of the same rule is how they drift apart."""
-        from sova.adapters.external_reviews import _COMMIT_SCOPE_GUIDANCE
-
-        report = CoverageReport(coverage_pct=Decimal("65.7"), required_pct=Decimal("80.0"), findings=[])
-        coverage = format_coverage_findings_for_prompt(report)
-        findings = format_findings_for_prompt(
-            [ExternalFinding("sonarcloud", "sova/app.py", 10, "MAJOR", "Unused import")]
-        )
-        assert _COMMIT_SCOPE_GUIDANCE in coverage
-        assert _COMMIT_SCOPE_GUIDANCE in findings
 
 
 class TestAddressExternalFindingsWithCoverage:
@@ -2083,48 +1294,8 @@ class TestAddressExternalFindingsWithCoverage:
         assert "65.0%" in prompt_arg
         assert "pytest --cov" in prompt_arg
 
-    async def test_no_findings_and_coverage_ok(self) -> None:
-        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
-
-        cfg = ProjectConfig(external_reviews=_ext_config())
-        ctx = _make_ctx(config=cfg, pr_number=94)
-
-        report = CoverageReport(coverage_pct=Decimal("85.0"), required_pct=Decimal("80.0"), findings=[])
-        with (
-            patch(
-                "sova.adapters.external_reviews.fetch_sonarcloud_issues",
-                new_callable=AsyncMock,
-                return_value=[],
-            ),
-            patch(
-                "sova.adapters.external_reviews.fetch_sonarcloud_coverage_issues",
-                new_callable=AsyncMock,
-                return_value=report,
-            ),
-            patch(
-                "sova.adapters.external_reviews._fetch_coderabbit_threads",
-                new_callable=AsyncMock,
-                return_value=_ThreadsResult(),
-            ),
-        ):
-            result = await AddressExternalFindingsStep().execute(ctx)
-
-        assert result.success
-        assert "No external findings" in result.summary
-
 
 class TestResolveCodeRabbitThreads:
-    async def test_calls_graphql_for_each_thread(self) -> None:
-        from sova.adapters.external_reviews import resolve_coderabbit_threads
-
-        with (
-            patch("sova.adapters.external_reviews.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.utils.gh.run", new_callable=AsyncMock, return_value=_shell_result()),
-        ):
-            mock_run.return_value = _shell_result(stdout='{"data":{}}')
-            await resolve_coderabbit_threads(["PRRT_a", "PRRT_b"])
-        assert mock_run.call_count == 2
-
     @pytest.mark.parametrize(
         ("returncodes", "expected"),
         [

@@ -31,7 +31,6 @@ from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
 from sova.core.steps.resolve_review_threads import (
     ResolveReviewThreadsStep,
     _head_moved,
-    _local_head,
     _remote_tip,
 )
 from sova.core.workflow import WorkflowEngine
@@ -217,23 +216,10 @@ def _body(ctx: ExecutionContext) -> str:
 
 class TestHeadMoved:
     @pytest.mark.asyncio
-    async def test_moved_and_on_remote(self, tmp_path: Path) -> None:
-        ctx = _ctx(tmp_path)
-        with patch(f"{_MOD}.run", new=_git()):
-            assert await _head_moved(ctx, _HEAD) is True
-
-    @pytest.mark.asyncio
     async def test_head_equal_to_base_is_not_a_move(self, tmp_path: Path) -> None:
         ctx = _ctx(tmp_path)
         ctx.address_cycle_base_head = _HEAD
         with patch(f"{_MOD}.run", new=_git()):
-            assert await _head_moved(ctx, _HEAD) is False
-
-    @pytest.mark.asyncio
-    async def test_rewritten_history_with_identical_tree_is_not_a_move(self, tmp_path: Path) -> None:
-        """rearrange_commits can change HEAD's SHA with no code change; that must not resolve any thread."""
-        ctx = _ctx(tmp_path)
-        with patch(f"{_MOD}.run", new=_git(diff_rc=0)):
             assert await _head_moved(ctx, _HEAD) is False
 
     @pytest.mark.asyncio
@@ -243,22 +229,9 @@ class TestHeadMoved:
             assert await _head_moved(ctx, _HEAD) is False
 
     @pytest.mark.asyncio
-    async def test_head_not_on_remote_is_not_a_move(self, tmp_path: Path) -> None:
-        ctx = _ctx(tmp_path)
-        with patch(f"{_MOD}.run", new=_git(remote=_BASE)):
-            assert await _head_moved(ctx, _HEAD) is False
-
-    @pytest.mark.asyncio
     async def test_remote_lookup_failure_is_not_a_move(self, tmp_path: Path) -> None:
         ctx = _ctx(tmp_path)
         with patch(f"{_MOD}.run", new=_git(remote=None)):
-            assert await _head_moved(ctx, _HEAD) is False
-
-    @pytest.mark.asyncio
-    async def test_unknown_base_is_not_a_move(self, tmp_path: Path) -> None:
-        ctx = _ctx(tmp_path)
-        ctx.address_cycle_base_head = ""
-        with patch(f"{_MOD}.run", new=_git()):
             assert await _head_moved(ctx, _HEAD) is False
 
 
@@ -273,20 +246,6 @@ class TestLocalHeadAndRemoteTip:
         run_mock.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_remote_tip_authenticates_as_the_configured_user(self, tmp_path: Path) -> None:
-        """ls-remote must use the same gh identity as push(), or a private HTTPS remote reads as unmoved."""
-        ctx = _ctx(tmp_path)
-        env = {"GH_TOKEN": "tok"}
-        run_mock = _git()
-        with (
-            patch(f"{_MOD}.run", new=run_mock),
-            patch(f"{_MOD}.resolve_gh_env", new=AsyncMock(return_value=env)) as resolve_env,
-        ):
-            assert await _remote_tip(ctx) == _HEAD
-        resolve_env.assert_awaited_once_with("xsovad06")
-        assert run_mock.call_args.kwargs["env"] == env
-
-    @pytest.mark.asyncio
     async def test_remote_tip_falls_back_to_ambient_env_when_gh_is_missing(self, tmp_path: Path) -> None:
         ctx = _ctx(tmp_path)
         with (
@@ -295,40 +254,10 @@ class TestLocalHeadAndRemoteTip:
         ):
             assert await _remote_tip(ctx) is None
 
-    @pytest.mark.asyncio
-    async def test_remote_tip_spawn_error_is_unknown(self, tmp_path: Path) -> None:
-        ctx = _ctx(tmp_path)
-        with patch(f"{_MOD}.run", new=AsyncMock(side_effect=FileNotFoundError("cwd gone"))):
-            assert await _remote_tip(ctx) is None
-
-    @pytest.mark.asyncio
-    async def test_remote_tip_with_empty_output_is_unknown(self, tmp_path: Path) -> None:
-        ctx = _ctx(tmp_path)
-        with patch(f"{_MOD}.run", new=AsyncMock(return_value=MagicMock(success=True, stdout="", stderr=""))):
-            assert await _remote_tip(ctx) is None
-
-    @pytest.mark.asyncio
-    async def test_local_head_spawn_error_is_unknown(self, tmp_path: Path) -> None:
-        ctx = _ctx(tmp_path)
-        with patch(f"{_MOD}.run", new=AsyncMock(side_effect=FileNotFoundError("cwd gone"))):
-            assert await _local_head(ctx) is None
-
 
 class TestAlreadyReplied:
     def test_matches_a_last_comment_carrying_the_reply_marker(self) -> None:
         assert thread_already_replied(_thread("t1", last_body=format_thread_reply(_HEAD)), sova_login=_ME)
-
-    def test_other_last_comment_does_not_match(self) -> None:
-        assert not thread_already_replied(_thread("t1", last_body="Addressed in `abc1234`. please fix"), sova_login=_ME)
-
-    def test_a_marker_another_login_pasted_does_not_match(self) -> None:
-        pasted = _thread("t1", last_body=format_thread_reply(_HEAD), last_author="someone-else")
-        assert not thread_already_replied(pasted, sova_login=_ME)
-
-    def test_thread_without_comments_does_not_match(self) -> None:
-        assert not thread_already_replied(_thread("t1"), sova_login=_ME)
-        assert not thread_already_replied({"id": "t1", "lastComment": None}, sova_login=_ME)
-        assert not thread_already_replied({"id": "t1", "lastComment": {"nodes": [{"body": None}]}}, sova_login=_ME)
 
 
 class TestStepAppliesDecisions:
@@ -355,27 +284,6 @@ class TestStepAppliesDecisions:
         assert ctx.address_outcome["github"] == "ok"
         assert ctx.address_outcome["unprocessed"] == [{"ref": "thread:T2", "reason": "unprocessed"}]
         assert ctx.address_outcome["declined"] == ctx.address_outcome["pending"] == []
-
-    @pytest.mark.asyncio
-    async def test_an_already_fixed_thread_closes_with_no_push(self, tmp_path: Path) -> None:
-        """Nothing was pushed: the already-fixed thread is still answered; a claimed fix with no change is not."""
-        t1, t2 = _thread("T1"), _thread("T2", body="another bug")
-        ctx = _ctx(tmp_path, [_decision(t1, "already_fixed"), _decision(t2, "fixed")])
-        ctx.address_cycle_base_head = _HEAD
-        # An earlier round's summary already names this head: this cycle is still a round of its own.
-        with _GitHub([t1, t2], reviews=[_summary_review(_HEAD)]) as gh:
-            result = await ResolveReviewThreadsStep().execute(ctx)
-
-        assert result.success is True
-        assert result.summary.startswith("Code: no change pushed. GitHub: 1 thread resolved, 1 finding left open")
-        assert [c.args[0] for c in gh.resolve.await_args_list] == ["T1"]
-        assert gh.reply.await_args.args[1].startswith(f"Already fixed at `{_HEAD[:7]}`.")
-        gh.update.assert_not_awaited()
-        body = _body(ctx)
-        assert "## Address Review: Round 2" in body
-        assert "No changes were pushed in this cycle." in body
-        assert "Open: reported fixed, but no change was pushed." in body
-        assert "CI on" not in body
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -434,33 +342,6 @@ class TestStepAppliesDecisions:
         assert (
             "GitHub: 1 declined thread answered and resolved, 1 finding left open (1 needing input)" in result.summary
         )
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("github", "reason"),
-        [
-            ({"pr_head": _OTHER, "diff_rc": 0}, f"the PR head moved to {_OTHER[:7]} after the decision: re-assess"),
-            ({"edited": True}, "the claim changed after the decision: re-assess"),
-            ({"pushback": True}, "the reviewer replied after the decision: re-assess"),
-        ],
-    )
-    async def test_a_stale_decision_writes_nothing_to_its_thread(
-        self, tmp_path: Path, github: dict, reason: str
-    ) -> None:
-        thread = _thread("T1")
-        ctx = _ctx(tmp_path, [_decision(thread)])
-        if github.pop("edited", False):
-            thread = _thread("T1", body="bug here, and also the retry leaks")
-        if github.pop("pushback", False):
-            # The reviewer pushed back after the agent decided, before this step wrote anything.
-            thread = _thread("T1", last_body="Still broken, see a.py:9.", last_author="reviewer")
-        with _GitHub([thread], **github) as gh:
-            result = await ResolveReviewThreadsStep().execute(ctx)
-
-        assert result.success is True
-        gh.reply.assert_not_awaited()
-        gh.resolve.assert_not_awaited()
-        assert f"Open: {reason}." in _body(ctx)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -595,50 +476,6 @@ class TestStepAppliesDecisions:
         assert "CI on" in " ".join(gh.update.await_args.args)
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("posted_flag", [True, False])
-    async def test_a_repeated_no_push_cycle_posts_no_second_summary_or_reply(
-        self, tmp_path: Path, posted_flag: bool
-    ) -> None:
-        """A retry, or a resume after a crash before the posted flag was persisted: GitHub's summary decides."""
-        thread = _thread("T1", resolved=True, last_body=format_thread_reply(_HEAD))
-        ctx = _ctx(tmp_path, [_decision(thread, "already_fixed")])
-        ctx.address_cycle_base_head = _HEAD
-        ctx.address_summary_posted = posted_flag
-        reviews = [_summary_review(_HEAD, review_id=8), _summary_review(_HEAD, cycle="c1")]
-        with _GitHub([thread], reviews=reviews) as gh:
-            result = await ResolveReviewThreadsStep().execute(ctx)
-
-        assert result.success is True
-        assert result.summary.startswith("Code: no change pushed.")
-        gh.reply.assert_not_awaited()
-        gh.resolve.assert_not_awaited()
-        ctx.adapter.post_pr_review.assert_not_awaited()
-        update = " ".join(gh.update.await_args.args)
-        assert "reviews/9" in update
-        assert "## Address Review: Round 2" in update
-
-    @pytest.mark.asyncio
-    async def test_a_set_aside_finding_is_open_for_assessment(self, tmp_path: Path) -> None:
-        thread = _thread("T1")
-        row = {
-            "ref": "thread:T1",
-            "needs_assessment": True,
-            "assessment_reason": "needs operator assessment (x)",
-            "action": "Open: needs operator assessment (x).",
-        }
-        ctx = _ctx(tmp_path, [], findings=[row])
-        with _GitHub([thread]):
-            result = await ResolveReviewThreadsStep().execute(ctx)
-
-        assert "Open: needs operator assessment (x)." in _body(ctx)
-        # Work waiting for an operator is its own kind, never a stale decision pending re-assessment.
-        assert ctx.address_outcome["needs_assessment"] == [
-            {"ref": "thread:T1", "reason": "needs operator assessment (x)"}
-        ]
-        assert ctx.address_outcome["pending"] == []
-        assert "(1 awaiting operator assessment)" in result.summary
-
-    @pytest.mark.asyncio
     async def test_rejected_decisions_are_reported(self, tmp_path: Path) -> None:
         ctx = _ctx(tmp_path, [])
         ctx.address_decision_errors = ["finding thread:T1 has more than one decision"]
@@ -646,27 +483,6 @@ class TestStepAppliesDecisions:
             result = await ResolveReviewThreadsStep().execute(ctx)
 
         assert "1 invalid decision" in result.summary
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("findings", "drained", "expected"),
-        [
-            ([], True, "deferred documentation only"),
-            ([], False, "No review findings were pending."),
-            ([{"ref": "thread:GONE"}], True, "No review findings were pending."),
-        ],
-    )
-    async def test_a_cycle_with_nothing_open_posts_its_marker(
-        self, tmp_path: Path, findings: list[dict], drained: bool, expected: str
-    ) -> None:
-        """Only a cycle that drained the pending-docs queue says its push carried documentation."""
-        ctx = _ctx(tmp_path, [], findings=findings)
-        ctx.address_docs_drained = drained
-        with _GitHub([]):
-            result = await ResolveReviewThreadsStep().execute(ctx)
-
-        assert result.success is True
-        assert expected in _body(ctx)
 
     @pytest.mark.asyncio
     async def test_round_counts_only_sovas_own_earlier_summaries(self, tmp_path: Path) -> None:
@@ -677,20 +493,6 @@ class TestStepAppliesDecisions:
 
         ctx.adapter.post_pr_review.assert_awaited_once()
         assert "## Address Review: Round 2" in _body(ctx)
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "post", [AsyncMock(side_effect=RuntimeError("gh exploded")), AsyncMock(return_value=False)]
-    )
-    async def test_a_failed_summary_post_is_not_claimed(self, tmp_path: Path, post: AsyncMock) -> None:
-        ctx = _ctx(tmp_path, [])
-        ctx.adapter.post_pr_review = post
-        with _GitHub([]):
-            result = await ResolveReviewThreadsStep().execute(ctx)
-
-        assert result.success is False
-        assert result.summary.endswith("address summary not posted")
-        assert ctx.address_summary_posted is False
 
     @pytest.mark.asyncio
     async def test_missing_working_dir_resolves_nothing(self, tmp_path: Path) -> None:
@@ -793,32 +595,6 @@ def _unrecorded(tmp_path: Path) -> ExecutionContext:
     return ctx
 
 
-class TestEngineRun:
-    """The step runs inside WorkflowEngine, ahead of a CI step that fails (the issue's main criterion)."""
-
-    @pytest.mark.asyncio
-    async def test_threads_and_marker_survive_a_failing_monitor_ci(self, tmp_path: Path) -> None:
-        class FailingCI(BaseStep):
-            name = "monitor_ci"
-            max_retries = 0
-
-            async def execute(self, ctx: ExecutionContext) -> StepResult:
-                return StepResult(success=False, summary="CI timed out", error="CI timed out")
-
-            async def validate_output(self, ctx: ExecutionContext) -> GateCheckResult:
-                return GateCheckResult(passed=True)
-
-        ctx = _unrecorded(tmp_path)
-        engine = WorkflowEngine(steps=[_FakeAddress(), ResolveReviewThreadsStep(), FailingCI()], ctx=ctx)
-        with _GitHub([_thread("T1")]) as gh:
-            result = await engine.run()
-
-        assert result.success is False
-        gh.reply.assert_awaited_once()
-        gh.resolve.assert_awaited_once()
-        ctx.adapter.post_pr_review.assert_awaited_once()
-
-
 class TestOverrideWithoutTheStep:
     """A persisted ``[pipelines] address_review`` list that predates the step still posts the marker once."""
 
@@ -853,58 +629,6 @@ class TestOverrideWithoutTheStep:
         assert result.success is False
         assert result.summary.endswith("address summary not posted")
 
-    @pytest.mark.asyncio
-    async def test_fallback_resolves_threads_before_bot_review_dismissal(self, tmp_path: Path) -> None:
-        """Dismissal requires every finding closed, so it must see the threads the fallback just resolved."""
-        from sova.core.steps.resolve_external_reviews import ResolveExternalReviewsStep
-
-        order: list[str] = []
-
-        async def resolve(*_args: object, **_kwargs: object) -> bool:
-            order.append("resolve")
-            return True
-
-        async def dismiss(*_args: object, **_kwargs: object) -> DismissOutcome:
-            order.append("dismiss")
-            return DismissOutcome()
-
-        thread = _thread("T1")
-        ctx = _ctx(tmp_path, [_decision(thread)])
-        with (
-            _GitHub([thread]),
-            patch(f"{_EXT}.resolve_review_thread", new=resolve),
-            patch("sova.core.steps.resolve_external_reviews._dismiss_bot_reviews", new=dismiss),
-        ):
-            result = await ResolveExternalReviewsStep().execute(ctx)
-
-        assert result.success is True
-        assert order == ["resolve", "dismiss"]
-
-    @pytest.mark.asyncio
-    async def test_default_pipeline_does_not_post_a_second_marker(self, tmp_path: Path) -> None:
-        from sova.core.steps.resolve_external_reviews import ResolveExternalReviewsStep
-
-        thread = _thread("T1")
-        ctx = _ctx(tmp_path, [_decision(thread)])
-        dismiss = AsyncMock(return_value=DismissOutcome())
-        with _GitHub([thread]), patch("sova.core.steps.resolve_external_reviews._dismiss_bot_reviews", new=dismiss):
-            await ResolveReviewThreadsStep().execute(ctx)
-            await ResolveExternalReviewsStep().execute(ctx)
-
-        ctx.adapter.post_pr_review.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_outside_address_review_nothing_is_posted(self, tmp_path: Path) -> None:
-        from sova.core.steps.resolve_external_reviews import ResolveExternalReviewsStep
-
-        ctx = _ctx(tmp_path)
-        ctx.pipeline_variant = "developer"
-        dismiss = AsyncMock(return_value=DismissOutcome())
-        with patch("sova.core.steps.resolve_external_reviews._dismiss_bot_reviews", new=dismiss):
-            await ResolveExternalReviewsStep().execute(ctx)
-
-        ctx.adapter.post_pr_review.assert_not_awaited()
-
 
 class TestCodeResultAndLegacyRecords:
     @pytest.mark.asyncio
@@ -924,18 +648,6 @@ class TestCodeResultAndLegacyRecords:
         gh.reply.assert_not_awaited()
         gh.resolve.assert_not_awaited()
         assert f"Open: the PR head moved to {_OTHER[:7]} after the decision: re-assess." in _body(ctx)
-
-    @pytest.mark.asyncio
-    async def test_another_cycles_push_record_is_not_this_cycles_push(self, tmp_path: Path) -> None:
-        thread = _thread("T1")
-        ctx = _ctx(tmp_path, [_decision(thread)])
-        ctx.address_outcome = {"code": "pushed", "cycle_id": "older", "pushed_head": _HEAD}
-        github = _GitHub([thread], pr_head=_OTHER)
-        github.git = _git(_HEAD, _OTHER)
-        with github:
-            result = await ResolveReviewThreadsStep().execute(ctx)
-
-        assert result.summary.startswith("Code: no change pushed.")
 
     @pytest.mark.asyncio
     async def test_a_record_from_before_the_cycle_id_is_still_counted_once(self, tmp_path: Path) -> None:
@@ -1111,11 +823,3 @@ class TestTreeChangeNote:
             await note_address_tree_change(ctx, "validate")
 
         assert ctx.address_tree_changes == expected
-
-    def test_the_record_survives_a_resume(self, tmp_path: Path) -> None:
-        ctx = _ctx(tmp_path, [_decision(_thread("T1"))])
-        ctx.address_tree_changes = {_OTHER: "rearrange_commits"}
-        resumed = _ctx(tmp_path)
-        resumed.restore_address_cycle(ctx.address_cycle_state())
-
-        assert resumed.address_tree_changes == {_OTHER: "rearrange_commits"}

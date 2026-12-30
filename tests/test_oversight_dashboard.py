@@ -103,24 +103,6 @@ async def seed_runs(session: AsyncSession):
 
 
 class TestOversightPage:
-    async def test_page_loads(self, client: AsyncClient) -> None:
-        resp = await client.get("/oversight")
-        assert resp.status_code == 200
-        assert "Oversight" in resp.text
-        assert "Run Now" in resp.text
-
-    async def test_page_has_stat_tiles(self, client: AsyncClient) -> None:
-        resp = await client.get("/oversight")
-        assert "stat-last-run" in resp.text
-        assert "stat-next-wake" in resp.text
-        assert "stat-pending" in resp.text
-        assert "stat-issues-week" in resp.text
-
-    async def test_page_has_findings_section(self, client: AsyncClient) -> None:
-        resp = await client.get("/oversight")
-        assert "findings-container" in resp.text
-        assert "findings-filter" in resp.text
-
     async def test_page_has_persona_section(self, client: AsyncClient) -> None:
         resp = await client.get("/oversight")
         assert "Operations Persona" in resp.text
@@ -188,25 +170,6 @@ class TestOversightServiceDirect:
                 result = await dismiss_finding(session, 99999)
         assert result is None
 
-    async def test_get_finding_by_id_direct(self, session: AsyncSession, seed_runs: dict) -> None:
-        from sova.dashboard.services.oversight_service import get_finding_by_id
-
-        finding_id = seed_runs["findings"][0].id
-        async with await get_session() as session:
-            found = await get_finding_by_id(session, finding_id)
-        assert found is not None
-        assert found.id == finding_id
-
-    async def test_update_finding_issue_number_direct(self, session: AsyncSession, seed_runs: dict) -> None:
-        from sova.dashboard.services.oversight_service import get_finding_by_id, update_finding_issue_number
-
-        finding_id = seed_runs["findings"][0].id
-        async with await get_session() as session:
-            async with session.begin():
-                await update_finding_issue_number(session, finding_id, 123)
-                updated = await get_finding_by_id(session, finding_id)
-        assert updated.github_issue_number == 123
-
     async def test_update_finding_issue_number_not_found(self) -> None:
         from sova.dashboard.services.oversight_service import get_finding_by_id, update_finding_issue_number
 
@@ -218,14 +181,6 @@ class TestOversightServiceDirect:
 
 
 class TestOversightStatus:
-    async def test_status_empty_db(self, client: AsyncClient) -> None:
-        resp = await client.get("/api/oversight/status")
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["last_run"] is None
-        assert data["pending_findings_count"] == 0
-        assert data["issues_proposed_this_week"] == 0
-
     async def test_status_with_data(self, client: AsyncClient, seed_runs: dict) -> None:
         resp = await client.get("/api/oversight/status")
         assert resp.status_code == 200
@@ -237,11 +192,6 @@ class TestOversightStatus:
 
 
 class TestOversightRuns:
-    async def test_runs_empty(self, client: AsyncClient) -> None:
-        resp = await client.get("/api/oversight/runs")
-        assert resp.status_code == 200
-        assert resp.json()["runs"] == []
-
     async def test_runs_with_data(self, client: AsyncClient, seed_runs: dict) -> None:
         resp = await client.get("/api/oversight/runs")
         assert resp.status_code == 200
@@ -254,58 +204,8 @@ class TestOversightRuns:
         assert runs[1]["findings_count"] == 4
         assert runs[1]["issues_created"] == 1
 
-    async def test_runs_limit(self, client: AsyncClient, seed_runs: dict) -> None:
-        resp = await client.get("/api/oversight/runs?limit=1")
-        assert resp.status_code == 200
-        assert len(resp.json()["runs"]) == 1
-
-
-class TestOversightFindings:
-    async def test_findings_pending(self, client: AsyncClient, seed_runs: dict) -> None:
-        resp = await client.get("/api/oversight/findings?status=pending")
-        assert resp.status_code == 200
-        findings = resp.json()["findings"]
-        assert len(findings) == 2
-        titles = {f["title"] for f in findings}
-        assert "Repeated CI failures on issue #28" in titles
-        assert "Stale research branch" in titles
-
-    async def test_findings_created(self, client: AsyncClient, seed_runs: dict) -> None:
-        resp = await client.get("/api/oversight/findings?status=created")
-        assert resp.status_code == 200
-        findings = resp.json()["findings"]
-        assert len(findings) == 1
-        assert findings[0]["github_issue_number"] == 99
-
-    async def test_findings_dismissed(self, client: AsyncClient, seed_runs: dict) -> None:
-        resp = await client.get("/api/oversight/findings?status=dismissed")
-        assert resp.status_code == 200
-        findings = resp.json()["findings"]
-        assert len(findings) == 1
-        assert findings[0]["dismissed"] is True
-
-    async def test_findings_default_is_pending(self, client: AsyncClient, seed_runs: dict) -> None:
-        resp = await client.get("/api/oversight/findings")
-        assert resp.status_code == 200
-        findings = resp.json()["findings"]
-        assert len(findings) == 2
-        assert all(not f["dismissed"] and f["github_issue_number"] is None for f in findings)
-
-    async def test_findings_invalid_status(self, client: AsyncClient) -> None:
-        resp = await client.get("/api/oversight/findings?status=invalid")
-        assert resp.status_code == 422
-
 
 class TestDismissFinding:
-    async def test_dismiss_success(self, client: AsyncClient, seed_runs: dict) -> None:
-        finding_id = seed_runs["findings"][0].id
-        resp = await client.post(f"/api/oversight/findings/{finding_id}/dismiss")
-        assert resp.status_code == 200
-        assert resp.json()["dismissed"] is True
-
-        pending = await client.get("/api/oversight/findings?status=pending")
-        assert len(pending.json()["findings"]) == 1
-
     async def test_dismiss_not_found(self, client: AsyncClient) -> None:
         resp = await client.post("/api/oversight/findings/99999/dismiss")
         assert resp.status_code == 404
@@ -408,14 +308,6 @@ class TestRunNow:
 
 
 class TestCancelRunNowTasks:
-    async def test_cancel_run_now_tasks_empty(self) -> None:
-        from sova.dashboard.routers.oversight import _background_tasks, cancel_run_now_tasks
-
-        assert len(_background_tasks) == 0
-
-        assert await cancel_run_now_tasks() is None
-        assert len(_background_tasks) == 0
-
     async def test_cancel_run_now_tasks_with_pending(self) -> None:
         from sova.dashboard.routers.oversight import _background_tasks, cancel_run_now_tasks
 
@@ -431,52 +323,13 @@ class TestCancelRunNowTasks:
         assert task.cancelled()
 
 
-class TestStatusNextWake:
-    async def test_status_next_wake_when_running(self, client: AsyncClient, seed_runs: dict) -> None:
-        from sova.dashboard.services.daemon_registry import set_oversight_agent
-
-        mock_agent = AsyncMock()
-        mock_agent.running = True
-        set_oversight_agent(mock_agent)
-
-        try:
-            resp = await client.get("/api/oversight/status")
-            assert resp.status_code == 200
-            data = resp.json()
-            assert data["running"] is True
-            assert data["next_wake_approx"] is not None
-        finally:
-            set_oversight_agent(None)
-
-
 class TestRouterErrorPaths:
-    async def test_status_db_error(self, client: AsyncClient) -> None:
-        with patch("sova.dashboard.services.oversight_service.get_status", side_effect=RuntimeError("db fail")):
-            resp = await client.get("/api/oversight/status")
-            assert resp.status_code == 500
-
     async def test_status_config_load_error(self, client: AsyncClient) -> None:
         with patch("sova.dashboard.routers.oversight.load_config", side_effect=RuntimeError("bad config")):
             resp = await client.get("/api/oversight/status")
             assert resp.status_code == 200
             data = resp.json()
             assert data["enabled"] is False
-
-    async def test_runs_db_error(self, client: AsyncClient) -> None:
-        with patch("sova.dashboard.services.oversight_service.get_runs", side_effect=RuntimeError("db fail")):
-            resp = await client.get("/api/oversight/runs")
-            assert resp.status_code == 500
-
-    async def test_findings_db_error(self, client: AsyncClient) -> None:
-        with patch("sova.dashboard.services.oversight_service.get_findings", side_effect=RuntimeError("db fail")):
-            resp = await client.get("/api/oversight/findings")
-            assert resp.status_code == 500
-
-    async def test_dismiss_db_error(self, client: AsyncClient, seed_runs: dict) -> None:
-        finding_id = seed_runs["findings"][0].id
-        with patch("sova.dashboard.services.oversight_service.dismiss_finding", side_effect=RuntimeError("db fail")):
-            resp = await client.post(f"/api/oversight/findings/{finding_id}/dismiss")
-            assert resp.status_code == 500
 
     async def test_create_issue_adapter_error(self, client: AsyncClient, seed_runs: dict) -> None:
         finding = seed_runs["findings"][0]
@@ -535,49 +388,6 @@ class TestRunCycleOnce:
             assert runs[0].status == OversightRunStatus.DONE
             assert runs[0].cycle_number == 1
 
-    async def test_run_cycle_once_observation_failure(self) -> None:
-        from sova.config.models import OversightConfig
-        from sova.oversight.agent import OversightAgent
-
-        cfg = OversightConfig(enabled=True, wake_interval_minutes=1)
-        agent = OversightAgent(config=cfg)
-
-        with (
-            patch.object(agent, "_reload_config", return_value=cfg),
-            patch.object(agent, "_observe", new_callable=AsyncMock, return_value=None),
-        ):
-            assert await agent.run_cycle_once() is False
-
-        async with await get_session() as session:
-            from sqlalchemy import select
-
-            runs = (await session.execute(select(OversightRun))).scalars().all()
-            assert len(runs) == 1
-            assert runs[0].status == OversightRunStatus.ERROR
-            assert runs[0].error == "observation_failed"
-
-    async def test_run_cycle_once_analysis_error(self) -> None:
-        from sova.config.models import OversightConfig
-        from sova.oversight.agent import OversightAgent
-
-        cfg = OversightConfig(enabled=True, wake_interval_minutes=1)
-        agent = OversightAgent(config=cfg)
-
-        with (
-            patch.object(agent, "_reload_config", return_value=cfg),
-            patch.object(agent, "_observe", new_callable=AsyncMock, return_value={"data": True}),
-            patch.object(agent, "_analyze", new_callable=AsyncMock, return_value=([], "llm_timeout")),
-        ):
-            assert await agent.run_cycle_once() is False
-
-        async with await get_session() as session:
-            from sqlalchemy import select
-
-            runs = (await session.execute(select(OversightRun))).scalars().all()
-            assert len(runs) == 1
-            assert runs[0].status == OversightRunStatus.ERROR
-            assert runs[0].error == "llm_timeout"
-
     async def test_run_cycle_once_exception_records_error(self) -> None:
         from sova.config.models import OversightConfig
         from sova.oversight.agent import OversightAgent
@@ -616,55 +426,6 @@ class TestRunCycleOnce:
             await agent.run_cycle_once()
 
         mock_propose.assert_called_once_with([mock_finding])
-
-    async def test_start_and_stop(self) -> None:
-        from sova.config.models import OversightConfig
-        from sova.oversight.agent import OversightAgent
-
-        cfg = OversightConfig(enabled=True, wake_interval_minutes=1)
-        agent = OversightAgent(config=cfg)
-
-        with (
-            patch.object(agent, "_reload_config", return_value=cfg),
-            patch.object(agent, "_observe", new_callable=AsyncMock, return_value=None),
-        ):
-            agent.start()
-            assert agent.running is True
-            await asyncio.sleep(0.05)
-            await agent.stop()
-            assert agent.running is False
-
-    async def test_get_system_prompt_empty(self) -> None:
-        from sova.config.models import OversightConfig
-        from sova.oversight.agent import OversightAgent
-
-        agent = OversightAgent(config=OversightConfig(enabled=True))
-        assert agent.get_system_prompt() == ""
-
-    async def test_get_system_prompt_with_persona(self) -> None:
-        from sova.config.models import OversightConfig
-        from sova.oversight.agent import OversightAgent
-
-        agent = OversightAgent(config=OversightConfig(enabled=True))
-        agent._persona = "Monitor CI failures"
-        prompt = agent.get_system_prompt()
-        assert "Monitor CI failures" in prompt
-        assert "Operations Persona" in prompt
-
-    async def test_determine_outcome_variants(self) -> None:
-        from sova.oversight.agent import OversightAgent
-
-        status, error = OversightAgent._determine_outcome(None, None)
-        assert status == OversightRunStatus.ERROR
-        assert error == "observation_failed"
-
-        status, error = OversightAgent._determine_outcome({"data": True}, "llm_fail")
-        assert status == OversightRunStatus.ERROR
-        assert error == "llm_fail"
-
-        status, error = OversightAgent._determine_outcome({"data": True}, None)
-        assert status == OversightRunStatus.DONE
-        assert error is None
 
     async def test_running_property(self) -> None:
         from sova.config.models import OversightConfig

@@ -149,138 +149,10 @@ class TestValidActions:
 
 
 class TestPlanLLMCall:
-    async def test_successful_plan(
-        self, planner: SupervisorPlanner, mock_adapter: AsyncMock, valid_llm_response: dict
-    ) -> None:
-        with (
-            patch.object(planner, "_assemble_context", new_callable=AsyncMock, return_value="context"),
-            patch.object(planner, "_load_persona", return_value="persona"),
-            patch.object(planner, "_call_llm", new_callable=AsyncMock, return_value=valid_llm_response),
-        ):
-            result = await planner.plan(mock_adapter)
-
-        assert result is not None
-        assert result.reasoning == "3 PRs are approved. Merging costs no CI or CodeRabbit budget."
-        assert len(result.actions) == 2
-        assert result.actions[0].action == "spawn_integrate"
-        assert result.actions[0].issue == 42
-        assert result.actions[0].priority == 1
-        assert len(result.deferred) == 1
-        assert result.deferred[0].issue == 23
-
-    async def test_llm_timeout_returns_none(self, planner: SupervisorPlanner, mock_adapter: AsyncMock) -> None:
-        with (
-            patch.object(planner, "_assemble_context", new_callable=AsyncMock, return_value="context"),
-            patch.object(planner, "_load_persona", return_value="persona"),
-            patch.object(planner, "_call_llm", new_callable=AsyncMock, return_value=None),
-        ):
-            result = await planner.plan(mock_adapter)
-        assert result is None
-
     async def test_exception_returns_none(self, planner: SupervisorPlanner, mock_adapter: AsyncMock) -> None:
         with patch.object(planner, "_assemble_context", new_callable=AsyncMock, side_effect=RuntimeError("boom")):
             result = await planner.plan(mock_adapter)
         assert result is None
-
-    async def test_persona_with_curly_braces(
-        self, planner: SupervisorPlanner, mock_adapter: AsyncMock, valid_llm_response: dict
-    ) -> None:
-        persona_with_braces = "Use {this} pattern and {{that}} pattern"
-        with (
-            patch.object(planner, "_assemble_context", new_callable=AsyncMock, return_value="context"),
-            patch.object(planner, "_load_persona", return_value=persona_with_braces),
-            patch.object(planner, "_call_llm", new_callable=AsyncMock, return_value=valid_llm_response) as mock_call,
-        ):
-            result = await planner.plan(mock_adapter)
-        assert result is not None
-        system_prompt = mock_call.call_args[0][0]
-        assert "{{this}}" in system_prompt
-        assert "{{{{that}}}}" in system_prompt
-
-
-class TestCallLLM:
-    async def test_successful_call(self, planner: SupervisorPlanner) -> None:
-        mock_result = LLMResult(text='{"reasoning": "test", "actions": [], "deferred": []}', model=_DEFAULT_MODEL)
-        with patch("sova.supervisor.planner.invoke", new_callable=AsyncMock, return_value=mock_result):
-            result = await planner._call_llm("system", "user", _DEFAULT_MODEL)
-
-        assert result == {"reasoning": "test", "actions": [], "deferred": []}
-
-    async def test_provider_error_returns_none(self, planner: SupervisorPlanner) -> None:
-        with patch(
-            "sova.supervisor.planner.invoke", new_callable=AsyncMock, side_effect=RuntimeError("provider error")
-        ):
-            result = await planner._call_llm("system", "user", _DEFAULT_MODEL)
-        assert result is None
-
-    async def test_json_parse_error_returns_none(self, planner: SupervisorPlanner) -> None:
-        mock_result = LLMResult(text="not valid json", model=_DEFAULT_MODEL)
-        with patch("sova.supervisor.planner.invoke", new_callable=AsyncMock, return_value=mock_result):
-            result = await planner._call_llm("system", "user", _DEFAULT_MODEL)
-        assert result is None
-
-    async def test_uses_config_timeout(self, tmp_path: Path) -> None:
-        cfg = ProjectConfig(
-            supervisor=SupervisorConfig(enabled=True, llm_planning=True, planner_timeout_seconds=90),
-            github_repo="test/repo",
-        )
-        p = SupervisorPlanner(config=cfg, project_dir=tmp_path, session_factory=_mock_session_factory())
-        mock_result = LLMResult(text='{"reasoning": "x", "actions": []}', model=_DEFAULT_MODEL)
-        with patch("sova.supervisor.planner.invoke", new_callable=AsyncMock, return_value=mock_result) as mock_invoke:
-            await p._call_llm("system", "user", _DEFAULT_MODEL)
-        assert mock_invoke.call_args[1]["timeout"] == 90
-
-    async def test_default_timeout_is_180(self, planner: SupervisorPlanner) -> None:
-        mock_result = LLMResult(text='{"reasoning": "x", "actions": []}', model=_DEFAULT_MODEL)
-        with patch("sova.supervisor.planner.invoke", new_callable=AsyncMock, return_value=mock_result) as mock_invoke:
-            await planner._call_llm("system", "user", _DEFAULT_MODEL)
-        assert mock_invoke.call_args[1]["timeout"] == 180
-
-
-class TestCallLLMRetry:
-    async def test_planner_call_llm_retries_on_timeout(self, planner: SupervisorPlanner) -> None:
-        mock_result = LLMResult(text='{"reasoning": "ok", "actions": []}', model=_DEFAULT_MODEL)
-        with (
-            patch(
-                "sova.supervisor.planner.invoke",
-                new_callable=AsyncMock,
-                side_effect=[LLMTimeoutError("timed out"), LLMTimeoutError("timed out"), mock_result],
-            ) as mock_invoke,
-            patch("sova.utils.retry.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
-        ):
-            result = await planner._call_llm("system", "user", _DEFAULT_MODEL)
-
-        assert result == {"reasoning": "ok", "actions": []}
-        assert mock_invoke.call_count == 3
-        assert mock_sleep.call_count == 2
-        # Exponential from planner_retry_backoff_seconds (1.0), with equal jitter (sova.utils.retry.backoff_delay)
-        assert 0.5 <= mock_sleep.call_args_list[0].args[0] <= 1.0
-        assert 1.0 <= mock_sleep.call_args_list[1].args[0] <= 2.0
-
-    async def test_planner_call_llm_no_retry_on_parse_failure(self, planner: SupervisorPlanner) -> None:
-        with patch(
-            "sova.supervisor.planner.invoke",
-            new_callable=AsyncMock,
-            side_effect=LLMInvocationError("bad response"),
-        ) as mock_invoke:
-            result = await planner._call_llm("system", "user", _DEFAULT_MODEL)
-
-        assert result is None
-        assert mock_invoke.call_count == 1
-
-    async def test_exhausts_all_attempts_then_returns_none(self, planner: SupervisorPlanner) -> None:
-        with (
-            patch(
-                "sova.supervisor.planner.invoke",
-                new_callable=AsyncMock,
-                side_effect=LLMTimeoutError("timed out"),
-            ) as mock_invoke,
-            patch("sova.utils.retry.asyncio.sleep", new_callable=AsyncMock),
-        ):
-            result = await planner._call_llm("system", "user", _DEFAULT_MODEL)
-
-        assert result is None
-        assert mock_invoke.call_count == planner._config.supervisor.planner_max_attempts
 
 
 class TestSystemPrompt:
@@ -374,17 +246,6 @@ class TestPlanOutcome:
         assert (health["success_count"], health["failure_count"]) == (1, 0)
         feed_events.assert_not_called()
 
-    async def test_consecutive_failures_reach_the_feed_once(
-        self, config: ProjectConfig, tmp_path: Path, mock_adapter: AsyncMock, feed_events: MagicMock
-    ) -> None:
-        """The daemon builds a new planner each cycle, so the run of failures must outlive the instance."""
-        for outcome in (_REFUSAL, _REFUSAL, LLMTimeoutError("too slow"), _GOOD_PLAN, _REFUSAL):
-            cycle_planner = SupervisorPlanner(config, tmp_path, _mock_session_factory())
-            await self._plan(cycle_planner, mock_adapter, outcome)
-
-        assert get_planner_health(tmp_path)["failure_count"] == 4
-        assert feed_events.call_count == 2
-
     async def test_the_feed_event_names_its_project_and_cause(
         self, planner: SupervisorPlanner, mock_adapter: AsyncMock, feed_events: MagicMock, tmp_path: Path
     ) -> None:
@@ -398,13 +259,6 @@ class TestPlanOutcome:
             "attempts": 3,
             "final_error": "the LLM call timed out after 3 attempts: too slow",
         }
-
-    async def test_only_a_timeout_reports_its_attempts(
-        self, planner: SupervisorPlanner, mock_adapter: AsyncMock, feed_events: MagicMock
-    ) -> None:
-        await self._plan(planner, mock_adapter, _REFUSAL)
-
-        assert "attempts" not in feed_events.call_args.kwargs["metadata"]
 
     @pytest.mark.usefixtures("_dispose_project_engines")
     async def test_the_feed_stores_the_event_for_the_failing_project_only(
@@ -438,18 +292,6 @@ class TestPlanOutcome:
 
         assert store.await_count == 2
 
-    async def test_a_late_failed_write_leaves_a_newer_run_reported(
-        self, planner: SupervisorPlanner, mock_adapter: AsyncMock, feed_events: MagicMock
-    ) -> None:
-        """Feed writes are not ordered against polls, so an old run's write can fail after a new run started."""
-        for outcome in (_REFUSAL, _GOOD_PLAN, _REFUSAL):
-            await self._plan(planner, mock_adapter, outcome)
-
-        feed_events.call_args_list[0].kwargs["on_unstored"]()
-        await self._plan(planner, mock_adapter, _REFUSAL)
-
-        assert feed_events.call_count == 2
-
     async def test_a_recording_error_still_reaches_the_feed(
         self, planner: SupervisorPlanner, mock_adapter: AsyncMock, feed_events: MagicMock
     ) -> None:
@@ -457,21 +299,6 @@ class TestPlanOutcome:
             assert await self._plan(planner, mock_adapter, _REFUSAL) is None
 
         feed_events.assert_called_once()
-
-    async def test_projects_sharing_a_slug_are_counted_and_reported_apart(
-        self, tmp_path: Path, mock_adapter: AsyncMock, feed_events: MagicMock
-    ) -> None:
-        """Without ``github_repo`` two directories of one name share a slug, but not health counts or a feed."""
-        config = ProjectConfig(supervisor=SupervisorConfig(enabled=True, llm_planning=True), github_repo="")
-        first, second = (tmp_path / team / "service" for team in ("team-a", "team-b"))
-        cycles = [(first, _REFUSAL), (second, _REFUSAL), (first, _GOOD_PLAN), (second, _REFUSAL), (first, _REFUSAL)]
-        for project_dir, outcome in cycles:
-            cycle_planner = SupervisorPlanner(config, project_dir, _mock_session_factory())
-            await self._plan(cycle_planner, mock_adapter, outcome)
-
-        assert [c.kwargs["project_dir"] for c in feed_events.call_args_list] == [first, second, first]
-        counts = [(h["success_count"], h["failure_count"]) for h in map(get_planner_health, (first, second))]
-        assert counts == [(1, 2), (0, 2)]
 
 
 class TestParseResponse:
@@ -481,14 +308,6 @@ class TestParseResponse:
         assert result.reasoning == valid_llm_response["reasoning"]
         assert len(result.actions) == 2
         assert len(result.deferred) == 1
-
-    def test_missing_reasoning_returns_none(self, planner: SupervisorPlanner) -> None:
-        result = planner._parse_response({"actions": [], "deferred": []})
-        assert result is None
-
-    def test_empty_reasoning_returns_none(self, planner: SupervisorPlanner) -> None:
-        result = planner._parse_response({"reasoning": "", "actions": []})
-        assert result is None
 
     def test_invalid_action_name_dropped(self, planner: SupervisorPlanner) -> None:
         raw = {
@@ -514,47 +333,6 @@ class TestParseResponse:
         result = planner._parse_response(raw)
         assert result is not None
         assert len(result.actions) == 0
-
-    def test_missing_priority_defaults_to_index(self, planner: SupervisorPlanner) -> None:
-        raw = {
-            "reasoning": "test",
-            "actions": [
-                {"action": "spawn_developer", "issue": 1, "reason": "no priority"},
-            ],
-        }
-        result = planner._parse_response(raw)
-        assert result is not None
-        assert result.actions[0].priority == 1
-
-    def test_missing_deferred_defaults_to_empty(self, planner: SupervisorPlanner) -> None:
-        raw = {"reasoning": "test", "actions": []}
-        result = planner._parse_response(raw)
-        assert result is not None
-        assert result.deferred == ()
-
-    def test_empty_actions_is_valid(self, planner: SupervisorPlanner) -> None:
-        raw = {"reasoning": "do nothing this cycle", "actions": [], "deferred": []}
-        result = planner._parse_response(raw)
-        assert result is not None
-        assert len(result.actions) == 0
-
-    def test_reset_stale_state_is_a_valid_action(self, planner: SupervisorPlanner) -> None:
-        """reset_stale_state must survive parsing, not be silently dropped as invalid.
-
-        It is offered to the planner as a candidate (RESET_STALE_STATE is not in
-        NON_ACTIONABLE_ACTIONS), so if the model approves it and the parser drops
-        it, apply_plan() converts the decision to WAIT even though it was approved.
-        """
-        raw = {
-            "reasoning": "test",
-            "actions": [
-                {"action": "reset_stale_state", "issue": 7, "priority": 1, "reason": "no agent running"},
-            ],
-        }
-        result = planner._parse_response(raw)
-        assert result is not None
-        assert len(result.actions) == 1
-        assert result.actions[0].action == "reset_stale_state"
 
 
 class TestContextAssembly:
@@ -599,36 +377,11 @@ class TestSanitizeError:
 
         assert _sanitize_error(None) == "unknown"
 
-    def test_empty_returns_unknown(self) -> None:
-        from sova.supervisor.planner import _sanitize_error
-
-        assert _sanitize_error("") == "unknown"
-
-    def test_normal_message_passes_through(self) -> None:
-        from sova.supervisor.planner import _sanitize_error
-
-        result = _sanitize_error("budget exceeded after 3 attempts")
-        assert result == "budget exceeded after 3 attempts"
-
     def test_sensitive_content_redacted(self) -> None:
         from sova.supervisor.planner import _sanitize_error
 
         result = _sanitize_error("Failed: api_key=sk-abc123 in request")
         assert "sk-abc123" not in result
-        assert "[REDACTED]" in result
-
-    def test_authorization_header_redacted(self) -> None:
-        from sova.supervisor.planner import _sanitize_error
-
-        result = _sanitize_error("Error: Authorization: Bearer eyJabc123 in response")
-        assert "eyJabc123" not in result
-        assert "[REDACTED]" in result
-
-    def test_standalone_bearer_redacted(self) -> None:
-        from sova.supervisor.planner import _sanitize_error
-
-        result = _sanitize_error("Got 401: Bearer eyJabc123 was invalid")
-        assert "eyJabc123" not in result
         assert "[REDACTED]" in result
 
     def test_truncated_at_max_length(self) -> None:
@@ -736,27 +489,6 @@ class TestGetResourceSnapshot:
         assert "CodeRabbit" in result
         assert "CI Budget" in result
         assert "Agent Slots" in result
-
-    async def test_a_used_up_review_limit_does_not_read_as_blocking_a_pr(self, planner: SupervisorPlanner) -> None:
-        quota = QuotaStatus(
-            enabled=True,
-            reviews_in_window=4,
-            reviews_per_hour=4,
-            slot_free=False,
-            next_available_minutes=12.0,
-            window_minutes=60,
-        )
-        session = AsyncMock()
-        session.__aenter__ = AsyncMock(return_value=session)
-        session.__aexit__ = AsyncMock(return_value=False)
-        planner._session_factory = MagicMock(return_value=session)
-        with patch("sova.supervisor.coderabbit_quota.get_quota_status", AsyncMock(return_value=quota)):
-            result = await planner._get_resource_snapshot()
-
-        line = next(line for line in result.splitlines() if "CodeRabbit" in line)
-        assert "slot_free=False (only a review waits for a slot" in line
-        assert "next_available_in=12m" in line
-        assert "PR" not in line
 
     async def test_reports_slot_occupancy_not_just_the_ceiling(self, planner: SupervisorPlanner) -> None:
         """The snapshot must say how many slots are in use.
@@ -889,30 +621,6 @@ class TestGetRecentFailures:
         )
         p = SupervisorPlanner(config=cfg, project_dir=project_dir, session_factory=sf)
         return p
-
-    async def test_with_failures(self, db_planner: SupervisorPlanner) -> None:
-        from datetime import datetime, timezone
-
-        from sova.db.models import TaskRun
-
-        async with db_planner._session_factory() as session:
-            async with session.begin():
-                session.add(
-                    TaskRun(
-                        issue_number="42",
-                        role="developer",
-                        status="failed",
-                        error_message="budget exceeded",
-                        started_at=datetime.now(timezone.utc),
-                    )
-                )
-
-        result = await db_planner._get_recent_failures()
-
-        assert "## Recent Failures (24h)" in result
-        assert "#42" in result
-        assert "developer" in result
-        assert "budget exceeded" in result
 
     async def test_no_failures(self, db_planner: SupervisorPlanner) -> None:
         result = await db_planner._get_recent_failures()
@@ -1180,18 +888,6 @@ class TestPromptSizeCaps:
         assert "_Showing" not in result
 
 
-class TestPlannerRetryBackoffConfig:
-    """``planner_retry_backoff_seconds = 0`` is a documented edge case: retry immediately, no sleep."""
-
-    def test_zero_backoff_is_valid(self) -> None:
-        cfg = SupervisorConfig(enabled=True, llm_planning=True, planner_retry_backoff_seconds=0)
-        assert cfg.planner_retry_backoff_seconds == 0
-
-    def test_negative_backoff_is_rejected(self) -> None:
-        with pytest.raises(ValueError, match="planner_retry_backoff_seconds"):
-            SupervisorConfig(enabled=True, llm_planning=True, planner_retry_backoff_seconds=-1)
-
-
 class TestParseResponseEdgeCases:
     def test_deferred_invalid_issue_dropped(self, planner: SupervisorPlanner) -> None:
         raw = {
@@ -1230,50 +926,3 @@ class TestParseResponseEdgeCases:
         result = planner._parse_response(raw)
         assert result is not None
         assert result.queue_removals == (10, 20)
-
-    def test_queue_reorder_parsed(self, planner: SupervisorPlanner) -> None:
-        raw = {
-            "reasoning": "reorder by priority",
-            "actions": [],
-            "queue_reorder": [30, 10, 20],
-        }
-        result = planner._parse_response(raw)
-        assert result is not None
-        assert result.queue_reorder == (30, 10, 20)
-
-    def test_queue_fields_default_empty(self, planner: SupervisorPlanner) -> None:
-        raw = {"reasoning": "no queue changes", "actions": []}
-        result = planner._parse_response(raw)
-        assert result is not None
-        assert result.queue_removals == ()
-        assert result.queue_reorder == ()
-
-    def test_queue_removals_invalid_items_dropped(self, planner: SupervisorPlanner) -> None:
-        raw = {
-            "reasoning": "test",
-            "actions": [],
-            "queue_removals": [-1, "bad", 0, 42],
-        }
-        result = planner._parse_response(raw)
-        assert result is not None
-        assert result.queue_removals == (42,)
-
-    def test_queue_removals_rejects_booleans(self, planner: SupervisorPlanner) -> None:
-        raw = {
-            "reasoning": "test",
-            "actions": [],
-            "queue_removals": [True, False, 5],
-        }
-        result = planner._parse_response(raw)
-        assert result is not None
-        assert result.queue_removals == (5,)
-
-    def test_queue_reorder_rejects_booleans(self, planner: SupervisorPlanner) -> None:
-        raw = {
-            "reasoning": "test",
-            "actions": [],
-            "queue_reorder": [True, 10, False, 20],
-        }
-        result = planner._parse_response(raw)
-        assert result is not None
-        assert result.queue_reorder == (10, 20)

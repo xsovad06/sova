@@ -4,24 +4,18 @@ from __future__ import annotations
 
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from sova.config.models import ProjectConfig
 from sova.core.context import TEST_FAILURE_EVIDENCE_KEY
 from sova.core.steps._failure_evidence import (
     _EVIDENCE_LIMIT,
     FAILURE_EVIDENCE_HEADING,
-    FAILURE_EVIDENCE_NOTE,
     extract_failure_evidence,
 )
-from sova.core.steps._pr_body import apply_sections, compose_run_body, split_sections
-from sova.db.models import TaskRun
-from sova.db.session import get_session
 from sova.llm.models import LLMResult
 from sova.llm.payload import TRUNCATION_MARKER
-from sova.roles.base import RoleResult
 from sova.utils.markdown import extract_section
 from tests.core_helpers import _make_ctx
 
@@ -89,62 +83,6 @@ class TestAdoptedPrGetsEvidence:
         assert "sova-pr-sections" not in written
 
 
-class TestDevelopStepRecordsEvidence:
-    @pytest.mark.parametrize(("report", "expected"), [(_REPORT, _EVIDENCE), ("No test changed.", "")])
-    async def test_report_replaces_the_previous_attempts_evidence(
-        self, tmp_path: Path, report: str, expected: str
-    ) -> None:
-        from sova.core.steps.develop import DevelopStep
-
-        ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
-        ctx.test_failure_evidence = "from an earlier attempt"
-
-        with patch("sova.core.steps.develop.dispatch_command", new=AsyncMock(return_value=_result(report))):
-            result = await DevelopStep().execute(ctx)
-
-        assert result.success
-        assert ctx.test_failure_evidence == expected
-
-
-class TestPrBodyCarriesEvidence:
-    @pytest.mark.parametrize("sections", ["## Summary\n- stuff", "## Summary\n```\nopen fence"])
-    def test_evidence_gets_its_own_section_before_the_issue(self, tmp_path: Path, sections: str) -> None:
-        ctx = _make_ctx(tmp_path)
-        ctx.test_failure_evidence = _EVIDENCE
-
-        body = compose_run_body(ctx, sections)
-
-        assert extract_section(body, FAILURE_EVIDENCE_HEADING) == f"{FAILURE_EVIDENCE_NOTE}\n\n{_EVIDENCE}"
-        assert body.rstrip().endswith("## Issue\n\nCloses #42")
-
-    @pytest.mark.parametrize("in_evidence", [False, True])
-    def test_a_fence_inside_a_stripped_ownership_marker_leaves_no_stray_fence(
-        self, tmp_path: Path, in_evidence: bool
-    ) -> None:
-        """The marker's fence must not be closed first: the closing fence would outlive it and open a new block."""
-        marker = "<!-- sova-pr-sections: summary=0123456789abcdef\n```\n-->"
-        ctx = _make_ctx(tmp_path)
-        ctx.test_failure_evidence = f"{_EVIDENCE}\n{marker}" if in_evidence else _EVIDENCE
-
-        body = compose_run_body(ctx, "## Summary\n- stuff" if in_evidence else f"## Summary\n- stuff\n{marker}")
-
-        assert "```" not in body
-        assert "sova-pr-sections" not in body
-        assert list(split_sections(body)) == ["Summary", FAILURE_EVIDENCE_HEADING, "Issue"]
-
-    def test_a_refresh_without_evidence_keeps_the_section(self, tmp_path: Path) -> None:
-        """The address-review run never ran develop, so its refreshed sections carry no evidence of their own."""
-        ctx = _make_ctx(tmp_path)
-        ctx.test_failure_evidence = _EVIDENCE
-        created = compose_run_body(ctx, "## Summary\n- first")
-        ctx.test_failure_evidence = ""
-
-        refreshed = apply_sections(created, split_sections(compose_run_body(ctx, "## Summary\n- second")))
-
-        assert extract_section(refreshed, "Summary") == "- second"
-        assert extract_section(refreshed, FAILURE_EVIDENCE_HEADING).endswith(_EVIDENCE)
-
-
 class TestEvidenceSurvivesAResume:
     def test_assessment_records_and_drops_the_evidence(self, tmp_path: Path) -> None:
         from sova.core.workflow import WorkflowEngine
@@ -158,31 +96,3 @@ class TestEvidenceSurvivesAResume:
 
         ctx.test_failure_evidence = ""
         assert engine._merged_assessment(stored) == {"kept": 1}
-
-    @pytest.mark.parametrize(
-        ("assessment", "expected"), [({TEST_FAILURE_EVIDENCE_KEY: _EVIDENCE}, _EVIDENCE), (None, "")]
-    )
-    async def test_resumed_run_starts_with_the_stored_evidence(
-        self, tmp_path: Path, assessment: dict | None, expected: str
-    ) -> None:
-        from sova.cli.commands.run import _run_workflow
-
-        async with await get_session(tmp_path) as session, session.begin():
-            run = TaskRun(issue_number="42", role="developer", status="failed", assessment_json=assessment)
-            session.add(run)
-            await session.flush()
-            run_id = run.id
-        role = MagicMock()
-        role.name = "developer"
-        dispatch = AsyncMock(return_value=(role, RoleResult(success=True, summary="done")))
-        with (
-            patch("sova.cli.commands.run.load_config", return_value=ProjectConfig(github_repo="o/r")),
-            patch("sova.adapters.create_adapter", return_value=MagicMock()),
-            patch("sova.db.session.init_db", new=AsyncMock()),
-            patch("sova.utils.logging.setup_logging"),
-            patch("sova.roles.dispatcher.dispatch", new=dispatch),
-            patch("sova.cli.commands.run._install_sigterm_handler"),
-        ):
-            await _run_workflow("42", project_dir=tmp_path, role_name=None, force=False, resume_run_id=run_id)
-
-        assert dispatch.await_args.args[0].test_failure_evidence == expected

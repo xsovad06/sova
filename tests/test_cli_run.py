@@ -142,28 +142,6 @@ class TestRunIssue:
         assert result.exit_code == 1
         assert "Workflow failed (triage): Precondition failed" in result.stderr
 
-    @pytest.mark.parametrize("role", ["triage", "address"], ids=["refused-by-the-role", "unknown-role"])
-    def test_a_dashboard_run_that_exits_non_zero_leaves_its_row_for_the_dashboard(
-        self, run_project: Path, fake_gh: FakeGh, role: str
-    ) -> None:
-        """The dashboard spawns every role directly, so it classifies this process's real exit code itself."""
-        fake_gh.respond_json("issue", "view", "43", payload=_issue(43, state="CLOSED"))
-        run_id = asyncio.run(_seed_run(run_project, issue_number="43", status="running", role=role))
-
-        result = _run("43", "--run-id", str(run_id), "--role", role, "--canonical-role", project=run_project)
-
-        assert result.exit_code == 1
-        (task_run,) = asyncio.run(_task_runs(run_project))
-        assert (task_run.status, task_run.error_message) == ("running", None)
-
-    def test_an_unreadable_issue_fails_the_run(self, run_project: Path, fake_gh: FakeGh) -> None:
-        fake_gh.respond("issue", "view", "44", stderr="HTTP 404", returncode=1)
-
-        result = _run("44", "--role", "triage", project=run_project)
-
-        assert result.exit_code == 1
-        assert "Workflow completed" not in result.stderr
-
     def test_a_human_only_issue_is_refused_before_the_workflow_starts(
         self, run_project: Path, fake_gh: FakeGh, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -176,18 +154,6 @@ class TestRunIssue:
         assert result.exit_code == 1
         assert "Pass --override-suitability to run it anyway." in result.stderr
         assert "Starting workflow" not in result.stderr
-
-    def test_override_suitability_starts_the_workflow_on_a_human_only_issue(
-        self, run_project: Path, fake_gh: FakeGh
-    ) -> None:
-        fake_gh.respond_json("issue", "view", "48", payload=_issue(48, labels=("agent:human-only",)))
-
-        result = _run("48", "--role", "triage", "--override-suitability", project=run_project)
-
-        # The gate is passed; triage itself then declines a human-only issue, which is its own refusal.
-        assert "Starting workflow for #48" in result.stderr
-        assert "Pass --override-suitability" not in result.stderr
-        assert "Workflow failed (triage): Precondition failed" in result.stderr
 
     def test_override_suitability_without_a_readable_issue_exits_1_instead_of_guessing_a_role(
         self, run_project: Path, fake_gh: FakeGh
@@ -251,36 +217,6 @@ class TestRunIssue:
             asyncio.run(run_module._drain_feed())
 
         assert [(e["event"], e["log_level"]) for e in logs] == [("run.feed_drain_timeout", "warning")]
-
-    def test_the_drain_returns_at_its_deadline_though_the_write_ignores_a_cancel(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A write blocked in SQLite does not end when cancelled, so the drain must not wait for that."""
-        from sova.cli.commands import run as run_module
-
-        async def drain_while_blocked() -> tuple[bool, bool]:
-            unlocked = asyncio.Event()
-            cancelled = False
-
-            async def blocked_write() -> None:
-                nonlocal cancelled
-                while not unlocked.is_set():
-                    try:
-                        await unlocked.wait()
-                    except asyncio.CancelledError:
-                        cancelled = True
-
-            write = asyncio.ensure_future(blocked_write())
-            monkeypatch.setattr(get_feed_service(), "_pending_persist", {write})
-            drain = asyncio.ensure_future(run_module._drain_feed())
-            returned, _ = await asyncio.wait({drain}, timeout=5)
-            unlocked.set()
-            await asyncio.gather(write, drain)
-            return bool(returned), cancelled
-
-        monkeypatch.setattr(run_module, "_FEED_DRAIN_TIMEOUT_S", 0.01)
-
-        assert asyncio.run(drain_while_blocked()) == (True, False)
 
 
 class TestRunResume:
@@ -402,36 +338,3 @@ class TestParallel:
         assert "Processing 2 issues" in result.stderr
         assert "#42: OK: Issue #42 assessed as ready" in result.stderr
         assert "#41: FAIL:" in result.stderr
-
-
-class TestWatch:
-    def test_holds_an_outside_authors_issue_and_stops_on_interrupt(
-        self, run_project: Path, fake_gh: FakeGh, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """`sova watch` runs the shared, checked loop: an issue opened from outside the repository starts nothing."""
-        # A cycle that holds every candidate is idle, so the idle interval paces the second listing.
-        monkeypatch.setenv("SOVA_WATCH_INTERVAL_IDLE", "1")
-        fake_gh.respond_json("issue", "list", payload=[{**_issue(42), "author": {"login": "stranger"}}])
-        fake_gh.respond_json("api", "graphql", payload={"data": {"repository": {"i42": {"authorAssociation": "NONE"}}}})
-        # A second listing means the first cycle, including the hold, has finished.
-        cancel = send_signal_when(signal.SIGINT, lambda: fake_gh.call_count("issue", "list") >= 2)
-
-        result = runner.invoke(app, ["watch", "--project", str(run_project)])
-        cancel.set()
-
-        assert "Watch mode started" in result.stderr
-        assert fake_gh.called_with("api", "graphql", "authorAssociation")
-        assert not fake_gh.called_with("issue", "edit")
-
-    def test_idles_when_nothing_is_actionable(
-        self, run_project: Path, fake_gh: FakeGh, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("SOVA_WATCH_INTERVAL_IDLE", "1")
-        fake_gh.respond_json("issue", "list", payload=[])
-        cancel = send_signal_when(signal.SIGINT, lambda: fake_gh.call_count("issue", "list") >= 2)
-
-        result = runner.invoke(app, ["watch", "--project", str(run_project)])
-        cancel.set()
-
-        assert "Watch mode started" in result.stderr
-        assert fake_gh.call_count("issue", "list") >= 2

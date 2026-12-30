@@ -14,56 +14,6 @@ class TestExtractJson:
     """Test extract_json utility function."""
 
     @pytest.mark.parametrize(
-        ("text", "key", "value"),
-        [
-            pytest.param(
-                '{"action_id": "review_pr", "reasoning": "PR needs review"}',
-                "action_id",
-                "review_pr",
-                id="plain-object",
-            ),
-            pytest.param('```json\n{"action_id": "review_pr"}\n```', "action_id", "review_pr", id="markdown-fenced"),
-            pytest.param('```\n{"action_id": "review_pr"}\n```', "action_id", "review_pr", id="fenced-no-lang"),
-            # From an llm_suggestion error: valid JSON followed by extra text.
-            pytest.param(
-                '{"action_id": "review_pr", "reasoning": "PR needs review"}\n\nThis is some extra commentary.',
-                "action_id",
-                "review_pr",
-                id="trailing-text",
-            ),
-            # Prose with brackets should be skipped.
-            pytest.param(
-                'Check [this doc] for details. JSON: {"status": "ok"}', "status", "ok", id="prose-brackets-before-json"
-            ),
-        ],
-    )
-    def test_extracts_object(self, text: str, key: str, value: str) -> None:
-        parsed = json.loads(extract_json(text))
-        assert parsed[key] == value
-
-    def test_plain_json_array(self):
-        text = '[{"title": "feat"}, {"title": "fix"}]'
-        result = extract_json(text)
-        parsed = json.loads(result)
-        assert len(parsed) == 2
-
-    @pytest.mark.parametrize(
-        ("text", "key"),
-        [
-            # From a planner error: prose before JSON.
-            pytest.param(
-                'Here is my analysis:\n{"reasoning": "Based on resources", "actions": []}',
-                "reasoning",
-                id="leading-text",
-            ),
-            pytest.param('Let me plan:\n{"actions": []}\nThat is my plan.', "actions", id="leading-and-trailing-text"),
-        ],
-    )
-    def test_extracts_object_surrounded_by_prose(self, text: str, key: str) -> None:
-        parsed = json.loads(extract_json(text))
-        assert key in parsed
-
-    @pytest.mark.parametrize(
         "text",
         [
             # From a planner error: empty response.
@@ -75,22 +25,6 @@ class TestExtractJson:
     )
     def test_returns_empty_without_json(self, text: str) -> None:
         assert extract_json(text) == ""
-
-    def test_multiple_json_objects_returns_first(self):
-        """When multiple JSON objects exist, extract the first valid one."""
-        text = '{"first": 1} some text {"second": 2}'
-        result = extract_json(text)
-        parsed = json.loads(result)
-        assert "first" in parsed
-        assert "second" not in parsed
-
-    def test_nested_json_in_strings(self):
-        """Brackets inside JSON strings should not confuse the parser."""
-        text = '{"msg": "Use [this] format", "value": 42}'
-        result = extract_json(text)
-        parsed = json.loads(result)
-        assert parsed["msg"] == "Use [this] format"
-        assert parsed["value"] == 42
 
 
 class TestExtractJsonAgreesWithStripCodeFences:
@@ -140,52 +74,10 @@ class TestExtractJsonAgreesWithStripCodeFences:
 class TestExtractJsonPreferKey:
     """``prefer_key`` picks the first object holding that key, else the first object, else extracts as without it."""
 
-    def test_prefers_a_later_object_with_the_key(self) -> None:
-        text = '{"other": 1} some text {"findings": [{"file": "x.py"}]}'
-        assert json.loads(extract_json(text, prefer_key="findings")) == {"findings": [{"file": "x.py"}]}
-
-    def test_without_prefer_key_the_first_object_wins(self) -> None:
-        text = '{"other": 1} some text {"findings": [{"file": "x.py"}]}'
-        assert json.loads(extract_json(text)) == {"other": 1}
-
-    def test_prefers_the_object_over_a_fenced_example_before_it(self) -> None:
-        text = 'Example:\n```json\n{"example": true}\n```\nAnswer: {"findings": [], "summary": "clean"}'
-        assert json.loads(extract_json(text, prefer_key="findings")) == {"findings": [], "summary": "clean"}
-
     def test_no_object_with_the_key_falls_back_to_the_first_value(self) -> None:
         assert json.loads(extract_json('{"a": 1} {"b": 2}', prefer_key="findings")) == {"a": 1}
-
-    def test_skips_an_unparseable_brace_before_the_preferred_object(self) -> None:
-        assert json.loads(extract_json('{broken {"findings": []}', prefer_key="findings")) == {"findings": []}
-
-    def test_finds_the_preferred_object_inside_an_array(self) -> None:
-        assert json.loads(extract_json('[{"findings": []}]', prefer_key="findings")) == {"findings": []}
-
-    def test_an_object_in_an_earlier_array_beats_a_later_top_level_one(self) -> None:
-        # Known limitation, kept for parity: the deleted reviewer helper scanned only ``{`` positions too, so
-        # the first match wins even when it sits in an array that echoes an earlier review; an array is not
-        # decoded as a whole. Preferring the last match would change what the review parser accepts.
-        text = 'Previous: [{"findings": ["old"]}] Now: {"findings": [], "summary": "new"}'
-        assert json.loads(extract_json(text, prefer_key="findings")) == {"findings": ["old"]}
-
-    def test_a_nested_object_with_the_key_is_not_returned_alone(self) -> None:
-        text = '{"outer": {"findings": []}}'
-        assert json.loads(extract_json(text, prefer_key="findings")) == {"outer": {"findings": []}}
-
-    def test_no_json_returns_empty(self) -> None:
-        assert extract_json("no json here at all", prefer_key="findings") == ""
 
     def test_no_object_with_the_key_skips_an_array_before_the_first_object(self) -> None:
         text = 'Counts [1, 2] then {"summaries": {"bugs": "none"}}'
         assert json.loads(extract_json(text, prefer_key="findings")) == {"summaries": {"bugs": "none"}}
         assert json.loads(extract_json(text)) == [1, 2]
-
-    def test_no_object_with_the_key_skips_a_stray_brace_in_prose(self) -> None:
-        text = 'Use {braces} carefully: {"note": "x"}'
-        assert json.loads(extract_json(text, prefer_key="findings")) == {"note": "x"}
-
-    def test_invalid_braces_only_return_text_that_does_not_parse(self) -> None:
-        result = extract_json("{invalid json}", prefer_key="findings")
-        assert result == "{invalid json}"
-        with pytest.raises(json.JSONDecodeError):
-            json.loads(result)

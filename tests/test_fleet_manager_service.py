@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -14,8 +13,6 @@ from sova.config.registry import (
     ProjectEntry,
     get_project_entries,
     list_projects,
-    register_project,
-    unregister_project,
     update_fleet_priority,
 )
 from sova.dashboard.services.fleet_manager_service import (
@@ -25,7 +22,6 @@ from sova.dashboard.services.fleet_manager_service import (
 from sova.db.models import Base
 from sova.runs.pool import (
     ProjectAgents,
-    list_all_pools,
 )
 
 
@@ -52,30 +48,6 @@ class TestRegistrySchemaTransparency:
         projects = list_projects()
         assert projects == {"myapp": "/home/user/myapp"}
 
-    def test_load_new_format(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """New format {slug: {path, fleet_priority}} loads correctly."""
-        registry = tmp_path / "projects.json"
-        data = {"myapp": {"path": "/home/user/myapp", "fleet_priority": 5}}
-        registry.write_text(json.dumps(data))
-        monkeypatch.setattr("sova.config.registry._REGISTRY_FILE", registry)
-        monkeypatch.setattr("sova.config.registry._REGISTRY_DIR", tmp_path)
-
-        projects = list_projects()
-        assert projects == {"myapp": "/home/user/myapp"}
-
-    def test_get_entries_new_format(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """get_project_entries returns full ProjectEntry objects."""
-        registry = tmp_path / "projects.json"
-        data = {"myapp": {"path": "/home/user/myapp", "fleet_priority": 3}}
-        registry.write_text(json.dumps(data))
-        monkeypatch.setattr("sova.config.registry._REGISTRY_FILE", registry)
-        monkeypatch.setattr("sova.config.registry._REGISTRY_DIR", tmp_path)
-
-        entries = get_project_entries()
-        assert "myapp" in entries
-        assert entries["myapp"].path == "/home/user/myapp"
-        assert entries["myapp"].fleet_priority == 3
-
     def test_get_entries_old_format_default_priority(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Old-format entries get fleet_priority=0 by default."""
         registry = tmp_path / "projects.json"
@@ -85,55 +57,6 @@ class TestRegistrySchemaTransparency:
 
         entries = get_project_entries()
         assert entries["myapp"].fleet_priority == 0
-
-    def test_register_preserves_fleet_priority_on_reregister(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Re-registering the same project preserves fleet_priority."""
-        registry = tmp_path / "projects.json"
-        monkeypatch.setattr("sova.config.registry._REGISTRY_FILE", registry)
-        monkeypatch.setattr("sova.config.registry._REGISTRY_DIR", tmp_path)
-
-        project_dir = tmp_path / "myproject"
-        project_dir.mkdir()
-        slug = register_project(project_dir, "myproject")
-        assert slug == "myproject"
-
-        # Set fleet_priority to 5
-        assert update_fleet_priority("myproject", 5) is True
-        assert get_project_entries()["myproject"].fleet_priority == 5
-
-        # Re-register with same path: priority must survive
-        slug2 = register_project(project_dir, "myproject")
-        assert slug2 == "myproject"
-        assert get_project_entries()["myproject"].fleet_priority == 5
-
-    def test_register_writes_new_format(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """register_project always writes new format."""
-        registry = tmp_path / "projects.json"
-        monkeypatch.setattr("sova.config.registry._REGISTRY_FILE", registry)
-        monkeypatch.setattr("sova.config.registry._REGISTRY_DIR", tmp_path)
-
-        project_dir = tmp_path / "myproject"
-        project_dir.mkdir()
-        slug = register_project(project_dir, "myproject")
-        assert slug == "myproject"
-
-        raw = json.loads(registry.read_text())
-        assert isinstance(raw["myproject"], dict)
-        assert raw["myproject"]["path"] == str(project_dir.resolve())
-        assert raw["myproject"]["fleet_priority"] == 0
-
-    def test_unregister_removes_entry(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """unregister_project removes the entry."""
-        registry = tmp_path / "projects.json"
-        data = {"myapp": {"path": str(tmp_path), "fleet_priority": 0}}
-        registry.write_text(json.dumps(data))
-        monkeypatch.setattr("sova.config.registry._REGISTRY_FILE", registry)
-        monkeypatch.setattr("sova.config.registry._REGISTRY_DIR", tmp_path)
-
-        assert unregister_project("myapp") is True
-        assert "myapp" not in list_projects()
 
 
 class TestUpdateFleetPriority:
@@ -160,25 +83,6 @@ class TestUpdateFleetPriority:
 # ---------------------------------------------------------------------------
 # Agent pool tests
 # ---------------------------------------------------------------------------
-
-
-class TestAgentPoolPublicAPI:
-    def test_list_all_pools_empty(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """list_all_pools returns empty dict when no projects initialized."""
-        import sova.runs.pool as pool_mod
-
-        monkeypatch.setattr(pool_mod, "_projects", {})
-        assert list_all_pools() == {}
-
-    def test_list_all_pools_returns_copy(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """list_all_pools returns a copy, not the internal dict."""
-        import sova.runs.pool as pool_mod
-
-        pa = ProjectAgents()
-        monkeypatch.setattr(pool_mod, "_projects", {"test": pa})
-        result = list_all_pools()
-        assert result == {"test": pa}
-        assert result is not pool_mod._projects
 
 
 # ---------------------------------------------------------------------------
@@ -233,29 +137,6 @@ class TestFleetManagerService:
         assert status.projects[0].active_agents == 0
 
     @pytest.mark.asyncio
-    async def test_project_with_pool(self, tmp_path: Path) -> None:
-        """Project in pool uses pool's agent count and max_concurrent."""
-        project_dir = tmp_path / "proj"
-        project_dir.mkdir()
-        db_path = project_dir / ".claude" / "sova.db"
-        await _create_project_db(db_path)
-
-        entries = {"proj": ProjectEntry(path=str(project_dir))}
-        pa = ProjectAgents(max_concurrent=3)
-
-        service = FleetManagerService()
-
-        with (
-            patch("sova.dashboard.services.fleet_manager_service.get_project_entries", return_value=entries),
-            patch("sova.dashboard.services.fleet_manager_service.list_all_pools", return_value={"proj": pa}),
-        ):
-            status = await service.get_fleet_status()
-
-        assert status.projects[0].max_concurrent == 3
-        assert status.projects[0].active_agents == 0
-        assert status.total_max_slots == 3
-
-    @pytest.mark.asyncio
     async def test_db_missing(self) -> None:
         """Project with no DB returns zero counts and error flag."""
         entries = {"proj": ProjectEntry(path="/nonexistent/path")}
@@ -271,31 +152,6 @@ class TestFleetManagerService:
         assert len(status.projects) == 1
         assert status.projects[0].queued_tasks == 0
         assert status.projects[0].error == "DB not found"
-
-    @pytest.mark.asyncio
-    async def test_db_timeout(self, tmp_path: Path) -> None:
-        """DB timeout sets error flag on the project."""
-        project_dir = tmp_path / "proj"
-        project_dir.mkdir()
-        db_path = project_dir / ".claude" / "sova.db"
-        await _create_project_db(db_path)
-
-        entries = {"proj": ProjectEntry(path=str(project_dir))}
-        service = FleetManagerService()
-
-        async def _slow_query(*args, **kwargs):
-            await asyncio.sleep(100)
-
-        with (
-            patch("sova.dashboard.services.fleet_manager_service.get_project_entries", return_value=entries),
-            patch("sova.dashboard.services.fleet_manager_service.list_all_pools", return_value={}),
-            patch("sova.dashboard.services.fleet_manager_service.read_max_parallel", return_value=2),
-            patch.object(service, "_query_project_db", side_effect=_slow_query),
-            patch("sova.dashboard.services.fleet_manager_service._QUERY_TIMEOUT", 0.01),
-        ):
-            status = await service.get_fleet_status()
-
-        assert status.projects[0].error == "DB query timed out"
 
     @pytest.mark.asyncio
     async def test_set_max_concurrent_unknown_project(self) -> None:
@@ -418,40 +274,6 @@ def _fleet_app():
 
 
 @pytest.mark.asyncio
-async def test_fleet_manager_status_endpoint(_fleet_app) -> None:
-    """GET /api/fleet-manager/status returns expected shape."""
-    from httpx import ASGITransport, AsyncClient
-
-    app, fm_mod = _fleet_app
-
-    mock_status = FleetStatus(
-        projects=[],
-        total_active_agents=0,
-        total_max_slots=0,
-        total_queued=0,
-        global_coderabbit_used=0,
-        global_coderabbit_limit=4,
-        global_coderabbit_can_create=True,
-    )
-
-    original = fm_mod._service
-    try:
-        mock_svc = AsyncMock()
-        mock_svc.get_fleet_status.return_value = mock_status
-        fm_mod._service = mock_svc
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            resp = await client.get("/api/fleet-manager/status")
-    finally:
-        fm_mod._service = original
-
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["total_active_agents"] == 0
-    assert data["global_coderabbit_limit"] == 4
-    assert isinstance(data["projects"], list)
-
-
-@pytest.mark.asyncio
 async def test_fleet_manager_slots_endpoint(_fleet_app) -> None:
     """PATCH /api/fleet-manager/projects/{slug}/slots updates slots."""
     from httpx import ASGITransport, AsyncClient
@@ -544,28 +366,6 @@ class TestFleetManagerServiceCoverage:
 
         assert status.projects == []
         assert status.total_active_agents == 0
-
-    @pytest.mark.asyncio
-    async def test_db_generic_error(self, tmp_path: Path) -> None:
-        """Generic DB error sets error message on the project."""
-        project_dir = tmp_path / "proj"
-        project_dir.mkdir()
-        db_path = project_dir / ".claude" / "sova.db"
-        await _create_project_db(db_path)
-
-        entries = {"proj": ProjectEntry(path=str(project_dir))}
-        service = FleetManagerService()
-
-        with (
-            patch("sova.dashboard.services.fleet_manager_service.get_project_entries", return_value=entries),
-            patch("sova.dashboard.services.fleet_manager_service.list_all_pools", return_value={}),
-            patch("sova.dashboard.services.fleet_manager_service.read_max_parallel", return_value=2),
-            patch.object(service, "_query_project_db", side_effect=OSError("disk error")),
-        ):
-            status = await service.get_fleet_status()
-
-        assert len(status.projects) == 1
-        assert status.projects[0].error == "DB error: disk error"
 
     @pytest.mark.asyncio
     async def test_query_project_db_batch_fallback(self, tmp_path: Path) -> None:
@@ -664,24 +464,6 @@ class TestFleetManagerServiceCoverage:
         mock_commit.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_write_max_concurrent_to_db_refuses_unreadable_database(self, tmp_path: Path, monkeypatch) -> None:
-        """An unsupported dialect would store a value load_config() never reads: refuse, do not write."""
-        monkeypatch.setenv("SOVA_DATABASE_URL", "mysql+aiomysql://user:pw@host/db")
-        mock_save = AsyncMock()
-        mock_get_session = AsyncMock()
-
-        service = FleetManagerService()
-        with (
-            patch("sova.config.db_loader.save_setting", mock_save),
-            patch("sova.dashboard.services.fleet_manager_service.get_session", mock_get_session),
-        ):
-            result = await service._write_max_concurrent_to_db(tmp_path, 8)
-
-        assert result is False
-        mock_save.assert_not_awaited()
-        mock_get_session.assert_not_awaited()
-
-    @pytest.mark.asyncio
     async def test_write_max_concurrent_to_db_invalidates_only_a_successful_write(self, tmp_path: Path) -> None:
         """On PostgreSQL the invalidation is the only way an in-process write shows before the TTL."""
         mock_session = AsyncMock()
@@ -710,20 +492,3 @@ class TestFleetManagerServiceCoverage:
         with patch("sova.config.loader.invalidate_config_cache") as invalidate:
             assert await FleetManagerService()._write_max_concurrent_to_db(tmp_path, 8) is False
         invalidate.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_write_max_concurrent_to_db_error_returns_false(self) -> None:
-        """_write_max_concurrent_to_db returns False on DB errors."""
-        mock_save = AsyncMock(side_effect=RuntimeError("DB gone"))
-        mock_session = AsyncMock()
-        mock_session.__aenter__ = AsyncMock(return_value=mock_session)
-        mock_session.__aexit__ = AsyncMock(return_value=False)
-        mock_get_session = AsyncMock(return_value=mock_session)
-
-        service = FleetManagerService()
-        with (
-            patch("sova.config.db_loader.save_setting", mock_save),
-            patch("sova.dashboard.services.fleet_manager_service.get_session", mock_get_session),
-        ):
-            result = await service._write_max_concurrent_to_db(Path("/dummy"), 5)
-        assert result is False

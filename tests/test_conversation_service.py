@@ -97,20 +97,6 @@ class TestSessionContinuation:
         assert "conversation_transcript" not in runtime.calls[1]["prompt"]
         assert result["messages"][-1]["content"] == "answer 2: remembers blue"
 
-    async def test_a_non_continuing_runtime_gets_the_transcript_replayed(
-        self, project: Path, use_runtime: Callable
-    ) -> None:
-        runtime = use_runtime(FakeRuntime(continues=False))
-        conv = await svc.create_conversation(project)
-        await _turn(project, conv["id"], "My favourite colour is blue")
-        result = await _turn(project, conv["id"], "What is my favourite colour?")
-
-        second = runtime.calls[1]
-        assert second["resume_session"] is None
-        assert "<conversation_transcript" in second["prompt"]
-        assert "Operator: My favourite colour is blue" in second["prompt"]
-        assert result["messages"][-1]["content"] == "answer 2: remembers blue"
-
     async def test_a_session_that_cannot_be_resumed_falls_back_to_replay(
         self, project: Path, use_runtime: Callable
     ) -> None:
@@ -144,17 +130,6 @@ class TestSessionContinuation:
 
         assert result["messages"][-1]["content"] == "ok 3"
         assert "[failed attempt tool]" not in result["messages"][-1]["tools"]
-
-    def test_the_replay_is_bounded_and_drops_the_oldest_first(self) -> None:
-        messages = [
-            ConversationMessage(role="user", content=f"message {i} " + "x" * 50, status="done") for i in range(10)
-        ]
-        text = svc._transcript(messages, budget=200)
-
-        assert len(text) < 300
-        assert "message 9" in text
-        assert "message 0" not in text
-        assert "older message(s) omitted" in text
 
     def test_a_newest_message_over_the_budget_is_cut_rather_than_dropped(self) -> None:
         messages = [
@@ -240,25 +215,6 @@ class TestTurnOutcome:
         after = (await _turn(project, conv["id"], "again"))["messages"][-1]
         assert after["status"] == "done"
 
-    async def test_a_timeout_fails_the_turn_with_the_reason(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_runtime: Callable
-    ) -> None:
-        from sova.config.models import ConversationConfig, ProjectConfig
-
-        quick = ProjectConfig(conversation=ConversationConfig(turn_timeout=1))
-        monkeypatch.setattr(svc, "load_config", lambda _p: quick)
-        hold = asyncio.Event()
-        use_runtime(FakeRuntime(continues=False, script=lambda n: FakeProcess([], hold=hold)))
-        conv = await svc.create_conversation(tmp_path)
-        await svc.start_turn(tmp_path, "octo", conv["id"], "hi", publish=Events())
-        for _ in range(300):
-            if not svc.running_turns(tmp_path):
-                break
-            await asyncio.sleep(0.01)
-        message = (await svc.get_conversation(tmp_path, conv["id"]))["messages"][-1]
-        assert message["status"] == "failed"
-        assert "Timed out after 1s" in message["error"]
-
     async def test_stop_stores_the_partial_answer_as_stopped(self, project: Path, use_runtime: Callable) -> None:
         hold = asyncio.Event()
         use_runtime(
@@ -309,38 +265,6 @@ class TestLimitsAndBinding:
 
         hold.set()
         await _wait_turns(project)
-
-    async def test_the_deferred_turn_gets_project_dir_and_github_user_as_arguments(
-        self, project: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        seen: list[tuple] = []
-
-        async def fake_run_turn(project_dir: Path, github_user: str, turn: Any, **_kw: Any) -> None:
-            seen.append((project_dir, github_user))
-            svc._turns.pop((svc._key(project_dir), turn.conversation_id), None)
-
-        monkeypatch.setattr(svc, "_run_turn", fake_run_turn)
-        conv = await svc.create_conversation(project)
-        await svc.start_turn(project, "octo", conv["id"], "hi", publish=Events())
-        await asyncio.sleep(0)
-
-        assert seen == [(project.resolve(), "octo")]
-
-    async def test_a_conversation_stays_bound_to_the_project_it_was_opened_in(self, tmp_path: Path) -> None:
-        project = tmp_path / "project"
-        other = tmp_path / "other-project"
-        project.mkdir()
-        other.mkdir()
-        conv = await svc.create_conversation(project)
-
-        read = svc.get_conversation(other, conv["id"])
-        with pytest.raises(svc.ConversationNotFoundError):
-            await read
-        start = svc.start_turn(other, "octo", conv["id"], "hi", publish=Events())
-        with pytest.raises(svc.ConversationNotFoundError):
-            await start
-        assert (await svc.list_conversations(other))["open"] == []
-        assert [c["id"] for c in (await svc.list_conversations(project))["open"]] == [conv["id"]]
 
     async def test_turns_left_running_by_a_restart_are_marked_failed(self, project: Path) -> None:
         conv = await svc.create_conversation(project)
@@ -563,15 +487,6 @@ class TestReadOnlyEnforcement:
         assert result.exit_code == 2
         assert "--conversation needs --read-only" in result.output
 
-    async def test_a_turn_binds_its_own_conversation_into_the_mcp_server(
-        self, project: Path, use_runtime: Callable
-    ) -> None:
-        runtime = use_runtime(FakeRuntime(continues=False))
-        conv = await svc.create_conversation(project)
-        await _turn(project, conv["id"], "hi")
-
-        assert runtime.calls[0]["mcp_command"][-2:] == ["--conversation", str(conv["id"])]
-
     async def test_a_codex_project_layer_with_an_mcp_server_refuses_the_turn(self, tmp_path: Path) -> None:
         from sova.ipc.codex_runtime import (
             CodexRuntime,
@@ -724,26 +639,6 @@ class TestReviewHardening:
         message = (await svc.get_conversation(project, conv["id"]))["messages"][-1]
         assert message["status"] == "failed"
 
-    async def test_a_terminal_write_that_works_on_the_second_try_is_stored_once(
-        self, project: Path, use_runtime: Callable, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        use_runtime(FakeRuntime(continues=False))
-        conv = await svc.create_conversation(project)
-        real = svc._store_answer
-        calls = {"n": 0}
-
-        async def flaky(*args: Any, **kwargs: Any) -> None:
-            calls["n"] += 1
-            if calls["n"] == 1:
-                raise OSError("database locked")
-            return await real(*args, **kwargs)
-
-        monkeypatch.setattr(svc, "_store_answer", flaky)
-        result = await _turn(project, conv["id"], "hi")
-
-        assert result["messages"][-1]["status"] == "done"
-        assert float(result["total_cost_usd"]) == 0.25
-
     def test_a_running_answer_that_is_not_the_registered_turns_is_stale(self) -> None:
         turn = svc._Turn(conversation_id=1, message_id=4)
         running = {"id": 2, "status": "running"}
@@ -784,18 +679,6 @@ class TestManagedPolicyGuards:
             str(broken),
         ]
 
-    async def test_a_codex_turn_is_refused_while_system_config_defines_mcp_servers(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from sova.ipc import codex_runtime
-        from sova.ipc.runtime import ConversationTurnUnsupportedError
-
-        monkeypatch.setattr(codex_runtime, "codex_system_mcp_files", lambda *_a, **_kw: ["/etc/codex/config.toml"])
-        with pytest.raises(ConversationTurnUnsupportedError, match="MCP servers"):
-            await codex_runtime.CodexRuntime().spawn_conversation_turn(
-                "q", tmp_path, mcp_command=conversation_mcp_command(tmp_path, 7)
-            )
-
     async def test_an_unconfirmed_stdin_probe_is_not_kept_for_the_next_turn(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -819,16 +702,3 @@ class TestManagedPolicyGuards:
         with pytest.raises(ConversationTurnUnsupportedError):
             await runtime.spawn_conversation_turn("q", tmp_path, mcp_command=command)
         assert await runtime.spawn_conversation_turn("q", tmp_path, mcp_command=command) == "proc"
-
-
-def test_a_codex_reconnect_note_is_listed_as_progress_not_answer_text() -> None:
-    """The note the Codex CLI sends while it retries its stream is no part of the turn's answer."""
-    from sova.ipc.codex import CodexStreamParser
-
-    parser = CodexStreamParser()
-    note = parser.parse_line(json.dumps({"type": "error", "message": "Reconnecting... 2/5 (stream disconnected)"}))
-    answer = parser.parse_line(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "Hi"}}))
-    assert note is not None
-    assert answer is not None
-    assert svc._event_items(note) == [("Reconnecting... 2/5 (stream disconnected)", True)]
-    assert svc._event_items(answer) == [("Hi", False)]

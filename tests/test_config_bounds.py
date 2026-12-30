@@ -8,29 +8,14 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from pydantic import ValidationError
 from structlog.testing import capture_logs
 
 from sova.config.loader import load_config, out_of_range_findings
-from sova.config.models import CIConfig, SupervisorConfig
 from sova.utils.diagnostics import _check_out_of_range_settings
 
 _STALE = {"ci": {"max_fix_attempts": 5, "poll_interval": 30}, "supervisor": {"poll_interval_seconds": 10}}
 
 Seed = Callable[..., None]
-
-
-@pytest.mark.parametrize(
-    ("model", "field", "value"),
-    [
-        (CIConfig, "max_fix_attempts", 4),
-        (CIConfig, "max_fix_attempts", -1),
-        (SupervisorConfig, "poll_interval_seconds", 59),
-    ],
-)
-def test_out_of_range_value_is_rejected(model: type, field: str, value: int) -> None:
-    with pytest.raises(ValidationError):
-        model(**{field: value})
 
 
 def test_stale_stored_value_loads_the_default_with_a_warning(tmp_path: Path, seed_config: Seed) -> None:

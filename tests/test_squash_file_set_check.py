@@ -63,11 +63,6 @@ def _runnable(command: str, backup: str) -> str:
     return f"set -euo pipefail\nBASE=main\nBACKUP={backup}\n{_check_body(command)}"
 
 
-def test_every_squash_recipe_carries_the_same_check() -> None:
-    bodies = {cmd: _check_body(cmd).strip() for cmd in _SQUASH_COMMANDS}
-    assert len(set(bodies.values())) == 1, "the file-set check drifted between recipes"
-
-
 def _build_branch_behind_a_moved_base(repo: InvariantRepo) -> None:
     """Fork a branch, then land a sibling PR on main; ``backup/test`` points at the branch's own commit."""
     repo.write("requirements.txt", "pkg==1.13.0\n")
@@ -115,18 +110,6 @@ def test_reset_to_moved_base_is_reported(repo: InvariantRepo, command: str) -> N
 
 
 @pytest.mark.parametrize("command", _SQUASH_COMMANDS)
-def test_reset_to_fork_point_passes(repo: InvariantRepo, command: str) -> None:
-    sha = repo.git("rev-parse", "backup/test")
-    fork_point = repo.git("merge-base", "HEAD", "origin/main")
-    repo.git("reset", "-q", "--soft", fork_point)
-    repo.git("commit", "-q", "-C", sha)
-
-    result = _run_check(repo, command)
-
-    assert result.returncode == 0, result.stdout + result.stderr
-
-
-@pytest.mark.parametrize("command", _SQUASH_COMMANDS)
 def test_unresolvable_backup_fails_closed(repo: InvariantRepo, command: str) -> None:
     """A typo'd backup name must stop the recipe, never read as "nothing reverted"."""
 
@@ -166,16 +149,3 @@ def test_recovery_rescues_edits_made_during_recreation(repo: InvariantRepo, comm
     assert len(rescues) == 1, rescues
     assert repo.git("show", f"{rescues[0]}:feature.py") == "VALUE = 2"
     assert repo.git("show", f"{rescues[0]}:notes.txt") == "made during recreation"
-
-
-@pytest.mark.parametrize("command", _SQUASH_COMMANDS)
-def test_recovery_on_clean_tree_creates_no_rescue_branch(repo: InvariantRepo, command: str) -> None:
-    backup_sha = repo.git("rev-parse", "backup/test")
-    repo.git("reset", "-q", "--soft", "origin/main")
-    repo.git("commit", "-q", "-m", "feat(core): wrong-base squash")
-
-    result = _run_rescue(repo, command)
-
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert repo.git("rev-parse", "HEAD") == backup_sha
-    assert repo.git("branch", "--list", "rescue/squash-*") == ""

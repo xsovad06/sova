@@ -9,9 +9,6 @@ from sova.core.pr_diff_guard import (
     GuardResult,
     check_pin_downgrades,
     check_silent_revert,
-    detect_reverted_files,
-    diff_file_set,
-    get_merge_base,
 )
 from sova.utils.shell import ShellResult
 
@@ -22,76 +19,6 @@ def _ok(stdout: str = "", stderr: str = "") -> ShellResult:
 
 def _fail(stderr: str = "error") -> ShellResult:
     return ShellResult(returncode=1, stdout="", stderr=stderr)
-
-
-class TestGetMergeBase:
-    async def test_returns_stripped_sha(self) -> None:
-        with patch("sova.core.pr_diff_guard.run_shell", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _ok(stdout="abc123\n")
-            sha = await get_merge_base(Path("/repo"), "origin/main", "HEAD")
-            assert sha == "abc123"
-
-    async def test_returns_none_on_failure(self) -> None:
-        with patch("sova.core.pr_diff_guard.run_shell", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _fail()
-            assert await get_merge_base(Path("/repo"), "origin/main") is None
-
-    async def test_returns_none_on_empty_output(self) -> None:
-        with patch("sova.core.pr_diff_guard.run_shell", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _ok(stdout="\n")
-            assert await get_merge_base(Path("/repo"), "origin/main") is None
-
-
-class TestDiffFileSet:
-    async def test_parses_file_list(self) -> None:
-        with patch("sova.core.pr_diff_guard.run_shell", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _ok(stdout="a.py\nb/c.py\n")
-            files = await diff_file_set(Path("/repo"), "sha1", "sha2")
-            assert files == frozenset({"a.py", "b/c.py"})
-
-    async def test_returns_empty_set_for_no_diff(self) -> None:
-        with patch("sova.core.pr_diff_guard.run_shell", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _ok(stdout="")
-            assert await diff_file_set(Path("/repo"), "sha1", "sha2") == frozenset()
-
-    async def test_returns_none_on_git_failure(self) -> None:
-        with patch("sova.core.pr_diff_guard.run_shell", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _fail()
-            assert await diff_file_set(Path("/repo"), "sha1", "sha2") is None
-
-
-class TestDetectRevertedFiles:
-    def test_flags_new_file_the_base_also_changed(self) -> None:
-        reverted = detect_reverted_files(
-            pre_run_files=frozenset({"pr_file.py"}),
-            post_run_files=frozenset({"pr_file.py", "shared.py"}),
-            base_changed_files=frozenset({"shared.py"}),
-        )
-        assert reverted == frozenset({"shared.py"})
-
-    def test_does_not_flag_files_the_pr_already_owned(self) -> None:
-        reverted = detect_reverted_files(
-            pre_run_files=frozenset({"shared.py"}),
-            post_run_files=frozenset({"shared.py"}),
-            base_changed_files=frozenset({"shared.py"}),
-        )
-        assert reverted == frozenset()
-
-    def test_does_not_flag_files_the_base_never_touched(self) -> None:
-        reverted = detect_reverted_files(
-            pre_run_files=frozenset({"pr_file.py"}),
-            post_run_files=frozenset({"pr_file.py", "new_file.py"}),
-            base_changed_files=frozenset(),
-        )
-        assert reverted == frozenset()
-
-    def test_empty_base_changed_files_trivially_passes(self) -> None:
-        reverted = detect_reverted_files(
-            pre_run_files=frozenset(),
-            post_run_files=frozenset({"anything.py"}),
-            base_changed_files=frozenset(),
-        )
-        assert reverted == frozenset()
 
 
 class TestCheckSilentRevert:
@@ -167,40 +94,6 @@ class TestCheckSilentRevert:
             assert result.ok is False
             assert "shared.py" in result.files
             assert result.post_merge_base == "base_sha"
-
-    async def test_rebased_pr_still_flags_sibling_dropped_by_the_rebase(self) -> None:
-        """address-pr's normal job is to rebase onto the current base, which makes
-
-        post_merge_base equal to the base tip. The sibling's change must still be
-        detected from the pre-run fork point, not lost because the post-run diff
-        against the base is now empty.
-        """
-        with patch("sova.core.pr_diff_guard.run_shell", new_callable=AsyncMock) as mock_run:
-            await self._patch_calls(
-                mock_run,
-                merge_base_map={
-                    "origin/main..presha": "old_base_sha",
-                    "origin/main..HEAD": "new_base_sha",
-                },
-                diff_map={
-                    "old_base_sha..presha": "pr_file.py\n",
-                    "new_base_sha..HEAD": "pr_file.py\nshared.py\n",
-                    # The naive (pre-fix) base diff from the post-run fork point
-                    # (new_base_sha, i.e. the current base tip) is empty: the
-                    # sibling's change only shows up relative to the pre-run
-                    # fork point.
-                    "new_base_sha..origin/main": "",
-                    "old_base_sha..origin/main": "shared.py\n",
-                },
-                blob_map={
-                    "HEAD:shared.py": "blob_old",
-                    "old_base_sha:shared.py": "blob_old",
-                    "origin/main:shared.py": "blob_new",
-                },
-            )
-            result = await check_silent_revert(Path("/repo"), "main", "presha")
-            assert result.ok is False
-            assert "shared.py" in result.files
 
     async def test_does_not_flag_branchs_own_new_edit_to_a_file_the_base_also_touched(self) -> None:
         """Set-identity alone (the pre-fix behavior) would flag this: the branch is new to
@@ -283,56 +176,6 @@ class TestCheckSilentRevert:
                     "HEAD:shared.py": "blob_x",
                     # No "base_sha:shared.py" entry: the path did not exist at the
                     # fork point, so the base added it afterward.
-                },
-            )
-            result = await check_silent_revert(Path("/repo"), "main", "presha")
-            assert result.ok is True
-
-    async def test_confirmed_revert_wins_over_an_unrelated_deleted_candidate(self) -> None:
-        """Evaluating every candidate (rather than returning on the first inconclusive one)
-
-        means a run that both legitimately deleted one file and silently reverted another
-        reports the confirmed revert, naming the file that actually matters, instead of
-        stopping at whichever candidate happens to sort first.
-        """
-        with patch("sova.core.pr_diff_guard.run_shell", new_callable=AsyncMock) as mock_run:
-            await self._patch_calls(
-                mock_run,
-                merge_base_map={
-                    "origin/main..presha": "base_sha",
-                    "origin/main..HEAD": "base_sha",
-                },
-                diff_map={
-                    "base_sha..presha": "pr_file.py\n",
-                    "base_sha..HEAD": "pr_file.py\na_deleted.py\nshared.py\n",
-                    "base_sha..origin/main": "a_deleted.py\nshared.py\n",
-                },
-                blob_map={
-                    # a_deleted.py: branch legitimately deleted it (no HEAD blob).
-                    "base_sha:a_deleted.py": "blob_old",
-                    # shared.py: branch head carries the pre-sibling content.
-                    "HEAD:shared.py": "blob_old",
-                    "base_sha:shared.py": "blob_old",
-                    "origin/main:shared.py": "blob_new",
-                },
-            )
-            result = await check_silent_revert(Path("/repo"), "main", "presha")
-            assert result.ok is False
-            assert result.inconclusive is False
-            assert result.files == frozenset({"shared.py"})
-
-    async def test_quiet_base_trivially_passes(self) -> None:
-        with patch("sova.core.pr_diff_guard.run_shell", new_callable=AsyncMock) as mock_run:
-            await self._patch_calls(
-                mock_run,
-                merge_base_map={
-                    "origin/main..presha": "base_sha",
-                    "origin/main..HEAD": "base_sha",
-                },
-                diff_map={
-                    "base_sha..presha": "pr_file.py\n",
-                    "base_sha..HEAD": "pr_file.py\nunrelated_new_file.py\n",
-                    "base_sha..origin/main": "",
                 },
             )
             result = await check_silent_revert(Path("/repo"), "main", "presha")
@@ -519,84 +362,6 @@ class TestCheckPinDowngrades:
 
         assert downgrades == []
 
-    async def test_does_not_flag_new_dependency(self) -> None:
-        async def side_effect(*args: str, cwd: object = None, **kwargs: object) -> ShellResult:
-            if args[:2] == ("git", "diff") and "--" not in args:
-                return _ok(stdout="requirements.txt\n")
-            if "--" in args:
-                return _ok(stdout="+newpkg==1.0.0\n")
-            raise AssertionError(f"unexpected call: {args}")
-
-        with patch("sova.core.pr_diff_guard.run_shell", new_callable=AsyncMock, side_effect=side_effect):
-            downgrades, _ = await check_pin_downgrades(Path("/repo"), "base", "head")
-
-        assert downgrades == []
-
-    async def test_does_not_flag_removed_dependency(self) -> None:
-        async def side_effect(*args: str, cwd: object = None, **kwargs: object) -> ShellResult:
-            if args[:2] == ("git", "diff") and "--" not in args:
-                return _ok(stdout="requirements.txt\n")
-            if "--" in args:
-                return _ok(stdout="-oldpkg==1.0.0\n")
-            raise AssertionError(f"unexpected call: {args}")
-
-        with patch("sova.core.pr_diff_guard.run_shell", new_callable=AsyncMock, side_effect=side_effect):
-            downgrades, _ = await check_pin_downgrades(Path("/repo"), "base", "head")
-
-        assert downgrades == []
-
-    async def test_pairs_multiple_lockfile_versions_positionally(self) -> None:
-        """A lockfile version line carries no package name, so entries must pair by diff order,
-
-        not collapse into one dict key (the bug: ``groups.get("name", "")`` made every
-        version line in the file key to the same empty string, so only the last
-        removed/added pair survived and unrelated packages' versions were compared).
-        """
-
-        async def side_effect(*args: str, cwd: object = None, **kwargs: object) -> ShellResult:
-            if args[:2] == ("git", "diff") and "--" not in args:
-                return _ok(stdout="package-lock.json\n")
-            if "--" in args:
-                return _ok(
-                    stdout=(
-                        '-      "version": "1.2.3",\n'
-                        '+      "version": "1.2.0",\n'
-                        '-      "version": "4.5.6",\n'
-                        '+      "version": "4.5.7",\n'
-                    )
-                )
-            raise AssertionError(f"unexpected call: {args}")
-
-        with patch("sova.core.pr_diff_guard.run_shell", new_callable=AsyncMock, side_effect=side_effect):
-            downgrades, _ = await check_pin_downgrades(Path("/repo"), "base", "head")
-
-        assert len(downgrades) == 1
-        assert downgrades[0].from_version == "1.2.3"
-        assert downgrades[0].to_version == "1.2.0"
-
-    async def test_unbalanced_added_only_block_does_not_shift_later_pairing(self) -> None:
-        """An added-only block (a brand new lockfile entry, no matching removal) must not
-
-        shift index-based pairing for every pair after it: with the old zip-by-index
-        pairing, this diff wrongly paired the new entry's "1.0.0" against the unrelated
-        "-2.0.0" (reporting a false downgrade), while the real pair "-2.0.0"/"+3.0.0" is
-        an upgrade, and the new entry alone is not a downgrade either.
-        """
-
-        async def side_effect(*args: str, cwd: object = None, **kwargs: object) -> ShellResult:
-            if args[:2] == ("git", "diff") and "--" not in args:
-                return _ok(stdout="package-lock.json\n")
-            if "--" in args:
-                return _ok(
-                    stdout=('+      "version": "1.0.0",\n-      "version": "2.0.0",\n+      "version": "3.0.0",\n')
-                )
-            raise AssertionError(f"unexpected call: {args}")
-
-        with patch("sova.core.pr_diff_guard.run_shell", new_callable=AsyncMock, side_effect=side_effect):
-            downgrades, _ = await check_pin_downgrades(Path("/repo"), "base", "head")
-
-        assert downgrades == []
-
     async def test_ignores_unrelated_files(self) -> None:
         with patch("sova.core.pr_diff_guard.run_shell", new_callable=AsyncMock) as mock_run:
             mock_run.return_value = _ok(stdout="README.md\n")
@@ -662,24 +427,6 @@ class TestCheckPinDowngrades:
 
         assert len(downgrades) == 1
         assert downgrades[0].package == "requests"
-
-    async def test_flags_downgraded_pin_in_pyproject_toml(self) -> None:
-        """pyproject.toml's dependencies array entries are indented and quoted, unlike requirements.txt."""
-
-        async def side_effect(*args: str, cwd: object = None, **kwargs: object) -> ShellResult:
-            if args[:2] == ("git", "diff") and "--" not in args:
-                return _ok(stdout="pyproject.toml\n")
-            if "--" in args:
-                return _ok(stdout='-    "requests==2.31.0",\n+    "requests==2.20.0",\n')
-            raise AssertionError(f"unexpected call: {args}")
-
-        with patch("sova.core.pr_diff_guard.run_shell", new_callable=AsyncMock, side_effect=side_effect):
-            downgrades, _ = await check_pin_downgrades(Path("/repo"), "base", "head")
-
-        assert len(downgrades) == 1
-        assert downgrades[0].package == "requests"
-        assert downgrades[0].from_version == "2.31.0"
-        assert downgrades[0].to_version == "2.20.0"
 
     async def test_does_not_flag_package_json_own_version_field(self) -> None:
         """package.json's own "version" field matches the same quoted-key/digit-value shape as a

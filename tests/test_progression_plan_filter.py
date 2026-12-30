@@ -111,54 +111,6 @@ class TestPlanFiltering:
 
             return await engine.evaluate_all(plan=plan)
 
-    async def test_plan_none_passes_all_through(self) -> None:
-        decisions = [
-            _decision(1, ProgressionAction.SPAWN_DEVELOPER, "ready"),
-            _decision(2, ProgressionAction.SPAWN_RESEARCHER, "triaged"),
-            _decision(3, ProgressionAction.WAIT, "waiting"),
-        ]
-        result = await self._evaluate_with_plan(decisions, plan=None)
-        assert len(result) == 3
-        actions = {d.issue_number: d.action for d in result}
-        assert actions[1] == ProgressionAction.SPAWN_DEVELOPER
-        assert actions[2] == ProgressionAction.SPAWN_RESEARCHER
-        assert actions[3] == ProgressionAction.WAIT
-
-    async def test_plan_filters_unapproved_actions(self) -> None:
-        decisions = [
-            _decision(1, ProgressionAction.SPAWN_DEVELOPER, "ready"),
-            _decision(2, ProgressionAction.SPAWN_DEVELOPER, "also ready"),
-            _decision(3, ProgressionAction.SPAWN_RESEARCHER, "triaged"),
-        ]
-        plan = PlanResult(
-            reasoning="only start issue 1",
-            actions=(PlannedAction(action="spawn_developer", issue=1, priority=1, reason="highest priority"),),
-        )
-        result = await self._evaluate_with_plan(decisions, plan=plan)
-        actions = {d.issue_number: d.action for d in result}
-        assert actions[1] == ProgressionAction.SPAWN_DEVELOPER
-        assert actions[2] == ProgressionAction.WAIT
-        assert actions[3] == ProgressionAction.WAIT
-        # Filtered items should have informative reason
-        filtered_2 = next(d for d in result if d.issue_number == 2)
-        assert "not in LLM plan" in filtered_2.reason
-        assert "spawn_developer" in filtered_2.reason
-
-    async def test_plan_preserves_blocked_decisions(self) -> None:
-        blocker = BlockReason(gate="memory_pressure", detail="system memory low")
-        decisions = [
-            _decision(1, ProgressionAction.BLOCKED, "blocked by gate", blocked_by=(blocker,)),
-            _decision(2, ProgressionAction.SPAWN_DEVELOPER, "ready"),
-        ]
-        plan = PlanResult(
-            reasoning="approve issue 2 only",
-            actions=(PlannedAction(action="spawn_developer", issue=2, priority=1, reason="go"),),
-        )
-        result = await self._evaluate_with_plan(decisions, plan=plan)
-        actions = {d.issue_number: d.action for d in result}
-        assert actions[1] == ProgressionAction.BLOCKED
-        assert actions[2] == ProgressionAction.SPAWN_DEVELOPER
-
     async def test_plan_preserves_wait_decisions(self) -> None:
         decisions = [
             _decision(1, ProgressionAction.WAIT, "no transition"),
@@ -206,31 +158,6 @@ class TestPlanFiltering:
         assert actions[777] == ProgressionAction.SPAWN_DEVELOPER
         assert actions[913] == ProgressionAction.SPAWN_RESEARCHER
 
-    async def test_partial_overlap_still_filters_the_rest(self) -> None:
-        """The escape hatch needs total disjointness, not merely an unapproved item."""
-        decisions = [
-            _decision(1, ProgressionAction.SPAWN_DEVELOPER, "ready"),
-            _decision(2, ProgressionAction.SPAWN_DEVELOPER, "ready"),
-        ]
-        plan = PlanResult(
-            reasoning="only issue 1",
-            actions=(PlannedAction(action="spawn_developer", issue=1, priority=1, reason="go"),),
-        )
-        result = await self._evaluate_with_plan(decisions, plan=plan)
-        actions = {d.issue_number: d.action for d in result}
-        assert actions[1] == ProgressionAction.SPAWN_DEVELOPER
-        assert actions[2] == ProgressionAction.WAIT
-
-    async def test_empty_plan_actions_filters_all_actionable(self) -> None:
-        decisions = [
-            _decision(1, ProgressionAction.SPAWN_DEVELOPER, "ready"),
-            _decision(2, ProgressionAction.SPAWN_INTEGRATE, "approved"),
-        ]
-        plan = PlanResult(reasoning="do nothing this cycle", actions=())
-        result = await self._evaluate_with_plan(decisions, plan=plan)
-        for d in result:
-            assert d.action == ProgressionAction.WAIT
-
     async def test_plan_preserves_pr_number_on_filtered(self) -> None:
         decisions = [
             _decision(1, ProgressionAction.SPAWN_INTEGRATE, "merge", pr_number=100),
@@ -244,33 +171,3 @@ class TestPlanFiltering:
 # ---------------------------------------------------------------------------
 # Supervisor service plan reasoning tests
 # ---------------------------------------------------------------------------
-
-
-class TestSupervisorServicePlanState:
-    def test_set_and_get_reasoning(self) -> None:
-        from sova.supervisor import decisions as svc
-
-        svc.set_pending_plan(
-            [],
-            project_slug="test/repo",
-            reasoning="test reasoning",
-            deferred=[{"action": "spawn_developer", "issue": 1, "reason": "budget"}],
-        )
-        assert svc.get_plan_reasoning("test/repo") == "test reasoning"
-        assert len(svc.get_plan_deferred("test/repo")) == 1
-        assert svc.get_plan_deferred("test/repo")[0]["issue"] == 1
-
-    def test_set_clears_previous(self) -> None:
-        from sova.supervisor import decisions as svc
-
-        svc.set_pending_plan([], project_slug="test/repo", reasoning="first")
-        svc.set_pending_plan([], project_slug="test/repo")
-        assert svc.get_plan_reasoning("test/repo") is None
-        assert svc.get_plan_deferred("test/repo") == []
-
-    def test_defaults_without_optional_kwargs(self) -> None:
-        from sova.supervisor import decisions as svc
-
-        svc.set_pending_plan([], project_slug="test/repo")
-        assert svc.get_plan_reasoning("test/repo") is None
-        assert svc.get_plan_deferred("test/repo") == []

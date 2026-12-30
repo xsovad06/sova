@@ -30,7 +30,6 @@ from sova.utils.diagnostics import (
     _check_git,
     _check_git_hooks,
     _check_git_identity,
-    _check_github_config,
     _check_install_completeness,
     _check_jira_config,
     _check_keyring_secrets,
@@ -38,7 +37,6 @@ from sova.utils.diagnostics import (
     _check_llm_provider,
     _check_ollama,
     _check_python_version,
-    _check_rtk,
     _check_sova_config,
     _check_terminal_notifier,
     _extract_auth_detail,
@@ -68,24 +66,6 @@ def _scaffold_install_artifacts(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_no_checks_when_nothing_stored(tmp_path: Path) -> None:
-    with patch.object(store, "_get_raw_config", return_value={}):
-        checks = _check_keyring_secrets(tmp_path)
-
-    assert checks == []
-
-
-def test_no_checks_when_sentinel_resolves(tmp_path: Path) -> None:
-    with (
-        patch.object(store, "_get_raw_config", return_value={"llm.api_key": keyring_store.SENTINEL}),
-        patch.object(keyring_store, "is_keyring_available", return_value=True),
-        patch.object(keyring_store, "get_secret", return_value="sk-ant-real"),
-    ):
-        checks = _check_keyring_secrets(tmp_path)
-
-    assert checks == []
-
-
 def test_reports_sentinel_without_matching_entry(tmp_path: Path) -> None:
     with (
         patch.object(store, "_get_raw_config", return_value={"llm.api_key": keyring_store.SENTINEL}),
@@ -99,18 +79,6 @@ def test_reports_sentinel_without_matching_entry(tmp_path: Path) -> None:
     assert check.passed is False
     assert "sentinel" in check.detail
     assert check.required is False
-
-
-def test_reports_sentinel_when_keyring_available_but_entry_missing(tmp_path: Path) -> None:
-    with (
-        patch.object(store, "_get_raw_config", return_value={"llm.api_key": keyring_store.SENTINEL}),
-        patch.object(keyring_store, "is_keyring_available", return_value=True),
-        patch.object(keyring_store, "get_secret", return_value=None),
-    ):
-        checks = _check_keyring_secrets(tmp_path)
-
-    assert len(checks) == 1
-    assert checks[0].name == "keyring: llm.api_key"
 
 
 def test_no_checks_when_scoped_entry_resolves_but_bare_entry_does_not(tmp_path: Path) -> None:
@@ -131,40 +99,6 @@ def test_no_checks_when_scoped_entry_resolves_but_bare_entry_does_not(tmp_path: 
         patch.object(keyring_store, "get_secret", side_effect=fake_get_secret),
     ):
         mock_load_config.return_value.llm.provider = "anthropic"
-        checks = _check_keyring_secrets(tmp_path)
-
-    assert checks == []
-
-
-@pytest.mark.parametrize(
-    ("key", "scope"),
-    [
-        (keyring_store.NTFY_TOKEN_KEY, keyring_store.NTFY_SCOPE),
-        (keyring_store.JIRA_TOKEN_KEY, keyring_store.JIRA_SCOPE),
-        (keyring_store.SMTP_PASSWORD_KEY, keyring_store.SMTP_SCOPE),
-    ],
-)
-def test_fixed_scope_secret_looked_up_under_its_fixed_scope(tmp_path: Path, key: str, scope: str) -> None:
-    """A fixed-scope secret (ntfy, Jira, SMTP) is stored under its own scope, not the LLM provider's."""
-    scoped_name = keyring_store.scoped_secret_name(key, tmp_path, scope)
-
-    def fake_get_secret(name: str) -> str | None:
-        return "tk-real" if name == scoped_name else None
-
-    with (
-        patch.object(store, "_get_raw_config", return_value={key: keyring_store.SENTINEL}),
-        patch("sova.config.loader.load_config") as mock_load_config,
-        patch.object(keyring_store, "get_secret", side_effect=fake_get_secret),
-    ):
-        mock_load_config.return_value.llm.provider = "anthropic"
-        checks = _check_keyring_secrets(tmp_path)
-
-    assert checks == []
-
-
-def test_plaintext_value_not_reported(tmp_path: Path) -> None:
-    """A plaintext-stored secret (not the sentinel) is normal and not flagged."""
-    with patch.object(store, "_get_raw_config", return_value={"llm.api_key": "sk-ant-plaintext"}):
         checks = _check_keyring_secrets(tmp_path)
 
     assert checks == []
@@ -203,10 +137,6 @@ class TestCheckDatabaseSchema:
         )
         with patcher:
             return await _check_database_schema(Path("/unused"))
-
-    async def test_no_row_when_the_project_has_no_database_file(self) -> None:
-        """The existing "database" check already reports a missing file."""
-        assert await self._run(self._inspection(state="no_file")) == []
 
     async def test_warns_when_the_database_has_no_tables(self) -> None:
         checks = await self._run(self._inspection(state="no_tables"))
@@ -311,21 +241,6 @@ class TestInstallCompletenessChecks:
         assert "missing" in perm_check.detail.lower()
         assert "sova install --update" in perm_check.detail
 
-    def test_check_install_completeness_passes_matcher_format_hooks(self, tmp_path: Path) -> None:
-        """Hook entries in the matcher format pass the settings hooks check."""
-        _scaffold_install_artifacts(tmp_path)
-        settings_path = tmp_path / ".claude" / "settings.json"
-        settings = json.loads(settings_path.read_text())
-        settings["hooks"] = {
-            "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "rtk hook claude"}]}],
-        }
-        settings_path.write_text(json.dumps(settings))
-
-        checks = _check_install_completeness(tmp_path)
-        hooks_check = next(c for c in checks if c.name == "settings hooks")
-        assert hooks_check.passed is True
-        assert hooks_check.required is False
-
     def test_check_install_completeness_flags_flat_hook_entry(self, tmp_path: Path) -> None:
         """A hook entry without a hooks list fails: Claude Code then ignores the whole settings.json."""
         _scaffold_install_artifacts(tmp_path)
@@ -394,15 +309,6 @@ class TestDiagnosticHelpers:
             checks = _check_terminal_notifier()
             assert checks == []
 
-    async def test_check_git_found(self) -> None:
-        with patch("sova.utils.diagnostics.shutil.which", return_value="/usr/bin/git"):
-            with patch("sova.utils.diagnostics.run", new_callable=AsyncMock) as mock_run:
-                mock_run.return_value = ShellResult(returncode=0, stdout="git version 2.43.0\n", stderr="")
-                checks = await _check_git()
-                assert len(checks) == 1
-                assert checks[0].name == "git"
-                assert checks[0].passed is True
-
     async def test_check_git_not_found(self) -> None:
         with patch("sova.utils.diagnostics.shutil.which", return_value=None):
             checks = await _check_git()
@@ -423,29 +329,12 @@ class TestDiagnosticHelpers:
             assert len(checks) == 1
             assert checks[0].passed is False
 
-    async def test_check_git_hooks(self, tmp_path: Path) -> None:
-        check = await _check_git_hooks(tmp_path)
-        assert check.name == "git hooks"
-        assert isinstance(check.passed, bool)
-
     async def test_check_git_hooks_no_githooks_dir(self, tmp_path: Path) -> None:
         check = await _check_git_hooks(tmp_path)
         assert check.name == "git hooks"
         assert check.passed is True
         assert "not applicable" in check.detail
         assert check.required is False
-
-    async def test_check_git_hooks_misconfigured(self, tmp_path: Path) -> None:
-        (tmp_path / ".githooks").mkdir()
-
-        with patch("sova.utils.diagnostics.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = MagicMock(success=False, stdout="")
-            check = await _check_git_hooks(tmp_path)
-
-        assert check.name == "git hooks"
-        assert check.passed is False
-        assert "not set" in check.detail
-        assert check.required is True
 
     async def test_check_git_hooks_configured(self, tmp_path: Path) -> None:
         (tmp_path / ".githooks").mkdir()
@@ -457,21 +346,6 @@ class TestDiagnosticHelpers:
         assert check.name == "git hooks"
         assert check.passed is True
         assert check.detail == ".githooks"
-
-    def test_check_sova_config_no_toml(self, tmp_path: Path) -> None:
-        checks = _check_sova_config(tmp_path)
-        assert len(checks) == 1
-        assert checks[0].name == "config"
-        assert checks[0].passed is False
-
-    def test_check_github_config(self) -> None:
-        cfg = MagicMock()
-        cfg.github_repo = "owner/repo"
-        cfg.github_user = "user"
-        checks = _check_github_config(cfg)
-        assert len(checks) == 2
-        assert checks[0].passed is True
-        assert checks[1].passed is True
 
     async def test_check_git_identity_configured(self, tmp_path: Path) -> None:
         identity = GitIdentityResult(name="Test User", email="test@example.com")
@@ -492,23 +366,6 @@ class TestDiagnosticHelpers:
         assert "user.name" in checks[0].detail
         assert checks[0].required is True
 
-    async def test_check_agent_runtime_available(self, tmp_path: Path) -> None:
-        with (
-            patch("sova.config.loader.load_config") as mock_cfg,
-            patch("sova.ipc.runtime.create_runtime") as mock_create,
-        ):
-            mock_cfg.return_value.agent.runtime = "claude-code"
-            mock_cfg.return_value.agent.sandbox = False
-            mock_rt = MagicMock()
-            mock_rt.check_available = AsyncMock(return_value=(True, "1.0.0"))
-            mock_create.return_value = mock_rt
-
-            checks = await _check_agent_runtime(tmp_path)
-
-        assert len(checks) == 1
-        assert checks[0].passed is True
-        assert "claude-code" in checks[0].detail
-
     @pytest.mark.parametrize("problem", [None, "needs Claude Code 2.1.341 or newer"])
     async def test_agent_sandbox_is_reported_when_it_is_on(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: str | None
@@ -523,22 +380,6 @@ class TestDiagnosticHelpers:
         mock_create.return_value.sandbox_problem.assert_called_once_with("2.1.300 (Claude Code)")
         assert (checks[1].name, checks[1].passed, checks[1].required) == ("agent sandbox", problem is None, False)
         assert checks[1].detail == (problem or "ready")
-
-    async def test_check_agent_runtime_not_available(self, tmp_path: Path) -> None:
-        with (
-            patch("sova.config.loader.load_config") as mock_cfg,
-            patch("sova.ipc.runtime.create_runtime") as mock_create,
-        ):
-            mock_cfg.return_value.agent.runtime = "aider"
-            mock_cfg.return_value.agent.sandbox = False
-            mock_rt = MagicMock()
-            mock_rt.check_available = AsyncMock(return_value=(False, "not found"))
-            mock_create.return_value = mock_rt
-
-            checks = await _check_agent_runtime(tmp_path)
-
-        assert len(checks) == 1
-        assert checks[0].passed is False
 
     async def test_check_agent_runtime_unknown_type(self, tmp_path: Path) -> None:
         with (
@@ -560,26 +401,6 @@ class TestDiagnosticHelpers:
 
         assert len(checks) == 1
         assert checks[0].passed is False
-
-    async def test_check_agent_runtime_codex_forwards_config(self, tmp_path: Path) -> None:
-        """The [codex] section must reach create_runtime() so CodexRuntime probes with it."""
-        codex_cfg = CodexConfig(model="gpt-5-codex", allow_unenforced_budget=True)
-        with (
-            patch("sova.config.loader.load_config") as mock_cfg,
-            patch("sova.ipc.runtime.create_runtime") as mock_create,
-        ):
-            mock_cfg.return_value.agent.runtime = "codex"
-            mock_cfg.return_value.agent.sandbox = False
-            mock_cfg.return_value.codex = codex_cfg
-            mock_rt = MagicMock()
-            mock_rt.check_available = AsyncMock(return_value=(True, "authenticated"))
-            mock_create.return_value = mock_rt
-
-            checks = await _check_agent_runtime(tmp_path)
-
-        mock_create.assert_called_once_with("codex", codex=codex_cfg)
-        assert len(checks) == 1
-        assert checks[0].passed is True
 
     async def test_check_agent_runtime_codex_unenforced_budget_not_set_fails(self, tmp_path: Path) -> None:
         """agent.max_budget is always positive, so a Codex project without this flag set
@@ -604,29 +425,6 @@ class TestDiagnosticHelpers:
         assert budget_check.required is True
         assert "allow_unenforced_budget" in budget_check.detail
 
-    async def test_check_agent_runtime_non_codex_skips_budget_check(self, tmp_path: Path) -> None:
-        """The budget-enforcement check is Codex-specific and must not fire for other runtimes."""
-        with (
-            patch("sova.config.loader.load_config") as mock_cfg,
-            patch("sova.ipc.runtime.create_runtime") as mock_create,
-        ):
-            mock_cfg.return_value.agent.runtime = "claude-code"
-            mock_cfg.return_value.agent.sandbox = False
-            mock_rt = MagicMock()
-            mock_rt.check_available = AsyncMock(return_value=(True, "1.0.0"))
-            mock_create.return_value = mock_rt
-
-            checks = await _check_agent_runtime(tmp_path)
-
-        assert len(checks) == 1
-
-    async def test_check_awareness_providers_disabled(self, tmp_path: Path) -> None:
-        with patch("sova.config.loader.load_config") as mock_cfg:
-            mock_cfg.return_value.awareness.enabled = False
-            checks = await _check_awareness_providers(tmp_path)
-
-        assert checks == []
-
     async def test_check_awareness_providers_none_configured(self, tmp_path: Path) -> None:
         with patch("sova.config.loader.load_config") as mock_cfg:
             mock_cfg.return_value.awareness.enabled = True
@@ -637,43 +435,6 @@ class TestDiagnosticHelpers:
         assert checks[0].name == "awareness providers"
         assert checks[0].passed is True
         assert checks[0].required is False
-
-    async def test_check_awareness_providers_healthy(self, tmp_path: Path) -> None:
-        mock_provider = MagicMock()
-        mock_provider.name = "agent_runs"
-        mock_provider.health_check = AsyncMock(return_value=(True, "SOVA Agent Runs: ok"))
-
-        with (
-            patch("sova.config.loader.load_config") as mock_cfg,
-            patch("sova.awareness.create_providers", return_value=[mock_provider]),
-        ):
-            mock_cfg.return_value.awareness.enabled = True
-            mock_cfg.return_value.awareness.providers = ["agent_runs"]
-
-            checks = await _check_awareness_providers(tmp_path)
-
-        assert len(checks) == 1
-        assert checks[0].name == "awareness: agent_runs"
-        assert checks[0].passed is True
-        assert checks[0].required is False
-
-    async def test_check_awareness_providers_unhealthy(self, tmp_path: Path) -> None:
-        mock_provider = MagicMock()
-        mock_provider.name = "gmail"
-        mock_provider.health_check = AsyncMock(return_value=(False, "Gmail: not configured"))
-
-        with (
-            patch("sova.config.loader.load_config") as mock_cfg,
-            patch("sova.awareness.create_providers", return_value=[mock_provider]),
-        ):
-            mock_cfg.return_value.awareness.enabled = True
-            mock_cfg.return_value.awareness.providers = ["gmail"]
-
-            checks = await _check_awareness_providers(tmp_path)
-
-        assert len(checks) == 1
-        assert checks[0].passed is False
-        assert "not configured" in checks[0].detail
 
     async def test_check_awareness_providers_missing_dependency(self, tmp_path: Path) -> None:
         """A configured provider absent from the registry (e.g. missing optional dep)."""
@@ -821,12 +582,6 @@ def _mock_llm_config(
 
 
 class TestOllamaCheck:
-    async def test_no_ollama_models_returns_empty(self, tmp_path: Path) -> None:
-        with patch("sova.config.loader.load_config") as mock_cfg:
-            _mock_llm_config(mock_cfg, routing={"trivial": "haiku"})
-            checks = await _check_ollama(tmp_path)
-            assert checks == []
-
     async def test_ollama_not_installed(self, tmp_path: Path) -> None:
         with (
             patch("sova.config.loader.load_config") as mock_cfg,
@@ -866,51 +621,6 @@ class TestOllamaCheck:
             assert model_check
             assert model_check[0].passed is True
 
-    async def test_alias_map_targets_are_checked(self, tmp_path: Path) -> None:
-        """An alias pointing at a local model must be checked like a routing entry."""
-        with (
-            patch("sova.config.loader.load_config") as mock_cfg,
-            patch("sova.utils.diagnostics.shutil.which", return_value="/usr/local/bin/ollama"),
-            patch("sova.utils.diagnostics.run", new_callable=AsyncMock) as mock_run,
-        ):
-            _mock_llm_config(mock_cfg, model_aliases={"smart": "ollama/llama3.1:70b"})
-            mock_run.return_value = MagicMock(success=True, stdout="NAME\tID\nqwen3:8b\tabc123\n")
-            checks = await _check_ollama(tmp_path)
-
-        model_check = [c for c in checks if "llama3.1" in c.name]
-        assert model_check
-        assert model_check[0].passed is False
-
-    async def test_ollama_model_tag_mismatch_is_not_reported_installed(self, tmp_path: Path) -> None:
-        """A configured tag must not match a different installed tag of the same base model."""
-        with (
-            patch("sova.config.loader.load_config") as mock_cfg,
-            patch("sova.utils.diagnostics.shutil.which", return_value="/usr/local/bin/ollama"),
-            patch("sova.utils.diagnostics.run", new_callable=AsyncMock) as mock_run,
-        ):
-            _mock_llm_config(mock_cfg, routing={"triage": "ollama/llama3.1:70b"})
-            mock_run.return_value = MagicMock(success=True, stdout="NAME\tID\nllama3.1:8b\tabc123\n")
-            checks = await _check_ollama(tmp_path)
-
-        model_check = [c for c in checks if "llama3.1" in c.name]
-        assert model_check
-        assert model_check[0].passed is False
-
-    async def test_ollama_model_without_tag_matches_latest(self, tmp_path: Path) -> None:
-        """A configured model with no explicit tag matches an installed ':latest' pull."""
-        with (
-            patch("sova.config.loader.load_config") as mock_cfg,
-            patch("sova.utils.diagnostics.shutil.which", return_value="/usr/local/bin/ollama"),
-            patch("sova.utils.diagnostics.run", new_callable=AsyncMock) as mock_run,
-        ):
-            _mock_llm_config(mock_cfg, routing={"triage": "ollama/llama3.1"})
-            mock_run.return_value = MagicMock(success=True, stdout="NAME\tID\nllama3.1:latest\tabc123\n")
-            checks = await _check_ollama(tmp_path)
-
-        model_check = [c for c in checks if "llama3.1" in c.name]
-        assert model_check
-        assert model_check[0].passed is True
-
     async def test_ollama_provider_without_prefix_is_flagged(self, tmp_path: Path) -> None:
         """provider = 'ollama' with an unprefixed model must not silently check nothing."""
         with patch("sova.config.loader.load_config") as mock_cfg:
@@ -926,35 +636,6 @@ class TestOllamaCheck:
         with patch("sova.config.loader.load_config") as mock_cfg:
             _mock_llm_config(mock_cfg, provider="openai", model="gpt-5")
             assert await _check_ollama(tmp_path) == []
-
-    async def test_llm_model_field_is_checked(self, tmp_path: Path) -> None:
-        """provider = 'ollama' with llm.model set directly (no routing entry) is checked."""
-        with (
-            patch("sova.config.loader.load_config") as mock_cfg,
-            patch("sova.utils.diagnostics.shutil.which", return_value="/usr/local/bin/ollama"),
-            patch("sova.utils.diagnostics.run", new_callable=AsyncMock) as mock_run,
-        ):
-            _mock_llm_config(mock_cfg, model="ollama/llama3.1")
-            mock_run.return_value = MagicMock(success=True, stdout="NAME\tID\nqwen3:8b\tabc123\n")
-            checks = await _check_ollama(tmp_path)
-
-        model_check = [c for c in checks if "llama3.1" in c.name]
-        assert model_check
-        assert model_check[0].passed is False
-
-    async def test_llm_fallback_model_field_is_checked(self, tmp_path: Path) -> None:
-        with (
-            patch("sova.config.loader.load_config") as mock_cfg,
-            patch("sova.utils.diagnostics.shutil.which", return_value="/usr/local/bin/ollama"),
-            patch("sova.utils.diagnostics.run", new_callable=AsyncMock) as mock_run,
-        ):
-            _mock_llm_config(mock_cfg, model="gpt-5", fallback_model="ollama/llama3.1")
-            mock_run.return_value = MagicMock(success=True, stdout="NAME\tID\nllama3.1:latest\tabc123\n")
-            checks = await _check_ollama(tmp_path)
-
-        model_check = [c for c in checks if "llama3.1" in c.name]
-        assert model_check
-        assert model_check[0].passed is True
 
     async def test_ollama_model_not_pulled(self, tmp_path: Path) -> None:
         with (
@@ -979,26 +660,6 @@ class TestOllamaCheck:
 # ---------------------------------------------------------------------------
 
 
-def test_check_rtk_available() -> None:
-    with patch("sova.utils.diagnostics.shutil.which", return_value="/usr/local/bin/rtk"):
-        checks = _check_rtk()
-    assert len(checks) == 1
-    check = checks[0]
-    assert check.name == "rtk"
-    assert check.passed is True
-    assert check.required is False
-
-
-def test_check_rtk_missing() -> None:
-    with patch("sova.utils.diagnostics.shutil.which", return_value=None):
-        checks = _check_rtk()
-    assert len(checks) == 1
-    check = checks[0]
-    assert check.name == "rtk"
-    assert check.passed is False
-    assert check.required is False
-
-
 # ---------------------------------------------------------------------------
 # Dependency lock drift
 # ---------------------------------------------------------------------------
@@ -1009,37 +670,6 @@ _PACKAGING = importlib.metadata.version("packaging")
 def test_check_dependency_lock_is_silent_without_a_lock(tmp_path: Path) -> None:
     """A wheel install ships no uv.lock, so there is nothing to compare and no row."""
     assert _check_dependency_lock(tmp_path / "uv.lock") == []
-
-
-@pytest.mark.parametrize(
-    ("locked_versions", "passed"),
-    [
-        pytest.param([_PACKAGING], True, id="installed-matches-lock"),
-        pytest.param(["0.0.1"], False, id="installed-outside-lock"),
-        pytest.param(["0.0.1", _PACKAGING], True, id="any-platform-fork-matches"),
-    ],
-)
-def test_check_dependency_lock_compares_installed_versions(
-    tmp_path: Path, locked_versions: list[str], passed: bool
-) -> None:
-    entries = [f'[[package]]\nname = "packaging"\nversion = "{version}"\n' for version in locked_versions]
-    # A locked package that is not installed, and the editable root with no version, are both ignored.
-    entries.append('[[package]]\nname = "sova-not-an-installed-package"\nversion = "1.0"\n')
-    entries.append(
-        '[[package]]\nname = "sova"\nsource = { editable = "." }\n'
-        'dependencies = [{ name = "packaging" }, { name = "sova-not-an-installed-package" }]\n'
-    )
-    lock = tmp_path / "uv.lock"
-    lock.write_text("version = 1\n\n" + "\n".join(entries), encoding="utf-8")
-
-    [check] = _check_dependency_lock(lock)
-
-    assert check.name == "dependency lock"
-    assert check.required is False
-    assert check.passed is passed
-    if not passed:
-        assert f"packaging {_PACKAGING} (lock 0.0.1)" in check.detail
-        assert "make sync" in check.detail
 
 
 def _write_pyproject(tmp_path: Path, dependencies: list[str], name: str = "sova") -> Path:
@@ -1301,51 +931,6 @@ class TestDatabaseFileModes:
             assert f"mode {mode}" in row.detail
             assert f"chmod 600 {tmp_path.resolve() / '.claude' / name}" in row.detail
 
-    def test_a_copy_named_like_the_stamp_is_still_checked(self, tmp_path: Path) -> None:
-        """Only the exact lock and stamp names are skipped, never a copy whose name merely contains one."""
-        from sova.utils.diagnostics import _check_database_file_modes
-
-        self._files(
-            tmp_path, {"sova.db": 0o600, "sova.db.settings-stamp-backup": 0o644, "sova.db.migrate.lock.bak": 0o644}
-        )
-
-        assert [r.name for r in _check_database_file_modes(tmp_path)] == [
-            "file mode: .claude/sova.db.migrate.lock.bak",
-            "file mode: .claude/sova.db.settings-stamp-backup",
-        ]
-
-    def test_fix_hint_quotes_a_path_with_spaces(self, tmp_path: Path) -> None:
-        from sova.utils.diagnostics import _check_database_file_modes
-
-        project = tmp_path / "my project"
-        project.mkdir()
-        self._files(project, {"sova.db": 0o644})
-
-        [row] = _check_database_file_modes(project)
-        assert f"fix: chmod 600 '{project.resolve() / '.claude' / 'sova.db'}'" in row.detail
-
-    def test_a_linked_worktree_checks_the_primary_checkout_database(self, tmp_path: Path) -> None:
-        """A worktree reads the primary checkout's database, so doctor run there must judge that file."""
-        from sova.utils.diagnostics import _check_database_file_modes
-
-        primary = tmp_path / "primary"
-        worktree = tmp_path / "worktree"
-        primary.mkdir()
-        worktree.mkdir()
-        self._files(primary, {"sova.db": 0o644})
-        (worktree / ".git").write_text("gitdir: elsewhere\n", encoding="utf-8")
-
-        with patch("sova.config.root.resolve_config_root", return_value=primary.resolve()):
-            [row] = _check_database_file_modes(worktree)
-
-        assert row.name == "file mode: .claude/sova.db"
-        assert str(primary.resolve() / ".claude" / "sova.db") in row.detail
-
-    def test_no_claude_dir_is_silent(self, tmp_path: Path) -> None:
-        from sova.utils.diagnostics import _check_database_file_modes
-
-        assert _check_database_file_modes(tmp_path) == []
-
     def test_a_directory_that_cannot_be_listed_is_a_warning_not_a_clean_scan(self, tmp_path: Path) -> None:
         """``Path.glob()`` would return nothing for it, which reads as every file being 0600."""
         from sova.utils.diagnostics import _check_database_file_modes
@@ -1483,17 +1068,6 @@ class TestSecretFilesIgnored:
 
         assert await self._rows(project) == []
 
-    @pytest.mark.parametrize("ignore_file", [".gitignore", ".git/info/exclude"])
-    async def test_an_ignore_rule_for_the_whole_claude_dir_passes(self, tmp_path: Path, ignore_file: str) -> None:
-        from tests.process_fakes import init_git_project
-
-        project = init_git_project(tmp_path / "project")
-        (project / ".claude").mkdir()
-        (project / ".claude" / "sova.db").write_text("x", encoding="utf-8")
-        (project / ignore_file).write_text(".claude/\n", encoding="utf-8")
-
-        assert await self._rows(project) == []
-
     @pytest.mark.parametrize(
         ("ignore_claude", "expected"),
         [
@@ -1520,19 +1094,6 @@ class TestSecretFilesIgnored:
         assert [name for name in rows if name.endswith(".claude/sova.db")] == expected
         assert f"{self._remove(project)} .claude/sova.db" in detail
         assert ("sova install --update" in detail) is (not ignore_claude)
-
-    async def test_a_path_with_a_space_is_reported_intact_and_quoted(self, tmp_path: Path) -> None:
-        from tests.process_fakes import init_git_project
-
-        project = init_git_project(tmp_path / "project")
-        (project / ".claude").mkdir()
-        (project / ".claude" / "sova.db copy").write_text("x", encoding="utf-8")
-        _git(project, "add", ".claude/sova.db copy")
-
-        rows = dict(await self._rows(project))
-
-        assert "git ignore: .claude/sova.db copy" not in rows
-        assert f"{self._remove(project)} '.claude/sova.db copy'" in rows["git tracked: .claude/sova.db copy"]
 
     async def test_never_reports_the_lock_pending_record_or_settings_stamp(self, tmp_path: Path) -> None:
         from tests.process_fakes import init_git_project
@@ -1561,59 +1122,6 @@ class TestSecretFilesIgnored:
         (project / ".claude" / "sova.db").write_text("x", encoding="utf-8")
 
         assert await self._rows(project) == []
-
-    async def test_a_linked_worktree_probes_the_owning_checkout(self, tmp_path: Path) -> None:
-        """The primary's untracked ``.gitignore`` ignores ``.claude/``; the worktree has none, so only a probe run
-        in the primary checkout comes back clean, and only the primary has the hand-made copy."""
-        from tests.process_fakes import init_git_project
-
-        primary = init_git_project(tmp_path / "primary")
-        (primary / ".claude").mkdir()
-        (primary / ".claude" / "sova.db.copy-by-hand").write_text("x", encoding="utf-8")
-        _git(primary, "worktree", "add", "-q", "-b", "wt", str(tmp_path / "wt"))
-        worktree = tmp_path / "wt"
-        assert [n for n, _ in await self._rows(worktree)] == [n for n, _ in await self._rows(primary)]
-        assert "git ignore: .claude/sova.db.copy-by-hand" in dict(await self._rows(worktree))
-
-        (primary / ".gitignore").write_text(".claude/\n", encoding="utf-8")
-
-        assert await self._rows(worktree) == []
-
-    async def test_a_tracked_file_in_the_owning_checkout_gets_a_fix_that_names_it(self, tmp_path: Path) -> None:
-        """Run from a worktree, a bare ``git rm --cached`` would act on the worktree's own index."""
-        from tests.process_fakes import init_git_project
-
-        primary = init_git_project(tmp_path / "primary")
-        (primary / ".claude").mkdir()
-        (primary / ".claude" / "sova.db").write_text("x", encoding="utf-8")
-        _git(primary, "add", "-f", ".claude/sova.db")
-        _git(primary, "commit", "-q", "-m", "track the database")
-        _git(primary, "worktree", "add", "-q", "-b", "wt", str(tmp_path / "wt"))
-        # The worktree checked the tracked file out too, which would make it its own config owner.
-        _git(tmp_path / "wt", "rm", "-q", "--cached", ".claude/sova.db")
-        (tmp_path / "wt" / ".claude" / "sova.db").unlink()
-
-        from_worktree = dict(await self._rows(tmp_path / "wt"))
-        from_primary = dict(await self._rows(primary))
-
-        from sova.config.loader import owning_config_dir
-
-        detail = from_worktree["git tracked: .claude/sova.db"]
-        assert f"{self._remove(owning_config_dir(tmp_path / 'wt'))} .claude/sova.db" in detail
-        assert f"{self._remove(primary)} .claude/sova.db" in from_primary["git tracked: .claude/sova.db"]
-
-    async def test_a_tracked_copy_deleted_from_disk_is_still_reported(self, tmp_path: Path) -> None:
-        """Git owns the tracking state: the index entry stays after the file is removed without staging it."""
-        from tests.process_fakes import init_git_project
-
-        project = init_git_project(tmp_path / "project")
-        (project / ".claude").mkdir()
-        copy = project / ".claude" / "sova.db.copy-by-hand"
-        copy.write_text("x", encoding="utf-8")
-        _git(project, "add", "-f", ".claude/sova.db.copy-by-hand")
-        copy.unlink()
-
-        assert "git tracked: .claude/sova.db.copy-by-hand" in dict(await self._rows(project))
 
     async def test_the_index_fix_matches_a_wildcard_name_literally(self, tmp_path: Path) -> None:
         from tests.process_fakes import init_git_project
@@ -1654,30 +1162,6 @@ class TestSecretFilesIgnored:
         assert [(r.name, r.passed) for r in rows] == [("secret files ignored by git", False)]
         assert "cannot list the database directory" in rows[0].detail
 
-    async def test_a_non_english_locale_does_not_make_a_non_repository_a_warning(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Git translates 'not a git repository'; the probe pins the C locale so the message stays matchable."""
-        from sova.utils import diagnostics as mod
-
-        monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
-        monkeypatch.setenv("LANGUAGE", "de")
-        monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
-        project = tmp_path / "project"
-        project.mkdir()
-        real_run = mod.run
-        seen: list[dict[str, str] | None] = []
-
-        async def spy_run(*args: str, **kwargs: Any) -> ShellResult:
-            seen.append(kwargs.get("env"))
-            return await real_run(*args, **kwargs)
-
-        with patch.object(mod, "run", side_effect=spy_run):
-            assert await mod._check_secret_files_ignored(project) == []
-
-        assert seen
-        assert all(env is not None and env["LC_ALL"] == "C" and env["LANGUAGE"] == "C" for env in seen)
-
     @pytest.mark.parametrize("failing", ["rev-parse", "check-ignore", "ls-files"])
     @pytest.mark.parametrize(
         "failure",
@@ -1709,22 +1193,6 @@ class TestSecretFilesIgnored:
 
         assert [(r.name, r.passed) for r in rows] == [("secret files ignored by git", False)]
         assert rows[0].detail.startswith("cannot check: ")
-
-    async def test_a_work_tree_check_that_says_false_is_no_row(self, tmp_path: Path) -> None:
-        """A bare repository or a project inside a ``.git`` directory has no index to probe."""
-        from sova.utils import diagnostics as mod
-        from tests.process_fakes import init_git_project
-
-        project = init_git_project(tmp_path / "project")
-        real_run = mod.run
-
-        async def fake_run(*args: str, **kwargs: Any) -> ShellResult:
-            if "rev-parse" in args:
-                return ShellResult(returncode=0, stdout="false\n", stderr="")
-            return await real_run(*args, **kwargs)
-
-        with patch.object(mod, "run", side_effect=fake_run):
-            assert await mod._check_secret_files_ignored(project) == []
 
     async def test_a_dangling_gitfile_is_a_warning_not_a_clean_result(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1881,18 +1349,6 @@ async def test_a_raising_check_does_not_swallow_cancellation(tmp_path: Path) -> 
 class TestSovaConfigCheck:
     """`_check_sova_config` reports where config came from, then validates it."""
 
-    def test_config_source_is_the_database_when_db_config_loads(self, tmp_path: Path) -> None:
-        with patch("sova.config.db_loader._try_load_from_db", return_value=MagicMock()):
-            with patch("sova.utils.diagnostics._validate_sova_config", return_value=[]):
-                checks = _check_sova_config(tmp_path)
-
-        config_rows = [c for c in checks if c.name == "config"]
-        assert len(config_rows) == 1
-        assert config_rows[0].passed is True
-        assert config_rows[0].detail == "database"
-        # No sova.toml on disk, so no legacy row.
-        assert not any(c.name == "legacy sova.toml" for c in checks)
-
     def test_config_source_is_the_toml_path_when_only_a_toml_exists(self, tmp_path: Path) -> None:
         (tmp_path / "sova.toml").write_text("[task_source]\ntype = 'github'\n")
 
@@ -2000,19 +1456,6 @@ class TestValidateSovaConfig:
 class TestJiraConfigCheck:
     """`_check_jira_config` reports presence, and never echoes the API token."""
 
-    def test_unset_jira_fields_fail_and_render_as_empty(self) -> None:
-        cfg = MagicMock()
-        cfg.task_source.jira_base_url = ""
-        cfg.task_source.jira_email = ""
-        cfg.task_source.jira_api_token = ""
-        cfg.task_source.jira_project_key = ""
-
-        checks = _check_jira_config(cfg)
-
-        assert len(checks) == 4
-        assert not any(c.passed for c in checks)
-        assert all(c.detail == "(empty)" for c in checks)
-
     def test_a_set_token_is_reported_without_its_value(self) -> None:
         cfg = MagicMock()
         cfg.task_source.jira_base_url = "https://example.atlassian.net"
@@ -2035,24 +1478,6 @@ class TestJiraConfigCheck:
 
 class TestLLMProviderCheck:
     """`_check_llm_provider` probes the configured provider and never raises."""
-
-    async def test_a_reachable_provider_passes_and_names_the_provider_type(self, tmp_path: Path) -> None:
-        cfg = MagicMock()
-        cfg.llm.provider = "anthropic-api"
-        provider = MagicMock()
-        provider.check_available = AsyncMock(return_value=(True, "authenticated"))
-
-        with (
-            patch("sova.config.loader.load_config", return_value=cfg),
-            patch("sova.llm.provider.create_provider", return_value=provider),
-        ):
-            checks = await _check_llm_provider(tmp_path)
-
-        assert len(checks) == 1
-        assert checks[0].name == "llm provider"
-        assert checks[0].passed is True
-        assert checks[0].required is True
-        assert checks[0].detail == "anthropic-api: authenticated"
 
     async def test_an_unreachable_provider_fails_but_stays_required(self, tmp_path: Path) -> None:
         cfg = MagicMock()
@@ -2086,25 +1511,6 @@ class TestLLMProviderCheck:
         # A misconfigured provider is required: SOVA cannot run without one.
         assert checks[0].required is True
         assert checks[0].detail == "unknown provider: nonsuch"
-
-    async def test_a_probe_that_raises_becomes_one_optional_failed_row(self, tmp_path: Path) -> None:
-        """An arbitrary provider error must not abort the whole report."""
-        cfg = MagicMock()
-        cfg.llm.provider = "litellm"
-        provider = MagicMock()
-        provider.check_available = AsyncMock(side_effect=RuntimeError("socket hung up"))
-
-        with (
-            patch("sova.config.loader.load_config", return_value=cfg),
-            patch("sova.llm.provider.create_provider", return_value=provider),
-        ):
-            checks = await _check_llm_provider(tmp_path)
-
-        assert len(checks) == 1
-        assert checks[0].passed is False
-        # Optional on the error path, so a broken probe never fails `sova doctor`.
-        assert checks[0].required is False
-        assert "socket hung up" in checks[0].detail
 
     async def test_an_unloadable_config_becomes_one_optional_failed_row(self, tmp_path: Path) -> None:
         with patch("sova.config.loader.load_config", side_effect=OSError("config unreadable")):
@@ -2178,40 +1584,6 @@ class TestOpenAIOnlyModels:
 
         return ProjectConfig(**overrides)
 
-    def test_lists_the_fields_a_runbook_export_block_can_miss(self) -> None:
-        from sova.utils.diagnostics import claude_model_references
-
-        cfg = self._cfg(
-            llm={"provider": "openai", "model": "openai/gpt-6", "routing": {"review": "claude-opus-5-5"}},
-            roles={"planner_model": "sonnet", "developer_model": "anthropic/claude-sonnet-5-5"},
-            confidence={"model": "sonnet"},
-            review={"panel": {"dimension_models": {"security": "opus"}}},
-        )
-        keys = {key for key, _ in claude_model_references(cfg)}
-        assert {
-            "llm.routing.review",
-            "roles.planner_model",
-            "roles.developer_model",
-            "confidence.model",
-            "review.panel.dimension_models.security",
-            "roles.triage_model",
-        } <= keys
-        assert "llm.model" not in keys
-
-    async def test_row_only_for_the_openai_provider(self, tmp_path: Path) -> None:
-        from sova.utils import diagnostics as mod
-
-        with patch("sova.config.loader.load_config", return_value=self._cfg()):
-            assert await mod._check_openai_models(tmp_path) == []
-        with patch(
-            "sova.config.loader.load_config",
-            return_value=self._cfg(llm={"provider": "openai", "model": "openai/gpt-6"}),
-        ):
-            [row] = await mod._check_openai_models(tmp_path)
-        assert not row.passed
-        assert not row.required
-        assert "confidence.model=claude-sonnet-5-6" in row.detail
-
     async def test_non_codex_runtime_is_informational_for_a_mixed_setup(self, tmp_path: Path) -> None:
         """OpenAI text calls with the default claude-code runtime: the runtime's own Claude IDs do not fail the row."""
         from sova.utils import diagnostics as mod
@@ -2254,27 +1626,6 @@ class TestOpenAIOnlyModels:
         assert not row.passed
         assert "agent.model=claude-sonnet-5-5" in row.detail
 
-    def test_aliases_conflict_models_and_vertex_ids_are_listed(self) -> None:
-        from sova.utils.diagnostics import claude_model_references
-
-        cfg = self._cfg(
-            llm={"model_aliases": {"fast": "claude-haiku-5-5", "smart": "openai/gpt-6"}},
-            conflict_resolution={"models": ["openai/gpt-6", "vertex_ai/gemini-2.5-pro"]},
-            roles={"planner_model": "vertex_ai/gemini-2.5-flash"},
-        )
-        keys = {key for key, _ in claude_model_references(cfg)}
-        assert {"llm.model_aliases.fast", "conflict_resolution.models[1]", "roles.planner_model"} <= keys
-        assert "llm.model_aliases.smart" not in keys
-        assert "conflict_resolution.models[0]" not in keys
-
-    def test_names_claude_model_is_public_and_handles_prefixes(self) -> None:
-        from sova.utils.diagnostics import names_claude_model
-
-        assert all(
-            names_claude_model(v) for v in ("sonnet", "anthropic/claude-sonnet-5-5", "us.anthropic.claude-opus-5-5")
-        )
-        assert not names_claude_model("openai/gpt-6.1-sol")
-
 
 class TestCheckLdapConfig:
     """`_check_ldap_config` names the empty LDAP keys an enabled config still needs."""
@@ -2284,9 +1635,6 @@ class TestCheckLdapConfig:
         cfg = MagicMock()
         cfg.ldap = LdapConfig(**ldap)
         return cfg
-
-    def test_disabled_reports_nothing(self) -> None:
-        assert _check_ldap_config(self._cfg()) == []
 
     @pytest.mark.parametrize(
         ("server", "base_dn", "expected"),

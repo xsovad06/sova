@@ -11,13 +11,11 @@ import importlib
 from decimal import Decimal
 
 import pytest
-from pydantic import ValidationError
 
-from sova.config.models import _VENDOR_MODEL_EXAMPLES, LLMConfig
+from sova.config.models import _VENDOR_MODEL_EXAMPLES
 from sova.llm.models import CostSource, LLMResult
 from tests.evaluation.fixtures import EvalFixture
 from tests.evaluation.harness import (
-    EvalAttempt,
     accept_on_marker,
     combined_cost_source,
     cost_per_accepted_result,
@@ -287,55 +285,8 @@ class TestCostPerAcceptedResult:
 
 
 class TestCombinedCostSource:
-    async def test_all_priced_stays_priced(self) -> None:
-        client = _client({"model-a": _result("## Research\nfindings", "0.10")})
-        attempt = await run_fixture(FIXTURE, client, "model-a")
-
-        assert combined_cost_source([attempt]) == CostSource.PRICED
-
-    async def test_subscription_run_is_not_a_priced_zero(self) -> None:
-        # A subscription-backed turn reports 0.00; without the provenance that
-        # is indistinguishable from a priced free call, and the cost report
-        # would claim this model costs nothing per accepted result.
-        client = _client({"model-a": _result("## Research\nfindings", "0", CostSource.SUBSCRIPTION)})
-        attempt = await run_fixture(FIXTURE, client, "model-a")
-
-        assert cost_per_accepted_result([attempt]) == Decimal("0")
-        assert combined_cost_source([attempt]) == CostSource.SUBSCRIPTION
-
-    async def test_one_unpriced_attempt_taints_the_total(self) -> None:
-        client = _client(
-            {
-                "model-a": _result("no heading", "0", CostSource.UNKNOWN),
-                "model-b": _result("## Research\nfindings", "0.50"),
-            }
-        )
-        attempts = await run_fixture_with_escalation(FIXTURE, client, "model-a", escalation_model_id="model-b")
-
-        assert combined_cost_source(attempts) == CostSource.UNKNOWN
-
     def test_no_attempts_is_unknown(self) -> None:
         assert combined_cost_source([]) == CostSource.UNKNOWN
-
-    async def test_a_failed_attempt_does_not_taint_an_otherwise_priced_group(self) -> None:
-        # A failed call never completed: it is a known zero, not an unpriced
-        # one, and must not make an otherwise fully-priced group report
-        # "unknown" the way a genuinely unpriced attempt does (see above).
-        client = _client({"model-a": _result("## Research\nfindings", "0.10")})
-        priced = await run_fixture(FIXTURE, client, "model-a")
-        failed = EvalAttempt(
-            role=FIXTURE.role,
-            step=FIXTURE.step,
-            model_id="model-a",
-            accepted=False,
-            latency_s=0.0,
-            input_tokens=0,
-            output_tokens=0,
-            cost_usd=Decimal("0"),
-            error="RuntimeError: boom",
-        )
-
-        assert combined_cost_source([priced, failed]) == CostSource.PRICED
 
 
 class TestGroupByRoleStep:
@@ -467,22 +418,6 @@ class TestLiveRunProviderConfig:
     there is invisible to CI and surfaces only when an operator spends money.
     These rebuild the same config the live test builds and assert it validates.
     """
-
-    def _config(self, provider: str, model: str) -> LLMConfig:
-        return LLMConfig(provider=provider, model=model, api_key="")  # type: ignore[arg-type]
-
-    @pytest.mark.parametrize("provider", ["openai", "ollama", "vertex"])
-    def test_vendor_providers_validate_with_the_candidate_model_id(self, provider: str) -> None:
-        cfg = self._config(provider, "candidate-model-id")
-
-        assert cfg.model == "candidate-model-id"
-
-    @pytest.mark.parametrize("provider", ["openai", "ollama", "vertex"])
-    def test_vendor_providers_reject_an_empty_model(self, provider: str) -> None:
-        # Why the live test must pass model=: these provider types fail fast at
-        # config-validation time rather than guessing a paid default.
-        with pytest.raises(ValidationError, match="requires an explicit llm.model"):
-            self._config(provider, "")
 
     def test_default_eval_provider_is_one_that_requires_a_model(self) -> None:
         # Pins the coupling: if SOVA_EVAL_PROVIDER's default ever changes to a

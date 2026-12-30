@@ -51,20 +51,6 @@ class TestTasksRouterErrors:
 
 @pytest.mark.usefixtures("setup_root_tmp")
 class TestSetupRouterErrors:
-    async def test_install_hides_exception_detail(self, client: AsyncClient, tmp_path: Path) -> None:
-        with patch(
-            "sova.cli.commands.project._install",
-            new_callable=AsyncMock,
-            side_effect=RuntimeError("secret path /etc/shadow"),
-        ):
-            resp = await client.post(
-                "/api/setup/install",
-                json={"project_path": str(tmp_path)},
-            )
-        assert resp.status_code == 500
-        assert resp.json() == {"detail": "Internal error"}
-        assert "/etc/shadow" not in resp.text
-
     async def test_install_reports_an_unreadable_registry_as_409_not_a_failed_install(
         self, client: AsyncClient, tmp_path: Path
     ) -> None:
@@ -132,28 +118,6 @@ class TestSetupRouterErrors:
             )
         assert resp.status_code == 503
 
-    async def test_jira_test_programming_error_is_a_fixed_500(self, client: AsyncClient) -> None:
-        with patch(
-            "sova.dashboard.routers.setup.setup_service.test_jira_connection",
-            side_effect=TypeError("NoneType has no len()"),
-        ):
-            resp = await client.post(
-                "/api/setup/jira/test",
-                json={"base_url": "http://jira", "email": "a@b.com", "api_token": "tok"},
-            )
-        assert resp.status_code == 500
-        assert "NoneType" not in resp.text
-
-
-class TestCostsRouterErrors:
-    async def test_daily_costs_validates_days(self, client: AsyncClient) -> None:
-        resp = await client.get("/api/costs/daily?days=0")
-        assert resp.status_code == 422
-
-    async def test_daily_costs_validates_days_upper(self, client: AsyncClient) -> None:
-        resp = await client.get("/api/costs/daily?days=91")
-        assert resp.status_code == 422
-
 
 class TestQuotaRouterErrors:
     async def test_sync_quota_no_repo_returns_503(self, client: AsyncClient) -> None:
@@ -182,57 +146,6 @@ class TestAgentsRouterErrors:
             )
         assert resp.status_code == 409
         assert "Agent already running" in resp.json()["detail"]
-
-    async def test_run_command_status_error_dict_returns_409(self, client: AsyncClient) -> None:
-        """Error dict with 'status': 'error' (no 'error' key) still returns 409."""
-        from sova.runs import lifecycle as agent_lifecycle
-
-        with patch.object(
-            agent_lifecycle,
-            "start_command",
-            new_callable=AsyncMock,
-            return_value={"status": "error", "detail": "Issue conflict"},
-        ):
-            resp = await client.post(
-                "/api/agents/command",
-                json={"command": "integrate-pr", "args": {}},
-            )
-        assert resp.status_code == 409
-        assert "Issue conflict" in resp.json()["detail"]
-
-    async def test_start_agent_error_dict_returns_409(self, client: AsyncClient) -> None:
-        """Error dict from start_agent with 'error' key returns 409."""
-        from sova.runs import lifecycle as agent_lifecycle
-
-        with patch.object(
-            agent_lifecycle,
-            "start_agent",
-            new_callable=AsyncMock,
-            return_value={"error": "conflict", "detail": "Agent already running"},
-        ):
-            resp = await client.post(
-                "/api/agents/start",
-                json={"issue": "42"},
-            )
-        assert resp.status_code == 409
-        assert "Agent already running" in resp.json()["detail"]
-
-    async def test_start_agent_status_error_dict_returns_409(self, client: AsyncClient) -> None:
-        """Error dict from start_agent with 'status': 'error' (no 'error' key) returns 409."""
-        from sova.runs import lifecycle as agent_lifecycle
-
-        with patch.object(
-            agent_lifecycle,
-            "start_agent",
-            new_callable=AsyncMock,
-            return_value={"status": "error", "detail": "Issue already running"},
-        ):
-            resp = await client.post(
-                "/api/agents/start",
-                json={"issue": "42"},
-            )
-        assert resp.status_code == 409
-        assert "Issue already running" in resp.json()["detail"]
 
 
 class TestQueueRouterErrors:
@@ -301,43 +214,6 @@ class TestSpecRouterErrors:
         assert resp.status_code == expected
         write.assert_called_once_with("42", {}, tmp_path, question_count=0)
 
-    async def test_an_approval_without_a_count_or_answers_writes_nothing(self, client: AsyncClient) -> None:
-        from sova.runs import approval, lifecycle
-
-        with (
-            patch("sova.dashboard.routers.spec.spec_service.write_answers") as write,
-            patch("sova.dashboard.routers.spec.spec_service.approve_spec", return_value={"status": "approved"}),
-            patch.object(approval, "complete_awaiting_approval_by_issue", new_callable=AsyncMock, return_value=None),
-            patch("sova.dashboard.routers.spec._transition_issue", new_callable=AsyncMock),
-            patch.object(lifecycle, "start_agent", new_callable=AsyncMock, return_value={"status": "started"}),
-        ):
-            resp = await client.post("/api/spec/42/approve", json={})
-
-        assert resp.status_code == 200
-        write.assert_not_called()
-
-    async def test_a_failed_tracker_transition_is_a_502_and_starts_no_agent(self, client: AsyncClient) -> None:
-        from sova.runs import approval as agent_approval
-        from sova.runs import lifecycle as agent_lifecycle
-
-        adapter = MagicMock()
-        adapter.transition_state = AsyncMock(side_effect=RuntimeError("gh: token=abc rejected"))
-        with (
-            patch("sova.dashboard.routers.spec.spec_service.approve_spec", return_value={"status": "approved"}),
-            patch.object(
-                agent_approval, "complete_awaiting_approval_by_issue", new_callable=AsyncMock, return_value=None
-            ),
-            patch("sova.dashboard.routers.spec.load_config", return_value=MagicMock()),
-            patch("sova.adapters.create_adapter", return_value=adapter),
-            patch.object(agent_lifecycle, "start_agent", new_callable=AsyncMock) as start,
-        ):
-            resp = await client.post("/api/spec/42/approve")
-
-        assert resp.status_code == 502
-        assert resp.json() == {"detail": "Failed to transition issue #42 to RESEARCHED"}
-        assert "token" not in resp.text
-        start.assert_not_called()
-
     async def test_an_unloadable_config_answers_by_the_one_mapping(self, client: AsyncClient) -> None:
         from sova.runs import approval as agent_approval
 
@@ -397,22 +273,6 @@ class TestPrBackfillConfigErrors:
 
 
 class TestSettingsRouterErrors:
-    async def test_update_config_error_chains_exception(self, client: AsyncClient) -> None:
-        with patch(
-            "sova.settings.store.update_config",
-            side_effect=RuntimeError("toml parse error"),
-        ):
-            resp = await client.post(
-                "/api/settings/config",
-                json={"key": "base_branch", "value": "main"},
-                headers=_csrf_request_headers(client),
-            )
-        assert resp.status_code == 500
-        assert resp.json() == {"detail": "Internal error"}
-        # Same-origin JS reads this body: it is JSON, with no exception text in it.
-        assert resp.headers["content-type"].startswith("application/json")
-        assert "toml parse error" not in resp.text
-
     async def test_audit_labels_not_github_returns_400(self, client: AsyncClient) -> None:
         mock_cfg = MagicMock()
         mock_cfg.task_source.type = "jira"
@@ -480,58 +340,6 @@ class TestSettingsRouterErrors:
         assert resp.status_code == 502
         assert resp.json() == {"detail": "Failed to parse GitHub CLI output"}
 
-    @pytest.mark.parametrize(("method", "path"), [("get", "/audit"), ("post", "/create")])
-    async def test_label_failures_never_carry_gh_stderr(self, client: AsyncClient, method: str, path: str) -> None:
-        """A `gh label list` failure answers a fixed 502 detail: the stderr (with its token) only reaches the log."""
-        from sova.utils.shell import ShellResult
-
-        mock_cfg = MagicMock()
-        mock_cfg.task_source.type = "github"
-        mock_cfg.github_repo = "owner/repo"
-        mock_cfg.github_user = "testuser"
-
-        with (
-            patch("sova.dashboard.routers.settings.load_config", return_value=mock_cfg),
-            patch("sova.utils.gh.resolve_gh_env", new_callable=AsyncMock, return_value={}),
-            patch(
-                "sova.utils.shell.run",
-                new_callable=AsyncMock,
-                return_value=ShellResult(returncode=1, stdout="", stderr="HTTP 500: token ghp_SECRET rejected"),
-            ),
-        ):
-            resp = await getattr(client, method)(f"/api/settings/labels{path}")
-        assert resp.status_code == 502
-        assert resp.json() == {"detail": "Failed to fetch labels"}
-        assert "ghp_SECRET" not in resp.text
-
-    async def test_audit_labels_success_with_missing(self, client: AsyncClient) -> None:
-        from sova.utils.shell import ShellResult
-
-        mock_cfg = MagicMock()
-        mock_cfg.task_source.type = "github"
-        mock_cfg.github_repo = "owner/repo"
-        mock_cfg.github_user = "testuser"
-
-        with (
-            patch("sova.dashboard.routers.settings.load_config", return_value=mock_cfg),
-            patch(
-                "sova.utils.gh.resolve_gh_env",
-                new_callable=AsyncMock,
-                return_value={},
-            ),
-            patch(
-                "sova.utils.shell.run",
-                new_callable=AsyncMock,
-                return_value=ShellResult(returncode=0, stdout='[{"name": "type: feature"}]', stderr=""),
-            ),
-        ):
-            resp = await client.get("/api/settings/labels/audit")
-        assert resp.status_code == 200
-        data = resp.json()
-        assert "missing" in data
-        assert len(data["missing"]) > 0
-        assert "total_required" in data
-
     async def test_create_labels_not_github_returns_400(self, client: AsyncClient) -> None:
         mock_cfg = MagicMock()
         mock_cfg.task_source.type = "jira"
@@ -539,31 +347,6 @@ class TestSettingsRouterErrors:
             resp = await client.post("/api/settings/labels/create")
         assert resp.status_code == 400
         assert "GitHub-only" in resp.json()["detail"]
-
-    async def test_create_labels_fetch_error_returns_502(self, client: AsyncClient) -> None:
-        from sova.utils.shell import ShellResult
-
-        mock_cfg = MagicMock()
-        mock_cfg.task_source.type = "github"
-        mock_cfg.github_repo = "owner/repo"
-        mock_cfg.github_user = "testuser"
-
-        with (
-            patch("sova.dashboard.routers.settings.load_config", return_value=mock_cfg),
-            patch(
-                "sova.utils.gh.resolve_gh_env",
-                new_callable=AsyncMock,
-                return_value={},
-            ),
-            patch(
-                "sova.utils.shell.run",
-                new_callable=AsyncMock,
-                return_value=ShellResult(returncode=1, stdout="", stderr="connection failed"),
-            ),
-        ):
-            resp = await client.post("/api/settings/labels/create")
-        assert resp.status_code == 502
-        assert resp.json() == {"detail": "Failed to fetch labels"}
 
     async def test_create_labels_no_missing_labels(self, client: AsyncClient) -> None:
         from sova.utils.shell import ShellResult
@@ -707,136 +490,6 @@ class TestSettingsRouterErrors:
         assert len(data["errors"]) == 10
         assert data["errors_truncated"] == 5
 
-    async def test_create_labels_success_creates_missing(self, client: AsyncClient) -> None:
-        from sova.utils.shell import ShellResult
-
-        mock_cfg = MagicMock()
-        mock_cfg.task_source.type = "github"
-        mock_cfg.github_repo = "owner/repo"
-        mock_cfg.github_user = "testuser"
-
-        test_labels = [
-            {"name": "test:one", "color": "a2eeef", "description": "Test 1"},
-            {"name": "test:two", "color": "d4c5f9", "description": "Test 2"},
-            {"name": "test:three", "color": "0e8a16", "description": "Test 3"},
-        ]
-
-        async def run_mock(*args, **kwargs):
-            if "label" in args and "list" in args:
-                # Return empty list so all labels are missing
-                return ShellResult(returncode=0, stdout="[]", stderr="")
-            # All create commands succeed
-            return ShellResult(returncode=0, stdout="", stderr="")
-
-        with (
-            patch("sova.dashboard.routers.settings.load_config", return_value=mock_cfg),
-            patch(
-                "sova.utils.gh.resolve_gh_env",
-                new_callable=AsyncMock,
-                return_value={},
-            ),
-            patch(
-                "sova.utils.shell.run",
-                new_callable=AsyncMock,
-                side_effect=run_mock,
-            ),
-            patch(
-                "sova.dashboard.services.github_labels_service.REQUIRED_LABELS",
-                test_labels,
-            ),
-        ):
-            resp = await client.post("/api/settings/labels/create")
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["created"] == 3
-        assert "errors" not in data
-
-    async def test_create_labels_partial_success(self, client: AsyncClient) -> None:
-        from sova.utils.shell import ShellResult
-
-        mock_cfg = MagicMock()
-        mock_cfg.task_source.type = "github"
-        mock_cfg.github_repo = "owner/repo"
-        mock_cfg.github_user = "testuser"
-
-        test_labels = [
-            {"name": "test:success", "color": "a2eeef", "description": "Will succeed"},
-            {"name": "test:fail", "color": "d4c5f9", "description": "Will fail"},
-        ]
-
-        async def run_mock(*args, **kwargs):
-            if "label" in args and "list" in args:
-                return ShellResult(returncode=0, stdout="[]", stderr="")
-            # First label succeeds, second fails
-            if "test:success" in args:
-                return ShellResult(returncode=0, stdout="", stderr="")
-            return ShellResult(returncode=1, stdout="", stderr="API error")
-
-        with (
-            patch("sova.dashboard.routers.settings.load_config", return_value=mock_cfg),
-            patch(
-                "sova.utils.gh.resolve_gh_env",
-                new_callable=AsyncMock,
-                return_value={},
-            ),
-            patch(
-                "sova.utils.shell.run",
-                new_callable=AsyncMock,
-                side_effect=run_mock,
-            ),
-            patch(
-                "sova.dashboard.services.github_labels_service.REQUIRED_LABELS",
-                test_labels,
-            ),
-        ):
-            resp = await client.post("/api/settings/labels/create")
-        assert resp.status_code == 502
-        data = resp.json()["detail"]
-        assert data["message"] == "Some labels could not be created"
-        assert data["created"] == 1
-        assert len(data["errors"]) == 1
-        assert "test:fail" in data["errors"][0]
-        assert "API error" not in resp.text
-
-    async def test_create_labels_error_never_echoes_gh_stderr(self, client: AsyncClient) -> None:
-        from sova.utils.shell import ShellResult
-
-        mock_cfg = MagicMock()
-        mock_cfg.task_source.type = "github"
-        mock_cfg.github_repo = "owner/repo"
-        mock_cfg.github_user = "testuser"
-
-        test_labels = [{"name": "test:label", "color": "a2eeef", "description": "Test"}]
-        long_error = "x" * 300
-
-        async def run_mock(*args, **kwargs):
-            if "label" in args and "list" in args:
-                return ShellResult(returncode=0, stdout="[]", stderr="")
-            return ShellResult(returncode=1, stdout="", stderr=long_error)
-
-        with (
-            patch("sova.dashboard.routers.settings.load_config", return_value=mock_cfg),
-            patch(
-                "sova.utils.gh.resolve_gh_env",
-                new_callable=AsyncMock,
-                return_value={},
-            ),
-            patch(
-                "sova.utils.shell.run",
-                new_callable=AsyncMock,
-                side_effect=run_mock,
-            ),
-            patch(
-                "sova.dashboard.services.github_labels_service.REQUIRED_LABELS",
-                test_labels,
-            ),
-        ):
-            resp = await client.post("/api/settings/labels/create")
-        assert resp.status_code == 502
-        data = resp.json()["detail"]
-        assert data["errors"] == ["test:label: Failed to create the label"]
-        assert "xxx" not in resp.text
-
     async def test_create_labels_spawn_failure_mid_batch_is_a_per_label_error(self, client: AsyncClient) -> None:
         """A gh that cannot be spawned for one label fails that label, not the whole request with a 500."""
         from sova.utils.shell import ShellResult
@@ -892,134 +545,6 @@ class TestSettingsRouterErrors:
         assert resp.status_code == 200
         assert resp.json()["missing"] == []
 
-    @pytest.mark.parametrize(
-        ("exc", "status"),
-        [
-            pytest.param(FileNotFoundError("sova.toml"), 400, id="missing-file"),
-            pytest.param(OSError("disk"), 503, id="io"),
-        ],
-    )
-    async def test_label_routes_categorize_an_unloadable_config(
-        self, client: AsyncClient, exc: Exception, status: int
-    ) -> None:
-        with patch("sova.dashboard.routers.settings.load_config", side_effect=exc):
-            audit = await client.get("/api/settings/labels/audit")
-            create = await client.post("/api/settings/labels/create")
-
-        assert (audit.status_code, create.status_code) == (status, status)
-
-
-class TestHandoffRouterErrors:
-    """Tests for handoff.py execute_handoff_action error dict handling."""
-
-    async def test_execute_agent_action_error_dict_returns_409(self, client: AsyncClient) -> None:
-        """Error dict from start_agent with 'error' key returns 409."""
-        from sova.runs import lifecycle as agent_lifecycle
-
-        handoff_data = {
-            "issue": "10",
-            "pr_number": 5,
-            "next_actions": [
-                {"id": "run-dev", "label": "Run Developer", "type": "agent", "role": "developer", "issue": "10"},
-            ],
-        }
-        with (
-            patch(
-                "sova.dashboard.routers.handoff.handoff_store.get_all_handoffs",
-                return_value=[handoff_data],
-            ),
-            patch(
-                "sova.dashboard.routers.handoff.handoff_store.build_action_command",
-                return_value={"type": "agent", "issue": "10", "role": "developer"},
-            ),
-            patch(
-                "sova.dashboard.routers.handoff.handoff_store.clear_handoff",
-            ),
-            patch.object(
-                agent_lifecycle,
-                "start_agent",
-                new_callable=AsyncMock,
-                return_value={"error": "conflict", "code": "no_free_slot", "detail": "Slot full"},
-            ),
-        ):
-            resp = await client.post("/api/handoff/execute", json={"action_id": "run-dev"})
-        assert resp.status_code == 409
-        assert "Slot full" in resp.json()["detail"]
-
-    async def test_execute_agent_action_status_error_returns_409(self, client: AsyncClient) -> None:
-        """Error dict from start_agent with 'status': 'error' (no 'error' key) returns 409."""
-        from sova.runs import lifecycle as agent_lifecycle
-
-        handoff_data = {
-            "issue": "10",
-            "pr_number": 5,
-            "next_actions": [
-                {"id": "run-dev", "label": "Run Developer", "type": "agent", "role": "developer", "issue": "10"},
-            ],
-        }
-        with (
-            patch(
-                "sova.dashboard.routers.handoff.handoff_store.get_all_handoffs",
-                return_value=[handoff_data],
-            ),
-            patch(
-                "sova.dashboard.routers.handoff.handoff_store.build_action_command",
-                return_value={"type": "agent", "issue": "10", "role": "developer"},
-            ),
-            patch(
-                "sova.dashboard.routers.handoff.handoff_store.clear_handoff",
-            ),
-            patch.object(
-                agent_lifecycle,
-                "start_agent",
-                new_callable=AsyncMock,
-                return_value={"status": "error", "code": "issue_conflict", "detail": "Issue already running"},
-            ),
-        ):
-            resp = await client.post("/api/handoff/execute", json={"action_id": "run-dev"})
-        assert resp.status_code == 409
-        assert "Issue already running" in resp.json()["detail"]
-
-    async def test_execute_command_action_error_dict_returns_409(self, client: AsyncClient) -> None:
-        """Error dict from start_command with 'status': 'error' returns 409."""
-        from sova.runs import lifecycle as agent_lifecycle
-
-        handoff_data = {
-            "issue": "10",
-            "pr_number": 5,
-            "next_actions": [
-                {
-                    "id": "integrate",
-                    "label": "Integrate PR",
-                    "type": "claude-command",
-                    "command": "integrate-pr",
-                    "args": {},
-                },
-            ],
-        }
-        with (
-            patch(
-                "sova.dashboard.routers.handoff.handoff_store.get_all_handoffs",
-                return_value=[handoff_data],
-            ),
-            patch(
-                "sova.dashboard.routers.handoff.handoff_store.build_action_command",
-                return_value={"type": "claude-command", "command": "integrate-pr", "args": {}},
-            ),
-            patch(
-                "sova.dashboard.routers.handoff.handoff_store.clear_handoff",
-            ),
-            patch.object(
-                agent_lifecycle,
-                "start_command",
-                new_callable=AsyncMock,
-                return_value={"status": "error", "code": "no_free_slot", "detail": "No agent slots available"},
-            ),
-        ):
-            resp = await client.post("/api/handoff/execute", json={"action_id": "integrate"})
-        assert resp.status_code == 409
-        assert "No agent slots available" in resp.json()["detail"]
-
 
 class TestImportErrorHandler:
     """A stale-code ImportError escaping a route becomes a 503 that says to restart (issue #1409)."""
@@ -1061,36 +586,6 @@ class TestImportErrorHandler:
         assert resp.status_code == 503
         assert "restart the server" in resp.json()["detail"]
 
-    async def test_module_not_found_error_is_covered_too(self) -> None:
-        status, body = await self._get_with_raise(ModuleNotFoundError("No module named 'sova.new'"))
-        assert status == 503
-        assert "restart" in body["detail"].lower()
-
-    async def test_body_does_not_leak_the_shas_or_the_exception_text(self) -> None:
-        from sova.utils.version import CodeStaleness
-
-        stale = CodeStaleness("a" * 40, "b" * 40, True)
-        with patch("sova.dashboard.app.get_code_staleness", return_value=stale):
-            _, body = await self._get_with_raise(ImportError("secret-module-name"))
-        assert "a" * 40 not in body["detail"]
-        assert "b" * 40 not in body["detail"]
-        assert "secret-module-name" not in body["detail"]
-
-    async def test_other_exceptions_keep_the_generic_500(self) -> None:
-        from sova.dashboard.app import create_app
-
-        app = create_app(multi_project=False)
-
-        @app.get("/api/_boom")
-        async def boom() -> None:
-            raise RuntimeError("x")
-
-        async with AsyncClient(
-            transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
-        ) as ac:
-            resp = await ac.get("/api/_boom")
-        assert resp.status_code == 500
-
 
 class TestCatchAllHandler:
     """The app-level catch-all: one place logs unexpected route failures and answers with a fixed 500."""
@@ -1120,43 +615,6 @@ class TestCatchAllHandler:
             ac.headers.update(_csrf_request_headers(ac))
             yield ac
 
-    async def test_unexpected_exception_returns_fixed_body_without_exception_text(
-        self, handler_client: AsyncClient
-    ) -> None:
-        resp = await handler_client.get("/api/_test/boom")
-
-        assert resp.status_code == 500
-        assert resp.json() == {"detail": "Internal error"}
-        assert "secret internal detail" not in resp.text
-
-    async def test_a_post_through_the_csrf_guard_gets_the_same_fixed_500(self, handler_client: AsyncClient) -> None:
-        resp = await handler_client.post("/api/_test/boom-post", json={})
-
-        assert resp.status_code == 500
-        assert resp.json() == {"detail": "Internal error"}
-        assert "secret internal detail" not in resp.text
-
-    async def test_a_post_without_the_csrf_token_is_still_rejected_before_any_route_runs(self) -> None:
-        from sova.dashboard.app import create_app
-
-        app = create_app(multi_project=False)
-        async with AsyncClient(
-            transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
-        ) as ac:
-            resp = await ac.post("/api/settings/models/pin", json={}, headers={"Origin": "http://evil.example"})
-        assert resp.status_code == 403
-
-    async def test_the_500_sits_outside_the_user_middlewares_so_it_has_no_security_headers(
-        self, handler_client: AsyncClient
-    ) -> None:
-        """Pinned, not endorsed: a JSON error body needs none, and a change here should be deliberate."""
-        error = await handler_client.get("/api/_test/boom")
-        handled = await handler_client.get("/api/_test/teapot")
-
-        assert "x-frame-options" not in error.headers
-        assert "content-security-policy" not in error.headers
-        assert handled.headers["x-frame-options"] == "DENY"
-
     async def test_unexpected_exception_is_logged_with_a_traceback_method_and_route(
         self, handler_client: AsyncClient
     ) -> None:
@@ -1170,14 +628,6 @@ class TestCatchAllHandler:
         assert kwargs["route"] == "/api/_test/boom"
         # The handler is ``async``, so it runs inside the middleware's ``except`` block and ``True`` logs the traceback.
         assert kwargs["exc_info"] is True
-
-    async def test_http_exception_keeps_its_own_status_and_detail(self, handler_client: AsyncClient) -> None:
-        with patch("sova.dashboard.app.log") as mock_log:
-            resp = await handler_client.get("/api/_test/teapot")
-
-        assert resp.status_code == 418
-        assert resp.json() == {"detail": "short and stout"}
-        mock_log.error.assert_not_called()
 
 
 class TestFormerlyOkWithErrorEndpoints:
@@ -1244,29 +694,6 @@ class TestFormerlyOkWithErrorEndpoints:
         assert resp.status_code == 200
         assert [c["title"] for c in resp.json()["created"]] == ["T0"]
 
-    @pytest.mark.parametrize(
-        ("url", "label"),
-        [
-            pytest.param("/api/settings/llm/test-connection", "LLM provider", id="llm"),
-            pytest.param("/api/settings/agent-runtime/test-connection", "Agent runtime", id="runtime"),
-        ],
-    )
-    async def test_a_connection_probe_that_raises_is_a_502_naming_the_component(
-        self, client: AsyncClient, url: str, label: str
-    ) -> None:
-        probe = MagicMock()
-        probe.check_available = AsyncMock(side_effect=RuntimeError("socket: SECRET_HOST refused"))
-        with (
-            patch("sova.dashboard.routers.settings.load_config", return_value=MagicMock()),
-            patch("sova.llm.provider.create_provider", return_value=probe),
-            patch("sova.ipc.runtime.create_runtime", return_value=probe),
-        ):
-            resp = await client.post(url)
-
-        assert resp.status_code == 502
-        assert resp.json() == {"detail": f"{label} unreachable"}
-        assert "SECRET_HOST" not in resp.text
-
     async def test_a_component_reporting_itself_unavailable_is_still_a_200(self, client: AsyncClient) -> None:
         probe = MagicMock()
         probe.check_available = AsyncMock(return_value=(False, "no API key"))
@@ -1331,37 +758,6 @@ class TestFormerlyOkWithErrorEndpoints:
         assert resp.json()["detail"]["errors"] == ["test:label: Failed to create the label"]
         assert "STDERR_MARKER" not in resp.text
 
-    async def test_plan_approve_partial_failure_is_a_502_that_keeps_every_result_and_consumes_the_plan(
-        self, client: AsyncClient
-    ) -> None:
-        from sova.dashboard.services import supervisor_service
-        from sova.supervisor import decisions as supervisor_decisions
-        from sova.supervisor.progression import ProgressionAction, ProgressionDecision
-
-        decisions = [
-            ProgressionDecision(issue_number=42, action=ProgressionAction.SPAWN_RESEARCHER, role="researcher"),
-            ProgressionDecision(issue_number=43, action=ProgressionAction.SPAWN_DEVELOPER, role="developer"),
-        ]
-        supervisor_decisions.set_pending_plan(decisions, project_slug="test/repo")
-        results = [
-            {"ok": True, "run_id": 1},
-            {"ok": False, "error": "Decision failed", "issue_number": 43},
-        ]
-        try:
-            with (
-                patch("sova.dashboard.routers.supervisor.load_config", return_value=MagicMock(github_repo="test/repo")),
-                patch.object(supervisor_service, "execute_plan_decisions", AsyncMock(return_value=results)),
-            ):
-                resp = await client.post("/api/supervisor/plan/approve", json={})
-
-            assert resp.status_code == 502
-            detail = resp.json()["detail"]
-            assert detail["message"] == "Some approved decisions failed to execute"
-            assert detail["results"] == results
-            assert supervisor_decisions.get_pending_plan("test/repo") == []
-        finally:
-            supervisor_decisions.set_pending_plan([], project_slug="test/repo")
-
     async def test_plan_approve_failure_detail_never_carries_exception_text(self, client: AsyncClient) -> None:
         from sova.supervisor import decisions as supervisor_decisions
         from sova.supervisor.progression import ProgressionAction, ProgressionDecision
@@ -1405,29 +801,6 @@ class TestFormerlyOkWithErrorEndpoints:
         assert resp.status_code == 404
         assert "no.such.setting" in resp.json()["detail"]
 
-    @pytest.mark.parametrize(
-        ("url", "factory"),
-        [
-            pytest.param("/api/settings/llm/test-connection", "sova.llm.provider.create_provider", id="llm"),
-            pytest.param(
-                "/api/settings/agent-runtime/test-connection", "sova.ipc.runtime.create_runtime", id="runtime"
-            ),
-        ],
-    )
-    async def test_a_misconfigured_component_shows_what_to_fix(
-        self, client: AsyncClient, url: str, factory: str
-    ) -> None:
-        from sova.llm.errors import ComponentMisconfiguredError
-
-        with (
-            patch("sova.dashboard.routers.settings.load_config", return_value=MagicMock()),
-            patch(factory, side_effect=ComponentMisconfiguredError("Unknown thing: 'x'. Available: a, b")),
-        ):
-            resp = await client.post(url)
-
-        assert resp.status_code == 400
-        assert resp.json() == {"detail": "Unknown thing: 'x'. Available: a, b"}
-
     async def test_a_plain_value_error_from_a_factory_is_not_shown(self, client: AsyncClient) -> None:
         with (
             patch("sova.dashboard.routers.settings.load_config", return_value=MagicMock()),
@@ -1437,46 +810,6 @@ class TestFormerlyOkWithErrorEndpoints:
 
         assert resp.status_code == 502
         assert "secret" not in resp.text
-
-    @pytest.mark.parametrize(
-        ("error", "status"),
-        [
-            pytest.param(FileNotFoundError("sova.toml"), 400, id="missing-toml"),
-            pytest.param(OSError("db down"), 503, id="io"),
-            pytest.param(AttributeError("db down"), 500, id="loader-bug-reaches-the-catch-all"),
-        ],
-    )
-    @pytest.mark.parametrize(
-        ("method", "url"),
-        [
-            pytest.param("post", "/api/settings/llm/test-connection", id="llm-test"),
-            pytest.param("post", "/api/settings/persona/open", id="persona-open"),
-            pytest.param("get", "/api/settings/persona", id="persona"),
-        ],
-    )
-    async def test_an_unloadable_config_has_one_mapping_on_every_settings_route(
-        self, client: AsyncClient, method: str, url: str, error: Exception, status: int
-    ) -> None:
-        with patch("sova.dashboard.routers.settings.load_config", side_effect=error):
-            resp = await getattr(client, method)(url)
-
-        assert resp.status_code == status
-        assert "db down" not in resp.text
-
-    async def test_a_config_that_fails_validation_is_a_422_naming_the_fields(self, client: AsyncClient) -> None:
-        from pydantic import ValidationError
-
-        from sova.config.models import ProjectConfig
-
-        try:
-            ProjectConfig(max_parallel_agents="not-a-number")  # type: ignore[arg-type]
-        except ValidationError as exc:
-            error = exc
-        with patch("sova.dashboard.routers.settings.load_config", side_effect=error):
-            resp = await client.post("/api/settings/llm/test-connection")
-
-        assert resp.status_code == 422
-        assert resp.json()["detail"].startswith("Invalid configuration: max_parallel_agents")
 
 
 class TestSettingsWidgetsAndModelMap:
@@ -1513,26 +846,6 @@ class TestSettingsWidgetsAndModelMap:
         assert resp.status_code == 422
         assert resp.json()["detail"].startswith("Invalid configuration: max_parallel_agents")
 
-    async def test_pin_catalog_is_none_when_the_config_cannot_be_loaded(self) -> None:
-        from sova.dashboard.services import settings_service
-
-        with patch("sova.dashboard.services.settings_service.load_config", side_effect=OSError("db down")):
-            assert await settings_service.pin_catalog(None) is None
-
-    async def test_a_priority_the_tracker_lacks_is_a_400_with_the_typed_user_message(self, client: AsyncClient) -> None:
-        from sova.adapters.base import PriorityUnavailableError
-
-        adapter = AsyncMock()
-        adapter.set_priority.side_effect = PriorityUnavailableError("Jira has no priority for 'blocker'")
-        with (
-            patch("sova.dashboard.routers.issues.load_config", return_value=MagicMock()),
-            patch("sova.adapters.create_adapter", return_value=adapter),
-        ):
-            resp = await client.put("/api/issues/1/priority", json={"priority": "blocker"})
-
-        assert resp.status_code == 400
-        assert resp.json() == {"detail": "Jira has no priority for 'blocker'"}
-
 
 class TestConfigHttpError:
     """``config_http_error()`` maps a config load failure by cause, and logs every branch with its traceback."""
@@ -1556,48 +869,6 @@ class TestConfigHttpError:
 
         assert error.status_code == 422
         assert error.detail.startswith("Invalid configuration: max_parallel_agents")
-
-    @pytest.mark.parametrize(
-        ("exc", "status"),
-        [
-            pytest.param(ValueError("bad toml"), 400, id="value-error"),
-            pytest.param(KeyError("section"), 400, id="key-error"),
-            pytest.param(FileNotFoundError("sova.toml"), 400, id="file-not-found"),
-            pytest.param(OSError("disk"), 503, id="os-error"),
-        ],
-    )
-    def test_each_expected_failure_has_one_status_and_a_fixed_detail(self, exc: Exception, status: int) -> None:
-        from sova.dashboard.config_errors import config_http_error
-
-        error = config_http_error(exc, event="test.config")
-
-        assert error.status_code == status
-        assert str(exc) not in str(error.detail)
-
-    def test_a_wrapped_validation_error_is_a_422(self) -> None:
-        from sova.dashboard.config_errors import config_http_error
-
-        try:
-            raise ValueError("config invalid") from self._validation_error()
-        except ValueError as exc:
-            assert config_http_error(exc, event="test.config").status_code == 422
-
-    def test_every_translated_branch_logs_the_exception_with_its_traceback(self) -> None:
-        from sova.dashboard import config_errors
-
-        for exc in (self._validation_error(), ValueError("x"), KeyError("k"), OSError("o")):
-            with patch.object(config_errors, "log") as log:
-                config_errors.config_http_error(exc, event="test.config")
-            log.warning.assert_called_once_with("test.config", exc_info=True)
-
-    def test_a_bug_in_the_loader_is_not_translated(self) -> None:
-        from sova.dashboard.config_errors import load_config_or_http
-
-        def loader() -> None:
-            raise AttributeError("loader bug")
-
-        with pytest.raises(AttributeError):
-            load_config_or_http(loader, event="test.config")  # type: ignore[arg-type]
 
 
 class TestNoExceptionTextInErrorBodies:

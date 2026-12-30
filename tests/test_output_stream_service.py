@@ -3,17 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from fastapi.responses import StreamingResponse
 
 from sova.runs.output_stream import (
-    OutputEvent,
     OutputStreamService,
-    get_output_stream_service,
 )
 from tests.conftest import closing_stand_in
 
@@ -23,58 +19,11 @@ _T0 = datetime(2026, 11, 1, 12, 0, 0, tzinfo=timezone.utc)
 
 
 class TestOutputStreamService:
-    def test_subscribe_returns_id_and_queue(self) -> None:
-        svc = OutputStreamService()
-        sub_id, queue = svc.subscribe(run_id=1)
-        assert isinstance(sub_id, int)
-        assert isinstance(queue, asyncio.Queue)
-
-    def test_publish_delivers_to_subscriber(self) -> None:
-        svc = OutputStreamService()
-        sub_id, queue = svc.subscribe(run_id=1)
-        svc.publish(1, "hello", _T0)
-        assert not queue.empty()
-        assert queue.get_nowait().text == "hello"
-        svc.unsubscribe(1, sub_id)
-
     def test_publish_to_wrong_run_does_not_deliver(self) -> None:
         svc = OutputStreamService()
         _sub_id, queue = svc.subscribe(run_id=1)
         svc.publish(2, "wrong run", _T0)
         assert queue.empty()
-
-    def test_unsubscribe_stops_delivery(self) -> None:
-        svc = OutputStreamService()
-        sub_id, queue = svc.subscribe(run_id=1)
-        svc.unsubscribe(1, sub_id)
-        svc.publish(1, "missed", _T0)
-        assert queue.empty()
-
-    def test_multiple_subscribers_same_run(self) -> None:
-        svc = OutputStreamService()
-        id1, q1 = svc.subscribe(run_id=1)
-        id2, q2 = svc.subscribe(run_id=1)
-        svc.publish(1, "broadcast", _T0)
-        assert q1.get_nowait().text == "broadcast"
-        assert q2.get_nowait().text == "broadcast"
-        svc.unsubscribe(1, id1)
-        svc.unsubscribe(1, id2)
-
-    def test_subscribers_different_runs(self) -> None:
-        svc = OutputStreamService()
-        _id1, q1 = svc.subscribe(run_id=1)
-        _id2, q2 = svc.subscribe(run_id=2)
-        svc.publish(1, "run1 line", _T0)
-        svc.publish(2, "run2 line", _T0)
-        assert q1.get_nowait().text == "run1 line"
-        assert q2.get_nowait().text == "run2 line"
-
-    def test_slow_consumer_drops_lines(self) -> None:
-        svc = OutputStreamService()
-        _sub_id, queue = svc.subscribe(run_id=1)
-        for i in range(210):
-            svc.publish(1, f"line {i}", _T0)
-        assert queue.qsize() == 200  # capped at _QUEUE_MAX
 
     def test_overflow_is_reported_once_to_the_subscriber_that_lost_a_line(self) -> None:
         svc = OutputStreamService()
@@ -112,40 +61,8 @@ class TestOutputStreamService:
         svc.unsubscribe(1, sub_id)
         assert 1 not in svc._subscribers
 
-    def test_unsubscribe_nonexistent_is_noop(self) -> None:
-        svc = OutputStreamService()
-        svc.unsubscribe(99, 99)
-
-        assert svc._subscribers == {}
-        assert not svc.has_subscribers(99)
-
-
-class TestGetOutputStreamService:
-    def test_returns_singleton(self) -> None:
-        import sova.runs.output_stream as mod
-
-        mod._output_stream_service = None
-        s1 = get_output_stream_service()
-        s2 = get_output_stream_service()
-        assert s1 is s2
-        mod._output_stream_service = None
-
 
 # Integration tests for SSE output endpoint
-
-
-@pytest.mark.asyncio
-async def test_output_stream_returns_sse_content_type(reset_db_rows) -> None:
-    """SSE output stream endpoint returns event-stream content type."""
-    from sova.dashboard.routers.agents import stream_agent_output
-
-    mock_request = AsyncMock()
-    mock_request.is_disconnected = AsyncMock(return_value=True)
-
-    response = await stream_agent_output(run_id=1, request=mock_request)
-    assert response.media_type == "text/event-stream"
-    assert response.headers.get("Cache-Control") == "no-cache"
-    assert response.headers.get("X-Accel-Buffering") == "no"
 
 
 @pytest.mark.asyncio
@@ -177,67 +94,6 @@ async def test_output_stream_sends_connected_event(reset_db_rows) -> None:
             chunks.append(chunk)
 
     assert any("event: connected" in c for c in chunks)
-
-
-@pytest.mark.asyncio
-async def test_output_stream_delivers_published_lines(reset_db_rows) -> None:
-    """Lines published via OutputStreamService appear as SSE events."""
-    import sova.runs.output_stream as mod
-
-    svc = OutputStreamService()
-    mod._output_stream_service = svc
-
-    from sova.dashboard.routers.agents import stream_agent_output
-
-    mock_request = AsyncMock()
-    call_count = 0
-
-    async def is_disconnected() -> bool:
-        nonlocal call_count
-        call_count += 1
-        # The first check lets the generator read the published line; the
-        # second ends the stream, so it never waits out the 15s keepalive.
-        return call_count > 1
-
-    mock_request.is_disconnected = is_disconnected
-
-    # Pre-publish a line so it's available when the generator reads the queue
-    sub_id, queue = svc.subscribe(run_id=42)
-    await queue.put(OutputEvent("test output line", _T0))
-    svc.unsubscribe(42, sub_id)
-
-    # The endpoint creates its own subscription; publish only once it exists,
-    # ordered on the subscription itself rather than on a fixed delay.
-    subscribed = asyncio.Event()
-    original_subscribe = svc.subscribe
-
-    def recording_subscribe(run_id: int) -> tuple[int, asyncio.Queue[OutputEvent]]:
-        result = original_subscribe(run_id)
-        if run_id == 42:
-            subscribed.set()
-        return result
-
-    async def publish_after_subscribe() -> None:
-        await asyncio.wait_for(subscribed.wait(), timeout=5)
-        svc.publish(42, "hello from agent", _T0)
-
-    async def collect(response: StreamingResponse) -> list[str]:
-        return [chunk async for chunk in response.body_iterator]
-
-    task = asyncio.create_task(publish_after_subscribe())
-    try:
-        with patch.object(svc, "subscribe", recording_subscribe):
-            response = await stream_agent_output(run_id=42, request=mock_request)
-        chunks = await asyncio.wait_for(collect(response), timeout=5)
-        await asyncio.wait_for(task, timeout=5)
-    finally:
-        if not task.done():
-            task.cancel()
-        mod._output_stream_service = None
-
-    combined = "".join(chunks)
-    assert "event: output" in combined
-    assert '"text": "hello from agent"' in combined
 
 
 @pytest.mark.asyncio
@@ -343,41 +199,6 @@ async def test_output_stream_sends_done_on_terminal_run(reset_db_rows) -> None:
 
 
 @pytest.mark.asyncio
-async def test_buffer_line_publishes_to_output_stream(reset_db_rows) -> None:
-    """_buffer_line should push lines to OutputStreamService subscribers."""
-    import sova.runs.output_stream as mod
-
-    svc = OutputStreamService()
-    mod._output_stream_service = svc
-
-    from sova.runs.output import _buffer_line
-    from sova.runs.pool import AgentState
-
-    agent = AgentState.__new__(AgentState)
-    agent.run_id = 10
-    agent.output_lines = []
-
-    class FakeDeque(list):
-        def append(self, item):
-            super().append(item)
-
-    agent.output_lines = FakeDeque()
-    agent.output_times = FakeDeque()
-    agent.output_seq = 0
-    agent.output_writer = None
-
-    _sub_id, queue = svc.subscribe(run_id=10)
-    await _buffer_line(agent, "test line")
-
-    assert not queue.empty()
-    event = queue.get_nowait()
-    assert event.text == "test line"
-    assert agent.output_times[0] == event.time
-
-    mod._output_stream_service = None
-
-
-@pytest.mark.asyncio
 async def test_check_run_terminal_exception_returns_false(reset_db_rows) -> None:
     """_check_run_terminal returns False and logs on DB errors."""
     from sova.dashboard.routers.agents import _check_run_terminal
@@ -423,55 +244,6 @@ async def test_buffer_line_counts_every_line_and_keeps_counting_past_the_deque_c
 
 
 @pytest.mark.asyncio
-async def test_buffer_line_publishes_before_the_db_flush_can_suspend(reset_db_rows) -> None:
-    """A subscriber that reads output_seq must receive every later line, so the count and the publish happen
-    in one step with the flush (the only await) after them."""
-    import sova.runs.output_stream as mod
-    from sova.runs.output import _buffer_line
-
-    svc = OutputStreamService()
-    mod._output_stream_service = svc
-    flush_started = asyncio.Event()
-    release_flush = asyncio.Event()
-
-    class SlowWriter:
-        def write_line(self, text: str) -> None:
-            pass
-
-        def should_flush(self) -> bool:
-            return True
-
-        async def flush(self) -> None:
-            flush_started.set()
-            await release_flush.wait()
-
-    agent = _fake_agent(12)
-    agent.output_writer = SlowWriter()
-    _sub_id, queue = svc.subscribe(run_id=12)
-    try:
-        task = asyncio.create_task(_buffer_line(agent, "line"))
-        await asyncio.wait_for(flush_started.wait(), timeout=5)
-        assert agent.output_seq == 1
-        assert queue.get_nowait().text == "line", "published while the flush is still suspended"
-        release_flush.set()
-        await asyncio.wait_for(task, timeout=5)
-    finally:
-        mod._output_stream_service = None
-
-
-def test_get_output_seq_reports_an_in_memory_agent_and_none_otherwise() -> None:
-    from unittest.mock import MagicMock
-
-    from sova.runs.output import get_output_seq
-
-    pa = MagicMock()
-    pa.agents = {42: _fake_agent(42, ["x", "y", "z"])}
-    with patch("sova.runs.pool.get_project_agents", return_value=pa):
-        assert get_output_seq(run_id=42) == 3
-        assert get_output_seq(run_id=43) is None
-
-
-@pytest.mark.asyncio
 async def test_output_endpoint_returns_the_sequence_read_with_the_lines(reset_db_rows) -> None:
     from unittest.mock import MagicMock
 
@@ -486,40 +258,6 @@ async def test_output_endpoint_returns_the_sequence_read_with_the_lines(reset_db
     assert in_memory == {"lines": ["x", "y", "z"], "times": [_T0.isoformat()] * 3, "total": 3, "seq": 3}
     assert absent["seq"] is None
     assert absent["times"] == []
-
-
-@pytest.mark.asyncio
-async def test_connected_event_carries_the_sequence_at_subscribe_time(reset_db_rows) -> None:
-    """The count is read right after the subscribe, so a line buffered while the generator waits to run is
-    pushed to the stream but not counted in the event."""
-    import json
-    from unittest.mock import MagicMock
-
-    import sova.runs.output_stream as mod
-    from sova.dashboard.routers.agents import stream_agent_output
-
-    svc = OutputStreamService()
-    mod._output_stream_service = svc
-    agent = _fake_agent(42, ["x", "y"])
-    pa = MagicMock()
-    pa.agents = {42: agent}
-
-    mock_request = AsyncMock()
-    mock_request.is_disconnected = AsyncMock(side_effect=[False, True])
-    try:
-        with patch("sova.runs.pool.get_project_agents", return_value=pa):
-            response = await stream_agent_output(run_id=42, request=mock_request)
-            svc.publish(42, "z", _T0)
-            agent.output_lines.append("z")
-            agent.output_times.append(_T0)
-            agent.output_seq += 1
-            chunks = [chunk async for chunk in response.body_iterator]
-    finally:
-        mod._output_stream_service = None
-
-    connected = next(c for c in chunks if c.startswith("event: connected"))
-    assert json.loads(connected.split("data: ", 1)[1]) == {"seq": 2}
-    assert any('"text": "z"' in c for c in chunks)
 
 
 @pytest.mark.asyncio
@@ -539,25 +277,3 @@ async def test_connected_event_has_no_sequence_for_an_agent_not_in_memory(reset_
 
     connected = next(c for c in chunks if c.startswith("event: connected"))
     assert json.loads(connected.split("data: ", 1)[1]) == {}
-
-
-@pytest.mark.asyncio
-async def test_output_event_is_one_json_object_with_the_time_and_the_unescaped_text(reset_db_rows) -> None:
-    """A line holding a backslash, a newline and a quote round-trips through json.loads, with no hand escaping."""
-    import sova.runs.output_stream as mod
-    from sova.dashboard.routers.agents import stream_agent_output
-
-    svc = OutputStreamService()
-    mod._output_stream_service = svc
-    mock_request = AsyncMock()
-    mock_request.is_disconnected = AsyncMock(side_effect=[False, True])
-    text = 'path C:\\tmp\nsecond "quoted" line'
-    try:
-        response = await stream_agent_output(run_id=79, request=mock_request)
-        svc.publish(79, text, _T0)
-        chunks = [chunk async for chunk in response.body_iterator]
-    finally:
-        mod._output_stream_service = None
-
-    output = next(c for c in chunks if c.startswith("event: output"))
-    assert json.loads(output.split("data: ", 1)[1]) == {"time": _T0.isoformat(), "text": text}

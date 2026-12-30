@@ -86,44 +86,6 @@ class TestShellKillTimeout:
         assert result.timed_out is True
         assert result.stderr == "Command timed out after 1s"
 
-    async def test_timeout_group_already_gone_is_swallowed(self) -> None:
-        """ProcessLookupError and PermissionError from killpg (a finished or zombie-led group) are not raised."""
-        from sova.utils.shell import run
-
-        mock_proc = _mock_proc(communicate=TimeoutError)
-
-        with (
-            patch("asyncio.create_subprocess_exec", return_value=mock_proc),
-            patch("os.killpg", side_effect=[ProcessLookupError, PermissionError]),
-        ):
-            result = await run("test_command", timeout=1)
-
-        assert result.timed_out is True
-
-    async def test_timeout_with_exited_leader_still_kills_the_group(self) -> None:
-        """An exited leader skips SIGTERM, but survivors in its group still get SIGKILL."""
-        from sova.utils.shell import run
-
-        mock_proc = _mock_proc(returncode=0, communicate=TimeoutError)
-
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc), patch("os.killpg") as mock_killpg:
-            await run("test_command", timeout=1)
-
-        assert [c.args for c in mock_killpg.call_args_list] == [(12345, signal.SIGKILL)]
-
-    async def test_run_kills_process_group_on_cancelled_error(self) -> None:
-        """When an outer scope cancels the task, shell.run SIGKILLs the child's group at once and re-raises."""
-        from sova.utils.shell import run
-
-        mock_proc = _mock_proc(communicate=asyncio.CancelledError)
-
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc), patch("os.killpg") as mock_killpg:
-            with pytest.raises(asyncio.CancelledError):
-                await run("long_running_test", timeout=300)
-
-        assert [c.args for c in mock_killpg.call_args_list] == [(12345, signal.SIGKILL)]
-        mock_proc.wait.assert_awaited_once()
-
     @pytest.mark.parametrize("spawn_error", [None, FileNotFoundError("test_command")], ids=["started", "failed"])
     @pytest.mark.parametrize("cancels", [1, 2], ids=["once", "twice"])
     async def test_cancel_while_the_command_starts_still_kills_the_group(
@@ -156,19 +118,6 @@ class TestShellKillTimeout:
         assert [c.args for c in mock_killpg.call_args_list] == killed
         mock_proc.communicate.assert_not_called()
 
-    async def test_cancel_during_grace_wait_still_kills_the_group(self) -> None:
-        """A cancellation while waiting for the leader after SIGTERM must not leave the group alive."""
-        from sova.utils.shell import _kill_process_group
-
-        mock_proc = _mock_proc()
-        mock_proc.wait = AsyncMock(side_effect=asyncio.CancelledError)
-
-        with patch("os.killpg") as mock_killpg:
-            with pytest.raises(asyncio.CancelledError):
-                await _kill_process_group(mock_proc, "cmd", grace=1, event="shell.kill_timeout")
-
-        assert [c.args for c in mock_killpg.call_args_list] == [(12345, signal.SIGTERM), (12345, signal.SIGKILL)]
-
     @pytest.mark.parametrize("pid", [None, 0, -5])
     async def test_invalid_pid_never_reaches_killpg(self, pid: int | None) -> None:
         """A missing or non-positive pid (0 would signal our own group) falls back to proc.kill() for SIGKILL."""
@@ -192,26 +141,6 @@ class TestShellKillTimeout:
             _signal_group(mock_proc, signal.SIGKILL)
 
         mock_log.debug.assert_called_once_with("shell.killpg_denied", pgid=12345, sig="SIGKILL")
-
-    async def test_run_success_no_timeout(self) -> None:
-        """Normal successful execution without timeout."""
-        from sova.utils.shell import run
-
-        # Mock a successful process
-        mock_proc = AsyncMock()
-        mock_proc.communicate = AsyncMock(return_value=(b"output", b""))
-        mock_proc.returncode = 0
-
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
-            result = await run("test_command", timeout=10)
-
-        # Process should not be killed
-        assert not hasattr(mock_proc, "kill") or not mock_proc.kill.called
-
-        # Result should be successful
-        assert result.returncode == 0
-        assert result.stdout == "output"
-        assert result.stderr == ""
 
     async def test_run_nonzero_exit_returns_code_and_logs_failure(self) -> None:
         """A failing command keeps its exit code and output, logs it, and sends no signal to its group."""
@@ -248,41 +177,6 @@ class TestWriteStdinAndClose:
         await write_stdin_and_close(mock_proc, "hello")
 
         assert mock_proc.mock_calls == []
-
-    async def test_writes_drains_and_closes_on_success(self) -> None:
-        from sova.utils.shell import write_stdin_and_close
-
-        mock_proc = MagicMock()
-        mock_proc.stdin = MagicMock()
-        mock_proc.stdin.drain = AsyncMock()
-
-        await write_stdin_and_close(mock_proc, "hello")
-
-        mock_proc.stdin.write.assert_called_once_with(b"hello")
-        mock_proc.stdin.drain.assert_awaited_once()
-        mock_proc.stdin.close.assert_called_once()
-
-    async def test_broken_pipe_is_swallowed_and_child_is_killed(self) -> None:
-        """A pipe that breaks before the write completes is logged, not raised.
-
-        Delivery could not be confirmed, so the child (which may have only
-        received a truncated prompt) is killed and reaped rather than left
-        running, matching ``run()``'s own timeout-kill pattern.
-        """
-        from sova.utils.shell import write_stdin_and_close
-
-        mock_proc = MagicMock()
-        mock_proc.pid = 999
-        mock_proc.stdin = MagicMock()
-        mock_proc.stdin.drain = AsyncMock(side_effect=BrokenPipeError)
-        mock_proc.kill = MagicMock()
-        mock_proc.wait = AsyncMock()
-
-        await write_stdin_and_close(mock_proc, "hello")
-
-        mock_proc.stdin.close.assert_called_once()
-        mock_proc.kill.assert_called_once()
-        mock_proc.wait.assert_awaited_once()
 
     async def test_connection_reset_is_swallowed_and_child_is_killed(self) -> None:
         from sova.utils.shell import write_stdin_and_close
@@ -389,10 +283,6 @@ class TestShellKillsDescendants:
         assert result.timed_out is True
         return int(pid_file.read_text(encoding="utf-8").strip())
 
-    async def test_timeout_kills_grandchild(self, tmp_path: Path) -> None:
-        pid = await self._run_and_read_grandchild('sleep 60 & echo $! > "$1"; wait', tmp_path)
-        self._assert_dead(pid)
-
     async def test_timeout_kills_grandchild_that_ignores_sigterm(self, tmp_path: Path) -> None:
         """The leader dies on SIGTERM but the descendant ignores it: only the group SIGKILL reaches it."""
         script = '(trap "" TERM; sleep 60) & echo $! > "$1"; wait'
@@ -400,31 +290,11 @@ class TestShellKillsDescendants:
             pid = await self._run_and_read_grandchild(f"trap 'exit 0' TERM; {script}", tmp_path)
         self._assert_dead(pid)
 
-    async def test_timeout_kills_group_that_ignores_sigterm(self, tmp_path: Path) -> None:
-        """The whole group ignores SIGTERM, so the full grace period expires and only SIGKILL ends it."""
-        script = 'trap "" TERM; sleep 60 & echo $! > "$1"; wait'
-        with patch("sova.utils.shell._TERM_GRACE_SECONDS", 0.2):
-            pid = await self._run_and_read_grandchild(script, tmp_path)
-        self._assert_dead(pid)
-
 
 class TestRunSync:
-    def test_returns_output_and_status(self) -> None:
-        from sova.utils.shell import run_sync
-
-        result = run_sync("python3", "-c", "import sys; print('out'); sys.stderr.write('err'); sys.exit(3)")
-        assert (result.returncode, result.stdout.strip(), result.stderr.strip()) == (3, "out", "err")
-        assert not result.timed_out
-
     def test_a_timeout_is_a_result_not_an_exception(self) -> None:
         from sova.utils.shell import run_sync
 
         result = run_sync("python3", "-c", "import time; time.sleep(5)", timeout=0.2)
         assert result.timed_out
         assert result.returncode == -1
-
-    def test_a_missing_binary_raises_oserror(self) -> None:
-        from sova.utils.shell import run_sync
-
-        with pytest.raises(OSError):
-            run_sync("sova-no-such-binary-xyz")

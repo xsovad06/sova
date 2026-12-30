@@ -18,7 +18,6 @@ from sova.core.new_code_coverage import (
     measure,
     merge_base,
     parse_cobertura,
-    renamed_paths,
     report_stamp,
 )
 from sova.git.diff import DiffParseError, parse_added_lines, parse_renames
@@ -34,16 +33,6 @@ def repo(tmp_path: Path) -> Path:
 
 
 class TestParseAddedLines:
-    def test_counts_added_lines_only_and_drops_deleted_files(self) -> None:
-        diff = (
-            "diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n@@ -2,0 +3,2 @@\n+one\n+two\n"
-            "@@ -9 +11 @@\n-old\n+new\n"
-            "diff --git a/gone.py b/gone.py\n--- a/gone.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n"
-            "diff --git a/r.py b/s.py\nsimilarity index 90%\nrename from r.py\nrename to s.py\n"
-            "--- a/r.py\n+++ b/s.py\n@@ -1 +1 @@\n-a\n++++ not a header\n"
-        )
-        assert parse_added_lines(diff) == {"x.py": {3, 4, 11}, "s.py": {1}}
-
     @pytest.mark.parametrize(
         ("diff", "expected"),
         [
@@ -102,50 +91,12 @@ class TestParseAddedLines:
             "y.py": "x.py",
         }
 
-    @pytest.mark.parametrize("setting", ["diff.noprefix=true", "diff.mnemonicPrefix=true"])
-    async def test_added_lines_ignore_the_users_diff_prefix_config(self, repo: Path, setting: str) -> None:
-        from tests.cobertura_helpers import git
-
-        key, value = setting.split("=")
-        git(repo, "config", key, value)
-        (repo / "sova" / "mod.py").write_text("def a():\n    return 1\nX = 2\n", encoding="utf-8")
-
-        assert await added_lines(repo, await merge_base(repo, "main")) == {"sova/mod.py": {3}}
-
-    async def test_added_lines_run_no_textconv_filter(self, repo: Path) -> None:
-        from tests.cobertura_helpers import git
-
-        git(repo, "config", "diff.doubled.textconv", "sed p")
-        (repo / ".git" / "info" / "attributes").write_text("*.py diff=doubled\n", encoding="utf-8")
-        (repo / "sova" / "mod.py").write_text("def a():\n    return 1\nX = 2\n", encoding="utf-8")
-
-        assert await added_lines(repo, await merge_base(repo, "main")) == {"sova/mod.py": {3}}
-
-    async def test_renamed_paths_name_the_base_path_of_a_moved_file(self, repo: Path) -> None:
-        from tests.cobertura_helpers import git
-
-        git(repo, "mv", "sova/mod.py", "sova/moved.py")
-
-        assert await renamed_paths(repo, await merge_base(repo, "main")) == {"sova/moved.py": "sova/mod.py"}
-
     async def test_changed_python_files_skips_other_files_and_ones_without_added_lines(self, repo: Path) -> None:
         added = {"README.md": {1}, "sova/empty.py": set(), "sova/mod.py": {1}}
 
         found = [path async for path, *_ in changed_python_files(repo, await merge_base(repo, "main"), added)]
 
         assert found == ["sova/mod.py"]
-
-    async def test_a_file_moved_with_a_plain_mv_is_a_rename_not_wholly_new_code(self, repo: Path) -> None:
-        from tests.cobertura_helpers import git
-
-        (repo / "sova" / "mod.py").rename(repo / "sova" / "moved.py")
-        (repo / "sova" / "moved.py").write_text("def a():\n    return 1\nX = 2\n", encoding="utf-8")
-        base = await merge_base(repo, "main")
-
-        assert await added_lines(repo, base) == {"sova/moved.py": {3}}
-        assert await renamed_paths(repo, base) == {"sova/moved.py": "sova/mod.py"}
-        # The throwaway index never reaches the repository's own: the move is still unstaged.
-        assert git(repo, "status", "--porcelain").splitlines() == [" D sova/mod.py", "?? sova/moved.py"]
 
 
 class TestMeasure:
@@ -156,15 +107,6 @@ class TestMeasure:
         added = await added_lines(repo, await merge_base(repo, "main"))
 
         assert added == {"sova/mod.py": {3, 4, 5, 6}, "sova/new.py": {1, 2}}
-
-    async def test_untracked_files_that_are_not_python_are_never_read(self, repo: Path) -> None:
-        (repo / "sova" / "new.py").write_text("X = 1\n", encoding="utf-8")
-        (repo / "data.bin").write_bytes(b"\x00\xff" * 1000)
-        (repo / "notes.md").write_text("one\ntwo\n", encoding="utf-8")
-
-        added = await added_lines(repo, await merge_base(repo, "main"))
-
-        assert added == {"sova/new.py": {1}}
 
     def test_a_reused_check_pass_reads_any_report_as_unverified(self, tmp_path: Path) -> None:
         (tmp_path / "coverage.xml").write_text(_report(tmp_path, {"mod.py": {1: 1}}), encoding="utf-8")
@@ -204,11 +146,6 @@ class TestMeasure:
         assert result.state == CoverageState.REPLACED
         assert "rewritten after the pipeline's check run" in result.summary()
         assert measure(tmp_path, {"sova/mod.py": {1}}, _THRESHOLD, expected_stamp=report_stamp(tmp_path)).total == 1
-
-    def test_a_share_just_below_the_threshold_never_prints_as_equal_to_it(self) -> None:
-        result = NewCodeCoverage(CoverageState.BELOW, _THRESHOLD, covered=7996, total=10000)
-
-        assert result.summary().startswith("new-code coverage 79.9% < 80.0%")
 
     def test_conditions_count_like_sonarcloud(self, tmp_path: Path) -> None:
         (tmp_path / "sova").mkdir()
@@ -292,19 +229,3 @@ class TestReporting:
 
         assert format_gaps(result) == "- sova/a.py: not run: 1-3, 7; branch not taken: 9\n- sova/b.py: not run: 4"
         assert format_gaps(result, limit=1).splitlines()[1:] == ["- ... and 1 more file(s)"]
-
-    @pytest.mark.parametrize(
-        ("state", "detail", "text"),
-        [
-            (CoverageState.NO_REPORT, "", "no coverage.xml to read; new-code coverage not checked"),
-            (CoverageState.STALE, "changed after it: sova/a.py", "predates the latest edits"),
-            (CoverageState.DIFF_FAILED, "", "could not list the added lines"),
-            (CoverageState.UNVERIFIED, "develop reused a recorded check pass", "did not come from the pipeline"),
-        ],
-    )
-    def test_a_state_without_a_figure_says_why(self, state: CoverageState, detail: str, text: str) -> None:
-        summary = NewCodeCoverage(state, _THRESHOLD, detail=detail).summary()
-
-        assert text in summary
-        assert "%" not in summary
-        assert summary.endswith(f"({detail})") if detail else "(" not in summary

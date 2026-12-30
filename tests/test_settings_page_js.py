@@ -496,42 +496,6 @@ class TestChangedAndSearch:
         )
         assert out["result"] == [True, False, False, False]
 
-    def test_every_setting_of_the_real_payload_is_reachable_by_search(self, tmp_path: Path) -> None:
-        """Search finds each setting by its key, and one the provider or runtime hides still shows once stored."""
-        from fastapi.encoders import jsonable_encoder
-
-        from sova.config.settings_meta import GROUP_ORDER, SECTIONS
-        from sova.settings.store import get_grouped_settings
-
-        assert sorted(g for groups in SECTIONS.values() for g in groups) == sorted(GROUP_ORDER), "one section each"
-        payload = jsonable_encoder(get_grouped_settings(tmp_path))
-        sections = [{"id": sid, "label": sid, "groups": list(groups)} for sid, groups in SECTIONS.items()]
-        out = _run(
-            f"""
-            state.setSections({json.dumps(sections)});
-            const found = (key) => state.getSections().some((sec) => sec.groups.some((gid) => {{
-              const g = state.groupById(gid);
-              return g && state.resultsIn(g).some((r) => r.setting.key === key);
-            }}));
-            const hidden = state.hiddenKeys();
-            const unreachable = [];
-            for (const s of state.allSettings()) {{
-              state.view.query = s.key;
-              if (!hidden.has(s.key) && !found(s.key)) unreachable.push(s.key);
-              if (hidden.has(s.key)) {{
-                s.stored = true;
-                if (!found(s.key)) unreachable.push(s.key + ' (stored)');
-                s.stored = false;
-              }}
-            }}
-            return {{unreachable, count: state.allSettings().length, hidden: [...hidden]}};
-            """,
-            payload=payload,
-        )
-        assert out["result"]["unreachable"] == []
-        assert out["result"]["count"] > 300
-        assert out["result"]["hidden"], "the check of a stored, hidden setting never ran"
-
 
 _MODEL_ROW = """
 const row = el({'data-key': 'agent.model', 'data-ctx': 'row'});

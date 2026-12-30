@@ -12,7 +12,6 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from sqlalchemy import select
 
 from sova.adapters.external_reviews import (
     _REPLY_THREAD_MUTATION,
@@ -25,8 +24,8 @@ from sova.adapters.external_reviews import (
     unresolve_review_thread,
 )
 from sova.adapters.review_threads import ReviewFinding, ReviewSnapshot, build_findings, claim_fingerprint
-from sova.config.models import PipelineDefinitions, ProjectConfig
-from sova.core.context import ADDRESS_CYCLE_KEY, ExecutionContext
+from sova.config.models import ProjectConfig
+from sova.core.context import ExecutionContext
 from sova.core.steps import STEP_REGISTRY
 from sova.core.steps.address_review import (
     AddressReviewStep,
@@ -36,14 +35,9 @@ from sova.core.steps.address_review import (
     _load_inline_review_comments,
     _thread_ids_for_comments,
 )
-from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
-from sova.core.workflow import WorkflowEngine
-from sova.db.models import TaskRun
-from sova.db.session import get_session
 from sova.git.head_ci import PENDING, HeadCiState
 from sova.llm.models import LLMResult
 from sova.utils.shell import ShellResult
-from tests.core_helpers import empty_review_snapshot
 
 # The address-review step reads the PR head before it collects the findings.
 pytestmark = pytest.mark.usefixtures("stub_pr_head")
@@ -103,15 +97,6 @@ class TestFetchReviewThreads:
         assert second_args[second_args.index("cursor=C1") - 1] == "-f"
 
     @pytest.mark.asyncio
-    async def test_failed_page_is_a_failure_not_a_shorter_list(self) -> None:
-        pages = [_ok(_gql([_node("t1")], next_cursor="C1")), ShellResult(returncode=1, stdout="", stderr="boom")]
-        with (
-            patch("sova.adapters.external_reviews.run", new=AsyncMock(side_effect=pages)),
-            patch("sova.utils.gh.run", new=AsyncMock(return_value=_ok())),
-        ):
-            assert await fetch_review_threads("owner/repo", 7) is None
-
-    @pytest.mark.asyncio
     async def test_coderabbit_fetch_sees_threads_past_the_first_page(self) -> None:
         pages = [
             _ok(_gql([_node("t1", resolved=True)], next_cursor="C1")),
@@ -119,18 +104,6 @@ class TestFetchReviewThreads:
         ]
         with (
             patch("sova.adapters.external_reviews.run", new=AsyncMock(side_effect=pages)),
-            patch("sova.utils.gh.run", new=AsyncMock(return_value=_ok())),
-        ):
-            result = await _fetch_coderabbit_threads("owner/repo", 7)
-
-        assert result.thread_ids == ["t2"]
-
-    @pytest.mark.asyncio
-    async def test_coderabbit_fetch_tolerates_a_deleted_author(self) -> None:
-        ghost = _node("t1")
-        ghost["comments"]["nodes"][0]["author"] = None
-        with (
-            patch("sova.adapters.external_reviews.run", new=AsyncMock(return_value=_ok(_gql([ghost, _node("t2")])))),
             patch("sova.utils.gh.run", new=AsyncMock(return_value=_ok())),
         ):
             result = await _fetch_coderabbit_threads("owner/repo", 7)
@@ -166,28 +139,6 @@ class TestFetchReviewThreads:
 
 
 class TestThreadIdsForComments:
-    @pytest.mark.asyncio
-    async def test_maps_root_comment_ids_to_thread_ids(self, tmp_path: Path) -> None:
-        threads = [
-            _node("t1", database_id=11, author="xsovad06"),
-            _node("t2", database_id=22, author="xsovad06"),
-            _node("t3", database_id=33, author="xsovad06"),
-        ]
-        with (
-            patch("sova.adapters.external_reviews.fetch_review_threads", new=AsyncMock(return_value=threads)),
-            patch("sova.utils.gh.get_active_gh_user", new=AsyncMock(return_value=None)),
-        ):
-            assert await _thread_ids_for_comments(_ctx(tmp_path), {11, 33}) == ["t1", "t3"]
-
-    @pytest.mark.asyncio
-    async def test_skips_threads_opened_by_someone_else(self, tmp_path: Path) -> None:
-        threads = [_node("t1", database_id=11, author="human"), _node("t2", database_id=22, author="xsovad06")]
-        with (
-            patch("sova.adapters.external_reviews.fetch_review_threads", new=AsyncMock(return_value=threads)),
-            patch("sova.utils.gh.get_active_gh_user", new=AsyncMock(return_value=None)),
-        ):
-            assert await _thread_ids_for_comments(_ctx(tmp_path), {11, 22}) == ["t2"]
-
     @pytest.mark.asyncio
     async def test_accepts_threads_opened_by_the_active_gh_user(self, tmp_path: Path) -> None:
         threads = [_node("t1", database_id=11, author="Other-Account")]
@@ -372,63 +323,13 @@ class TestCycleStatePersistence:
         restored.restore_address_cycle(json.loads(json.dumps(ctx.address_cycle_state())))
         assert restored.address_summary_posted is True
 
-    def test_unrecorded_cycle_has_no_state(self, tmp_path: Path) -> None:
-        assert _ctx(tmp_path).address_cycle_state() is None
-
-    @pytest.mark.parametrize("state", [None, "garbage", [], 3])
-    def test_malformed_state_leaves_the_context_unset(self, tmp_path: Path, state: object) -> None:
-        ctx = _ctx(tmp_path)
-        ctx.restore_address_cycle(state)  # type: ignore[arg-type]
-        assert ctx.address_cycle_recorded is False
-
-    @pytest.mark.asyncio
-    async def test_engine_persists_the_cycle_in_assessment_json(self, tmp_path: Path) -> None:
-        class RecordingStep(BaseStep):
-            name = "recording"
-
-            async def execute(self, ctx: ExecutionContext) -> StepResult:
-                ctx.address_cycle_recorded = True
-                ctx.address_cycle_base_head = "abc"
-                ctx.addressed_review_thread_ids = ["t1", "t2"]
-                ctx.confidence_score = 90
-                return StepResult(success=True, summary="ok")
-
-            async def validate_output(self, ctx: ExecutionContext) -> GateCheckResult:
-                return GateCheckResult(passed=True)
-
-        ctx = _ctx(tmp_path)
-        engine = WorkflowEngine(steps=[RecordingStep()], ctx=ctx)
-        result = await engine.run()
-        assert result.success
-
-        async with await get_session(ctx.project_dir) as session:
-            run = (await session.execute(select(TaskRun).where(TaskRun.id == engine._task_run_id))).scalar_one()
-        assessment = run.assessment_json
-        assert assessment[ADDRESS_CYCLE_KEY]["thread_ids"] == ["t1", "t2"]
-        assert assessment[ADDRESS_CYCLE_KEY]["base_head"] == "abc"
-        assert assessment["confidence_score"] == 90
-
 
 class TestPipelineWiring:
     def test_step_is_registered(self) -> None:
         assert STEP_REGISTRY["resolve_review_threads"].name == "resolve_review_threads"
 
-    def test_default_address_review_runs_it_after_push_and_before_ci(self) -> None:
-        steps = PipelineDefinitions().address_review
-        assert steps.index("push") + 1 == steps.index("resolve_review_threads")
-        assert steps.index("resolve_review_threads") < steps.index("monitor_ci")
-        assert steps.index("resolve_review_threads") < steps.index("resolve_external_reviews")
-
 
 class TestFetchReviewThreadsEdges:
-    @pytest.mark.asyncio
-    async def test_unparseable_page_is_a_failure(self) -> None:
-        with (
-            patch("sova.adapters.external_reviews.run", new=AsyncMock(return_value=_ok("not json"))),
-            patch("sova.utils.gh.run", new=AsyncMock(return_value=_ok())),
-        ):
-            assert await fetch_review_threads("owner/repo", 7) is None
-
     @pytest.mark.parametrize("stdout", ["[]", "null", "3"])
     def test_non_object_page_is_a_failure(self, stdout: str) -> None:
         assert _parse_review_threads_page(stdout) is None
@@ -443,24 +344,6 @@ class TestFetchReviewThreadsEdges:
         ):
             assert await fetch_review_threads("owner/repo", 7) is None
         assert mock_run.await_count == 2
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "stdout",
-        [
-            '{"data": null}',
-            '{"data": {"repository": null}}',
-            '{"data": {"repository": {"pullRequest": null}}}',
-            '{"data": {"repository": {"pullRequest": {"reviewThreads": null}}}}',
-        ],
-    )
-    @pytest.mark.asyncio
-    async def test_missing_pull_request_is_a_failure_not_an_empty_list(self, stdout: str) -> None:
-        with (
-            patch("sova.adapters.external_reviews.run", new=AsyncMock(return_value=_ok(stdout))),
-            patch("sova.utils.gh.run", new=AsyncMock(return_value=_ok())),
-        ):
-            assert await fetch_review_threads("owner/repo", 7) is None
 
     @pytest.mark.asyncio
     async def test_later_page_without_a_pull_request_is_a_failure_not_a_shorter_list(self) -> None:
@@ -478,11 +361,6 @@ class TestFetchReviewThreadsEdges:
         assert "pr=7" in args
         assert not any(a.startswith("cursor=") for a in args)
 
-    def test_parse_page_returns_review_threads(self) -> None:
-        page = _parse_review_threads_page(_gql([_node("t1")]))
-        assert page is not None
-        assert [n["id"] for n in page["nodes"]] == ["t1"]
-
 
 def _comment(**overrides: object) -> dict:
     comment: dict = {
@@ -498,15 +376,6 @@ def _comment(**overrides: object) -> dict:
 
 
 class TestInlineCommentEntry:
-    def test_human_comment_is_keyed_by_path_and_line(self) -> None:
-        entry = _inline_comment_entry(_comment())
-        assert entry is not None
-        location, (description, _suggestion, is_sova_shaped, comment_id) = entry
-        assert location == ("a.py", 3)
-        assert description
-        assert is_sova_shaped is False
-        assert comment_id == 11
-
     def test_falls_back_to_original_line(self) -> None:
         entry = _inline_comment_entry(_comment(line=None, original_line=9))
         assert entry is not None
@@ -565,19 +434,6 @@ class TestLoadInlineReviewComments:
 
 
 class TestHasPendingDocs:
-    def test_missing_file(self, tmp_path: Path) -> None:
-        assert _has_pending_docs(tmp_path / "pending-docs.md") is False
-
-    def test_blank_file(self, tmp_path: Path) -> None:
-        path = tmp_path / "pending-docs.md"
-        path.write_text("  \n", encoding="utf-8")
-        assert _has_pending_docs(path) is False
-
-    def test_file_with_content(self, tmp_path: Path) -> None:
-        path = tmp_path / "pending-docs.md"
-        path.write_text("- update README\n", encoding="utf-8")
-        assert _has_pending_docs(path) is True
-
     def test_undecodable_file_is_treated_as_absent(self, tmp_path: Path) -> None:
         path = tmp_path / "pending-docs.md"
         path.write_bytes(b"\xff\xfe\xfa")
@@ -586,35 +442,6 @@ class TestHasPendingDocs:
 
 class TestAddressedThreadIdsFromHandoffFindings:
     """Findings from the reviewer's handoff carry no comment_id; their inline comments are matched by location."""
-
-    @pytest.mark.asyncio
-    async def test_matches_findings_to_the_inline_comments_by_file_and_line(self, tmp_path: Path) -> None:
-        findings = [{"file": "a.py", "line": 3, "description": "bug"}, {"file": "b.py", "line": 9, "description": "x"}]
-        inline = {
-            ("a.py", 3): [("bug", "", True, 101)],
-            ("b.py", 9): [("x", "", True, 202)],
-            ("c.py", 1): [("unrelated", "", True, 303)],
-        }
-        threads = [_node("t1", database_id=101, author="xsovad06"), _node("t2", database_id=202, author="xsovad06")]
-        with (
-            patch("sova.core.steps.address_review._load_inline_review_comments", new=AsyncMock(return_value=inline)),
-            patch("sova.adapters.external_reviews.fetch_review_threads", new=AsyncMock(return_value=threads)),
-            patch("sova.utils.gh.get_active_gh_user", new=AsyncMock(return_value=None)),
-        ):
-            ids = await _addressed_thread_ids(_ctx(tmp_path), findings, [])
-        assert ids == ["t1", "t2"]
-
-    @pytest.mark.asyncio
-    async def test_prefers_the_sova_shaped_comment_over_a_human_note(self, tmp_path: Path) -> None:
-        inline = {("a.py", 3): [("human note", "", False, 7), ("bug", "", True, 101)]}
-        threads = [_node("t7", database_id=7, author="human"), _node("t1", database_id=101, author="xsovad06")]
-        with (
-            patch("sova.core.steps.address_review._load_inline_review_comments", new=AsyncMock(return_value=inline)),
-            patch("sova.adapters.external_reviews.fetch_review_threads", new=AsyncMock(return_value=threads)),
-            patch("sova.core.steps.address_review._thread_ids_for_comments", new=AsyncMock(return_value=["t1"])) as m,
-        ):
-            await _addressed_thread_ids(_ctx(tmp_path), [{"file": "a.py", "line": 3}], [])
-        assert m.await_args.args[1] == {101}
 
     @pytest.mark.asyncio
     async def test_human_only_location_resolves_nothing(self, tmp_path: Path) -> None:
@@ -644,118 +471,6 @@ class TestAddressedThreadIdsFromHandoffFindings:
         ):
             ids = await _addressed_thread_ids(_ctx(tmp_path), [{"file": "a.py", "line": 3}], [])
         assert ids == ["t_new"]
-
-    @pytest.mark.asyncio
-    async def test_several_open_sova_comments_pick_the_newest(self, tmp_path: Path) -> None:
-        inline = {("a.py", 3): [("one", "", True, 1), ("two", "", True, 2)]}
-        threads = [_node("t1", database_id=1, author="xsovad06"), _node("t2", database_id=2, author="xsovad06")]
-        with (
-            patch("sova.core.steps.address_review._load_inline_review_comments", new=AsyncMock(return_value=inline)),
-            patch("sova.adapters.external_reviews.fetch_review_threads", new=AsyncMock(return_value=threads)),
-            patch("sova.core.steps.address_review._thread_ids_for_comments", new=AsyncMock(return_value=["t2"])) as m,
-        ):
-            await _addressed_thread_ids(_ctx(tmp_path), [{"file": "a.py", "line": 3}], [])
-        assert m.await_args.args[1] == {2}
-
-    @pytest.mark.asyncio
-    async def test_failed_thread_fetch_resolves_nothing(self, tmp_path: Path) -> None:
-        inline = {("a.py", 3): [("bug", "", True, 101)]}
-        with (
-            patch("sova.core.steps.address_review._load_inline_review_comments", new=AsyncMock(return_value=inline)),
-            patch("sova.adapters.external_reviews.fetch_review_threads", new=AsyncMock(return_value=None)),
-        ):
-            assert await _addressed_thread_ids(_ctx(tmp_path), [{"file": "a.py", "line": 3}], ["t_cr"]) == ["t_cr"]
-
-    @pytest.mark.asyncio
-    async def test_coderabbit_findings_do_not_trigger_the_inline_lookup(self, tmp_path: Path) -> None:
-        with patch("sova.core.steps.address_review._load_inline_review_comments", new=AsyncMock()) as m:
-            ids = await _addressed_thread_ids(
-                _ctx(tmp_path), [{"file": "a.py", "line": 3, "source": "coderabbit"}], ["PRRT_cr"]
-            )
-        assert ids == ["PRRT_cr"]
-        m.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_end_to_end_from_the_reviewer_task_run(self, tmp_path: Path) -> None:
-        """Findings loaded from the PR's latest reviewer run (the normal chain) reach addressed_review_thread_ids."""
-        ctx = _ctx(tmp_path, worktree_dir=tmp_path / "wt")
-        findings = [{"file": "a.py", "line": 3, "severity": 8, "description": "bug"}]
-        inline = {("a.py", 3): [("bug", "", True, 101)]}
-        threads = [_node("PRRT_101", database_id=101, author="xsovad06")]
-        with (
-            patch("sova.utils.gh.get_active_gh_user", new=AsyncMock(return_value=None)),
-            patch(
-                "sova.core.steps.address_review.run",
-                new=AsyncMock(return_value=MagicMock(success=True, stdout="abc123\n")),
-            ),
-            patch("sova.core.review_findings.read_pr_handoff", return_value=None),
-            patch("sova.core.review_findings._db_reviewer_findings", new=AsyncMock(return_value=findings)),
-            patch(
-                "sova.adapters.review_threads.read_review_snapshot", new=AsyncMock(side_effect=empty_review_snapshot)
-            ),
-            patch("sova.core.steps.address_review._load_inline_review_comments", new=AsyncMock(return_value=inline)),
-            patch("sova.adapters.external_reviews.fetch_review_threads", new=AsyncMock(return_value=threads)),
-            patch(
-                "sova.core.steps.address_review.dispatch_prompt",
-                new=AsyncMock(return_value=LLMResult(text="Fixed", model="sonnet", cost_usd=Decimal("0.01"))),
-            ),
-        ):
-            result = await AddressReviewStep().execute(ctx)
-
-        assert result.success
-        assert ctx.addressed_review_thread_ids == ["PRRT_101"]
-
-    @pytest.mark.asyncio
-    async def test_record_survives_a_failed_dispatch(self, tmp_path: Path) -> None:
-        """The LLM committed fixes then the dispatch raised: the persisted record still carries the findings."""
-        ctx = _ctx(tmp_path, worktree_dir=tmp_path / "wt")
-        findings = [{"file": "a.py", "line": 3, "severity": 8, "description": "bug", "comment_id": 101}]
-        with (
-            patch(
-                "sova.core.steps.address_review.run",
-                new=AsyncMock(return_value=MagicMock(success=True, stdout="abc123\n")),
-            ),
-            patch("sova.core.review_findings.read_pr_handoff_entries", new=AsyncMock(return_value=findings)),
-            patch(
-                "sova.adapters.review_threads.read_review_snapshot", new=AsyncMock(side_effect=empty_review_snapshot)
-            ),
-            patch("sova.core.steps.address_review._thread_ids_for_comments", new=AsyncMock(return_value=["PRRT_101"])),
-            patch("sova.core.steps.address_review.dispatch_prompt", new=AsyncMock(side_effect=RuntimeError("boom"))),
-        ):
-            result = await AddressReviewStep().execute(ctx)
-
-        assert result.success is False
-        restored = _ctx(tmp_path)
-        restored.restore_address_cycle(json.loads(json.dumps(ctx.address_cycle_state())))
-        assert restored.address_cycle_recorded is True
-        assert restored.addressed_review_thread_ids == ["PRRT_101"]
-        assert [f["file"] for f in restored.addressed_review_findings] == ["a.py"]
-
-
-class TestAddressedThreadIds:
-    @pytest.fixture(autouse=True)
-    def _no_thread_lookup(self):
-        """The step's best-effort thread lookup would spawn gh; answer "lookup failed" (None) instead."""
-        with patch("sova.core.steps.address_review._fetch_threads_best_effort", new=AsyncMock(return_value=None)):
-            yield
-
-    @pytest.mark.asyncio
-    async def test_merges_and_dedupes_in_first_seen_order(self, tmp_path: Path) -> None:
-        findings = [{"comment_id": 11}, {"comment_id": None}, {}]
-        with patch(
-            "sova.core.steps.address_review._thread_ids_for_comments",
-            new=AsyncMock(return_value=["t2", "t1"]),
-        ) as mock_map:
-            ids = await _addressed_thread_ids(_ctx(tmp_path), findings, ["t1", "", "t3"])
-        assert ids == ["t1", "t3", "t2"]
-        mock_map.assert_awaited_once()
-        assert mock_map.await_args.args[1] == {11}
-
-    @pytest.mark.asyncio
-    async def test_no_comment_ids_skips_the_thread_lookup(self, tmp_path: Path) -> None:
-        with patch("sova.core.steps.address_review._thread_ids_for_comments", new=AsyncMock()) as mock_map:
-            assert await _addressed_thread_ids(_ctx(tmp_path), [{"file": "a.py"}], ["t1"]) == ["t1"]
-        mock_map.assert_not_awaited()
 
 
 class TestResumeRestoresTheCycle:

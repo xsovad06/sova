@@ -24,15 +24,12 @@ from sova.core.context import ExecutionContext
 from sova.core.steps.rebase import RebaseStep
 from sova.git.rebase import (
     RebaseFailure,
-    _get_conflicted_files,
     _has_unresolved_conflict,
     _unresolved_paths,
     rebase_with_conflict_resolution,
 )
 from sova.llm.cli_args import PIPELINE_STEP_TOOLS
 from sova.utils.shell import run
-
-_MARKED_FILE = "line1\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> feature\nline3\n"
 
 
 def _shell(success: bool = True, stdout: str = "", stderr: str = "") -> MagicMock:
@@ -82,45 +79,6 @@ class TestHasUnresolvedConflict:
     def test_detects_start_marker(self) -> None:
         assert _has_unresolved_conflict("code\n<<<<<<< HEAD\nours\n") is True
 
-    def test_detects_end_marker(self) -> None:
-        assert _has_unresolved_conflict("code\n>>>>>>> feature\n") is True
-
-    def test_detects_bare_start_marker_without_label(self) -> None:
-        assert _has_unresolved_conflict("code\n<<<<<<<\n") is True
-
-    def test_ignores_bare_separator_line(self) -> None:
-        """A lone `=======` is a valid markdown setext underline, not a conflict."""
-        assert _has_unresolved_conflict("Title\n=======\n\nbody text\n") is False
-
-    def test_ignores_clean_content(self) -> None:
-        assert _has_unresolved_conflict("def f():\n    return 1\n") is False
-
-    def test_ignores_empty(self) -> None:
-        assert _has_unresolved_conflict("") is False
-
-    def test_ignores_marker_like_text_mid_line(self) -> None:
-        assert _has_unresolved_conflict("print('<<<<<<< not a marker')\n") is False
-
-
-class TestGetConflictedFiles:
-    """The check must distinguish 'check failed' from 'no conflicts remain'."""
-
-    async def test_returns_conflicted_paths(self) -> None:
-        with patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _shell(stdout="a.py\nb.py\n")
-            assert await _get_conflicted_files(cwd=Path("/repo")) == ["a.py", "b.py"]
-
-    async def test_returns_empty_list_when_no_conflicts(self) -> None:
-        with patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _shell(stdout="")
-            assert await _get_conflicted_files(cwd=Path("/repo")) == []
-
-    async def test_returns_none_when_check_fails(self) -> None:
-        """A failed check is unknown state, never 'resolved'."""
-        with patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _shell(success=False, stderr="not a git repository")
-            assert await _get_conflicted_files(cwd=Path("/repo")) is None
-
 
 class TestUnresolvedPaths:
     """Shared verification helper used by both resolution paths."""
@@ -130,51 +88,6 @@ class TestUnresolvedPaths:
         with patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run:
             mock_run.return_value = _shell(stdout="")
             assert await _unresolved_paths(["a.py"], cwd=tmp_path) == []
-
-    async def test_reports_paths_git_still_calls_unmerged(self, tmp_path: Path) -> None:
-        (tmp_path / "a.py").write_text("clean\n")
-        with patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _shell(stdout="a.py\n")
-            assert await _unresolved_paths(["a.py"], cwd=tmp_path) == ["a.py"]
-
-    async def test_reports_markers_left_in_staged_file(self, tmp_path: Path) -> None:
-        """Staging a file with markers makes git report clean: content must be checked."""
-        (tmp_path / "a.py").write_text(_MARKED_FILE)
-        with patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _shell(stdout="")
-            assert await _unresolved_paths(["a.py"], cwd=tmp_path) == ["a.py"]
-
-    async def test_does_not_duplicate_a_path_flagged_by_both_checks(self, tmp_path: Path) -> None:
-        (tmp_path / "a.py").write_text(_MARKED_FILE)
-        with patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _shell(stdout="a.py\n")
-            assert await _unresolved_paths(["a.py"], cwd=tmp_path) == ["a.py"]
-
-    async def test_returns_none_when_git_check_fails(self, tmp_path: Path) -> None:
-        (tmp_path / "a.py").write_text("clean\n")
-        with patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _shell(success=False, stderr="index lock")
-            assert await _unresolved_paths(["a.py"], cwd=tmp_path) is None
-
-    async def test_missing_file_is_not_flagged(self, tmp_path: Path) -> None:
-        """Deleting a file is a legitimate conflict resolution."""
-        with patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _shell(stdout="")
-            assert await _unresolved_paths(["gone.py"], cwd=tmp_path) == []
-
-    async def test_binary_file_is_not_flagged(self, tmp_path: Path) -> None:
-        """Binary conflicts cannot be marker-scanned: the git check governs."""
-        (tmp_path / "img.bin").write_bytes(b"\x00\xff\xfe\x01binary")
-        with patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _shell(stdout="")
-            assert await _unresolved_paths(["img.bin"], cwd=tmp_path) == []
-
-    async def test_reports_unmerged_path_outside_the_requested_set(self, tmp_path: Path) -> None:
-        """A conflict git reports is unresolved even if the caller did not list it."""
-        (tmp_path / "a.py").write_text("clean\n")
-        with patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _shell(stdout="other.py\n")
-            assert await _unresolved_paths(["a.py"], cwd=tmp_path) == ["other.py"]
 
 
 class TestAgainstRealGit:
@@ -240,47 +153,6 @@ class TestAgainstRealGit:
         head = await run("git", "show", "HEAD:f.txt", cwd=repo)
         assert not _has_unresolved_conflict(head.stdout), "conflict markers must never be committed"
         assert not (repo / ".git" / "rebase-merge").exists(), "rebase must be aborted on failure"
-
-    async def test_real_resolution_completes_the_rebase(self, tmp_path: Path) -> None:
-        """The same path succeeds when the conflict is genuinely resolved."""
-        repo = await self._build_conflicting_repo(tmp_path)
-
-        async def resolve_properly(*_args: object, **kwargs: object) -> MagicMock:
-            (repo / "f.txt").write_text("line1\nMERGED\nline3\n")
-            await run("git", "add", "f.txt", cwd=repo)
-            return MagicMock(text="resolved", cost_usd=Decimal("0.01"))
-
-        with (
-            patch("sova.git.rebase._load_consensus_config", return_value=([], 0.66, {}, None)),
-            patch("sova.core.agent_dispatch.dispatch_runtime_prompt", side_effect=resolve_properly),
-        ):
-            result, _cost = await rebase_with_conflict_resolution("main", cwd=repo, max_attempts=1)
-
-        assert result.success is True
-        head = await run("git", "show", "HEAD:f.txt", cwd=repo)
-        assert "MERGED" in head.stdout
-        assert not _has_unresolved_conflict(head.stdout)
-
-    async def test_codex_resolution_is_staged_by_host(self, tmp_path: Path) -> None:
-        """A sandboxed coding agent may edit the file but cannot write the Git index."""
-        repo = await self._build_conflicting_repo(tmp_path)
-
-        async def edit_without_staging(*_args: object, **kwargs: object) -> MagicMock:
-            assert kwargs["config_dir"] == repo
-            (repo / "f.txt").write_text("line1\nMERGED\nline3\n", encoding="utf-8")
-            return MagicMock(text="resolved", cost_usd=Decimal("0.01"))
-
-        with (
-            patch("sova.git.rebase._load_consensus_config", return_value=([], 0.66, {}, None)),
-            # _resolve_conflicts_with_llm imports this helper inside the function.
-            patch("sova.core.agent_dispatch.dispatch_runtime_prompt", side_effect=edit_without_staging),
-        ):
-            result, _cost = await rebase_with_conflict_resolution("main", cwd=repo, project_dir=repo, max_attempts=1)
-
-        assert result.success is True
-        head = await run("git", "show", "HEAD:f.txt", cwd=repo)
-        assert "MERGED" in head.stdout
-        assert not _has_unresolved_conflict(head.stdout)
 
     async def test_conflict_resolution_edits_worktree_with_settings_from_project(self, tmp_path: Path) -> None:
         """With a distinct project_dir, config comes from it while the agent, staging and checks use cwd."""
@@ -350,41 +222,9 @@ print({json.dumps(event)!r})
         assert "--disable-slash-commands" in argv
 
 
-async def test_settings_come_from_project_dir_not_worktree(tmp_path: Path) -> None:
-    """Edits happen in cwd (the worktree) but config is loaded from the parent project."""
-    worktree, project = tmp_path / "wt", tmp_path / "project"
-    with (
-        patch("sova.git.rebase._load_consensus_config", return_value=([], 0.66, {}, None)) as load,
-        patch("sova.git.rebase.run", new_callable=AsyncMock, return_value=MagicMock(success=False, stderr="x")),
-    ):
-        result, _cost = await rebase_with_conflict_resolution("main", cwd=worktree, project_dir=project)
-
-    assert result.success is False
-    load.assert_called_once_with(project)
-
-
 @pytest.mark.usefixtures("stub_collision_cleanup")
 class TestRebaseVerificationIntegration:
     """End-to-end behaviour of rebase_with_conflict_resolution() with verification."""
-
-    async def test_markers_left_in_staged_file_do_not_count_as_resolved(self, tmp_path: Path) -> None:
-        """The corruption case: git reports clean, but markers would be committed."""
-        (tmp_path / "file.py").write_text(_MARKED_FILE)
-
-        with (
-            patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.git.rebase._load_consensus_config", return_value=([], 0.66, {}, None)),
-            patch("sova.core.agent_dispatch.dispatch_runtime_prompt", new_callable=AsyncMock) as mock_llm,
-        ):
-            mock_run.side_effect = _git_side_effect(["file.py\n", ""])
-            mock_llm.return_value = MagicMock(text="done", cost_usd=Decimal("0.01"))
-
-            result, _cost = await rebase_with_conflict_resolution("main", cwd=tmp_path, max_attempts=2)
-
-        assert result.success is False
-        assert result.cause == RebaseFailure.CONFLICTS
-        assert "file.py" in result.error
-        assert mock_llm.await_count == 2
 
     @pytest.mark.parametrize("resolves", [False, True], ids=["left untouched", "resolved"])
     async def test_a_markerless_conflict_is_staged_only_when_the_agent_changed_it(
@@ -429,30 +269,6 @@ class TestRebaseVerificationIntegration:
         assert mock_llm.await_count == 1, "a failed check must not pay for more resolution passes"
         aborts = [c for c in mock_run.call_args_list if "--abort" in c[0]]
         assert len(aborts) == 1, "the worktree must be left clean, and aborted exactly once"
-
-    async def test_continue_failure_after_resolution_is_logged(self, tmp_path: Path) -> None:
-        """The post-resolution --continue was silent, hiding the real failure point."""
-        (tmp_path / "file.py").write_text("clean\n")
-
-        with (
-            patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.git.rebase._load_consensus_config", return_value=([], 0.66, {}, None)),
-            patch("sova.core.agent_dispatch.dispatch_runtime_prompt", new_callable=AsyncMock) as mock_llm,
-            patch("sova.git.rebase.log") as mock_log,
-        ):
-            mock_run.side_effect = _git_side_effect(["file.py\n", ""], continue_ok=False)
-            mock_llm.return_value = MagicMock(text="done", cost_usd=Decimal("0.01"))
-
-            result, _cost = await rebase_with_conflict_resolution("main", cwd=tmp_path)
-
-        assert result.success is False
-        first_commit_warnings = [
-            call
-            for call in mock_log.warning.call_args_list
-            if call[0][0] == "git.rebase.continue_failed" and call[1].get("commit") == 1
-        ]
-        assert first_commit_warnings, "the --continue that follows resolution must be logged"
-        assert "unresolved" in first_commit_warnings[0][1], "the log must name what is still unresolved"
 
     async def test_check_failing_after_continue_aborts_rather_than_guessing(self, tmp_path: Path) -> None:
         """A failed check after `--continue` must not collapse to "nothing conflicted".

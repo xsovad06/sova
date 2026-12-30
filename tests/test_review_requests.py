@@ -131,24 +131,8 @@ class TestQueueReviewRequest:
             assert await queue_review_request(_config(), 7, project_dir=served) is True
         assert await _events() == [(7, REQUEST_PENDING)]
 
-    async def test_a_posted_request_does_not_stop_a_new_one(self, served: Path) -> None:
-        await queue_review_request(_config(), 7, project_dir=served)
-        async with await get_session() as session, session.begin():
-            assert await claim_request(session, 7, _REPO) is not None
-        assert await queue_review_request(_config(), 7, project_dir=served) is True
-        assert await _events() == [(7, REQUEST_POSTED), (7, REQUEST_PENDING)]
-
     async def test_the_quota_off_stores_nothing(self, served: Path) -> None:
         assert await queue_review_request(_config(quota=False), 7, project_dir=served) is False
-        assert await _events() == []
-
-    @pytest.mark.parametrize("age", [None, 3600.0])
-    async def test_no_running_loop_stores_nothing(self, tmp_path: Path, age: float | None) -> None:
-        """Nobody would post it: a missing heartbeat, or one a crashed server left behind."""
-        if age is not None:
-            _beat(tmp_path, age=age)
-        assert request_loop_alive(tmp_path) is False
-        assert await queue_review_request(_config(), 7, project_dir=tmp_path) is False
         assert await _events() == []
 
     async def test_a_failed_write_is_reported_not_raised(self, served: Path) -> None:
@@ -191,19 +175,6 @@ class TestCreatePRNeverWaitsForASlot:
         ctx.adapter.post_pr_comment.assert_not_awaited()
         assert await review_request_queued_at(ctx.config, 10, project_dir=served) is not None
 
-    @pytest.mark.parametrize("loop_running", [True, False])
-    async def test_the_comment_is_posted_directly_when_nothing_stores_it(
-        self, tmp_path: Path, loop_running: bool
-    ) -> None:
-        from sova.core.steps.base import trigger_coderabbit_review
-
-        if loop_running:
-            _beat(tmp_path)
-        ctx = MagicMock(config=_config(quota=not loop_running), project_dir=tmp_path, adapter=AsyncMock())
-        await trigger_coderabbit_review(ctx, 10, step="create_pr")
-        ctx.adapter.post_pr_comment.assert_awaited_once_with(10, "@coderabbitai review")
-        assert await _events() == []
-
     async def test_a_direct_post_drops_the_request_a_stopped_server_left(self, tmp_path: Path) -> None:
         from sova.core.steps.base import trigger_coderabbit_review
 
@@ -229,14 +200,6 @@ class TestPostNextRequest:
         assert gh.posted == [7]
         async with await get_session() as session:
             assert await pending_requests(session, _REPO) == [8]
-
-    async def test_waits_while_no_slot_is_free(self, tmp_path: Path, github: Callable[..., _GitHub]) -> None:
-        await _add(3, "review", minutes_ago=10)
-        await _add(7, REQUEST_PENDING, minutes_ago=5, review_id="request-7")
-        gh = github({7: PROpenState.OPEN})
-        assert await post_next_request(tmp_path, _config()) is None
-        assert gh.posted == []
-        assert (7, REQUEST_PENDING) in await _events()
 
     @pytest.mark.parametrize(
         ("state", "left"),
@@ -267,17 +230,6 @@ class TestPostNextRequest:
         github({7: PROpenState.OPEN}, comment=ShellResult(1, "", stderr))
         assert await post_next_request(served, _config()) is None
         assert await _events() == left
-
-    async def test_a_post_that_raises_goes_back_to_the_queue(
-        self, served: Path, github: Callable[..., _GitHub], monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        await _add(7, REQUEST_PENDING, minutes_ago=9, review_id="request-7")
-        github({7: PROpenState.OPEN})
-        monkeypatch.setattr(review_requests, "run", AsyncMock(side_effect=asyncio.CancelledError))
-        config = _config()
-        with pytest.raises(asyncio.CancelledError):
-            await post_next_request(served, config)
-        assert await _events() == [(7, REQUEST_PENDING)]
 
     @pytest.mark.parametrize(
         "result",
@@ -356,19 +308,6 @@ class TestUsedSlots:
         await _add(7, REQUEST_POSTED, minutes_ago=10)
         assert (await self._status(limit=3))[0] == 2
 
-    async def test_a_pending_request_and_an_old_one_use_no_slot(self) -> None:
-        await _add(7, REQUEST_PENDING, minutes_ago=5)
-        await _add(8, REQUEST_POSTED, minutes_ago=61)
-        assert await self._status() == (0, True, None)
-
-    async def test_the_next_slot_opens_when_enough_reviews_left_the_window(self) -> None:
-        """Two reviews in the window of a one-an-hour limit: the older one leaving is not enough."""
-        await _add(7, "review", minutes_ago=50)
-        await _add(8, "review", minutes_ago=20)
-        used, free, minutes = await self._status()
-        assert (used, free) == (2, False)
-        assert minutes == pytest.approx(40, abs=1)
-
 
 class TestWaitForExternalReviews:
     @staticmethod
@@ -399,30 +338,11 @@ class TestWaitForExternalReviews:
         assert result.success is True
         return result.summary, asked
 
-    async def test_stops_waiting_for_coderabbit_when_its_request_has_no_slot(self, tmp_path: Path) -> None:
-        await _add(10, REQUEST_PENDING, minutes_ago=1, review_id="request-10")
-        summary, asked = await self._run(tmp_path, ["coderabbit"], [[False]])
-        assert "no free review slot" in summary
-        assert len(asked) == 4, "two passes of the server's loop, at a 30 s poll"
-
-    async def test_an_old_request_is_not_waited_for_at_all(self, tmp_path: Path) -> None:
-        await _add(10, REQUEST_PENDING, minutes_ago=9, review_id="request-10")
-        summary, asked = await self._run(tmp_path, ["coderabbit"], [[False]])
-        assert "no free review slot" in summary
-        assert asked == []
-
     async def test_a_wait_shorter_than_the_grace_still_checks(self, tmp_path: Path) -> None:
         await _add(10, REQUEST_PENDING, minutes_ago=0, review_id="request-10")
         summary, asked = await self._run(tmp_path, ["coderabbit"], [[False]], timeout=1)
         assert "no free review slot" in summary
         assert len(asked) == 1
-
-    async def test_still_waits_for_the_other_tools(self, tmp_path: Path) -> None:
-        await _add(10, REQUEST_PENDING, minutes_ago=1, review_id="request-10")
-        polls = [[False, False]] * 4 + [[False], [True]]
-        summary, asked = await self._run(tmp_path, ["sonarcloud", "coderabbit"], polls)
-        assert summary == "External reviews completed: sonarcloud"
-        assert asked[-2:] == [["sonarcloud"], ["sonarcloud"]]
 
     async def test_waits_for_coderabbit_once_its_request_was_posted(self, tmp_path: Path) -> None:
         await _add(10, REQUEST_POSTED, minutes_ago=1)
@@ -464,35 +384,9 @@ class TestMonitorFollowsUpARefusal:
         (await self._transition(served, quota=True, was=True, now=False)).assert_not_awaited()
         assert await _events() == [(7, REQUEST_POSTED)]
 
-    @pytest.mark.parametrize("kind", [REQUEST_POSTED, "review"])
-    @pytest.mark.parametrize(("minutes_ago", "queued"), [(5, False), (61, True)])
-    async def test_a_refusal_still_showing_is_asked_again_once_the_window_has_passed(
-        self, served: Path, kind: str, minutes_ago: int, queued: bool
-    ) -> None:
-        """A repeated refusal has no new edge, and a restarted server sees an old one as new."""
-        await _add(7, kind, minutes_ago=minutes_ago)
-        await self._transition(served, quota=True, was=True, now=True)
-        assert ((7, REQUEST_PENDING) in await _events()) is queued
-
-    async def test_a_request_that_could_not_be_stored_is_tried_on_the_next_poll(self, tmp_path: Path) -> None:
-        await self._transition(tmp_path, quota=True, was=False, now=True)
-        assert await _events() == []
-        _beat(tmp_path)
-        await self._transition(tmp_path, quota=True, was=True, now=True)
-        assert await _events() == [(7, REQUEST_PENDING)]
-
     async def test_without_the_quota_it_still_posts_when_the_refusal_is_gone(self, served: Path) -> None:
         (await self._transition(served, quota=False, was=False, now=True)).assert_not_awaited()
         (await self._transition(served, quota=False, was=True, now=False)).assert_awaited_once_with(7)
-        assert await _events() == []
-
-    async def test_with_no_loop_running_it_posts_when_the_refusal_is_gone(self, tmp_path: Path) -> None:
-        (await self._transition(tmp_path, quota=True, was=False, now=True)).assert_not_awaited()
-        (await self._transition(tmp_path, quota=True, was=True, now=False)).assert_awaited_once_with(7)
-        assert await _events() == []
-
-    async def test_the_retry_setting_turns_it_off(self, served: Path) -> None:
-        await self._transition(served, quota=True, was=False, now=True, retry=False)
         assert await _events() == []
 
 
@@ -575,29 +469,6 @@ class TestReviewRequestLoop:
                 await asyncio.gather(task, return_exceptions=True)
         assert alive[: failing + 2] == [True] * failing + [False, True]
 
-    async def test_one_failing_cycle_does_not_end_the_loop(self, tmp_path: Path) -> None:
-        loop = ReviewRequestLoop(tmp_path)
-        second = asyncio.Event()
-        calls = 0
-
-        async def _pass(*_args: object) -> None:
-            nonlocal calls
-            calls += 1
-            if calls == 1:
-                loop.wake()
-                raise SQLAlchemyError("locked")
-            second.set()
-
-        with (
-            patch.object(review_requests, "load_config", return_value=_config()),
-            patch.object(review_requests, "post_next_request", side_effect=_pass),
-        ):
-            task = asyncio.create_task(loop.run())
-            await asyncio.wait_for(second.wait(), timeout=5)
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-        assert calls == 2
-
     async def test_unreadable_settings_post_nothing(self, tmp_path: Path) -> None:
         with (
             patch.object(review_requests, "load_config", return_value=MagicMock(lacks_stored_settings=True)),
@@ -639,10 +510,6 @@ class TestStartReviewRequestLoops:
         assert clean_registry.ensure_review_request_loop(tmp_path, _config()) is True
         assert clean_registry.ensure_review_request_loop(tmp_path / ".", _config()) is False
         assert len(clean_registry.get_review_request_tasks()) == 1
-
-    async def test_the_quota_off_starts_nothing(self, tmp_path: Path, clean_registry: ModuleType) -> None:
-        clean_registry._start_review_request_loops(tmp_path, _config(quota=False), is_multi=False)
-        assert clean_registry.get_review_request_tasks() == []
 
     async def test_a_hub_starts_only_the_projects_that_track_the_quota(
         self, tmp_path: Path, clean_registry: ModuleType

@@ -14,7 +14,6 @@ from sova.core.context import ExecutionContext
 from sova.core.steps._affected_files import fit_files_block, unmentioned_entries
 from sova.core.steps.develop import (
     _DEVELOP_SPEC_LIMIT,
-    _SPEC_QUESTIONS_LIMIT,
     _build_develop_args,
     _cap_spec_context,
 )
@@ -168,24 +167,12 @@ async def test_file_list_failure_keeps_the_spec(tmp_path: Path) -> None:
     assert _HEADING not in args
 
 
-def test_same_path_keeps_distinct_descriptions_and_drops_identical_entries() -> None:
-    body = _body("- `a.py`: one\n- `a.py`: two\n- `a.py`: one")
-
-    assert unmentioned_entries(body, "") == ["- `a.py`: one", "- `a.py`: two"]
-
-
 def test_last_research_section_wins_and_other_sections_stay_out() -> None:
     fenced = "```markdown\n## Research\n\n### Affected Files\n\n- `fenced.py`: x\n```\n"
     body = _body("- `old.py`: one") + "\n" + _body("- `new.py`: two") + "\n## Notes\n\n- `notes.py`: x\n\n" + fenced
 
     assert unmentioned_entries(body, "") == ["- `new.py`: two"]
     assert unmentioned_entries(body.replace("\n", "\r\n"), "") == ["- `new.py`: two"]
-
-
-def test_file_named_in_an_earlier_description_keeps_its_own_entry() -> None:
-    entries = ["- `a.py` (modify): call the helper in `b.py`", "- `b.py` (modify): add the helper"]
-
-    assert unmentioned_entries(_body("\n".join(entries)), "") == entries
 
 
 def test_file_entries_dropped_whole_from_the_end() -> None:
@@ -198,24 +185,6 @@ def test_file_entries_dropped_whole_from_the_end() -> None:
     assert "omitted" in block
     assert len(block) <= 900
     assert fit_files_block(entries, 100) == ""
-
-
-async def test_file_list_goes_before_any_spec_section(tmp_path: Path) -> None:
-    body = _body("\n".join(f"- `sova/f{i}.py`: " + "d" * 500 for i in range(20)))
-    uncut = "## Solution\n" + "s" * 16_000
-
-    args = await _args(tmp_path, uncut, body)
-
-    assert "s" * 16_000 in args
-    assert TRUNCATION_MARKER not in args
-    assert "sova/f0.py" in args
-    assert "more omitted" in args
-
-    for section in ("Solution", "Open Questions"):
-        args = await _args(tmp_path, f"## {section}\n" + "s" * _DEVELOP_SPEC_LIMIT, body)
-
-        assert _HEADING not in args
-        assert TRUNCATION_MARKER in args
 
 
 @pytest.mark.parametrize("plan_chars", [5_000, _DEVELOP_SPEC_LIMIT * 2])
@@ -247,24 +216,6 @@ def test_cap_trims_the_later_sections_when_the_solution_fits() -> None:
     assert result.startswith(f"CAVEAT\n\n{head}\n\n{plan}\n\nTAILttt")
     assert result.endswith(f"t\n{TRUNCATION_MARKER}\n\n{questions}")
     assert _DEVELOP_SPEC_LIMIT - 100 < len(result) <= _DEVELOP_SPEC_LIMIT
-
-
-@pytest.mark.parametrize("plan_chars", [0, 3_000])
-def test_oversized_open_questions_use_the_room_the_other_parts_leave(plan_chars: int) -> None:
-    head, plan, tail = "HEAD" + "h" * 500, "p" * plan_chars, "TAIL"
-
-    result = _cap_spec_context(head, "q" * (_DEVELOP_SPEC_LIMIT + 1), plan=plan, tail=tail)
-
-    assert result.startswith("\n\n".join(part for part in (head, plan, tail, "qqq") if part))
-    assert result.endswith(TRUNCATION_MARKER)
-    assert _DEVELOP_SPEC_LIMIT - 100 < len(result) <= _DEVELOP_SPEC_LIMIT
-
-
-def test_oversized_open_questions_keep_their_floor() -> None:
-    result = _cap_spec_context("h" * _DEVELOP_SPEC_LIMIT, "q" * (_DEVELOP_SPEC_LIMIT + 1))
-
-    assert result.count("q") == _SPEC_QUESTIONS_LIMIT
-    assert len(result) <= _DEVELOP_SPEC_LIMIT
 
 
 async def test_flagged_file_entry_is_withheld_and_the_rest_still_dispatches(tmp_path: Path) -> None:

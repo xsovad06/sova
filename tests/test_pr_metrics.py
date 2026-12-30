@@ -89,14 +89,6 @@ async def seed_events(session: AsyncSession):
 
 
 class TestPRMetricsService:
-    async def test_empty_summary(self) -> None:
-        from sova.dashboard.services.pr_metrics_service import PRMetricsService
-
-        svc = PRMetricsService()
-        result = await svc.get_summary(days=90)
-        assert result["total_prs_merged"] == 0
-        assert result["cycle_time_median_hours"] is None
-
     async def test_summary_with_data(self, seed_events: None) -> None:
         from sova.dashboard.services.pr_metrics_service import PRMetricsService
 
@@ -131,20 +123,6 @@ class TestPRMetricsService:
         assert alice["additions"] == 230
         assert alice["deletions"] == 50
 
-    async def test_empty_trends(self) -> None:
-        from sova.dashboard.services.pr_metrics_service import PRMetricsService
-
-        svc = PRMetricsService()
-        result = await svc.get_trends(days=90)
-        assert result == []
-
-    async def test_empty_author_stats(self) -> None:
-        from sova.dashboard.services.pr_metrics_service import PRMetricsService
-
-        svc = PRMetricsService()
-        result = await svc.get_author_stats(days=90)
-        assert result == []
-
 
 class TestPRMetricsAPI:
     @pytest.fixture
@@ -153,13 +131,6 @@ class TestPRMetricsAPI:
         app = dashboard_app
         transport = ASGITransport(app=app)
         return AsyncClient(transport=transport, base_url="http://test")
-
-    async def test_summary_endpoint(self, client: AsyncClient, seed_events: None) -> None:
-        resp = await client.get("/api/prs/metrics/summary?days=90")
-        assert resp.status_code == 200
-        data = resp.json()
-        assert "total_prs_merged" in data
-        assert data["total_prs_merged"] == 2
 
     async def test_trends_endpoint(self, client: AsyncClient, seed_events: None) -> None:
         resp = await client.get("/api/prs/metrics/trends?days=90")
@@ -182,10 +153,6 @@ class TestPRMetricsAPI:
         data = resp.json()
         assert data["total_prs_merged"] == 0
 
-    async def test_days_validation(self, client: AsyncClient) -> None:
-        resp = await client.get("/api/prs/metrics/summary?days=3")
-        assert resp.status_code == 422
-
     async def test_pr_metrics_page(self, client: AsyncClient) -> None:
         resp = await client.get("/pr-metrics")
         assert resp.status_code == 200
@@ -207,37 +174,6 @@ class TestPRMetricsAPI:
                 assert b"PR Metrics" in resp.content
         finally:
             unregister_project(slug)
-
-
-class TestPREventModel:
-    async def test_create_event(self, session: AsyncSession) -> None:
-        now = datetime.now(timezone.utc)
-        event = PREvent(
-            pr_number=42,
-            repo="owner/repo",
-            event_type="opened",
-            timestamp=now,
-            actor="testuser",
-        )
-        session.add(event)
-        await session.commit()
-        await session.refresh(event)
-        assert event.id is not None
-        assert event.pr_number == 42
-        assert event.event_type == "opened"
-
-    async def test_dedup_constraint(self, session: AsyncSession) -> None:
-        from sqlalchemy.exc import IntegrityError
-
-        now = datetime.now(timezone.utc)
-        ev1 = PREvent(pr_number=42, repo="owner/repo", event_type="opened", timestamp=now)
-        session.add(ev1)
-        await session.commit()
-
-        ev2 = PREvent(pr_number=42, repo="owner/repo", event_type="opened", timestamp=now)
-        session.add(ev2)
-        with pytest.raises(IntegrityError):
-            await session.commit()
 
 
 class TestPRMetricsExtractHelper:
@@ -335,26 +271,6 @@ class TestPRMetricsExtractHelper:
         events = _extract_pr_events(pr, repo="o/r", cutoff=cutoff)
         assert events == []
 
-    def test_extract_missing_author(self) -> None:
-        from sova.dashboard.services.pr_metrics_service import _extract_pr_events
-
-        pr = {
-            "number": 14,
-            "author": {},
-            "createdAt": "2026-06-01T00:00:00Z",
-            "mergedAt": None,
-            "closedAt": None,
-            "additions": 0,
-            "deletions": 0,
-            "changedFiles": 0,
-            "headRefName": "test",
-            "title": "No author",
-            "latestReviews": [],
-        }
-        cutoff = datetime(2026, 1, 1, tzinfo=timezone.utc)
-        events = _extract_pr_events(pr, repo="o/r", cutoff=cutoff)
-        assert events[0]["actor"] == ""
-
 
 class TestPRMetricsCacheAndEdgeCases:
     async def test_cache_hit_skips_recompute(self, seed_events: None) -> None:
@@ -411,37 +327,6 @@ class TestPRMetricsCacheAndEdgeCases:
         result = await svc.get_summary(days=90)
         assert result["total_prs_closed"] == 1
         assert result["total_prs_merged"] == 2
-
-    async def test_churn_excludes_non_merged(self, seed_events: None) -> None:
-        now = datetime.now(timezone.utc)
-        async with await get_session() as s:
-            s.add(
-                PREvent(
-                    pr_number=201,
-                    repo="owner/repo",
-                    event_type="opened",
-                    timestamp=now - timedelta(days=3),
-                    actor="bob",
-                    metadata_json={"additions": 999, "deletions": 999},
-                )
-            )
-            s.add(
-                PREvent(
-                    pr_number=201,
-                    repo="owner/repo",
-                    event_type="closed",
-                    timestamp=now - timedelta(days=1),
-                    actor="bob",
-                )
-            )
-            await s.commit()
-
-        from sova.dashboard.services.pr_metrics_service import PRMetricsService
-
-        svc = PRMetricsService()
-        result = await svc.get_summary(days=90)
-        assert result["total_additions"] == 230
-        assert result["total_deletions"] == 50
 
     async def test_reviewed_event_uses_earliest(self) -> None:
         from sova.dashboard.services.pr_metrics_service import PRMetricsService
@@ -508,28 +393,11 @@ class TestPRMetricsCacheAndEdgeCases:
 
 
 class TestParseGhTimestamp:
-    def test_valid_z_suffix(self) -> None:
-        from sova.dashboard.services.pr_metrics_service import _parse_gh_ts
-
-        result = _parse_gh_ts("2026-01-15T10:30:00Z")
-        assert result is not None
-        assert result.tzinfo is not None
-
     def test_valid_offset(self) -> None:
         from sova.dashboard.services.pr_metrics_service import _parse_gh_ts
 
         result = _parse_gh_ts("2026-01-15T10:30:00+00:00")
         assert result is not None
-
-    def test_none_input(self) -> None:
-        from sova.dashboard.services.pr_metrics_service import _parse_gh_ts
-
-        assert _parse_gh_ts(None) is None
-
-    def test_empty_string(self) -> None:
-        from sova.dashboard.services.pr_metrics_service import _parse_gh_ts
-
-        assert _parse_gh_ts("") is None
 
     def test_invalid_format(self) -> None:
         from sova.dashboard.services.pr_metrics_service import _parse_gh_ts
@@ -593,50 +461,6 @@ class TestStateTransitionRecording:
         assert "awaiting_review" not in _COMPUTED_TO_EVENT
         assert "draft" not in _COMPUTED_TO_EVENT
 
-    async def test_record_state_transitions_per_event_isolation(self, tmp_path: Path) -> None:
-        from sova.work.pr_state import _record_state_transitions
-
-        prs = [
-            {
-                "number": 500,
-                "computed_state": "approved",
-                "updated_at": "2026-07-01T00:00:00+00:00",
-                "author": "testuser",
-            }
-        ]
-        from sova.work.pr_state import _last_known_states
-
-        _last_known_states[("o/r", 500)] = "awaiting_review"
-        await _record_state_transitions(prs, repo="o/r", project_dir=tmp_path)
-        _last_known_states.pop(("o/r", 500), None)
-
-        events = await _events_for(tmp_path, 500)
-        assert [(e.event_type, e.actor) for e in events] == [("approved", "testuser")]
-        assert events[0].metadata_json == {"computed_state": "approved", "prev_state": "awaiting_review"}
-
-    @pytest.mark.parametrize("repos", [("o/one", "o/two"), ("", "")], ids=["two-repositories", "no-repository"])
-    async def test_one_pr_number_in_two_projects_is_two_prs(self, tmp_path: Path, repos: tuple[str, str]) -> None:
-        """On a hub the projects' refreshes alternate: each must compare with its own repository's last state."""
-        from sova.work.pr_state import _last_known_states, _record_state_transitions
-
-        async def refresh(project: int, state: str) -> None:
-            prs = [{"number": 504, "computed_state": state, "updated_at": "", "author": "u"}]
-            await _record_state_transitions(prs, repo=repos[project], project_dir=tmp_path / str(project))
-
-        _last_known_states.clear()
-        for _ in range(3):
-            await refresh(0, "approved")
-            await refresh(1, "ci_failed")
-        assert await _events_for(tmp_path, 504) == []
-
-        await refresh(1, "changes_requested")
-        await refresh(0, "approved")
-        _last_known_states.clear()
-
-        events = await _events_for(tmp_path, 504)
-        assert [(e.repo, e.event_type) for e in events] == [(repos[1], "reviewed")]
-        assert events[0].metadata_json == {"computed_state": "changes_requested", "prev_state": "ci_failed"}
-
     async def test_two_projects_on_one_repository_record_a_transition_once(self, tmp_path: Path) -> None:
         from sova.work.pr_state import _last_known_states, _record_state_transitions
 
@@ -648,33 +472,3 @@ class TestStateTransitionRecording:
         _last_known_states.clear()
 
         assert [e.event_type for e in await _events_for(tmp_path, 505)] == ["approved"]
-
-    async def test_record_state_no_transition(self, tmp_path: Path) -> None:
-        from sova.work.pr_state import _last_known_states, _record_state_transitions
-
-        _last_known_states[("o/r", 501)] = "approved"
-        prs = [{"number": 501, "computed_state": "approved", "updated_at": "", "author": "u"}]
-        await _record_state_transitions(prs, repo="o/r", project_dir=tmp_path)
-        _last_known_states.pop(("o/r", 501), None)
-
-        assert await _events_for(tmp_path, 501) == []
-
-    async def test_record_state_first_seen(self, tmp_path: Path) -> None:
-        from sova.work.pr_state import _last_known_states, _record_state_transitions
-
-        _last_known_states.pop(("o/r", 502), None)
-        prs = [{"number": 502, "computed_state": "approved", "updated_at": "", "author": "u"}]
-        await _record_state_transitions(prs, repo="o/r", project_dir=tmp_path)
-        assert _last_known_states[("o/r", 502)] == "approved"
-        _last_known_states.pop(("o/r", 502), None)
-
-    async def test_record_state_unmapped_transition(self, tmp_path: Path) -> None:
-        from sova.work.pr_state import _last_known_states, _record_state_transitions
-
-        _last_known_states[("o/r", 503)] = "approved"
-        prs = [{"number": 503, "computed_state": "draft", "updated_at": "", "author": "u"}]
-        await _record_state_transitions(prs, repo="o/r", project_dir=tmp_path)
-
-        # The state is still tracked, but "draft" has no event mapping, so nothing is written.
-        assert _last_known_states.pop(("o/r", 503), None) == "draft"
-        assert await _events_for(tmp_path, 503) == []

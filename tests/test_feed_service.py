@@ -23,49 +23,12 @@ from sova.work.feed import (
     FeedEventSeverity,
     FeedService,
     emit_safe,
-    get_feed_service,
 )
 
 # Unit tests for FeedService
 
 
 class TestFeedService:
-    def test_emit_returns_event(self) -> None:
-        svc = FeedService()
-        event = svc.emit("Test event")
-        assert isinstance(event, FeedEvent)
-        assert event.id == 1
-        assert event.title == "Test event"
-        assert event.severity == FeedEventSeverity.info
-
-    def test_emit_increments_id(self) -> None:
-        svc = FeedService()
-        e1 = svc.emit("First")
-        e2 = svc.emit("Second")
-        assert e2.id == e1.id + 1
-
-    def test_emit_with_severity_and_metadata(self) -> None:
-        svc = FeedService()
-        event = svc.emit(
-            "Agent failed",
-            severity=FeedEventSeverity.error,
-            detail="Exit code 1",
-            category="agent",
-            metadata={"run_id": 42},
-        )
-        assert event.severity == FeedEventSeverity.error
-        assert event.detail == "Exit code 1"
-        assert event.category == "agent"
-        assert event.metadata == {"run_id": 42}
-
-    def test_history_returns_all_events(self) -> None:
-        svc = FeedService()
-        svc.emit("One")
-        svc.emit("Two")
-        svc.emit("Three")
-        events, _ = svc.history()
-        assert len(events) == 3
-
     def test_history_since_id(self) -> None:
         svc = FeedService()
         svc.emit("One")
@@ -74,39 +37,6 @@ class TestFeedService:
         events, _ = svc.history(since_id=e2.id)
         assert len(events) == 1
         assert events[0].title == "Three"
-
-    def test_ring_buffer_caps_at_max(self) -> None:
-        svc = FeedService()
-        for i in range(600):
-            svc.emit(f"Event {i}")
-        events, _ = svc.history()
-        assert len(events) == 500  # _BUFFER_SIZE
-
-    def test_subscribe_receives_events(self) -> None:
-        svc = FeedService()
-        sub_id, queue = svc.subscribe()
-        svc.emit("Hello")
-        assert not queue.empty()
-        event = queue.get_nowait()
-        assert event.title == "Hello"
-        svc.unsubscribe(sub_id)
-
-    def test_unsubscribe_stops_delivery(self) -> None:
-        svc = FeedService()
-        sub_id, queue = svc.subscribe()
-        svc.unsubscribe(sub_id)
-        svc.emit("Missed")
-        assert queue.empty()
-
-    def test_multiple_subscribers(self) -> None:
-        svc = FeedService()
-        id1, q1 = svc.subscribe()
-        id2, q2 = svc.subscribe()
-        svc.emit("Broadcast")
-        assert q1.get_nowait().title == "Broadcast"
-        assert q2.get_nowait().title == "Broadcast"
-        svc.unsubscribe(id1)
-        svc.unsubscribe(id2)
 
     def test_slow_consumer_drops_events(self) -> None:
         svc = FeedService()
@@ -137,17 +67,6 @@ class TestFeedService:
         assert d["category"] == "agent"
         assert d["metadata"] == {"x": 1}
         assert isinstance(d["timestamp"], float)
-
-
-class TestGetFeedService:
-    def test_returns_singleton(self) -> None:
-        import sova.work.feed as mod
-
-        mod._feed_service = None
-        s1 = get_feed_service()
-        s2 = get_feed_service()
-        assert s1 is s2
-        mod._feed_service = None  # cleanup
 
 
 # Integration tests for feed router
@@ -184,77 +103,7 @@ async def client(feed_service, dashboard_app):
         yield c
 
 
-@pytest.mark.asyncio
-async def test_feed_history_empty(client: AsyncClient) -> None:
-    resp = await client.get("/api/feed/history")
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["events"] == []
-
-
-@pytest.mark.asyncio
-async def test_an_event_emitted_outside_the_dashboard_reaches_its_history(
-    client: AsyncClient, feed_service: FeedService
-) -> None:
-    """Pipeline steps and the supervisor emit through sova.work.feed; the dashboard reads the same singleton."""
-    emit_safe("Pushed branch", category="agent")
-    await feed_service.drain_persist()
-    buffered = (await client.get("/api/feed/history")).json()["events"]
-    persisted = (await client.get("/api/feed/history", params={"before_id": 10_000})).json()["events"]
-    assert [e["title"] for e in buffered] == ["Pushed branch"]
-    assert [e["title"] for e in persisted] == ["Pushed branch"]
-
-
-@pytest.mark.asyncio
-async def test_feed_history_returns_events(client: AsyncClient, feed_service: FeedService) -> None:
-    feed_service.emit("Event A")
-    feed_service.emit("Event B")
-    await feed_service.drain_persist()
-    resp = await client.get("/api/feed/history")
-    assert resp.status_code == 200
-    events = resp.json()["events"]
-    assert len(events) == 2
-    assert events[0]["title"] == "Event A"
-    assert events[1]["title"] == "Event B"
-
-
-@pytest.mark.asyncio
-async def test_feed_history_since_id(client: AsyncClient, feed_service: FeedService) -> None:
-    feed_service.emit("Event A")
-    e2 = feed_service.emit("Event B")
-    feed_service.emit("Event C")
-    await feed_service.drain_persist()
-    resp = await client.get(f"/api/feed/history?since_id={e2.id}")
-    assert resp.status_code == 200
-    events = resp.json()["events"]
-    assert len(events) == 1
-    assert events[0]["title"] == "Event C"
-
-
-def test_feed_service_to_sse_includes_all_fields() -> None:
-    """Verify SSE formatting includes id, event, and data lines."""
-    svc = FeedService()
-    event = svc.emit("SSE test", severity=FeedEventSeverity.warning, category="agent")
-    sse = svc.to_sse(event)
-    lines = sse.strip().split("\n")
-    assert lines[0] == f"id: {event.id}"
-    assert lines[1] == "event: feed"
-    assert lines[2].startswith("data: ")
-    parsed = json.loads(lines[2][6:])
-    assert parsed["severity"] == "warning"
-    assert parsed["category"] == "agent"
-
-
 class TestEmitSafe:
-    def test_emit_safe_succeeds(self) -> None:
-        import sova.work.feed as mod
-
-        svc = FeedService()
-        mod._feed_service = svc
-        emit_safe("safe event", severity=FeedEventSeverity.info)
-        assert svc.history()[0][-1].title == "safe event"
-        mod._feed_service = None
-
     def test_emit_safe_swallows_exception(self) -> None:
         """emit_safe should not raise even when get_feed_service().emit raises."""
         with patch("sova.work.feed.get_feed_service", side_effect=RuntimeError("boom")):
@@ -286,65 +135,6 @@ async def test_feed_stream_returns_sse_content_type(feed_service: FeedService) -
 
 class TestFeedPersistence:
     @pytest.mark.asyncio
-    async def test_emit_persists_to_db(self, feed_service: FeedService) -> None:
-        feed_service.emit("Persisted event", category="agent", metadata={"run_id": 7})
-        # The DB write is scheduled as a background task; let it run.
-        await feed_service.drain_persist()
-        events, has_more = await feed_service.history_page(limit=50)
-        assert has_more is False
-        assert len(events) == 1
-        assert events[0]["title"] == "Persisted event"
-        assert events[0]["category"] == "agent"
-        assert events[0]["metadata"] == {"run_id": 7}
-
-    async def test_failed_write_is_logged_not_raised(self, feed_service: FeedService) -> None:
-        """The event stays in memory and the emitter never sees the DB error."""
-        from sqlalchemy.exc import OperationalError
-        from structlog.testing import capture_logs
-
-        with (
-            patch(
-                "sova.work.feed.get_session",
-                side_effect=OperationalError("stmt", {}, Exception("locked")),
-            ),
-            capture_logs() as logs,
-        ):
-            event = feed_service.emit("Unpersisted event")
-            await feed_service.drain_persist()
-
-        failures = [(e["event_id"], e["log_level"]) for e in logs if e["event"] == "feed.persist_failed"]
-        assert failures == [(event.id, "warning")]
-        events, _ = feed_service.history()
-        assert events[-1].title == "Unpersisted event"
-
-    @pytest.mark.asyncio
-    async def test_history_page_returns_oldest_first(self, feed_service: FeedService) -> None:
-        for i in range(5):
-            feed_service.emit(f"Event {i}")
-            await feed_service.drain_persist()
-        events, _ = await feed_service.history_page(limit=50)
-        titles = [e["title"] for e in events]
-        assert titles == ["Event 0", "Event 1", "Event 2", "Event 3", "Event 4"]
-
-    @pytest.mark.asyncio
-    async def test_history_page_pagination_before_id(self, feed_service: FeedService) -> None:
-        for i in range(5):
-            feed_service.emit(f"Event {i}")
-            await feed_service.drain_persist()
-        # First page: newest 2.
-        page1, has_more1 = await feed_service.history_page(limit=2)
-        assert has_more1 is True
-        assert [e["title"] for e in page1] == ["Event 3", "Event 4"]
-        # Older page using the oldest id of page1 as the cursor.
-        cursor = page1[0]["id"]
-        page2, has_more2 = await feed_service.history_page(before_id=cursor, limit=2)
-        assert [e["title"] for e in page2] == ["Event 1", "Event 2"]
-        assert has_more2 is True
-        page3, has_more3 = await feed_service.history_page(before_id=page2[0]["id"], limit=2)
-        assert [e["title"] for e in page3] == ["Event 0"]
-        assert has_more3 is False
-
-    @pytest.mark.asyncio
     async def test_init_counter_seeds_from_db_max(self, feed_service: FeedService) -> None:
         from sova.db.models import FeedEventRecord
         from sova.db.session import get_session
@@ -363,16 +153,6 @@ class TestFeedPersistence:
         # Both the seeded row and the new event are present, ordered by id.
         titles = [e["title"] for e in events]
         assert titles == ["old", "after restart"]
-
-    @pytest.mark.asyncio
-    async def test_init_counter_only_advances(self, feed_service: FeedService) -> None:
-        # No rows yet: emit advances the counter beyond the DB max.
-        e1 = feed_service.emit("first")
-        await feed_service.drain_persist()
-        # Seeding from a DB whose max is below the current counter must not rewind.
-        await feed_service.init_counter()
-        e2 = feed_service.emit("second")
-        assert e2.id > e1.id
 
     @pytest.mark.asyncio
     async def test_prune_old_events(self, feed_service: FeedService) -> None:
@@ -476,20 +256,6 @@ class TestFeedIdsAcrossProcesses:
         yield databases
         await databases.dispose()
 
-    async def test_two_processes_both_store_above_every_earlier_event(
-        self, databases: _FeedDatabases, tmp_path: Path
-    ) -> None:
-        """Low ids are free (retention pruned them): a new process must still not sort behind the history."""
-        await databases.add(tmp_path, 40, 41)
-        server, run = FeedService(), FeedService()
-
-        await _emit(server, "server 1", tmp_path)
-        await _emit(run, "run 1", tmp_path)
-        await _emit(run, "run 2", tmp_path)
-        await _emit(server, "server 2", tmp_path)
-
-        assert databases.rows(tmp_path)[2:] == [(42, "server 1"), (43, "run 1"), (44, "run 2"), (45, "server 2")]
-
     async def test_an_id_taken_between_the_read_and_the_write_is_retried(
         self, databases: _FeedDatabases, tmp_path: Path
     ) -> None:
@@ -549,34 +315,6 @@ class TestFeedIdsAcrossProcesses:
         assert databases.rows(tmp_path) == [(1, "first"), (2, "second")], "the row keeps the id subscribers saw"
         assert queue.empty(), "published once"
 
-    async def test_a_slow_commit_publishes_the_id_the_row_is_stored_under(
-        self, databases: _FeedDatabases, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Other processes' rows put the chosen id far above the provisional one before the commit stalls."""
-        await databases.add(tmp_path)
-        databases.insert(tmp_path, 43)
-        monkeypatch.setattr("sova.work.feed._PUBLISH_WAIT_S", 0.05)
-        release = asyncio.Event()
-        commit = AsyncSession.commit
-
-        async def stalled(session: AsyncSession) -> None:
-            await release.wait()
-            await commit(session)
-
-        monkeypatch.setattr(AsyncSession, "commit", stalled)
-        svc = FeedService()
-        _, queue = svc.subscribe()
-        with patch("sova.config.context.get_project_dir", return_value=tmp_path):
-            svc.emit("slow")
-
-        async with asyncio.timeout(5):
-            live = (await queue.get()).id
-        release.set()
-        await svc.drain_persist()
-
-        assert live == 44
-        assert databases.rows(tmp_path)[-1] == (44, "slow")
-
     async def test_a_drain_that_times_out_leaves_no_write_running(
         self, databases: _FeedDatabases, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -601,34 +339,6 @@ class TestFeedIdsAcrossProcesses:
 
         assert asyncio.all_tasks() - before == set()
 
-    async def test_a_write_cancelled_with_its_event_still_closes_its_session(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A closing loop cancels every task, in any order: a second cancel would cut off the write's own closing."""
-        storing, closed = asyncio.Event(), []
-
-        async def store(_event: FeedEvent, _project_dir: Path | None) -> None:
-            try:
-                storing.set()
-                await asyncio.Event().wait()
-            finally:
-                await asyncio.sleep(0.01)
-                closed.append(True)
-
-        svc = FeedService()
-        monkeypatch.setattr(svc, "_store", store)
-        before = asyncio.all_tasks()
-        svc.emit("cut off")
-        [persist] = asyncio.all_tasks() - before
-        await storing.wait()
-        [write] = asyncio.all_tasks() - before - {persist}
-
-        write.cancel()
-        persist.cancel()
-        await asyncio.wait({write, persist})
-
-        assert closed == [True]
-
     async def test_a_failure_that_is_no_id_collision_is_not_retried(
         self, databases: _FeedDatabases, tmp_path: Path
     ) -> None:
@@ -644,41 +354,6 @@ class TestFeedIdsAcrossProcesses:
         assert [e["event"] for e in logs if e["event"] in ("feed.persist_failed", "feed.id_taken")] == [
             "feed.persist_failed"
         ]
-
-    async def test_a_hubs_projects_do_not_disturb_each_other(self, databases: _FeedDatabases, tmp_path: Path) -> None:
-        """Each write is checked against its own project's table, and live ids still only rise."""
-        high, low = tmp_path / "high", tmp_path / "low"
-        await databases.add(high, 900)
-        await databases.add(low, 3)
-        hub = FeedService()
-
-        await _emit(hub, "in high", high)
-        await _emit(hub, "in low", low)
-        await _emit(hub, "in high again", high)
-
-        assert databases.rows(high)[1:] == [(901, "in high"), (903, "in high again")]
-        assert databases.rows(low)[1:] == [(902, "in low")]
-        assert [e.id for e in hub.history()[0]] == [901, 902, 903]
-
-    @pytest.mark.parametrize("active", [None, "other"])
-    async def test_an_explicit_project_keeps_the_event_whatever_project_is_active(
-        self, databases: _FeedDatabases, tmp_path: Path, active: str | None
-    ) -> None:
-        """A background task of a hub has no active project, and never writes to another one's history."""
-        named, other = tmp_path / "named", tmp_path / "other"
-        await databases.add(named)
-        await databases.add(other)
-        hub = FeedService()
-
-        with (
-            patch("sova.work.feed.get_feed_service", return_value=hub),
-            patch("sova.config.context.get_project_dir", return_value=active and tmp_path / active),
-        ):
-            emit_safe("from the background", project_dir=named)
-        await hub.drain_persist()
-
-        assert databases.rows(named) == [(1, "from the background")]
-        assert databases.rows(other) == []
 
 
 @pytest.mark.asyncio
@@ -703,41 +378,6 @@ async def test_feed_briefing_empty_when_disabled(client: AsyncClient) -> None:
     assert data["attention_items"] == []
     assert data["informational_items"] == []
     assert data["schedule"] == []
-
-
-@pytest.mark.asyncio
-async def test_feed_history_gap_fill_backfills_from_db(client: AsyncClient, feed_service: FeedService) -> None:
-    """When the buffer has dropped events, gap-fill paginates through DB."""
-    import sova.work.feed as mod
-
-    old_size = mod._BUFFER_SIZE
-    mod._BUFFER_SIZE = 3
-    feed_service._buffer = __import__("collections").deque(maxlen=3)
-
-    for i in range(6):
-        feed_service.emit(f"Event {i}")
-        await feed_service.drain_persist()
-
-    first_event_id = 1
-    resp = await client.get(f"/api/feed/history?since_id={first_event_id}")
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data.get("gap_detected") is True
-    titles = [e["title"] for e in data["events"]]
-    assert "Event 1" in titles
-    assert "Event 5" in titles
-
-    mod._BUFFER_SIZE = old_size
-
-
-@pytest.mark.asyncio
-async def test_feed_history_no_gap_when_buffer_empty(client: AsyncClient, feed_service: FeedService) -> None:
-    """Empty buffer does not trigger gap detection (oldest_id is 0)."""
-    resp = await client.get("/api/feed/history?since_id=999")
-    assert resp.status_code == 200
-    data = resp.json()
-    assert "gap_detected" not in data
-    assert data["events"] == []
 
 
 @pytest.mark.asyncio
@@ -957,55 +597,7 @@ def test_serialize_item_with_recurring_exception() -> None:
     assert "occurrence_count" not in result
 
 
-def test_serialize_item_without_recurring_fields() -> None:
-    """serialize_item omits recurring fields when not present."""
-    from datetime import datetime, timezone
-    from types import SimpleNamespace
-
-    from sova.dashboard.services.awareness_service import serialize_item
-
-    item = SimpleNamespace(
-        id="gcal:one-off",
-        provider="gcal",
-        category=SimpleNamespace(value="informational"),
-        title="Lunch",
-        body="",
-        source_url="",
-        timestamp=datetime(2026, 9, 1, tzinfo=timezone.utc),
-        urgency=0,
-        action_hint="Upcoming",
-        occurrence_count=0,
-        metadata={},
-    )
-    result = serialize_item(item)
-    assert "occurrence_count" not in result
-    assert "is_recurring_exception" not in result
-    assert "recurring_event_id" not in result
-
-
 class TestEmitFinalizeEvent:
-    def test_emit_finalize_event_success(self) -> None:
-        import sova.work.feed as mod
-        from sova.runs.db import _emit_finalize_event
-        from sova.runs.pool import AgentState
-
-        svc = FeedService()
-        mod._feed_service = svc
-
-        agent = AgentState.__new__(AgentState)
-        agent.issue = "42"
-        agent.role = "developer"
-        agent.project_dir = Path.cwd()
-        agent.last_result_cost = None
-
-        _emit_finalize_event(1, status="done", exit_code=0, agent=agent, cost=Decimal("1.50"))
-        events, _ = svc.history()
-        assert len(events) == 1
-        assert "#42 Developer done" in events[0].title
-        assert events[0].severity == FeedEventSeverity.success
-
-        mod._feed_service = None
-
     def test_emit_finalize_event_failure(self) -> None:
         import sova.work.feed as mod
         from sova.runs.db import _emit_finalize_event

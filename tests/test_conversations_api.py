@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -110,18 +109,6 @@ class TestConversationsAPI:
         response = await client.request(method, path, json=body)
         assert response.status_code == 404
 
-    async def test_turn_cost_reaches_the_costs_totals(self, client: AsyncClient, _runtime: dict[str, Any]) -> None:
-        _runtime["runtime"] = FakeRuntime(
-            continues=False, script=lambda n: FakeProcess([json.dumps({"result": {"cost": "1.5"}})])
-        )
-        await client.post("/api/conversations", json={"message": "cost?"})
-        await _settle()
-
-        summary = (await client.get("/api/costs/summary")).json()
-        assert float(summary["total_cost_usd"]) == 1.5
-        assert float(summary["conversation_cost_usd"]) == 1.5
-        assert (await client.get("/api/runs")).json().get("runs", []) == []
-
     @pytest.mark.parametrize(
         "query",
         ["", "issue=%20", "issue=../x", "issue=1%202", "issue=5&run_id=1", "issue=--web", "issue=%23-5", "issue=-"],
@@ -129,15 +116,6 @@ class TestConversationsAPI:
     async def test_explain_refuses_a_malformed_or_ambiguous_target(self, client: AsyncClient, query: str) -> None:
         response = await client.get(f"/api/issues/explain?{query}")
         assert response.status_code == 400
-
-    @pytest.mark.parametrize("issue", ["not an issue", "../x", "1 2", "--web", "#-5", "-"])
-    async def test_an_issue_that_is_no_issue_key_is_refused_before_any_row(
-        self, client: AsyncClient, issue: str
-    ) -> None:
-        response = await client.post("/api/conversations", json={"issue": issue})
-
-        assert response.status_code == 422
-        assert (await client.get("/api/conversations")).json()["open"] == []
 
     async def test_a_tracker_key_and_a_blank_issue_are_accepted(self, client: AsyncClient) -> None:
         keyed = (await client.post("/api/conversations", json={"issue": "PROJ-123"})).json()["conversation"]

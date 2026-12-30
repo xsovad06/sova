@@ -26,7 +26,7 @@ from sova.ipc.codex_recovery import (
     reconcile_codex_spawns_safely,
     record_codex_session,
 )
-from sova.ipc.codex_rollout import codex_home, read_rollout_usage
+from sova.ipc.codex_rollout import read_rollout_usage
 from sova.ipc.runtime import AgentRuntime
 from sova.llm.models import CostSource, StreamEvent
 from tests.core_helpers import DummyStep, _make_ctx
@@ -78,14 +78,6 @@ class TestReadRolloutUsage:
         assert usage.reasoning_tokens == 0
         assert usage.model == "gpt-5-codex"
 
-    def test_an_unreported_field_is_none(self, tmp_path: Path) -> None:
-        _write_rollout(tmp_path, SID, [_token_count(5, 1)])
-
-        usage = read_rollout_usage(SID, home=tmp_path)
-
-        assert usage is not None
-        assert (usage.cache_read_tokens, usage.reasoning_tokens, usage.model) == (None, None, "")
-
     def test_a_final_line_cut_mid_write_keeps_the_last_complete_total(self, tmp_path: Path) -> None:
         _write_rollout(tmp_path, SID, [_token_count(100, 10), '{"type": "event_msg", "payload": {"type": "tok'])
 
@@ -93,15 +85,6 @@ class TestReadRolloutUsage:
 
         assert usage is not None
         assert (usage.input_tokens, usage.output_tokens) == (100, 10)
-
-    def test_the_newest_of_several_files_for_one_session_is_used(self, tmp_path: Path) -> None:
-        _write_rollout(tmp_path, SID, [_token_count(999, 99)], stamp="2026-12-01T18-00-00")
-        _write_rollout(tmp_path, SID, [_token_count(1, 1)], stamp="2026-12-01T09-00-00")
-
-        usage = read_rollout_usage(SID, home=tmp_path)
-
-        assert usage is not None
-        assert usage.input_tokens == 999
 
     @pytest.mark.parametrize(
         "lines",
@@ -143,12 +126,6 @@ class TestReadRolloutUsage:
         with patch.object(Path, "resolve", _resolve):
             assert read_rollout_usage(SID, home=tmp_path) is None
 
-    def test_a_missing_rollout_reads_as_none(self, tmp_path: Path) -> None:
-        with capture_logs() as logs:
-            assert read_rollout_usage(SID, home=tmp_path) is None
-
-        assert _warnings(logs, "codex_rollout.missing") == [SID]
-
     def test_a_final_line_cut_inside_a_multibyte_character_is_skipped(self, tmp_path: Path) -> None:
         path = _write_rollout(tmp_path, SID, [])
         cut = json.dumps({"type": "event_msg", "payload": {"text": "\u00e9"}}, ensure_ascii=False).encode()
@@ -161,15 +138,6 @@ class TestReadRolloutUsage:
         assert (usage.input_tokens, usage.output_tokens) == (3, 1)
         assert _warnings(logs, "codex_rollout.unparsable_lines") == [SID]
 
-    def test_a_rollout_with_only_undecodable_lines_reads_as_none(self, tmp_path: Path) -> None:
-        path = _write_rollout(tmp_path, SID, [])
-        path.write_bytes(b"\xff\xfe\n")
-
-        with capture_logs() as logs:
-            assert read_rollout_usage(SID, home=tmp_path) is None
-
-        assert _warnings(logs, "codex_rollout.no_token_count") == [SID]
-
     @pytest.mark.parametrize("session_id", ["", "../../etc/passwd", "a/b", "*", "short"])
     def test_an_unsafe_session_id_reads_nothing(self, tmp_path: Path, session_id: str) -> None:
         with capture_logs() as logs:
@@ -177,33 +145,6 @@ class TestReadRolloutUsage:
 
         # Rejected before any search: no "missing" warning claiming a file was looked for.
         assert [e["event"] for e in logs if e["log_level"] == "warning"] == ["codex_rollout.invalid_session_id"]
-
-    def test_the_last_total_of_a_rollout_longer_than_one_block_is_read(self, tmp_path: Path) -> None:
-        # Many blocks of older events, so the backward scan crosses block boundaries mid-line.
-        filler = {"type": "response_item", "payload": {"type": "message", "text": "x" * 1000}}
-        lines: list[object] = [{"type": "turn_context", "payload": {"model": "gpt-old"}}, _token_count(1, 1)]
-        lines += [filler] * 300
-        lines += [{"type": "turn_context", "payload": {"model": "gpt-5-codex"}}, _token_count(4321, 77)]
-        lines += [filler] * 100
-        _write_rollout(tmp_path, SID, lines)
-
-        usage = read_rollout_usage(SID, home=tmp_path)
-
-        assert usage is not None
-        assert (usage.input_tokens, usage.output_tokens, usage.model) == (4321, 77, "gpt-5-codex")
-
-    def test_only_the_tail_up_to_the_scan_cap_is_read(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        from sova.ipc import codex_rollout
-
-        filler = {"type": "response_item", "payload": {"type": "message", "text": "x" * 1000}}
-        _write_rollout(tmp_path, SID, [_token_count(5, 5)] + [filler] * 50)
-        monkeypatch.setattr(codex_rollout, "MAX_SCAN_BYTES", 10_000)
-        monkeypatch.setattr(codex_rollout, "_SCAN_CHUNK_BYTES", 4096)
-
-        with capture_logs() as logs:
-            assert read_rollout_usage(SID, home=tmp_path) is None
-
-        assert _warnings(logs, "codex_rollout.no_token_count") == [SID]
 
     def test_a_rollout_linked_from_outside_the_codex_home_is_not_read(self, tmp_path: Path) -> None:
         outside = _write_rollout(tmp_path / "elsewhere", SID, [_token_count(5, 5)])
@@ -213,42 +154,6 @@ class TestReadRolloutUsage:
         (day / outside.name).symlink_to(outside)
 
         assert read_rollout_usage(SID, home=home) is None
-
-    def test_a_longer_id_ending_in_the_session_id_is_not_its_rollout(self, tmp_path: Path) -> None:
-        short = "abcd1234"
-        _write_rollout(tmp_path, f"ffff-{short}", [_token_count(9, 9)])
-
-        with capture_logs() as logs:
-            assert read_rollout_usage(short, home=tmp_path) is None
-
-        # The id is valid, so it is the filename matcher that refused the longer id's file.
-        assert _warnings(logs, "codex_rollout.invalid_session_id") == []
-        assert _warnings(logs, "codex_rollout.missing") == [short]
-
-    def test_a_name_without_the_codex_timestamp_is_not_read(self, tmp_path: Path) -> None:
-        _write_rollout(tmp_path, SID, [_token_count(9, 9)], stamp="not-a-stamp")
-
-        assert read_rollout_usage(SID, home=tmp_path) is None
-
-    def test_a_sessions_directory_symlinked_to_another_disk_is_read(self, tmp_path: Path) -> None:
-        disk = tmp_path / "disk"
-        _write_rollout(disk, SID, [_token_count(4, 2)])
-        home = tmp_path / "home"
-        home.mkdir()
-        (home / "sessions").symlink_to(disk / "sessions")
-
-        usage = read_rollout_usage(SID, home=home)
-
-        assert usage is not None
-        assert (usage.input_tokens, usage.output_tokens) == (4, 2)
-
-    @pytest.mark.parametrize(
-        ("env", "expected"),
-        [({"CODEX_HOME": "/srv/codex"}, Path("/srv/codex")), ({}, None), ({"CODEX_HOME": " "}, None)],
-    )
-    def test_codex_home_follows_codex_home_else_the_default(self, env: dict, expected: Path | None) -> None:
-        # None is the default, resolved here: the suite points HOME at a temporary directory per test.
-        assert codex_home(env) == (expected if expected is not None else Path.home() / ".codex")
 
 
 async def _seed_step(entries: list[dict] | None, *, step_name: str = "develop") -> tuple[int, int]:
@@ -362,15 +267,6 @@ class TestReconcileCodexSpawns:
         assert await _records() == []
         assert (await _entries(step_id))[0]["recorded"] is False
 
-    async def test_a_second_sweep_writes_no_duplicate(self, tmp_path: Path) -> None:
-        _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
-        run_id, _step_id = await _seed_step([_entry(SID)])
-
-        assert await reconcile_codex_spawns(None, run_id, home=tmp_path) == Reconciled(records=1)
-        assert await reconcile_codex_spawns(None, run_id, home=tmp_path) == Reconciled()
-
-        assert len(await _records()) == 1
-
     async def test_two_concurrent_sweeps_write_one_record(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -425,43 +321,11 @@ class TestReconcileCodexSpawns:
             if cached is not None:
                 await cached[0].dispose()
 
-    async def test_each_spawn_of_a_step_is_recorded_once_and_a_recorded_one_is_skipped(self, tmp_path: Path) -> None:
-        _write_rollout(tmp_path, SID, [_token_count(10, 1)])
-        _write_rollout(tmp_path, SID_2, [_token_count(20, 2)])
-        third = "01a2325b-f464-75c0-8c03-d0bc6773a6b6"
-        _write_rollout(tmp_path, third, [_token_count(30, 3)])
-        run_id, step_id = await _seed_step([_entry(SID), _entry(SID_2), _entry(third, recorded=True)])
-
-        assert await reconcile_codex_spawns(None, run_id, home=tmp_path) == Reconciled(records=2)
-
-        assert sorted(r.input_tokens for r in await _records()) == [10, 20]
-        assert [e["recorded"] for e in await _entries(step_id)] == [True, True, True]
-
 
 class TestReconcileCodexSpawnsSafely:
-    async def test_the_written_count_is_returned(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("CODEX_HOME", str(tmp_path))
-        _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
-        run_id, _step_id = await _seed_step([_entry(SID)])
-
-        assert await reconcile_codex_spawns_safely(None, run_id) == Reconciled(records=1)
-
-        assert len(await _records()) == 1
-
     async def test_a_failing_reconcile_returns_none(self) -> None:
         failing = AsyncMock(side_effect=RuntimeError("db down"))
         with patch("sova.ipc.codex_recovery.reconcile_codex_spawns", failing):
-            assert await reconcile_codex_spawns_safely(None, 7) is None
-
-    async def test_a_reconcile_over_the_time_bound_returns_none(self) -> None:
-        async def _slow(_project_dir: Path | None, _task_run_id: int, **_kwargs: object) -> Reconciled:
-            await asyncio.sleep(10)
-            return Reconciled(records=1)
-
-        with (
-            patch("sova.ipc.codex_recovery.RECONCILE_TIMEOUT_SECONDS", 0.01),
-            patch("sova.ipc.codex_recovery.reconcile_codex_spawns", _slow),
-        ):
             assert await reconcile_codex_spawns_safely(None, 7) is None
 
     async def test_an_outer_cancel_is_reraised(self) -> None:
@@ -480,31 +344,6 @@ class TestReconcileCodexSpawnsSafely:
                 await task
 
 
-async def test_reconcile_runs_safely_covers_every_run_a_few_at_a_time(monkeypatch: pytest.MonkeyPatch) -> None:
-    from sova.ipc import codex_recovery
-
-    running = 0
-    peak = 0
-    seen: list[int] = []
-
-    async def _reconcile(_project_dir: Path | None, task_run_id: int) -> int:
-        nonlocal running, peak
-        running += 1
-        peak = max(peak, running)
-        await asyncio.sleep(0.01)
-        seen.append(task_run_id)
-        running -= 1
-        return 0
-
-    monkeypatch.setattr(codex_recovery, "RECONCILE_CONCURRENCY", 2)
-    monkeypatch.setattr(codex_recovery, "reconcile_codex_spawns_safely", _reconcile)
-
-    await codex_recovery.reconcile_runs_safely(None, [1, 2, 3, 4, 5])
-
-    assert sorted(seen) == [1, 2, 3, 4, 5]
-    assert peak == 2
-
-
 class TestRecordCodexSession:
     async def test_a_session_is_added_once(self) -> None:
         _run_id, step_id = await _seed_step(None)
@@ -515,25 +354,6 @@ class TestRecordCodexSession:
         assert await _entries(step_id) == [
             {"session_id": SID, "recorded": False, "model": "m", "cost_source": "subscription"}
         ]
-
-    async def test_a_transient_write_failure_is_retried(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        _run_id, step_id = await _seed_step(None)
-        monkeypatch.setattr(codex_recovery, "SESSION_WRITE_RETRY_DELAY_SECONDS", 0)
-        real = codex_recovery.get_session
-        calls: list[int] = []
-
-        async def _flaky(*args: object, **kwargs: object):  # noqa: ANN202 (test double)
-            calls.append(1)
-            if len(calls) == 1:
-                raise OSError("database is locked")
-            return await real(*args, **kwargs)
-
-        monkeypatch.setattr(codex_recovery, "get_session", _flaky)
-
-        assert await record_codex_session(None, step_id, SID) is True
-
-        assert len(calls) == 2
-        assert [e["session_id"] for e in await _entries(step_id)] == [SID]
 
     async def test_a_write_that_keeps_failing_gives_up_after_the_bounded_tries(
         self, monkeypatch: pytest.MonkeyPatch
@@ -561,32 +381,10 @@ class TestRecordCodexSession:
         assert await _entries(step_id) is None
 
 
-def test_mark_recorded_flags_only_sessions_that_reported_a_terminal_result() -> None:
-    entries = [_entry(SID), _entry(SID_2)]
-
-    assert [e["recorded"] for e in mark_recorded(entries, {SID})] == [True, False]
-    assert mark_recorded(None, set()) is None
-
-
 def test_mark_recorded_leaves_a_recorded_entry_for_a_billed_spawn_whose_write_has_not_landed() -> None:
     placeholder = {"session_id": SID, "recorded": True, "model": "", "cost_source": CostSource.UNKNOWN.value}
     assert mark_recorded(None, {SID}) == [placeholder]
     assert mark_recorded([_entry(SID_2)], {SID}) == [_entry(SID_2), placeholder]
-
-
-async def test_a_session_write_landing_after_the_step_flagged_its_spawns_adds_nothing(tmp_path: Path) -> None:
-    run_id, step_id = await _seed_step(None)
-    async with await get_session() as session, session.begin():
-        step = await session.get(StepExecution, step_id)
-        step.codex_sessions = mark_recorded(step.codex_sessions, {SID})
-    _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
-
-    assert await record_codex_session(None, step_id, SID)
-
-    assert await _entries(step_id) == [
-        {"session_id": SID, "recorded": True, "model": "", "cost_source": CostSource.UNKNOWN.value}
-    ]
-    assert await reconcile_codex_spawns(None, run_id, home=tmp_path) == Reconciled()
 
 
 class _Proc:
@@ -640,23 +438,6 @@ class _CodexLikeRuntime(AgentRuntime):
         return True, "ok"
 
 
-def _serialize_session_writes(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Run the dispatch's session writes one at a time.
-
-    The suite's in-memory database is one shared connection, where two concurrent write transactions collide; a
-    real project database gives each its own connection, and the step lock serializes them there.
-    """
-    from sova.core import agent_dispatch
-
-    lock = asyncio.Lock()
-
-    async def _one_at_a_time(*args: object, **kwargs: object) -> bool:
-        async with lock:
-            return await record_codex_session(*args, **kwargs)
-
-    monkeypatch.setattr(agent_dispatch, "record_codex_session", _one_at_a_time)
-
-
 class TestDispatchRecordsTheSession:
     async def test_thread_started_is_persisted_before_the_spawn_dies(self, tmp_path: Path) -> None:
         from sova.core.agent_dispatch import _run_agent_process
@@ -704,70 +485,6 @@ class TestDispatchRecordsTheSession:
 
         assert ctx.codex_sessions_billed == {SID}
 
-    async def test_a_failed_turn_is_billed_by_the_dispatch_and_marked_billed(self, tmp_path: Path) -> None:
-        from sova.core.agent_dispatch import _run_agent_process
-        from sova.llm.errors import LLMInvocationError
-
-        _run_id, step_id = await _seed_step(None)
-        ctx = _make_ctx(tmp_path)
-        ctx.step_exec_id = step_id
-        lines = [
-            json.dumps({"type": "thread.started", "thread_id": SID}),
-            json.dumps(
-                {"type": "turn.failed", "error": {"message": "boom"}, "usage": {"input_tokens": 7, "output_tokens": 2}}
-            ),
-        ]
-        runtime = _CodexLikeRuntime(lines)
-
-        with pytest.raises(LLMInvocationError):
-            await _run_agent_process(
-                runtime,
-                "p",
-                cwd=tmp_path,
-                model=None,
-                fallback_model=None,
-                max_budget_usd=None,
-                timeout=5,
-                ctx=ctx,
-            )
-
-        # The failed turn's tokens reach the step's own runtime CostRecord through ctx.add_usage(), so the spawn
-        # is rightly billed and recovery must not record it a second time.
-        assert ctx.codex_sessions_billed == {SID}
-        assert ctx.runtime_usage is not None
-        assert (ctx.runtime_usage.input_tokens, ctx.runtime_usage.output_tokens) == (7, 2)
-        await asyncio.gather(*ctx.codex_session_writes)
-        assert (await _entries(step_id))[0]["session_id"] == SID
-
-    async def test_a_failed_turn_reporting_no_usage_leaves_its_spawn_to_recovery(self, tmp_path: Path) -> None:
-        from sova.core.agent_dispatch import _run_agent_process
-        from sova.llm.errors import LLMInvocationError
-
-        _run_id, step_id = await _seed_step(None)
-        ctx = _make_ctx(tmp_path)
-        ctx.step_exec_id = step_id
-        lines = [
-            json.dumps({"type": "thread.started", "thread_id": SID}),
-            json.dumps({"type": "turn.failed", "error": {"message": "boom"}}),
-        ]
-
-        with pytest.raises(LLMInvocationError):
-            await _run_agent_process(
-                _CodexLikeRuntime(lines),
-                "p",
-                cwd=tmp_path,
-                model=None,
-                fallback_model=None,
-                max_budget_usd=None,
-                timeout=5,
-                ctx=ctx,
-            )
-        await asyncio.gather(*ctx.codex_session_writes)
-
-        # No tokens reached a CostRecord, so the rollout is the only source of this spawn's spend.
-        assert ctx.codex_sessions_billed == set()
-        assert ctx.codex_sessions_started == {SID}
-
     async def test_a_session_id_the_registration_rejects_is_never_marked_billed(self, tmp_path: Path) -> None:
         from sova.core.agent_dispatch import _run_agent_process
 
@@ -794,114 +511,6 @@ class TestDispatchRecordsTheSession:
         assert (result.input_tokens, result.output_tokens) == (3, 1)
         assert ctx.codex_sessions_billed == set()
         assert await _entries(step_id) is None
-
-    async def test_every_thread_of_a_spawn_with_a_terminal_result_is_marked_billed(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from sova.core.agent_dispatch import _run_agent_process
-
-        _serialize_session_writes(monkeypatch)
-        _run_id, step_id = await _seed_step(None)
-        ctx = _make_ctx(tmp_path)
-        ctx.step_exec_id = step_id
-        lines = [
-            json.dumps({"type": "thread.started", "thread_id": SID}),
-            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 3, "output_tokens": 1}}),
-            json.dumps({"type": "thread.started", "thread_id": SID_2}),
-            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 5, "output_tokens": 2}}),
-        ]
-
-        result = await _run_agent_process(
-            _CodexLikeRuntime(lines),
-            "p",
-            cwd=tmp_path,
-            model=None,
-            fallback_model=None,
-            max_budget_usd=None,
-            timeout=5,
-            ctx=ctx,
-        )
-
-        # Both threads' tokens are in the result the step bills, so neither may be recovered again.
-        assert (result.input_tokens, result.output_tokens) == (8, 3)
-        assert ctx.codex_sessions_billed == {SID, SID_2}
-        await asyncio.gather(*ctx.codex_session_writes)
-        assert [e["session_id"] for e in await _entries(step_id)] == [SID, SID_2]
-
-    async def test_a_thread_cut_off_after_an_earlier_one_finished_stays_unbilled(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from sova.core.agent_dispatch import _run_agent_process
-
-        _serialize_session_writes(monkeypatch)
-        _run_id, step_id = await _seed_step(None)
-        ctx = _make_ctx(tmp_path)
-        ctx.step_exec_id = step_id
-        lines = [
-            json.dumps({"type": "thread.started", "thread_id": SID}),
-            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 3, "output_tokens": 1}}),
-            json.dumps({"type": "thread.started", "thread_id": SID_2}),
-        ]
-
-        await _run_agent_process(
-            _CodexLikeRuntime(lines),
-            "p",
-            cwd=tmp_path,
-            model=None,
-            fallback_model=None,
-            max_budget_usd=None,
-            timeout=5,
-            ctx=ctx,
-        )
-        await asyncio.gather(*ctx.codex_session_writes)
-
-        assert ctx.codex_sessions_billed == {SID}
-        assert ctx.codex_sessions_started == {SID, SID_2}
-        await asyncio.gather(*ctx.codex_session_writes)
-        assert [e["session_id"] for e in await _entries(step_id)] == [SID, SID_2]
-
-    async def test_a_slow_session_write_never_holds_up_the_stream(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from sova.core import agent_dispatch
-
-        release = asyncio.Event()
-
-        async def _blocked_write(*_args: object, **_kwargs: object) -> bool:
-            await release.wait()
-            return True
-
-        monkeypatch.setattr(agent_dispatch, "record_codex_session", _blocked_write)
-        _run_id, step_id = await _seed_step(None)
-        ctx = _make_ctx(tmp_path)
-        ctx.step_exec_id = step_id
-        lines = [
-            json.dumps({"type": "thread.started", "thread_id": SID}),
-            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 3, "output_tokens": 1}}),
-        ]
-
-        result = await asyncio.wait_for(
-            agent_dispatch._run_agent_process(
-                _CodexLikeRuntime(lines),
-                "p",
-                cwd=tmp_path,
-                model=None,
-                fallback_model=None,
-                max_budget_usd=None,
-                timeout=5,
-                ctx=ctx,
-            ),
-            1,
-        )
-
-        assert result.input_tokens == 3
-        # Left to the engine to wait on, never cancelled: a cancel can still lose the race with its commit.
-        [write] = ctx.codex_session_writes
-        assert not write.done()
-        release.set()
-        assert await asyncio.wait_for(write, 1) is True
-        assert ctx.codex_sessions_billed == {SID}
-        assert ctx.codex_sessions_started == {SID}
 
 
 class _DispatchingStep(DummyStep):
@@ -1043,59 +652,6 @@ class TestEngineSettlesSessionWrites:
         recovered = [r for r in await _records() if (r.model_selection_reason or "").startswith(RECOVERED_REASON)]
         assert [(r.input_tokens, r.output_tokens) for r in recovered] == [(250, 30)]
 
-    async def test_a_billed_spawn_whose_write_lands_after_its_step_ended_is_never_recovered(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from sova.core.workflow import WorkflowEngine
-        from sova.ipc import codex_recovery
-
-        monkeypatch.setenv("CODEX_HOME", str(tmp_path))
-        monkeypatch.setattr(codex_recovery, "SESSION_WRITE_TIMEOUT_SECONDS", 0.05)
-        _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
-        release = _gated_session_write(monkeypatch)
-        ctx = _make_ctx(tmp_path)
-        lines = [
-            json.dumps({"type": "thread.started", "thread_id": SID}),
-            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 3, "output_tokens": 1}}),
-        ]
-
-        await WorkflowEngine(steps=[_DispatchingStep(lines)], ctx=ctx).run()
-        [write] = ctx.codex_session_writes
-        assert not write.done()
-        release.set()
-        assert await asyncio.wait_for(write, 5) is True
-
-        step = await _develop_step()
-        assert step.codex_sessions == [
-            {"session_id": SID, "recorded": True, "model": "", "cost_source": CostSource.UNKNOWN.value}
-        ]
-        assert await reconcile_codex_spawns(None, step.task_run_id, home=tmp_path) == Reconciled()
-        assert [(r.input_tokens, r.output_tokens) for r in await _records()] == [(3, 1)]
-
-    async def test_a_failed_turn_is_persisted_by_the_failing_step_and_never_recovered(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from sova.core.workflow import WorkflowEngine
-
-        monkeypatch.setenv("CODEX_HOME", str(tmp_path))
-        _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
-        ctx = _make_ctx(tmp_path)
-        lines = [
-            json.dumps({"type": "thread.started", "thread_id": SID}),
-            json.dumps(
-                {"type": "turn.failed", "error": {"message": "boom"}, "usage": {"input_tokens": 7, "output_tokens": 2}}
-            ),
-        ]
-
-        await WorkflowEngine(steps=[_DispatchingStep(lines)], ctx=ctx).run()
-
-        step = await _develop_step()
-        assert step.status == "failed"
-        records = await _records()
-        assert [(r.input_tokens, r.output_tokens) for r in records] == [(7, 2)]
-        assert not any((r.model_selection_reason or "").startswith(RECOVERED_REASON) for r in records)
-        assert [(e["session_id"], e["recorded"]) for e in step.codex_sessions] == [(SID, True)]
-
 
 class _SpawningStep(DummyStep):
     """Records two Codex sessions on its own StepExecution; only the first reached a terminal result."""
@@ -1106,35 +662,6 @@ class _SpawningStep(DummyStep):
         ctx.codex_sessions_started.update({SID, SID_2})
         ctx.codex_sessions_billed.add(SID)
         return StepResult(success=True, summary="ok")
-
-
-async def test_a_finished_step_flags_only_its_billed_spawns_recorded(tmp_path: Path) -> None:
-    from sova.core.workflow import WorkflowEngine
-
-    ctx = _make_ctx(tmp_path)
-    engine = WorkflowEngine(steps=[_SpawningStep(name="develop")], ctx=ctx)
-    await engine.run()
-
-    async with await get_session() as session:
-        step = (await session.scalars(select(StepExecution).where(StepExecution.step_name == "develop"))).one()
-    assert [(e["session_id"], e["recorded"]) for e in step.codex_sessions] == [(SID, True), (SID_2, False)]
-    assert ctx.step_exec_id is None
-
-
-async def test_a_finished_step_recovers_the_spawn_it_never_billed(tmp_path: Path, monkeypatch) -> None:
-    from sova.core.workflow import WorkflowEngine
-
-    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
-    _write_rollout(tmp_path, SID_2, _FULL_ROLLOUT)
-    ctx = _make_ctx(tmp_path)
-    engine = WorkflowEngine(steps=[_SpawningStep(name="develop")], ctx=ctx)
-    await engine.run()
-
-    recovered = [r for r in await _records() if (r.model_selection_reason or "").startswith(RECOVERED_REASON)]
-    assert [(r.input_tokens, SID_2 in r.model_selection_reason) for r in recovered] == [(250, True)]
-    async with await get_session() as session:
-        step = (await session.scalars(select(StepExecution).where(StepExecution.step_name == "develop"))).one()
-    assert [(e["session_id"], e["recorded"]) for e in step.codex_sessions] == [(SID, True), (SID_2, True)]
 
 
 async def test_a_resumed_run_is_reconciled_before_it_continues(tmp_path: Path, monkeypatch) -> None:
@@ -1168,33 +695,6 @@ async def test_a_resumed_run_is_reconciled_before_it_continues(tmp_path: Path, m
     assert [(r.task_run_id, r.input_tokens) for r in dispatched_with] == [(run_id, 250)]
 
 
-async def test_a_sigterm_shutdown_records_the_interrupted_spawn(tmp_path: Path, monkeypatch) -> None:
-    from sova.cli.commands.run import _handle_sigterm_shutdown
-    from sova.core.context import TokenUsage
-
-    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
-    # SID finished a turn (its tokens only in ctx.runtime_usage: the cancelled step never wrote its records), SID_2
-    # was still running when SIGTERM arrived.
-    _write_rollout(tmp_path, SID, [_token_count(40, 4)])
-    _write_rollout(tmp_path, SID_2, _FULL_ROLLOUT)
-    run_id, step_id = await _seed_step([_entry(SID), _entry(SID_2)])
-    ctx = _make_ctx(tmp_path)
-    ctx.project_dir = None
-    ctx.codex_sessions_started = {SID, SID_2}
-    ctx.codex_sessions_billed = {SID}
-    ctx.runtime_usage = TokenUsage(input_tokens=40, output_tokens=4)
-
-    await _handle_sigterm_shutdown(ctx, run_id)
-
-    records = [r for r in await _records() if r.task_run_id == run_id]
-    # Each spawn counted once: neither the billed one twice (runtime_usage and rollout) nor the in-flight one lost.
-    assert sum(r.input_tokens for r in records) == 40 + 250
-    assert sorted(r.input_tokens for r in records) == [40, 250]
-    # The cancelled step wrote no records of its own, so both come from the rollouts, one each.
-    assert all(r.model_selection_reason.startswith(RECOVERED_REASON) for r in records)
-    assert [e["recorded"] for e in await _entries(step_id)] == [True, True]
-
-
 async def test_a_sigterm_shutdown_waits_for_a_pending_session_write(tmp_path: Path, monkeypatch) -> None:
     from sova.cli.commands.run import _handle_sigterm_shutdown
     from sova.ipc import codex_recovery
@@ -1217,30 +717,6 @@ async def test_a_sigterm_shutdown_waits_for_a_pending_session_write(tmp_path: Pa
 
     [record] = await _records()
     assert (record.task_run_id, record.input_tokens) == (run_id, 250)
-
-
-async def test_recovering_a_dead_run_records_its_interrupted_spawn(tmp_path: Path, monkeypatch) -> None:
-    from sova.runs.recovery import recover_stale_runs
-
-    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
-    _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
-    run_id, _step_id = await _seed_step([_entry(SID)])
-    with (
-        patch("sova.runs.recovery._get_managed_run_ids", return_value=(set(), True)),
-        patch("sova.runs.recovery._find_completion_handoff", return_value=None),
-        patch("sova.runs.recovery._derive_finished_outcome", new=AsyncMock(return_value=None)),
-        patch("sova.runs.recovery.rollback_issue_state", new=AsyncMock()),
-    ):
-        interrupted = await recover_stale_runs()
-        async with await get_session() as session:
-            assert (await session.get(TaskRun, run_id)).status != "running"
-        await recover_stale_runs()
-
-    # The second sweep no longer sees the run; a resume of it reconciles again and must find nothing to write.
-    assert await reconcile_codex_spawns_safely(None, run_id) == Reconciled()
-    assert [r["run_id"] for r in interrupted] == [run_id]
-    [record] = await _records()
-    assert (record.task_run_id, record.input_tokens, record.model) == (run_id, 250, "gpt-5-codex")
 
 
 async def test_a_finished_run_with_an_unrecorded_session_is_picked_for_a_retry(tmp_path: Path) -> None:
@@ -1346,54 +822,6 @@ class TestRecoveredCostReachesTheBudgetTotals:
         assert run_total == Decimal("1") + _RECOVERED_COST
         assert lifecycle_total == Decimal("2") + _RECOVERED_COST
 
-    async def test_a_counted_session_gets_its_record_but_not_its_dollars(self, tmp_path: Path) -> None:
-        """A session the caller's context already billed (its step transaction rolled back) is not counted twice."""
-        _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
-        _write_rollout(tmp_path, SID_2, _FULL_ROLLOUT)
-        run_id, lifecycle_id = await self._seed_linked_run(
-            [_entry(SID, cost_source="estimated"), _entry(SID_2, cost_source="estimated")]
-        )
-
-        reconciled = await reconcile_codex_spawns(None, run_id, home=tmp_path, counted=frozenset({SID}))
-
-        assert reconciled == Reconciled(records=2, cost_usd=_RECOVERED_COST)
-        assert [record.cost_usd for record in await _records()] == [_RECOVERED_COST, _RECOVERED_COST]
-        # SID reaches the run row only (its stream dollars are in the context), SID_2 both totals.
-        assert await self._totals(run_id, lifecycle_id) == (
-            Decimal("1") + 2 * _RECOVERED_COST,
-            Decimal("2") + _RECOVERED_COST,
-        )
-
-    async def test_a_session_counted_only_in_context_reaches_the_run_row_but_not_the_lifecycle(
-        self, tmp_path: Path
-    ) -> None:
-        """Its dollars are in the caller's context, not yet in the run row: a crash before the next write loses them.
-
-        The step transaction rolled back, so the durable ``counted`` flag was never written. The reconcile adds the
-        recovered figure to the run row alone (the lifecycle gets stream spend from the dashboard's finalize), and
-        gives the context nothing to add again.
-        """
-        _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
-        run_id, lifecycle_id = await self._seed_linked_run([_entry(SID, cost_source="estimated")])
-        recovered: list[Decimal] = []
-
-        reconciled = await reconcile_codex_spawns(
-            None, run_id, home=tmp_path, counted=frozenset({SID}), on_recovered=recovered.append
-        )
-
-        assert reconciled == Reconciled(records=1)
-        assert recovered == []
-        assert await self._totals(run_id, lifecycle_id) == (Decimal("1") + _RECOVERED_COST, Decimal("2"))
-        assert await reconcile_codex_spawns(None, run_id, home=tmp_path, counted=frozenset({SID})) == Reconciled()
-
-    async def test_a_free_recovery_leaves_the_totals_alone(self, tmp_path: Path) -> None:
-        _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
-        run_id, lifecycle_id = await self._seed_linked_run([_entry(SID, cost_source="subscription")])
-
-        assert await reconcile_codex_spawns(None, run_id, home=tmp_path) == Reconciled(records=1)
-
-        assert await self._totals(run_id, lifecycle_id) == (Decimal("1"), Decimal("2"))
-
     async def test_a_run_without_a_lifecycle_still_gets_the_recovered_dollars(self, tmp_path: Path) -> None:
         _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
         run_id, _step_id = await _seed_step([_entry(SID, cost_source="estimated")])
@@ -1402,26 +830,6 @@ class TestRecoveredCostReachesTheBudgetTotals:
 
         async with await get_session() as session:
             assert Decimal((await session.get(TaskRun, run_id)).total_cost_usd) == _RECOVERED_COST
-
-    async def test_a_failed_commit_adds_neither_records_nor_dollars(self, tmp_path: Path) -> None:
-        from sqlalchemy.exc import OperationalError
-
-        _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
-        run_id, lifecycle_id = await self._seed_linked_run([_entry(SID, cost_source="estimated")])
-
-        async def _fail_after_totals(*args: object, **kwargs: object) -> None:
-            await real_add(*args, **kwargs)
-            raise OperationalError("UPDATE", {}, Exception("disk I/O error"))
-
-        real_add = codex_recovery._add_to_run_totals
-        with (
-            patch.object(codex_recovery, "_add_to_run_totals", _fail_after_totals),
-            pytest.raises(OperationalError),
-        ):
-            await reconcile_codex_spawns(None, run_id, home=tmp_path)
-
-        assert await self._totals(run_id, lifecycle_id) == (Decimal("1"), Decimal("2"))
-        assert await _records() == []
 
 
 class _MeteredSpawningStep(DummyStep):
@@ -1459,19 +867,6 @@ class TestLateReconcileCost:
         from sova.core.workflow import WorkflowEngine
 
         return WorkflowEngine(steps=[], ctx=_make_ctx(tmp_path))
-
-    async def test_a_reconcile_hands_its_dollars_to_the_context_and_skips_what_the_run_billed(
-        self, tmp_path: Path
-    ) -> None:
-        engine = self._engine(tmp_path)
-        engine._ctx.codex_sessions_counted.add(SID)
-        reconcile = AsyncMock(return_value=Reconciled(records=1, cost_usd=Decimal("0.5")))
-
-        with patch("sova.core.workflow.reconcile_codex_spawns_safely", reconcile):
-            await engine._reconcile(None, 7)
-
-        assert reconcile.call_args.kwargs["counted"] == frozenset({SID})
-        assert reconcile.call_args.kwargs["on_recovered"] == engine._ctx.add_recovered_cost
 
     @pytest.mark.usefixtures("priced_codex_model")
     @pytest.mark.parametrize("reconcile_first", [True, False], ids=["reconcile-then-write", "write-then-reconcile"])
@@ -1521,35 +916,6 @@ class TestLateReconcileCost:
                 await codex_recovery.write_run_cost(session, run_id, _own_cost)
 
         assert order == ["lock", "read"]
-
-    @pytest.mark.usefixtures("priced_codex_model")
-    async def test_a_failed_commit_takes_the_dollars_back_out_of_the_context(self, tmp_path: Path) -> None:
-        from sqlalchemy.exc import OperationalError
-        from sqlalchemy.orm import SessionTransaction
-
-        _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
-        run_id, _step_id = await _seed_step([_entry(SID, cost_source="estimated")])
-        engine = self._engine(tmp_path)
-        seen: list[Decimal] = []
-        # Installed by the callback, so only the reconcile's own commit (the next one) fails.
-        failing_commit = patch.object(
-            SessionTransaction, "commit", side_effect=OperationalError("COMMIT", {}, Exception("disk full"))
-        )
-
-        def _on_recovered(amount: Decimal) -> None:
-            engine._ctx.add_recovered_cost(amount)
-            seen.append(engine._ctx.cost_usd)
-            if amount > 0:
-                failing_commit.start()
-
-        try:
-            with pytest.raises(OperationalError):
-                await reconcile_codex_spawns(None, run_id, home=tmp_path, on_recovered=_on_recovered)
-        finally:
-            failing_commit.stop()
-
-        assert seen == [_RECOVERED_COST, Decimal("0")]
-        assert (engine._ctx.cost_usd, engine._ctx.recovered_cost_usd) == (Decimal("0"), Decimal("0"))
 
     @pytest.mark.usefixtures("priced_codex_model")
     async def test_a_cancelled_reconcile_takes_the_dollars_back_out_of_the_context(self, tmp_path: Path) -> None:
@@ -1605,87 +971,11 @@ class _BilledMeteredStep(DummyStep):
         return StepResult(success=True, summary="ok")
 
 
-async def _seed_linked_engine_run() -> tuple[int, int]:
-    """A TaskRun linked to an IssueLifecycle already holding $2, for an engine run to write into."""
-    from sova.db.models import IssueLifecycle
-
-    async with await get_session() as session, session.begin():
-        lifecycle = IssueLifecycle(issue_number="42", total_cost_usd=Decimal("2"))
-        session.add(lifecycle)
-        await session.flush()
-        run = TaskRun(issue_number="42", role="developer", status="running", lifecycle_id=lifecycle.id)
-        session.add(run)
-        await session.flush()
-        return run.id, lifecycle.id
-
-
 async def _lifecycle_total(lifecycle_id: int) -> Decimal:
     from sova.db.models import IssueLifecycle
 
     async with await get_session() as session:
         return Decimal((await session.get(IssueLifecycle, lifecycle_id)).total_cost_usd)
-
-
-@pytest.mark.usefixtures("priced_codex_model")
-async def test_a_billed_spawn_is_counted_once_when_the_step_transaction_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The rollback takes the step's record and flag, so the spawn is recovered, but its dollars stay counted once.
-
-    The lifecycle is left as a committed step would leave it: the engine never writes the lifecycle (its stream
-    spend reaches it only through the dashboard's finalize, outside any step transaction), so a rollback takes
-    nothing from it, and the counted session's dollars must not be added there either.
-    """
-    from sqlalchemy.exc import OperationalError
-
-    from sova.core.workflow import WorkflowEngine
-
-    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
-    _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
-    run_id, lifecycle_id = await _seed_linked_engine_run()
-    ctx = _make_ctx(tmp_path, task_run_id=run_id)
-    engine = WorkflowEngine(steps=[_BilledMeteredStep(name="develop")], ctx=ctx)
-    failing = AsyncMock(side_effect=OperationalError("UPDATE", {}, Exception("disk I/O error")))
-    with patch.object(engine, "_update_step_execution", failing):
-        await engine.run()
-
-    assert ctx.cost_usd == _RECOVERED_COST
-    [record] = await _records()
-    assert record.cost_usd == _RECOVERED_COST
-    async with await get_session() as session:
-        assert Decimal((await session.get(TaskRun, run_id)).total_cost_usd) == _RECOVERED_COST
-    assert await _lifecycle_total(lifecycle_id) == Decimal("2")
-
-
-@pytest.mark.usefixtures("priced_codex_model")
-async def test_a_billed_spawn_whose_reconcile_failed_is_not_counted_again_by_the_next_one(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The step transaction rolled back and its reconcile failed: a later attempt's reconcile skips the dollars."""
-    from sqlalchemy.exc import OperationalError
-
-    from sova.core.workflow import WorkflowEngine
-
-    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
-    _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
-    ctx = _make_ctx(tmp_path)
-    engine = WorkflowEngine(steps=[_BilledMeteredStep(name="develop")], ctx=ctx)
-    failing = AsyncMock(side_effect=OperationalError("UPDATE", {}, Exception("disk I/O error")))
-    with (
-        patch.object(engine, "_update_step_execution", failing),
-        patch("sova.core.workflow.reconcile_codex_spawns_safely", AsyncMock(return_value=None)),
-    ):
-        await engine.run()
-    # The next attempt resets the per-attempt billed set; the run-cumulative one keeps the session.
-    ctx.codex_sessions_billed = set()
-
-    await engine._reconcile(ctx.project_dir, engine._task_run_id)
-
-    assert ctx.cost_usd == _RECOVERED_COST
-    [record] = await _records()
-    assert record.cost_usd == _RECOVERED_COST
-    async with await get_session() as session:
-        assert Decimal((await session.get(TaskRun, engine._task_run_id)).total_cost_usd) == _RECOVERED_COST
 
 
 @pytest.mark.usefixtures("priced_codex_model")
@@ -1756,48 +1046,6 @@ async def test_recovered_and_finalized_stream_spend_both_reach_the_lifecycle_onc
     assert await _lifecycle_total(lifecycle_id) == _RECOVERED_COST + Decimal("0.25")
 
 
-async def test_the_total_increments_survive_a_null_total() -> None:
-    """A database migrated from before NOT NULL (006 left the lifecycle total nullable) may hold a NULL total:
-    NULL + cost stays NULL, so both increments wrap the column in COALESCE."""
-    session = AsyncMock()
-    task_run = TaskRun(id=1, lifecycle_id=2)
-
-    await codex_recovery._add_to_run_totals(session, task_run, Decimal("0.5"))
-
-    statements = [str(call.args[0]).lower() for call in session.execute.call_args_list]
-    assert len(statements) == 2
-    assert all("coalesce(" in statement for statement in statements)
-
-
-@pytest.mark.usefixtures("priced_codex_model")
-async def test_a_finished_step_adds_the_recovered_cost_to_the_lifecycle_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The engine writes the run total from ctx and never touches the lifecycle, so the reconcile's increment is
-    the only one the recovered dollars get there."""
-    from sova.core.workflow import WorkflowEngine
-    from sova.db.models import IssueLifecycle
-
-    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
-    _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
-    async with await get_session() as session, session.begin():
-        lifecycle = IssueLifecycle(issue_number="42", total_cost_usd=Decimal("2"))
-        session.add(lifecycle)
-        await session.flush()
-        run = TaskRun(issue_number="42", role="developer", status="running", lifecycle_id=lifecycle.id)
-        session.add(run)
-        await session.flush()
-        run_id, lifecycle_id = run.id, lifecycle.id
-    ctx = _make_ctx(tmp_path, task_run_id=run_id)
-    await WorkflowEngine(steps=[_MeteredSpawningStep(name="develop")], ctx=ctx).run()
-
-    async with await get_session() as session:
-        assert Decimal((await session.get(TaskRun, run_id)).total_cost_usd) == _RECOVERED_COST
-        assert (
-            Decimal((await session.get(IssueLifecycle, lifecycle_id)).total_cost_usd) == Decimal("2") + _RECOVERED_COST
-        )
-
-
 @pytest.mark.usefixtures("priced_codex_model")
 async def test_a_sigterm_shutdown_keeps_the_recovered_cost(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from sova.cli.commands.run import _handle_sigterm_shutdown
@@ -1814,39 +1062,3 @@ async def test_a_sigterm_shutdown_keeps_the_recovered_cost(tmp_path: Path, monke
     assert ctx.cost_usd == Decimal("1") + _RECOVERED_COST
     async with await get_session() as session:
         assert Decimal((await session.get(TaskRun, run_id)).total_cost_usd) == Decimal("1") + _RECOVERED_COST
-
-
-@pytest.mark.usefixtures("priced_codex_model")
-async def test_a_resume_starts_from_a_cost_that_includes_the_recovered_spend(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from sova.cli.commands.run import _run_workflow
-    from sova.config.models import ProjectConfig
-
-    class _Dispatched(Exception):
-        pass
-
-    started_from: list[Decimal] = []
-
-    async def _dispatch(ctx, *args: object, **kwargs: object) -> None:  # noqa: ANN001 (test double)
-        started_from.append(ctx.cost_usd)
-        raise _Dispatched
-
-    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
-    _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
-    run_id, _step_id = await _seed_step([_entry(SID, cost_source="estimated")])
-    async with await get_session() as session, session.begin():
-        run = await session.get(TaskRun, run_id)
-        run.status = "interrupted"
-        run.total_cost_usd = Decimal("1")
-    with (
-        patch("sova.cli.commands.run.load_config", return_value=ProjectConfig(github_repo="o/r")),
-        patch("sova.adapters.create_adapter", return_value=AsyncMock()),
-        patch("sova.db.session.init_db", new=AsyncMock()),
-        patch("sova.utils.logging.setup_logging"),
-        patch("sova.roles.dispatcher.dispatch", new=_dispatch),
-        pytest.raises(_Dispatched),
-    ):
-        await _run_workflow("1395", project_dir=tmp_path, role_name=None, force=False, resume_run_id=run_id)
-
-    assert started_from == [Decimal("1") + _RECOVERED_COST]

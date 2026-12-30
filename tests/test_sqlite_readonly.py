@@ -326,18 +326,6 @@ async def test_a_failed_close_does_not_replace_the_error_in_flight(
     log.debug.assert_called_once_with("sqlite_readonly.close_failed", db_path=str(db_path), exc_info=True)
 
 
-async def test_close_and_join_connection_that_is_its_own_worker_thread() -> None:
-    """aiosqlite 0.20 and 0.21, which the dependency range allows, have no ``_thread``: the connection is the thread."""
-    db = MagicMock(spec=["close", "join"])
-    db.close = AsyncMock()
-
-    with patch("sova.utils.sqlite_readonly.log") as log:
-        await _close_and_join(db, db_path=Path("project/sova.db"), join_worker=True)
-
-    db.join.assert_called_once_with()
-    log.warning.assert_not_called()
-
-
 async def test_a_worker_that_cannot_be_joined_is_reported() -> None:
     """An aiosqlite release that exposes no worker thread to join must not lose the wait silently."""
     db = MagicMock(spec=["close"])

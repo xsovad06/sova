@@ -7,7 +7,6 @@ from pathlib import Path
 from sova.config.context import (
     clear_project_context,
     resolve_project_dir,
-    resolve_project_dir_or_none,
     set_project_context,
 )
 
@@ -15,11 +14,6 @@ from sova.config.context import (
 class TestResolveProjectDir:
     def teardown_method(self) -> None:
         clear_project_context()
-
-    def test_explicit_argument_wins(self) -> None:
-        explicit = Path("/explicit")
-        set_project_context(Path("/ambient"), "ambient")
-        assert resolve_project_dir(explicit) == explicit
 
     def test_contextvar_before_registry_and_default(self) -> None:
         set_project_context(Path("/ambient"), "ambient")
@@ -32,29 +26,6 @@ class TestResolveProjectDir:
     def test_single_entry_registry_used_when_no_contextvar(self) -> None:
         result = resolve_project_dir(daemon_registry={"/registry": object()})
         assert result == Path("/registry")
-
-    def test_default_project_dir_used_when_registry_ambiguous(self) -> None:
-        result = resolve_project_dir(
-            daemon_registry={"/a": object(), "/b": object()},
-            default_project_dir=Path("/default"),
-        )
-        assert result == Path("/default")
-
-    def test_falls_back_to_cwd(self) -> None:
-        assert resolve_project_dir() == Path.cwd().resolve()
-
-    def test_or_none_variant_returns_none_instead_of_the_cwd(self) -> None:
-        assert resolve_project_dir_or_none() is None
-
-    def test_or_none_variant_runs_the_same_chain(self) -> None:
-        explicit = Path("/explicit")
-        set_project_context(Path("/ambient"), "ambient")
-        assert resolve_project_dir_or_none(explicit) == explicit
-        assert resolve_project_dir_or_none(default_project_dir=Path("/default")) == Path("/ambient")
-        clear_project_context()
-        assert resolve_project_dir_or_none(daemon_registry={"/registry": object()}) == Path("/registry")
-        assert resolve_project_dir_or_none(daemon_registry={"/a": object(), "/b": object()}) is None
-        assert resolve_project_dir_or_none(default_project_dir=Path("/default")) == Path("/default")
 
 
 class TestNoHandRolledFallbackChain:

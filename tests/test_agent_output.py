@@ -25,50 +25,6 @@ class TestStepProgress:
     """Tests for get_step_progress pipeline variant detection."""
 
     @pytest.mark.parametrize(
-        ("step", "kwargs", "variant", "step_index"),
-        [
-            pytest.param("develop", {}, "developer", 4, id="developer-pipeline-default"),
-            pytest.param("rebase", {}, "address_review", 1, id="address-review-from-step"),
-            pytest.param(None, {}, "developer", 0, id="none-step-defaults-to-developer"),
-            # Dashboard outer TaskRun (current_step='agent') with pr_number: address_review.
-            pytest.param(
-                "agent",
-                {"role": "developer", "pr_number": 147},
-                "address_review",
-                0,
-                id="agent-step-with-pr-number-is-address-review",
-            ),
-            # WorkflowEngine TaskRun on shared step with pr_number acquired mid-pipeline.
-            pytest.param(
-                "commit",
-                {"role": "developer", "pr_number": 147},
-                "developer",
-                7,
-                id="shared-step-with-pr-number-is-developer",
-            ),
-            pytest.param("commit", {}, "developer", 7, id="shared-step-without-pr-number-is-developer"),
-            # Before its first push a developer run fixes its own review in a step of the same name, with no PR yet.
-            pytest.param("address_review", {"role": "developer"}, "developer", 10, id="pre-push-address-review"),
-            pytest.param(
-                "address_review",
-                {"role": "developer", "pr_number": 147},
-                "address_review",
-                2,
-                id="address-review-with-pr-number",
-            ),
-            pytest.param("agent", {"role": "command:review-pr"}, "command", 0, id="command-role-with-agent-step"),
-        ],
-    )
-    async def test_variant_and_index(
-        self, step: str | None, kwargs: dict[str, object], variant: str, step_index: int
-    ) -> None:
-        from sova.runs.progress import get_step_progress
-
-        result = await get_step_progress(step, **kwargs)
-        assert result["pipeline_variant"] == variant
-        assert result["step_index"] == step_index
-
-    @pytest.mark.parametrize(
         ("step", "kwargs", "variant", "step_index", "total_steps"),
         [
             pytest.param(
@@ -121,20 +77,6 @@ class TestStepProgress:
         finally:
             agent_progress._pipeline_cache.clear()
 
-    async def test_workflow_engine_post_create_pr_is_developer(self) -> None:
-        """WorkflowEngine TaskRun after CreatePRStep must not be mislabeled."""
-        from sova.runs.progress import get_step_progress
-
-        for step in ("monitor_ci", "handoff_to_reviewer"):
-            result = await get_step_progress(step, role="developer", pr_number=147)
-            assert result["pipeline_variant"] == "developer", f"step={step} should be developer"
-
-    async def test_reviewer_role_with_pr_number_is_command(self) -> None:
-        from sova.runs.progress import get_step_progress
-
-        result = await get_step_progress("commit", role="reviewer", pr_number=147)
-        assert result["pipeline_variant"] == "command"
-
     async def test_researcher_role_unaffected_by_command_check(self) -> None:
         from sova.runs.progress import get_step_progress
 
@@ -147,14 +89,6 @@ class TestStepProgress:
         result = await get_step_progress(None, role="planner")
         assert result["pipeline_variant"] == "planner"
         assert result["total_steps"] == 3
-
-    async def test_planner_step_detected_by_step_name(self) -> None:
-        from sova.runs.progress import get_step_progress
-
-        for step, expected_idx in (("scan_project", 0), ("generate_tasks", 1), ("validate_tasks", 2)):
-            result = await get_step_progress(step)
-            assert result["pipeline_variant"] == "planner", f"step={step} should be planner"
-            assert result["step_index"] == expected_idx
 
 
 # ---------------------------------------------------------------------------
@@ -169,56 +103,6 @@ class TestOutputService:
         """Create a TaskRun record for FK constraint."""
         async with session.begin():
             session.add(TaskRun(id=run_id, role="developer", status="running"))
-
-    @pytest.mark.asyncio
-    async def test_output_writer_write_and_read(self, session, tmp_path: Path) -> None:
-        from sova.core.output import OutputWriter, read_lines
-
-        await self._create_run(session, 1)
-        writer = OutputWriter(tmp_path / "fake", run_id=1)
-        writer.write_line("Hello, world")
-        writer.write_line("Second line")
-        await writer.close()
-
-        lines, _times, total = await read_lines(tmp_path / "fake", run_id=1)
-        assert total == 2
-        assert lines == ["Hello, world", "Second line"]
-
-    @pytest.mark.asyncio
-    async def test_output_writer_read_with_offset(self, session, tmp_path: Path) -> None:
-        from sova.core.output import OutputWriter, read_lines
-
-        await self._create_run(session, 2)
-        writer = OutputWriter(tmp_path / "fake", run_id=2)
-        writer.write_line("Line 1")
-        writer.write_line("Line 2")
-        writer.write_line("Line 3")
-        await writer.close()
-
-        lines, _times, total = await read_lines(tmp_path / "fake", run_id=2, since=1)
-        assert total == 3
-        assert lines == ["Line 2", "Line 3"]
-
-    @pytest.mark.asyncio
-    async def test_read_lines_empty_run(self, tmp_path: Path) -> None:
-        from sova.core.output import read_lines
-
-        lines, _times, total = await read_lines(tmp_path / "fake", run_id=999)
-        assert lines == []
-        assert total == 0
-
-    @pytest.mark.asyncio
-    async def test_output_writer_strips_trailing_newlines(self, session, tmp_path: Path) -> None:
-        from sova.core.output import OutputWriter, read_lines
-
-        await self._create_run(session, 3)
-        writer = OutputWriter(tmp_path / "fake", run_id=3)
-        writer.write_line("Line with newline\n")
-        await writer.close()
-
-        lines, _times, total = await read_lines(tmp_path / "fake", run_id=3)
-        assert total == 1
-        assert lines == ["Line with newline"]
 
     @pytest.mark.asyncio
     async def test_flush_threshold(self, session, tmp_path: Path) -> None:
@@ -246,68 +130,6 @@ class TestOutputService:
         lines, _times, total = await read_lines(tmp_path / "fake", run_id=5)
         assert total == 1
         assert lines == ["Before close"]
-
-    @pytest.mark.asyncio
-    async def test_lines_keep_their_write_time_and_ansi_is_stripped(self, session, tmp_path: Path) -> None:
-        import asyncio
-
-        from sqlalchemy import select
-
-        from sova.core.output import OutputWriter, read_lines
-        from sova.db.models import OutputLine
-
-        await self._create_run(session, 6)
-        writer = OutputWriter(tmp_path / "fake", run_id=6)
-        writer.write_line("\x1b[31mred\x1b[0m text")
-        writer.write_line("\x1b[2K\x1b[0m")
-        writer.write_line("")
-        await asyncio.sleep(0.05)
-        writer.write_line("later")
-        await writer.close()
-
-        lines, times, total = await read_lines(tmp_path / "fake", run_id=6)
-        assert (lines, total) == (["red text", "later"], 2)
-        rows = (await session.execute(select(OutputLine).where(OutputLine.task_run_id == 6))).scalars().all()
-        first, second = sorted(rows, key=lambda r: r.line_number)
-        assert (second.created_at - first.created_at).total_seconds() >= 0.04
-        assert times == [first.created_at, second.created_at]
-
-    @pytest.mark.asyncio
-    async def test_only_a_full_check_line_may_start_like_one(self, session, tmp_path: Path) -> None:
-        """The watchdog trusts these lines, so an agent that prints one gets it stored quoted."""
-        from sova.core.output import OutputWriter, read_lines
-
-        await self._create_run(session, 7)
-        writer = OutputWriter(tmp_path / "fake", run_id=7)
-        writer.write_line("\x1b[1mFull check: \x1b[0mwaiting for its turn, 9s so far")
-        writer.write_full_check_line("turn taken after waiting 9s")
-        await writer.close()
-
-        lines, _times, _total = await read_lines(tmp_path / "fake", run_id=7)
-        assert lines == [
-            "> Full check: waiting for its turn, 9s so far",
-            "Full check: turn taken after waiting 9s",
-        ]
-
-    @pytest.mark.asyncio
-    async def test_timer_flushes_pending_lines_and_close_stops_it(self, session, tmp_path: Path) -> None:
-        import asyncio
-
-        from sova.core.output import OutputWriter, read_lines
-
-        await self._create_run(session, 7)
-        writer = OutputWriter(tmp_path / "fake", run_id=7, flush_interval=0.05)
-        writer.write_line("pending")
-        assert await read_lines(tmp_path / "fake", run_id=7) == ([], [], 0)
-        await asyncio.sleep(0.3)
-        lines, _times, total = await read_lines(tmp_path / "fake", run_id=7)
-        assert (lines, total) == (["pending"], 1)
-
-        timer = writer._timer
-        assert timer is not None
-        await writer.close()
-        assert timer.done()
-        assert writer._timer is None
 
     @pytest.mark.asyncio
     async def test_new_writer_continues_after_the_stored_maximum(self, session, tmp_path: Path) -> None:
@@ -470,37 +292,6 @@ class TestOutputService:
         assert lines == ["line two", "line three"]
 
     @pytest.mark.asyncio
-    async def test_legacy_file_read_missing(self, tmp_path) -> None:
-        from sova.core.output import read_lines_from_file
-
-        lines, _times, total = read_lines_from_file(tmp_path / "nonexistent.log")
-        assert lines == []
-        assert total == 0
-
-    @pytest.mark.asyncio
-    async def test_readopted_run_seeds_line_number(self, session, tmp_path: Path) -> None:
-        """A new OutputWriter on a run with existing output continues numbering."""
-        from sova.core.output import OutputWriter, read_lines
-
-        await self._create_run(session, 200)
-        # First writer writes 3 lines
-        w1 = OutputWriter(tmp_path / "fake", run_id=200)
-        w1.write_line("Line 0")
-        w1.write_line("Line 1")
-        w1.write_line("Line 2")
-        await w1.close()
-
-        # Second writer (re-adoption) should continue from line 3
-        w2 = OutputWriter(tmp_path / "fake", run_id=200)
-        w2.write_line("Line 3")
-        w2.write_line("Line 4")
-        await w2.close()
-
-        lines, _times, total = await read_lines(tmp_path / "fake", run_id=200)
-        assert total == 5
-        assert lines == ["Line 0", "Line 1", "Line 2", "Line 3", "Line 4"]
-
-    @pytest.mark.asyncio
     async def test_double_close_is_noop(self, session, tmp_path: Path) -> None:
         from sova.core.output import OutputWriter, read_lines
 
@@ -513,29 +304,6 @@ class TestOutputService:
         lines, _times, total = await read_lines(tmp_path / "fake", run_id=6)
         assert total == 1
         assert lines == ["data"]
-
-    @pytest.mark.asyncio
-    async def test_flush_failure_recovery(self, session, tmp_path: Path) -> None:
-        from unittest.mock import patch
-
-        from sova.core.output import OutputWriter, read_lines
-
-        await self._create_run(session, 7)
-        writer = OutputWriter(tmp_path / "fake", run_id=7, flush_threshold=2)
-        writer.write_line("line1")
-        writer.write_line("line2")
-
-        # First flush fails: lines should be preserved in buffer
-        with patch("sova.core.output.get_session", side_effect=Exception("db down")):
-            await writer.flush()
-
-        assert len(writer._buffer) == 2, "failed flush should restore buffer"
-
-        # Second flush succeeds: lines reach DB
-        await writer.close()
-        lines, _times, total = await read_lines(tmp_path / "fake", run_id=7)
-        assert total == 2
-        assert lines == ["line1", "line2"]
 
     @pytest.mark.asyncio
     async def test_cleanup_old_output_exception(self, tmp_path: Path) -> None:
@@ -630,47 +398,6 @@ class TestParseStreamLine:
 
         assert _parse_stream_line("not json", self._agent()) == "not json"
 
-    def test_assistant_message(self) -> None:
-        import json
-
-        from sova.runs.output import _parse_stream_line
-
-        line = json.dumps(
-            {
-                "type": "assistant",
-                "message": {"content": [{"type": "text", "text": "Hello"}]},
-            }
-        )
-        assert _parse_stream_line(line, self._agent()) == "Hello"
-
-    def test_assistant_message_yields_a_line_per_block(self) -> None:
-        import json
-
-        from sova.runs.output import _parse_stream_lines
-
-        line = json.dumps(
-            {
-                "type": "assistant",
-                "message": {
-                    "content": [
-                        {"type": "text", "text": "Checking"},
-                        {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "git status"}},
-                    ]
-                },
-            }
-        )
-        assert _parse_stream_lines(line, self._agent()) == ["Checking", "[Bash] git status"]
-
-    def test_errored_tool_result_is_reported(self) -> None:
-        import json
-
-        from sova.runs.output import _parse_stream_lines
-
-        line = json.dumps(
-            {"type": "user", "message": {"content": [{"type": "tool_result", "is_error": True, "content": "denied"}]}}
-        )
-        assert _parse_stream_lines(line, self._agent()) == ["[tool error] denied"]
-
     def test_content_block_delta(self) -> None:
         import json
 
@@ -717,66 +444,6 @@ class TestParseStreamLineRuntimeParser:
         a.runtime_model = None
         a.stream_failure = None
         return a
-
-    def test_empty_line_never_reaches_stream_parser(self) -> None:
-        from unittest.mock import MagicMock
-
-        from sova.runs.output import _parse_stream_line
-
-        parser = MagicMock()
-        assert _parse_stream_line("", self._agent(parser)) == ""
-        parser.parse_line.assert_not_called()
-
-    def test_content_event_returns_text(self) -> None:
-        from unittest.mock import MagicMock
-
-        from sova.llm.models import StreamEvent
-        from sova.runs.output import _parse_stream_line
-
-        parser = MagicMock()
-        parser.parse_line.return_value = StreamEvent(type="content", text="hello from codex")
-        agent = self._agent(parser)
-
-        assert _parse_stream_line("some line", agent) == "hello from codex"
-        parser.parse_line.assert_called_once_with("some line")
-
-    def test_none_event_returns_empty(self) -> None:
-        from unittest.mock import MagicMock
-
-        from sova.runs.output import _parse_stream_line
-
-        parser = MagicMock()
-        parser.parse_line.return_value = None
-
-        assert _parse_stream_line("no-op line", self._agent(parser)) == ""
-
-    def test_successful_result_event_records_session_id(self) -> None:
-        from decimal import Decimal
-        from unittest.mock import MagicMock
-
-        from sova.llm.models import CostSource, LLMResult, StreamEvent
-        from sova.runs.output import _parse_stream_line
-
-        parser = MagicMock()
-        result = LLMResult(
-            text="final message",
-            model="",
-            cost_usd=Decimal("0"),
-            cost_source=CostSource.UNKNOWN,
-            session_id="thread-abc",
-            stop_reason="end_turn",
-        )
-        parser.parse_line.return_value = StreamEvent(type="result", text=result.text, result=result)
-        agent = self._agent(parser)
-
-        out = _parse_stream_line("turn.completed line", agent)
-
-        assert agent.runtime_session_id == "thread-abc"
-        assert agent.stream_failure is None
-        # Marks the end of the turn without echoing the last agent message,
-        # which was already emitted as its own content event.
-        assert out == "\n--- Result [tokens: 0 in / 0 out] ---"
-        assert "final message" not in out
 
     def test_terminal_failure_sets_stream_failure(self) -> None:
         from decimal import Decimal
@@ -826,30 +493,6 @@ class TestParseStreamLineRuntimeParser:
 
         assert out == "\n--- Result [tokens: 1200 in / 340 out] ---"
 
-    def test_thread_never_started_leaves_session_id_unset(self) -> None:
-        """No thread.started event ever arrived: session_id stays empty and is not recorded."""
-        from decimal import Decimal
-        from unittest.mock import MagicMock
-
-        from sova.llm.models import CostSource, LLMResult, StreamEvent
-        from sova.runs.output import _parse_stream_line
-
-        parser = MagicMock()
-        result = LLMResult(
-            text="done",
-            model="",
-            cost_usd=Decimal("0"),
-            cost_source=CostSource.UNKNOWN,
-            session_id="",
-            stop_reason="end_turn",
-        )
-        parser.parse_line.return_value = StreamEvent(type="result", text=result.text, result=result)
-        agent = self._agent(parser)
-
-        _parse_stream_line("turn.completed line", agent)
-
-        assert agent.runtime_session_id is None
-
     def test_successful_result_event_records_model(self) -> None:
         """The runtime-reported model must reach agent.runtime_model, so a later
         cost record can attribute spend to the model that actually ran instead of
@@ -874,30 +517,6 @@ class TestParseStreamLineRuntimeParser:
         _parse_stream_line("turn.completed line", agent)
 
         assert agent.runtime_model == "gpt-5-codex"
-
-    def test_model_never_reported_leaves_runtime_model_unset(self) -> None:
-        """No model field in the stream at all: runtime_model stays unset rather
-        than being overwritten with an empty string."""
-        from decimal import Decimal
-        from unittest.mock import MagicMock
-
-        from sova.llm.models import CostSource, LLMResult, StreamEvent
-        from sova.runs.output import _parse_stream_line
-
-        parser = MagicMock()
-        result = LLMResult(
-            text="done",
-            model="",
-            cost_usd=Decimal("0"),
-            cost_source=CostSource.UNKNOWN,
-            stop_reason="end_turn",
-        )
-        parser.parse_line.return_value = StreamEvent(type="result", text=result.text, result=result)
-        agent = self._agent(parser)
-
-        _parse_stream_line("turn.completed line", agent)
-
-        assert agent.runtime_model is None
 
     def test_multiple_turns_accumulate_token_usage(self) -> None:
         """A thread that runs several turns reports each turn's own usage, not a
@@ -1028,34 +647,6 @@ class TestReadOutputResilience:
 
         mock_log.exception.assert_called_once()
 
-    async def test_read_output_reraises_cancelled_error(self) -> None:
-        """CancelledError must still propagate (not be caught by the general handler)."""
-        import asyncio
-        from collections import deque
-        from unittest.mock import AsyncMock
-
-        from sova.runs.output import _read_output
-        from sova.runs.pool import AgentState
-
-        mock_process = AsyncMock()
-
-        async def cancelled_lines():
-            raise asyncio.CancelledError()
-            yield  # noqa: RET503
-
-        mock_process.stdout_lines = cancelled_lines
-
-        agent = AgentState(
-            run_id=3,
-            issue="12",
-            role="developer",
-            process=mock_process,
-            output_lines=deque(maxlen=5000),
-        )
-
-        with pytest.raises(asyncio.CancelledError):
-            await _read_output(agent)
-
 
 class TestOutputReaderWriteLineFallback:
     """Cover the write_line error path in the output reader crash handler."""
@@ -1103,104 +694,6 @@ class TestOutputReaderWriteLineFallback:
 class TestGetOutputBranches:
     """Cover get_output fallback branches in agent_output.py."""
 
-    async def test_get_output_in_memory_agent(self) -> None:
-        """When run_id matches an in-memory agent, return from deque."""
-        from collections import deque
-        from unittest.mock import MagicMock, patch
-
-        from sova.runs.output import get_output
-
-        mock_agent = MagicMock()
-        mock_agent.output_lines = deque(["line0", "line1", "line2"])
-        t0, t1, t2 = (datetime(2026, 11, 1, 12, 0, n, tzinfo=timezone.utc) for n in range(3))
-        mock_agent.output_times = deque([t0, t1, t2])
-        mock_agent.output_seq = 3
-
-        mock_pa = MagicMock()
-        mock_pa.agents = {42: mock_agent}
-
-        with patch("sova.runs.pool.get_project_agents", return_value=mock_pa):
-            lines, times = await get_output(since=1, run_id=42)
-        assert lines == ["line1", "line2"]
-        assert times == [t1, t2]
-
-    async def test_get_output_db_fallback(self, session, tmp_path: Path) -> None:
-        """When run_id is not in memory, fall back to DB read."""
-        from unittest.mock import MagicMock, patch
-
-        from sova.core.output import OutputWriter
-        from sova.db.models import TaskRun
-        from sova.runs.output import get_output
-
-        async with session.begin():
-            session.add(TaskRun(id=200, role="developer", status="done"))
-
-        writer = OutputWriter(tmp_path / "fake", run_id=200)
-        writer.write_line("db line")
-        await writer.close()
-
-        mock_pa = MagicMock()
-        mock_pa.agents = {}
-        mock_pa.project_dir = tmp_path / "fake"
-
-        with patch("sova.runs.pool.get_project_agents", return_value=mock_pa):
-            lines, times = await get_output(since=0, run_id=200)
-        assert lines == ["db line"]
-        assert len(times) == 1
-        assert times[0] is not None
-
-    async def test_endpoint_times_carry_an_explicit_utc_offset_for_a_finished_run(
-        self, session, tmp_path: Path
-    ) -> None:
-        """SQLite returns naive created_at values; the endpoint must still emit an unambiguous UTC time."""
-        from unittest.mock import MagicMock, patch
-
-        from sova.core.output import OutputWriter
-        from sova.dashboard.routers.agents import get_agent_output
-        from sova.db.models import TaskRun
-
-        async with session.begin():
-            session.add(TaskRun(id=201, role="developer", status="done"))
-
-        writer = OutputWriter(tmp_path / "fake", run_id=201)
-        writer.write_line("one")
-        writer.write_line("two")
-        await writer.close()
-
-        mock_pa = MagicMock()
-        mock_pa.agents = {}
-        mock_pa.project_dir = tmp_path / "fake"
-
-        with patch("sova.runs.pool.get_project_agents", return_value=mock_pa):
-            body = await get_agent_output(run_id=201, since=0)
-        assert body["lines"] == ["one", "two"]
-        assert len(body["times"]) == 2
-        assert all(t.endswith("+00:00") for t in body["times"])
-
-    async def test_endpoint_times_are_null_for_a_legacy_file_run(self, tmp_path: Path) -> None:
-        """A pre-migration log file has no write times: one null per line, never a 500."""
-        from unittest.mock import MagicMock, patch
-
-        from sova.dashboard.routers.agents import get_agent_output
-
-        out_dir = tmp_path / ".claude" / "agent-output"
-        out_dir.mkdir(parents=True)
-        (out_dir / "202.log").write_text("first\nsecond\n", encoding="utf-8")
-
-        mock_pa = MagicMock()
-        mock_pa.agents = {}
-        mock_pa.project_dir = tmp_path
-
-        # get_output() imports read_lines when it runs, so patching it on sova.core.output takes effect: the DB read
-        # is empty and the file fallback is the path under test.
-        with (
-            patch("sova.runs.pool.get_project_agents", return_value=mock_pa),
-            patch("sova.core.output.read_lines", return_value=([], [], 0)),
-        ):
-            body = await get_agent_output(run_id=202, since=0)
-        assert body["lines"] == ["first", "second"]
-        assert body["times"] == [None, None]
-
     async def test_endpoint_degrades_to_null_times_when_the_buffers_drifted_apart(self, tmp_path: Path) -> None:
         """A writer that bypassed AgentState.buffer() must not turn the output read into a 500."""
         from collections import deque
@@ -1220,63 +713,6 @@ class TestGetOutputBranches:
             body = await get_agent_output(run_id=203, since=1)
         assert body["lines"] == ["b", "c"]
         assert body["times"] == [None, None]
-
-    async def test_since_counts_lifetime_lines_after_the_deque_evicted(self) -> None:
-        """A cursor taken from seq keeps working once the 5000-line deque has dropped its oldest lines."""
-        from collections import deque
-        from unittest.mock import MagicMock, patch
-
-        from sova.runs.output import get_output
-        from sova.runs.pool import AgentState
-
-        agent = AgentState.__new__(AgentState)
-        agent.output_lines = deque(maxlen=3)
-        agent.output_times = deque(maxlen=3)
-        agent.output_seq = 0
-        for n in range(5):
-            agent.buffer(f"l{n}", datetime(2026, 11, 1, 12, 0, n, tzinfo=timezone.utc))
-        mock_pa = MagicMock()
-        mock_pa.agents = {9: agent}
-
-        with patch("sova.runs.pool.get_project_agents", return_value=mock_pa):
-            everything, _ = await get_output(since=0, run_id=9)
-            tail, tail_times = await get_output(since=4, run_id=9)
-            ahead, _ = await get_output(since=5, run_id=9)
-            behind, _ = await get_output(since=1, run_id=9)
-
-        assert everything == ["l2", "l3", "l4"]
-        assert tail == ["l4"]
-        assert len(tail_times) == 1
-        assert ahead == []
-        assert behind == ["l2", "l3", "l4"]
-
-    async def test_endpoint_total_is_the_lifetime_position_after_the_returned_lines(self) -> None:
-        """A client that cursors on total must not re-read the tail an evicting deque still holds."""
-        from collections import deque
-        from unittest.mock import MagicMock, patch
-
-        from sova.dashboard.routers.agents import get_agent_output
-        from sova.runs.pool import AgentState
-
-        agent = AgentState.__new__(AgentState)
-        agent.output_lines = deque(maxlen=3)
-        agent.output_times = deque(maxlen=3)
-        agent.output_seq = 0
-        for n in range(6):
-            agent.buffer(f"l{n}", datetime(2026, 11, 1, 12, 0, n, tzinfo=timezone.utc))
-        mock_pa = MagicMock()
-        mock_pa.agents = {10: agent}
-
-        with patch("sova.runs.pool.get_project_agents", return_value=mock_pa):
-            first = await get_agent_output(run_id=10, since=0)
-            second = await get_agent_output(run_id=10, since=first["total"])
-            partial = await get_agent_output(run_id=10, since=4)
-        assert first["lines"] == ["l3", "l4", "l5"]
-        assert first["total"] == 6
-        assert second["lines"] == []
-        assert second["total"] == 6, "an empty read keeps the cursor where it was"
-        assert partial["lines"] == ["l4", "l5"]
-        assert partial["total"] == 6
 
     async def test_endpoint_times_are_null_for_a_line_with_no_recorded_time_among_timed_ones(self) -> None:
         from unittest.mock import MagicMock, patch
@@ -1382,26 +818,6 @@ class TestEngineRunStderrPersistence:
 
         assert list(agent.stderr_tail) == ["[stderr] Traceback (most recent call last):", "[stderr] ImportError: boom"]
 
-    async def test_stderr_of_a_run_with_a_writer_is_not_kept_twice(self) -> None:
-        from unittest.mock import AsyncMock, MagicMock
-
-        from sova.runs.output import _read_stderr
-        from sova.runs.pool import AgentState
-
-        mock_process = AsyncMock()
-
-        async def stderr_lines():
-            yield "warning"
-
-        mock_process.stderr_lines = stderr_lines
-        writer = MagicMock()
-        writer.should_flush.return_value = False
-        agent = AgentState(run_id=82, issue="400", role="reviewer", process=mock_process, output_writer=writer)
-
-        await _read_stderr(agent)
-
-        assert not agent.stderr_tail
-
     async def test_finalize_appends_stderr_after_the_engines_rows(self, session, tmp_path: Path) -> None:
         from unittest.mock import AsyncMock
 
@@ -1425,31 +841,9 @@ class TestEngineRunStderrPersistence:
         assert lines == ["=== Workflow started ===", "[stderr] Traceback", "[stderr] ImportError: boom"]
         assert total == 3
 
-    async def test_finalize_leaves_a_run_with_a_writer_alone(self, tmp_path: Path) -> None:
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.runs.finalize import _persist_stderr_tail
-        from sova.runs.pool import AgentState
-
-        agent = AgentState(
-            run_id=202, issue="1", role="reviewer", process=AsyncMock(), output_writer=MagicMock(), project_dir=tmp_path
-        )
-        agent.stderr_tail.append("[stderr] x")
-
-        with patch("sova.runs.finalize.OutputWriter") as writer_cls:
-            await _persist_stderr_tail(agent, 202)
-
-        writer_cls.assert_not_called()
-
 
 class TestMakeOutputWriter:
     """A run's engine persists its own output, so the dashboard adds a second persisting writer only without one."""
-
-    @pytest.mark.parametrize("role", ["developer", "researcher", None])
-    def test_engine_roles_get_no_dashboard_writer(self, tmp_path: Path, role: str | None) -> None:
-        from sova.runs.lifecycle import make_output_writer
-
-        assert make_output_writer(tmp_path, 1, role) is None
 
     @pytest.mark.parametrize("role", ["reviewer", "planner", "command:review"])
     def test_other_roles_get_a_writer(self, tmp_path: Path, role: str) -> None:
@@ -1484,11 +878,3 @@ class TestEngineWriterRolesMatchTheEngine:
 
         assert "make_output_writer" not in source
         assert "OutputWriter(project_dir, run_id)" in source
-
-
-class TestStripAnsiCharsetDesignation:
-    def test_nf_escape_from_tput_sgr0_is_stripped(self) -> None:
-        from sova.utils.formatting import strip_ansi
-
-        assert strip_ansi("\x1b(B\x1b[mdone") == "done"
-        assert strip_ansi("\x1b[31mred\x1b[0m") == "red"

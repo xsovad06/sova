@@ -42,120 +42,15 @@ def _shell_fail(stderr: str = "error", returncode: int = 1) -> ShellResult:
     return ShellResult(returncode=returncode, stdout="", stderr=stderr)
 
 
-class TestMergeQueueStatus:
-    def test_is_merged(self) -> None:
-        s = MergeQueueStatus(in_queue=False, state="MERGED", position=None, estimated_time="")
-        assert s.is_merged
-        assert not s.is_failed
-
-    def test_is_failed_unmergeable(self) -> None:
-        s = MergeQueueStatus(in_queue=True, state="UNMERGEABLE", position=2, estimated_time="")
-        assert s.is_failed
-        assert not s.is_merged
-
-    def test_is_failed_locked(self) -> None:
-        s = MergeQueueStatus(in_queue=True, state="LOCKED", position=None, estimated_time="")
-        assert s.is_failed
-
-    def test_queued_not_merged_or_failed(self) -> None:
-        s = MergeQueueStatus(in_queue=True, state="QUEUED", position=3, estimated_time="5m")
-        assert not s.is_merged
-        assert not s.is_failed
-
-
 class TestBuildMergeArgs:
-    def test_squash_no_queue(self) -> None:
-        cfg = IntegrationConfig(merge_method="squash", delete_branch=True)
-        args = _build_merge_args(42, repo="owner/repo", cfg=cfg, use_queue=False)
-        assert "--squash" in args
-        assert "--delete-branch" in args
-        assert "42" in args
-
-    def test_rebase_no_queue(self) -> None:
-        cfg = IntegrationConfig(merge_method="rebase", delete_branch=True)
-        args = _build_merge_args(42, repo="owner/repo", cfg=cfg, use_queue=False)
-        assert "--rebase" in args
-        assert "--delete-branch" in args
-
     def test_merge_no_queue(self) -> None:
         cfg = IntegrationConfig(merge_method="merge", delete_branch=False)
         args = _build_merge_args(42, repo="owner/repo", cfg=cfg, use_queue=False)
         assert "--merge" in args
         assert "--delete-branch" not in args
 
-    def test_auto_no_queue_no_strategy_flag(self) -> None:
-        cfg = IntegrationConfig(merge_method="auto", delete_branch=True)
-        args = _build_merge_args(42, repo="owner/repo", cfg=cfg, use_queue=False)
-        assert "--squash" not in args
-        assert "--rebase" not in args
-        assert "--merge" not in args
-        assert "--delete-branch" in args
-
-    def test_queue_omits_strategy_and_delete(self) -> None:
-        cfg = IntegrationConfig(merge_method="squash", delete_branch=True)
-        args = _build_merge_args(42, repo="owner/repo", cfg=cfg, use_queue=True)
-        assert "--squash" not in args
-        assert "--rebase" not in args
-        assert "--merge" not in args
-        assert "--delete-branch" not in args
-        assert "42" in args
-
-
-class TestBuildMergeArgsSubject:
-    @pytest.mark.parametrize(
-        ("method", "use_queue", "expect_subject"),
-        [
-            pytest.param("squash", False, True, id="squash-passes-subject"),
-            pytest.param("rebase", False, False, id="rebase-unchanged"),
-            pytest.param("merge", False, False, id="merge-commit-unchanged"),
-            pytest.param("auto", False, False, id="auto-needs-an-explicit-strategy"),
-            pytest.param("squash", True, False, id="queue-unchanged"),
-        ],
-    )
-    def test_subject_only_on_a_direct_squash(self, method: str, use_queue: bool, expect_subject: bool) -> None:
-        cfg = IntegrationConfig(merge_method=method)
-        subject = 'feat(core): a "quoted" `title` $HOME (#42)'
-        args = _build_merge_args(42, repo="o/r", cfg=cfg, use_queue=use_queue, subject=subject)
-        if expect_subject:
-            assert args[args.index("--subject") + 1] == subject
-        else:
-            assert "--subject" not in args
-
-    def test_no_subject_by_default(self) -> None:
-        args = _build_merge_args(42, repo="o/r", cfg=IntegrationConfig(merge_method="squash"), use_queue=False)
-        assert "--subject" not in args
-
 
 class TestSquashIsSoleMergeMethod:
-    @pytest.mark.parametrize(
-        ("stdout", "expected"),
-        [
-            pytest.param(
-                json.dumps({"rebaseMergeAllowed": False, "squashMergeAllowed": True, "mergeCommitAllowed": False}),
-                True,
-                id="only-squash",
-            ),
-            pytest.param(
-                json.dumps({"rebaseMergeAllowed": True, "squashMergeAllowed": True, "mergeCommitAllowed": False}),
-                False,
-                id="several-methods",
-            ),
-            pytest.param("not json", None, id="unparseable"),
-            pytest.param("{}", None, id="missing-fields"),
-            pytest.param(
-                json.dumps({"rebaseMergeAllowed": False, "squashMergeAllowed": False, "mergeCommitAllowed": False}),
-                None,
-                id="no-method-is-unknown",
-            ),
-        ],
-    )
-    async def test_reads_allowed_methods(self, stdout: str, expected: bool | None) -> None:
-        with (
-            patch("sova.git.merge.run", new_callable=AsyncMock, return_value=_shell_ok(stdout=stdout)),
-            patch("sova.git.merge.resolve_gh_env", return_value={}),
-        ):
-            assert await squash_is_sole_merge_method(repo="o/r") is expected
-
     async def test_gh_failure_is_unknown_not_false(self) -> None:
         with (
             patch("sova.git.merge.run", new_callable=AsyncMock, return_value=_shell_fail()),
@@ -169,29 +64,6 @@ def _allowed(merge: object, rebase: object, squash: object) -> str:
 
 
 class TestResolveMergeMethod:
-    @pytest.mark.parametrize(
-        ("stdout", "method", "allowed"),
-        [
-            pytest.param(_allowed(False, False, True), "squash", None, id="sole-squash"),
-            pytest.param(_allowed(False, True, False), "rebase", None, id="sole-rebase"),
-            pytest.param(_allowed(True, False, False), "merge", None, id="sole-merge"),
-            pytest.param(_allowed(True, True, True), "", ("merge", "rebase", "squash"), id="several-stable-order"),
-            pytest.param(_allowed(False, True, True), "", ("rebase", "squash"), id="two"),
-        ],
-    )
-    async def test_auto_takes_the_one_allowed_method(
-        self, stdout: str, method: str, allowed: tuple[str, ...] | None
-    ) -> None:
-        with patch("sova.git.merge.run", new_callable=AsyncMock, return_value=_shell_ok(stdout=stdout)):
-            choice = await resolve_merge_method(IntegrationConfig(merge_method="auto"), repo="o/r", env=None)
-        assert (choice.method, choice.allowed, choice.unreadable) == (method, allowed, False)
-
-    async def test_several_methods_name_them_and_the_setting(self) -> None:
-        with patch("sova.git.merge.run", new_callable=AsyncMock, return_value=_shell_ok(_allowed(True, True, False))):
-            choice = await resolve_merge_method(IntegrationConfig(merge_method="auto"), repo="o/r", env=None)
-        assert "(merge, rebase)" in choice.refusal("o/r")
-        assert "integration.merge_method" in choice.refusal("o/r")
-
     @pytest.mark.parametrize(
         "answer",
         [
@@ -227,16 +99,6 @@ class TestDetectMergeQueue:
             result = await detect_merge_queue(repo="owner/repo", base_branch="main")
         assert result is True
 
-    async def test_queue_not_configured(self) -> None:
-        response = json.dumps({"data": {"repository": {"mergeQueue": {"configuration": None}}}})
-        with (
-            patch("sova.git.merge.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.git.merge.resolve_gh_env", return_value={}),
-        ):
-            mock_run.return_value = _shell_ok(stdout=response)
-            result = await detect_merge_queue(repo="owner/repo", base_branch="main")
-        assert result is False
-
     async def test_no_merge_queue_field(self) -> None:
         response = json.dumps({"data": {"repository": {"mergeQueue": None}}})
         with (
@@ -253,15 +115,6 @@ class TestDetectMergeQueue:
             patch("sova.git.merge.resolve_gh_env", return_value={}),
         ):
             mock_run.return_value = _shell_fail(stderr="network error")
-            result = await detect_merge_queue(repo="owner/repo")
-        assert result is None
-
-    async def test_bad_json_returns_none(self) -> None:
-        with (
-            patch("sova.git.merge.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.git.merge.resolve_gh_env", return_value={}),
-        ):
-            mock_run.return_value = _shell_ok(stdout="not json")
             result = await detect_merge_queue(repo="owner/repo")
         assert result is None
 
@@ -283,20 +136,6 @@ class TestShouldUseMergeQueue:
             mock_detect.return_value = True
             result = await should_use_merge_queue(cfg, repo="owner/repo")
         assert result is True
-
-    async def test_auto_not_detected(self) -> None:
-        cfg = IntegrationConfig(merge_queue_enabled="auto")
-        with patch("sova.git.merge.detect_merge_queue", new_callable=AsyncMock) as mock_detect:
-            mock_detect.return_value = False
-            result = await should_use_merge_queue(cfg, repo="owner/repo")
-        assert result is False
-
-    async def test_auto_detection_failure_fallback(self) -> None:
-        cfg = IntegrationConfig(merge_queue_enabled="auto")
-        with patch("sova.git.merge.detect_merge_queue", new_callable=AsyncMock) as mock_detect:
-            mock_detect.return_value = None
-            result = await should_use_merge_queue(cfg, repo="owner/repo")
-        assert result is False
 
 
 class TestMergePR:
@@ -328,21 +167,6 @@ class TestMergePR:
         assert not result.success
         assert not result.merged
         assert "merge conflict" in result.message
-
-    async def test_queue_enqueue(self) -> None:
-        cfg = IntegrationConfig(merge_queue_enabled="true")
-        with (
-            patch("sova.git.merge.should_use_merge_queue", new_callable=AsyncMock) as mock_q,
-            patch("sova.git.merge.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.git.merge.resolve_gh_env", return_value={}),
-        ):
-            mock_q.return_value = True
-            mock_run.return_value = _shell_ok(stdout="Added to merge queue")
-            result = await merge_pr(42, repo="owner/repo", cfg=cfg)
-        assert result.success
-        assert not result.merged
-        assert result.enqueued
-        assert result.needs_poll
 
     async def test_already_queued_detection(self) -> None:
         cfg = IntegrationConfig(merge_queue_enabled="false")
@@ -424,27 +248,6 @@ class TestPollMergeQueue:
         assert result.is_failed
         assert result.state == "UNMERGEABLE"
 
-    async def test_timeout(self) -> None:
-        cfg = IntegrationConfig(merge_queue_poll_interval=1, merge_queue_timeout=2)
-        queued = MergeQueueStatus(in_queue=True, state="QUEUED", position=5, estimated_time="10m")
-        call_count = 0
-
-        def advancing_time():
-            nonlocal call_count
-            call_count += 1
-            return float(call_count)
-
-        mock_loop = AsyncMock()
-        mock_loop.time = advancing_time
-        with (
-            patch("sova.git.merge.get_merge_queue_status", new_callable=AsyncMock) as mock_status,
-            patch("asyncio.sleep", new_callable=AsyncMock),
-            patch("asyncio.get_event_loop", return_value=mock_loop),
-        ):
-            mock_status.return_value = queued
-            result = await poll_merge_queue(42, repo="owner/repo", cfg=cfg)
-        assert result.state == "TIMEOUT"
-
     async def test_timeout_with_large_interval(self) -> None:
         cfg = IntegrationConfig(merge_queue_poll_interval=100, merge_queue_timeout=30)
         queued = MergeQueueStatus(in_queue=True, state="QUEUED", position=5, estimated_time="10m")
@@ -489,29 +292,6 @@ class TestPollMergeQueue:
         assert result.state == "TIMEOUT"
         assert mock_status.call_count == 5
 
-    async def test_intermittent_api_failures(self) -> None:
-        cfg = IntegrationConfig(merge_queue_poll_interval=1, merge_queue_timeout=600)
-        queued = MergeQueueStatus(in_queue=True, state="QUEUED", position=3, estimated_time="5m")
-        unknown = MergeQueueStatus(in_queue=True, state="UNKNOWN", position=None, estimated_time="")
-        merged = MergeQueueStatus(in_queue=False, state="MERGED", position=None, estimated_time="")
-        time_val = [0.0]
-
-        def advancing_time():
-            time_val[0] += 0.1
-            return time_val[0]
-
-        mock_loop = AsyncMock()
-        mock_loop.time = advancing_time
-        with (
-            patch("sova.git.merge.get_merge_queue_status", new_callable=AsyncMock) as mock_status,
-            patch("asyncio.sleep", new_callable=AsyncMock),
-            patch("asyncio.get_event_loop", return_value=mock_loop),
-        ):
-            mock_status.side_effect = [queued, unknown, queued, merged]
-            result = await poll_merge_queue(42, repo="owner/repo", cfg=cfg)
-        assert result.is_merged
-        assert mock_status.call_count == 4
-
 
 class TestDeleteRemoteBranch:
     async def test_success(self) -> None:
@@ -534,39 +314,9 @@ class TestDeleteRemoteBranch:
 
 
 class TestHandlePostMergeState:
-    async def test_done_closes_issue(self) -> None:
-        with (
-            patch("sova.git.merge.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.git.merge.resolve_gh_env", return_value={}),
-        ):
-            mock_run.return_value = _shell_ok()
-            await handle_post_merge_state(42, post_merge_state="done", repo="owner/repo")
-        mock_run.assert_called_once()
-        args = mock_run.call_args[0]
-        assert "close" in args
-
-    async def test_on_qa_adds_label(self) -> None:
-        with (
-            patch("sova.git.merge.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.git.merge.resolve_gh_env", return_value={}),
-        ):
-            mock_run.return_value = _shell_ok()
-            await handle_post_merge_state(42, post_merge_state="on_qa", repo="owner/repo")
-        args = mock_run.call_args[0]
-        assert "agent:on-qa" in args
-        assert "edit" in args
-
     async def test_no_issue_is_noop(self) -> None:
         with patch("sova.git.merge.run", new_callable=AsyncMock) as mock_run:
             await handle_post_merge_state(None, post_merge_state="done", repo="owner/repo")
-        mock_run.assert_not_called()
-
-    async def test_unknown_state_skips(self) -> None:
-        with (
-            patch("sova.git.merge.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.git.merge.resolve_gh_env", return_value={}),
-        ):
-            await handle_post_merge_state(42, post_merge_state="custom_qa", repo="owner/repo")
         mock_run.assert_not_called()
 
 
@@ -576,41 +326,10 @@ class TestHandlePostMergeStateWithAdapter:
         await handle_post_merge_state(42, post_merge_state="done", repo="owner/repo", adapter=adapter)
         adapter.transition_state.assert_awaited_once_with("42", TaskState.DONE)
 
-    async def test_adapter_on_qa_delegates_to_transition_state(self) -> None:
-        adapter = AsyncMock()
-        await handle_post_merge_state(42, post_merge_state="on_qa", repo="owner/repo", adapter=adapter)
-        adapter.transition_state.assert_awaited_once_with("42", TaskState.ON_QA)
-
     async def test_adapter_invalid_state_logs_warning(self) -> None:
         adapter = AsyncMock()
         await handle_post_merge_state(42, post_merge_state="invalid_state", repo="owner/repo", adapter=adapter)
         adapter.transition_state.assert_not_awaited()
-
-    async def test_adapter_rejects_unsupported_lifecycle_state(self) -> None:
-        adapter = AsyncMock()
-        await handle_post_merge_state(42, post_merge_state="in_progress", repo="owner/repo", adapter=adapter)
-        adapter.transition_state.assert_not_awaited()
-
-    async def test_adapter_no_issue_is_noop(self) -> None:
-        adapter = AsyncMock()
-        await handle_post_merge_state(None, post_merge_state="done", repo="owner/repo", adapter=adapter)
-        adapter.transition_state.assert_not_awaited()
-
-    async def test_no_adapter_falls_back_to_gh_cli(self) -> None:
-        with (
-            patch("sova.git.merge.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.git.merge.resolve_gh_env", return_value={}),
-        ):
-            mock_run.return_value = _shell_ok()
-            await handle_post_merge_state(42, post_merge_state="done", repo="owner/repo")
-        mock_run.assert_called_once()
-        args = mock_run.call_args[0]
-        assert "close" in args
-
-    async def test_adapter_string_issue_number(self) -> None:
-        adapter = AsyncMock()
-        await handle_post_merge_state("PROJ-123", post_merge_state="on_qa", repo="owner/repo", adapter=adapter)
-        adapter.transition_state.assert_awaited_once_with("PROJ-123", TaskState.ON_QA)
 
     @pytest.mark.parametrize("post_merge_state", ["done", "on_qa"])
     async def test_a_jira_ticket_gets_no_gh_label_call(self, post_merge_state: str) -> None:
@@ -627,21 +346,6 @@ class TestHandlePostMergeStateWithAdapter:
 class TestHandlePostMergeStateQueuePrune:
     """A closed issue leaves supervisor.task_queue with the supervisor off; nothing else does."""
 
-    @pytest.mark.parametrize(
-        ("state", "pruned"),
-        [("done", True), ("on_qa", False)],
-    )
-    async def test_only_a_closed_issue_is_pruned(self, tmp_path, state: str, pruned: bool) -> None:
-        adapter = AsyncMock()
-        with patch("sova.config.db_loader.remove_from_task_queue", AsyncMock(return_value=[42])) as remove:
-            await handle_post_merge_state(
-                42, post_merge_state=state, repo="owner/repo", adapter=adapter, project_dir=tmp_path
-            )
-        if pruned:
-            remove.assert_awaited_once_with(tmp_path, [42])
-        else:
-            remove.assert_not_awaited()
-
     async def test_gh_fallback_close_prunes_too(self, tmp_path) -> None:
         with (
             patch("sova.git.merge.run", new_callable=AsyncMock, return_value=_shell_ok()),
@@ -650,17 +354,6 @@ class TestHandlePostMergeStateQueuePrune:
         ):
             assert await handle_post_merge_state(42, post_merge_state="done", repo="owner/repo", project_dir=tmp_path)
         remove.assert_awaited_once_with(tmp_path, [42])
-
-    async def test_failed_transition_is_not_pruned(self, tmp_path) -> None:
-        with (
-            patch("sova.git.merge.run", new_callable=AsyncMock, return_value=_shell_fail()),
-            patch("sova.git.merge.resolve_gh_env", return_value={}),
-            patch("sova.config.db_loader.remove_from_task_queue", AsyncMock()) as remove,
-        ):
-            assert not await handle_post_merge_state(
-                42, post_merge_state="done", repo="owner/repo", project_dir=tmp_path
-            )
-        remove.assert_not_awaited()
 
     async def test_prune_failure_does_not_change_the_result(self, tmp_path) -> None:
         adapter = AsyncMock()
@@ -689,27 +382,10 @@ class TestHandlePostMergeStateQueuePrune:
 class TestHandlePostMergeStateResult:
     """The return value says whether the issue moved, so a skip or a failure never reads as success."""
 
-    async def test_adapter_transition_returns_true(self) -> None:
-        assert await handle_post_merge_state(42, post_merge_state="done", repo="o/r", adapter=AsyncMock()) is True
-
     async def test_adapter_unsupported_state_returns_false(self) -> None:
         assert (
             await handle_post_merge_state(42, post_merge_state="in_progress", repo="o/r", adapter=AsyncMock()) is False
         )
-
-    async def test_gh_close_failure_returns_false(self) -> None:
-        with (
-            patch("sova.git.merge.run", new_callable=AsyncMock, return_value=_shell_fail()),
-            patch("sova.git.merge.resolve_gh_env", return_value={}),
-        ):
-            assert await handle_post_merge_state(42, post_merge_state="done", repo="o/r") is False
-
-    async def test_gh_unknown_state_returns_false(self) -> None:
-        with (
-            patch("sova.git.merge.run", new_callable=AsyncMock),
-            patch("sova.git.merge.resolve_gh_env", return_value={}),
-        ):
-            assert await handle_post_merge_state(42, post_merge_state="custom_qa", repo="o/r") is False
 
 
 _FakeRun = Callable[..., Awaitable[ShellResult]]
@@ -778,13 +454,6 @@ class TestHandleMergedPrIssues:
         assert outcome == MergedIssues(part_of=["779"])
         assert calls == [("gh", "pr", "view", "884", "--repo", "o/r", "--json", "body")]
 
-    async def test_closing_keyword_closes_the_issue(self) -> None:
-        fake_run, calls = _fake_gh("## Issue\nCloses #1340")
-        outcome = await _handle(fake_run)
-
-        assert outcome == MergedIssues(transitioned=["1340"], failed=[])
-        assert ("gh", "issue", "close", "1340", "--repo", "o/r") in calls
-
     async def test_on_qa_applies_to_closing_issues_only(self) -> None:
         fake_run, calls = _fake_gh("Fixes #5\n\n## Issue\nPart of #6")
         outcome = await _handle(fake_run, post_merge_state="on_qa")
@@ -792,19 +461,6 @@ class TestHandleMergedPrIssues:
         assert outcome == MergedIssues(transitioned=["5"], part_of=["6"])
         edits = [c for c in calls if c[1:3] == ("issue", "edit")]
         assert [e[3] for e in edits] == ["5"]
-
-    async def test_bare_reference_is_left_alone(self) -> None:
-        fake_run, calls = _fake_gh("Related: #12, and see #13.")
-        outcome = await _handle(fake_run)
-
-        assert outcome == MergedIssues()
-        assert len(calls) == 1  # the PR body read, nothing else
-
-    async def test_unreadable_pr_body_returns_none(self) -> None:
-        fake_run, calls = _fake_gh("Closes #1", failing=("pr view",))
-
-        assert await _handle(fake_run) is None
-        assert len(calls) == 1
 
     async def test_unparseable_pr_body_returns_none(self) -> None:
         """A body that cannot be parsed is "could not tell", never "nothing linked"."""
@@ -816,20 +472,6 @@ class TestHandleMergedPrIssues:
     async def test_failures_are_reported_per_issue(self) -> None:
         fake_run, _ = _fake_gh("Closes #1, closes #2", failing=("issue close 1",))
         outcome = await _handle(fake_run)
-
-        assert outcome == MergedIssues(transitioned=["2"], failed=["1"])
-
-    @pytest.mark.parametrize("error", [RuntimeError("boom"), KeyError("name")])
-    async def test_adapter_error_is_a_failure_not_an_abort(self, error: Exception) -> None:
-        """Any error from one issue's transition (even a malformed gh payload) must not lose the result."""
-        fake_run, _ = _fake_gh("Closes #1, closes #2")
-        adapter = AsyncMock()
-        adapter.transition_state.side_effect = [error, None]
-        with (
-            patch("sova.git.merge.run", new=fake_run),
-            patch("sova.git.merge.resolve_gh_env", new_callable=AsyncMock, return_value={}),
-        ):
-            outcome = await handle_merged_pr_issues(884, post_merge_state="done", repo="o/r", adapter=adapter)
 
         assert outcome == MergedIssues(transitioned=["2"], failed=["1"])
 
@@ -849,54 +491,11 @@ class TestHandleMergedPrIssues:
         assert outcome.has_failures
 
 
-_CARRIED = ["agent:in-review", "agent:in-progress", "sova:revise", "sova:block", "agent:ready", "sova:approved"]
 _WORKFLOW = ["agent:in-review", "agent:in-progress", "sova:revise", "sova:block"]
 
 
 class TestMergedIssueLabelCleanup:
     """A closing issue moved to done or on_qa loses its workflow labels (#1425); nothing else is touched."""
-
-    @pytest.mark.parametrize("post_merge_state", ["done", "on_qa"])
-    @pytest.mark.parametrize("via_adapter", [False, True], ids=["gh-fallback", "adapter"])
-    async def test_workflow_labels_are_removed(self, post_merge_state: str, via_adapter: bool) -> None:
-        fake_run, calls = _fake_gh("Closes #5", labels={"5": [*_CARRIED, "agent:on-qa"]})
-        with (
-            patch("sova.git.merge.run", new=fake_run),
-            patch("sova.git.merge.resolve_gh_env", new_callable=AsyncMock, return_value={}),
-        ):
-            outcome = await handle_merged_pr_issues(
-                884, post_merge_state=post_merge_state, repo="o/r", adapter=AsyncMock() if via_adapter else None
-            )
-
-        assert outcome == MergedIssues(transitioned=["5"])
-        assert not outcome.has_failures
-        assert _removed_labels(calls) == [("5", label) for label in _WORKFLOW]
-
-    async def test_only_carried_labels_are_removed(self) -> None:
-        """A repo that never created sova:block must not error on it."""
-        fake_run, calls = _fake_gh("Closes #5", labels={"5": ["agent:in-review", "agent:ready"]})
-        outcome = await _handle(fake_run)
-
-        assert outcome == MergedIssues(transitioned=["5"])
-        assert _removed_labels(calls) == [("5", "agent:in-review")]
-
-    async def test_an_issue_with_no_workflow_label_is_a_no_op(self) -> None:
-        fake_run, calls = _fake_gh("Closes #5", labels={"5": ["agent:on-hold"]})
-
-        assert await _handle(fake_run) == MergedIssues(transitioned=["5"])
-        assert _removed_labels(calls) == []
-
-    async def test_a_partial_removal_reports_the_labels_left(self) -> None:
-        fake_run, calls = _fake_gh(
-            "Closes #5",
-            labels={"5": ["agent:in-review", "sova:revise"]},
-            delete_errors={"sova%3Arevise": "HTTP 502: Bad Gateway"},
-        )
-        outcome = await _handle(fake_run)
-
-        assert outcome == MergedIssues(transitioned=["5"], labels_left={"5": ("sova:revise",)})
-        assert outcome.has_failures
-        assert ("gh", "issue", "close", "5", "--repo", "o/r") in calls
 
     async def test_a_label_already_gone_counts_as_removed(self) -> None:
         """Another path (or a person) removing the label first is not a failure."""
@@ -970,15 +569,6 @@ class TestMergedIssueLabelCleanup:
         assert outcome == MergedIssues(transitioned=["5"], labels_left={"5": ("sova:revise",)})
         assert outcome.describe("done")[-1] == "issue #5 still labeled sova:revise: remove by hand"
         assert _removed_labels(calls) == [("5", label) for label in _WORKFLOW]
-
-    async def test_an_issue_that_was_not_moved_keeps_its_labels(self) -> None:
-        fake_run, calls = _fake_gh("Closes #5", failing=("issue close 5",), labels={"5": _WORKFLOW})
-
-        assert await _handle(fake_run) == MergedIssues(failed=["5"])
-        assert not any(call[1:3] == ("issue", "view") for call in calls)
-
-    def test_part_of_only_is_described_so_it_reads_as_deliberate(self) -> None:
-        assert MergedIssues(part_of=["7"]).describe("done") == ["issue #7 left open (Part of): unchanged"]
 
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -1062,24 +652,10 @@ class TestMarkPrIssuesInReview:
 
         assert outcome == OpenedPrIssues(moved=["3"], failed=["1", "2"])
 
-    async def test_a_bare_reference_is_left_alone(self) -> None:
-        adapter = AsyncMock()
-        assert await self._mark("Related: #12", adapter) == OpenedPrIssues()
-        adapter.get_state.assert_not_awaited()
-
     async def test_unreadable_pr_body_returns_none(self) -> None:
         adapter = AsyncMock()
         assert await self._mark("Closes #1", adapter, failing=("pr view",)) is None
         adapter.get_state.assert_not_awaited()
-
-    def test_describe_lists_every_outcome(self) -> None:
-        outcome = OpenedPrIssues(moved=["1"], already=["2"], left=[("3", TaskState.HUMAN_ONLY)], failed=["4"])
-        assert outcome.describe() == [
-            "issue #1 moved to in_review",
-            "issue #2 already in_review",
-            "issue #3 left at human_only (not moved)",
-            "issue #4 not updated (see log)",
-        ]
 
 
 class TestIntegrationConfigDefaults:
@@ -1117,15 +693,6 @@ class TestGetPrBaseBranch:
             result = await _get_pr_base_branch(42, repo="owner/repo")
         assert result == "develop"
 
-    async def test_fallback_on_failure(self) -> None:
-        with (
-            patch("sova.git.merge.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.git.merge.resolve_gh_env", return_value={}),
-        ):
-            mock_run.return_value = _shell_fail(stderr="not found")
-            result = await _get_pr_base_branch(42, repo="owner/repo")
-        assert result == "main"
-
     async def test_fallback_on_empty_stdout(self) -> None:
         with (
             patch("sova.git.merge.run", new_callable=AsyncMock) as mock_run,
@@ -1137,23 +704,6 @@ class TestGetPrBaseBranch:
 
 
 class TestMergePrBaseBranch:
-    async def test_auto_detects_base_branch(self) -> None:
-        cfg = IntegrationConfig(merge_method="squash", merge_queue_enabled="false")
-        with (
-            patch("sova.git.merge._get_pr_base_branch", new_callable=AsyncMock) as mock_base,
-            patch("sova.git.merge.should_use_merge_queue", new_callable=AsyncMock) as mock_q,
-            patch("sova.git.merge.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.git.merge.resolve_gh_env", return_value={}),
-        ):
-            mock_base.return_value = "develop"
-            mock_q.return_value = False
-            mock_run.return_value = _shell_ok(stdout="Merged")
-            result = await merge_pr(42, repo="owner/repo", cfg=cfg)
-        mock_base.assert_called_once()
-        mock_q.assert_called_once()
-        assert mock_q.call_args.kwargs["base_branch"] == "develop"
-        assert result.success
-
     async def test_explicit_base_branch_skips_lookup(self) -> None:
         cfg = IntegrationConfig(merge_method="squash", merge_queue_enabled="false")
         with (

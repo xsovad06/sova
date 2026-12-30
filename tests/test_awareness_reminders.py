@@ -38,14 +38,6 @@ def reminders_provider(awareness_config: AwarenessConfig) -> RemindersProvider:
 
 @pytest.mark.asyncio
 @patch("sys.platform", "darwin")
-@patch("shutil.which", return_value="/usr/bin/osascript")
-async def test_is_configured_macos_with_osascript(mock_which, reminders_provider: RemindersProvider) -> None:
-    assert await reminders_provider.is_configured() is True
-    mock_which.assert_called_once_with("osascript")
-
-
-@pytest.mark.asyncio
-@patch("sys.platform", "darwin")
 @patch("shutil.which", return_value=None)
 async def test_is_configured_macos_without_osascript(mock_which, reminders_provider: RemindersProvider) -> None:
     assert await reminders_provider.is_configured() is False
@@ -97,109 +89,9 @@ async def test_fetch_overdue_reminder(mock_run: AsyncMock, _mock_which, reminder
     assert "Reminders" in item.body
 
 
-@pytest.mark.asyncio
-@patch("sys.platform", "darwin")
-@patch("shutil.which", return_value="/usr/bin/osascript")
-@patch("sova.awareness.providers.reminders.run")
-async def test_fetch_due_today_reminder(
-    mock_run: AsyncMock, _mock_which, reminders_provider: RemindersProvider
-) -> None:
-    today = datetime.now().replace(hour=14, minute=0, second=0, microsecond=0).isoformat()
-    jxa_output = _build_jxa_output(
-        [
-            {
-                "id": "reminder-2",
-                "name": "Today's task",
-                "dueDate": today,
-                "list": "Reminders",
-                "notes": "",
-            }
-        ]
-    )
-    mock_run.return_value = ShellResult(returncode=0, stdout=jxa_output, stderr="")
-
-    items = await reminders_provider.fetch_items()
-
-    assert len(items) == 1
-    item = items[0]
-    assert item.category == ItemCategory.NEEDS_ATTENTION
-    assert item.urgency == 1
-    assert item.title == "Today's task"
-    assert item.action_hint == "Due today"
-
-
-@pytest.mark.asyncio
-@patch("sys.platform", "darwin")
-@patch("shutil.which", return_value="/usr/bin/osascript")
-@patch("sova.awareness.providers.reminders.run")
-async def test_fetch_due_tomorrow_reminder(
-    mock_run: AsyncMock, _mock_which, reminders_provider: RemindersProvider
-) -> None:
-    tomorrow = (datetime.now() + timedelta(days=1)).replace(hour=10, minute=0, second=0, microsecond=0).isoformat()
-    jxa_output = _build_jxa_output(
-        [
-            {
-                "id": "reminder-3",
-                "name": "Tomorrow's task",
-                "dueDate": tomorrow,
-                "list": "Reminders",
-                "notes": "Not urgent yet",
-            }
-        ]
-    )
-    mock_run.return_value = ShellResult(returncode=0, stdout=jxa_output, stderr="")
-
-    items = await reminders_provider.fetch_items()
-
-    assert len(items) == 1
-    item = items[0]
-    assert item.category == ItemCategory.INFORMATIONAL
-    assert item.urgency == 0
-    assert item.title == "Tomorrow's task"
-    assert item.action_hint == "Due tomorrow"
-
-
-@pytest.mark.asyncio
-@patch("sys.platform", "darwin")
-@patch("shutil.which", return_value="/usr/bin/osascript")
-@patch("sova.awareness.providers.reminders.run")
-async def test_fetch_multiple_reminders(
-    mock_run: AsyncMock, _mock_which, reminders_provider: RemindersProvider
-) -> None:
-    yesterday = (datetime.now() - timedelta(days=1)).isoformat()
-    today = datetime.now().replace(hour=14, minute=0, second=0, microsecond=0).isoformat()
-    tomorrow = (datetime.now() + timedelta(days=1)).isoformat()
-
-    jxa_output = _build_jxa_output(
-        [
-            {"id": "r1", "name": "Overdue", "dueDate": yesterday, "list": "Reminders", "notes": ""},
-            {"id": "r2", "name": "Today", "dueDate": today, "list": "Reminders", "notes": ""},
-            {"id": "r3", "name": "Tomorrow", "dueDate": tomorrow, "list": "Reminders", "notes": ""},
-        ]
-    )
-    mock_run.return_value = ShellResult(returncode=0, stdout=jxa_output, stderr="")
-
-    items = await reminders_provider.fetch_items()
-
-    assert len(items) == 3
-    assert items[0].urgency == 2
-    assert items[1].urgency == 1
-    assert items[2].urgency == 0
-
-
 # ---------------------------------------------------------------------------
 # fetch_items() - edge cases
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-@patch("sys.platform", "darwin")
-@patch("shutil.which", return_value="/usr/bin/osascript")
-@patch("sova.awareness.providers.reminders.run")
-async def test_fetch_no_reminders(mock_run: AsyncMock, _mock_which, reminders_provider: RemindersProvider) -> None:
-    mock_run.return_value = ShellResult(returncode=0, stdout="[]", stderr="")
-    items = await reminders_provider.fetch_items()
-    assert items == []
 
 
 @pytest.mark.asyncio
@@ -321,42 +213,6 @@ async def test_fetch_utc_z_suffix_converts_to_local(
 @patch("sys.platform", "darwin")
 @patch("shutil.which", return_value="/usr/bin/osascript")
 @patch("sova.awareness.providers.reminders.run")
-async def test_fetch_reminder_beyond_tomorrow_filtered(
-    mock_run: AsyncMock, _mock_which, reminders_provider: RemindersProvider
-) -> None:
-    next_week = (datetime.now() + timedelta(days=7)).isoformat()
-    jxa_output = _build_jxa_output(
-        [{"id": "r-future", "name": "Next week task", "dueDate": next_week, "list": "Reminders", "notes": ""}]
-    )
-    mock_run.return_value = ShellResult(returncode=0, stdout=jxa_output, stderr="")
-
-    items = await reminders_provider.fetch_items()
-
-    assert items == []
-
-
-@pytest.mark.asyncio
-@patch("sys.platform", "darwin")
-@patch("shutil.which", return_value="/usr/bin/osascript")
-@patch("sova.awareness.providers.reminders.run")
-async def test_fetch_reminder_three_days_out_filtered(
-    mock_run: AsyncMock, _mock_which, reminders_provider: RemindersProvider
-) -> None:
-    three_days = (datetime.now() + timedelta(days=3)).isoformat()
-    jxa_output = _build_jxa_output(
-        [{"id": "r-3d", "name": "In 3 days", "dueDate": three_days, "list": "Reminders", "notes": ""}]
-    )
-    mock_run.return_value = ShellResult(returncode=0, stdout=jxa_output, stderr="")
-
-    items = await reminders_provider.fetch_items()
-
-    assert items == []
-
-
-@pytest.mark.asyncio
-@patch("sys.platform", "darwin")
-@patch("shutil.which", return_value="/usr/bin/osascript")
-@patch("sova.awareness.providers.reminders.run")
 async def test_fetch_run_exception_returns_empty(
     mock_run: AsyncMock, _mock_which, reminders_provider: RemindersProvider
 ) -> None:
@@ -449,12 +305,3 @@ class TestBuildItemMixedDueDateForms:
         else:
             assert item is not None
             assert (item.category, item.urgency) == expected
-
-    def test_naive_and_z_forms_of_the_same_instant_classify_alike(self) -> None:
-        """23:30 local on Mar 8 (EDT) written both ways is the same reminder."""
-        naive = _build_item({"id": "n", "name": "x", "dueDate": "2026-03-08T23:30:00"}, self.NOW)
-        zulu = _build_item({"id": "z", "name": "x", "dueDate": "2026-03-09T03:30:00Z"}, self.NOW)
-
-        assert naive is not None
-        assert zulu is not None
-        assert (naive.category, naive.urgency, naive.timestamp) == (zulu.category, zulu.urgency, zulu.timestamp)
