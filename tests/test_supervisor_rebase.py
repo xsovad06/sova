@@ -32,6 +32,41 @@ from sova.supervisor.rebase import (
     running_rebase_stale_after,
 )
 from sova.supervisor.rebase import _lifecycle_pr_number as _real_lifecycle_pr_number
+from sova.utils.shell import run, run_checked
+
+# Fails when it gets no ref line, and prints the line it got.
+_NEEDS_REF_HOOK = """#!/usr/bin/env bash
+read -r line || { echo "no ref line"; exit 1; }
+echo "$line"
+"""
+
+# No pushed commit means nothing to check, as for a push of only deletions. Else its one check fails.
+_SKIPS_WITHOUT_REF_HOOK = """#!/usr/bin/env bash
+pushed=0
+while read -r _lref _lsha _rref _rsha; do pushed=$((pushed + 1)); done
+if [ "$pushed" -eq 0 ]; then exit 0; fi
+echo "lint failed"
+exit 1
+"""
+
+
+async def _git(cwd: Path, *args: str) -> str:
+    return (await run_checked("git", *args, cwd=cwd)).stdout.strip()
+
+
+async def _init_repo(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    await _git(path, "init", "-q", "-b", "main")
+    await _git(path, "config", "user.email", "test@example.com")
+    await _git(path, "config", "user.name", "Test User")
+    await _git(path, "commit", "-q", "--allow-empty", "-m", "init")
+
+
+def _write_hook(repo: Path, script: str) -> None:
+    hook = repo / ".githooks" / "pre-push"
+    hook.parent.mkdir()
+    hook.write_text(script, encoding="utf-8")
+    hook.chmod(0o755)
 
 
 def _make_ops(**overrides: object) -> RebaseOperations:
@@ -193,21 +228,27 @@ class TestGetPrInfoFromLifecycle:
 class TestRunPrePushHook:
     @pytest.mark.asyncio
     async def test_no_hook_returns_passed(self, tmp_path: Path) -> None:
-        result = await _run_pre_push_hook(tmp_path)
+        result = await _run_pre_push_hook(tmp_path, "feat/x")
         assert result["passed"] is True
 
     @pytest.mark.asyncio
-    @patch("sova.supervisor.rebase.run", new_callable=AsyncMock)
-    async def test_hook_failure(self, mock_run: AsyncMock, tmp_path: Path) -> None:
-        hook_dir = tmp_path / ".githooks"
-        hook_dir.mkdir()
-        hook_file = hook_dir / "pre-push"
-        hook_file.write_text("#!/bin/bash")
-        hook_file.chmod(0o755)
-        mock_run.return_value = MagicMock(success=False, stdout="lint errors", stderr="")
-        result = await _run_pre_push_hook(tmp_path)
+    async def test_hook_failure(self, tmp_path: Path) -> None:
+        await _init_repo(tmp_path)
+        _write_hook(tmp_path, "#!/usr/bin/env bash\necho 'lint errors'\nexit 1\n")
+        result = await _run_pre_push_hook(tmp_path, "feat/x")
         assert result["passed"] is False
         assert "lint errors" in result["output"]
+
+    @pytest.mark.asyncio
+    async def test_hook_gets_the_ref_line_git_sends(self, tmp_path: Path) -> None:
+        await _init_repo(tmp_path)
+        _write_hook(tmp_path, _NEEDS_REF_HOOK)
+        head = await _git(tmp_path, "rev-parse", "HEAD")
+
+        result = await _run_pre_push_hook(tmp_path, "feat/x")
+
+        assert result["passed"] is True, result["output"]
+        assert result["output"].split() == ["refs/heads/feat/x", head, "refs/heads/feat/x", "0" * 40]
 
 
 class TestWriteManualHandoff:
@@ -524,6 +565,44 @@ class TestAttemptAutoRebaseExecution:
         assert result["status"] == "success"
         ops.create_worktree.assert_awaited_once()
         ops.cleanup_worktree.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_hook_that_reads_refs_blocks_the_push_of_a_bad_rebase(self, tmp_path: Path) -> None:
+        """A real rebase and hook. core.hooksPath is unset, so git's own push does not run the hook a second time."""
+        origin, project = tmp_path / "origin.git", tmp_path / "project"
+        await _init_repo(project)
+        _write_hook(project, _SKIPS_WITHOUT_REF_HOOK)
+        await _git(project, "add", ".githooks")
+        await _git(project, "commit", "-q", "-m", "add hook")
+        await _git(tmp_path, "init", "-q", "--bare", str(origin))
+        await _git(project, "remote", "add", "origin", str(origin))
+        await _git(project, "branch", "feat/x")
+        await _git(project, "commit", "-q", "--allow-empty", "-m", "main moved")
+        worktree = tmp_path / "wt"
+        await _git(project, "worktree", "add", "-q", str(worktree), "feat/x")
+        (worktree / "feature.txt").write_text("feature\n", encoding="utf-8")
+        await _git(worktree, "add", "feature.txt")
+        await _git(worktree, "commit", "-q", "-m", "feature")
+        await _git(project, "push", "-q", "origin", "main", "feat/x")
+        pushed_head = await _git(worktree, "rev-parse", "HEAD")
+
+        factory, _session, mock_task_run, pr_info = self._setup_mocks()
+        ops = _make_ops(
+            rebase_with_conflict_resolution=rebase_module.rebase_with_conflict_resolution,
+            run_pre_push_hook=_run_pre_push_hook,
+            run=run,
+        )
+        self._cfg_mock(ops)
+        ops.get_pr_info.return_value = pr_info
+        ops.create_worktree.return_value = MagicMock(path=worktree)
+        ops.create_rebase_run.return_value = mock_task_run
+
+        result = await attempt_auto_rebase(42, project, factory, ops=ops)
+
+        assert await _git(worktree, "rev-parse", "HEAD") != pushed_head  # the rebase itself went through
+        assert (result["status"], result.get("cause")) == ("failed", "checks")
+        assert "lint failed" in ops.write_manual_handoff.call_args.kwargs["validation_error"]
+        assert await _git(origin, "rev-parse", "feat/x") == pushed_head
 
     @pytest.mark.asyncio
     async def test_rebase_step_failure_carries_its_cause_and_files(self, tmp_path: Path) -> None:
