@@ -200,8 +200,8 @@ async def collect_external(
         work.findings.extend(result_map["sonar_issues"] or [])
     if "sonar_coverage" in result_map:
         report = result_map["sonar_coverage"]
-        if report and (report.coverage_pct < report.required_pct or report.findings):
-            work.coverage_prompt = format_coverage_findings_for_prompt(report)
+        if report is not None:
+            work.coverage_prompt = format_coverage_findings_for_prompt(report, test_cmd=ctx.config.test_cmd)
     if "coderabbit" in result_map:
         cr_result = result_map["coderabbit"]
         work.findings.extend(cr_result.findings)

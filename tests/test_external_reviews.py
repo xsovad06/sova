@@ -840,10 +840,11 @@ class TestAddressExternalFindingsStep:
         assert sonar_f["tool_id"] == "AZ123"
         assert sonar_f["file_path"] == "sova/app.py"
 
-    async def test_no_findings_leaves_ctx_empty(self) -> None:
+    @pytest.mark.parametrize("coverage_pct", [Decimal("85.0"), None], ids=["met", "unknown"])
+    async def test_no_findings_leaves_ctx_empty(self, coverage_pct: Decimal | None) -> None:
         cfg = ProjectConfig(external_reviews=_ext_config())
         ctx = _make_ctx(config=cfg, pr_number=94)
-        report = CoverageReport(coverage_pct=Decimal("85.0"), required_pct=Decimal("80.0"), findings=[])
+        report = CoverageReport(coverage_pct=coverage_pct, required_pct=Decimal("80.0"), findings=[])
         with (
             patch("sova.adapters.external_reviews.fetch_sonarcloud_issues", new_callable=AsyncMock, return_value=[]),
             patch(
@@ -1164,8 +1165,29 @@ class TestFetchSonarCloudCoverageIssues:
 
         assert report is None
 
-    async def test_handles_issues_api_failure(self) -> None:
-        measures_response = {"component": {"measures": [{"metric": "new_coverage", "period": {"value": "65.7"}}]}}
+    @pytest.mark.parametrize(
+        ("measure", "expected"),
+        [
+            pytest.param(
+                {"periods": [{"index": 1, "value": "99.75490196078431", "bestValue": False}]},
+                Decimal("99.75490196078431"),
+                id="periods-list",
+            ),
+            pytest.param({"period": {"value": "65.7"}}, Decimal("65.7"), id="period-object"),
+            pytest.param({"value": "65.7"}, Decimal("65.7"), id="bare-value"),
+            pytest.param({"periods": [{"index": 1, "value": "0.0"}]}, Decimal("0.0"), id="zero"),
+            pytest.param(None, None, id="nothing-to-cover"),
+            pytest.param({"periods": [{"index": 1, "bestValue": False}]}, None, id="no-value"),
+            pytest.param({"periods": [{"index": 1, "value": "n/a"}]}, None, id="unreadable"),
+            pytest.param({"periods": [{"index": 1, "value": "250"}]}, None, id="over-100"),
+        ],
+    )
+    async def test_reads_the_new_code_coverage_sonarcloud_sends(
+        self, measure: dict[str, Any] | None, expected: Decimal | None
+    ) -> None:
+        """No figure, or one that is not a percentage, is unknown (``None``), never 0%."""
+        measures = [{"metric": "new_coverage", **measure}] if measure is not None else []
+        measures_response = {"component": {"measures": measures}}
 
         async def side_effect(*args: Any, **kwargs: Any) -> ShellResult:
             url_arg = next((a for a in args if isinstance(a, str) and "sonarcloud.io" in a), "")
@@ -1177,22 +1199,17 @@ class TestFetchSonarCloudCoverageIssues:
             report = await fetch_sonarcloud_coverage_issues("org_repo", 94)
 
         assert report is not None
-        assert report.coverage_pct == Decimal("65.7")
+        assert report.coverage_pct == expected
         assert report.findings == []
 
 
 class TestFormatCoverageFindings:
-    def test_formats_without_findings(self) -> None:
-        report = CoverageReport(coverage_pct=Decimal("65.7"), required_pct=Decimal("80.0"), findings=[])
-        result = format_coverage_findings_for_prompt(report)
-        assert "65.7%" in result
-        assert "pytest --cov" in result
-
-    def test_includes_diff_files(self) -> None:
-        report = CoverageReport(coverage_pct=Decimal("70.0"), required_pct=Decimal("80.0"), findings=[])
-        result = format_coverage_findings_for_prompt(report, diff_files=["sova/app.py", "sova/cli.py"])
-        assert "sova/app.py" in result
-        assert "sova/cli.py" in result
+    @pytest.mark.parametrize(("coverage_pct", "shown"), [("65.7", "65.7%"), ("79.96", "79.9%")], ids=["plain", "floor"])
+    def test_formats_without_findings(self, coverage_pct: str, shown: str) -> None:
+        report = CoverageReport(coverage_pct=Decimal(coverage_pct), required_pct=Decimal("80.0"), findings=[])
+        result = format_coverage_findings_for_prompt(report, test_cmd="npm test")
+        assert f"reports {shown}" in result
+        assert "npm test" in result
 
 
 class TestAddressExternalFindingsWithCoverage:
@@ -1240,7 +1257,7 @@ class TestAddressExternalFindingsWithCoverage:
         # positional argument, after the step instance.
         prompt_arg = mock_invoke.call_args[0][1]
         assert "65.0%" in prompt_arg
-        assert "pytest --cov" in prompt_arg
+        assert "make test" in prompt_arg
 
 
 class TestResolveCodeRabbitThreads:
