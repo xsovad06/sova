@@ -172,6 +172,7 @@ The version comes from git tags through `setuptools-scm`; there is no version fi
 make next-version                 # The version the conventional commits since the last tag call for
 make changelog RELEASE=X.Y.Z      # Regenerate CHANGELOG.md with the unreleased commits under X.Y.Z
 make marketplace                  # The plugin's version follows the newest CHANGELOG release
+python3 scripts/screenshots/capture.py   # Retake the README and docs pictures; look at them before the commit
 git tag vX.Y.Z                    # After the CHANGELOG commit lands on main, then push the tag
 ```
 
