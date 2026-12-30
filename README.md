@@ -12,6 +12,11 @@
 
 SOVA is a standalone application that turns GitHub Issues into merged pull requests, autonomously. Install it into any software project and it will triage issues, research the codebase, develop solutions using TDD, review the change and fix what the review finds before the first push, create PRs, monitor CI, and address review feedback. You stay in control through a web dashboard and a human-in-the-loop handoff system, while SOVA handles the repetitive engineering work.
 
+<p align="center">
+  <a href="assets/screenshots/work.webp"><img src="assets/screenshots/work.webp" width="76%" alt="The SOVA Work page of a demo project: a board with the columns Up next, Queued, Running, Needs you and Done today, three agents running with their step and cost, a pull request ready to integrate, and figures for success rate, merged pull requests and spend above it"></a>
+  <a href="assets/screenshots/phone-home.webp"><img src="assets/screenshots/phone-home.webp" width="22%" alt="The SOVA Home tab on a phone: a spec and a supervisor start waiting for approval, and the running agents, each with a stop button"></a>
+</p>
+
 ## Why SOVA?
 
 - **End-to-end automation**: from issue triage to merged PR, SOVA handles the full development cycle. You approve, it executes.
@@ -136,7 +141,7 @@ On a machine with no browser, use `claude setup-token`. The [AI Provider Setup G
 sova dashboard --project /path/to/project    # http://localhost:8111
 ```
 
-The Work page shows what is running, what needs you and what to start next. Run `/decisions` to prepare a session for each open question only you can answer; its card then shows the question and copies the line that starts the session. Other pages cover run detail, costs, the batch queue, commands and settings, and a phone view works over Tailscale. See [Dashboard](docs/dashboard.md) for every page and the board's stages.
+The Work page shows what is running, what needs you and what to start next. Run `/decisions` to prepare a session for each open question only you can answer; its card then shows the question and copies the line that starts the session. Other pages cover run detail, costs, the batch queue, commands and settings, and a phone view works over Tailscale. See [Dashboard](docs/dashboard.md) for screenshots, every page and the board's stages.
 
 ## How It Works
 

@@ -10,6 +10,7 @@ sova dashboard --project /path/to/project    # http://localhost:8111
 |------|---------|
 | **Home** | Project list (command center) for multi-project installations |
 | **Work** | What runs, what needs you and what to start next: a header (agents and their limit, run success and merged PRs over 7 days, spend, CodeRabbit, supervisor switch), a board (Up next, Queued, Running, In review, Needs you, Done today) with an issue drawer and Mine/All owner filter, the dependency chains, open PRs and run history (by issue, with its state and result, or every run). `/agents` redirects here |
+| **Supervisor** | What the supervisor may start by itself and which guards hold it back, the dependency graph of the open issues, the actions waiting for your approval, rate limits and its activity log |
 | **Run Detail** | Per-run step pipeline, logs, and cost breakdown |
 | **Lifecycle** | Issue lifecycle rail (development through post-merge) |
 | **Costs** | Per-task and per-model cost tracking and aggregation |
@@ -18,7 +19,11 @@ sova dashboard --project /path/to/project    # http://localhost:8111
 | **Setup** | Project onboarding wizard with directory browser |
 | **Style Guide** | Design system reference with live component examples |
 
+[![The Work page of a demo project: agents, success rate, merged pull requests and spend at the top, and below them the board with the columns Up next, Queued, Running, Needs you with In review under it, and Done today](../assets/screenshots/work.webp)](../assets/screenshots/work.webp)
+
 On the Work board, **Up next** ranks issues ready for an agent. **Queued** is the saved order the supervisor starts when it is on and a slot is free. **Running** includes active runs, rebases, and issues marked in progress. **In review** contains open PRs still in draft, CI, review, or changes requested, plus issues marked in review by the tracker; it does not imply unresolved review findings. The PR's thread count shows resolved/total, so the difference is unresolved. **Needs you** contains merge decisions, approvals, failed runs, and PRs whose last address cycle left findings only you can decide: the card counts them, its details list each question with a link to the review thread, **Ask SOVA** opens a conversation about them in the activity panel, and Address PR asks for confirmation first. Such a PR leaves this state when its threads are resolved, a new finding is raised or a new commit is pushed. Below them it lists the issues not cleared for an agent: **Interactive** (open) for `agent:interactive-recommended`, **Human only** (collapsed) for `agent:human-only`, and **Not sorted** (collapsed, left out when empty) for epics and issues with no suitability label, where an unlabeled issue offers Triage. An interactive or unlabeled issue that depends on an open one stays in its group and says what its work waits for. An issue with a running agent, an open PR or a failed run is in the column for that instead. An interactive issue with no PR has no button that starts an agent or gives a verdict, in any column: see [Open Decisions](#open-decisions). Once it has a PR, its card offers Review, Address PR, Rebase and Integrate like any other. A click on a card opens the issue's panel, which also changes its priority, assignee and labels on the tracker; SOVA work, Interactive and Human only are one choice, so adding one of those labels removes the other two. The Supervisor page's issue drawer names the same lane (SOVA work, Interactive or Human only); an epic has none, and neither does an issue on hold (`agent:on-hold`) or an unlabeled one unless it is human-only. On a phone, In review and Interactive each have a stage screen of their own. Mine matches an issue assignee to the configured identity for that issue's tracker, or a PR author or assignee to the GitHub user. The header figures remain project wide.
+
+[![The Supervisor page of a demo project: switches for the steps it may start and for its guards, and the dependency graph with two milestones, where blocked issues are dimmed and point back to the issue they wait for](../assets/screenshots/supervisor.webp)](../assets/screenshots/supervisor.webp)
 
 ## Open Decisions
 
@@ -46,4 +51,9 @@ Both settings apply to the whole server and are read once at startup, so restart
 
 Enable HTTPS certificates in the Tailscale admin console first, and consider restricting the access policy to your own devices (`autogroup:self`). A request through the proxy origin without an allowed login, and any Funnel request, gets 403. If the first HTTPS request fails with a TLS error, `tailscale cert mac.example.ts.net` prints the underlying certificate error. The security model is in [Security Guidelines: Dashboard Security Model](security-guidelines.md#dashboard-security-model).
 
-On a phone, open `/phone` (`/p/<slug>/phone` on the hub) instead of the Work page: one narrow column with what waits on you (handoffs and the supervisor's pending plan), the running agents with Stop, and a field to start an issue. It uses the same endpoints as the Work page, so it needs no extra setup.
+On a phone, open `/phone` (`/p/<slug>/phone` on the hub) instead of the Work page: one narrow column with what waits on you (handoffs and the supervisor's pending plan), the running agents with Stop, and a field to start an issue. It uses the same endpoints as the Work page, so it needs no extra setup. The tab bar leads from there to the Work board, which shows one stage at a time.
+
+<p align="center">
+  <img src="../assets/screenshots/phone-home.webp" width="300" alt="The Home tab on a phone: agents, spend and the supervisor switch, a spec and a supervisor start waiting for approval, and the running agents, each with a stop button">
+  <img src="../assets/screenshots/phone-work.webp" width="300" alt="The Work tab on a phone: the header figures, one chip per board stage with its count, and the first card of the stage Up next">
+</p>
