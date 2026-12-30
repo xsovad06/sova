@@ -4,8 +4,10 @@ skips locally but fails under CI (the same rule as `test_dashboard_feed_activity
 
 from __future__ import annotations
 
+import html
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -16,7 +18,10 @@ from tests.conftest import DASHBOARD_DIR
 
 _MODULE = DASHBOARD_DIR / "static" / "js" / "feed" / "conversations.js"
 
+_MARKDOWN_JS = DASHBOARD_DIR / "static" / "js" / "core" / "markdown.js"
+
 _HARNESS = r"""
+import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
 const out = {};
@@ -58,7 +63,71 @@ g.fetch = (url, opts) => {
   return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
 };
 
+// The real core/markdown.js over a small stand-in for marked that keeps its contract: a lexer that gives raw HTML its
+// own tokens (and flags the text after an inline <script> as already escaped), walkTokens before rendering, raw HTML
+// written through and text escaped. The stand-in DOMPurify changes nothing, so what is safe here is safe before it.
+function inlineTokens(src) {
+  const re = /(\*\*(.+?)\*\*)|(`([^`]+)`)|(\[([^\]]+)\]\(([^)\s]+)\))|(<\/?[a-z][^>]*>)/gi;
+  const tokens = [];
+  let at = 0;
+  let raw = false;
+  const text = (t) => { if (t) tokens.push({ type: 'text', text: t, escaped: raw }); };
+  for (const x of src.matchAll(re)) {
+    text(src.slice(at, x.index));
+    at = x.index + x[0].length;
+    if (x[1]) tokens.push({ type: 'strong', text: x[2] });
+    else if (x[3]) tokens.push({ type: 'codespan', text: x[4] });
+    else if (x[5]) tokens.push({ type: 'link', text: x[6], href: x[7] });
+    else { tokens.push({ type: 'html', block: false, text: x[0] }); raw = /^<script/i.test(x[0]); }
+  }
+  text(src.slice(at));
+  return tokens;
+}
+function blockTokens(src) {
+  const fence = src.indexOf('```');
+  if (fence >= 0) return [...blockTokens(src.slice(0, fence)), { type: 'code', text: src.slice(fence + 3).trim() }];
+  return src.split(/\n{2,}/).filter((b) => b.trim()).map((b) => {
+    if (/^<script\b/i.test(b)) return { type: 'html', block: true, text: b };
+    if (/^- /.test(b)) return { type: 'list', items: b.split('\n').map((l) => ({ tokens: inlineTokens(l.slice(2)) })) };
+    return { type: 'paragraph', tokens: inlineTokens(b) };
+  });
+}
+const mdDraw = {
+  text: (t) => (t.escaped ? t.text : g.escapeHtml(t.text)), html: (t) => t.text,
+  strong: (t) => '<strong>' + g.escapeHtml(t.text) + '</strong>', codespan: (t) => '<code>' + g.escapeHtml(t.text) + '</code>',
+  link: (t) => '<a href="' + g.escapeHtml(t.href) + '">' + g.escapeHtml(t.text) + '</a>',
+  code: (t) => '<pre><code>' + g.escapeHtml(t.text) + '</code></pre>',
+  paragraph: (t) => '<p>' + mdAll(t.tokens) + '</p>',
+  list: (t) => '<ul>' + t.items.map((i) => '<li>' + mdAll(i.tokens) + '</li>').join('') + '</ul>',
+};
+const mdAll = (tokens) => tokens.map((t) => mdDraw[t.type](t)).join('');
+const mdWalk = (tokens, fn) => tokens.forEach((t) => { fn(t); mdWalk(t.tokens || [], fn); (t.items || []).forEach((i) => mdWalk(i.tokens, fn)); });
+const purifyConfigs = [];
+g.window.marked = g.marked = { use() {}, parse(src, opts) {
+  const tokens = blockTokens(src);
+  if (opts && opts.walkTokens) mdWalk(tokens, opts.walkTokens);
+  return mdAll(tokens);
+} };
+g.window.DOMPurify = g.DOMPurify = { sanitize(html, config) { purifyConfigs.push(config); return html; } };
+(0, eval)(readFileSync(process.argv[3], 'utf8'));
+
 const m = await import(pathToFileURL(process.argv[2]).href);
+const answerHtml = (fields) => m.conversationHtml({ meta: { id: 7, title: 'T' }, messages: [
+  { id: 2, conversation_id: 7, role: 'assistant', content: '', tools: [], status: 'done', cost_usd: '0', ...fields }] });
+out.formatted = answerHtml({ content: '**Why:** see `sova status`\n\n- first\n- second\n\n[the run](https://example.com/r)' });
+out.htmlAsText = answerHtml({ content: '<script>alert(1)</script>\n\nnow <img src=x onerror=alert(2)> and <script>alert(3) <img src=y onerror=alert(4) ' });
+out.dataAttrsDropped = purifyConfigs.length > 0 && purifyConfigs.every((c) => c && c.ALLOW_DATA_ATTR === false);
+out.operatorText = m.conversationHtml({ meta: { id: 7, title: 'T' }, messages: [
+  { id: 1, conversation_id: 7, role: 'user', content: '**bold** <b>x</b>\n- one', tools: [], status: 'done', cost_usd: '0' }] });
+// What each unfinished answer shows outside its rendered box, with an unclosed code fence and with no text at all.
+const partial = 'So far:\n\n```\nsova status';
+const box = '<div class="feed-msg-md">' + renderMarkdown(partial, { untrusted: true, htmlAsText: true }) + '</div>';
+out.unfinished = {};
+for (const status of ['running', 'stopped', 'failed']) {
+  const fields = { status, tools: ['[mcp__sova__sova_status]'], cost_usd: '0.12', error: status === 'failed' ? 'Timed out' : '' };
+  const withText = answerHtml({ ...fields, content: partial });
+  out.unfinished[status] = { boxed: withText.includes(box), around: withText.replace(box, '|'), empty: answerHtml(fields) };
+}
 const tabs = m.tabsHtml([{ id: 7, title: '<img>', issue_number: '42', running: true }], 7, 2);
 out.tabsEscaped = !tabs.includes('<img>') && tabs.includes('&lt;img&gt;');
 out.tabOrder = [tabs.indexOf('data-conv-tab="activity"'), tabs.indexOf('data-conv-tab="7"'), tabs.indexOf('data-conv-tab="past"')];
@@ -138,7 +207,9 @@ def run(tmp_path_factory: pytest.TempPathFactory) -> dict:
         pytest.skip("node is required to run the conversation tab module tests")
     script: Path = tmp_path_factory.mktemp("feed_conversations") / "harness.mjs"
     script.write_text(_HARNESS, encoding="utf-8")
-    proc = subprocess.run(["node", str(script), str(_MODULE)], capture_output=True, text=True, timeout=60, check=False)
+    proc = subprocess.run(
+        ["node", str(script), str(_MODULE), str(_MARKDOWN_JS)], capture_output=True, text=True, timeout=60, check=False
+    )
     assert proc.returncode == 0, proc.stderr
     return json.loads(proc.stdout)
 
@@ -167,6 +238,51 @@ def test_a_running_turn_offers_stop_and_a_failed_one_shows_its_reason(run: dict)
     assert run["stopShown"]
     assert run["messageEscaped"]
     assert run["failureShown"]
+
+
+def test_an_answer_is_formatted_and_the_operators_message_is_not(run: dict) -> None:
+    answer = run["formatted"]
+    assert "<strong>Why:</strong>" in answer
+    assert "<code>sova status</code>" in answer
+    assert "<li>first</li><li>second</li>" in answer
+    assert '<a href="https://example.com/r">the run</a>' in answer
+    assert '<div class="feed-msg-text">**bold** &lt;b&gt;x&lt;/b&gt;\n- one</div>' in run["operatorText"]
+
+
+def test_html_in_an_answer_is_shown_as_text_and_never_reaches_the_page_as_markup(run: dict) -> None:
+    answer = run["htmlAsText"]
+    assert "<script" not in answer
+    assert "<img" not in answer
+    for shown in ("<script>alert(1)</script>", "<img src=x onerror=alert(2)>", "<script>alert(3) <img src=y onerror"):
+        assert html.escape(shown) in answer
+    assert run["dataAttrsDropped"], "an answer must not carry a data attribute the click handlers act on"
+
+
+def test_a_marked_upgrade_asks_for_the_token_contract_to_be_checked_again() -> None:
+    """The harness stands in for marked, so only this fails when the pinned version moves on from the one relied on."""
+    head = (DASHBOARD_DIR / "templates" / "_head.html").read_text(encoding="utf-8")
+    pinned = re.search(r"/marked@([\d.]+)/", head)
+    relied_on = re.search(r"tokens of marked ([\d.]+) ", _MARKDOWN_JS.read_text(encoding="utf-8"))
+    assert pinned and relied_on
+    assert pinned[1] == relied_on[1], "check _htmlTokenAsText() against the new marked, then update its comment"
+
+
+@pytest.mark.parametrize(
+    ("status", "shown"),
+    [("running", 'data-conv-action="stop"'), ("stopped", ">Stopped<"), ("failed", ">Timed out<")],
+)
+def test_an_unfinished_answer_keeps_its_status_lines_outside_the_rendered_text(
+    run: dict, status: str, shown: str
+) -> None:
+    result = run["unfinished"][status]
+    assert result["boxed"], "an unclosed code fence is closed inside the answer's own box"
+    before, after = result["around"].split("|")
+    assert "[mcp__sova__sova_status]" in before
+    assert shown in after
+    assert "$0.12" in after
+    assert "feed-msg-md" not in result["empty"]
+    for line in ("[mcp__sova__sova_status]", shown, "$0.12"):
+        assert line in result["empty"]
 
 
 def test_the_module_uses_the_shared_socket_and_restores_open_tabs(run: dict) -> None:
@@ -212,6 +328,7 @@ g.document = { getElementById: (id) => elements[id] || null };
 g.apiUrl = (p) => '/api' + p;
 g.escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 g.sovaBtn = (label, opts) => '<button' + (opts.disabled ? ' disabled' : '') + Object.entries(opts.attrs || {}).map(([k, v]) => ' ' + k + '="' + v + '"').join('') + '>' + g.escapeHtml(label) + '</button>';
+g.renderMarkdown = (t) => '<p>' + g.escapeHtml(t) + '</p>';
 g.badgeHtml = (label, opts) => '<span class="sova-badge ' + opts.color + '">' + g.escapeHtml(label) + '</span>';
 g.safeStorageGet = () => '7';
 g.safeStorageSet = () => {};

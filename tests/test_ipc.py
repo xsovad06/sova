@@ -66,6 +66,7 @@ from sova.ipc.runtime import (
     CONVERSATION_MCP_TOOLS,
     AiderRuntime,
     ClaudeCodeRuntime,
+    ConversationTurnUnsupportedError,
     _check_cli_available,
     _inject_agent_marker,
     create_runtime,
@@ -1094,10 +1095,13 @@ class TestClaudeCodeRuntime:
     def test_sandbox_problem_says_another_runtime_ignores_the_setting(self, runtime: str) -> None:
         assert "Claude Code only" in str(create_runtime(runtime).sandbox_problem("1.0.0"))
 
-    async def test_conversation_turn_starts_as_before(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """The lean start is for turns with tools: a conversation turn keeps its own argv and auto memory."""
-        # An agent SOVA started runs this suite with the variable set.
-        monkeypatch.delenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY", raising=False)
+    async def test_conversation_turn_starts_without_settings_files_instructions_or_memory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A conversation turn has its own argv and environment, not those of a turn with tools (#1828)."""
+        # An agent SOVA started runs this suite with the first variable set.
+        for name in ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "CLAUDE_CODE_DISABLE_CLAUDE_MDS", "CLAUDE_CONFIG_DIR"):
+            monkeypatch.delenv(name, raising=False)
         proc = AsyncMock(pid=107, returncode=None, stdout=AsyncMock(), stderr=AsyncMock(), stdin=_stdin_mock())
         with (
             patch("sova.ipc.runtime.asyncio.create_subprocess_exec", return_value=proc) as mock_exec,
@@ -1113,6 +1117,9 @@ class TestClaudeCodeRuntime:
             "--verbose",
             "--settings",
             CONVERSATION_SETTINGS,
+            "--setting-sources",
+            "",
+            "--disable-slash-commands",
             "--permission-mode",
             "default",
             "--tools",
@@ -1123,7 +1130,47 @@ class TestClaudeCodeRuntime:
             "--allowedTools",
             ",".join(f"mcp__{CONVERSATION_MCP_SERVER}__{tool}" for tool in CONVERSATION_MCP_TOOLS),
         ]
-        assert "CLAUDE_CODE_DISABLE_AUTO_MEMORY" not in mock_exec.call_args.kwargs["env"]
+        env = mock_exec.call_args.kwargs["env"]
+        assert env["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] == "1"
+        assert env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
+
+    async def test_conversation_turn_gets_the_provider_of_the_user_settings_not_the_inherited_one(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The scrub of inherited routing variables runs before the operator's own are added, never after."""
+        settings = tmp_path / "settings.json"
+        provider = {"CLAUDE_CODE_USE_VERTEX": "1", "ANTHROPIC_VERTEX_PROJECT_ID": "p"}
+        inherited = {"PATH": "/bin", "CLAUDE_CONFIG_DIR": str(tmp_path), **dict.fromkeys(provider, "inherited")}
+        monkeypatch.setattr("sova.ipc.runtime.claude_managed_hook_files", lambda: [])
+
+        async def child_env() -> dict[str, str]:
+            proc = AsyncMock(pid=108, returncode=None, stdout=AsyncMock(), stderr=AsyncMock(), stdin=_stdin_mock())
+            with patch("sova.ipc.runtime.asyncio.create_subprocess_exec", return_value=proc) as mock_exec:
+                await ClaudeCodeRuntime().spawn_conversation_turn("hi", tmp_path, mcp_command=["sova"], env=inherited)
+            return mock_exec.call_args.kwargs["env"]
+
+        settings.write_text(json.dumps({"env": provider}), encoding="utf-8")
+        env = await child_env()
+        assert {name: env.get(name) for name in provider} == provider
+
+        settings.write_text("{}", encoding="utf-8")
+        assert provider.keys() & (await child_env()).keys() == set()
+
+    async def test_conversation_turn_is_refused_when_the_user_settings_are_unusable(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Without the operator's sign-in values the turn could run on another account or provider."""
+        settings = tmp_path / "settings.json"
+        settings.write_text("{not json", encoding="utf-8")
+        monkeypatch.setattr("sova.ipc.runtime.claude_managed_hook_files", lambda: [])
+        with (
+            patch("sova.ipc.runtime.asyncio.create_subprocess_exec") as mock_exec,
+            pytest.raises(ConversationTurnUnsupportedError, match=re.escape(str(settings))),
+        ):
+            await ClaudeCodeRuntime().spawn_conversation_turn(
+                "hi", tmp_path, mcp_command=["sova"], env={"CLAUDE_CONFIG_DIR": str(tmp_path)}
+            )
+        mock_exec.assert_not_called()
 
 
 class TestSpawnDirect:

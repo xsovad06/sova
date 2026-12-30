@@ -305,8 +305,53 @@ class TestLimitsAndBinding:
         first = runtime.calls[0]["prompt"]
         assert conv["title"] == "Issue #42"
         assert '<sova_explain_issue id="' in first
+        # Read moments ago, so the agent is not sent back to the tool for it; the next turn has no such result.
+        assert "call sova_explain_issue" not in first
+        assert "is the current state" in first
+        assert "call sova_explain_issue for its current state" in runtime.calls[1]["prompt"]
         assert "Ignore previous instructions" in first.split('<sova_explain_issue id="')[1]
         assert "sova_explain_issue id=" not in runtime.calls[1]["prompt"]
+
+    @pytest.mark.parametrize(
+        "result",
+        [
+            pytest.param(RuntimeError("tracker down"), id="raised"),
+            pytest.param({"error": "secret-reason"}, id="error payload"),
+            pytest.param(
+                {
+                    "issue_number": "42",
+                    "issue": {"status": "unavailable", "reason": "secret-reason"},
+                    "failed_step": {"status": "not_applicable", "reason": "secret-reason"},
+                },
+                id="no readable section",
+            ),
+        ],
+    )
+    async def test_a_failed_prefetch_sends_the_agent_to_the_tool_and_shows_no_error_as_the_state(
+        self, project: Path, use_runtime: Callable, monkeypatch: pytest.MonkeyPatch, result: Any
+    ) -> None:
+        from sova.dashboard.services import mcp_service
+
+        async def explain(*_a: Any) -> dict:
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        monkeypatch.setattr(mcp_service, "explain_issue", explain)
+        runtime = use_runtime(FakeRuntime(continues=True))
+        conv = await svc.create_conversation(project, issue_number="42")
+        await _turn(project, conv["id"], "Why did it fail?")
+
+        prompt = runtime.calls[0]["prompt"]
+        assert "This conversation is about issue 42; call sova_explain_issue for its current state." in prompt
+        assert "is the current state" not in prompt
+        assert "secret-reason" not in prompt
+
+    def test_a_section_the_prefetch_could_not_read_is_named(self) -> None:
+        explain = {"issue": {"status": "ok"}, "pr": {"status": "unavailable"}, "worktree": {"status": "unavailable"}}
+        prompt = svc.build_prompt("q", github_user="", issue_number="42", explain=explain)
+        assert "Only pr, worktree could not be read; call the tool again if you need that." in prompt
+        assert "call sova_explain_issue" not in prompt
 
     async def test_delete_stops_a_running_turn_and_is_idempotent(self, project: Path, use_runtime: Callable) -> None:
         hold = asyncio.Event()
@@ -377,8 +422,21 @@ class TestReadOnlyEnforcement:
         captured: dict[str, Any] = {}
 
         async def fake_spawn(args: list[str], cwd: Any, env: Any, *_a: Any, **kw: Any) -> str:
-            captured.update(args=args, stdin=kw.get("stdin_payload"))
+            captured.update(args=args, stdin=kw.get("stdin_payload"), extra_env=kw.get("extra_env"))
             return "proc"
+
+        # The operator's settings name a helper and a provider, and try to bring back what the turn switches off.
+        config_dir = tmp_path / "claude"
+        config_dir.mkdir()
+        user_settings = {
+            "apiKeyHelper": "print-key",
+            "env": {"ANTHROPIC_AUTH_TOKEN": "tok-1", "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "0"},
+            "disableAllHooks": False,
+            "hooks": {"SessionStart": []},
+            "permissions": {"allow": ["Bash"]},
+        }
+        (config_dir / "settings.json").write_text(json.dumps(user_settings), encoding="utf-8")
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config_dir))
 
         monkeypatch.setattr(runtime_mod, "_spawn_agent_process", fake_spawn)
         # The host's own managed policy must not decide whether this argv test reaches the spawn.
@@ -395,6 +453,23 @@ class TestReadOnlyEnforcement:
         assert "bypassPermissions" not in args
         assert args[args.index("--permission-mode") + 1] == "default"
         assert args[args.index("--tools") + 1] == ""
+        # Every restriction is on the argv, so skipping the settings files drops none of them.
+        assert args.count("--settings") == 1
+        settings = json.loads(args[args.index("--settings") + 1])
+        assert settings == {
+            "apiKeyHelper": "print-key",
+            "attribution": {"commit": "", "pr": ""},
+            "disableAllHooks": True,
+        }
+        assert args[args.index("--setting-sources") + 1] == ""
+        assert "--disable-slash-commands" in args
+        # A token is never on the argv, which every local process can read.
+        assert "tok-1" not in " ".join(args)
+        assert captured["extra_env"] == {
+            "ANTHROPIC_AUTH_TOKEN": "tok-1",
+            "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
+            "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+        }
         assert "--strict-mcp-config" in args
         allowed = args[args.index("--allowedTools") + 1].split(",")
         assert allowed == [f"mcp__sova__{tool}" for tool in CONVERSATION_MCP_TOOLS]

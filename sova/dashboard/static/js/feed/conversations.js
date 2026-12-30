@@ -36,7 +36,8 @@ function _tabKey() { return _TAB_KEY_PREFIX + (window.SOVA_PROJECT_SLUG || '_');
 
 function _el(id) { return document.getElementById(id); }
 
-// Every builder below escapes each value it interpolates (escapeHtml, sovaBtn), so their output is safe markup.
+// Every builder below escapes each value it interpolates (escapeHtml, sovaBtn) or sanitizes it (renderMarkdown), so
+// their output is safe markup.
 function _setHtml(el, html) { el.innerHTML = html; }
 
 function _json(r) {
@@ -203,7 +204,10 @@ function _messageHtml(m) {
     return '<div class="feed-msg feed-msg-user"><div class="feed-msg-text">' + escapeHtml(m.content) + '</div></div>';
   }
   var tools = (m.tools || []).map(function(t) { return '<div class="feed-msg-tool">' + escapeHtml(t) + '</div>'; }).join('');
-  var body = m.content ? '<div class="feed-msg-text">' + escapeHtml(m.content) + '</div>' : '';
+  // The status lines stay outside this box, so an unclosed code fence in a partial answer never swallows them.
+  var body = m.content
+    ? '<div class="feed-msg-md">' + renderMarkdown(m.content, { untrusted: true, htmlAsText: true }) + '</div>'
+    : '';
   var foot = '';
   if (m.status === 'running') {
     foot = '<div class="feed-msg-foot"><span class="feed-msg-thinking">Working...</span>' +

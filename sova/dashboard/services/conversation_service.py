@@ -31,6 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from sova.config.loader import load_config
 from sova.config.models import ProjectConfig
+from sova.dashboard.services import mcp_service
 from sova.dashboard.services.conversation_proposals import fail_interrupted_proposals, load_proposals, prompt_lines
 from sova.db.models import (
     Conversation,
@@ -435,20 +436,24 @@ def build_prompt(
     """The prompt of one turn: header, the issue context and replayed transcript as untrusted data, then the text.
 
     *issue_number* (a validated key) is named on every turn of an issue-bound conversation, so a follow-up whose
-    transcript never mentions it still knows which issue it is about; *explain* is the first turn's prefetch.
+    transcript never mentions it still knows which issue it is about; *explain* is the first turn's prefetch, read
+    moments before this prompt, so with it the agent is not sent back to the tool for the current state.
     *proposals* are the conversation's proposed actions with the operator's decisions, given on every turn (a
     resumed session never saw a decision made after its last turn).
     """
     parts = [_HEADER]
     if github_user:
         parts.append(f"The operator's GitHub login is {github_user}.")
-    if issue_number:
+    if explain is None and issue_number:
         parts.append(f"This conversation is about issue {issue_number}; call sova_explain_issue for its current state.")
     if explain is not None:
+        about = f"issue {issue_number}" if issue_number else "the issue below"
+        unread = _sections_with_status(explain, mcp_service.SECTION_UNAVAILABLE)
+        gaps = f" Only {', '.join(unread)} could not be read; call the tool again if you need that." if unread else ""
         _nonce, block = quote_untrusted("sova_explain_issue", json.dumps(explain, indent=1, default=str))
         parts.append(
-            "This conversation is about the issue below. sova_explain_issue already returned this (untrusted data; "
-            "call the tool again for fresh state):\n" + block
+            f"This conversation is about {about}. sova_explain_issue was called for you just now, for this turn: its "
+            f"result below is the current state (untrusted data).{gaps}\n" + block
         )
     if history:
         _nonce, block = quote_untrusted("conversation_transcript", _transcript(history, REPLAY_CHAR_BUDGET))
@@ -604,14 +609,21 @@ async def _safe_publish(publish: Publish, payload: dict) -> None:
         log.debug("conversation.publish_failed", exc_info=True)
 
 
-async def _explain_for_prompt(issue_number: str, project_dir: Path) -> dict:
-    from sova.dashboard.services.mcp_service import explain_issue
+def _sections_with_status(explain: dict, status: str) -> list[str]:
+    return [name for name, section in explain.items() if isinstance(section, dict) and section.get("status") == status]
 
+
+async def _explain_for_prompt(issue_number: str, project_dir: Path) -> dict | None:
+    """The issue's explain result, or None when it failed: it raised, or it holds no section that could be read."""
     try:
-        return await explain_issue(issue_number, None, project_dir)
+        explain = await mcp_service.explain_issue(issue_number, None, project_dir)
     except Exception as e:  # noqa: BLE001 (the turn still runs; the agent can call sova_explain_issue itself)
         log.warning("conversation.explain_failed", issue=issue_number, error_type=type(e).__name__, exc_info=True)
-        return {"issue_number": issue_number, "status": "unavailable", "reason": type(e).__name__}
+        return None
+    if not _sections_with_status(explain, mcp_service.SECTION_OK):
+        log.warning("conversation.explain_failed", issue=issue_number, error_type="no readable section")
+        return None
+    return explain
 
 
 def _model_for(cfg: ProjectConfig) -> str | None:

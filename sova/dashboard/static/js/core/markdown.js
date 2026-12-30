@@ -33,7 +33,18 @@ var _UNTRUSTED_MD_PURIFY = {
   FORBID_TAGS: ['img', 'picture', 'source', 'video', 'audio', 'track', 'input', 'iframe', 'frame', 'object',
     'embed', 'link', 'style', 'meta', 'base'],
   FORBID_ATTR: ['src', 'srcset', 'poster', 'background', 'style'],
+  // Clicks are dispatched on data attributes (data-action, data-conv-action): text must never carry one.
+  ALLOW_DATA_ATTR: false,
 };
+
+// A marked walkTokens callback: a raw HTML block becomes a code block and an inline tag becomes text, both of which
+// marked's renderer escapes. marked flags the text between inline <script>, <pre>, <code> or <kbd> tags as already
+// escaped; those tags are text now, so it is not. This relies on the tokens of marked 15.0.12 (type, block, escaped):
+// the test runs over a stand-in for marked, so check them against the new version when upgrading it in _head.html.
+function _htmlTokenAsText(token) {
+  if (token.type === 'html') token.type = token.block ? 'code' : 'text';
+  if (token.type === 'text') token.escaped = false;
+}
 
 function _untrustedImageAsLink(tag) {
   function attr(name) {
@@ -55,11 +66,12 @@ function _untrustedLinkTarget(node) {
 
 // marked passes raw HTML through, so every call to it goes through these two helpers:
 // its output reaches innerHTML only after DOMPurify, or as escaped text if either
-// library failed to load. options.untrusted marks text an agent wrote (see _UNTRUSTED_MD_PURIFY).
+// library failed to load. options.untrusted marks text an agent wrote (see _UNTRUSTED_MD_PURIFY);
+// options.htmlAsText shows raw HTML in the text as written instead of rendering what survives sanitizing.
 function renderMarkdown(text, options) {
   _ensureMarked();
   if (!window.marked) return escapeHtml(text || '');
-  var html = marked.parse(text || '');
+  var html = marked.parse(text || '', options && options.htmlAsText ? { walkTokens: _htmlTokenAsText } : undefined);
   if (!window.DOMPurify) return escapeHtml(text || '');
   if (!(options && options.untrusted)) return DOMPurify.sanitize(html);
   html = html.replace(/<img\b[^>]*>/gi, _untrustedImageAsLink);
