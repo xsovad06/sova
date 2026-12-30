@@ -146,7 +146,7 @@ class TestRereviewPrompt:
 
     def test_rereview_lowers_the_checklist_floors(self) -> None:
         prompt = _build_review_prompt(self.TASK, "diff", ["a.py"], addressed_findings=[], rereview=True)
-        assert "**Testing gaps** (2-5)" in prompt
+        assert "**Tests** (2-5)" in prompt
         assert "**Performance** (2-6)" in prompt
         assert "**Design** (2-4)" in prompt
 

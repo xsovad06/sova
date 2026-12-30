@@ -12,15 +12,17 @@ When writing or modifying files in `tests/`, follow these conventions. Reference
 
 - `asyncio_mode = "auto"`: no `@pytest.mark.asyncio` needed on async tests
 - Most tests are flat in `tests/`; `tests/runtime/` has its own `conftest.py`
-- `tests/conftest.py` holds only cross-suite fixtures: the autouse isolation fixtures, `reset_db_rows`, `dashboard_app` and `seed_config`
-- Tests grouped with classes. Other fixtures are defined per-file, not shared.
+- `tests/conftest.py` holds the fixtures several files share, among them the autouse isolation fixtures, `reset_db_rows`, `dashboard_app` and `seed_config`
+- Tests grouped with classes. A fixture several files use goes in `tests/conftest.py`; a non-fixture helper they share goes in a helper module (`tests/core_helpers.py`, `tests/process_fakes.py`, `tests/dashboard_helpers.py`) and is imported. One a single file uses stays in that file, and none is copied.
 
 ## Before Adding a Test
 
-- One test per behavior: add a test only for something no existing test already proves
-- A case that differs from an existing test only in inputs and expected result becomes a case of that test (parametrize it if it is not yet), not a new function
-- No test whose only assertion is that a mock was called, unless that call is the contract (the side effect is what the code exists to produce)
+- List the scenarios the change must handle (success, failure, edge case) before writing a test: each gets one test, or one case of a parametrized test, and only when no existing test already proves it
+- Scenarios that share a set-up, several failures of the same call, and a test that differs only in its values from an existing test or from another one you are writing are cases of one `pytest.mark.parametrize` test (a `pytest.param(..., id="...")` per case when the values do not name it; parametrize the existing test if it is not yet), never a function each
+- When the change removes or replaces behavior, remove the tests of the old behavior in the same change: delete them, or turn them into the tests of the new behavior instead of adding a second set. Never delete a test only to make a failing check pass
+- Do not write a test whose only assertion is that a mock was called: assert the result. When the call is the contract (a write, a send, a spawn the code exists to produce), assert what it was called with (`assert_called_once_with`), so the test fails when the code skips the side effect
 - No test asserting that a phrase exists in documentation or other prose, unless another component parses that phrase; no test asserting only that an attribute or import exists
+- New tests import at the top of the file; import inside a test only when the test needs the import to happen there, and say why in a comment
 
 ## Required Fixtures
 
@@ -57,25 +59,13 @@ Call `create_app()` yourself only for an app built differently (build-time env o
    patch.object(sova.runs.pool, "get_project_agents", return_value=pa)  # not a facade that re-exports it
    ```
 
-3. **ShellResult factory**: define per-file:
+3. **ShellResult factory**: a file that builds several results keeps one (move it to a helper module once a second file needs it):
    ```python
    def _shell_result(stdout="", stderr="", returncode=0):
        return ShellResult(returncode=returncode, stdout=stdout, stderr=stderr)
    ```
 
-4. **Context factory**: define per-file:
-   ```python
-   def _make_ctx(**kwargs) -> ExecutionContext:
-       defaults = {
-           "project_dir": Path("/tmp/test"),
-           "config": ProjectConfig(),
-           "adapter": _mock_adapter(),
-           "issue_number": "42",
-           "role": "developer",
-       }
-       defaults.update(kwargs)
-       return ExecutionContext(**defaults)
-   ```
+4. **Context factory**: import `_make_ctx` from `tests/core_helpers.py` and pass the test's `tmp_path` (`_make_ctx(tmp_path, issue_number="7")`), never a literal `/tmp/...` path. Define a local factory only when a file needs other defaults.
 
 5. **Multi-call methods**: use `side_effect` list.
 
@@ -84,11 +74,11 @@ Call `create_app()` yourself only for an app built differently (build-time env o
 - **Clear caches**: file-backed services (handoff, log) cache by mtime. Clear `_handoff_caches` in tests.
 - **Session pattern**: always `async with await get_session() as session:`.
 - **DB fixture**: request `reset_db_rows`; never add a `scope="module"` DB fixture.
-- **Don't add new shared fixtures to `tests/conftest.py`** beyond the ones listed above: copy per-file helpers instead.
+- **`tests/conftest.py` takes no fixture or helper that only one file uses**: keep it in that file.
 - **A new module-level cache or lock dict needs an autouse clear fixture in the same PR**: any `_cache: dict` or `_locks: dict[..., asyncio.Lock]` added to `sova/` gets an autouse fixture that `.clear()`s it before and after each test. An `asyncio.Lock` is bound to the event loop that first used it, so a stale one leaks across tests and can bypass active patches.
 - **A regression or concurrency test must fail with the fix reverted**: before trusting it, revert the fix locally and watch it fail. A `gather()` test whose mocks never suspend (no `await asyncio.sleep(0)` or `asyncio.Event` barrier) runs sequentially and proves nothing about concurrency.
 - **Module-level cache requires `setup_method` in ALL test classes**: when a service function has a module-level cache, add `setup_method: clear_cache()` to every test class in the file that calls it, not just new ones. Cache type changes (`tuple|None` -> `dict`) require updating all reset patterns (`= None` -> `.clear()`).
-- **Direct unit tests for mocked functions**: if a function is always mocked in integration tests, SonarCloud flags 0% coverage. Add a dedicated test class with direct calls to cover the implementation paths.
+- **Meeting the coverage gates**: SonarCloud requires 80% of a PR's new lines covered, and `make check` 94% of the whole tree. A function every test mocks and a swallowed-error handler (`except OSError`) count as uncovered. When a change is below a gate, add cases to the test that already sets up the uncovered path; write a new test function only when none has that set-up. The mocked function gets direct tests of its behavior, not one per branch; the failures of one call are one parametrized test with a `side_effect` per case (for file I/O, `patch.object(Path, "read_text", side_effect=OSError(...))`), not a test per `except` path. Each case asserts the result, never only that a line ran.
 - **`MagicMock(name="foo")` sets repr, not `.name`**: `name=` is a reserved constructor arg. Assign after construction: `mock = MagicMock(); mock.name = "foo"`.
 - **Spawn mock functions must use `**kwargs`**: `async def _capture_spawn(prompt, cwd, **kwargs)` absorbs new parameters without breaking when `spawn()` gains kwargs.
 - **`TaskRun` uses `started_at`, not `created_at`**: most ORM models use `created_at`, but `TaskRun` uses `started_at`/`ended_at`. Referencing `TaskRun.created_at` raises `AttributeError` silently swallowed by broad `except Exception`.

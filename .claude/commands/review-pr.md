@@ -132,9 +132,10 @@ Review across these dimensions, in priority order. Reference `AGENTS.md` and `.c
 - Large datasets without pagination?
 
 ### Test Coverage (Medium)
-- New code paths, edge cases and error paths tested?
+- Outside the acceptance criteria and the recorded mistakes and rules, report a missing test when, and only when, you can name the input and the result no test checks (search the tests first) for behavior the diff adds or changes
 - Tests assert meaningful behavior?
 - A new test with no evidence that its expected assertion failed against broken code (PR body, commit, review reply, test comment or recorded run; a passing run or any other error is none) is a finding
+- Redundant tests the PR adds: cases that belong in one test, tests asserting only a mock call (ask for the result to be asserted, or what it was called with when the call is the contract, not deletion), phrase checks on prose no code parses
 
 ### Code Quality (Low)
 - Business logic in the right layer?

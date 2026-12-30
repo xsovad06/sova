@@ -133,7 +133,7 @@ This project uses **manual** task input.
 ### What NOT to Do
 - Don't modify code unrelated to the current task
 - Don't add dependencies without discussing first
-- Don't skip tests or lower coverage
+- Don't skip tests or let coverage fall below the project's gate
 - Don't push without running the full test suite
 
 ## Important Patterns

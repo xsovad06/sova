@@ -39,11 +39,12 @@ You are an expert in the project's tech stack (see CLAUDE.md and AGENTS.md for c
 ### Step 2: Write Tests First (TDD)
 
 - Define expected behavior before implementation
-- Cover positive paths, negative paths, and edge cases
-- One test per behavior: add a test only for something no existing test already proves
-- When a new case differs from an existing test only in its inputs and expected result, add it as a case of that test (parametrize it if it is not yet) instead of writing a new function
-- Do not write a test whose only assertion is that a mock was called, unless that call is the contract (the side effect is what the code exists to produce)
+- List the scenarios the change must handle (success, failure, edge case) before writing a test: each gets one test, or one case of a parametrized test, and only when no existing test already proves it
+- Scenarios that share a set-up, several failures of the same call, and a test that differs only in its values from an existing test or from another one you are writing are cases of one parametrized test (parametrize the existing one if it is not yet), never a function each
+- When the change removes or replaces behavior, remove the tests of the old behavior in the same change: delete them, or turn them into the tests of the new behavior instead of adding a second set. Never delete a test only to make a failing check pass
+- Do not write a test whose only assertion is that a mock was called: assert the result. When the call is the contract (the side effect is what the code exists to produce), assert what it was called with
 - Do not assert that a phrase exists in documentation or other prose unless another component parses that phrase, and do not assert only that an attribute or import exists
+- New tests import at the top of the file; import inside a test only when the test needs the import to happen there, and say why in a comment
 
 ### Step 3: Implement the Solution
 
@@ -95,8 +96,9 @@ If any check fails, fix and re-run the whole block above (up to 3 attempts). The
 ### Step 7: Self-Check
 
 Before declaring done:
+- [ ] No test you added differs from another only in its values (fold those into one parametrized test), and no test of behavior the change removed is left
 - [ ] All tests pass (or the full check is reported as NOT RUN)
-- [ ] For each test added or changed (a rename, move or reformat does not count), name under a `## Test Failure Evidence` heading in the final report (an automated pipeline run copies that section to the PR body; in a manual run, put it in the PR body yourself) the change to the covered code or content that made it fail on the expected assertion (not a syntax, import or collection error), and confirm that change is reverted and the test passes. A bug-fix test that failed before the fix names the unfixed code; one change may cover several cases if each failed. Leave the section out when no test changed
+- [ ] For each test added or changed (a rename, move or reformat does not count), name under a `## Test Failure Evidence` heading in the final report (an automated pipeline run copies that section to the PR body; in a manual run, put it in the PR body yourself) the change to the covered code or content that made it fail on the expected assertion (not a syntax, import or collection error), and confirm that change is reverted and the test passes. A bug-fix test that failed before the fix names the unfixed code; one change may cover several cases if each failed. When you deleted tests, start the section with a `Deleted tests:` list of each one and the behavior the change removed with it. Leave the section out when no test changed and none was deleted
 - [ ] Linter is clean
 - [ ] No debug code or print statements left
 - [ ] No unnecessary changes outside the task scope

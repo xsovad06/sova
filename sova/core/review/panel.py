@@ -22,6 +22,9 @@ from sova.config.models import DEFAULT_SONNET_MODEL, ReviewPanelConfig
 from sova.core.review.comments import (
     _DEAD_CODE,
     _DEAD_CODE_SEVERITY,
+    _TEST_REQUEST_EXCEPTION,
+    _TESTS_TOO_FEW,
+    _TESTS_TOO_MANY,
     CAUSE_BUDGET,
     CAUSE_UNPARSEABLE,
     DIFF_CHUNK_SIZE,
@@ -116,10 +119,11 @@ _DIMENSION_SPECS: dict[str, tuple[str, str, str]] = {
         _NOT_SECURITY,
     ),
     "test_coverage": (
-        "You are a QA engineer reviewing code ONLY for testing gaps.",
-        "- Untested error paths and edge cases in changed code\n"
+        "You are a QA engineer reviewing ONLY the tests of this change: the ones it lacks and the ones it has too "
+        "many of.",
+        f"- {_TESTS_TOO_FEW}\n"
+        f"- {_TESTS_TOO_MANY}\n"
         "- Assertions that don't actually verify behavior (e.g. assert True)\n"
-        "- Missing negative test cases for validation logic\n"
         "- Test isolation issues (shared state, order-dependent tests)",
         _NOT_SECURITY,
     ),
@@ -206,7 +210,8 @@ def _severity_rule(revise_at: int, addressed_findings: list[dict] | None = None)
         f"- Findings at severity {revise_at} or above block the PR and start a fix round. Findings below "
         f"{revise_at} are still recorded and will be fixed on the next round that touches this PR; they "
         "just do not block approval or start one on their own. Do not inflate a severity to force a fix "
-        f"round, and do not omit a minor finding because it will not block: it is still worth fixing.{rereview_rule}"
+        "round, and do not omit a minor finding because it will not block: it is still worth fixing."
+        f"{_TEST_REQUEST_EXCEPTION}{rereview_rule}"
     )
 
 

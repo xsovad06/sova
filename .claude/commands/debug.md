@@ -48,13 +48,13 @@ Debug an issue in the project.
 - **Scout rule**: while in each file, fix any pre-existing issues you notice (lint warnings, dead imports, obvious bugs adjacent to your fix). Keep scout fixes small and low-risk.
 
 ### 5. Verify
-- Write a test that reproduces the original issue (should fail before fix, pass after)
+- Reproduce the original issue in a test that fails without the fix and passes with it: put the case into an existing test of that code and keep what it already asserts; write a new test function only when no existing test has the set-up
 - Run the project's test suite (see CLAUDE.md for commands)
 - Check that no regressions were introduced
 - Verify application logs are clean
 
 ### 6. Prevent
-- If this bug class could recur, suggest a test that would catch it
+- If this bug class could recur, suggest what would catch it (a case in an existing test, a lint rule, a CI check), not a second test of the same bug
 - If it was caused by a missing convention, suggest updating AGENTS.md or project guidelines
 
 ## Cross-References

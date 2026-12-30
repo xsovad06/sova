@@ -9,6 +9,12 @@ Testing conventions and patterns for {{ project_name }}.
 | `{{ test_cmd }}` | Run the full test suite |
 | `{{ lint_cmd }}` | Run linters |
 
+## When Not to Add a Test
+
+- An existing test already proves it: add nothing. Only the values differ: add a case to it (parametrize).
+- Several failures of one call: one test with a case per failure, not a test each.
+- A mock was called, a phrase or a name exists: not a test on its own.
+
 ## Async Test Configuration
 
 ```toml
@@ -33,7 +39,7 @@ with patch("myapp.utils.shell.run", new_callable=AsyncMock):
 
 ### ShellResult helper factory
 
-Define a per-file factory for subprocess result objects:
+One factory for subprocess result objects, imported where needed:
 
 ```python
 def _shell_result(stdout="", stderr="", returncode=0):

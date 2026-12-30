@@ -29,7 +29,7 @@ This command runs as a headless agent. You MUST execute every step below through
    ```
    Every shell block runs in a fresh shell, so variables do not carry over between blocks: each later block that uses `BASE` or `HEAD_BRANCH` re-assigns them first with the same two `gh pr view` lines (or the literal values printed here).
 
-3. **Verify this is your PR and that you can push to it** (STOP if not, before any worktree or commit work happens). A STOP anywhere in this step must end the run as a failure (a non-zero exit / an incomplete-run outcome), never a clean summary: the supervisor's address-cycle counter only increments on a posted `sova-addressed` marker (step 14), so a guard STOP that reports cleanly looks like "nothing to do" and the supervisor respawns the `sova-address-pr` skill on the same PR every poll with no cap on it. Reporting the STOP as a failed run at least makes the repetition visible in the run history; `check_repeated_failures_gate()` does not apply here (it only gates the `researcher` and `developer` roles, never `command:address-pr`), so today only the `already_running` concurrency guard prevents a second simultaneous spawn, and nothing caps the respawn *count* on an unpushable or foreign PR.
+3. **Verify this is your PR and that you can push to it** (STOP if not, before any worktree or commit work happens). A STOP anywhere in this step must end the run as a failure (a non-zero exit / an incomplete-run outcome), never a clean summary: the supervisor's address-cycle counter only increments on a posted `sova-addressed` marker (step 14), so a guard STOP that reports cleanly looks like "nothing to do" and the supervisor respawns the `sova-address-pr` skill on the same PR every poll with no cap on it.
 
    a. **Reconcile the GitHub account before resolving identity**, since comparing against the wrong account produces a false "not your PR": `gh auth status` must show the account the project configures as its GitHub user (for SOVA projects, `sova config get github_user` prints it). If it differs, run `gh auth switch --user <github_user>` now, before step b.
 
@@ -138,8 +138,8 @@ This command runs as a headless agent. You MUST execute every step below through
 
 6. **Score each comment 1-10**:
    - 1-2: low-priority: style preference, minor naming, formatting
-   - 3-5: moderate: DRY violations, missing edge cases, error handling
-   - 6-8: important: potential bugs, missing validation, test gaps
+   - 3-5: moderate: DRY violations, missing edge cases, error handling, test findings
+   - 6-8: important: potential bugs, missing validation
    - 9-10: critical: security, data loss, correctness bugs
 
    Scoring determines priority order, not whether to fix. All findings are addressed.
@@ -147,8 +147,9 @@ This command runs as a headless agent. You MUST execute every step below through
    For bot suggestions: evaluate critically and don't blindly accept. Bots lack project context and may suggest changes that conflict with project conventions.
 
 7. **Address all findings** (regardless of score): Fix the issue in the code.
+   - If it asks for a test, or the fix needs one: put the case or the assertion into an existing test of that code and keep what it already asserts; write a new test function only when no existing test has the set-up.
    - If only a person can decide it (architecture, unclear requirements): add to NEEDS_HUMAN_INPUT list (`needs_input` in step 13, never `declined`).
-   - If a finding is a false positive or not applicable in context: acknowledge it with a one-line justification instead of fixing. Do not skip findings based on score alone.
+   - If a finding is a false positive or not applicable in context (a request for a test that an existing test already answers is one, once you opened and ran that test: begin the justification with its function name and file): acknowledge it with a one-line justification instead of fixing. Do not skip findings based on score alone.
 
 8. **Scout check**: while fixing findings, scan each touched file for pre-existing issues (failing tests, lint warnings, dead imports, obvious bugs adjacent to your changes). Fix them alongside the review findings. Keep scout fixes small and low-risk.
 

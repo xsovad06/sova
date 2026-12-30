@@ -43,6 +43,7 @@ from sova.llm.guard import sanitize_external_input, scan_prompt
 from sova.llm.payload import trim_payload
 from sova.utils.logging import get_logger
 from sova.utils.prompt_quoting import quote_untrusted
+from sova.utils.prompt_rules import EXTEND_EXISTING_TEST
 from sova.utils.review_markers import QUESTION_MAX_CHARS
 from sova.utils.shell import run
 
@@ -124,7 +125,8 @@ def _decisions_prompt(nonce: str) -> list[str]:
         "where status is:",
         "- fixed: you changed the code in this session to resolve it, and its evidence names a file you changed.",
         "- already_fixed: the code already resolves it and needed no change.",
-        "- declined: a false positive or not applicable here.",
+        "- declined: a false positive or not applicable here. For a test request an existing test already answers,",
+        "  reply begins with that test's function name and file, and evidence is its full id (path::test_name).",
         "- needs_input: it needs a human decision or evidence you cannot get (staging data, a product call).",
         "evidence names the file (path or file:line), test id or commit SHA that shows a fix (a decision without",
         "one is rejected and the finding stays open), or gives the reason for declined",
@@ -668,7 +670,14 @@ def _format_findings_prompt(
                 lines.append("   Fix:")
                 lines.append(quote_untrusted("review_finding", suggestion)[1])
             lines.append("")
-        lines.append("After fixing all issues, run focused tests. SOVA runs the full validation gate afterward.")
+        lines.extend(
+            [
+                EXTEND_EXISTING_TEST,
+                "A request for a test that an existing test already answers is a false positive, but only once you",
+                "opened that test and ran it: then change nothing for that finding and give that test as the reason.",
+                "After fixing all issues, run focused tests. SOVA runs the full validation gate afterward.",
+            ]
+        )
         lines.append("")
         lines.extend(
             [
