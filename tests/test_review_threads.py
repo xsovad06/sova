@@ -34,6 +34,7 @@ from sova.adapters.review_threads import (
     RoundContext,
     TreeDrift,
     apply_dispositions,
+    attach_operator_decisions,
     build_findings,
     claim_fingerprint,
     dismiss_bot_reviews,
@@ -77,6 +78,10 @@ from sova.git.pr import CheckConclusion, CheckStatus, CICheck, UnknownCommitErro
 from sova.git.required_checks import RequiredChecks
 from sova.ipc.handoff import DashboardHandoff, read_pr_handoff, write_handoff_file
 from sova.utils.review_markers import (
+    ANSWER_KEPT_MARKER,
+    OPERATOR_ANSWER_LEAD,
+    OPERATOR_ANSWER_MARKER,
+    decide_waiting_row,
     format_address_summary,
     handled_marker,
     parse_declined_closed,
@@ -2550,3 +2555,70 @@ class TestDecisionsSurviveAnUnrelatedLaterChange:
 
 
 pytestmark = pytest.mark.usefixtures("migrated_db_from_template")
+
+
+class TestTheOperatorsDecisionInTheListing:
+    """What the operator decided reaches the next address cycle with its finding (#1718)."""
+
+    _ANSWER = f"{OPERATOR_ANSWER_LEAD}\n\nUse \\`max\\_retries\\`.\nNothing else.\n\n{OPERATOR_ANSWER_MARKER}"
+
+    @staticmethod
+    def _summary(*, accept: bool, ref: str, at: str = "2026-12-30T10:00:00Z") -> dict:
+        row = {"description": "d", "action": "Needs input (open): Which?", "waiting": [(ref, None)]}
+        body = decide_waiting_row(format_address_summary([row], head_sha=_HEAD), ref, "The first.", accept=accept)
+        return {**_review(5, _ME, body, state="COMMENTED"), "submitted_at": at}
+
+    def _listed(self, threads: list[dict], reviews: list[dict]) -> dict[str, str]:
+        snapshot = _snapshot(threads, reviews)
+        attach_operator_decisions(snapshot)
+        return {_bare(f.ref): f.operator_answer for f in snapshot.findings}
+
+    @pytest.mark.parametrize(
+        ("author", "expected"), [(_ME, "Use `max_retries`.\nNothing else."), ("someone", "")], ids=["own", "pasted"]
+    )
+    def test_only_an_answer_by_sovas_own_login_counts(self, author: str, expected: str) -> None:
+        assert self._listed([_thread("T1", last=self._ANSWER, last_author=author)], []) == {"thread:T1": expected}
+
+    def test_a_reviewers_remark_after_it_does_not_take_the_answer_back(self) -> None:
+        thread = _thread("T1", last=self._ANSWER)
+        thread["lastComment"]["nodes"].append({"body": "Understood, thanks.", "author": {"login": "human"}})
+        assert self._listed([thread], [])["thread:T1"].startswith("Use")
+
+    def test_a_later_question_of_sovas_asks_again(self) -> None:
+        thread = _thread("T1", last=self._ANSWER)
+        thread["lastComment"]["nodes"].append({"body": _asked("And the default?"), "author": {"login": _ME}})
+        assert self._listed([thread], [self._summary(accept=False, ref="thread:T1")]) == {"thread:T1": ""}
+
+    @pytest.mark.parametrize(
+        ("accept", "expected"),
+        [(False, "The first."), (True, "Accepted as it is, so change nothing for it: The first.")],
+        ids=["answered", "accepted"],
+    )
+    def test_a_claim_with_no_thread_carries_the_decision_of_its_row(self, accept: bool, expected: str) -> None:
+        claim = _review(9, "human", "The order is not stated")
+        ref = _snapshot([], [claim]).findings[0].ref
+        newest = self._summary(accept=accept, ref=ref)
+        older = {**self._summary(accept=not accept, ref=ref, at="2026-12-29T10:00:00Z"), "id": 4}
+
+        assert self._listed([], [claim, newest, older]) == {"review:9": expected}
+
+    def test_the_answer_is_not_read_as_the_reviewers_own_follow_up(self) -> None:
+        """The operator's login is often the one SOVA reviews as, so only the marker tells the two apart."""
+        (finding,) = build_findings([_thread("T1", author=_ME, last=self._ANSWER)], [], sova_login=_ME)
+        assert (finding.reply, finding.replied) == ("", False)
+
+    async def test_a_rerun_on_the_same_head_keeps_the_row_the_operator_accepted(self) -> None:
+        """The rerun rebuilds the summary from the open findings, and an accepted thread is no longer one."""
+        rows = [
+            {"description": "one", "action": "Needs input (open): A?", "waiting": [("thread:T1", None)]},
+            {"description": "two", "action": "Needs input (open): B?", "waiting": [("thread:T2", None)]},
+        ]
+        body = decide_waiting_row(format_address_summary(rows, head_sha=_HEAD), "thread:T1", "Fine", accept=True)
+        threads = [_thread("T1", resolved=True), _thread("T2")]
+        body = decide_waiting_row(body, "thread:T2", "Keep it", accept=False)
+        snapshot = _snapshot(threads, [_review(5, _ME, body, state="COMMENTED")])
+        attach_operator_decisions(snapshot)
+        *_, run = await _apply(snapshot, [_disp("thread:T2", "declined", reply="Not needed")])
+
+        assert "| 2 | one | Declined by the operator: Fine |" in _updated_body(run)
+        assert ANSWER_KEPT_MARKER in _updated_body(run), "the run that pushes nothing for this answer did its work"

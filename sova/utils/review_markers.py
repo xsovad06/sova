@@ -45,11 +45,19 @@ The markers:
 * ``<!-- sova-waiting: <row>=<ref>[,<comment id>] ... -->`` names each row of the summary the cycle left for the
   operator (a question only a person can answer, or a finding set aside for assessment) and the finding it is about.
   While that summary is on the PR's head, those findings wait for a decision, not for another address cycle.
+* ``<!-- sova-accepted: <row>=<ref> ... -->`` names each row the operator settled by accepting the code as it is. Its
+  action opens with :data:`OPERATOR_DECLINED_LEAD`, so later reviews read it as declined, by a person.
+* ``<!-- sova-operator-answer -->`` closes the operator's answer to a waiting finding, posted on its thread. The row
+  keeps its question and carries the same answer after :data:`_ANSWER_SEPARATOR`, and waits until a cycle acts on it.
+* ``<!-- sova-answer-kept -->`` says the cycle declined a finding because the operator's answer keeps the code, so a
+  run that pushed nothing did its work.
 """
 
 from __future__ import annotations
 
+import hashlib
 import html
+import json
 import re
 from collections.abc import Iterable
 
@@ -95,8 +103,22 @@ _THREAD_NODE_ID_RE = re.compile(r"[A-Za-z0-9_=-]{1,128}")
 
 # Names the summary rows left for the operator: the row's number, the finding's ref and a thread's comment id.
 SOVA_WAITING_MARKER_RE = re.compile(r"<!--\s*sova-waiting:([^<>]*)-->", re.IGNORECASE)
-_WAITING_REF_RE = re.compile(rf"thread:{_THREAD_NODE_ID_RE.pattern}|{_HANDLED_REF_RE.pattern}")
+_THREAD_REF = "thread:"
+_WAITING_REF_RE = re.compile(rf"{_THREAD_REF}{_THREAD_NODE_ID_RE.pattern}|{_HANDLED_REF_RE.pattern}")
 _WAITING_ENTRY_RE = re.compile(rf"(\d{{1,4}})=({_WAITING_REF_RE.pattern})(?:,(\d{{1,20}}))?")
+
+# Names the summary rows the operator accepted as they are, in the same ``<row>=<ref>`` form.
+SOVA_ACCEPTED_MARKER_RE = re.compile(r"<!--\s*sova-accepted:([^<>]*)-->", re.IGNORECASE)
+ANSWER_KEPT_MARKER = "<!-- sova-answer-kept -->"
+# The operator's answer on a review thread. It counts only in a comment SOVA's own login wrote.
+OPERATOR_ANSWER_MARKER = "<!-- sova-operator-answer -->"
+OPERATOR_ANSWER_LEAD = "Decision by the person who owns this PR:"
+# How the summary row of a finding the operator accepted opens. An agent's own decline opens with "Declined:" or
+# "Declined (", so its reason cannot pass for a person's.
+OPERATOR_DECLINED_LEAD = "Declined by the operator"
+# Between a waiting row's question and the operator's answer. Every text in a cell has its HTML comments stripped or
+# escaped, so neither the question nor the answer can hold it.
+_ANSWER_SEPARATOR = " <!-- sova-answer --> **Answered by the operator:** "
 
 # A git object id: 7 to 40 hex digits. Shared with sova.core.review.formatting so
 # both markers accept exactly the same anchor.
@@ -287,27 +309,45 @@ def parse_summary_rows(body: str) -> list[tuple[str, str]]:
     return [(finding, action) for _, finding, action in _numbered_rows(body)]
 
 
-def _numbered_rows(body: str) -> list[tuple[int, str, str]]:
-    """The ``(number, finding, action)`` cells of every row of an address summary's table."""
-    rows: list[tuple[int, str, str]] = []
-    for line in body.splitlines():
+def _raw_rows(lines: Iterable[str]) -> list[tuple[int, int, str, str]]:
+    """The ``(line index, number, finding, action)`` of every row of an address summary's table, cells as written."""
+    rows: list[tuple[int, int, str, str]] = []
+    for at, line in enumerate(lines):
         row = _SUMMARY_ROW_RE.match(line.strip())
         cells = _CELL_SEPARATOR_RE.split(row.group(2)) if row else []
         if row and len(cells) == 2:
-            finding, action = (cell.strip().replace("\\|", "|") for cell in cells)
-            rows.append((int(row.group(1)), finding, action))
+            rows.append((at, int(row.group(1)), cells[0].strip(), cells[1].strip()))
     return rows
 
 
-def _waiting_marker(rows: Iterable[dict]) -> str:
-    """The ``sova-waiting`` marker for the rows carrying ``waiting`` (``(ref, comment id)`` pairs), or "" for none."""
+def _numbered_rows(body: str, *, plain_pipes: bool = True) -> list[tuple[int, str, str]]:
+    """The ``(number, finding, action)`` cells of every row of the table, with ``plain_pipes`` their pipes unescaped."""
+    raw = [(number, finding, action) for _, number, finding, action in _raw_rows(body.splitlines())]
+    if not plain_pipes:
+        return raw
+    return [(number, finding.replace("\\|", "|"), action.replace("\\|", "|")) for number, finding, action in raw]
+
+
+def _rows_marker(key: str, rows: Iterable[dict]) -> str:
+    """The ``sova-<key>`` marker for the rows carrying ``key`` (``(ref, comment id)`` pairs), or "" for none."""
     entries = [
         f"{number}={ref}" + (f",{comment_id}" if comment_id else "")
         for number, row in enumerate(rows, start=1)
-        for ref, comment_id in row.get("waiting") or ()
+        for ref, comment_id in row.get(key) or ()
         if _WAITING_REF_RE.fullmatch(str(ref))
     ]
-    return f"<!-- sova-waiting: {' '.join(entries)} -->" if entries else ""
+    return f"<!-- sova-{key}: {' '.join(entries)} -->" if entries else ""
+
+
+def _marked_entries(body: str, marker_re: re.Pattern[str]) -> dict[int, list[tuple[str, str]]]:
+    """The ``(ref, comment id)`` pairs a ``<row>=<ref>`` marker lists, by row number."""
+    named: dict[int, list[tuple[str, str]]] = {}
+    for marker in marker_re.finditer(body):
+        for entry in marker.group(1).split():
+            m = _WAITING_ENTRY_RE.fullmatch(entry)
+            if m is not None:
+                named.setdefault(int(m.group(1)), []).append((m.group(2), m.group(3) or ""))
+    return named
 
 
 # The code span around a row's location, as against a backtick of the finding's own text, which is escaped.
@@ -320,30 +360,110 @@ _WAITING_LEAD_RE = re.compile(rf"^(?:(?P<question>{_QUESTION_LEADS})[.:]?|Open:)
 def parse_waiting_rows(body: str) -> list[dict]:
     """The rows a summary left for the operator, by its ``sova-waiting`` marker, in the table's order.
 
-    Each is ``{"refs", "thread_ids", "anchor", "finding", "question"}``. A row stands for every copy of its finding
-    (a reviewer's report restating its own thread, say), so ``refs`` can name several and they are one decision.
-    ``thread_ids`` is empty for a claim with no review thread, ``anchor`` is the fragment of the PR's URL that shows
-    the finding on GitHub ("" when unknown), and the two texts are the row's cells as plain text (a reviewer's finding
-    and an agent's question, never instructions). An entry naming a row the table does not have is skipped. The
-    caller decides whose summary ``body`` is.
+    Each is ``{"refs", "thread_ids", "anchor", "finding", "question", "answer"}``. A row stands for every copy of its
+    finding (a reviewer's report restating its own thread, say), so ``refs`` can name several and they are one
+    decision. ``thread_ids`` is empty for a claim with no review thread, ``anchor`` is the fragment of the PR's URL that
+    shows the finding on GitHub ("" when unknown), and the texts are the row's cells as plain text (a reviewer's
+    finding and an agent's question, never instructions). ``answer`` is what the operator answered, "" while they have
+    not: an answered row still waits, for the cycle that acts on it. An entry naming a row the table does not have is
+    skipped. The caller decides whose summary ``body`` is.
     """
-    named: dict[int, list[tuple[str, str]]] = {}
-    for marker in SOVA_WAITING_MARKER_RE.finditer(body):
-        for entry in marker.group(1).split():
-            m = _WAITING_ENTRY_RE.fullmatch(entry)
-            if m is not None:
-                named.setdefault(int(m.group(1)), []).append((m.group(2), m.group(3) or ""))
+    named = _marked_entries(body, SOVA_WAITING_MARKER_RE)
+    rows: list[dict] = []
+    for number, finding, action in _numbered_rows(body):
+        if number not in named:
+            continue
+        question, _, answer = action.partition(_ANSWER_SEPARATOR.strip())
+        rows.append(
+            {
+                "refs": [ref for ref, _ in named[number]],
+                "thread_ids": [
+                    ref.removeprefix(_THREAD_REF) for ref, _ in named[number] if ref.startswith(_THREAD_REF)
+                ],
+                "anchor": next(filter(None, (_ref_anchor(*pair) for pair in named[number])), ""),
+                "finding": _plain(_CODE_TICK_RE.sub("", finding)),
+                "question": _waiting_question(question.strip()),
+                "answer": _plain(answer.strip()),
+            }
+        )
+    return rows
+
+
+def waiting_row_version(sha: str | None, row: dict) -> str:
+    """A short digest of one waiting row as asked on commit ``sha``, so a decision names the question it answers.
+
+    The operator's own answer is left out: answering again, or starting the rerun it still needs, is no other question.
+    """
+    asked = json.dumps([sha or "", row["refs"], row["finding"], row["question"]])
+    return hashlib.sha256(asked.encode("utf-8")).hexdigest()[:16]
+
+
+def accepted_rows(body: str) -> list[dict]:
+    """The rows of a summary the operator accepted, ready for :func:`format_address_summary` to write again.
+
+    A rerun on the same head rewrites its summary from what is open now, and a finding settled this way no longer is.
+    """
+    named = _marked_entries(body, SOVA_ACCEPTED_MARKER_RE)
     return [
-        {
-            "refs": [ref for ref, _ in named[number]],
-            "thread_ids": [ref.removeprefix("thread:") for ref, _ in named[number] if ref.startswith("thread:")],
-            "anchor": next(filter(None, (_ref_anchor(*pair) for pair in named[number])), ""),
-            "finding": _plain(_CODE_TICK_RE.sub("", finding)),
-            "question": _waiting_question(action),
-        }
-        for number, finding, action in _numbered_rows(body)
+        {"cells": (finding, action), "accepted": named[number]}
+        for number, finding, action in _numbered_rows(body, plain_pipes=False)
         if number in named
     ]
+
+
+def parse_operator_decisions(body: str) -> dict[str, str]:
+    """What the operator decided on a summary's findings, by ref: their answer, or that the code stays as it is."""
+    decisions = {ref: row["answer"] for row in parse_waiting_rows(body) if row["answer"] for ref in row["refs"]}
+    for row in accepted_rows(body):
+        reason = _plain(row["cells"][1].removeprefix(f"{OPERATOR_DECLINED_LEAD}: ").replace("\\|", "|"))
+        decisions.update({ref: f"Accepted as it is, so change nothing for it: {reason}" for ref, _ in row["accepted"]})
+    return decisions
+
+
+def parse_operator_answer(comment: str) -> str:
+    """The operator's answer a thread comment holds, as plain text ("" without :data:`OPERATOR_ANSWER_MARKER`).
+
+    The caller checks that SOVA's own login wrote the comment.
+    """
+    if OPERATOR_ANSWER_MARKER not in comment:
+        return ""
+    text = comment.replace(OPERATOR_ANSWER_MARKER, "").strip().removeprefix(OPERATOR_ANSWER_LEAD)
+    return _plain(text.strip())
+
+
+def decide_waiting_row(body: str, ref: str, text: str, *, accept: bool) -> str | None:
+    """``body`` with the operator's decision on the waiting finding ``ref`` written in its row, None when it has none.
+
+    ``text`` is already inert (:func:`sova.adapters.review_threads.inert_text`). Accepting settles the row: its action
+    becomes the operator's decline, and it moves from the ``sova-waiting`` marker to ``sova-accepted`` (its threads to
+    ``sova-declined-closed`` too, so one a person reopens is left open). An answer is added after the question, in place
+    of an earlier one, and the row keeps waiting. Every other row and marker stays as it is.
+    """
+    named = _marked_entries(body, SOVA_WAITING_MARKER_RE)
+    number = next((n for n, pairs in named.items() if ref in dict(pairs)), None)
+    lines = body.splitlines()
+    rows = {n: (at, finding, action) for at, n, finding, action in _raw_rows(lines)}
+    if number is None or number not in rows:
+        return None
+    at, finding, action = rows[number]
+    question = action.partition(_ANSWER_SEPARATOR.strip())[0].strip()
+    lead = f"{OPERATOR_DECLINED_LEAD}: " if accept else f"{question}{_ANSWER_SEPARATOR}"
+    lines[at] = f"| {number} | {finding} | {lead}{_cell(text, len(text) + 1)} |"
+    decided = "\n".join(lines)
+    if not accept:
+        return decided
+    accepted = {**_marked_entries(body, SOVA_ACCEPTED_MARKER_RE), number: named.pop(number)}
+    threads = {r.removeprefix(_THREAD_REF) for r, _ in accepted[number] if r.startswith(_THREAD_REF)}
+    closed = declined_closed_marker(parse_declined_closed(body) | threads)
+    for marker_re in (SOVA_WAITING_MARKER_RE, SOVA_ACCEPTED_MARKER_RE, SOVA_DECLINED_CLOSED_MARKER_RE):
+        decided = marker_re.sub("", decided)
+    markers = [closed, _numbered_marker("waiting", named), _numbered_marker("accepted", accepted)]
+    return "\n\n".join([re.sub(r"\n{3,}", "\n\n", decided).rstrip(), *filter(None, markers)])
+
+
+def _numbered_marker(key: str, named: dict[int, list[tuple[str, str]]]) -> str:
+    """:func:`_rows_marker` for entries that already carry their row numbers."""
+    return _rows_marker(key, [{key: named.get(n)} for n in range(1, max(named, default=0) + 1)])
 
 
 def _waiting_question(action: str) -> str:
@@ -436,6 +556,7 @@ def format_address_summary(
     declined_closed: Iterable[str] = (),
     pass_lines: int | None = None,
     pre_push: tuple[int, str] | None = None,
+    answer_kept: bool = False,
 ) -> str:
     """Format the summary body an address cycle posts after pushing its fixes.
 
@@ -457,7 +578,8 @@ def format_address_summary(
     ``pre_push`` is the run and the reviewed commit of a review made before the PR existed (:func:`pre_push_marker`).
     A row with no ``action`` of an unpushed cycle is open, never "Addressed": nothing reached the branch.
     A finding carrying ``waiting`` (the ``(ref, comment id)`` pairs its row stands for) was left for the operator: its
-    action, the question, is shown whole and the row is named in a hidden ``sova-waiting`` marker.
+    action, the question, is shown whole and the row is named in a hidden ``sova-waiting`` marker. One carrying
+    ``cells`` is a row of an earlier summary, written as it was (:func:`accepted_rows`).
     """
     short = head_sha[:7] if head_sha else None
     if not pushed:
@@ -476,16 +598,25 @@ def format_address_summary(
         lines.extend(["| # | Finding | Action |", "|---|---------|--------|"])
         asked = sum(1 for f in findings if f.get("waiting"))
         whole = min(QUESTION_WRITE_MAX_CHARS, _QUESTIONS_TOTAL_MAX // max(asked, 1))
-        lines.extend(
-            f"| {i} | {_finding_cell(f)} | "
-            f"{_cell(f.get('action') or action, whole if f.get('waiting') else _FINDING_TEXT_MAX)} |"
-            for i, f in enumerate(findings, start=1)
-        )
+        lines.extend(f"| {i} | {' | '.join(_row_cells(f, action, whole))} |" for i, f in enumerate(findings, start=1))
     lines.extend(_summary_footer(ci_line, handled_refs, cycle_id))
-    for marker in (declined_closed_marker(declined_closed), _waiting_marker(findings)):
+    hidden = (
+        declined_closed_marker(declined_closed),
+        *(_rows_marker(k, findings) for k in ("waiting", "accepted")),
+        ANSWER_KEPT_MARKER if answer_kept else "",
+    )
+    for marker in hidden:
         if marker:
             lines.extend(["", marker])
     return "\n".join(lines)
+
+
+def _row_cells(finding: dict, action: str, question_limit: int) -> tuple[str, str]:
+    """A row's finding and action cells; ``action`` stands in for a finding that carries none."""
+    if "cells" in finding:
+        return finding["cells"]
+    limit = question_limit if finding.get("waiting") else _FINDING_TEXT_MAX
+    return _finding_cell(finding), _cell(finding.get("action") or action, limit)
 
 
 def _summary_intro(has_findings: bool, *, pushed: bool, docs_only: bool, notice: str) -> list[str]:
