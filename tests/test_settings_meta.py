@@ -173,7 +173,7 @@ class TestSettingsSections:
                 "A2A Protocol",
                 "LDAP Directory",
                 "Dependency Health",
-                "Fleet & Telemetry",
+                "Fleet",
             ],
             "Server": ["Server & Notifications", "Dashboard"],
         }

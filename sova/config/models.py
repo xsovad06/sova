@@ -1518,22 +1518,11 @@ class OversightConfig(BaseSettings):
     model_config = SettingsConfigDict(extra="ignore", env_prefix="SOVA_OVERSIGHT_")
 
 
-class TelemetryConfig(BaseSettings):
-    """Outbound telemetry push to a remote hub after pipeline finalization."""
-
-    hub_url: str = ""
-    hub_token: str = Field("", repr=False)
-    machine_id: str = ""
-
-    model_config = SettingsConfigDict(extra="ignore", env_prefix="SOVA_TELEMETRY_")
-
-
 class FleetConfig(BaseSettings):
     """Fleet insights: cross-project aggregation from local SOVA databases."""
 
     cache_ttl_seconds: int = Field(300, gt=0)
     query_timeout_seconds: int = Field(10, gt=0)
-    telemetry_window_days: int = Field(90, gt=0)
     sova_repo: str = "xsovad06/sova"
 
     model_config = SettingsConfigDict(extra="ignore", env_prefix="SOVA_FLEET_")
@@ -1643,7 +1632,6 @@ class ProjectConfig(BaseSettings):
     network_guard: NetworkGuardConfig = Field(default_factory=NetworkGuardConfig)
     recovery: RecoveryConfig = Field(default_factory=RecoveryConfig)
     watchdog: WatchdogConfig = Field(default_factory=WatchdogConfig)
-    telemetry: TelemetryConfig = Field(default_factory=TelemetryConfig)
     fleet: FleetConfig = Field(default_factory=FleetConfig)
     awareness: AwarenessConfig = Field(default_factory=AwarenessConfig)
     oversight: OversightConfig = Field(default_factory=OversightConfig)

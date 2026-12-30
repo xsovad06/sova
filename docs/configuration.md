@@ -29,11 +29,6 @@ max_wait = 900              # Seconds to wait for CI checks
 auto_handoff = true         # Developer auto-hands off to Reviewer
 auto_address_review = true  # Reviewer auto-triggers address-review
 
-[telemetry]
-hub_url = "https://your-hub.example.com"  # Push run summaries to a central hub (SOVA_TELEMETRY_HUB_URL)
-hub_token = ""                             # Bearer token (SOVA_TELEMETRY_HUB_TOKEN)
-machine_id = ""                            # Auto-derived from hostname+username when empty (SOVA_TELEMETRY_MACHINE_ID)
-
 [mcp.atlassian]
 enabled = false             # Opt-in Confluence + Jira sidecar (mcp-atlassian, needs uvx)
 jira_url = "https://issues.example.com"

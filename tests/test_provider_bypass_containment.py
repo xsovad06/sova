@@ -36,15 +36,11 @@ from sova.llm.backends import is_anthropic_capable, is_anthropic_model_id
 REPO_ROOT = Path(__file__).parent.parent
 SOVA_ROOT = REPO_ROOT / "sova"
 
-# Modules outside sova/llm/ known to need a direct HTTP/SDK client for
-# something other than an LLM call: Jira REST API, push notifications,
-# dependency registry lookups, the setup wizard's connection checks,
-# fire-and-forget telemetry reporting to SOVA's own endpoint, the MCP operator
-# tools' loopback client of the running SOVA server, and the
-# awareness subsystem's Google OAuth flow (Gmail/GCal, unrelated to any LLM
-# provider's ADC usage). Any new import of one of these identifiers outside
-# sova/llm/ must be added here deliberately, after confirming it is not a
-# direct LLM provider call (#924).
+# Modules outside sova/llm/ known to need a direct HTTP/SDK client for something other than an LLM call: Jira REST
+# API, push notifications, dependency registry lookups, the setup wizard's connection checks, the MCP operator
+# tools' loopback client of the running SOVA server, and the awareness subsystem's Google OAuth flow (Gmail/GCal,
+# unrelated to any LLM provider's ADC usage). Any new import of one of these identifiers outside sova/llm/ must be
+# added here deliberately, after confirming it is not a direct LLM provider call (#924).
 _ALLOWED_HTTP_IMPORT_USERS: dict[str, frozenset[Path]] = {
     "httpx": frozenset(
         {
@@ -52,7 +48,6 @@ _ALLOWED_HTTP_IMPORT_USERS: dict[str, frozenset[Path]] = {
             SOVA_ROOT / "awareness" / "dependency_scan.py",
             SOVA_ROOT / "dashboard" / "routers" / "setup.py",
             SOVA_ROOT / "dashboard" / "services" / "setup_service.py",
-            SOVA_ROOT / "runs" / "telemetry_push.py",
             SOVA_ROOT / "ipc" / "notifications.py",
             SOVA_ROOT / "mcp" / "operator.py",
         }

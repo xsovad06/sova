@@ -25,16 +25,6 @@ from sova.oversight.fleet import (
     FleetService,
 )
 
-# FleetService also reads TelemetryEvent rows through get_session(), so another file's leftover rows would count here.
-pytestmark = pytest.mark.usefixtures("reset_db_rows")
-
-
-@pytest.fixture(autouse=True)
-def _clear_database_url(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Prevent session.py from picking up a global DB URL."""
-    monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
-
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------

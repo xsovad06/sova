@@ -62,7 +62,7 @@ pytestmark = pytest.mark.usefixtures("reset_db_rows")
 DbAtRevision = Callable[[Path, str], Awaitable[None]]
 
 # Every revision a test here starts from; ``db_at_revision`` refuses any other, so add it here first.
-TEMPLATE_REVISIONS = ("019", "043", "045", "046", "047", "049", "050", "051", "head")
+TEMPLATE_REVISIONS = ("019", "043", "045", "046", "047", "049", "050", "051", "052", "head")
 
 # Run by RevisionTemplates in a fresh interpreter, so no patch, monkeypatched environment or HOME a test holds can
 # reach alembic's env.py or the migrations. The chain is linear: each revision starts from a copy of the one below
@@ -2832,6 +2832,68 @@ class TestMigration052:
             assert raw.execute("SELECT name FROM workflow_definitions").fetchall() == [("docs-sweep",)]
 
 
+class TestMigration053:
+    """053 drops the hub telemetry's table and its stored settings (issue #1843)."""
+
+    async def test_drops_a_table_and_settings_that_hold_rows_and_the_downgrade_restores_the_052_shape(
+        self, tmp_path: Path, db_at_revision: DbAtRevision
+    ) -> None:
+        import asyncio
+        import sqlite3
+        from contextlib import closing
+
+        from alembic import command
+
+        db_path = tmp_path / "at-052.db"
+        cfg = _alembic_config_for(db_path)
+        await db_at_revision(db_path, "052")
+        before = await _reflect(db_path)
+        kept = [("fleet.cache_ttl_seconds", "60"), ("github_repo", '"user/repo"'), ("telemetryx.keep", "1")]
+        retired = [
+            ("telemetry.hub_url", '"https://hub.example.com"'),
+            ("telemetry.hub_token", '"secret"'),
+            ("telemetry.machine_id", '""'),
+            ("fleet.telemetry_window_days", "30"),
+            ("telemetry.unlisted", "not json"),
+        ]
+        with closing(sqlite3.connect(str(db_path))) as raw, raw:
+            raw.execute(
+                "INSERT INTO telemetry_events (machine_id, run_id, project_slug, role, status, run_at)"
+                " VALUES ('m1', 'r1', 'alpha', 'developer', 'done', CURRENT_TIMESTAMP)"
+            )
+            raw.executemany("INSERT INTO project_settings (key, value) VALUES (?, ?)", [*kept, *retired])
+
+        await asyncio.to_thread(command.upgrade, cfg, "053")
+
+        assert await _reflect(db_path) == {name: table for name, table in before.items() if name != "telemetry_events"}
+        with closing(sqlite3.connect(str(db_path))) as raw:
+            assert raw.execute("SELECT key, value FROM project_settings ORDER BY key").fetchall() == kept
+
+        await asyncio.to_thread(command.downgrade, cfg, "052")
+
+        assert await _reflect(db_path) == before
+        with closing(sqlite3.connect(str(db_path))) as raw:
+            assert raw.execute("SELECT count(*) FROM telemetry_events").fetchone() == (0,)
+
+    async def test_upgrades_a_database_without_either_table(self, tmp_path: Path, db_at_revision: DbAtRevision) -> None:
+        import asyncio
+        import sqlite3
+        from contextlib import closing
+
+        from alembic import command
+
+        db_path = tmp_path / "partial.db"
+        await db_at_revision(db_path, "052")
+        with closing(sqlite3.connect(str(db_path))) as raw, raw:
+            raw.execute("DROP TABLE telemetry_events")
+            raw.execute("DROP TABLE project_settings")
+
+        await asyncio.to_thread(command.upgrade, _alembic_config_for(db_path), "053")
+
+        with closing(sqlite3.connect(str(db_path))) as raw:
+            assert raw.execute("SELECT version_num FROM alembic_version").fetchone() == ("053",)
+
+
 # Server defaults the migration chain gives a column and the ORM does not (issue #1678). They only matter to a raw
 # INSERT that omits the column, since every ORM write sends the model's Python default. Listed exactly, so a new
 # default that only one side has fails the guard, and so does an entry here that no longer differs.
@@ -2902,7 +2964,6 @@ _MIGRATION_ONLY_SERVER_DEFAULTS: dict[str, dict[str, str]] = {
         "total_cost_usd": "'0'",
         "worktree_path": "''",
     },
-    "telemetry_events": {"cost_usd": "'0'", "duration_ms": "'0'", "received_at": "CURRENT_TIMESTAMP"},
 }
 
 _SCHEMA_ASPECTS = (

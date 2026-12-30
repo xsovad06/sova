@@ -1314,9 +1314,9 @@ def create_app(
 
         The CSRF guard already refuses the API routers there, but a page renders server-side data
         (the hub lists every registered project path), so a page must not render either. The status
-        probes, the agent cards and the machine endpoints that carry their own authentication (telemetry
-        ingest, MCP, the A2A cancel route) stay reachable (`is_fail_closed_exempt`). Read per request, not at
-        startup, so the decision always follows `app.state.csrf_fail_closed`.
+        probes, the agent cards and the machine endpoints that carry their own authentication (MCP, the A2A
+        cancel route) stay reachable (`is_fail_closed_exempt`). Read per request, not at startup, so the
+        decision always follows `app.state.csrf_fail_closed`.
         """
         if getattr(request.app.state, "csrf_fail_closed", False) and not is_fail_closed_exempt(request.url.path):
             return JSONResponse({"detail": FAIL_CLOSED_DETAIL}, status_code=403)
@@ -1412,8 +1412,8 @@ def create_app(
     # feed module carry none of their own.
     templates.env.globals["feed_labels"] = feed_narration.labels
 
-    # Read by routes that pick a project from something other than the URL (telemetry's payload slug), and by
-    # _project_not_resolved_handler, which answers an unknown /p/{slug}/ with 404 only on a hub.
+    # Read wherever a request's project is resolved (sova/dashboard/project.py), and by _project_not_resolved_handler,
+    # which answers an unknown /p/{slug}/ with 404 only on a hub.
     app.state.multi_project = is_multi
     if is_multi:
         _setup_multi_project(app, templates)
@@ -1445,7 +1445,6 @@ def _setup_single_project(
 
     _register_page_routes(app, templates)
     _register_api_routers(app, prefix="/api")
-    _register_telemetry_router(app)
     _register_a2a_routes(app, prefix="")
 
 
@@ -1728,7 +1727,6 @@ def _setup_multi_project(app: FastAPI, templates: Jinja2Templates) -> None:
 
     # Project-scoped API. There is no unprefixed /api mount: with no project in the URL it would have to guess one.
     _register_api_routers(app, prefix="/p/{slug}/api")
-    _register_telemetry_router(app)
     _register_a2a_routes(app, prefix="/p/{slug}")
 
 
@@ -1955,8 +1953,6 @@ def _register_api_routers(app: FastAPI, *, prefix: str) -> None:
     one added later with no per-route annotation. The sole exception is ``mcp.router``
     (its own bearer-token scheme already authenticates every call, and `/mcp` is a
     single JSON-RPC POST endpoint a browser page is not meant to call with a cookie).
-    `/api/telemetry/ingest` is exempt structurally: it is registered separately by
-    `_register_telemetry_router`, not through this function.
 
     ``dashboard.rate_limit_per_minute`` is applied the same way, ahead of the CSRF guard so
     a rejected request still counts, and on ``mcp.router`` too (every local agent shares the
@@ -2002,18 +1998,6 @@ def _register_api_routers(app: FastAPI, *, prefix: str) -> None:
     app.include_router(conversations.router, prefix=prefix, dependencies=guard_deps)
     app.include_router(fleet_insights.router, prefix=prefix, dependencies=guard_deps)
     app.include_router(reliability.router, prefix=prefix, dependencies=guard_deps)
-
-
-def _register_telemetry_router(app: FastAPI) -> None:
-    """Register telemetry ingest router under global /api prefix.
-
-    Registered separately from _register_api_routers because the telemetry
-    endpoint is not under a project URL: a multi-project server picks the
-    database from the payload's ``project_slug`` (``routers/telemetry.py``).
-    """
-    from sova.dashboard.routers import telemetry
-
-    app.include_router(telemetry.router, prefix="/api")
 
 
 def _register_a2a_routes(app: FastAPI, *, prefix: str) -> None:

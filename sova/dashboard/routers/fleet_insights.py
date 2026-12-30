@@ -47,7 +47,7 @@ async def get_fleet_insights(
     """Return aggregated fleet insights across all registered projects."""
     try:
         insights = await service.get_insights(force_refresh=force)
-    except Exception as exc:  # noqa: BLE001 (the scan reads every registered project and telemetry: any failure is an upstream outage, a 503)
+    except Exception as exc:  # noqa: BLE001 (the scan reads every registered project so any failure is an upstream outage and a 503)
         log.error("fleet_insights.unavailable", exc_info=True)
         raise HTTPException(status_code=503, detail="Fleet insights temporarily unavailable") from exc
     return decimal_to_float(asdict(insights))
@@ -67,7 +67,7 @@ async def get_issue_draft(
     """Return a pre-filled issue draft for a fleet failure pattern."""
     try:
         insights = await service.get_insights()
-    except Exception as exc:  # noqa: BLE001 (the scan reads every registered project and telemetry: any failure is an upstream outage, a 503)
+    except Exception as exc:  # noqa: BLE001 (the scan reads every registered project so any failure is an upstream outage and a 503)
         log.error("fleet_insights.draft_unavailable", exc_info=True)
         raise HTTPException(status_code=503, detail="Fleet insights temporarily unavailable") from exc
 

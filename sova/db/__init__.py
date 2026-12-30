@@ -26,7 +26,6 @@ from sova.db.models import (
     SupervisorDecision,
     TaskAssessmentRecord,
     TaskRun,
-    TelemetryEvent,
 )
 from sova.db.session import close_db, get_session, get_session_factory, init_db, init_db_for_project
 
@@ -51,7 +50,6 @@ __all__ = [
     "SupervisorDecision",
     "TaskAssessmentRecord",
     "TaskRun",
-    "TelemetryEvent",
     "close_db",
     "get_session",
     "get_session_factory",

@@ -588,7 +588,6 @@ _NESTED_SECTIONS = (
     "network_guard",
     "recovery",
     "watchdog",
-    "telemetry",
     "fleet",
     "awareness",
     "oversight",
@@ -744,6 +743,11 @@ def _migrate_deprecated_keys(flat: dict[str, Any]) -> None:
         # v0.x. No replacement; a stale sova.toml value is simply dropped.
         pipeline.pop("max_retries", None)
         pipeline.pop("retry_delay_seconds", None)
+
+    fleet = flat.get("fleet")
+    if isinstance(fleet, dict):
+        # Removed with the hub telemetry. Its [telemetry] section never gets here: no config field has that name.
+        fleet.pop("telemetry_window_days", None)
 
 
 def _auto_migrate_toml_to_db(project_dir: Path, toml_flat: dict[str, Any]) -> None:

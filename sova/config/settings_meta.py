@@ -56,7 +56,7 @@ GROUPS: dict[str, str] = {
     "integration": "Integration",
     "supervisor": "Supervisor",
     "agent_health": "Agent Health",
-    "fleet": "Fleet & Telemetry",
+    "fleet": "Fleet",
     "awareness": "Awareness",
     "oversight": "Oversight Agent",
     "a2a": "A2A Protocol",
@@ -2400,26 +2400,7 @@ REGISTRY: list[SettingMeta] = [
         "agent_health",
         "number",
     ),
-    # Fleet & Telemetry
-    SettingMeta(
-        "telemetry.hub_url",
-        "Telemetry hub URL",
-        "Remote hub URL to push run telemetry to (empty = disabled)",
-        "fleet",
-    ),
-    SettingMeta(
-        "telemetry.hub_token",
-        "Telemetry hub token",
-        "Bearer token for hub authentication (or set via SOVA_TELEMETRY_HUB_TOKEN env var)",
-        "fleet",
-        "secret",
-    ),
-    SettingMeta(
-        "telemetry.machine_id",
-        "Machine ID",
-        "Unique machine identifier for telemetry (auto-derived from hostname+username if empty)",
-        "fleet",
-    ),
+    # Fleet
     SettingMeta(
         "fleet.cache_ttl_seconds",
         "Fleet cache TTL (s)",
@@ -2431,13 +2412,6 @@ REGISTRY: list[SettingMeta] = [
         "fleet.query_timeout_seconds",
         "Fleet query timeout (s)",
         "Maximum seconds to wait for a single project database query before skipping that project",
-        "fleet",
-        "number",
-    ),
-    SettingMeta(
-        "fleet.telemetry_window_days",
-        "Telemetry window (days)",
-        "Number of days of remote telemetry data to include in fleet insights",
         "fleet",
         "number",
     ),
