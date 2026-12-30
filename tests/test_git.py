@@ -781,31 +781,20 @@ class TestCommit:
             assert len(commit_call) >= 1
             assert "--no-verify" not in commit_call[0]
 
-    async def test_warns_on_suspicious_staged_files(self) -> None:
+    @pytest.mark.parametrize(
+        "staged",
+        [
+            pytest.param(".venv\n.env\napp.py\n", id="top-level"),
+            pytest.param("src/.env\nvendor/credentials.json\napp.py\n", id="in-subdirectories"),
+            # Can hold a plaintext MCP sidecar token (see sova/cli/commands/project.py), so never committed.
+            pytest.param(".mcp.json\napp.py\n", id="mcp-json"),
+        ],
+    )
+    async def test_refuses_suspicious_staged_files(self, staged: str) -> None:
         with patch("sova.git.branch.run_checked", new_callable=AsyncMock) as mock_run:
             mock_run.return_value = _shell_ok()
             with patch("sova.git.safety.run", new_callable=AsyncMock) as mock_run_soft:
-                mock_run_soft.return_value = _shell_ok(stdout=".venv\n.env\napp.py\n")
-
-                with pytest.raises(RuntimeError, match="Refusing to commit suspicious files"):
-                    await commit("chore: update", cwd=Path("/repo"))
-
-    async def test_catches_suspicious_files_in_subdirectories(self) -> None:
-        with patch("sova.git.branch.run_checked", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _shell_ok()
-            with patch("sova.git.safety.run", new_callable=AsyncMock) as mock_run_soft:
-                mock_run_soft.return_value = _shell_ok(stdout="src/.env\nvendor/credentials.json\napp.py\n")
-
-                with pytest.raises(RuntimeError, match="Refusing to commit suspicious files"):
-                    await commit("chore: update", cwd=Path("/repo"))
-
-    async def test_warns_on_staged_mcp_json(self) -> None:
-        """.mcp.json can hold a plaintext MCP sidecar token (see
-        sova/cli/commands/project.py); an autonomous commit must never include it."""
-        with patch("sova.git.branch.run_checked", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _shell_ok()
-            with patch("sova.git.safety.run", new_callable=AsyncMock) as mock_run_soft:
-                mock_run_soft.return_value = _shell_ok(stdout=".mcp.json\napp.py\n")
+                mock_run_soft.return_value = _shell_ok(stdout=staged)
 
                 with pytest.raises(RuntimeError, match="Refusing to commit suspicious files"):
                     await commit("chore: update", cwd=Path("/repo"))
@@ -1261,67 +1250,81 @@ class TestFindPRForIssue:
 
             assert result is None
 
-    async def test_finds_pr_by_branch_name(self) -> None:
+    @pytest.mark.parametrize(
+        ("issue", "prs", "expected"),
+        [
+            pytest.param("73", [(90, "Some changes", "feat/issue-73")], 90, id="branch-name"),
+            # "Part of #N" is also this repo's own epic-linkage marker: were a sub-issue's PR that merely mentions
+            # the epic chosen, the epic would appear to already have a PR and its real one would never get created.
+            pytest.param(
+                "1300",
+                [
+                    (50, "## Summary\n- Part of #1300 (epic rollout)", "feat/issue-73"),
+                    (82, "## Issue\n\nCloses #1300", "feat/issue-1300"),
+                ],
+                82,
+                id="closing-keyword-over-epic-part-of-mention",
+            ),
+            pytest.param(
+                "73",
+                [(82, "Fixes #73", "feat/issue-73"), (80, "Closes #73", "feat/issue-73-v2")],
+                82,
+                id="first-of-two-matches",
+            ),
+            # sova/core/steps/_pr_body.py's marker is deliberately not a GitHub auto-close keyword but still links.
+            # The branch deliberately doesn't match the issue, so only the body's keyword can.
+            pytest.param(
+                "73",
+                [(82, "## Issue\n\nPart of #73\n\nNot done in this PR:\n- Some thing", "feat/some-other-branch")],
+                82,
+                id="part-of-keyword-alone",
+            ),
+        ],
+    )
+    async def test_finds_the_linked_pr(self, issue: str, prs: list[tuple[int, str, str]], expected: int) -> None:
         pr_json = json.dumps(
             [
                 {
-                    "number": 90,
-                    "url": "https://github.com/user/repo/pull/90",
-                    "body": "Some changes",
-                    "headRefName": "feat/issue-73",
+                    "number": number,
+                    "url": f"https://github.com/user/repo/pull/{number}",
+                    "body": body,
+                    "headRefName": branch,
                 }
+                for number, body, branch in prs
             ]
         )
         with patch("sova.git.pr.run", new_callable=AsyncMock) as mock_run:
             mock_run.return_value = _shell_ok(stdout=pr_json)
 
-            result = await find_pr_for_issue("73", repo="user/repo")
+            result = await find_pr_for_issue(issue, repo="user/repo")
 
             assert result is not None
-            assert result.number == 90
+            assert result.number == expected
 
-    async def test_closing_keyword_preferred_over_epic_part_of_mention(self) -> None:
-        """ "Part of #N" is also this repo's own epic-linkage marker, so a
-        sub-issue's PR that merely mentions an epic that way must not be
-        chosen over another PR in the same result set that actually closes
-        it (otherwise the epic would appear to already have a PR, and a
-        real PR for it would never get created)."""
+    @pytest.mark.parametrize(
+        ("issue", "number", "body", "branch"),
+        [
+            # An epic is tracked, not implemented by any single PR: "Part of" only links inside the PR's own "## Issue".
+            pytest.param(
+                "1300",
+                9,
+                "## Summary\n- Part of #1300\n\n## Issue\n\nCloses #42",
+                "feat/issue-42",
+                id="epic-part-of-mention-in-summary",
+            ),
+            pytest.param("73", 82, "Updated 73 modules", "feat/refactor-modules", id="unrelated-pr"),
+        ],
+    )
+    async def test_skips_a_pr_that_only_mentions_the_issue(
+        self, issue: str, number: int, body: str, branch: str
+    ) -> None:
         pr_json = json.dumps(
             [
                 {
-                    "number": 50,
-                    "url": "https://github.com/user/repo/pull/50",
-                    "body": "## Summary\n- Part of #1300 (epic rollout)",
-                    "headRefName": "feat/issue-73",
-                },
-                {
-                    "number": 82,
-                    "url": "https://github.com/user/repo/pull/82",
-                    "body": "## Issue\n\nCloses #1300",
-                    "headRefName": "feat/issue-1300",
-                },
-            ]
-        )
-        with patch("sova.git.pr.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _shell_ok(stdout=pr_json)
-
-            result = await find_pr_for_issue("1300", repo="user/repo")
-
-            assert result is not None
-            assert result.number == 82
-
-    async def test_epic_part_of_mention_in_summary_does_not_match(self) -> None:
-        """find_pr_for_issue(<epic>) must not adopt a sub-issue's PR that
-        merely mentions the epic in "## Summary": the epic is tracked, not
-        implemented by any single PR, and the "Part of" match is only valid
-        inside the PR's own "## Issue" section."""
-        pr_json = json.dumps(
-            [
-                {
-                    "number": 9,
-                    "url": "https://github.com/user/repo/pull/9",
-                    "body": "## Summary\n- Part of #1300\n\n## Issue\n\nCloses #42",
-                    "headRefName": "feat/issue-42",
+                    "number": number,
+                    "url": f"https://github.com/user/repo/pull/{number}",
+                    "body": body,
+                    "headRefName": branch,
                 }
             ]
         )
@@ -1333,30 +1336,7 @@ class TestFindPRForIssue:
                 _shell_ok(stdout="[]"),
             ]
 
-            result = await find_pr_for_issue("1300", repo="user/repo")
-
-            assert result is None
-
-    async def test_skips_unrelated_pr(self) -> None:
-        pr_json = json.dumps(
-            [
-                {
-                    "number": 82,
-                    "url": "https://github.com/user/repo/pull/82",
-                    "body": "Updated 73 modules",
-                    "headRefName": "feat/refactor-modules",
-                }
-            ]
-        )
-        with patch("sova.git.pr.run", new_callable=AsyncMock) as mock_run:
-            mock_run.side_effect = [
-                _shell_ok(stdout=pr_json),
-                _shell_ok(stdout="[]"),
-                _shell_ok(stdout="[]"),
-                _shell_ok(stdout="[]"),
-            ]
-
-            result = await find_pr_for_issue("73", repo="user/repo")
+            result = await find_pr_for_issue(issue, repo="user/repo")
 
             assert result is None
 
@@ -1382,31 +1362,6 @@ class TestFindPRForIssue:
 
             assert result is None
 
-    async def test_returns_first_matching_pr(self) -> None:
-        pr_json = json.dumps(
-            [
-                {
-                    "number": 82,
-                    "url": "https://github.com/user/repo/pull/82",
-                    "body": "Fixes #73",
-                    "headRefName": "feat/issue-73",
-                },
-                {
-                    "number": 80,
-                    "url": "https://github.com/user/repo/pull/80",
-                    "body": "Closes #73",
-                    "headRefName": "feat/issue-73-v2",
-                },
-            ]
-        )
-        with patch("sova.git.pr.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _shell_ok(stdout=pr_json)
-
-            result = await find_pr_for_issue("73", repo="user/repo")
-
-            assert result is not None
-            assert result.number == 82
-
     async def test_find_pr_populates_branch_from_head_ref(self) -> None:
         pr_json = json.dumps(
             [
@@ -1425,29 +1380,6 @@ class TestFindPRForIssue:
 
             assert result is not None
             assert result.branch == "feat/issue-73"
-
-    async def test_finds_pr_by_part_of_keyword(self) -> None:
-        """A 'Part of #N' body (sova/core/steps/_pr_body.py) still dedups as linked,
-        even though it deliberately isn't a GitHub auto-close keyword. The branch
-        name here deliberately doesn't match the issue, so this only passes if
-        the body's "Part of" keyword alone is recognized."""
-        pr_json = json.dumps(
-            [
-                {
-                    "number": 82,
-                    "url": "https://github.com/user/repo/pull/82",
-                    "body": "## Issue\n\nPart of #73\n\nNot done in this PR:\n- Some thing",
-                    "headRefName": "feat/some-other-branch",
-                }
-            ]
-        )
-        with patch("sova.git.pr.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _shell_ok(stdout=pr_json)
-
-            result = await find_pr_for_issue("73", repo="user/repo")
-
-            assert result is not None
-            assert result.number == 82
 
     async def test_falls_back_to_branch_search_when_body_search_empty(self) -> None:
         """JIRA issues: body search fails (no #N), branch search finds the PR."""
@@ -1515,48 +1447,28 @@ class TestResolveLinkedIssue:
     GitHub auto-close keywords, so /review-pr resolves to the right issue
     for a PR that only partially satisfies its acceptance criteria."""
 
-    async def test_resolves_closes_keyword(self) -> None:
+    @pytest.mark.parametrize(
+        "body",
+        [
+            pytest.param("Closes #42", id="closes-keyword"),
+            pytest.param("Part of #42\n\nNot done in this PR:\n- Some thing", id="part-of-marker"),
+            # "Part of #N" also marks epic linkage in this repo; the PR's own "Closes #N" must win.
+            pytest.param(
+                "## Summary\n- Part of #1300 (epic rollout)\n\n## Issue\n\nCloses #42",
+                id="closes-over-epic-part-of-mention",
+            ),
+            # Neither reference is a closing keyword, so a bare whole-body search would return the epic named first.
+            pytest.param(
+                "## Summary\n- Part of #1300 rollout: adds the parser\n\n## Issue\n\nPart of #42",
+                id="part-of-in-issue-section-over-epic-mention-in-summary",
+            ),
+        ],
+    )
+    async def test_resolves_the_issue_the_body_links(self, body: str) -> None:
         from sova.utils.gh import resolve_linked_issue
 
         with patch("sova.utils.gh.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _shell_ok(stdout=json.dumps({"body": "Closes #42"}))
-            result = await resolve_linked_issue(99, repo="user/repo")
-            assert result == "42"
-
-    async def test_resolves_part_of_marker(self) -> None:
-        from sova.utils.gh import resolve_linked_issue
-
-        with patch("sova.utils.gh.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _shell_ok(
-                stdout=json.dumps({"body": "Part of #42\n\nNot done in this PR:\n- Some thing"})
-            )
-            result = await resolve_linked_issue(99, repo="user/repo")
-            assert result == "42"
-
-    async def test_closes_preferred_over_epic_part_of_mention(self) -> None:
-        """ "Part of #N" also marks epic linkage in this repo; a PR's own
-        "Closes #N" must win over an epic mention elsewhere in the body."""
-        from sova.utils.gh import resolve_linked_issue
-
-        with patch("sova.utils.gh.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _shell_ok(
-                stdout=json.dumps({"body": "## Summary\n- Part of #1300 (epic rollout)\n\n## Issue\n\nCloses #42"})
-            )
-            result = await resolve_linked_issue(99, repo="user/repo")
-            assert result == "42"
-
-    async def test_part_of_in_issue_section_preferred_over_epic_mention_in_summary(self) -> None:
-        """Neither "Part of" reference here is a closing keyword, so a bare
-        whole-body search would otherwise return the epic mentioned first in
-        "## Summary" instead of the PR's own issue rendered in "## Issue"."""
-        from sova.utils.gh import resolve_linked_issue
-
-        with patch("sova.utils.gh.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _shell_ok(
-                stdout=json.dumps(
-                    {"body": "## Summary\n- Part of #1300 rollout: adds the parser\n\n## Issue\n\nPart of #42"}
-                )
-            )
+            mock_run.return_value = _shell_ok(stdout=json.dumps({"body": body}))
             result = await resolve_linked_issue(99, repo="user/repo")
             assert result == "42"
 
@@ -1882,8 +1794,24 @@ class TestGetCIChecks:
             checks = await get_ci_checks(42, repo="user/repo")
             assert checks is None
 
-    async def test_skipped_state_maps_to_completed(self) -> None:
-        checks_json = json.dumps([{"name": "Fork Gate", "state": "SKIPPED", "link": ""}])
+    @pytest.mark.parametrize(
+        ("name", "state", "conclusion", "is_failed"),
+        [
+            pytest.param("Fork Gate", "SKIPPED", CheckConclusion.SKIPPED, False, id="skipped"),
+            pytest.param("Slow Test", "TIMED_OUT", CheckConclusion.TIMED_OUT, True, id="timed-out"),
+            # Must map as get_ci_checks_for_sha() (REST check-runs) maps it, or the two lookup paths classify
+            # the same check differently (#1175 CodeRabbit review: finding 2).
+            pytest.param(
+                "Deploy Approval", "ACTION_REQUIRED", CheckConclusion.ACTION_REQUIRED, True, id="action-required"
+            ),
+            pytest.param("Old Check", "STALE", CheckConclusion.NEUTRAL, False, id="stale"),
+            pytest.param("Acme CI / integration-tekton", "NEUTRAL", CheckConclusion.NEUTRAL, False, id="neutral"),
+        ],
+    )
+    async def test_finished_state_maps_to_its_conclusion(
+        self, name: str, state: str, conclusion: CheckConclusion, is_failed: bool
+    ) -> None:
+        checks_json = json.dumps([{"name": name, "state": state, "link": ""}])
         with patch("sova.git.pr.run", new_callable=AsyncMock) as mock_run:
             mock_run.return_value = _shell_ok(stdout=checks_json)
 
@@ -1891,95 +1819,29 @@ class TestGetCIChecks:
 
             assert len(checks) == 1
             assert checks[0].status == CheckStatus.COMPLETED
-            assert checks[0].conclusion == CheckConclusion.SKIPPED
+            assert checks[0].conclusion == conclusion
             assert checks[0].is_completed
             assert not checks[0].is_passed
-            assert not checks[0].is_failed
+            assert checks[0].is_failed is is_failed
 
-    async def test_timed_out_state_maps_to_failed(self) -> None:
-        checks_json = json.dumps([{"name": "Slow Test", "state": "TIMED_OUT", "link": ""}])
+    @pytest.mark.parametrize(
+        ("name", "state", "status"),
+        [
+            pytest.param("Acme CI Build", "QUEUED", CheckStatus.QUEUED, id="queued"),
+            pytest.param("CI Build", "IN_PROGRESS", CheckStatus.IN_PROGRESS, id="in-progress"),
+        ],
+    )
+    async def test_unfinished_state_has_no_conclusion(self, name: str, state: str, status: CheckStatus) -> None:
+        checks_json = json.dumps([{"name": name, "state": state, "link": ""}])
         with patch("sova.git.pr.run", new_callable=AsyncMock) as mock_run:
             mock_run.return_value = _shell_ok(stdout=checks_json)
 
             checks = await get_ci_checks(42, repo="user/repo")
 
             assert len(checks) == 1
-            assert checks[0].status == CheckStatus.COMPLETED
-            assert checks[0].conclusion == CheckConclusion.TIMED_OUT
-            assert checks[0].is_completed
-            assert not checks[0].is_passed
-            assert checks[0].is_failed
-
-    async def test_action_required_state_maps_to_failed(self) -> None:
-        """ACTION_REQUIRED must map the same way via get_ci_checks() (gh pr
-        checks) as it does via get_ci_checks_for_sha() (REST check-runs),
-        or the two lookup paths classify the same check differently
-        (#1175 CodeRabbit review: finding 2)."""
-        checks_json = json.dumps([{"name": "Deploy Approval", "state": "ACTION_REQUIRED", "link": ""}])
-        with patch("sova.git.pr.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _shell_ok(stdout=checks_json)
-
-            checks = await get_ci_checks(42, repo="user/repo")
-
-            assert len(checks) == 1
-            assert checks[0].status == CheckStatus.COMPLETED
-            assert checks[0].conclusion == CheckConclusion.ACTION_REQUIRED
-            assert checks[0].is_completed
-            assert not checks[0].is_passed
-            assert checks[0].is_failed
-
-    async def test_stale_state_maps_to_neutral(self) -> None:
-        checks_json = json.dumps([{"name": "Old Check", "state": "STALE", "link": ""}])
-        with patch("sova.git.pr.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _shell_ok(stdout=checks_json)
-
-            checks = await get_ci_checks(42, repo="user/repo")
-
-            assert len(checks) == 1
-            assert checks[0].status == CheckStatus.COMPLETED
-            assert checks[0].conclusion == CheckConclusion.NEUTRAL
-            assert not checks[0].is_passed
-            assert not checks[0].is_failed
-
-    async def test_queued_state_maps_to_queued(self) -> None:
-        checks_json = json.dumps([{"name": "Acme CI Build", "state": "QUEUED", "link": ""}])
-        with patch("sova.git.pr.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _shell_ok(stdout=checks_json)
-
-            checks = await get_ci_checks(42, repo="user/repo")
-
-            assert len(checks) == 1
-            assert checks[0].status == CheckStatus.QUEUED
+            assert checks[0].status == status
             assert checks[0].conclusion is None
             assert not checks[0].is_completed
-            assert not checks[0].is_passed
-            assert not checks[0].is_failed
-
-    async def test_in_progress_state_maps_correctly(self) -> None:
-        checks_json = json.dumps([{"name": "CI Build", "state": "IN_PROGRESS", "link": ""}])
-        with patch("sova.git.pr.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _shell_ok(stdout=checks_json)
-
-            checks = await get_ci_checks(42, repo="user/repo")
-
-            assert len(checks) == 1
-            assert checks[0].status == CheckStatus.IN_PROGRESS
-            assert checks[0].conclusion is None
-            assert not checks[0].is_completed
-            assert not checks[0].is_passed
-            assert not checks[0].is_failed
-
-    async def test_neutral_state_maps_to_completed_neutral(self) -> None:
-        checks_json = json.dumps([{"name": "Acme CI / integration-tekton", "state": "NEUTRAL", "link": ""}])
-        with patch("sova.git.pr.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _shell_ok(stdout=checks_json)
-
-            checks = await get_ci_checks(42, repo="user/repo")
-
-            assert len(checks) == 1
-            assert checks[0].status == CheckStatus.COMPLETED
-            assert checks[0].conclusion == CheckConclusion.NEUTRAL
-            assert checks[0].is_completed
             assert not checks[0].is_passed
             assert not checks[0].is_failed
 
@@ -2171,13 +2033,19 @@ class TestGetCIChecksForSha:
             assert checks[0].status == CheckStatus.COMPLETED
             assert checks[0].conclusion == CheckConclusion.NEUTRAL
 
-    async def test_check_run_startup_failure_maps_to_failure(self) -> None:
+    @pytest.mark.parametrize(
+        "conclusion",
+        [
+            pytest.param("startup_failure", id="startup-failure"),
+            # Not in _CHECK_RUN_CONCLUSION_MAP (GitHub adding a value later): neither failed nor passed would let a
+            # poll report 'all checks passed' while an unclassified check is blocking, so it must be logged and
+            # defaulted to FAILURE (#1175 CodeRabbit review: finding 4).
+            pytest.param("some_future_value", id="unknown-conclusion-fails-closed"),
+        ],
+    )
+    async def test_check_run_conclusion_maps_to_failure(self, conclusion: str) -> None:
         check_runs = json.dumps(
-            {
-                "check_runs": [
-                    {"name": "build", "status": "completed", "conclusion": "startup_failure", "details_url": ""}
-                ]
-            }
+            {"check_runs": [{"name": "build", "status": "completed", "conclusion": conclusion, "details_url": ""}]}
         )
         with patch("sova.git.pr.run", new_callable=AsyncMock) as mock_run:
             mock_run.side_effect = [_shell_ok(stdout=check_runs), _shell_ok(stdout="{}")]
@@ -2212,29 +2080,6 @@ class TestGetCIChecksForSha:
             assert checks[0].conclusion == CheckConclusion.ACTION_REQUIRED
             assert checks[0].is_failed
             assert not checks[0].is_passed
-
-    async def test_check_run_unknown_conclusion_fails_closed(self) -> None:
-        """A completed check run with a conclusion value not in
-        _CHECK_RUN_CONCLUSION_MAP (GitHub adding a new value later) must not
-        silently land as neither failed nor passed, which would let a poll
-        report 'all checks passed' while an unclassified check is blocking.
-        It must be logged and defaulted to FAILURE (#1175 CodeRabbit review:
-        finding 4)."""
-        check_runs = json.dumps(
-            {
-                "check_runs": [
-                    {"name": "build", "status": "completed", "conclusion": "some_future_value", "details_url": ""}
-                ]
-            }
-        )
-        with patch("sova.git.pr.run", new_callable=AsyncMock) as mock_run:
-            mock_run.side_effect = [_shell_ok(stdout=check_runs), _shell_ok(stdout="{}")]
-
-            checks = await get_ci_checks_for_sha("abc123", repo="user/repo")
-
-            assert checks[0].status == CheckStatus.COMPLETED
-            assert checks[0].conclusion == CheckConclusion.FAILURE
-            assert checks[0].is_failed
 
     async def test_check_run_unknown_status_defaults_to_in_progress(self) -> None:
         """An unrecognized check-run status value defaults to IN_PROGRESS
@@ -2459,16 +2304,19 @@ class TestGetCIChecksForSha:
             with pytest.raises(UnknownCommitError):
                 await get_ci_checks_for_sha("abc123", repo="user/repo")
 
-    async def test_does_not_raise_when_only_check_runs_endpoint_reports_404(self) -> None:
-        """A 404/422 on check-runs alone, with status succeeding, proves the
-        commit exists: that is a Checks API hiccup, not a missing commit, so
-        it must return None and be retried like any other transient failure
-        (#1175 CodeRabbit review: finding 2)."""
+    @pytest.mark.parametrize(
+        "stderr",
+        [
+            # With status succeeding the commit exists: a Checks API hiccup, not a missing commit
+            # (#1175 CodeRabbit review: finding 2).
+            pytest.param("gh: No commit found for SHA: abc123 (HTTP 422)", id="no-commit-signature"),
+            pytest.param("network error", id="transient-failure"),
+        ],
+    )
+    async def test_does_not_raise_when_only_check_runs_endpoint_fails(self, stderr: str) -> None:
+        """Must stay the None contract, so callers keep retrying."""
         with patch("sova.git.pr.run", new_callable=AsyncMock) as mock_run:
-            mock_run.side_effect = [
-                _shell_fail(stderr="gh: No commit found for SHA: abc123 (HTTP 422)"),
-                _shell_ok(stdout="{}"),
-            ]
+            mock_run.side_effect = [_shell_fail(stderr=stderr), _shell_ok(stdout="{}")]
 
             checks = await get_ci_checks_for_sha("abc123", repo="user/repo")
 
@@ -2501,16 +2349,6 @@ class TestGetCIChecksForSha:
                 _shell_ok(stdout="{}"),
                 _shell_fail(stderr="gh: Not Found (HTTP 404)"),
             ]
-
-            checks = await get_ci_checks_for_sha("abc123", repo="user/repo")
-
-            assert checks is None
-
-    async def test_transient_failure_still_returns_none_not_raise(self) -> None:
-        """A generic fetch failure (no 404/422/"no commit found" signature)
-        must stay the pre-existing None contract so callers keep retrying."""
-        with patch("sova.git.pr.run", new_callable=AsyncMock) as mock_run:
-            mock_run.side_effect = [_shell_fail(stderr="network error"), _shell_ok(stdout="{}")]
 
             checks = await get_ci_checks_for_sha("abc123", repo="user/repo")
 
@@ -2750,28 +2588,11 @@ class TestCreateWorktree:
 
 
 class TestCreateWorktreePathValidation:
-    async def test_rejects_dotdot_in_issue_id(self) -> None:
+    @pytest.mark.parametrize("issue_id", ["../escape", "foo/bar", "/etc/passwd"], ids=["dotdot", "slash", "absolute"])
+    async def test_rejects_path_traversal_in_issue_id(self, issue_id: str) -> None:
         with pytest.raises(ValueError, match="path traversal"):
             await create_worktree(
-                issue_id="../escape",
-                branch="feat/x",
-                base_branch="main",
-                project_dir=Path("/repo"),
-            )
-
-    async def test_rejects_slash_in_issue_id(self) -> None:
-        with pytest.raises(ValueError, match="path traversal"):
-            await create_worktree(
-                issue_id="foo/bar",
-                branch="feat/x",
-                base_branch="main",
-                project_dir=Path("/repo"),
-            )
-
-    async def test_rejects_absolute_issue_id(self) -> None:
-        with pytest.raises(ValueError, match="path traversal"):
-            await create_worktree(
-                issue_id="/etc/passwd",
+                issue_id=issue_id,
                 branch="feat/x",
                 base_branch="main",
                 project_dir=Path("/repo"),
@@ -3090,7 +2911,15 @@ class TestPreservePartialWork:
         status = await run("git", "status", "--porcelain", "--untracked-files=all", cwd=tmp_path)
         assert "frontend/node_modules/pkg.js" in status.stdout
 
-    async def test_no_staged_changes_returns_false(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        "new_files",
+        [
+            pytest.param({}, id="no-changes"),
+            pytest.param({"credentials.json": '{"token": "secret"}'}, id="only-a-suspicious-file"),
+        ],
+    )
+    async def test_nothing_left_staged_returns_false(self, tmp_path: Path, new_files: dict[str, str]) -> None:
+        """Unstaging a suspicious file that is the only change must leave nothing staged, so it reports False too."""
         from sova.git.worktree import preserve_partial_work
         from sova.utils.shell import run
 
@@ -3101,6 +2930,9 @@ class TestPreservePartialWork:
         test_file.write_text("initial")
         await run("git", "add", "test.txt", cwd=tmp_path)
         await run("git", "commit", "-m", "initial", cwd=tmp_path)
+
+        for name, content in new_files.items():
+            (tmp_path / name).write_text(content)
 
         result = await preserve_partial_work(tmp_path, "sigterm")
 
@@ -3145,26 +2977,6 @@ class TestPreservePartialWork:
         assert "credentials.json" not in committed.stdout
         untracked = await run("git", "status", "--porcelain", cwd=tmp_path)
         assert "credentials.json" in untracked.stdout
-
-    async def test_only_suspicious_file_staged_returns_false(self, tmp_path: Path) -> None:
-        """When the only change is a suspicious file, unstaging it must leave
-        nothing staged, so the function reports False rather than True."""
-        from sova.git.worktree import preserve_partial_work
-        from sova.utils.shell import run
-
-        await run("git", "init", cwd=tmp_path)
-        await run("git", "config", "user.email", "test@example.com", cwd=tmp_path)
-        await run("git", "config", "user.name", "Test User", cwd=tmp_path)
-        test_file = tmp_path / "test.txt"
-        test_file.write_text("initial")
-        await run("git", "add", "test.txt", cwd=tmp_path)
-        await run("git", "commit", "-m", "initial", cwd=tmp_path)
-
-        (tmp_path / "credentials.json").write_text('{"token": "secret"}')
-
-        result = await preserve_partial_work(tmp_path, "sigterm")
-
-        assert result is False
 
 
 class TestListWorktrees:
@@ -3733,14 +3545,21 @@ class TestWorktreeInfo:
 class TestEnsureComposeProjectName:
     """Test Docker Compose project name injection to prevent port collisions."""
 
-    def test_injects_into_env_when_compose_has_no_name(self, tmp_path: Path) -> None:
-        project_dir = tmp_path / "my_project"
+    @pytest.mark.parametrize(
+        ("project_name", "env_text"),
+        [
+            pytest.param("my_project", "DEBUG=True\n", id="name-as-is"),
+            pytest.param("My-Project", "", id="normalized-name"),
+        ],
+    )
+    def test_injects_into_env_when_compose_has_no_name(self, tmp_path: Path, project_name: str, env_text: str) -> None:
+        project_dir = tmp_path / project_name
         project_dir.mkdir()
         worktree = tmp_path / "worktree"
         worktree.mkdir()
 
         (worktree / "docker-compose.yml").write_text("services:\n  db:\n    image: postgres\n")
-        (worktree / ".env").write_text("DEBUG=True\n")
+        (worktree / ".env").write_text(env_text)
 
         _ensure_compose_project_name(project_dir, worktree)
 
@@ -3787,20 +3606,6 @@ class TestEnsureComposeProjectName:
 
         env_content = (worktree / ".env").read_text()
         assert env_content.count("COMPOSE_PROJECT_NAME") == 1
-
-    def test_normalizes_project_name(self, tmp_path: Path) -> None:
-        project_dir = tmp_path / "My-Project"
-        project_dir.mkdir()
-        worktree = tmp_path / "worktree"
-        worktree.mkdir()
-
-        (worktree / "docker-compose.yml").write_text("services:\n  db:\n    image: postgres\n")
-        (worktree / ".env").write_text("")
-
-        _ensure_compose_project_name(project_dir, worktree)
-
-        env_content = (worktree / ".env").read_text()
-        assert "COMPOSE_PROJECT_NAME=my_project" in env_content
 
     def test_legacy_encoded_env_is_extended_without_rewriting_existing_bytes(self, tmp_path: Path) -> None:
         project_dir = tmp_path / "my_project"
@@ -3880,26 +3685,20 @@ class TestGetPrDiff:
 
 
 class TestGetPrFiles:
-    async def test_returns_file_list(self) -> None:
+    @pytest.mark.parametrize(
+        ("stdout", "expected"),
+        [
+            pytest.param("foo.py\nbar.py\n", ["foo.py", "bar.py"], id="one-per-line"),
+            pytest.param(" leading.py\ntrailing.py \n", [" leading.py", "trailing.py "], id="keeps-filename-spaces"),
+            pytest.param("foo.py\n\nbar.py\n\n", ["foo.py", "bar.py"], id="drops-empty-lines"),
+        ],
+    )
+    async def test_returns_file_list(self, stdout: str, expected: list[str]) -> None:
         with patch("sova.git.pr.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _shell_ok(stdout="foo.py\nbar.py\n")
+            mock_run.return_value = _shell_ok(stdout=stdout)
             result = await get_pr_files(42, repo="user/repo")
 
-        assert result == ["foo.py", "bar.py"]
-
-    async def test_keeps_spaces_that_belong_to_a_filename(self) -> None:
-        with patch("sova.git.pr.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _shell_ok(stdout=" leading.py\ntrailing.py \n")
-            result = await get_pr_files(42, repo="user/repo")
-
-        assert result == [" leading.py", "trailing.py "]
-
-    async def test_filters_empty_lines(self) -> None:
-        with patch("sova.git.pr.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = _shell_ok(stdout="foo.py\n\nbar.py\n\n")
-            result = await get_pr_files(42, repo="user/repo")
-
-        assert result == ["foo.py", "bar.py"]
+        assert result == expected
 
     async def test_raises_on_failure(self) -> None:
         with patch("sova.git.pr.run", new_callable=AsyncMock) as mock_run:

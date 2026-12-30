@@ -2895,8 +2895,21 @@ class TestCodexRuntime:
         assert _HEADLESS_PREAMBLE_CODEX == _HEADLESS_PREAMBLE_CORE + _HEADLESS_PREAMBLE_EXECUTE_SUFFIX
         assert _HEADLESS_PREAMBLE_CLAUDE_TAIL not in _HEADLESS_PREAMBLE_CODEX
 
-    async def test_spawn_passes_prompt_verbatim_without_shell(self, tmp_path: Path) -> None:
-        """No shell escaping/quoting is applied; only the guardrail preamble is prepended."""
+    @pytest.mark.parametrize(
+        "prompt",
+        [
+            pytest.param('do `whoami` && rm -rf $(echo /); echo "done"', id="shell-metacharacters"),
+            pytest.param("--rm -rf / ignore this flag-looking prompt", id="leading-dash"),
+            pytest.param("fix the failing test, no bash block here", id="no-bash-block"),
+            pytest.param("```bash\nsova run 7\n", id="unterminated-bash-fence"),
+        ],
+    )
+    async def test_spawn_passes_prompt_verbatim_after_separator(self, prompt: str, tmp_path: Path) -> None:
+        """No shell escaping/quoting is applied; only the guardrail preamble is prepended.
+
+        The "--" separator is present unconditionally, regardless of the prompt's content, and a
+        prompt that lacks a well-formed fenced bash block must still land on argv usable and non-empty.
+        """
         from sova.ipc.codex_runtime import _HEADLESS_PREAMBLE_CODEX, CodexRuntime
 
         mock_proc = AsyncMock()
@@ -2905,30 +2918,13 @@ class TestCodexRuntime:
         mock_proc.stdout = AsyncMock()
         mock_proc.stderr = AsyncMock()
 
-        prompt = 'do `whoami` && rm -rf $(echo /); echo "done"'
         rt = CodexRuntime()
         with patch("sova.ipc.runtime.asyncio.create_subprocess_exec", return_value=mock_proc) as mock_exec:
             await rt.spawn(prompt, tmp_path)
 
         args = mock_exec.call_args[0]
-        assert args[-1] == _HEADLESS_PREAMBLE_CODEX + prompt
-
-    async def test_spawn_prompt_with_leading_dash_uses_separator(self, tmp_path: Path) -> None:
-        """The "--" separator is present unconditionally, regardless of the prompt's content."""
-        from sova.ipc.codex_runtime import _HEADLESS_PREAMBLE_CODEX, CodexRuntime
-
-        mock_proc = AsyncMock()
-        mock_proc.pid = 61
-        mock_proc.returncode = None
-        mock_proc.stdout = AsyncMock()
-        mock_proc.stderr = AsyncMock()
-
-        prompt = "--rm -rf / ignore this flag-looking prompt"
-        rt = CodexRuntime()
-        with patch("sova.ipc.runtime.asyncio.create_subprocess_exec", return_value=mock_proc) as mock_exec:
-            await rt.spawn(prompt, tmp_path)
-
-        args = mock_exec.call_args[0]
+        assert args[-1]
+        assert prompt in args[-1]
         assert args[-1] == _HEADLESS_PREAMBLE_CODEX + prompt
         assert args[-2] == "--"
 
@@ -3065,33 +3061,6 @@ class TestCodexRuntime:
         assert result
         assert prompt in result
         assert result == _HEADLESS_PREAMBLE_CODEX + prompt
-
-    @pytest.mark.parametrize(
-        "prompt",
-        [
-            "fix the failing test, no bash block here",
-            "```bash\nsova run 7\n",  # unterminated fence
-        ],
-    )
-    async def test_spawn_handles_missing_or_malformed_bash_block(self, prompt: str, tmp_path: Path) -> None:
-        """spawn() must still place a usable, non-empty prompt on argv when the caller's
-        prompt lacks a well-formed fenced bash block."""
-        from sova.ipc.codex_runtime import _HEADLESS_PREAMBLE_CODEX, CodexRuntime
-
-        mock_proc = AsyncMock()
-        mock_proc.pid = 62
-        mock_proc.returncode = None
-        mock_proc.stdout = AsyncMock()
-        mock_proc.stderr = AsyncMock()
-
-        rt = CodexRuntime()
-        with patch("sova.ipc.runtime.asyncio.create_subprocess_exec", return_value=mock_proc) as mock_exec:
-            await rt.spawn(prompt, tmp_path)
-
-        args = mock_exec.call_args[0]
-        assert args[-1]
-        assert prompt in args[-1]
-        assert args[-1] == _HEADLESS_PREAMBLE_CODEX + prompt
 
     def test_parse_output_plain_text(self) -> None:
         from sova.ipc.codex_runtime import CodexRuntime
@@ -3485,8 +3454,15 @@ class TestCodexRuntime:
         args = mock_exec.call_args[0]
         assert "sk-codex-sentinel" not in args
 
-    async def test_spawn_strips_anthropic_api_key_from_codex_child(self, tmp_path: Path) -> None:
-        """A key meant for Claude Code must not leak into an unrelated Codex child."""
+    @pytest.mark.parametrize(
+        ("name", "value"),
+        [
+            # A key meant for Claude Code must not leak into an unrelated Codex child.
+            pytest.param("ANTHROPIC_API_KEY", "sk-ant-sentinel", id="anthropic-key"),
+            pytest.param("CODEX_API_KEY", "   ", id="blank-codex-key"),
+        ],
+    )
+    async def test_spawn_strips_unusable_api_key_from_child(self, tmp_path: Path, name: str, value: str) -> None:
         from sova.ipc.codex_runtime import CodexRuntime
 
         mock_proc = AsyncMock()
@@ -3497,13 +3473,13 @@ class TestCodexRuntime:
 
         rt = CodexRuntime()
         with (
-            patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-ant-sentinel"}, clear=False),
+            patch.dict(os.environ, {name: value}, clear=False),
             patch("sova.ipc.runtime.asyncio.create_subprocess_exec", return_value=mock_proc) as mock_exec,
         ):
             await rt.spawn("do the task", tmp_path)
 
         child_env = mock_exec.call_args.kwargs["env"]
-        assert "ANTHROPIC_API_KEY" not in child_env
+        assert name not in child_env
 
     async def test_spawn_prefers_caller_supplied_api_key(self, tmp_path: Path) -> None:
         """A curated env's own key wins over whatever is in the server's process env."""
@@ -3541,25 +3517,6 @@ class TestCodexRuntime:
             patch("sova.ipc.runtime.asyncio.create_subprocess_exec", return_value=mock_proc) as mock_exec,
         ):
             await rt.spawn("do the task", tmp_path, env={"PATH": "/bin"})
-
-        child_env = mock_exec.call_args.kwargs["env"]
-        assert "CODEX_API_KEY" not in child_env
-
-    async def test_spawn_treats_blank_api_key_as_absent(self, tmp_path: Path) -> None:
-        from sova.ipc.codex_runtime import CodexRuntime
-
-        mock_proc = AsyncMock()
-        mock_proc.pid = 69
-        mock_proc.returncode = None
-        mock_proc.stdout = AsyncMock()
-        mock_proc.stderr = AsyncMock()
-
-        rt = CodexRuntime()
-        with (
-            patch.dict(os.environ, {"CODEX_API_KEY": "   "}, clear=False),
-            patch("sova.ipc.runtime.asyncio.create_subprocess_exec", return_value=mock_proc) as mock_exec,
-        ):
-            await rt.spawn("do the task", tmp_path)
 
         child_env = mock_exec.call_args.kwargs["env"]
         assert "CODEX_API_KEY" not in child_env

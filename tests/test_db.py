@@ -446,11 +446,12 @@ async def test_migration_011_downgrade_skip_when_missing() -> None:
         mock_op.drop_column.assert_not_called()
 
 
-async def test_migration_028_upgrade_adds_columns() -> None:
-    """Migration 028 upgrade adds cache_read_tokens and cache_write_tokens."""
+@pytest.mark.parametrize("revision", ["028", "034"])
+async def test_migration_upgrade_adds_both_cost_columns(revision: str) -> None:
+    """028 adds cache_read_tokens and cache_write_tokens, 034 pre_compression_input_tokens and tokens_saved."""
     from unittest.mock import MagicMock, patch
 
-    mod = _import_migration("028")
+    mod = _import_migration(revision)
 
     mock_inspector = MagicMock()
     mock_inspector.get_columns.return_value = [{"name": "id"}, {"name": "model"}]
@@ -564,20 +565,6 @@ async def test_migration_028_column_exists_helper() -> None:
         assert mod._column_exists("cost_records", "cache_write_tokens") is False
 
 
-async def test_migration_034_upgrade_adds_columns() -> None:
-    """Migration 034 upgrade adds pre_compression_input_tokens and tokens_saved."""
-    from unittest.mock import MagicMock, patch
-
-    mod = _import_migration("034")
-
-    mock_inspector = MagicMock()
-    mock_inspector.get_columns.return_value = [{"name": "id"}, {"name": "model"}]
-
-    with patch.object(mod.sa, "inspect", return_value=mock_inspector), patch.object(mod, "op") as mock_op:
-        mod.upgrade()
-        assert mock_op.add_column.call_count == 2
-
-
 async def test_migration_034_upgrade_skip_when_exists() -> None:
     """Migration 034 upgrade is idempotent."""
     from unittest.mock import MagicMock, patch
@@ -616,12 +603,16 @@ async def test_migration_034_downgrade_drops_columns() -> None:
         assert mock_op.drop_column.call_count == 2
 
 
-async def test_migration_034_revision_chain() -> None:
-    """Migration 034 follows 033."""
-    mod = _import_migration("034")
+@pytest.mark.parametrize(
+    ("revision", "down_revision"),
+    [("034", "033"), ("035", "034"), ("041", "040"), ("042", "041")],
+    ids=["034", "035", "041", "042"],
+)
+async def test_migration_revision_chain(revision: str, down_revision: str) -> None:
+    mod = _import_migration(revision)
 
-    assert mod.revision == "034"
-    assert mod.down_revision == "033"
+    assert mod.revision == revision
+    assert mod.down_revision == down_revision
 
 
 async def test_migration_041_upgrade_adds_both_columns() -> None:
@@ -692,13 +683,6 @@ async def test_migration_041_skips_a_missing_table() -> None:
         assert [c.args[0] for c in mock_op.batch_alter_table.call_args_list] == ["task_runs"]
 
 
-async def test_migration_041_revision_chain() -> None:
-    mod = _import_migration("041")
-
-    assert mod.revision == "041"
-    assert mod.down_revision == "040"
-
-
 async def test_migration_041_round_trips_on_a_real_sqlite_file(tmp_path: Path, db_at_revision: DbAtRevision) -> None:
     """Upgrade to head adds both nullable columns; downgrade to 040 removes them; re-upgrade restores them."""
     import asyncio
@@ -732,13 +716,6 @@ async def test_migration_041_round_trips_on_a_real_sqlite_file(tmp_path: Path, d
     await asyncio.to_thread(command.upgrade, alembic_cfg, "head")
     cost, runs = columns()
     assert "num_turns" in cost and "phase_usage" in runs
-
-
-async def test_migration_042_revision_chain() -> None:
-    mod = _import_migration("042")
-
-    assert mod.revision == "042"
-    assert mod.down_revision == "041"
 
 
 async def test_migration_042_round_trips_on_a_real_sqlite_file(tmp_path: Path, db_at_revision: DbAtRevision) -> None:
@@ -2692,12 +2669,16 @@ class TestGetDbPathFromUrl:
 
         assert _get_db_path_from_url("sqlite+aiosqlite:////tmp/sova.db") == Path("/tmp/sova.db")
 
-    def test_bare_in_memory_url_returns_none(self) -> None:
-        from sova.db.session import _get_db_path_from_url
-
-        assert _get_db_path_from_url("sqlite+aiosqlite://") is None
-
-    def test_explicit_memory_url_returns_none(self) -> None:
+    @pytest.mark.parametrize(
+        "url",
+        [
+            pytest.param("sqlite+aiosqlite://", id="bare-in-memory"),
+            pytest.param("sqlite+aiosqlite:///:memory:", id="explicit-memory"),
+            pytest.param("sqlite+aiosqlite:///file:test?mode=memory&cache=shared&uri=true", id="shared-cache-memory"),
+            pytest.param("postgresql+asyncpg://user:pass@localhost/sova", id="non-sqlite"),
+        ],
+    )
+    def test_url_without_a_file_returns_none(self, url: str) -> None:
         """``:memory:`` must be treated like the bare in-memory form.
 
         Disposal of an in-memory engine destroys the database, not just its
@@ -2707,17 +2688,7 @@ class TestGetDbPathFromUrl:
         """
         from sova.db.session import _get_db_path_from_url
 
-        assert _get_db_path_from_url("sqlite+aiosqlite:///:memory:") is None
-
-    def test_shared_cache_memory_uri_returns_none(self) -> None:
-        from sova.db.session import _get_db_path_from_url
-
-        assert _get_db_path_from_url("sqlite+aiosqlite:///file:test?mode=memory&cache=shared&uri=true") is None
-
-    def test_non_sqlite_url_returns_none(self) -> None:
-        from sova.db.session import _get_db_path_from_url
-
-        assert _get_db_path_from_url("postgresql+asyncpg://user:pass@localhost/sova") is None
+        assert _get_db_path_from_url(url) is None
 
 
 # ---------------------------------------------------------------------------
@@ -4047,14 +4018,6 @@ async def _migrated_engine(db_path, db_at_revision: DbAtRevision):
     )
     await _run_migrations(engine)
     return engine
-
-
-async def test_migration_035_revision_chain() -> None:
-    """Migration 035 follows 034."""
-    mod = _import_migration("035")
-
-    assert mod.revision == "035"
-    assert mod.down_revision == "034"
 
 
 async def test_migration_035_upgrade_adds_memory_columns() -> None:

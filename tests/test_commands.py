@@ -559,39 +559,31 @@ class TestDistribution:
         assert (target_dir / "develop.md").exists()
         assert result.skipped >= 1
 
-    def test_install_rewrites_workflow_reference_to_claude_slash_syntax(
-        self, canonical_dir: Path, target_dir: Path
+    @pytest.mark.parametrize(
+        ("appended", "rendered", "neutral"),
+        [
+            pytest.param(
+                "See the `standup` workflow for daily context.",
+                "the `/standup` workflow",
+                "`standup` workflow",
+                id="workflow-reference-to-slash-syntax",
+            ),
+            pytest.param("Task: {{ arguments }}", "Task: $ARGUMENTS", "{{ arguments }}", id="arguments-placeholder"),
+        ],
+    )
+    def test_install_rewrites_provider_neutral_syntax_for_claude(
+        self, canonical_dir: Path, target_dir: Path, appended: str, rendered: str, neutral: str
     ) -> None:
-        """The provider-neutral `name` workflow syntax becomes a real `/name` slash reference for Claude."""
         from sova.commands.distribution import install_commands
         from sova.config.models import ProjectConfig
 
-        (canonical_dir / "develop.md").write_text(
-            (canonical_dir / "develop.md").read_text() + "\nSee the `standup` workflow for daily context.\n"
-        )
+        (canonical_dir / "develop.md").write_text((canonical_dir / "develop.md").read_text() + f"\n{appended}\n")
 
         install_commands(canonical_dir, target_dir, ProjectConfig(), include_autonomous=True)
 
         content = (target_dir / "develop.md").read_text()
-        assert "the `/standup` workflow" in content
-        assert "`standup` workflow" not in content
-
-    def test_install_rewrites_arguments_placeholder_to_claude_token(
-        self, canonical_dir: Path, target_dir: Path
-    ) -> None:
-        """{{ arguments }} in a canonical command installs as Claude's literal $ARGUMENTS token."""
-        from sova.commands.distribution import install_commands
-        from sova.config.models import ProjectConfig
-
-        (canonical_dir / "develop.md").write_text(
-            (canonical_dir / "develop.md").read_text() + "\nTask: {{ arguments }}\n"
-        )
-
-        install_commands(canonical_dir, target_dir, ProjectConfig(), include_autonomous=True)
-
-        content = (target_dir / "develop.md").read_text()
-        assert "Task: $ARGUMENTS" in content
-        assert "{{ arguments }}" not in content
+        assert rendered in content
+        assert neutral not in content
 
     def test_install_commands_with_adapter_keeps_matching_runtime(self, canonical_dir: Path, target_dir: Path) -> None:
         from sova.agents.claude_code import ClaudeCodeAdapter
@@ -1158,44 +1150,12 @@ class TestUpdateFilenamesAllowList:
         assert result.skipped >= 1
         assert result.conflicts == []
 
-    def test_force_no_op_skip_repairs_stale_manifest_hash(self, canonical_dir: Path, target_dir: Path) -> None:
-        """force=True on a no-op skip (installed content already matches canonical)
-        still repairs a stale manifest hash, so a later non-force sync doesn't
-        keep reporting a conflict for a file that is actually already clean.
-        """
-        from sova.commands.distribution import install_commands, update_commands
-        from sova.commands.manifest import read_manifest, update_manifest
-        from sova.config.models import ProjectConfig
+    @pytest.mark.parametrize("force", [True, False], ids=["force", "non-force"])
+    def test_no_op_skip_repairs_stale_manifest_hash(self, canonical_dir: Path, target_dir: Path, force: bool) -> None:
+        """A sync of a file that already matches canonical repairs its stale manifest hash.
 
-        cfg = ProjectConfig()
-        install_commands(canonical_dir, target_dir, cfg)
-
-        # Simulate a stale manifest entry: the installed file already matches
-        # canonical content, but the manifest still records an old hash.
-        update_manifest(target_dir, "standup.md", "stale-hash-does-not-match-content")
-
-        result = update_commands(canonical_dir, target_dir, cfg, filenames=["standup.md"], force=True)
-
-        assert result.updated == 0
-        assert result.skipped >= 1
-        assert result.conflicts == []
-
-        manifest = read_manifest(target_dir)
-        assert manifest is not None
-        assert manifest.commands["standup.md"].hash != "stale-hash-does-not-match-content"
-
-        # A subsequent non-force sync must no longer see this as a conflict.
-        rerun = update_commands(canonical_dir, target_dir, cfg, filenames=["standup.md"])
-        assert rerun.conflicts == []
-
-    def test_non_force_repairs_stale_manifest_when_content_already_matches(
-        self, canonical_dir: Path, target_dir: Path
-    ) -> None:
-        """A non-force sync must also repair a stale manifest hash when the
-        installed file already matches canonical content, not just report a
-        conflict. Without this, "Sync All" (non-force) reports a false
-        conflict for a file the review modal cannot even surface, because
-        _build_category_diffs already classifies it as clean.
+        Without this, "Sync All" (non-force) keeps reporting a false conflict for a file the
+        review modal cannot even surface, because _build_category_diffs already classifies it as clean.
         """
         from sova.commands.distribution import install_commands, update_commands
         from sova.commands.manifest import read_manifest, update_manifest
@@ -1209,7 +1169,7 @@ class TestUpdateFilenamesAllowList:
         # a prior sync crashed between write_text and update_manifest).
         update_manifest(target_dir, "standup.md", "stale-hash-does-not-match-content")
 
-        result = update_commands(canonical_dir, target_dir, cfg, filenames=["standup.md"])
+        result = update_commands(canonical_dir, target_dir, cfg, filenames=["standup.md"], force=force)
 
         assert result.updated == 0
         assert result.skipped >= 1
@@ -1218,6 +1178,10 @@ class TestUpdateFilenamesAllowList:
         manifest = read_manifest(target_dir)
         assert manifest is not None
         assert manifest.commands["standup.md"].hash != "stale-hash-does-not-match-content"
+
+        # A subsequent non-force sync must no longer see this as a conflict.
+        rerun = update_commands(canonical_dir, target_dir, cfg, filenames=["standup.md"])
+        assert rerun.conflicts == []
 
     def test_deleted_manifest_adopts_matching_file_without_force(self, canonical_dir: Path, target_dir: Path) -> None:
         """A deleted/corrupted manifest with content that still matches canonical
@@ -1588,34 +1552,15 @@ class TestRetiredManifestEntries:
 
 
 class TestCommandsCLI:
-    def test_commands_list(self) -> None:
-        """sova commands list runs without error."""
+    @pytest.mark.parametrize("subcommand", ["list", "diff", "update"])
+    def test_commands_help(self, subcommand: str) -> None:
+        """sova commands <subcommand> --help runs without error."""
         from typer.testing import CliRunner
 
         from sova.cli.app import app
 
         runner = CliRunner()
-        result = runner.invoke(app, ["commands", "list", "--help"])
-        assert result.exit_code == 0
-
-    def test_commands_diff(self) -> None:
-        """sova commands diff runs without error."""
-        from typer.testing import CliRunner
-
-        from sova.cli.app import app
-
-        runner = CliRunner()
-        result = runner.invoke(app, ["commands", "diff", "--help"])
-        assert result.exit_code == 0
-
-    def test_commands_update(self) -> None:
-        """sova commands update runs without error."""
-        from typer.testing import CliRunner
-
-        from sova.cli.app import app
-
-        runner = CliRunner()
-        result = runner.invoke(app, ["commands", "update", "--help"])
+        result = runner.invoke(app, ["commands", subcommand, "--help"])
         assert result.exit_code == 0
 
 
@@ -1805,32 +1750,22 @@ class TestGuidelines:
         assert guidelines_dir.parent.name == "data"
         assert (guidelines_dir / "testing.md").is_file()
 
-    def test_build_variables_includes_project_name(self) -> None:
+    @pytest.mark.parametrize(
+        ("github_repo", "expected"),
+        [
+            pytest.param("myorg/cool-project", "cool-project", id="owner-and-name"),
+            pytest.param("", "project", id="empty-repo-fallback"),
+            pytest.param("owner/", "owner", id="trailing-slash"),
+        ],
+    )
+    def test_build_variables_project_name(self, github_repo: str, expected: str) -> None:
         """build_variables() includes project_name derived from github_repo."""
         from sova.commands.templates import build_variables
         from sova.config.models import ProjectConfig
 
-        cfg = ProjectConfig(github_repo="myorg/cool-project", test_cmd="pytest", lint_cmd="ruff")
+        cfg = ProjectConfig(github_repo=github_repo, test_cmd="pytest", lint_cmd="ruff")
         variables = build_variables(cfg)
-        assert variables["project_name"] == "cool-project"
-
-    def test_build_variables_project_name_fallback(self) -> None:
-        """build_variables() uses github_repo as-is when no slash present."""
-        from sova.commands.templates import build_variables
-        from sova.config.models import ProjectConfig
-
-        cfg = ProjectConfig(github_repo="", test_cmd="pytest", lint_cmd="ruff")
-        variables = build_variables(cfg)
-        assert variables["project_name"] == "project"
-
-    def test_build_variables_project_name_trailing_slash(self) -> None:
-        """build_variables() handles trailing-slash repos gracefully."""
-        from sova.commands.templates import build_variables
-        from sova.config.models import ProjectConfig
-
-        cfg = ProjectConfig(github_repo="owner/", test_cmd="pytest", lint_cmd="ruff")
-        variables = build_variables(cfg)
-        assert variables["project_name"] == "owner"
+        assert variables["project_name"] == expected
 
 
 # ---------------------------------------------------------------------------
@@ -2742,16 +2677,19 @@ class TestReverseRender:
 
 
 class TestDriftCLI:
-    def test_drift_help(self) -> None:
-        """sova commands drift --help runs without error."""
+    @pytest.mark.parametrize(
+        ("subcommand", "expected"), [("drift", "reverse diff"), ("backport", "back-port")], ids=["drift", "backport"]
+    )
+    def test_help(self, subcommand: str, expected: str) -> None:
+        """sova commands <subcommand> --help runs without error."""
         from typer.testing import CliRunner
 
         from sova.cli.app import app
 
         runner = CliRunner()
-        result = runner.invoke(app, ["commands", "drift", "--help"])
+        result = runner.invoke(app, ["commands", subcommand, "--help"])
         assert result.exit_code == 0
-        assert "reverse diff" in result.output.lower()
+        assert expected in result.output.lower()
 
     def _invoke_drift(self, canonical_dir: Path, target_dir: Path, extra_args: list[str] | None = None) -> object:
         """Helper to invoke drift_cmd with patched canonical dir and config."""
@@ -2859,17 +2797,6 @@ class TestDriftCLI:
         assert result.exit_code == 0
         assert "upstream also changed" in result.output
 
-    def test_backport_help(self) -> None:
-        """sova commands backport --help runs without error."""
-        from typer.testing import CliRunner
-
-        from sova.cli.app import app
-
-        runner = CliRunner()
-        result = runner.invoke(app, ["commands", "backport", "--help"])
-        assert result.exit_code == 0
-        assert "back-port" in result.output.lower()
-
     def test_backport_dry_run(self, canonical_dir: Path, target_dir: Path) -> None:
         """sova commands backport --dry-run shows content without writing."""
         from unittest.mock import patch
@@ -2895,8 +2822,14 @@ class TestDriftCLI:
         assert result.exit_code == 0
         assert "Would write to" in result.output
 
-    def test_backport_file_not_found(self, canonical_dir: Path, target_dir: Path) -> None:
-        """sova commands backport reports error for missing files."""
+    @pytest.mark.parametrize(
+        "args",
+        [
+            pytest.param(["nonexistent.md"], id="missing-file"),
+            pytest.param(["standup.md", "--kind", "invalid"], id="invalid-kind"),
+        ],
+    )
+    def test_backport_reports_an_error(self, canonical_dir: Path, target_dir: Path, args: list[str]) -> None:
         from sova.commands.distribution import install_commands
         from sova.config.models import ProjectConfig
 
@@ -2909,26 +2842,7 @@ class TestDriftCLI:
 
         runner = CliRunner()
         project_root = target_dir.parent.parent
-        result = runner.invoke(commands_app, ["backport", "nonexistent.md", "--project", str(project_root)])
-        assert result.exit_code == 1
-
-    def test_backport_invalid_kind(self, canonical_dir: Path, target_dir: Path) -> None:
-        """sova commands backport reports error for invalid kind."""
-        from sova.commands.distribution import install_commands
-        from sova.config.models import ProjectConfig
-
-        cfg = ProjectConfig()
-        install_commands(canonical_dir, target_dir, cfg)
-
-        from typer.testing import CliRunner
-
-        from sova.cli.commands.commands import app as commands_app
-
-        runner = CliRunner()
-        project_root = target_dir.parent.parent
-        result = runner.invoke(
-            commands_app, ["backport", "standup.md", "--kind", "invalid", "--project", str(project_root)]
-        )
+        result = runner.invoke(commands_app, ["backport", *args, "--project", str(project_root)])
         assert result.exit_code == 1
 
 

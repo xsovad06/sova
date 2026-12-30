@@ -731,30 +731,27 @@ class TestResolveTimeout:
 
         assert _resolve_timeout(120.0) == 120.0
 
-    def test_config_timeout_used_when_none(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        ("cli_timeout", "expected"),
+        [
+            pytest.param("600", 600.0, id="configured"),
+            pytest.param("invalid", 900.0, id="invalid-toml-falls-back-to-default"),
+        ],
+    )
+    def test_config_timeout_used_when_none(self, tmp_path: Path, cli_timeout: str, expected: float) -> None:
         from sova.llm.client import _resolve_timeout
 
         toml_file = tmp_path / "sova.toml"
-        toml_file.write_text("[llm]\ncli_timeout = 600\n")
+        toml_file.write_text(f"[llm]\ncli_timeout = {cli_timeout}\n")
 
         result = _resolve_timeout(None, cwd=tmp_path)
-        assert result == 600.0
+        assert result == expected
 
     def test_fallback_when_config_load_fails(self) -> None:
         from sova.llm.client import _resolve_timeout
 
         # No config file, should use hardcoded fallback
         result = _resolve_timeout(None, cwd=Path("/nonexistent"))
-        assert result == 900.0
-
-    def test_fallback_when_config_invalid(self, tmp_path: Path) -> None:
-        from sova.llm.client import _resolve_timeout
-
-        # Invalid TOML should fall back to default
-        toml_file = tmp_path / "sova.toml"
-        toml_file.write_text("[llm]\ncli_timeout = invalid\n")
-
-        result = _resolve_timeout(None, cwd=tmp_path)
         assert result == 900.0
 
 
@@ -927,12 +924,13 @@ class TestResolveModel:
         # developer has no explicit model config, returns None
         assert resolve_model("developer", roles) is None
 
-    def test_resolve_unknown_role(self) -> None:
+    @pytest.mark.parametrize("role", ["unknown_role", "developer"], ids=["unknown-role", "no-complexity"])
+    def test_resolves_to_none_without_a_role_model_or_complexity(self, role: str) -> None:
         from sova.config.models import RolesConfig
         from sova.llm.client import resolve_model
 
         roles = RolesConfig()
-        assert resolve_model("unknown_role", roles) is None
+        assert resolve_model(role, roles) is None
 
     def test_complexity_fallback_when_no_role_model(self) -> None:
         from sova.config.models import RolesConfig
@@ -969,13 +967,6 @@ class TestResolveModel:
         roles = RolesConfig()
         result = resolve_model("developer", roles, complexity=ComplexityTier.MODERATE, llm_config=llm_cfg)
         assert result == ("opus", "config:override->opus")
-
-    def test_no_complexity_returns_none(self) -> None:
-        from sova.config.models import RolesConfig
-        from sova.llm.client import resolve_model
-
-        roles = RolesConfig()
-        assert resolve_model("developer", roles) is None
 
 
 # ---------------------------------------------------------------------------
@@ -1108,31 +1099,26 @@ class TestRouteModel:
             "config:override->haiku",
         )
 
-    def test_task_type_route_pins_to_same_family_agent_model(self) -> None:
+    @pytest.mark.parametrize(
+        ("agent_model", "expected"),
+        [
+            pytest.param(
+                "claude-haiku-4-5-20251001",
+                ("claude-haiku-4-5-20251001", "task_type:review->haiku,pinned->claude-haiku-4-5-20251001"),
+                id="same-family-pins",
+            ),
+            pytest.param("claude-opus-4-6", ("haiku", "task_type:review->haiku"), id="other-family-does-not-pin"),
+        ],
+    )
+    def test_task_type_route_pins_within_the_agent_model_family(
+        self, agent_model: str, expected: tuple[str, str]
+    ) -> None:
         from sova.config.models import LLMConfig
         from sova.llm.routing import route_model
 
         llm_cfg = LLMConfig(routing={"review": "haiku"})
-        result = route_model(
-            ComplexityTier.COMPLEX,
-            task_type="review",
-            llm_config=llm_cfg,
-            agent_model="claude-haiku-4-5-20251001",
-        )
-        assert result == (
-            "claude-haiku-4-5-20251001",
-            "task_type:review->haiku,pinned->claude-haiku-4-5-20251001",
-        )
-
-    def test_task_type_route_does_not_pin_across_families(self) -> None:
-        from sova.config.models import LLMConfig
-        from sova.llm.routing import route_model
-
-        llm_cfg = LLMConfig(routing={"review": "haiku"})
-        result = route_model(
-            ComplexityTier.COMPLEX, task_type="review", llm_config=llm_cfg, agent_model="claude-opus-4-6"
-        )
-        assert result == ("haiku", "task_type:review->haiku")
+        result = route_model(ComplexityTier.COMPLEX, task_type="review", llm_config=llm_cfg, agent_model=agent_model)
+        assert result == expected
 
     def test_task_type_route_to_local_model_is_never_pinned(self) -> None:
         from sova.config.models import LLMConfig
@@ -1957,7 +1943,16 @@ class TestLLMProvider:
         assert p.normalize_model_name("cheap") == "haiku"
         assert p.normalize_model_name("opus") == "opus"
 
-    async def test_check_available_claude_found(self) -> None:
+    @pytest.mark.parametrize(
+        ("returncode", "stdout", "stderr", "expected_available", "expected_detail"),
+        [
+            pytest.param(0, "1.0.0\n", "", True, "1.0.0", id="version-printed"),
+            pytest.param(1, "", "error", False, "failed", id="version-command-fails"),
+        ],
+    )
+    async def test_check_available_runs_the_found_cli(
+        self, returncode: int, stdout: str, stderr: str, expected_available: bool, expected_detail: str
+    ) -> None:
         from sova.llm.providers.claude_code import ClaudeCodeProvider
         from sova.utils.shell import ShellResult
 
@@ -1967,12 +1962,12 @@ class TestLLMProvider:
             patch(
                 "sova.llm.providers.claude_code.run",
                 new_callable=AsyncMock,
-                return_value=ShellResult(returncode=0, stdout="1.0.0\n", stderr=""),
+                return_value=ShellResult(returncode=returncode, stdout=stdout, stderr=stderr),
             ),
         ):
             available, detail = await p.check_available()
-            assert available is True
-            assert "1.0.0" in detail
+            assert available is expected_available
+            assert expected_detail in detail
 
     async def test_check_available_claude_not_found(self) -> None:
         from sova.llm.providers.claude_code import ClaudeCodeProvider
@@ -2023,23 +2018,6 @@ class TestLLMProvider:
             runs_commands_with_tools=False,
         )
 
-    async def test_check_available_version_fails(self) -> None:
-        from sova.llm.providers.claude_code import ClaudeCodeProvider
-        from sova.utils.shell import ShellResult
-
-        p = ClaudeCodeProvider()
-        with (
-            patch("sova.llm.providers.claude_code.shutil.which", return_value="/usr/local/bin/claude"),
-            patch(
-                "sova.llm.providers.claude_code.run",
-                new_callable=AsyncMock,
-                return_value=ShellResult(returncode=1, stdout="", stderr="error"),
-            ),
-        ):
-            available, detail = await p.check_available()
-            assert available is False
-            assert "failed" in detail
-
     def test_parse_json_output_invalid_json(self) -> None:
         from sova.llm.providers.claude_code import _parse_json_output
 
@@ -2086,12 +2064,23 @@ class TestLLMProvider:
 
 
 class TestGetModelCapabilities:
-    async def test_both_layers_available(self) -> None:
+    @pytest.mark.parametrize(
+        ("runtime_models", "layer1"),
+        [
+            pytest.param({"return_value": ["claude-opus-5"]}, ["claude-opus-5"], id="both-layers-available"),
+            # A bare API key (layer2 works) with no coding-agent runtime installed (layer1 does not).
+            pytest.param({"return_value": None}, "unavailable", id="layer1-unavailable"),
+            pytest.param({"side_effect": RuntimeError("probe exploded")}, "unavailable", id="layer1-raises"),
+        ],
+    )
+    async def test_layer1_outcome_does_not_hide_layer2(
+        self, runtime_models: dict[str, object], layer1: list[str] | str
+    ) -> None:
         from sova.llm.models import ModelFamily, ModelInfo
         from sova.llm.provider import get_model_capabilities
 
         fake_runtime = AsyncMock()
-        fake_runtime.list_available_models = AsyncMock(return_value=["claude-opus-5"])
+        fake_runtime.list_available_models = AsyncMock(**runtime_models)
 
         fake_provider = AsyncMock()
         fake_provider.check_available = AsyncMock(return_value=(True, "ok"))
@@ -2109,33 +2098,7 @@ class TestGetModelCapabilities:
         ):
             caps = await get_model_capabilities()
 
-        assert caps == {"layer1": ["claude-opus-5"], "layer2": ["claude-sonnet-5"]}
-
-    async def test_layer1_unavailable_layer2_available(self) -> None:
-        """A bare API key (layer2 works) with no coding-agent runtime installed (layer1 does not)."""
-        from sova.llm.models import ModelFamily, ModelInfo
-        from sova.llm.provider import get_model_capabilities
-
-        fake_runtime = AsyncMock()
-        fake_runtime.list_available_models = AsyncMock(return_value=None)
-
-        fake_provider = AsyncMock()
-        fake_provider.check_available = AsyncMock(return_value=(True, "ok"))
-        fake_provider.list_available_models = AsyncMock(
-            return_value=[
-                ModelInfo(
-                    id="claude-sonnet-5", family=ModelFamily.ANTHROPIC, tier="", display_name="", source="curated"
-                )
-            ]
-        )
-
-        with (
-            patch("sova.ipc.runtime.get_runtime", return_value=fake_runtime),
-            patch("sova.llm.client.get_provider", return_value=fake_provider),
-        ):
-            caps = await get_model_capabilities()
-
-        assert caps == {"layer1": "unavailable", "layer2": ["claude-sonnet-5"]}
+        assert caps == {"layer1": layer1, "layer2": ["claude-sonnet-5"]}
 
     async def test_both_layers_unavailable(self) -> None:
         from sova.llm.provider import get_model_capabilities
@@ -2171,31 +2134,6 @@ class TestGetModelCapabilities:
             caps = await get_model_capabilities()
 
         assert caps == {"layer1": ["claude-opus-5"], "layer2": "unavailable"}
-
-    async def test_layer1_failure_does_not_hide_layer2(self) -> None:
-        from sova.llm.models import ModelFamily, ModelInfo
-        from sova.llm.provider import get_model_capabilities
-
-        fake_runtime = AsyncMock()
-        fake_runtime.list_available_models = AsyncMock(side_effect=RuntimeError("probe exploded"))
-
-        fake_provider = AsyncMock()
-        fake_provider.check_available = AsyncMock(return_value=(True, "ok"))
-        fake_provider.list_available_models = AsyncMock(
-            return_value=[
-                ModelInfo(
-                    id="claude-sonnet-5", family=ModelFamily.ANTHROPIC, tier="", display_name="", source="curated"
-                )
-            ]
-        )
-
-        with (
-            patch("sova.ipc.runtime.get_runtime", return_value=fake_runtime),
-            patch("sova.llm.client.get_provider", return_value=fake_provider),
-        ):
-            caps = await get_model_capabilities()
-
-        assert caps == {"layer1": "unavailable", "layer2": ["claude-sonnet-5"]}
 
     async def test_hanging_layer_times_out_as_unavailable(self) -> None:
         """Neither layer's enumeration has an internal timeout, so this view bounds both."""
@@ -2504,8 +2442,9 @@ class TestReloadProviderCapabilityWarning:
     to report real cost, since that makes the dollar-based budget guard blind (R6).
     """
 
-    def test_warns_when_reports_cost_false(self) -> None:
-        """A provider declaring reports_cost=False must warn at the chokepoint.
+    @pytest.mark.parametrize("reloads", [1, 2], ids=["first-load", "repeat-with-the-same-provider-type"])
+    def test_warns_once_when_reports_cost_false(self, reloads: int) -> None:
+        """A provider declaring reports_cost=False must warn at the chokepoint, and not again for the same type.
 
         Stubs create_provider rather than standing up LiteLLM: the concrete
         capability values are asserted in TestLiteLLMProvider.test_capabilities,
@@ -2522,28 +2461,12 @@ class TestReloadProviderCapabilityWarning:
             patch("sova.llm.client.create_provider", return_value=stub),
             patch("sova.llm.client.log") as mock_log,
         ):
-            reload_provider(ProjectConfig(llm={"provider": "litellm"}))
+            for _ in range(reloads):
+                reload_provider(ProjectConfig(llm={"provider": "litellm"}))
 
         mock_log.warning.assert_called_once()
         assert mock_log.warning.call_args[0][0] == "llm.provider_reports_cost_false"
         assert mock_log.warning.call_args[1]["provider"] == "litellm"
-
-    def test_warning_suppressed_on_repeat_call_same_provider_type(self) -> None:
-        """A second reload_provider() with the same reports_cost=False provider type must not re-warn."""
-        from sova.config.models import ProjectConfig
-        from sova.llm import ProviderCapabilities
-        from sova.llm.client import reload_provider, reset_provider_warning_state
-
-        stub = MagicMock(capabilities=ProviderCapabilities(reports_cost=False))
-        reset_provider_warning_state()
-        with (
-            patch("sova.llm.client.create_provider", return_value=stub),
-            patch("sova.llm.client.log") as mock_log,
-        ):
-            reload_provider(ProjectConfig(llm={"provider": "litellm"}))
-            reload_provider(ProjectConfig(llm={"provider": "litellm"}))
-
-        mock_log.warning.assert_called_once()
 
     def test_no_warning_when_reports_cost_true(self) -> None:
         from sova.config.models import ProjectConfig
@@ -3465,21 +3388,15 @@ class TestLiteLLMProvider:
 
         assert litellm.suppress_debug_info is True
 
-    async def test_no_fallback_raises(self, mock_litellm: MagicMock) -> None:
+    @pytest.mark.parametrize("fallback_model", [None, "gpt-4o"], ids=["no-fallback", "fallback-is-the-same-model"])
+    async def test_failure_with_no_other_model_raises(
+        self, mock_litellm: MagicMock, fallback_model: str | None
+    ) -> None:
         from sova.llm.litellm_provider import LiteLLMProvider
 
         mock_litellm.acompletion.side_effect = RuntimeError("Model unavailable")
 
-        provider = LiteLLMProvider(model="gpt-4o")
-        with pytest.raises(RuntimeError, match="Model unavailable"):
-            await provider.invoke("Hello")
-
-    async def test_fallback_same_model_raises(self, mock_litellm: MagicMock) -> None:
-        from sova.llm.litellm_provider import LiteLLMProvider
-
-        mock_litellm.acompletion.side_effect = RuntimeError("Model unavailable")
-
-        provider = LiteLLMProvider(model="gpt-4o", fallback_model="gpt-4o")
+        provider = LiteLLMProvider(model="gpt-4o", fallback_model=fallback_model)
         with pytest.raises(RuntimeError, match="Model unavailable"):
             await provider.invoke("Hello")
 
@@ -3626,13 +3543,23 @@ class TestLiteLLMProvider:
         assert events[-1].result is not None
         assert events[-1].result.stop_reason == "error"
 
-    async def test_cost_tracking_fallback(self, mock_litellm: MagicMock) -> None:
+    @pytest.mark.parametrize(
+        "completion_cost",
+        [
+            pytest.param({"side_effect": ValueError("Unknown model")}, id="raises"),
+            # litellm.completion_cost() returns 0.0 for an unknown model instead of raising.
+            pytest.param({"return_value": 0.0}, id="returns-zero"),
+        ],
+    )
+    async def test_cost_tracking_unpriced_hosted_model_warns(
+        self, mock_litellm: MagicMock, completion_cost: dict[str, object]
+    ) -> None:
         from sova.llm import litellm_provider as llm_mod
         from sova.llm.litellm_provider import LiteLLMProvider
         from sova.llm.models import CostSource
 
         mock_litellm.acompletion.return_value = _MockResponse()
-        mock_litellm.completion_cost.side_effect = ValueError("Unknown model")
+        mock_litellm.completion_cost.configure_mock(**completion_cost)
 
         provider = LiteLLMProvider(model="custom-model")
         with patch.object(llm_mod.log, "warning") as mock_warning, patch.object(llm_mod.log, "debug") as mock_debug:
@@ -3643,67 +3570,25 @@ class TestLiteLLMProvider:
         mock_warning.assert_called_once()
         mock_debug.assert_not_called()
 
-    async def test_cost_tracking_fallback_logs_debug_for_ollama_model(self, mock_litellm: MagicMock) -> None:
+    @pytest.mark.parametrize(
+        ("echoed_model", "completion_cost"),
+        [
+            pytest.param("ollama/qwen3-coder", {"side_effect": ValueError("Unknown model")}, id="raises"),
+            # LiteLLM may echo a local model ID without its provider prefix.
+            pytest.param("qwen3-coder", {"side_effect": ValueError("Unknown model")}, id="raises-no-echoed-prefix"),
+            # The non-raising zero-cost path must still distinguish local models.
+            pytest.param("ollama/qwen3-coder", {"return_value": 0.0}, id="returns-zero"),
+        ],
+    )
+    async def test_cost_tracking_unpriced_local_model_logs_debug(
+        self, mock_litellm: MagicMock, echoed_model: str, completion_cost: dict[str, object]
+    ) -> None:
         from sova.llm import litellm_provider as llm_mod
         from sova.llm.litellm_provider import LiteLLMProvider
         from sova.llm.models import CostSource
 
-        mock_litellm.acompletion.return_value = _MockResponse(model="ollama/qwen3-coder")
-        mock_litellm.completion_cost.side_effect = ValueError("Unknown model")
-
-        provider = LiteLLMProvider(model="ollama/qwen3-coder")
-        with patch.object(llm_mod.log, "warning") as mock_warning, patch.object(llm_mod.log, "debug") as mock_debug:
-            result = await provider.invoke("Hello")
-
-        assert result.cost_usd == Decimal("0")
-        assert result.cost_source == CostSource.FREE_LOCAL
-        mock_debug.assert_called_once()
-        mock_warning.assert_not_called()
-
-    async def test_cost_tracking_fallback_local_model_without_echoed_prefix(self, mock_litellm: MagicMock) -> None:
-        """LiteLLM may echo a local model ID without its provider prefix."""
-        from sova.llm import litellm_provider as llm_mod
-        from sova.llm.litellm_provider import LiteLLMProvider
-        from sova.llm.models import CostSource
-
-        mock_litellm.acompletion.return_value = _MockResponse(model="qwen3-coder")
-        mock_litellm.completion_cost.side_effect = ValueError("Unknown model")
-
-        provider = LiteLLMProvider(model="ollama/qwen3-coder")
-        with patch.object(llm_mod.log, "warning") as mock_warning, patch.object(llm_mod.log, "debug") as mock_debug:
-            result = await provider.invoke("Hello")
-
-        assert result.cost_usd == Decimal("0")
-        assert result.cost_source == CostSource.FREE_LOCAL
-        mock_debug.assert_called_once()
-        mock_warning.assert_not_called()
-
-    async def test_cost_tracking_non_raising_zero_cost_still_warns(self, mock_litellm: MagicMock) -> None:
-        """litellm.completion_cost() returns 0.0 for an unknown model instead of raising."""
-        from sova.llm import litellm_provider as llm_mod
-        from sova.llm.litellm_provider import LiteLLMProvider
-        from sova.llm.models import CostSource
-
-        mock_litellm.acompletion.return_value = _MockResponse()
-        mock_litellm.completion_cost.return_value = 0.0
-
-        provider = LiteLLMProvider(model="custom-model")
-        with patch.object(llm_mod.log, "warning") as mock_warning, patch.object(llm_mod.log, "debug") as mock_debug:
-            result = await provider.invoke("Hello")
-
-        assert result.cost_usd == Decimal("0")
-        assert result.cost_source == CostSource.UNKNOWN
-        mock_warning.assert_called_once()
-        mock_debug.assert_not_called()
-
-    async def test_cost_tracking_non_raising_zero_cost_local_model_logs_debug(self, mock_litellm: MagicMock) -> None:
-        """The non-raising zero-cost path must still distinguish local models."""
-        from sova.llm import litellm_provider as llm_mod
-        from sova.llm.litellm_provider import LiteLLMProvider
-        from sova.llm.models import CostSource
-
-        mock_litellm.acompletion.return_value = _MockResponse(model="ollama/qwen3-coder")
-        mock_litellm.completion_cost.return_value = 0.0
+        mock_litellm.acompletion.return_value = _MockResponse(model=echoed_model)
+        mock_litellm.completion_cost.configure_mock(**completion_cost)
 
         provider = LiteLLMProvider(model="ollama/qwen3-coder")
         with patch.object(llm_mod.log, "warning") as mock_warning, patch.object(llm_mod.log, "debug") as mock_debug:
@@ -5148,8 +5033,13 @@ class TestEstimateOpenAICost:
         with patch.dict(sys.modules, {"litellm": _fake_litellm({"gpt-6.1-sol": rates})}):
             assert estimate_openai_cost(model, input_tokens, cached, output) == expected
 
-    @pytest.mark.parametrize("model", ["gpt-unreleased-9", "", "codex"])
+    @pytest.mark.parametrize(
+        "model",
+        ["gpt-unreleased-9", "", "codex", "ollama_chat/gpt-6.1-sol", "openrouter/gpt-6.1-sol", "openai/"],
+        ids=["unreleased", "empty", "runtime-name", "local-prefix", "third-party-prefix", "openai-prefix-only"],
+    )
     def test_unpriced_model_is_none(self, model: str) -> None:
+        """No price is None, and a local or third-party model named like an OpenAI one is not billed at its price."""
         import sys
 
         from sova.llm.models import estimate_openai_cost
@@ -5231,16 +5121,6 @@ class TestEstimateOpenAICost:
         }
         with patch.dict(sys.modules, {"litellm": _fake_litellm(table)}):
             assert estimate_openai_cost("openai/gpt-6.1-sol", 1_000_000, 0, 0) == Decimal("2.000000")
-
-    @pytest.mark.parametrize("model", ["ollama_chat/gpt-6.1-sol", "openrouter/gpt-6.1-sol", "openai/"])
-    def test_a_non_openai_prefix_is_not_priced_at_openai_rates(self, model: str) -> None:
-        """A local or third-party model named like an OpenAI one must not be billed at OpenAI's price."""
-        import sys
-
-        from sova.llm.models import estimate_openai_cost
-
-        with patch.dict(sys.modules, {"litellm": _fake_litellm({"gpt-6.1-sol": _PILOT_RATES})}):
-            assert estimate_openai_cost(model, 1000, 0, 1000) is None
 
     def test_the_exact_key_wins_over_the_stripped_one(self) -> None:
         import sys
@@ -5445,26 +5325,16 @@ class TestAnthropicAPIProvider:
             with pytest.raises(RuntimeError, match="API key is not configured"):
                 await provider.invoke("Hello")
 
-    async def test_invoke_uses_explicit_api_key(self, mock_anthropic: MagicMock) -> None:
+    @pytest.mark.parametrize("env", [{}, {"ANTHROPIC_API_KEY": "sk-env-key"}], ids=["no-env-key", "overrides-env-key"])
+    async def test_invoke_uses_explicit_api_key(self, mock_anthropic: MagicMock, env: dict[str, str]) -> None:
         from sova.llm.providers.anthropic_api import AnthropicAPIProvider
 
         client = mock_anthropic.AsyncAnthropic.return_value
         client.messages.create = AsyncMock(return_value=_MockAnthropicResponse())
 
-        with patch.dict(os.environ, {}, clear=False):
+        with patch.dict(os.environ):
             os.environ.pop("ANTHROPIC_API_KEY", None)
-            provider = AnthropicAPIProvider(api_key="sk-explicit-key")
-            await provider.invoke("Hello")
-
-        mock_anthropic.AsyncAnthropic.assert_called_once_with(api_key="sk-explicit-key")
-
-    async def test_explicit_key_overrides_env(self, mock_anthropic: MagicMock) -> None:
-        from sova.llm.providers.anthropic_api import AnthropicAPIProvider
-
-        client = mock_anthropic.AsyncAnthropic.return_value
-        client.messages.create = AsyncMock(return_value=_MockAnthropicResponse())
-
-        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-env-key"}):
+            os.environ.update(env)
             provider = AnthropicAPIProvider(api_key="sk-explicit-key")
             await provider.invoke("Hello")
 
@@ -5820,7 +5690,17 @@ class TestAnthropicAPIProvider:
         assert result_events[0].result.input_tokens == 0
         assert result_events[0].result.output_tokens == 0
 
-    async def test_invoke_streaming_with_system_prompt(self, mock_anthropic: MagicMock) -> None:
+    @pytest.mark.parametrize(
+        ("option", "sent_as", "value"),
+        [
+            pytest.param("system_prompt", "system", "Be helpful", id="system-prompt"),
+            pytest.param("max_tokens", "max_tokens", 8192, id="max-tokens"),
+            pytest.param("timeout", "timeout", 30.0, id="timeout"),
+        ],
+    )
+    async def test_invoke_streaming_forwards_option(
+        self, mock_anthropic: MagicMock, option: str, sent_as: str, value: object
+    ) -> None:
         from sova.llm.providers.anthropic_api import AnthropicAPIProvider
 
         async def mock_events():
@@ -5839,61 +5719,11 @@ class TestAnthropicAPIProvider:
         with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-test-key"}):
             provider = AnthropicAPIProvider()
             events = []
-            async for event in provider.invoke_streaming("Hello", system_prompt="Be helpful"):
+            async for event in provider.invoke_streaming("Hello", **{option: value}):
                 events.append(event)
 
         call_kwargs = client.messages.stream.call_args[1]
-        assert call_kwargs["system"] == "Be helpful"
-
-    async def test_invoke_streaming_with_max_tokens(self, mock_anthropic: MagicMock) -> None:
-        from sova.llm.providers.anthropic_api import AnthropicAPIProvider
-
-        async def mock_events():
-            delta = MagicMock(type="content_block_delta")
-            delta.delta = MagicMock(text="ok")
-            yield delta
-
-        stream_ctx = AsyncMock()
-        stream_ctx.__aenter__ = AsyncMock(return_value=stream_ctx)
-        stream_ctx.__aexit__ = AsyncMock(return_value=False)
-        stream_ctx.__aiter__ = lambda self: mock_events()
-
-        client = mock_anthropic.AsyncAnthropic.return_value
-        client.messages.stream = MagicMock(return_value=stream_ctx)
-
-        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-test-key"}):
-            provider = AnthropicAPIProvider()
-            events = []
-            async for event in provider.invoke_streaming("Hello", max_tokens=8192):
-                events.append(event)
-
-        call_kwargs = client.messages.stream.call_args[1]
-        assert call_kwargs["max_tokens"] == 8192
-
-    async def test_invoke_streaming_with_timeout(self, mock_anthropic: MagicMock) -> None:
-        from sova.llm.providers.anthropic_api import AnthropicAPIProvider
-
-        async def mock_events():
-            delta = MagicMock(type="content_block_delta")
-            delta.delta = MagicMock(text="ok")
-            yield delta
-
-        stream_ctx = AsyncMock()
-        stream_ctx.__aenter__ = AsyncMock(return_value=stream_ctx)
-        stream_ctx.__aexit__ = AsyncMock(return_value=False)
-        stream_ctx.__aiter__ = lambda self: mock_events()
-
-        client = mock_anthropic.AsyncAnthropic.return_value
-        client.messages.stream = MagicMock(return_value=stream_ctx)
-
-        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-test-key"}):
-            provider = AnthropicAPIProvider()
-            events = []
-            async for event in provider.invoke_streaming("Hello", timeout=30.0):
-                events.append(event)
-
-        call_kwargs = client.messages.stream.call_args[1]
-        assert call_kwargs["timeout"] == 30.0
+        assert call_kwargs[sent_as] == value
 
     async def test_invoke_streaming_error_sanitized(self, mock_anthropic: MagicMock) -> None:
         from sova.llm.providers.anthropic_api import AnthropicAPIProvider
