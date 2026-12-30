@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 import sova.commands.catalog as catalog
 import sova.knowledge.personas as personas
 from sova.knowledge.personas import package_json_mention
@@ -22,6 +24,38 @@ def test_detect_persona_django(tmp_path: Path) -> None:
     from sova.knowledge.personas import detect_persona
 
     assert detect_persona(tmp_path) == "django"
+
+
+@pytest.mark.parametrize(
+    ("manage_py", "dependencies", "expected"),
+    [
+        pytest.param("backend/manage.py", "Pipfile", "django", id="one-directory-down-with-a-pipfile"),
+        pytest.param("manage.py", "Pipfile", "django", id="top-directory-with-a-pipfile"),
+        pytest.param("backend/manage.py", "backend/Pipfile", "django", id="everything-one-directory-down"),
+        pytest.param("a/b/manage.py", "Pipfile", "python", id="two-directories-down"),
+        pytest.param(".cache/manage.py", "Pipfile", "python", id="hidden-directory"),
+        pytest.param(None, "Pipfile", "python", id="no-manage-py"),
+    ],
+)
+def test_detect_persona_django_layouts(manage_py: str | None, dependencies: str, expected: str, tmp_path: Path) -> None:
+    for name, text in ((manage_py, ""), (dependencies, '[packages]\nDjango = "*"\n')):
+        if name is not None:
+            (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / name).write_text(text, encoding="utf-8")
+
+    from sova.knowledge.personas import detect_persona
+
+    assert detect_persona(tmp_path) == expected
+
+
+def test_detect_persona_reads_past_an_undecodable_file(tmp_path: Path) -> None:
+    (tmp_path / "requirements.txt").write_bytes(b"\xff\xfe")
+    (tmp_path / "__manifest__.py").write_bytes(b"\xff\xfe")
+    (tmp_path / "pyproject.toml").write_text('dependencies = ["fastapi"]\n', encoding="utf-8")
+
+    from sova.knowledge.personas import detect_persona
+
+    assert detect_persona(tmp_path) == "fastapi"
 
 
 def test_detect_persona_node(tmp_path: Path) -> None:
@@ -79,6 +113,14 @@ def test_detect_persona_fastapi_in_nested_setup(tmp_path: Path) -> None:
     from sova.knowledge.personas import detect_persona
 
     assert detect_persona(tmp_path) == "fastapi"
+
+    # A directory that cannot be entered (a container volume) says nothing about the project.
+    locked = tmp_path / "pgdata"
+    locked.mkdir(mode=0)
+    try:
+        assert detect_persona(tmp_path) == "fastapi"
+    finally:
+        locked.chmod(0o700)
 
 
 def test_detect_persona_odoo(tmp_path: Path) -> None:
