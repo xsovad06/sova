@@ -5,26 +5,36 @@ Split from tests/test_dashboard.py; see docs/testing-guidelines.md, "Test File L
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from httpx import AsyncClient
+from fastapi import FastAPI
+from httpx import AsyncClient, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sova.adapters.base import Task, TaskState
 from sova.config.models import ProjectConfig
+from sova.dashboard.project import resolve_active_project
 from sova.dashboard.routers.agents import PlannedTaskRequest
 from sova.dashboard.services import action_registry
 from sova.dashboard.services.batch_service import BatchJob, _active_batches
-from sova.dashboard.services.planner_issue_service import planner_task_labels, planner_task_priority
+from sova.dashboard.services.planner_issue_service import (
+    create_planner_issues,
+    planner_task_labels,
+    planner_task_priority,
+)
 from sova.dashboard.services.work_item_service import GraphConfigError
 from sova.dashboard.services.work_service import _detect_variant, _detect_variant_from_steps
 from sova.db.models import TaskRun
+from sova.ipc.handoff import UnreadableHandoffError
+from sova.roles.plan import Plan, Proposal, read_plan, store_plan
 from sova.runs import lifecycle as agent_lifecycle
 from sova.runs import pool as agent_pool
 from sova.runs.pool import AgentState, CompletedAgent, ProjectAgents
+from sova.runs.progress import _detect_pipeline
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``). A test here that leaves a
@@ -383,6 +393,14 @@ class TestAgentsAPI:
 # ---------------------------------------------------------------------------
 
 
+class TestDetectPipeline:
+    @pytest.mark.parametrize("marker", ["refresh_pr_body", "resolve_external_reviews"])
+    def test_history_with_only_a_late_marker_is_address_review(self, marker: str) -> None:
+        """With the built-in developer pipeline, a late address-only step in the history settles a shared step."""
+        _steps, variant = _detect_pipeline("monitor_ci", "developer", 7, executed_steps=("validate", "push", marker))
+        assert variant == "address_review"
+
+
 class TestDetectVariantCommandRoles:
     """Tests for command/standalone role detection in work_service."""
 
@@ -458,6 +476,146 @@ class TestPlannerCreateIssues:
         _, kwargs = mock_adapter.create_issue.call_args
         assert kwargs["labels"] is None
         assert kwargs["priority"] == "high"
+
+
+class TestStoredPlan:
+    """The Work page's plan comes from the stored plan, and an issue created from it is recorded there."""
+
+    @pytest.fixture(autouse=True)
+    def _project(self, dashboard_app: FastAPI, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setitem(dashboard_app.dependency_overrides, resolve_active_project, lambda: tmp_path)
+
+    async def test_none_stored_then_stored_then_unreadable(self, client: AsyncClient, tmp_path: Path) -> None:
+        url = "/api/agents/planner/plan"
+        assert (await client.get(url)).json() == {"plan": None}
+
+        store_plan(tmp_path, Plan(run_id=7, started_at="2026-12-30T10:00:00+00:00", summary="Start here"))
+        assert (await client.get(url)).json()["plan"]["summary"] == "Start here"
+
+        (tmp_path / ".claude" / "agent-control" / "planner-plan.json").write_text("{broken", encoding="utf-8")
+        resp = await client.get(url)
+        assert resp.status_code == 500
+        assert resp.json()["detail"] == "The stored plan cannot be read. Run the planner again."
+
+    async def test_a_proposal_becomes_one_issue_only(self, client: AsyncClient, tmp_path: Path) -> None:
+        """Two requests at once (a double click, two tabs) and a later one create it once."""
+        proposal = Proposal(title="Add export", description="d")
+        store_plan(tmp_path, Plan(run_id=7, started_at="2026-12-30T10:00:00+00:00", proposals=[proposal]))
+        adapter = AsyncMock()
+        adapter.create_issue.return_value = Task(id="51", title="Add export", state=TaskState.BACKLOG)
+        body = {"plan_run_id": 7, "tasks": [{"title": "Add export", "description": "d", "proposal": 0}]}
+
+        with patch("sova.adapters.create_adapter", return_value=adapter):
+            pair = await asyncio.gather(*(client.post("/api/agents/planner/create-issues", json=body) for _ in "ab"))
+            later = await client.post("/api/agents/planner/create-issues", json=body)
+
+        assert sorted(resp.status_code for resp in pair) == [200, 409]
+        assert later.status_code == 409
+        assert adapter.create_issue.await_count == 1
+        assert read_plan(tmp_path).proposals[0].created_issue == "51"
+
+    @staticmethod
+    def _store(project_dir: Path, run_id: int = 7, proposals: int = 2) -> None:
+        listed = [Proposal(title=f"P{i}", description="d") for i in range(proposals)]
+        store_plan(project_dir, Plan(run_id=run_id, started_at="2026-12-30T10:00:00+00:00", proposals=listed))
+
+    @staticmethod
+    async def _create(client: AsyncClient, adapter: AsyncMock, *proposals: int | None) -> Response:
+        """The answer to a request that creates *proposals* of run 7's plan."""
+        tasks = [{"title": f"P{i}", "description": "d", "proposal": i} for i in proposals]
+        with patch("sova.adapters.create_adapter", return_value=adapter):
+            return await client.post("/api/agents/planner/create-issues", json={"plan_run_id": 7, "tasks": tasks})
+
+    @staticmethod
+    def _adapter(*created: object) -> AsyncMock:
+        """An adapter whose ``create_issue`` gives an issue of that number, or raises, one call after another."""
+        adapter = AsyncMock()
+        adapter.create_issue.side_effect = [
+            item if isinstance(item, Exception) else Task(id=str(item), title="t", state=TaskState.BACKLOG)
+            for item in created
+        ]
+        return adapter
+
+    async def test_a_batch_stopped_half_way_keeps_what_it_created(self, tmp_path: Path) -> None:
+        self._store(tmp_path)
+        stuck = asyncio.Event()
+
+        async def create(**kwargs: object) -> Task:
+            if kwargs["title"] == "P1":
+                stuck.set()
+                await asyncio.Event().wait()
+            return Task(id="50", title="t", state=TaskState.BACKLOG)
+
+        adapter = AsyncMock()
+        adapter.create_issue.side_effect = create
+        tasks = [PlannedTaskRequest(title=f"P{i}", proposal=i) for i in range(2)]
+
+        with patch("sova.adapters.create_adapter", return_value=adapter):
+            batch = asyncio.create_task(create_planner_issues(tasks, tmp_path, plan_run_id=7))
+            await stuck.wait()
+            batch.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await batch
+
+        assert [p.created_issue for p in read_plan(tmp_path).proposals] == ["50", ""]
+
+    @pytest.mark.parametrize("stored_run", [8, None], ids=["a-newer-runs-plan", "no-plan"])
+    async def test_a_plan_that_is_not_the_stored_one_creates_nothing(
+        self, client: AsyncClient, tmp_path: Path, stored_run: int | None
+    ) -> None:
+        """Nothing says any more which of its proposals already became issues."""
+        if stored_run:
+            self._store(tmp_path, run_id=stored_run)
+        adapter = self._adapter()
+        resp = await self._create(client, adapter, 0)
+
+        assert resp.status_code == 409
+        assert resp.json()["detail"] == "This plan is no longer the stored one. Reload it and select again."
+        adapter.create_issue.assert_not_awaited()
+
+    async def test_an_unreadable_plan_creates_nothing(self, client: AsyncClient, tmp_path: Path) -> None:
+        self._store(tmp_path)
+        (tmp_path / ".claude" / "agent-control" / "planner-plan.json").write_text("{broken", encoding="utf-8")
+        adapter = self._adapter()
+        resp = await self._create(client, adapter, 0)
+
+        assert (resp.status_code, resp.json()["detail"]) == (
+            500,
+            "The stored plan cannot be read. Run the planner again.",
+        )
+        adapter.create_issue.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        ("proposals", "status"),
+        [((0, None), 422), ((1, 1), 422), ((0, 2), 400)],
+        ids=["names-none", "named-twice", "not-in-the-plan"],
+    )
+    async def test_every_task_names_a_proposal_of_its_own(
+        self, client: AsyncClient, tmp_path: Path, proposals: tuple[int | None, ...], status: int
+    ) -> None:
+        self._store(tmp_path)
+        adapter = self._adapter()
+
+        assert (await self._create(client, adapter, *proposals)).status_code == status
+        adapter.create_issue.assert_not_awaited()
+
+    async def test_the_answer_says_whether_the_plan_names_the_created_issues(
+        self, client: AsyncClient, tmp_path: Path
+    ) -> None:
+        """A record that failed still answers with the created numbers, alone or next to a failed task."""
+        self._store(tmp_path, proposals=4)
+        assert (await self._create(client, self._adapter(50), 0)).json()["recorded"] is True
+
+        record = "sova.dashboard.services.planner_issue_service.record_created_issues"
+        with patch(record, side_effect=UnreadableHandoffError("broken")):
+            whole = await self._create(client, self._adapter(51), 1)
+            partial = await self._create(client, self._adapter(52, RuntimeError("tracker down")), 2, 3)
+
+        assert whole.status_code == 200
+        assert ([c["number"] for c in whole.json()["created"]], whole.json()["recorded"]) == (["51"], False)
+        assert partial.status_code == 502
+        detail = partial.json()["detail"]
+        assert ([r.get("number") for r in detail["results"]], detail["recorded"]) == (["52", None], False)
 
 
 class TestPlannerTaskLabels:

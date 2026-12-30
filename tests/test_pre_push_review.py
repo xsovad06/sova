@@ -34,7 +34,6 @@ from sova.core.steps import (
     build_configured_pipeline,
     get_address_review_step_names,
     get_developer_step_names,
-    get_planner_step_names,
     get_researcher_step_names,
     resumed_steps,
     validate_pipeline,
@@ -228,11 +227,12 @@ class TestPipelineShape:
     def test_a_route_for_a_removed_step_is_dropped_and_warned_about_once(self) -> None:
         _warn_retired_routes.cache_clear()
         with capture_logs() as logs:
-            routing = LLMConfig(routing={"simplify": "x", "self_review": "y", "develop": "z"}).routing
-            LLMConfig(routing={"simplify": "x", "self_review": "y"})
+            retired = {"simplify": "x", "self_review": "y", "generate_tasks": "w"}
+            routing = LLMConfig(routing={**retired, "develop": "z"}).routing
+            LLMConfig(routing=retired)
         assert routing == {"develop": "z"}
         assert [e["routes"] for e in logs if e["event"] == "config.retired_routes_ignored"] == [
-            ["self_review", "simplify"]
+            ["generate_tasks", "self_review", "simplify"]
         ]
 
     def test_a_status_stored_by_a_removed_step_still_reads(self) -> None:
@@ -248,7 +248,6 @@ class TestPipelineShape:
             get_developer_step_names(),
             get_address_review_step_names(),
             get_researcher_step_names(),
-            get_planner_step_names(),
         ):
             assert names in lists
 

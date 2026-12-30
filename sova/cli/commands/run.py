@@ -15,6 +15,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from sova.cli._project import resolve_cli_project
 from sova.config.loader import load_config
+from sova.core.planning import normalize_goal
 from sova.db.session import get_session
 from sova.utils.logging import get_logger
 
@@ -44,6 +45,9 @@ def run_issue(
     resume: Annotated[Optional[int], typer.Option("--resume", help="Resume from a previous run ID.")] = None,
     pr: Annotated[Optional[int], typer.Option("--pr", help="PR number (skips PR discovery).")] = None,
     run_id: Annotated[Optional[int], typer.Option("--run-id", help="Reuse an existing TaskRun.")] = None,
+    goal: Annotated[
+        Optional[str], typer.Option("--goal", help="What the planner should favor; it also proposes issues for it.")
+    ] = None,
     canonical_role: Annotated[bool, typer.Option("--canonical-role", hidden=True)] = False,
 ) -> None:
     """Run the agent workflow for a single issue or a project-scope role."""
@@ -55,6 +59,11 @@ def run_issue(
         # (issue #1373). The same row for both would overwrite that row's earlier spend.
         console.print("[red]--run-id must name a new run, not the run passed to --resume.[/red]")
         raise typer.Exit(code=2)
+    try:
+        planner_goal = normalize_goal(goal)
+    except ValueError as exc:
+        console.print(f"[red]{exc}.[/red]")
+        raise typer.Exit(code=2) from exc
     try:
         asyncio.run(
             _run_workflow(
@@ -68,6 +77,7 @@ def run_issue(
                 pr_number=pr,
                 task_run_id=run_id,
                 role_is_canonical=canonical_role,
+                planner_goal=planner_goal,
             )
         )
     except asyncio.CancelledError:
@@ -91,6 +101,7 @@ async def _run_workflow(
     pr_number: int | None = None,
     task_run_id: int | None = None,
     role_is_canonical: bool = False,
+    planner_goal: str = "",
 ) -> None:
     from sova.adapters import create_adapter
     from sova.core.context import (
@@ -150,6 +161,14 @@ async def _run_workflow(
     dispatch_role = role_name or await _known_checkpoint_role(checkpoint.get("role"), config.roles)
     actual_role = dispatch_role or config.roles.default
 
+    # A tracker-selected dashboard role is already canonical. Applying nicknames here
+    # could run a different role from the one the dashboard checked and recorded.
+    roles = config.roles.model_copy(update={"nicknames": {}}) if role_is_canonical else config.roles
+    is_planner = _is_planner(dispatch_role, roles)
+    if planner_goal and not is_planner:
+        console.print("[red]--goal is only for the planner role (--role planner).[/red]")
+        raise typer.Exit(code=2)
+
     # A dashboard-spawned run (--run-id) was already checked, or deliberately not, by start_agent(), and a
     # resume continues a run that started. Only an issue the user typed on the command line is checked here.
     if task_run_id is None and resume_run_id is None and not override_suitability:
@@ -184,6 +203,7 @@ async def _run_workflow(
         confidence_details=checkpoint.get("confidence_details"),
         test_failure_evidence=checkpoint.get(TEST_FAILURE_EVIDENCE_KEY) or "",
         rendered_paths=set(checkpoint.get(RENDERED_PATHS_KEY) or ()),
+        planner_goal=planner_goal,
     )
 
     ctx.restore_address_cycle(checkpoint.get(ADDRESS_CYCLE_KEY))
@@ -198,11 +218,10 @@ async def _run_workflow(
 
     # One lease per run, held until it ends, so every check and agent started elsewhere on the machine
     # counts this run when it splits the cores (sova.utils.agent_leases).
-    # A tracker-selected dashboard role is already canonical. Applying nicknames here
-    # could run a different role from the one the dashboard checked and recorded.
-    roles = config.roles.model_copy(update={"nicknames": {}}) if role_is_canonical else config.roles
     lease = acquire_lease()
     try:
+        if is_planner:
+            await _gather_planner_facts(ctx)
         role, result = await dispatch(ctx, role_name=dispatch_role, config=roles)
         # Inside the try: a SIGTERM landing during this write takes the shielded shutdown path below,
         # which records the cost itself, instead of cancelling the write with nothing to replace it.
@@ -222,11 +241,40 @@ async def _run_workflow(
 
     if result.success:
         console.print(f"[green]Workflow completed ({role.name}): {result.summary}[/green]")
+        for correction in result.findings if is_planner else ():
+            console.print(f"  corrected {correction}", markup=False)
     elif result.awaiting_approval:
         console.print(f"[yellow]Workflow paused ({role.name}): {result.summary}[/yellow]")
     else:
         console.print(f"[red]Workflow failed ({role.name}): {result.error}[/red]")
         raise typer.Exit(code=1)
+
+
+def _is_planner(role: str | None, roles_config: RolesConfig) -> bool:
+    """Whether *role*, a nickname included, is the planner; an unknown role is dispatch()'s to refuse."""
+    from sova.roles.dispatcher import UnknownRoleError, get_role
+
+    try:
+        return role is not None and get_role(role, config=roles_config).name == "planner"
+    except UnknownRoleError:
+        return False
+
+
+async def _gather_planner_facts(ctx: ExecutionContext) -> None:
+    """Give the planner what it plans from; exits 1 when a part of it could not be read."""
+    from sova.cli.commands.planner_facts import PlannerFactsError, gather_planner_facts
+
+    try:
+        ctx.planner_facts = await gather_planner_facts(
+            ctx.adapter,
+            ctx.config,
+            project_dir=ctx.project_dir,
+            github_user=ctx.config.github_user,
+            run_id=ctx.task_run_id,
+        )
+    except PlannerFactsError as exc:
+        console.print(f"Workflow failed (planner): {exc}", style="red", markup=False)
+        raise typer.Exit(code=1) from exc
 
 
 # How long an ending run waits for its last feed events before it reports its result, well inside the 10 s a stop

@@ -8,6 +8,7 @@ a fake client so they run in the default suite at zero cost.
 from __future__ import annotations
 
 import importlib
+import json
 from decimal import Decimal
 
 import pytest
@@ -127,6 +128,41 @@ class TestMonitorCIFixtureAcceptance:
     def test_rejects_a_response_that_still_divides_by_zero(self, text: str) -> None:
         fixture = self._fixture()
         assert not fixture.accept(fixture, _result(text, "0.01"))
+
+
+class TestPlannerFixtureAcceptance:
+    """The planner fixture accepts exactly the plans the role would store without a correction."""
+
+    @staticmethod
+    def _plan(sova: list[tuple[int, list[int]]], operator: list[int], waiting: list[int]) -> str:
+        return json.dumps(
+            {
+                "sova_track": [{"issue": n, "after_issues": after, "reason": "r"} for n, after in sova],
+                "operator_track": [{"issue": n, "reason": "r"} for n in operator],
+                "waiting": [{"issue": n, "reason": "r"} for n in waiting],
+                "summary": "s",
+            }
+        )
+
+    @pytest.mark.parametrize(
+        ("sova", "operator", "waiting", "accepted"),
+        [
+            pytest.param([(12, []), (11, [12])], [13], [14], True, id="valid"),
+            pytest.param([(12, []), (11, [12])], [13], [], False, id="an-issue-left-out"),
+            pytest.param([(12, []), (11, [12]), (12, [])], [13], [14], False, id="an-issue-twice"),
+            pytest.param([(11, [12]), (12, [])], [13], [14], False, id="before-its-dependency"),
+            pytest.param([(12, []), (11, [12]), (13, [])], [], [14], False, id="a-human-issue-for-sova"),
+        ],
+    )
+    def test_accepts_only_a_plan_that_needs_no_correction(
+        self, sova: list, operator: list, waiting: list, accepted: bool
+    ) -> None:
+        from tests.evaluation.fixtures import FIXTURES
+
+        fixture = next(f for f in FIXTURES if f.step == "planner")
+        assert fixture.accept is not None
+        assert fixture.accept(fixture, _result(self._plan(sova, operator, waiting), "0.01")) is accepted
+        assert not fixture.accept(fixture, _result(fixture.prompt, "0.01")), "an echoed prompt is no plan"
 
 
 class TestFixtureAcceptOverride:

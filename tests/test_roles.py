@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -3629,41 +3630,199 @@ class TestPlannerRole:
         assert assessment.suitability == "ready"
         assert assessment.suggested_role == "planner"
 
-    @pytest.mark.parametrize("llm_text", ["[]", "not valid json at all", ""], ids=["empty-list", "prose", "empty-text"])
-    async def test_execute_response_without_tasks_succeeds(self, tmp_path: Path, llm_text: str) -> None:
-        from unittest.mock import patch
+    @staticmethod
+    def _ctx(tmp_path: Path, *issues: int, goal: str = "", **kwargs: object) -> ExecutionContext:
+        from sova.core.planning import IssueFacts, PlannerFacts
 
+        facts = PlannerFacts(
+            started_at="2026-12-30T10:00:00+00:00",
+            issues=tuple(IssueFacts(number=n, title=f"Issue {n}") for n in issues),
+        )
+        return _make_ctx(tmp_path, role="planner", issue_number="", planner_facts=facts, planner_goal=goal, **kwargs)
+
+    @staticmethod
+    def _llm(**answer: object) -> AsyncMock:
         from sova.llm.models import LLMResult
-        from sova.roles.planner import PlannerRole
 
-        adapter = _mock_adapter()
-        adapter.list_tasks.return_value = []
-        ctx = _make_ctx(tmp_path, role="planner", adapter=adapter, issue_number="")
+        body = {"sova_track": [], "operator_track": [], "waiting": [], "summary": "s", **answer}
+        return AsyncMock(return_value=LLMResult(text=json.dumps(body), model="m", cost_usd=Decimal("0.05")))
 
-        mock_result = LLMResult(text=llm_text, model="test", cost_usd=Decimal("0.005"))
-        with patch("sova.llm.client.invoke", new=AsyncMock(return_value=mock_result)):
-            role = PlannerRole()
-            result = await role.execute(ctx)
+    @staticmethod
+    async def _run_id() -> int:
+        from sova.db.models import TaskRun
+        from sova.db.session import get_session
+
+        async with await get_session() as session, session.begin():
+            run = TaskRun(role="planner", status="running", current_step="agent")
+            session.add(run)
+            await session.flush()
+            return run.id
+
+    @pytest.mark.usefixtures("reset_db_rows")
+    async def test_stores_the_corrected_plan_and_reports_each_correction(self, tmp_path: Path) -> None:
+        from sova.ipc.handoff import read_handoff
+        from sova.roles.plan import read_plan
+        from sova.roles.planner import PLAN_STORED_KEY, PlannerRole
+
+        run_id = await self._run_id()
+        llm = self._llm(sova_track=[{"issue": 1, "reason": "first"}])
+        with patch("sova.llm.client.invoke", new=llm):
+            result = await PlannerRole().execute(self._ctx(tmp_path, 1, 2, task_run_id=run_id))
 
         assert result.success
-        assert "No tasks proposed" in result.summary
-        assert result.findings == []
+        assert result.summary == "Plan: 1 for SOVA, 0 for you, 1 waiting, 1 corrected"
+        assert result.findings == ["#2: not placed by the planner, added to the waiting list"]
+        plan = read_plan(tmp_path)
+        assert (plan.run_id, [line.issue for line in plan.sova_track]) == (run_id, [1])
+        handoff = await read_handoff(run_id)
+        assert handoff.metadata == {PLAN_STORED_KEY: True}
+        assert handoff.key_decisions == result.findings
 
-    async def test_execute_llm_failure(self, tmp_path: Path) -> None:
-        from unittest.mock import patch
+    @pytest.mark.usefixtures("reset_db_rows")
+    @pytest.mark.parametrize("answer", [{}, {"waiting": "none"}], ids=["stored", "rejected"])
+    async def test_the_paid_call_is_recorded_once_with_the_planner_model(self, tmp_path: Path, answer: dict) -> None:
+        """A rejected plan was paid for too, so the run total and its one cost record agree either way."""
+        from sqlalchemy import select
 
+        from sova.config.models import RolesConfig
+        from sova.db.models import CostRecord
+        from sova.db.session import get_session
         from sova.roles.planner import PlannerRole
 
-        adapter = _mock_adapter()
-        adapter.list_tasks.return_value = []
-        ctx = _make_ctx(tmp_path, role="planner", adapter=adapter, issue_number="")
+        run_id = await self._run_id()
+        config = ProjectConfig(roles=RolesConfig(planner_model="claude-planner-9"))
+        ctx = self._ctx(tmp_path, 1, task_run_id=run_id, config=config)
+        llm = self._llm(**answer)
+        with patch("sova.llm.client.invoke", new=llm):
+            result = await PlannerRole().execute(ctx)
 
-        with patch("sova.llm.client.invoke", new=AsyncMock(side_effect=RuntimeError("LLM down"))):
-            role = PlannerRole()
-            result = await role.execute(ctx)
+        assert result.success is (not answer)
+        assert llm.await_args.kwargs["model"] == "claude-planner-9"
+        async with await get_session() as session:
+            records = (await session.execute(select(CostRecord))).scalars().all()
+        assert [(r.task_run_id, r.cost_usd) for r in records] == [(run_id, Decimal("0.05"))]
+        assert ctx.own_cost_usd == Decimal("0.05")
+
+    @pytest.mark.parametrize(
+        ("llm", "error"),
+        [
+            pytest.param({"waiting": "none"}, "not a valid plan", id="answer-off-the-schema"),
+            pytest.param(RuntimeError("LLM down"), "LLM down", id="call-failed"),
+            pytest.param({}, "disk full", id="plan-not-written"),
+        ],
+    )
+    async def test_a_failed_run_keeps_the_previous_plan(
+        self, tmp_path: Path, llm: dict | Exception, error: str
+    ) -> None:
+        from sova.roles.plan import Plan, read_plan, store_plan
+        from sova.roles.planner import PlannerRole
+
+        previous = Plan(run_id=3, started_at="2026-12-29T10:00:00+00:00")
+        store_plan(tmp_path, previous)
+        invoke = self._llm(**llm) if isinstance(llm, dict) else AsyncMock(side_effect=llm)
+        disk = OSError("disk full") if error == "disk full" else None
+        with (
+            patch("sova.llm.client.invoke", new=invoke),
+            patch("sova.llm.cost.record_cost", new=AsyncMock()),
+            patch("sova.roles.plan.write_text_atomic", side_effect=disk),
+        ):
+            result = await PlannerRole().execute(self._ctx(tmp_path, 1))
 
         assert not result.success
-        assert "LLM" in result.error
+        assert error in result.error
+        assert read_plan(tmp_path) == previous
+
+    async def test_a_run_overtaken_by_a_newer_one_fails(self, tmp_path: Path) -> None:
+        from sova.roles.plan import Plan, read_plan, store_plan
+        from sova.roles.planner import PlannerRole
+
+        newer = Plan(run_id=9, started_at="2026-12-31T10:00:00+00:00")
+        store_plan(tmp_path, newer)
+        result = await PlannerRole().execute(self._ctx(tmp_path))
+
+        assert not result.success
+        assert "Run #9" in result.error
+        assert read_plan(tmp_path) == newer
+
+    @pytest.mark.parametrize(("goal", "calls"), [("", 0), ("ship it", 1)])
+    async def test_an_empty_backlog_costs_a_call_only_for_a_goal(self, tmp_path: Path, goal: str, calls: int) -> None:
+        from sova.roles.plan import read_plan
+        from sova.roles.planner import PlannerRole
+
+        llm = self._llm()
+        record = AsyncMock()
+        with patch("sova.llm.client.invoke", new=llm), patch("sova.llm.cost.record_cost", new=record):
+            result = await PlannerRole().execute(self._ctx(tmp_path, goal=goal))
+
+        assert result.success
+        assert llm.await_count == calls
+        assert record.await_count == calls
+        assert read_plan(tmp_path).goal == goal
+
+    async def test_execute_without_facts_fails(self, tmp_path: Path) -> None:
+        """An empty backlog and one nobody read must not look the same."""
+        from sova.roles.plan import read_plan
+        from sova.roles.planner import PlannerRole
+
+        llm = self._llm()
+        with patch("sova.llm.client.invoke", new=llm):
+            result = await PlannerRole().execute(_make_ctx(tmp_path, role="planner", issue_number=""))
+
+        assert not result.success
+        assert result.error == "The open issues were not gathered for this run"
+        llm.assert_not_awaited()
+        assert read_plan(tmp_path) is None
+
+    def test_prompt_states_the_facts_and_asks_for_proposals_only_with_a_goal(self) -> None:
+        from sova.core.planning import IssueFacts, PlannerFacts, PullRequestFacts
+        from sova.roles.planner import build_planning_prompt
+
+        files = tuple(f"f{i}.py" for i in range(10))
+        facts = PlannerFacts(
+            started_at="2026-12-30T10:00:00+00:00",
+            issues=(
+                IssueFacts(
+                    number=1,
+                    title="One",
+                    lane="human",
+                    priority="high",
+                    open_dependencies=(2,),
+                    pr_dependencies=(40,),
+                    expected_files=files,
+                    overlaps=(2,),
+                    pr_overlaps=(40,),
+                ),
+                IssueFacts(number=2, title="Two", agent="developer", open_prs=(41,), held="on hold"),
+            ),
+            pull_requests=(PullRequestFacts(number=40, title="PR", files_known=False),),
+            queue=(2, 1),
+        )
+        prompt, blocks = build_planning_prompt(ProjectConfig(), "repo", facts, vision="VISIONTEXT")
+
+        assert (
+            "- #1 [lane: human; priority: high; depends on: #2, PR #40; files: f0.py, f1.py, f2.py, f3.py, f4.py, "
+            "f5.py, f6.py, f7.py and 2 more; same files as: #2; same files as PR: #40] One"
+        ) in prompt
+        assert (
+            "- #2 [lane: none; priority: undefined; running agent: developer; open PR: #41; held: on hold; "
+            "files: unknown, overlap: unknown] Two"
+        ) in prompt
+        assert "- PR #40 [changed files: unknown] PR" in prompt
+        assert "Supervisor queue now: #2, #1" in prompt
+        assert any("- #1 [" in block for block in blocks)
+        assert any("- PR #40" in block for block in blocks)
+        assert all(block in prompt for block in blocks)
+        assert "proposals" not in prompt
+        assert "VISIONTEXT" not in prompt
+
+        with_goal, goal_blocks = build_planning_prompt(
+            ProjectConfig(), "repo", facts, goal="ship it", vision="VISIONTEXT"
+        )
+        assert re.search(r'<operator_goal id="(\w+)">\nship it\n</operator_goal id="\1">', with_goal)
+        assert '"proposals": [{' in with_goal
+        assert "Propose at most 8." in with_goal
+        assert all(block in with_goal for block in goal_blocks)
+        assert "VISIONTEXT" in with_goal
 
     def test_dispatcher_builtin_names_includes_planner(self) -> None:
         from sova.roles.dispatcher import BUILTIN_ROLE_NAMES
@@ -3671,118 +3830,12 @@ class TestPlannerRole:
         assert "planner" in BUILTIN_ROLE_NAMES
 
     async def test_dispatch_issueless_with_planner(self, tmp_path: Path) -> None:
-        from unittest.mock import patch
-
-        from sova.llm.models import LLMResult
         from sova.roles.dispatcher import dispatch
 
-        adapter = _mock_adapter()
-        adapter.list_tasks.return_value = []
-        ctx = _make_ctx(tmp_path, role="planner", adapter=adapter, issue_number="")
-
-        mock_result = LLMResult(text="[]", model="test", cost_usd=Decimal("0.005"))
-        with patch("sova.llm.client.invoke", new=AsyncMock(return_value=mock_result)):
-            role, result = await dispatch(ctx, role_name="planner")
+        role, result = await dispatch(self._ctx(tmp_path), role_name="planner")
 
         assert role.name == "planner"
         assert result.success
-
-    def test_planned_task_model(self) -> None:
-        from sova.roles.planner import PlannedTask
-
-        task = PlannedTask(
-            title="feat(cli): new command",
-            description="Add a new CLI command",
-            priority="medium",
-            complexity="simple",
-            component="cli",
-            rationale="Needed for workflow",
-        )
-        assert task.title == "feat(cli): new command"
-        assert task.dependencies == []
-
-        dumped = task.model_dump()
-        assert dumped["priority"] == "medium"
-        assert dumped["complexity"] == "simple"
-
-    @pytest.mark.parametrize(
-        "template",
-        [
-            pytest.param("```json\n{}\n```", id="fenced"),
-            pytest.param("```json\n{}", id="fence-not-closed"),
-            pytest.param("Here are the tasks I propose:\n\n{}", id="prose-before"),
-            pytest.param("My analysis below:\n\n```json\n{}\n```\n\nLet me know!", id="prose-around-fence"),
-        ],
-    )
-    def test_parse_response_extracts_wrapped_json(self, template: str) -> None:
-        from sova.roles.planner import PlannerRole
-
-        role = PlannerRole()
-        json_body = (
-            '[{"title":"t","description":"d","priority":"low","complexity":"trivial","component":"c","rationale":"r"}]'
-        )
-        result = role._parse_response(template.format(json_body))
-        assert result is not None
-        assert len(result) == 1
-        assert result[0].title == "t"
-
-    @pytest.mark.parametrize("text", ['{"key": "value"}', '{"unknown_key": "value"}'], ids=["non-list", "unknown-key"])
-    def test_parse_response_returns_none_for_non_list(self, text: str) -> None:
-        from sova.roles.planner import PlannerRole
-
-        role = PlannerRole()
-        result = role._parse_response(text)
-        assert result is None
-
-    @pytest.mark.parametrize(
-        "text",
-        [
-            # An invalid item is skipped, which leaves an empty list.
-            pytest.param('[{"title": "t"}]', id="missing-required-fields"),
-            pytest.param(json.dumps([{"title": "test", "priority": "invalid"}]), id="invalid-schema"),
-            pytest.param("", id="empty-string"),
-            pytest.param("   \n\n  ", id="whitespace"),
-        ],
-    )
-    def test_parse_response_without_valid_items_returns_empty_list(self, text: str) -> None:
-        from sova.roles.planner import PlannerRole
-
-        role = PlannerRole()
-        result = role._parse_response(text)
-        assert result is not None
-        assert result == []
-
-    @pytest.mark.parametrize("key", ["tasks", "proposed_tasks"])
-    def test_parse_response_unwraps_object_wrapper(self, key: str) -> None:
-        import json
-
-        from sova.roles.planner import PlannerRole
-
-        role = PlannerRole()
-        task = {
-            "title": "t",
-            "description": "d",
-            "priority": "low",
-            "complexity": "trivial",
-            "component": "c",
-            "rationale": "r",
-        }
-        text = json.dumps({key: [task]})
-        result = role._parse_response(text)
-        assert result is not None
-        assert len(result) == 1
-        assert result[0].title == "t"
-
-    async def test_gather_open_issues_exception_returns_empty(self, tmp_path: Path) -> None:
-        from sova.roles.planner import PlannerRole
-
-        adapter = _mock_adapter()
-        adapter.list_tasks.side_effect = RuntimeError("API down")
-        ctx = _make_ctx(tmp_path, role="planner", adapter=adapter, issue_number="")
-
-        role = PlannerRole()
-        result = await role._gather_open_issues(ctx)
-        assert result == []
 
     def test_read_vision_reports_unreadable_on_non_utf8(self, tmp_path: Path) -> None:
         from sova.roles.planner import _VISION_UNREADABLE, PlannerRole
@@ -3806,145 +3859,3 @@ class TestPlannerRole:
         role = PlannerRole()
         result = role._read_vision(ctx)
         assert result == ""
-
-    async def test_write_handoff_file_exception_non_fatal(self, tmp_path: Path) -> None:
-        from unittest.mock import MagicMock, patch
-
-        from sova.roles.planner import PlannedTask, PlannerRole
-
-        role = PlannerRole()
-        ctx = _make_ctx(tmp_path, role="planner", issue_number="")
-        tasks = [
-            PlannedTask(
-                title="t",
-                description="d",
-                priority="low",
-                complexity="trivial",
-                component="c",
-                rationale="r",
-            ),
-        ]
-        with (
-            patch("sova.roles.planner.write_handoff_file", new_callable=MagicMock, side_effect=OSError("disk full")),
-            capture_logs() as logs,
-        ):
-            await role._write_handoff(ctx, tasks)
-
-        assert [e["event"] for e in logs if e["log_level"] == "warning"] == ["planner.file_handoff_failed"]
-
-    async def test_write_handoff_db_exception_non_fatal(self, tmp_path: Path) -> None:
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.roles.planner import PlannedTask, PlannerRole
-
-        role = PlannerRole()
-        ctx = _make_ctx(tmp_path, role="planner", issue_number="")
-        ctx.task_run_id = 99
-        tasks = [
-            PlannedTask(
-                title="t",
-                description="d",
-                priority="low",
-                complexity="trivial",
-                component="c",
-                rationale="r",
-            ),
-        ]
-        with (
-            patch("sova.roles.planner.write_handoff_file", new_callable=MagicMock) as mock_write_file,
-            patch("sova.roles.planner.write_handoff", new=AsyncMock(side_effect=RuntimeError("DB down"))),
-            capture_logs() as logs,
-        ):
-            await role._write_handoff(ctx, tasks)
-
-        assert [e["event"] for e in logs if e["log_level"] == "warning"] == ["planner.db_handoff_failed"]
-        mock_write_file.assert_called_once()
-
-    async def test_execute_happy_path_writes_handoff_with_issue(self, tmp_path: Path) -> None:
-        from unittest.mock import MagicMock, patch
-
-        from sova.ipc.handoff import DashboardHandoff
-        from sova.llm.models import LLMResult
-        from sova.roles.planner import PlannerRole
-
-        llm_response = json.dumps(
-            [
-                {
-                    "title": "feat(cli): add health check command",
-                    "description": "Add a health check subcommand.",
-                    "priority": "medium",
-                    "complexity": "simple",
-                    "component": "cli",
-                    "rationale": "Useful for monitoring.",
-                    "dependencies": [],
-                },
-            ]
-        )
-
-        adapter = _mock_adapter()
-        adapter.list_tasks.return_value = []
-        ctx = _make_ctx(tmp_path, role="planner", adapter=adapter, issue_number="")
-
-        mock_result = LLMResult(text=llm_response, model="test", cost_usd=Decimal("0.01"))
-        mock_write_file = MagicMock()
-        with (
-            patch("sova.llm.client.invoke", new=AsyncMock(return_value=mock_result)),
-            patch("sova.roles.planner.write_handoff_file", mock_write_file),
-        ):
-            role = PlannerRole()
-            result = await role.execute(ctx)
-
-        assert result.success
-        mock_write_file.assert_called_once()
-        handoff_arg = mock_write_file.call_args[0][1]
-        assert isinstance(handoff_arg, DashboardHandoff)
-        assert handoff_arg.issue == "planner"
-        assert "planned_tasks" in handoff_arg.details
-
-    async def test_write_handoff_includes_create_issues_action(self, tmp_path: Path) -> None:
-        from unittest.mock import MagicMock, patch
-
-        from sova.ipc.handoff import DashboardHandoff
-        from sova.roles.planner import PlannedTask, PlannerRole
-
-        role = PlannerRole()
-        ctx = _make_ctx(tmp_path, role="planner", issue_number="")
-        tasks = [
-            PlannedTask(
-                title="feat(cli): new cmd",
-                description="Desc",
-                priority="medium",
-                complexity="simple",
-                component="cli",
-                rationale="Needed",
-            ),
-        ]
-        mock_write_file = MagicMock()
-        with patch("sova.roles.planner.write_handoff_file", mock_write_file):
-            await role._write_handoff(ctx, tasks)
-
-        mock_write_file.assert_called_once()
-        handoff_arg = mock_write_file.call_args[0][1]
-        assert isinstance(handoff_arg, DashboardHandoff)
-        assert handoff_arg.status == "awaiting_action"
-        assert len(handoff_arg.next_actions) == 1
-        assert handoff_arg.next_actions[0].id == "create-issues"
-        assert handoff_arg.next_actions[0].style == "approve"
-
-    async def test_write_handoff_no_action_when_no_tasks(self, tmp_path: Path) -> None:
-        from unittest.mock import MagicMock, patch
-
-        from sova.ipc.handoff import DashboardHandoff
-        from sova.roles.planner import PlannerRole
-
-        role = PlannerRole()
-        ctx = _make_ctx(tmp_path, role="planner", issue_number="")
-        mock_write_file = MagicMock()
-        with patch("sova.roles.planner.write_handoff_file", mock_write_file):
-            await role._write_handoff(ctx, [])
-
-        mock_write_file.assert_called_once()
-        handoff_arg = mock_write_file.call_args[0][1]
-        assert isinstance(handoff_arg, DashboardHandoff)
-        assert handoff_arg.status == "completed"
-        assert handoff_arg.next_actions == []

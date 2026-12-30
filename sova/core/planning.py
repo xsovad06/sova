@@ -1,52 +1,77 @@
-"""Data models for the planner pipeline.
-
-Holds scan results, proposed tasks, and validation outcomes that flow
-through the planner steps via ExecutionContext.plan_result.
-"""
+"""What the Planner role plans from: typed facts about the open work, gathered above ``sova.roles``."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
+from sova.adapters.label_catalog import REQUIRED_LABELS
 from sova.adapters.priority import Priority
 
-# Both planner prompts (the issueless PlannerRole and the scan-based
-# GenerateTasksStep) always assign an explicit priority, so UNDEFINED
-# (which means "no priority label present") is excluded by design here,
-# not by omission in either prompt.
+# The planner always assigns an explicit priority, so UNDEFINED ("no priority label present") is excluded by
+# design here, not by omission in the prompt.
 PLANNER_PRIORITY_CHOICES: tuple[str, ...] = tuple(p.value for p in Priority if p is not Priority.UNDEFINED)
+PLANNER_TYPE_CHOICES: tuple[str, ...] = tuple(
+    label["name"].removeprefix("type: ") for label in REQUIRED_LABELS if label["name"].startswith("type: ")
+)
+
+MAX_GOAL_CHARS = 2000
 
 
-@dataclass
-class ProjectScanResult:
-    """Aggregated project state gathered by ScanProjectStep."""
-
-    open_issues: list[dict] = field(default_factory=list)
-    recent_commits: list[str] = field(default_factory=list)
-    project_structure: list[str] = field(default_factory=list)
-    tech_stack: list[str] = field(default_factory=list)
-    label_summary: dict[str, int] = field(default_factory=dict)
-    milestone_summary: list[str] = field(default_factory=list)
-    raw_summary: str = ""
+def normalize_goal(goal: str | None) -> str:
+    """The operator's goal without surrounding space, "" for none; ``ValueError`` when it is too long."""
+    # The goal travels as one process argument, which cannot hold a NUL.
+    text = (goal or "").replace("\x00", "").strip()
+    if len(text) > MAX_GOAL_CHARS:
+        raise ValueError(f"The planner goal is limited to {MAX_GOAL_CHARS} characters")
+    return text
 
 
-@dataclass
-class PlannedTask:
-    """A single task proposed by the planner LLM."""
+@dataclass(frozen=True, slots=True)
+class IssueFacts:
+    """One open issue. Its dependencies are only those still open."""
 
+    number: int
     title: str
-    body: str
-    labels: list[str] = field(default_factory=list)
-    priority: str = "medium"
-    complexity: str = "medium"
-    rationale: str = ""
+    # The issue_lane() value ("autonomous", "interactive", "human"), None for an issue that has none.
+    lane: str | None = None
+    priority: str = Priority.UNDEFINED.value
+    open_dependencies: tuple[int, ...] = ()
+    # Open pull requests named as dependencies, rather than issues.
+    pr_dependencies: tuple[int, ...] = ()
+    # None when nothing says which files the issue touches: its overlaps are unknown then, not absent.
+    expected_files: tuple[str, ...] | None = None
+    # Issues with no open PR that are expected to touch the same files, and open PRs that do.
+    overlaps: tuple[int, ...] = ()
+    pr_overlaps: tuple[int, ...] = ()
+    # The role of the agent running on the issue, "" for none.
+    agent: str = ""
+    # The role of a run on the issue that waits for the operator's approval, "" for none.
+    awaiting_approval: str = ""
+    open_prs: tuple[int, ...] = ()
+    # Why nobody can start the issue whatever its place in the plan (an epic, a hold, an outside blocker).
+    held: str = ""
+
+    @property
+    def in_flight(self) -> bool:
+        return bool(self.agent or self.awaiting_approval or self.open_prs)
 
 
-@dataclass
-class PlanResult:
-    """Accumulator for planner pipeline state."""
+@dataclass(frozen=True, slots=True)
+class PullRequestFacts:
+    """One open pull request. ``files_known`` is False when its changed files could not be read."""
 
-    scan: ProjectScanResult | None = None
-    proposed_tasks: list[PlannedTask] = field(default_factory=list)
-    valid_tasks: list[PlannedTask] = field(default_factory=list)
-    rejected_reasons: list[str] = field(default_factory=list)
+    number: int
+    title: str
+    files_known: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class PlannerFacts:
+    """Everything one planner run plans from."""
+
+    # ISO time the gathering began: of two plans, the one gathered later is the newer.
+    started_at: str
+    issues: tuple[IssueFacts, ...] = ()
+    pull_requests: tuple[PullRequestFacts, ...] = ()
+    # The supervisor queue as read, which a queue write made from the plan names as its base.
+    queue: tuple[int, ...] = ()

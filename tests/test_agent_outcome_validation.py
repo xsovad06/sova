@@ -516,6 +516,70 @@ class TestPipelineOutcomeValidation:
         assert "started_at=" in result
 
 
+class TestPlannerOutcome:
+    """A planner run runs no pipeline steps: it did its work when it stored its plan."""
+
+    @staticmethod
+    async def _outcome(tmp_path: Path, *, stored_by: str | None, handoff: dict | None = None) -> str | None:
+        """The validator's answer for a run, with the project's plan stored by ``"this"`` run or by ``"another"``."""
+        from unittest.mock import MagicMock
+
+        from sova.roles.plan import Plan, store_plan
+        from sova.runs.outcome import _validate_pipeline_outcome
+        from sova.runs.pool import AgentState
+
+        async with await get_session() as session, session.begin():
+            run = TaskRun(role="planner", status="done", current_step="agent", handoff_json=handoff)
+            session.add(run)
+            await session.flush()
+            run_id = run.id
+        if stored_by:
+            plan = Plan(run_id=run_id if stored_by == "this" else run_id + 1, started_at="2026-12-30T10:00:00+00:00")
+            store_plan(tmp_path, plan)
+        agent = MagicMock(spec=AgentState, role="planner", project_dir=tmp_path, prompt=None)
+        return await _validate_pipeline_outcome(run_id, agent)
+
+    @pytest.mark.parametrize(
+        ("stored_by", "handoff", "expected"),
+        [
+            pytest.param("this", None, None, id="a_run_that_stored_its_plan_is_done"),
+            pytest.param(
+                "another",
+                {"metadata": {"plan_stored": True}},
+                None,
+                id="a_plan_a_newer_run_replaced_since_still_counts",
+            ),
+            pytest.param(None, None, "The planner run ended without storing a plan", id="no_plan_fails"),
+            pytest.param("another", None, "The planner run ended without storing a plan", id="only_anothers_fails"),
+        ],
+    )
+    async def test_the_stored_plan_decides_the_outcome(
+        self, tmp_path: Path, stored_by: str | None, handoff: dict | None, expected: str | None
+    ) -> None:
+        assert await self._outcome(tmp_path, stored_by=stored_by, handoff=handoff) == expected
+
+    async def test_a_run_nobody_can_check_is_not_counted_as_done(self, tmp_path: Path) -> None:
+        """The stored plan is another run's and the run's own record cannot be read."""
+        from unittest.mock import MagicMock, patch
+
+        from sova.roles.plan import Plan, store_plan
+        from sova.runs.outcome import _validate_pipeline_outcome
+        from sova.runs.pool import AgentState
+
+        store_plan(tmp_path, Plan(run_id=8, started_at="2026-12-30T10:00:00+00:00"))
+        agent = MagicMock(spec=AgentState, role="planner", project_dir=tmp_path, prompt=None)
+        with patch("sova.runs.outcome.get_session", side_effect=RuntimeError("database is locked")):
+            reason = await _validate_pipeline_outcome(7, agent)
+
+        assert reason == "Could not verify that the planner run stored its plan"
+
+    async def test_an_unreadable_plan_is_not_this_runs_plan(self, tmp_path: Path) -> None:
+        control = tmp_path / ".claude" / "agent-control"
+        control.mkdir(parents=True)
+        (control / "planner-plan.json").write_text("{broken", encoding="utf-8")
+        assert await self._outcome(tmp_path, stored_by=None) == "The planner run ended without storing a plan"
+
+
 class TestReadFileHandoff:
     def test_returns_none_when_no_file(self, tmp_path: Path) -> None:
         assert _read_file_handoff(tmp_path) is None

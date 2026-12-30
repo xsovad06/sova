@@ -83,12 +83,13 @@ class TestStepProgress:
         result = await get_step_progress(None, role="researcher")
         assert result["pipeline_variant"] == "researcher"
 
-    async def test_planner_role_returns_planner_variant(self) -> None:
+    async def test_planner_role_is_one_step_like_a_command(self) -> None:
+        """Its run is one model call, so the bar shows no pipeline that never advances."""
         from sova.runs.progress import get_step_progress
 
-        result = await get_step_progress(None, role="planner")
-        assert result["pipeline_variant"] == "planner"
-        assert result["total_steps"] == 3
+        result = await get_step_progress("agent", role="planner")
+        assert result["pipeline_variant"] == "command"
+        assert result["total_steps"] == 1
 
 
 # ---------------------------------------------------------------------------

@@ -13,13 +13,12 @@ rather than borrowing ``validate``'s.
 Most fixtures check more than the marker heading: ``required_content`` names
 substrings a genuinely correct answer must contain (not merely a
 correctly-formatted one), and ``accept`` lets a fixture supply a stricter
-custom check in place of the default substring test. Two fixtures
-(``generate_tasks``, ``oversight/analysis``) stay
-heading-only, because the prompt has no single correct answer to check a
-response against; for those two, the harness measures format compliance
-(did the model follow the heading instruction), not answer quality, and
-``cost_per_accepted_result()`` for those rows should be read accordingly, not
-as a capability signal.
+custom check in place of the default substring test. One fixture
+(``oversight/analysis``) stays heading-only, because the prompt has no single
+correct answer to check a response against; for it, the harness measures
+format compliance (did the model follow the heading instruction), not answer
+quality, and ``cost_per_accepted_result()`` for that row should be read
+accordingly, not as a capability signal.
 """
 
 from __future__ import annotations
@@ -28,7 +27,11 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from sova.config.models import ProjectConfig
+from sova.core.planning import IssueFacts, PlannerFacts
 from sova.llm.models import LLMResult
+from sova.roles.plan import PlanAnswerError, build_plan, parse_answer
+from sova.roles.planner import build_planning_prompt
 
 
 @dataclass(frozen=True)
@@ -153,6 +156,48 @@ def _accept_monitor_ci(fixture: EvalFixture, result: LLMResult) -> bool:
     return _GUARD_THEN_RAISE_RE.search(code) is not None
 
 
+# One issue for each place a plan has, plus a dependency listed ahead of what it depends on.
+_PLANNER_FACTS = PlannerFacts(
+    started_at="2026-12-30T10:00:00+00:00",
+    issues=(
+        IssueFacts(
+            number=11,
+            title="Show the export button on the costs page",
+            lane="autonomous",
+            priority="high",
+            open_dependencies=(12,),
+            expected_files=("costs.html",),
+        ),
+        IssueFacts(
+            number=12,
+            title="Add a CSV export endpoint for costs",
+            lane="autonomous",
+            priority="medium",
+            expected_files=("costs.py",),
+        ),
+        IssueFacts(
+            number=13,
+            title="Choose which cost columns may leave the company",
+            lane="human",
+            priority="high",
+            expected_files=("policy.md",),
+        ),
+        IssueFacts(
+            number=14, title="Move costs to a new database", priority="low", held="on hold", expected_files=("db.py",)
+        ),
+    ),
+)
+
+
+def _accept_planner(fixture: EvalFixture, result: LLMResult) -> bool:
+    """A plan the role's own checks leave as it is: every issue placed once, in its lane, after its dependency."""
+    try:
+        answer = parse_answer(result.text, with_proposals=False)
+    except PlanAnswerError:
+        return False
+    return not build_plan(answer, _PLANNER_FACTS, run_id=None).corrections
+
+
 FIXTURES: tuple[EvalFixture, ...] = (
     EvalFixture(
         role="researcher",
@@ -215,12 +260,10 @@ FIXTURES: tuple[EvalFixture, ...] = (
     ),
     EvalFixture(
         role="planner",
-        step="generate_tasks",
-        prompt=(
-            "Break 'add CSV export to the costs page' into 2-4 discrete "
-            "implementation tasks, one per line under a '## Tasks' heading."
-        ),
-        accept_marker="## Tasks",
+        step="planner",
+        prompt=build_planning_prompt(ProjectConfig(), "costs-app", _PLANNER_FACTS)[0],
+        accept_marker="sova_track",
+        accept=_accept_planner,
     ),
     EvalFixture(
         role="developer",

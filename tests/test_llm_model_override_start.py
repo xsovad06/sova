@@ -13,6 +13,7 @@ import asyncio
 import os
 from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -21,6 +22,7 @@ from httpx import ASGITransport, AsyncClient
 from sova.config.models import _RUNTIME_MODEL_FIELDS
 from sova.ipc.runtime import RUN_RUNTIME_MODEL_OVERRIDE_ENV, _inject_agent_marker
 from sova.llm.client import RUN_MODEL_OVERRIDE_ENV
+from sova.roles.plan import Plan, read_plan, store_plan
 from sova.runs import lifecycle as agent_lifecycle
 from sova.runs.lifecycle import start_agent
 from sova.runs.pool import ProjectAgents
@@ -271,6 +273,49 @@ class TestRuntimeModelOverrideStart:
         roles a runtime model reaches."""
         assert agent_lifecycle.RUNTIME_MODEL_PIN_ROLES == frozenset(_RUNTIME_MODEL_FIELDS)
         assert agent_lifecycle.RUNTIME_MODEL_PIN_ROLES <= agent_lifecycle._DIRECT_SPAWN_ROLES
+
+
+class TestPlannerStart:
+    """A planner start carries the operator's goal, and leaves the stored plan alone until the run replaces it."""
+
+    @pytest.mark.parametrize("goal", ["--force it; rm -rf 'x'\nand more", ""])
+    async def test_the_goal_is_one_argument_of_the_run_command(self, tmp_path: Path, goal: str) -> None:
+        pa = ProjectAgents(project_dir=tmp_path)
+        spawn = AsyncMock(return_value=_mock_process())
+        with _spawn_harness(pa, spawn):
+            await start_agent("", role="planner", planner_goal=goal, autonomous=False)
+
+        command = spawn.call_args.args[0]
+        assert [part for part in command if "goal" in part] == ([f"--goal={goal}"] if goal else [])
+
+    async def test_a_goal_for_another_role_is_refused(self, client: AsyncClient, tmp_path: Path) -> None:
+        pa = ProjectAgents(project_dir=tmp_path)
+        spawn = AsyncMock(return_value=_mock_process())
+        with _spawn_harness(pa, spawn):
+            resp = await client.post("/api/agents/start", json={"issue": "42", "role": "developer", "goal": "ship it"})
+
+        assert resp.status_code == 400
+        assert "planner" in resp.json()["detail"]
+        spawn.assert_not_awaited()
+
+    @pytest.mark.parametrize(("goal", "status"), [("x" * 2001, 422), ("  ship it ", 200)])
+    async def test_the_route_trims_and_limits_the_goal(self, client: AsyncClient, goal: str, status: int) -> None:
+        started = {"run_id": 1, "status": "started", "pid": 4242, "role": "planner"}
+        with patch("sova.runs.lifecycle.start_agent", new=AsyncMock(return_value=started)) as start:
+            resp = await client.post("/api/agents/start", json={"role": "planner", "goal": goal})
+
+        assert resp.status_code == status
+        assert [call.kwargs["planner_goal"] for call in start.await_args_list] == (["ship it"] if status == 200 else [])
+
+    async def test_a_start_keeps_the_stored_plan(self, tmp_path: Path) -> None:
+        store_plan(tmp_path, Plan(run_id=3, started_at="2026-12-29T10:00:00+00:00"))
+        pa = ProjectAgents(project_dir=tmp_path)
+        with _spawn_harness(pa, AsyncMock(return_value=_mock_process())):
+            await start_agent("", role="planner", autonomous=False)
+
+        plan = read_plan(tmp_path)
+        assert plan is not None
+        assert plan.run_id == 3
 
 
 _RUNTIME_DISCOVERY = {

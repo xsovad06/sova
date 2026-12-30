@@ -707,29 +707,29 @@
 </div>
 
 <!-- ============================================================ -->
-<!-- SECTION 9: Planner pipeline                                  -->
+<!-- SECTION 9: Planner role                                      -->
 <!-- ============================================================ -->
 
-<h2>Phase 0: Planning (Planner Pipeline: 3 steps)</h2>
+<h2>Phase 0: Planning (Planner Role: one model call)</h2>
 
 <div class="phase">
   <div class="phase-header"><span class="phase-number">P</span> Planner Role (issueless)</div>
   <div class="step-row">
     <span class="step-indicator ind-code"></span>
-    <span class="step-name">1. scan_project</span>
-    <span class="step-desc">Gather git log, issue list, tech stack, directory structure: pure data collection</span>
+    <span class="step-name">1. gather facts</span>
+    <span class="step-desc">Read open issues, lanes, dependencies, file overlaps, running agents, open PRs and the queue</span>
     <span class="step-tag tag-code">deterministic</span>
   </div>
   <div class="step-row">
     <span class="step-indicator ind-llm"></span>
-    <span class="step-name">2. generate_tasks</span>
-    <span class="step-desc">LLM reads scan summary, proposes 5-10 tasks with acceptance criteria (JSON)</span>
+    <span class="step-name">2. order the issues</span>
+    <span class="step-desc">LLM puts every open issue in the SOVA track, the operator track or the waiting list (JSON)</span>
     <span class="step-tag tag-llm">llm call</span>
   </div>
   <div class="step-row">
     <span class="step-indicator ind-code"></span>
-    <span class="step-name">3. validate_tasks</span>
-    <span class="step-desc">Specificity checks, testability heuristics, duplicate detection, no LLM</span>
+    <span class="step-name">3. check the plan</span>
+    <span class="step-desc">Correct lanes, order and start conditions, or reject an answer off the schema, no LLM</span>
     <span class="step-tag tag-code">deterministic</span>
   </div>
 </div>

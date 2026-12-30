@@ -171,7 +171,8 @@ dead only in the pipeline steps, which all pass an explicit `model=`.
 
 PR7 extends the `BaseStep.TASK_TYPE` tagging begun by the original seven steps
 (`address_review`, `develop`, `generate_tasks`, `rearrange_commits`, `research`, `self_review`,
-`simplify`; the last two are gone since #1737, and a stored route for either is ignored with a warning)
+`simplify`; the last two are gone since #1737 and `generate_tasks` since #1839, and a stored route for any of
+them is ignored with a warning)
 to every remaining pipeline `invoke()`/`invoke_command()` call site: `validate`,
 `monitor_ci`, `spec`, `pr_body` (`create_pr.py`), `rebase`, `develop_fix`, and `triage`.
 `address_external_findings.py` reuses the `address_review` key rather than getting one of its
@@ -542,17 +543,18 @@ The harness that produces those numbers lives under `tests/evaluation/`:
   the prompt and the `accept_marker` that decides
   pass or fail, plus (for most fixtures) `required_content`, substrings a genuinely correct answer
   must contain, not merely a correctly-formatted one (e.g. `review`'s diff has a real
-  `ZeroDivisionError` the response must name). Four fixtures use a custom `accept` override instead
-  of `required_content` specifically to avoid a prompt-echo false accept: `research` and `triage`
+  `ZeroDivisionError` the response must name). Five fixtures use a custom `accept` override instead
+  of `required_content`. `planner` sends the role's real prompt for four issues and accepts only a plan that
+  `sova/roles/plan.py` would store without a correction. The other four avoid a prompt-echo false accept: `research` and `triage`
   word-boundary/negative-match the classification instead of a plain substring (their prompts hand
   the model the exact value, "45", or list "bug, feature, or task" outright, so a naive substring
   check also accepts a restated prompt, or "450"), `develop` counts `assert` occurrences since
   "three test cases" has no fixed string to check for, and `monitor_ci` requires a conditional guard
   on the zero case because its prompt's CI log already contains both "ZeroDivisionError" and
   "division by zero". `validate`'s prompt deliberately withholds the
-  diagnosis term (`StopIteration`) it requires in the answer, for the same reason. Two fixtures
-  (`generate_tasks`, `oversight/analysis`) stay heading-only: their prompts have no
-  single correct answer to verify against, so those two rows' `cost_per_accepted_result()` reflects
+  diagnosis term (`StopIteration`) it requires in the answer, for the same reason. One fixture
+  (`oversight/analysis`) stays heading-only: its prompt has no
+  single correct answer to verify against, so that row's `cost_per_accepted_result()` reflects
   format compliance, not answer quality, and should be read that way when comparing candidates. The
   `role`/`step` pair is the pipeline's own naming, so a result maps straight back to the
   `roles.*_model` / `agent.model` setting it stands in for; `oversight` is the one exception, a
@@ -790,7 +792,7 @@ precedence, recorded per step in its step table:
   pinned to `agent.model`'s family, and only in a developer-pipeline run: `AssessStep` is the only
   place it is resolved, so an address-review run passes `agent.model`. `rebase` always passes
   `agent.model`.
-- `triage` with no triage model, and `harden` and `generate_tasks` with no route, pass no model, which
+- `triage` with no triage model, and `harden` with no route, pass no model, which
   means the provider's own default, not `agent.model`.
 - `extraction` falls back to the built-in short name `haiku`; `review` and the supervisor planner to
   `sonnet`.

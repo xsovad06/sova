@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -156,5 +157,6 @@ class TestUndefinedPriorityRendering:
 
     def test_agents_planner_renders_icon_without_priority(self) -> None:
         content = agents_page_source()
-        assert "priorityIconUrl(t.priority)" in content, "Agents template must call priorityIconUrl for planner tasks"
-        assert "t.priority ? '<img" not in content, "Agents planner conditionally renders priority icon"
+        assert "priorityIconUrl(p.priority)" in content, "Agents template must call priorityIconUrl for planner tasks"
+        conditional = re.search(r"\b\w+\.priority \? '<img", content)
+        assert conditional is None, "Agents planner conditionally renders priority icon"

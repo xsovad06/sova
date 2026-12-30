@@ -45,8 +45,6 @@ function renderStepPipeline(currentStep, role, compact, pipelineVariant, opts) {
     steps = ['ensure_worktree', 'rebase', 'address_review', 'rearrange_commits', 'validate', 'push', 'resolve_review_threads', 'refresh_pr_body', 'monitor_ci', 'address_sonarcloud_findings', 'resolve_external_reviews', 'handoff_to_reviewer'];
   } else if (pipelineVariant === 'researcher') {
     steps = ['fetch_task', 'research', 'spec'];
-  } else if (pipelineVariant === 'planner') {
-    steps = ['scan_project', 'generate_tasks', 'validate_tasks'];
   }
 
   // Build lookup from step execution data

@@ -4,13 +4,13 @@ import { _autoOpenLogsIfIdle } from './log-viewer.js';
 import { checkInterrupted } from './live-status.js';
 import { loadBoard } from '../work/board.js';
 
-// Registered here, not in a module that renders a Re-run button: history, the interrupted-runs
-// banner and the agent cards all emit it, and none of them may depend on another having initialised.
+// Registered here, not in a module that renders a Re-run button: history and the interrupted-runs banner both emit
+// it, and neither may depend on the other having initialised.
 function rerunAgent(issue, role, prNumber, dismissRunId) {
   showLaunchModal(issue, role === 'auto' ? null : role, false, prNumber || null, dismissRunId || null);
 }
 
-async function _doStartAgent(issue, role, force, prNumber, model, budgetOverride, llmModelOverride, dismissRunId, overrideSuitability) {
+async function _doStartAgent(issue, role, force, prNumber, model, budgetOverride, llmModelOverride, dismissRunId, overrideSuitability, goal) {
   if (!force && blockedByConnectivity('starting an agent')) return;
   try {
     var payload = { issue: String(issue), role: role, force: force, budget_override: budgetOverride || false };
@@ -18,6 +18,7 @@ async function _doStartAgent(issue, role, force, prNumber, model, budgetOverride
     if (prNumber) payload.pr_number = prNumber;
     if (model) payload.model = model;
     if (llmModelOverride) payload.llm_model_override = llmModelOverride;
+    if (goal) payload.goal = goal;
     var res = await fetch(apiUrl('/agents/start'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -35,7 +36,7 @@ async function _doStartAgent(issue, role, force, prNumber, model, budgetOverride
           { title: 'Budget Exceeded', confirmText: 'Override', confirmClass: 'danger' }
         );
         if (confirmed) {
-          await _doStartAgent(issue, role, force, prNumber, model, true, llmModelOverride, dismissRunId, overrideSuitability);
+          await _doStartAgent(issue, role, force, prNumber, model, true, llmModelOverride, dismissRunId, overrideSuitability, goal);
         }
         return;
       }
@@ -49,7 +50,7 @@ async function _doStartAgent(issue, role, force, prNumber, model, budgetOverride
           { title: 'Not meant for an agent', confirmText: 'Launch anyway', confirmClass: 'danger' }
         );
         if (launchAnyway) {
-          await _doStartAgent(issue, role, force, prNumber, model, budgetOverride, llmModelOverride, dismissRunId, true);
+          await _doStartAgent(issue, role, force, prNumber, model, budgetOverride, llmModelOverride, dismissRunId, true, goal);
         }
         return;
       }
@@ -58,6 +59,7 @@ async function _doStartAgent(issue, role, force, prNumber, model, budgetOverride
     } else {
       var result = await res.json();
       if (result.error) { showToast(result.error, 'error'); return; }
+      if (goal) _clearLaunchGoal(goal);
       _autoOpenLogsIfIdle(result.run_id);
       var agentLabel = issue ? '#' + issue : (role || 'agent');
       showToast('Agent started: ' + agentLabel, 'success');
@@ -88,6 +90,13 @@ async function _doStartAgent(issue, role, force, prNumber, model, budgetOverride
   }
   loadAgents();
   loadBoard();
+}
+
+// Only once a run took the goal: a refused start, or a dialog closed by mistake, keeps what was typed. A goal typed
+// while the start was on its way is a new one and stays.
+function _clearLaunchGoal(started) {
+  var input = document.getElementById('launch-goal');
+  if (input.value.trim() === started) input.value = '';
 }
 
 async function startPlanner() {
@@ -248,6 +257,7 @@ export function showLaunchModal(issue, role, force, prNumber, dismissRunId) {
   };
   _setSuitabilityWarning(null);
   _prepareLlmOverrideSelect(role);
+  document.getElementById('launch-goal-field').classList.toggle('hidden', role !== 'planner');
   // The complexity request below can finish after focus has moved, so the trigger is captured now and handed to
   // the shared modal as its return-focus target.
   _launchTrigger = document.activeElement;
@@ -350,8 +360,9 @@ function confirmLaunch() {
   var model = document.getElementById('launch-model').value || null;
   var llmSel = document.getElementById('launch-llm-model');
   var llmModelOverride = llmSel.disabled ? null : (llmSel.value || null);
+  var goal = s.role === 'planner' ? document.getElementById('launch-goal').value.trim() : '';
   hideLaunchModal();
-  _doStartAgent(s.issue, s.role, s.force, s.prNumber, model, false, llmModelOverride, s.dismissRunId);
+  _doStartAgent(s.issue, s.role, s.force, s.prNumber, model, false, llmModelOverride, s.dismissRunId, false, goal);
 }
 
 export function init() {

@@ -590,7 +590,6 @@ class TestTaskTypeKeys:
             "research",
             "spec",
             "harden",
-            "generate_tasks",
             "planner",
         ):
             assert key in TASK_TYPE_KEYS

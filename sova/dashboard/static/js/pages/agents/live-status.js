@@ -1,6 +1,7 @@
 import { actionAttrs, registerActions } from './actions.js';
 import { loadAgents } from './agent-cards.js';
 import { refreshHistoryAfterRun } from './history.js';
+import { loadPlan } from './plan-card.js';
 
 // Agent status for the parts of the Work page outside the board: the log viewer's tabs and the planner
 // results (loadAgents), terminal-state browser notifications, the interrupted-runs, memory-pressure and
@@ -335,6 +336,8 @@ export function init() {
       _wsLastRunIds = null;
       _startAgentStatusChannel();
       loadAgents();
+      // A planner run can have ended while the tab was hidden and left the finished list since.
+      loadPlan();
     }
   });
 }

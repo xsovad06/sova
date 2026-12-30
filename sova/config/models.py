@@ -21,7 +21,7 @@ log = get_logger(component="config.models")
 _BARE_CLAUDE_ALIASES = frozenset({"opus", "sonnet", "haiku"})
 
 # ``llm.routing`` keys of pipeline steps SOVA no longer has: a stored one is dropped, not an error.
-_RETIRED_ROUTES = frozenset({"simplify", "self_review"})
+_RETIRED_ROUTES = frozenset({"simplify", "self_review", "generate_tasks"})
 
 # Shipped model defaults are explicit IDs, never one of the aliases above: an alias resolves to whatever the CLI
 # picks next, which a backend such as Vertex may not serve (.claude/rules/architecture.md, "Model Selection System").

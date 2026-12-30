@@ -95,6 +95,7 @@ _PAGE_MODULE_ENTRIES = [
     ("launch-modal", "agents/launch-modal"),
     ("pr-tracker", "agents/pr-tracker"),
     ("agent-cards", "agents/agent-cards"),
+    ("plan-card", "agents/plan-card"),
     ("history", "agents/history"),
     ("log-viewer", "agents/log-viewer"),
     ("live-status", "agents/live-status"),
@@ -2908,9 +2909,9 @@ class TestAgentsModuleResponsibilities:
 
     def test_log_viewer_holds_only_the_viewer(self) -> None:
         viewer = _module_source("log-viewer")
-        for name in ("renderAgentCard", "renderCompletedCard", "executeHandoffAction", "triggerRebase", "stopAgent"):
+        for name in ("renderAgentCard", "renderFailedPlanner", "executeHandoffAction", "triggerRebase", "stopAgent"):
             assert name not in viewer, name
-        for name in ("loadHistory", "renderHistoryTable", "rerunAgent", "enhancePlannerCards"):
+        for name in ("loadHistory", "renderHistoryTable", "rerunAgent", "loadPlan"):
             assert name not in viewer, name
         assert "function viewLogs(" in viewer
         for shared in ("EventSource", "fetchAPI(", "setTimeout(", "function formatLogLine("):
@@ -2921,7 +2922,8 @@ class TestAgentsModuleResponsibilities:
     @pytest.mark.parametrize(
         ("module", "names"),
         [
-            ("agent-cards", ["loadAgents", "renderCompletedCard", "enhancePlannerCards", "createPlannerIssues"]),
+            ("agent-cards", ["loadAgents", "renderFailedPlanner"]),
+            ("plan-card", ["loadPlan", "renderPlan", "createPlannerIssues"]),
             ("launch-modal", ["rerunAgent", "showLaunchModal"]),
             ("history", ["loadHistory", "renderHistoryTable", "switchTab", "refreshHistoryAfterRun"]),
         ],
@@ -2978,17 +2980,13 @@ class TestAgentsModuleResponsibilities:
         assert proc.stdout.strip() == str(finished).lower()
 
     def test_rerun_needs_an_issue_to_relaunch(self) -> None:
-        cards = _module_source("agent-cards")
-        completed = cards[cards.index("function renderCompletedCard(") :]
-        completed = completed[: completed.index("\n}\n")]
-        assert "var rerunBtn = agent.issue" in completed
         launch = _module_source("launch-modal")
         handler = launch[launch.index("'rerun': function(el, e) {") :]
         assert "if (!issue) return;" in handler[: handler.index("\n    },")]
 
     def test_rerun_is_registered_by_the_launch_modal_not_by_a_module_that_renders_the_button(self) -> None:
-        """History, the interrupted-runs banner and the planner cards all emit it; it opens the launch
-        modal, so it is registered beside the other launch actions and no card module's init gates it."""
+        """History and the interrupted-runs banner both emit it; it opens the launch modal, so it is registered
+        beside the other launch actions and no emitting module's init gates it."""
         owners = [name for name, src in _all_page_sources().items() if "'rerun': function" in src]
         assert owners == ["launch-modal"]
         emitters = {
@@ -2996,8 +2994,8 @@ class TestAgentsModuleResponsibilities:
             for name, src in _all_page_sources().items()
             if "actionAttrs('rerun'" in src or 'data-action="rerun"' in src
         }
-        assert {"history", "live-status", "agent-cards"} <= emitters
-        assert "launch-modal.js" not in _module_source("agent-cards")
+        assert {"history", "live-status"} <= emitters
+        assert "launch-modal.js" not in _module_source("history")
 
     def test_pr_tracker_mine_filter_reads_the_user_from_the_page(self) -> None:
         """The template writes the configured user on the panel; with none, Mine says so instead of "No open PRs"."""
@@ -4839,6 +4837,7 @@ _TYPED_ROUTES: tuple[tuple[str, str], ...] = (
     ("POST", "/api/agents/start"),
     ("GET", "/api/agents/issue/{issue_number}/complexity"),
     ("POST", "/api/agents/planner/create-issues"),
+    ("GET", "/api/agents/planner/plan"),
     ("GET", "/api/auth/status"),
     ("GET", "/api/connections"),
     ("GET", "/api/handoff"),
@@ -5190,6 +5189,27 @@ async def _open_prs_payload(tmp_path: Path) -> dict:
     return {"prs": [row]}
 
 
+async def _plan_payload(tmp_path: Path) -> dict:
+    """A stored plan with every kind of line, as the handoff file holds it."""
+    from sova.core.planning import IssueFacts, PlannerFacts
+    from sova.roles.plan import PlanAnswer, build_plan, read_plan, store_plan
+
+    facts = PlannerFacts(
+        started_at=_NOW, issues=tuple(IssueFacts(number=n, title=f"T{n}") for n in (1, 2, 3)), queue=(2,)
+    )
+    answer = PlanAnswer.model_validate(
+        {
+            "sova_track": [{"issue": 1, "reason": "r"}],
+            "operator_track": [{"issue": 2, "reason": "r", "after_issues": [1]}],
+            "waiting": [],
+            "summary": "s",
+            "proposals": [{"title": "t", "description": "d"}],
+        }
+    )
+    store_plan(tmp_path, build_plan(answer, facts, run_id=7, goal="g"))
+    return {"plan": read_plan(tmp_path).model_dump()}
+
+
 # Built by the real service where the route's payload comes from one (see the builders above). The rest keep a
 # literal because their service spawns a process or writes to the tracker or an LLM (start, create-issues,
 # complexity) or answers one integer (dismiss).
@@ -5219,8 +5239,12 @@ _ROUND_TRIP_PAYLOADS: dict[str, tuple[str, str, object]] = {
     "create-issues": (
         "POST",
         "/api/agents/planner/create-issues",
-        {"created": [{"number": "12", "url": "https://t.example/12", "title": "Add docs", "dropped_labels": ["x"]}]},
+        {
+            "created": [{"number": "12", "url": "https://t.example/12", "title": "Add docs", "dropped_labels": ["x"]}],
+            "recorded": True,
+        },
     ),
+    "plan": ("GET", "/api/agents/planner/plan", _plan_payload),
     "auth-status": ("GET", "/api/auth/status", _auth_status_payload),
     "auth-status-logged-out": ("GET", "/api/auth/status", _auth_logged_out_payload),
     "auth-status-misconfigured": ("GET", "/api/auth/status", _auth_misconfigured_payload),

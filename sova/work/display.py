@@ -272,9 +272,6 @@ STEPS: dict[str, StepDisplay] = {
     "spec": StepDisplay("Spec", "Writing spec"),
     "ensure_worktree": StepDisplay("Worktree", "Ensuring worktree"),
     "rearrange_commits": StepDisplay("Rearrange"),
-    "scan_project": StepDisplay("Scan", "Scanning project"),
-    "generate_tasks": StepDisplay("Generate", "Generating tasks"),
-    "validate_tasks": StepDisplay("Validate", "Validating tasks"),
 }
 
 # A step execution's status (StepExecution.status) on the step bar and the run page.

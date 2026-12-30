@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 from sova.adapters.base import Task, TaskAdapter, TaskState
 from sova.config.models import ProjectConfig
-from sova.core.planning import PlanResult
+from sova.core.planning import PlannerFacts
 from sova.core.pre_push_review import PrePushReview
 from sova.llm.complexity import ComplexityTier
 from sova.llm.models import CostSource, combine_cost_sources
@@ -254,7 +254,10 @@ class ExecutionContext:
     # engine (or the SIGTERM handler) waits for them before recording the step's spend, since a step timeout can
     # cancel the dispatch that started them before it could wait itself.
     codex_session_writes: list[asyncio.Task[bool]] = field(default_factory=list)
-    plan_result: PlanResult | None = None
+    # What the Planner role plans from, gathered by `sova run` before the dispatch, and the operator's goal ("" for
+    # none).
+    planner_facts: PlannerFacts | None = None
+    planner_goal: str = ""
 
     # State validation (set by roles that restrict input states)
     allowed_input_states: frozenset[TaskState] | None = None
@@ -266,7 +269,7 @@ class ExecutionContext:
     resume_step: str = ""
 
     # Which step pipeline this run executes ("developer", "address_review",
-    # "researcher", "planner"). Set by the role before the WorkflowEngine
+    # "researcher"). Set by the role before the WorkflowEngine
     # starts; completed_steps is only populated on --resume, so a step that
     # behaves differently per pipeline (HandoffToReviewerStep) cannot infer
     # the variant from step history on a fresh run.

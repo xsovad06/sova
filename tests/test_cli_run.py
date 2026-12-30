@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import asyncio
 import signal
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from sqlalchemy import select
@@ -25,8 +27,11 @@ from typer.testing import CliRunner
 
 from sova.cli.app import app
 from sova.cli.commands import run as run_module
-from sova.db.models import FeedEventRecord, StepExecution, TaskRun
+from sova.db.models import CostRecord, FeedEventRecord, StepExecution, TaskRun
 from sova.db.session import close_db, get_session, init_db
+from sova.llm.models import LLMResult
+from sova.roles.plan import read_plan
+from sova.supervisor.dependency_graph import invalidate_graph_cache
 from sova.work.feed import get_feed_service
 from tests.process_fakes import FakeGh, send_signal_when
 
@@ -60,6 +65,7 @@ def run_project(
     monkeypatch.setenv("SOVA_TRIAGE_MODE", "dry_run")
     monkeypatch.setenv("SOVA_ROLES_DEFAULT", "triage")
     fake_gh.respond_json("issue", "view", "42", payload=_issue(42))
+    invalidate_graph_cache()  # process-wide, and every run here is for the same repository
     return git_project
 
 
@@ -120,6 +126,45 @@ class TestRunIssue:
         assert "Workflow completed (triage): Issue #42 assessed as ready" in result.stderr
         (task_run,) = asyncio.run(_task_runs(run_project))
         assert (task_run.issue_number, task_run.role) == ("42", "triage")
+
+    def test_a_goal_belongs_to_the_planner_only(self, run_project: Path) -> None:
+        result = _run("42", "--role", "triage", "--goal", "ship it", project=run_project)
+
+        assert result.exit_code == 2
+        assert "--goal is only for the planner role" in result.stderr
+        assert asyncio.run(_task_runs(run_project)) == []
+
+    def test_a_planner_run_stores_its_plan_and_its_cost(self, run_project: Path, fake_gh: FakeGh) -> None:
+        fake_gh.respond_json("issue", "list", payload=[])
+        fake_gh.respond_json("pr", "list", payload=[])
+        answer = '{"sova_track": [{"issue": 9, "reason": "r"}], "operator_track": [], "waiting": [], "summary": "s"}'
+        llm = AsyncMock(return_value=LLMResult(text=answer, model="m", cost_usd=Decimal("0.25")))
+
+        with patch("sova.llm.client.invoke", new=llm):
+            result = _run("--role", "planner", "--goal", " -ship it ", project=run_project)
+
+        assert result.exit_code == 0, result.stderr
+        assert "corrected #9: not an open issue, dropped" in result.stderr
+        assert "\n-ship it\n</operator_goal" in llm.await_args.args[0]
+        (task_run,) = asyncio.run(_task_runs(run_project))
+        plan = read_plan(run_project)
+        assert (task_run.status, plan.run_id, plan.goal) == ("done", task_run.id, "-ship it")
+
+        async def recorded() -> list[tuple[int | None, Decimal]]:
+            async with await get_session(run_project) as session:
+                return [(r.task_run_id, r.cost_usd) for r in (await session.execute(select(CostRecord))).scalars()]
+
+        assert asyncio.run(recorded()) == [(task_run.id, task_run.total_cost_usd)]
+        assert task_run.total_cost_usd == Decimal("0.25")
+
+    def test_a_planner_run_that_cannot_read_the_backlog_fails(self, run_project: Path, fake_gh: FakeGh) -> None:
+        fake_gh.respond("issue", "list", stderr="HTTP 502", returncode=1)
+
+        result = _run("--role", "planner", project=run_project)
+
+        assert result.exit_code == 1
+        assert "Could not read the open issues and their dependencies" in " ".join(result.stderr.split())
+        assert read_plan(run_project) is None
 
     @pytest.mark.parametrize("role_args", [("triage", "--canonical-role"), ("triage-alias",)])
     def test_tracker_selected_role_is_not_reinterpreted_as_a_nickname(

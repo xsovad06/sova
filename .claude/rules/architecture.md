@@ -14,13 +14,13 @@ SOVA has four main components:
 - `core/state.py`: 20-state TaskStatus StrEnum, source of `TASK_RUN_TERMINAL` (no transition validation)
 - `core/context.py`: ExecutionContext dataclass threading state through steps
 - `core/output.py`: OutputWriter for per-run DB-backed output (timed flush), read_lines, retention cleanup
-- `core/steps/`: 34 BaseStep implementations with execute/validate_output/verify_output/can_skip. Four pipeline variants:
+- `core/steps/`: 31 BaseStep implementations with execute/validate_output/verify_output/can_skip. Three pipeline variants:
   - **Developer pipeline** (21 steps): sync -> assess -> create_worktree -> capture_baseline -> develop -> check_new_code -> check_new_code_rules -> commit -> validate -> review -> address_review -> revalidate -> push -> create_pr -> post_review_summary -> wait_for_external_reviews -> address_external_findings -> monitor_ci -> address_sonarcloud_findings -> confidence_score -> handoff_to_reviewer. (full entry: docs/architecture-deep-dive.md, "The first review runs before the first push")
   - **Address-review pipeline** (12 steps): ensure_worktree -> rebase -> address_review -> rearrange_commits -> validate -> push -> resolve_review_threads -> refresh_pr_body -> monitor_ci -> address_sonarcloud_findings -> resolve_external_reviews -> handoff_to_reviewer. With Codex, dashboard `/address-pr` runs it and SOVA owns Git and validation (`docs/codex-runtime-setup.md`).
   - **Researcher pipeline** (3 steps): fetch_task -> research -> spec
-  - **Planner pipeline** (3 steps): scan_project -> generate_tasks -> validate_tasks
 - `core/agent_dispatch.py`: dispatch boundary between the text-only LLMProvider path and AgentRuntime. A step declaring `requires_tools = True` dispatches through `get_runtime()` and fails fast when that runtime is unusable, never degrading to a provider that cannot edit files. Every step that edits the worktree sets the flag; `ResearchStep` does not, and on a text-only provider runs a read-only agent through `dispatch_runtime_prompt()` and writes the section itself (full entry: docs/architecture-deep-dive.md, "Agent dispatch boundary").
 - `roles/`: AgentRole ABC with 5 implementations: triage, researcher, developer, reviewer, planner
+- **The planner is one checked model call**: it orders every open issue for the Work page (full entry: docs/architecture-deep-dive.md).
 - `roles/dispatcher.py`: routes tasks to appropriate roles based on state; roles are the built-in ones only, resolved without the database
 - **Role chaining**: Developer -> Reviewer -> Developer runs autonomously by default (budget below, toggles under Handoff system). Issue stays `IN_REVIEW` until a human merges via `/integrate-pr` (full entry: docs/architecture-deep-dive.md).
 - **Address-review budget is a resolver state, not a separate gate**: `resolve_next_action()`'s `review_budget_exhausted` rule counts completed `sova-addressed` cycles against `pipeline.max_address_review_cycles` ahead of the verdict and thread rules (conflict, draft and CI win; findings a cycle left for the operator, `PR_NEEDS_DECISION`, too) and gives `PR_REVIEW_EXHAUSTED` with Integrate; an unreadable history or a pending bot re-review holds (full entry: docs/architecture-deep-dive.md).
@@ -108,11 +108,10 @@ The project's full name is **SOVA** (Software Orchestration Via Agents).
 - **Config files**: `sova.toml`, `sova.db`
 
 ## Development Workflow
-- `Makefile` at repo root provides all development targets
 - `make check`: lint + test
+- `make format`: ruff auto-format
 - `make test`: bash (shellcheck + invariant --help) + python (pytest)
 - `make lint`: shellcheck + ruff + `lint-js` (static JS and inline template scripts) + `lint-tree` (whole-tree `no-double-dash`, `file-encoding`, `logger-name` and warning-only `function-complexity` scans, also CI's Static Checks job, not in pytest) + `lint-imports` (layers contract; full entry: docs/architecture-deep-dive.md, "Target layout")
-- `make format`: ruff auto-format
 
 ## Key Design Decisions
 

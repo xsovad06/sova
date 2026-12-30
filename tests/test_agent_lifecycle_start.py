@@ -1388,6 +1388,7 @@ class TestLaunchPlanRepr:
             autonomous=False,
             model=None,
             llm_model_override=None,
+            planner_goal="",
             skip_handoff_clear=False,
         )
         plan.gh_env = {"GH_TOKEN": "secret-gh-token"}
