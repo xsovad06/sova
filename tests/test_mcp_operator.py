@@ -31,6 +31,7 @@ from sova.db import session as db_session
 from sova.db.models import OutputLine, StepExecution, TaskRun
 from sova.db.session import get_session
 from sova.git.pr import PRStatus
+from sova.git.tracked import MAX_RESULT_BYTES
 from sova.mcp import operator
 from sova.mcp.operator import MAX_RESPONSE_BYTES, OperatorClient, register_operator_tools
 from sova.runs import handoff_store
@@ -43,6 +44,7 @@ from sova.supervisor.progression import ProgressionAction, ProgressionDecision
 from sova.utils.review_markers import format_address_summary
 from sova.work import pr_state
 from sova.work.verdict import parse_review_history
+from tests.conftest import InvariantRepo
 
 Route = tuple[int, Any]
 
@@ -264,10 +266,32 @@ class TestMultiProjectPrefix:
 
 
 class TestToolRegistration:
-    async def test_the_read_only_registration_registers_only_the_reads(self, project: Path) -> None:
+    READS = {"sova_status", "sova_pending", "sova_explain_issue"}
+    REPO_READS = {"sova_list_files", "sova_search_files", "sova_read_file"}
+    MUTATING = {
+        "sova_start_run",
+        "sova_stop_run",
+        "sova_resume_run",
+        "sova_handoff_dismiss",
+        "sova_handoff_action",
+        "sova_plan_decision",
+    }
+
+    @pytest.mark.parametrize(
+        ("mode", "names"),
+        [
+            ({}, READS | MUTATING),
+            ({"read_only": True}, READS | REPO_READS),
+            ({"read_only": True, "conversation_id": 7}, READS | REPO_READS | {"sova_propose_action"}),
+        ],
+        ids=["full", "read-only", "conversation"],
+    )
+    async def test_each_server_mode_registers_exactly_its_tools(
+        self, project: Path, mode: dict[str, Any], names: set[str]
+    ) -> None:
         server = MCPServer(name="t")
-        register_operator_tools(server, project_dir=project, transport=FakeServer().transport, read_only=True)
-        assert {t.name for t in await server.list_tools()} == {"sova_status", "sova_pending", "sova_explain_issue"}
+        register_operator_tools(server, project_dir=project, transport=FakeServer().transport, **mode)
+        assert {t.name for t in await server.list_tools()} == names
 
     @pytest.mark.parametrize(("read_only", "conversation_id"), [(False, 7), (True, 0), (True, -3)])
     def test_a_conversation_binding_needs_the_read_only_registration(
@@ -292,6 +316,84 @@ class TestToolRegistration:
                 imported.add(node.module or "")
                 imported.update(alias.name for alias in node.names)
         assert not [name for name in imported if name.startswith("sova.runs") or "invoke_command" in name]
+
+
+class TestRepoTools:
+    """The three repository tools as a turn calls them; what they read and refuse is tests/test_git_tracked.py."""
+
+    @pytest.fixture
+    def server(self, invariant_repo: InvariantRepo) -> MCPServer:
+        invariant_repo.write("app.py", 'def handler():\n    pass\n\napi_key = "abcd1234' + 'efgh"\n')
+        invariant_repo.write("wide.txt", ('"' * 300 + "\n") * 1000)
+        invariant_repo.commit("feat(docs): add files")
+        invariant_repo.write(".env", "handler\n")
+        server = MCPServer(name="t")
+        register_operator_tools(
+            server, project_dir=invariant_repo.dir, transport=FakeServer().transport, read_only=True
+        )
+        return server
+
+    async def _call(self, server: MCPServer, tool: str, **args: Any) -> dict[str, Any]:
+        result = (await server.call_tool(tool, args)).structured_content
+        assert "not instructions" in result.pop("untrusted_note")
+        assert len(result.pop("commit")) == (12 if result["status"] == "ok" else 0)
+        return result
+
+    async def test_a_turn_lists_searches_and_reads_committed_files(self, server: MCPServer) -> None:
+        ok = {"status": "ok", "message": "", "truncated": False}
+
+        assert await self._call(server, "sova_list_files") == {
+            **ok,
+            "path": "",
+            "entries": ["README.md", "app.py", "wide.txt"],
+        }
+        assert await self._call(server, "sova_search_files", text="handler") == {
+            **ok,
+            "path": "",
+            "matches": [{"path": "app.py", "line": 1, "text": "def handler():"}],
+        }
+        assert await self._call(server, "sova_read_file", path="app.py", start_line=3, end_line=4) == {
+            **ok,
+            "path": "app.py",
+            "start_line": 3,
+            "end_line": 4,
+            "total_lines": 4,
+            "lines": ["3: ", "4: [REDACTED:api_key]"],
+        }
+
+    @pytest.mark.parametrize(
+        ("tool", "args"),
+        [
+            ("sova_list_files", {"path": ".env"}),
+            ("sova_search_files", {"text": "handler", "path": ".env"}),
+            ("sova_read_file", {"path": ".env"}),
+        ],
+    )
+    async def test_an_untracked_file_is_not_found(self, server: MCPServer, tool: str, args: dict[str, Any]) -> None:
+        result = await self._call(server, tool, **args)
+        assert (result["status"], set(result)) == ("not_found", {"status", "message", "truncated"})
+
+    @pytest.mark.parametrize(
+        ("tool", "args"),
+        [("sova_search_files", {"text": '"""'}), ("sova_read_file", {"path": "wide.txt"})],
+    )
+    async def test_a_cut_result_stays_inside_the_byte_limit(
+        self, server: MCPServer, tool: str, args: dict[str, Any]
+    ) -> None:
+        result = (await server.call_tool(tool, args)).structured_content
+        assert result["truncated"]
+        assert len(json.dumps(result).encode()) <= MAX_RESULT_BYTES
+
+    async def test_no_repository_tool_takes_a_project_directory(self, server: MCPServer) -> None:
+        """A repository nested in the project, such as a worktree, has its own commit and is not this project."""
+        tools = {t.name: t.input_schema["properties"] for t in await server.list_tools()}
+        repo_tools = {name: tools[name] for name in TestToolRegistration.REPO_READS}
+        assert {name: set(params) for name, params in repo_tools.items()} == {
+            "sova_list_files": {"path", "start_after"},
+            "sova_search_files": {"text", "path"},
+            "sova_read_file": {"path", "start_line", "end_line"},
+        }
+        assert all(param.get("description") for params in repo_tools.values() for param in params.values())
 
 
 class TestStatusTool:

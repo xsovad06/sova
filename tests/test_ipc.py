@@ -63,7 +63,6 @@ from sova.ipc.runtime import (
     _PIPELINE_ROLES,
     _RUNTIMES,
     CONVERSATION_MCP_SERVER,
-    CONVERSATION_MCP_TOOLS,
     AiderRuntime,
     ClaudeCodeRuntime,
     ConversationTurnUnsupportedError,
@@ -1128,7 +1127,8 @@ class TestClaudeCodeRuntime:
             "--mcp-config",
             json.dumps({"mcpServers": {CONVERSATION_MCP_SERVER: {"command": "sova", "args": ["mcp", "serve"]}}}),
             "--allowedTools",
-            ",".join(f"mcp__{CONVERSATION_MCP_SERVER}__{tool}" for tool in CONVERSATION_MCP_TOOLS),
+            "mcp__sova__sova_status,mcp__sova__sova_pending,mcp__sova__sova_explain_issue,mcp__sova__sova_list_files,"
+            "mcp__sova__sova_search_files,mcp__sova__sova_read_file,mcp__sova__sova_propose_action",
         ]
         env = mock_exec.call_args.kwargs["env"]
         assert env["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] == "1"

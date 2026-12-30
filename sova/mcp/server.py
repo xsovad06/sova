@@ -19,7 +19,8 @@ def create_server(
         project_dir: If provided, all tools are bound to this project
             directory and path-traversal protection is enabled.
         read_only: Register only the read tools (sova_status, sova_pending,
-            sova_explain_issue): the server a feed-panel conversation turn gets.
+            sova_explain_issue, sova_list_files, sova_search_files,
+            sova_read_file): the server a feed-panel conversation turn gets.
         conversation_id: With *read_only*, also register sova_propose_action bound to this conversation (the
             server ``conversation_mcp_command()`` starts for a turn).
 
