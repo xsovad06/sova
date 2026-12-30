@@ -8,13 +8,14 @@ from pathlib import Path as PathType
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Path, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
 
 from sova.config.db_loader import set_issue_hidden
 from sova.dashboard.project import ActiveProject
 from sova.dashboard.services import (
     action_registry,
+    finding_decisions,
     rebase_outcome,
     work_board_service,
     work_history_service,
@@ -266,6 +267,62 @@ async def _run_rebase(issue_number: int, project_dir: PathType, action_id: str) 
     outcome = rebase_outcome.describe_rebase_result(result, issue_number=issue_number)
     invalidate_work_item_caches(project_dir, result.get("pr_number"))
     await action_registry.finish(project_dir, action_id, ok=outcome.ok, message=outcome.message, fix=outcome.fix)
+
+
+class FindingDecisionRequest(BaseModel):
+    """The operator's decision on one waiting finding of a card (``waiting_findings`` on the board)."""
+
+    ref: str = Field(min_length=1, max_length=200)
+    version: str = Field(min_length=1, max_length=64)
+    decision: Literal["accept", "answer"]
+    # The service words the length refusal; this bound only keeps an oversized body out.
+    text: str = Field(default="", max_length=20_000)
+    rerun: bool = False
+    issue: int | None = Field(default=None, gt=0)
+
+
+class FindingDecisionResponse(BaseModel):
+    message: str
+    run_id: int | None
+
+
+@router.post(
+    "/pr/{pr_number}/decision",
+    responses={
+        409: {"description": "The finding cannot be decided now; nothing was posted"},
+        502: {"description": "GitHub refused a read or a write, or the rerun did not start"},
+        503: {"description": "No project is configured for this dashboard"},
+    },
+)
+async def decide_finding(
+    pr_number: _IssueNumber, req: FindingDecisionRequest, project_dir: ActiveProject
+) -> FindingDecisionResponse:
+    """Accept a finding an address cycle left for the operator, or answer it and start the run that acts on it.
+
+    ``finding_decisions.decide()`` does the work, for this route and the ``answer_finding`` conversation action alike.
+    """
+    accept = req.decision == "accept"
+    decision = finding_decisions.Decision(
+        pr_number=pr_number,
+        ref=req.ref,
+        accept=accept,
+        text=req.text,
+        rerun=req.rerun and not accept,
+        version=req.version,
+        issue=None if req.issue is None else str(req.issue),
+    )
+    label = "Accepting the finding" if accept else "Posting your answer"
+    async with action_registry.tracked_action(
+        project_dir, kind="decision", label=label, issue=req.issue, pr=pr_number
+    ) as action:
+        try:
+            result = await finding_decisions.decide(project_dir, decision)
+        except finding_decisions.DecisionFailed as exc:
+            raise HTTPException(status_code=502, detail=exc.user_message) from exc
+        except finding_decisions.DecisionRefused as exc:
+            raise HTTPException(status_code=409, detail=exc.user_message) from exc
+        action.message = result.message
+    return FindingDecisionResponse(message=result.message, run_id=result.run_id)
 
 
 class MarkFailedRequest(BaseModel):

@@ -35,9 +35,11 @@ from sova.git.board import BoardOutcome
 from sova.git.worktree import GCEntry, GCResult
 from sova.runs.db import find_failed_step, mark_failed_step_done
 from sova.runs.handoff_store import get_all_handoffs
+from sova.utils.review_markers import decide_waiting_row
 from sova.utils.shell import ShellResult
 from sova.utils.shell import run as real_run
 from sova.work.feed import FeedEventSeverity
+from tests.finding_decision_helpers import ME, PR, FakePr, install_starts
 
 _MODULE = "sova.dashboard.services.conversation_actions"
 # The real project check, kept before the autouse fixture below replaces it for tests that do not set up a pool.
@@ -111,6 +113,7 @@ class TestValidateProposal:
             "handoff_action",
             "handoff_dismiss",
             "file_issue",
+            "answer_finding",
         }
 
 
@@ -892,3 +895,113 @@ class TestRequestProject:
         stop.assert_not_awaited()
         emit.assert_called_once()
         assert emit.call_args.kwargs["metadata"]["outcome"] == "failed"
+
+
+@pytest.mark.usefixtures("reset_db_rows")
+class TestAnswerFinding:
+    """A chat proposes the operator's decision on a waiting finding; only their confirm posts it (#1718)."""
+
+    @pytest.fixture
+    def pr(self, project_agents: Any, monkeypatch: pytest.MonkeyPatch) -> FakePr:
+        monkeypatch.setenv("SOVA_GITHUB_REPO", "o/r")
+        monkeypatch.setenv("SOVA_GITHUB_USER", ME)
+        cost = AsyncMock(return_value="A run that pushes a change is address cycle 2 of 2 of this PR.")
+        monkeypatch.setattr(actions, "_rerun_cost", cost)
+        fake = FakePr()
+        fake.install(monkeypatch)
+        return fake
+
+    @pytest.fixture
+    def scoped(self, project_agents: Any) -> ActionContext:
+        return ActionContext(project_dir=project_agents.project_dir, github_user=ME)
+
+    @staticmethod
+    def _params(**extra: object) -> dict:
+        return {"pr_number": PR, "finding": "thread:T1", "decision": "answer", "text": "Use 16%, @bob.", **extra}
+
+    @pytest.mark.parametrize(
+        ("params", "reason"),
+        [
+            ({"decision": "merge"}, "decision must be accept or answer"),
+            ({"decision": "accept", "rerun": True}, "rerun applies to an answer only"),
+            ({"rerun": "yes"}, "rerun must be true or false"),
+            ({"text": " "}, "text is required"),
+            ({"text": "x" * 2001}, "text is longer than 2000 characters"),
+            ({"finding": ""}, "finding is required"),
+            ({"all": True}, "Unknown parameter"),
+        ],
+    )
+    def test_a_malformed_decision_is_rejected(self, params: dict, reason: str) -> None:
+        malformed = self._params(**params)
+        with pytest.raises(ProposalRejected, match=reason):
+            validate_proposal("answer_finding", malformed, "r")
+
+    async def test_the_card_states_the_finding_the_exact_text_and_what_follows(
+        self, pr: FakePr, scoped: ActionContext
+    ) -> None:
+        _, preview = await propose_action("answer_finding", self._params(), "you said so", scoped)
+
+        assert preview.blocked == ""
+        assert preview.summary == "Answer a finding on PR #7 and start Address PR"
+        assert preview.lines == (
+            "Finding: docs/x.md:3: about thread:T1",
+            "Question: Accept 16%?",
+            "Post on its review thread and in the address summary: Use 16%, @bob.",
+            "Start one Address PR run that carries out this answer, through the start guards",
+            "A run that pushes a change is address cycle 2 of 2 of this PR.",
+        )
+        assert pr.writes == [], "a proposal posts nothing"
+
+    async def test_confirming_posts_the_answer_and_starts_the_run(
+        self, pr: FakePr, scoped: ActionContext, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        started = install_starts(monkeypatch)
+        proposal, preview = await propose_action("answer_finding", self._params(), "you said so", scoped)
+        with patch(f"{_MODULE}.emit_safe") as emit:
+            result = await confirm_action(proposal, preview.fingerprint, scoped)
+
+        assert (result.status, result.result["run_id"]) == ("executed", 31)
+        assert len(started) == 1
+        assert "Use 16%" in pr.comments("T1")[0]
+        assert "text" not in emit.call_args.kwargs["metadata"]["params"]
+
+    @pytest.mark.parametrize("changed", ["question", "thread", "head", "settled", "owes_rerun"])
+    async def test_a_confirm_after_a_change_posts_nothing_and_shows_the_new_preview(
+        self, pr: FakePr, scoped: ActionContext, monkeypatch: pytest.MonkeyPatch, changed: str
+    ) -> None:
+        started = install_starts(monkeypatch)
+        params = self._params(decision="accept") if changed in ("settled", "owes_rerun") else self._params()
+        proposal, preview = await propose_action("answer_finding", params, "you said so", scoped)
+        if changed == "question":
+            pr.body = pr.body.replace("Accept 16%?", "Accept 14%?")
+        elif changed == "thread":
+            comment = {"databaseId": 99, "body": "wait, it is 18%", "author": {"login": "human"}}
+            pr.threads["T1"]["lastComment"]["nodes"].append(comment)
+        elif changed == "head":
+            pr.head = "b" * 40
+        elif changed == "owes_rerun":
+            # The other findings are answered meanwhile, so this accept would now start a run.
+            for ref in ("thread:T2", FakePr.CLAIM):
+                pr.body = decide_waiting_row(pr.body, ref, "Later.", accept=False)
+        else:
+            pr.threads["T1"]["isResolved"] = True
+        result = await confirm_action(proposal, preview.fingerprint, scoped)
+
+        assert result.status == "changed"
+        assert result.preview.fingerprint != preview.fingerprint
+        assert (started, pr.writes) == ([], [])
+        if changed == "question":
+            assert "Question: Accept 14%?" in result.preview.lines
+        if changed == "owes_rerun":
+            assert "Close the finding as it is, then start one Address PR run" in " ".join(result.preview.lines)
+        if changed in ("head", "settled"):
+            assert result.preview.blocked.endswith("Nothing was posted.")
+
+    async def test_a_refused_write_is_a_failed_action(self, pr: FakePr, scoped: ActionContext) -> None:
+        proposal, preview = await propose_action("answer_finding", self._params(decision="accept"), "r", scoped)
+        pr.failing = {"resolve"}
+        with patch(f"{_MODULE}.emit_safe"):
+            result = await confirm_action(proposal, preview.fingerprint, scoped)
+
+        assert result.status == "failed"
+        assert "The finding still waits for you" in result.reason

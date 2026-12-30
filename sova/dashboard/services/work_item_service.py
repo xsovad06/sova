@@ -41,6 +41,7 @@ from sova.supervisor.suitability import (
 )
 from sova.utils.log_dedup import warn_once
 from sova.utils.logging import get_logger
+from sova.utils.review_markers import waiting_row_version
 from sova.work.pr_state import confirm_open_pr_numbers, known_open_pr_numbers
 from sova.work.state import (
     PRFacts,
@@ -57,7 +58,7 @@ from sova.work.state import (
     state_label,
     waiting_on_operator,
 )
-from sova.work.verdict import fetch_sova_verdicts, resolve_verdict_for_pr
+from sova.work.verdict import UNRESOLVED_KEY, fetch_sova_verdicts, resolve_verdict_for_pr
 
 if TYPE_CHECKING:
     from sova.config.models import ProjectConfig
@@ -139,18 +140,22 @@ def _reason_chain_payload(resolution: Resolution, facts: PRFacts | None) -> list
 
 
 def _waiting_findings_payload(sova_verdict: dict | None, pr_data: dict | None) -> list[dict]:
-    """What the PR's last address cycle left for the operator, as ``{finding, question, url}`` rows of plain text.
+    """What the PR's last address cycle left for the operator: the findings :func:`waiting_on_operator` still counts.
 
-    The findings :func:`waiting_on_operator` still counts, so the list and the state cannot disagree. ``url`` shows
-    the finding on GitHub, or the PR itself when nothing there shows it (a reviewer handoff's entry).
+    Each row is plain text. ``ref`` and ``version`` name the finding and the question a decision is about
+    (``finding_decisions``), ``answer`` is what the operator answered while no run has acted on it yet, and ``url``
+    shows the finding on GitHub, or the PR itself when nothing there shows it (a reviewer handoff's entry).
     """
     if not sova_verdict or not pr_data:
         return []
     pr_url = pr_data.get("url") or ""
     return [
         {
+            "ref": row["refs"][0],
+            "version": waiting_row_version(sova_verdict.get("waiting_sha"), row),
             "finding": row["finding"],
             "question": row["question"],
+            "answer": row["answer"],
             "url": f"{pr_url}#{row['anchor']}" if pr_url and row["anchor"] else pr_url,
         }
         for row in waiting_on_operator(sova_verdict, pr_data) or []
@@ -997,10 +1002,15 @@ def _attach_merge_blockers(
 
 
 def _confirm_address_rerun(actions: list[dict], state: WorkItemState, facts: PRFacts | None) -> None:
-    """Make Address PR ask first on a PR that waits for the operator: the last cycle stopped there on purpose."""
+    """Make Address PR ask first on a PR that waits for the operator: the last cycle stopped there on purpose.
+
+    Not once they answered every finding: the run then has what the last one missed.
+    """
     if state is not WorkItemState.PR_NEEDS_DECISION or facts is None:
         return
-    count = facts.waiting_findings
+    count = (facts.waiting_findings or 0) - facts.answered_findings
+    if not count:
+        return
     left = "a finding" if count == 1 else f"{count} findings"
     for action in actions:
         if action.get("id") == "address_pr":
@@ -1014,12 +1024,32 @@ def _confirm_address_rerun(actions: list[dict], state: WorkItemState, facts: PRF
 
 def _next_cycle(facts: PRFacts) -> str:
     """Which cycle of the PR's address budget one more run uses, as a sentence."""
-    cycle, cap = facts.address_cycles - facts.pre_push_cycles + 1, facts.max_address_cycles
+    return rerun_note(facts.address_cycles - facts.pre_push_cycles, facts.max_address_cycles)
+
+
+def rerun_note(used: int, cap: int, *, ends_reviews: bool = False) -> str:
+    """Which address cycle one more run is, of the ``cap`` a PR may use, as a sentence.
+
+    With ``ends_reviews`` it also says when no automatic review follows the run: past its last cycle the PR goes to
+    Integrate (``review_budget_exhausted``), and only a person starts another review.
+    """
+    cycle = used + 1
     if cap <= 0:
-        return f"A run that pushes a change is this PR's address cycle {cycle} (no limit is set)."
+        return f"A run that pushes a change is address cycle {cycle} of this PR; no limit is set."
+    tail = ", and no automatic review follows it" if ends_reviews and cycle >= cap else ""
     if cycle > cap:
-        return f"This PR's address budget ({cap}) is used up; a run that pushes a change is cycle {cycle}."
-    return f"A run that pushes a change uses cycle {cycle} of {cap} of this PR's address budget."
+        return f"The limit of {cap} address cycles is used up: a run that pushes a change is cycle {cycle}{tail}."
+    return f"A run that pushes a change is address cycle {cycle} of {cap} of this PR{tail}."
+
+
+def verdict_rerun_note(verdict: dict | None, cfg: ProjectConfig | None) -> str:
+    """:func:`rerun_note` for a PR's resolved verdict, or "" when its cycles or the limit are not known."""
+    if not verdict or cfg is None or verdict.get(UNRESOLVED_KEY):
+        return ""
+    used = int(verdict.get("address_cycles") or 0) - int(verdict.get("pre_push_cycles") or 0)
+    # The Codex address run is SOVA's own pipeline, which hands over to a review of its own at the end.
+    ends_reviews = cfg.agent.runtime != "codex"
+    return rerun_note(used, cfg.pipeline.max_address_review_cycles, ends_reviews=ends_reviews)
 
 
 # Main entry point ------------------------------------------------------------
@@ -1220,6 +1250,11 @@ async def get_work_items(project_dir: Path | None = None) -> WorkItemsPayload:
         jira_tickets=jira_tickets,
         settings=settings,
     )
+
+    for item in items:
+        if item["waiting_findings"]:
+            key = item["issue_number"] or f"pr:{item['pr_number']}"
+            item["rerun_note"] = verdict_rerun_note(verdicts_by_issue.get(key), cfg)
 
     sort_items(items)
 

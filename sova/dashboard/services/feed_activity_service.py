@@ -68,6 +68,7 @@ from sova.utils.logging import get_logger
 from sova.work.state import (
     HistoryState,
     WorkItemState,
+    answered_count,
     history_state_color,
     history_state_label,
     state_color,
@@ -535,8 +536,9 @@ def _held_items(project_dir: Path | None) -> list[dict]:
         issue = str(item["issue_number"]) if item.get("issue_number") else None
         pr = item.get("pr_number")
         if issue or pr:
-            waiting = len(item.get("waiting_findings") or [])
-            found.append({"issue_number": issue, "pr_number": pr, "state": item["state"], "waiting": waiting})
+            rows = item.get("waiting_findings") or []
+            waits = {"waiting": len(rows), "answered": answered_count(rows)}
+            found.append({"issue_number": issue, "pr_number": pr, "state": item["state"], **waits})
     _last_held[memory_key] = found
     return found
 
@@ -668,7 +670,8 @@ def _held_attention(
         else:
             token = key
         kind, color = _HELD_STATES[item["state"]], state_color(item["state"])
-        text = narrate.needs_decision(item["waiting"]) if kind == "needs_decision" else narrate.review_exhausted()
+        decides = kind == "needs_decision"
+        text = narrate.needs_decision(item["waiting"], item["answered"]) if decides else narrate.review_exhausted()
         found.append(_Need(kind, key, issue_of_key(key), pr, text, color, token, run_id or _NO_RUN_WINS))
     return found
 

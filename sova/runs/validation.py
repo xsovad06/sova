@@ -90,6 +90,36 @@ async def _check_issue_conflict(issue: str, pa: ProjectAgents, *, force: bool = 
     return None
 
 
+async def active_run_refusal(issue: str, pr_number: int, pa: ProjectAgents) -> str:
+    """Why a PR's review threads must be left alone now: a run is active on its issue or on the PR, "" for none.
+
+    An issue's runs are checked as a start checks them (:func:`_check_issue_conflict`); a PR's own are looked up too,
+    since one with no issue has nothing else to be found by. Must be called inside ``pa._lock``. A database that cannot
+    be read refuses: an address run may be rewriting the same summary.
+    """
+    if issue and (conflict := await _check_issue_conflict(issue, pa)):
+        return str(conflict["error"])
+    from sqlalchemy import select
+
+    from sova.db.models import TaskRun
+    from sova.utils.process import is_process_alive
+
+    for agent in pa.agents.values():
+        if agent.pr_number == pr_number:
+            return f"PR #{pr_number} already has an active agent (run {agent.run_id})"
+    try:
+        async with await get_session(project_dir=pa.project_dir) as session:
+            stmt = select(TaskRun.id, TaskRun.pid).where(
+                TaskRun.pr_number == pr_number, TaskRun.status.notin_(TASK_RUN_TERMINAL), TaskRun.pid.isnot(None)
+            )
+            runs = (await session.execute(stmt)).all()
+    except (OSError, RuntimeError, SQLAlchemyError):
+        log.warning("active_run_check.db_failed", pr=pr_number, exc_info=True)
+        return f"Whether an agent is active on PR #{pr_number} could not be checked"
+    run_id = next((run_id for run_id, pid in runs if is_process_alive(pid)), None)
+    return f"PR #{pr_number} already has an active agent (run {run_id})" if run_id is not None else ""
+
+
 async def _check_pr_merged_on_failure(pr_number: int | None, project_dir: Path | None) -> bool:
     """Check if a PR was merged on GitHub despite the agent process failing.
 

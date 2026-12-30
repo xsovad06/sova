@@ -64,6 +64,7 @@ def _waiting_routes(handoffs: list | None = None, pending: list | None = None, *
         "GET /handoff": {"body": {"has_handoff": bool(handoffs), "handoffs": handoffs, **handoff_extra}},
         "GET /supervisor/plan": {"body": {"reasoning": None, "pending": pending or [], "deferred": []}},
         "GET /agents/active": {"body": {"agents": [], "completed": []}},
+        "GET /work/board": {"body": _board()},
     }
 
 
@@ -195,6 +196,7 @@ class TestWiring:
                 "GET /handoff": [{"body": {"handoffs": [_handoff()]}}, {"body": {"handoffs": []}}],
                 "GET /supervisor/plan": [{"body": {"pending": [_PLAN_ITEM]}}, {"body": {"pending": []}}],
                 "GET /agents/active": [{"body": {"agents": [_AGENT]}}, {"body": {"agents": []}}],
+                "GET /work/board": {"body": _board()},
             },
         )["result"]
         assert out["polled"] == [
@@ -366,6 +368,7 @@ class TestWaiting:
     def test_an_empty_answer_clears_the_rows_and_says_nothing_is_waiting(self) -> None:
         out = _run(
             """
+            await phone.summary.loadSummary();
             await phone.waiting.loadWaiting();
             const before = html('phone-waiting');
             await phone.waiting.loadWaiting();
@@ -661,6 +664,7 @@ class TestWaiting:
             """
             const timers = [];
             globalThis.setTimeout = (fn, ms) => { timers.push({ fn, ms }); return timers.length; };
+            await phone.summary.loadSummary();
             await phone.waiting.loadWaiting();
             await phone.waiting.loadWaiting();
             const scheduled = timers.length;
@@ -1145,6 +1149,7 @@ class TestTitles:
     def test_the_waiting_and_running_counts_follow_their_lists(self) -> None:
         out = _run(
             """
+            await phone.summary.loadSummary();
             await phone.waiting.loadWaiting();
             await phone.running.loadRunning();
             return [byId('phone-waiting-count').textContent, byId('phone-running-count').textContent];
@@ -1161,7 +1166,10 @@ class TestTitles:
         for source in ("GET /handoff", "GET /supervisor/plan"):
             routes = _waiting_routes([_handoff()], pending=[_PLAN_ITEM])
             routes[source] = {"status": 500, "body": {"detail": "boom"}}
-            code = "await phone.waiting.loadWaiting(); return byId('phone-waiting-count').textContent;"
+            code = (
+                "await phone.summary.loadSummary(); await phone.waiting.loadWaiting();"
+                "return byId('phone-waiting-count').textContent;"
+            )
             assert _run(code, routes)["result"] == "", source
 
     def test_a_running_row_shows_its_progress_as_a_bar(self) -> None:
@@ -1432,3 +1440,77 @@ class TestPush:
         line = next(row for row in template.splitlines() if 'id="phone-push"' in row)
         assert "role=" not in line
         assert "aria-live" not in line
+
+
+class TestDecisions:
+    """The PRs that wait for the user's decision on findings, from the board Home already reads (#1718)."""
+
+    _LOAD = """
+        const read = () => ({ html: html('phone-waiting'), count: byId('phone-waiting-count').textContent });
+        await phone.waiting.loadWaiting();
+        const early = read();
+        await phone.summary.loadSummary();
+        phone.waiting.init();
+        await phone.waiting.loadWaiting();
+        return { early, late: read(), boardReads: requests.filter((r) => r.path === '/work/board').length };
+    """
+    _PR = {
+        "number": 42,
+        "pr_number": 7,
+        "title": "Fix the <login> page",
+        "kind": "decision",
+        "reason": "2 findings wait for your decision",
+    }
+    _PR_ONLY = {**_PR, "number": None, "pr_number": 9, "title": "A PR with no issue"}
+    _MERGE = {**_PR, "number": 50, "pr_number": 51, "kind": "merge", "title": "Ready to merge"}
+
+    def _home(self, *needs: dict, handoffs: list | None = None, **routes: object) -> dict:
+        base = {**_waiting_routes(handoffs), "GET /work/board": {"body": _board(needs=list(needs))}}
+        return _run(self._LOAD, {**base, **routes})["result"]
+
+    def test_each_is_a_row_that_opens_its_card_and_counts(self) -> None:
+        out = self._home(self._PR, self._PR_ONLY, self._MERGE)
+
+        assert out["late"]["count"] == "2"
+        listed = out["late"]["html"]
+        assert listed.count("<li") == 2
+        assert 'href="/work?card=42"' in listed
+        assert 'href="/work?card=pr%3A9"' in listed
+        assert "PR #7" in listed
+        assert "Fix the &lt;login&gt; page" in listed
+        assert "2 findings wait for your decision" in listed
+        assert "<textarea" not in listed
+        assert out["boardReads"] == 1, "no second read of the board"
+
+    def test_until_the_board_answered_nothing_is_claimed(self) -> None:
+        early = self._home(self._PR)["early"]
+        assert early["count"] == ""
+        assert "Nothing is waiting on you" not in early["html"]
+
+    @pytest.mark.parametrize("handoff", [_handoff(), _handoff(issue="", pr_number=9)], ids=["issue", "pr-only"])
+    def test_an_item_with_a_handoff_is_listed_once(self, handoff: dict) -> None:
+        out = self._home(self._PR if handoff["issue"] else self._PR_ONLY, handoffs=[handoff])
+
+        assert out["late"]["count"] == "1"
+        assert out["late"]["html"].count("<li") == 1
+        assert "phone-handoff-run" in out["late"]["html"]
+
+    @pytest.mark.parametrize(
+        "failed",
+        [{"status": 503, "body": {"detail": "no config"}}, {"body": _board(unavailable=["open_prs"])}],
+        ids=["read-failed", "open-prs-unlisted"],
+    )
+    def test_an_unreadable_board_is_said_and_hides_no_other_row(self, failed: dict) -> None:
+        late = self._home(handoffs=[_handoff()], **{"GET /work/board": failed})["late"]
+
+        assert "Could not load the PRs waiting for your decision" in late["html"]
+        assert "phone-handoff-run" in late["html"]
+        assert late["count"] == ""
+
+    def test_the_rows_show_while_the_other_two_sources_fail(self) -> None:
+        failed = {"status": 500, "body": {}}
+        late = self._home(self._PR, **{"GET /handoff": failed, "GET /supervisor/plan": failed})["late"]
+
+        assert 'href="/work?card=42"' in late["html"]
+        assert "Could not load the handoffs" in late["html"]
+        assert late["count"] == ""

@@ -12,10 +12,11 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from sova.config.models import ProjectConfig
 from sova.core.steps.post_review_summary import _action
-from sova.dashboard.services.work_item_service import _build_pr_item
+from sova.dashboard.services.work_item_service import _build_pr_item, verdict_rerun_note
 from sova.git.pr import get_pr_review_data
-from sova.utils.review_markers import format_address_summary
+from sova.utils.review_markers import decide_waiting_row, format_address_summary
 from sova.work.state import (
     WorkItemState,
     build_pr_facts,
@@ -150,18 +151,33 @@ class TestTheCard:
 
         assert (item["state"], item["state_label"]) == ("pr_needs_decision", "Needs your decision")
         finding = "docs/x.md:201: The 20% target is not met"
+        url = "https://github.com/o/r/pull/7"
+        versions = [w.pop("version") for w in item["waiting_findings"]]
+        assert len(set(versions)) == 2
         assert item["waiting_findings"] == [
-            {"finding": finding, "question": _QUESTION, "url": "https://github.com/o/r/pull/7#discussion_r991"},
-            {"finding": finding, "question": "Which name?", "url": "https://github.com/o/r/pull/7#issuecomment-9"},
+            {
+                "ref": "thread:T1",
+                "finding": finding,
+                "question": _QUESTION,
+                "answer": "",
+                "url": f"{url}#discussion_r991",
+            },
+            {
+                "ref": "comment:9@abcdef12",
+                "finding": finding,
+                "question": "Which name?",
+                "answer": "",
+                "url": f"{url}#issuecomment-9",
+            },
         ]
         assert item["matched_reason"].startswith("2 findings wait for your decision")
 
     @pytest.mark.parametrize(
         ("cycles", "cap", "sentence"),
         [
-            (2, 3, "uses cycle 3 of 3 of this PR's address budget."),
-            (3, 3, "This PR's address budget (3) is used up; a run that pushes a change is cycle 4."),
-            (2, 0, "is this PR's address cycle 3 (no limit is set)."),
+            (2, 3, "A run that pushes a change is address cycle 3 of 3 of this PR."),
+            (3, 3, "The limit of 3 address cycles is used up: a run that pushes a change is cycle 4."),
+            (2, 0, "A run that pushes a change is address cycle 3 of this PR; no limit is set."),
         ],
     )
     def test_address_pr_asks_first_and_names_the_cycle(self, cycles: int, cap: int, sentence: str) -> None:
@@ -205,3 +221,65 @@ class TestBatchedThreadIds:
 
         # No partial id list: an unknown page resolves like unread threads (TestResolution "threads-unread").
         assert data[7] is None
+
+
+class TestAfterTheOperatorDecided:
+    def _resolution(self, *, accept: bool, open_threads: tuple[str, ...]):
+        summary = _summary(_row("thread:T1"))
+        summary["body"] = decide_waiting_row(summary["body"], "thread:T1", "Lower the target.", accept=accept)
+        approved = _verdict_review("approve", at="2026-12-19T10:00:00Z")
+        return _resolve(_pr(*open_threads), [approved, summary])
+
+    def test_the_last_accepted_finding_takes_the_pr_out_of_the_waiting_state(self) -> None:
+        assert self._resolution(accept=True, open_threads=()).state is WorkItemState.PR_READY_TO_MERGE
+
+    def test_an_answered_finding_waits_until_a_run_acts_on_it(self) -> None:
+        assert self._resolution(accept=False, open_threads=("T1",)).state is WorkItemState.PR_NEEDS_DECISION
+
+    @pytest.mark.parametrize(
+        ("answered", "says", "asks_first"),
+        [
+            (1, "1 finding waits for your decision", True),
+            (2, "Your answers wait for a rerun", False),
+        ],
+    )
+    def test_every_text_says_what_is_still_owed(self, answered: int, says: str, asks_first: bool) -> None:
+        summary = _summary(_row("thread:T1"), _row("thread:T2", question="Which name?"))
+        for ref in ("thread:T1", "thread:T2")[:answered]:
+            summary["body"] = decide_waiting_row(summary["body"], ref, "Lower it.", accept=False)
+        verdict = parse_review_history([summary], trusted_login=_ME)
+        item = _build_pr_item(_pr("T1", "T2"), None, None, "5", sova_verdict=verdict, max_address_cycles=3)
+
+        assert item["matched_reason"].startswith(says)
+        assert ("on purpose" in item["matched_reason"]) is asks_first
+        by_id = {a["id"]: a for a in item["secondary_actions"]}
+        assert f"{says}." in by_id["integrate"]["merge_blockers"]
+        assert ("confirm" in by_id["address_pr"]) is asks_first
+
+    @pytest.mark.parametrize(
+        ("cycles", "runtime", "note"),
+        [
+            (0, "claude-code", "A run that pushes a change is address cycle 1 of 2 of this PR."),
+            (
+                1,
+                "claude-code",
+                "A run that pushes a change is address cycle 2 of 2 of this PR, and no automatic review follows it.",
+            ),
+            (
+                2,
+                "claude-code",
+                "The limit of 2 address cycles is used up: a run that pushes a change is cycle 3, "
+                "and no automatic review follows it.",
+            ),
+            # The Codex address run is SOVA's pipeline, which ends by handing over to a review.
+            (2, "codex", "The limit of 2 address cycles is used up: a run that pushes a change is cycle 3."),
+        ],
+    )
+    def test_the_rerun_note_says_when_no_review_follows(self, cycles: int, runtime: str, note: str) -> None:
+        config = ProjectConfig.model_validate(
+            {"agent": {"runtime": runtime}, "pipeline": {"max_address_review_cycles": 2}}
+        )
+        assert verdict_rerun_note({"address_cycles": cycles + 1, "pre_push_cycles": 1}, config) == note
+
+    def test_an_unread_history_gives_no_note(self) -> None:
+        assert verdict_rerun_note({UNRESOLVED_KEY: True}, ProjectConfig()) == ""

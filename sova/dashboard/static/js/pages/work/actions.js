@@ -3,6 +3,7 @@ import { startConversation } from '../../feed/conversations.js';
 import { open as openFeed } from '../../feed/panel.js';
 import { openLog } from '../agents/log-viewer.js';
 import { loadBoard, setDragging, showStage, toggleGroup, toggleHidden } from './board.js';
+import { decisionText, forgetDecision, leaveDecision } from './decide.js';
 import { isSelected, select } from './selection.js';
 
 // Every button on the Work board, and the drag from Up next into Queued or onto Running.
@@ -229,6 +230,19 @@ function _ask(issue, pr, message) {
   });
 }
 
+// The user's decision on a finding an address cycle left for them. The server posts it on the PR and, with `rerun`,
+// starts the run that acts on it; the typed text stays in the field until the decision is taken.
+function _decide(issue, pr, ref, version, answer, decision, rerun) {
+  var label = decision === 'accept' ? 'Accepting the finding' : rerun ? 'Posting your answer and starting Address PR' : 'Posting your answer';
+  return _track(issue, label, async function() {
+    var res = await _send('POST', '/work/pr/' + encodeURIComponent(pr) + '/decision', {
+      ref: ref, version: version, decision: decision, text: decisionText(ref, version, answer), rerun: rerun, issue: issue,
+    }, 'Could not post your decision');
+    forgetDecision(ref, version);
+    return res.message;
+  }, pr);
+}
+
 // Drag and drop -----------------------------------------------------------------
 
 function _clearDropMarks() {
@@ -309,6 +323,10 @@ export function init() {
     'work-hide': function(el, e, issue) { _setHidden(issue, true); },
     'work-unhide': function(el, e, issue) { _setHidden(issue, false); },
     'work-ask': function(el, e, issue, pr, message) { _ask(issue, pr, message); },
+    'work-decide': function(el, e, issue, pr, ref, version, answer, decision, rerun) {
+      leaveDecision();
+      _decide(issue, pr, ref, version, answer, decision, rerun);
+    },
     'work-copy-prompt': function(el, e, issue, pr, line, openIn) { _copyPrompt(issue, pr, line, openIn); },
     'work-toggle-group': function(el, e, stage) { toggleGroup(stage); },
     'work-toggle-hidden': function() { toggleHidden(); },

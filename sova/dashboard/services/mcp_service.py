@@ -512,7 +512,13 @@ async def _pr_work_state(issue: str, pr_number: int, cfg: ProjectConfig, project
         # The caller has read the PR as open, so its absence from the list (a limit, a race) is an unknown.
         return _unavailable("The PR was not in the list of open PRs, so its state is unknown")
     waiting = [
-        {"finding": _clip(row["finding"], 500), "question": _clip(row["question"]), "url": row["url"]}
+        {
+            "ref": row["ref"],
+            "finding": _clip(row["finding"], 500),
+            "question": _clip(row["question"]),
+            "answer": _clip(row["answer"]),
+            "url": row["url"],
+        }
         for row in found["waiting_findings"]
     ]
     return _ok(

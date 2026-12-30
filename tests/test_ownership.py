@@ -273,6 +273,7 @@ class TestAPersonsStartGoesAhead:
             "sova/dashboard/routers/spec.py",
             "sova/dashboard/services/batch_service.py",
             "sova/dashboard/services/conversation_actions.py",
+            "sova/dashboard/services/finding_decisions.py",
             "sova/runs/approval.py",
             "sova/runs/handoff_store.py",
         ]
