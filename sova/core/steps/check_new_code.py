@@ -43,6 +43,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
 
+from sova.adapters.external_reviews import coverage_test_rules
 from sova.core import local_prose_rules
 from sova.core.agent_dispatch import dispatch_prompt
 from sova.core.context import BUDGET_STOP_RETRY_THRESHOLD, ExecutionContext
@@ -174,17 +175,20 @@ async def recheck_rules(
     return NewCodeReport(previous.coverage, findings, coverage_fixed=previous.coverage_fixed or previous.coverage_gap)
 
 
-def build_fix_prompt(report: NewCodeReport) -> str:
-    """The agent prompt for one pass: the coverage gaps and the rule findings, whichever apply."""
+def build_fix_prompt(report: NewCodeReport, base_sha: str, test_cmd: str = "") -> str:
+    """The agent prompt for one pass; *base_sha* tells the agent which tests the base has and which are its own."""
     sections = ["Before this change is pushed, SOVA checked its new code. Fix what it found below."]
     if report.coverage_gap and report.coverage is not None:
         sections.append(
             "## New-code coverage\n\n"
             f"The change's added lines are {report.coverage.share}% covered; the gate requires "
-            f"{report.coverage.threshold}%. Add or extend tests so these added lines run:\n\n"
+            f"{report.coverage.threshold}%. The added lines no test covers:\n\n"
             f"{format_gaps(report.coverage)}\n\n"
-            "Run only the test files you add or change (for example `pytest tests/test_x.py`), "
-            "never the whole suite. Test behaviour, not lines: do not add a test that only executes code."
+            "Add tests until the gate is met, then stop: it is a share of the added lines, not every line. "
+            "Judge that from the list above and never run the whole suite here: the pipeline's own check does that "
+            "next. A test this change added is yours to reshape: put a new case into it, or merge two that share "
+            "their set-up.\n\n"
+            f"{coverage_test_rules(test_cmd).rstrip()}"
         )
     sonar = [f for f in report.findings if not is_prose_rule(f.rule)]
     prose = [f for f in report.findings if is_prose_rule(f.rule)]
@@ -206,7 +210,8 @@ def build_fix_prompt(report: NewCodeReport) -> str:
         )
     sections.append(
         "Leave your edits uncommitted (do not run git commit): the pipeline commits them with the rest of the "
-        "change. Do not change behaviour to raise coverage, and do not delete, skip or weaken a test."
+        "change. Do not change behaviour to raise coverage. Do not skip or weaken a test, and do not delete one "
+        f"that commit {base_sha[:12]} (the base of this change) already has."
     )
     return "\n\n".join(sections)
 
@@ -378,7 +383,7 @@ class CheckNewCodeStep(BaseStep):
         attempt: int,
     ) -> tuple[NewCodeReport | None, str]:
         """One agent pass and its recheck: the new report, or ``None`` and why there is none."""
-        if not await self._dispatch_fix(ctx, report, attempt=attempt):
+        if not await self._dispatch_fix(ctx, report, base_sha, attempt=attempt):
             return None, "fix pass failed"
         rechecked = await recheck_rules(Path(ctx.working_dir), base_sha, report, rules)
         if rechecked is None:
@@ -386,12 +391,12 @@ class CheckNewCodeStep(BaseStep):
             return None, "recheck failed"
         return rechecked, ""
 
-    async def _dispatch_fix(self, ctx: ExecutionContext, report: NewCodeReport, *, attempt: int) -> bool:
+    async def _dispatch_fix(self, ctx: ExecutionContext, report: NewCodeReport, base_sha: str, *, attempt: int) -> bool:
         """Run one fix pass on *report*; ``False`` when the agent call failed."""
         try:
             result = await dispatch_prompt(
                 self,
-                build_fix_prompt(report),
+                build_fix_prompt(report, base_sha, ctx.config.test_cmd),
                 model=ctx.resolved_model or ctx.config.agent.model,
                 fallback_model=ctx.get_cli_fallback_model(),
                 task_type=ctx.routing_task_type("develop"),

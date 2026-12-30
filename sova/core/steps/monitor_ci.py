@@ -1026,7 +1026,7 @@ class MonitorCIStep(BaseStep):
         """Fetch coverage data from SonarCloud and build a test-writing prompt.
 
         Returns an empty string when SonarCloud is not configured, unreachable,
-        or the coverage gate is passing.
+        reports no coverage figure, or the figure meets the requirement.
         """
         if not sonar_checks:
             return ""
@@ -1051,17 +1051,15 @@ class MonitorCIStep(BaseStep):
         if report is None:
             return ""
 
-        if report.coverage_pct >= report.required_pct and not report.findings:
-            log.info("step.monitor_ci.sonarcloud_coverage_ok", pct=report.coverage_pct)
-            return ""
-
+        prompt = format_coverage_findings_for_prompt(report, test_cmd=ctx.config.test_cmd)
         log.info(
-            "step.monitor_ci.sonarcloud_coverage_gap",
+            "step.monitor_ci.sonarcloud_coverage",
+            gap=bool(prompt),
             coverage=report.coverage_pct,
             required=report.required_pct,
             findings=len(report.findings),
         )
-        return format_coverage_findings_for_prompt(report)
+        return prompt
 
     # ------------------------------------------------------------------
     # Prompt construction

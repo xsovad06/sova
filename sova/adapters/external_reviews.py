@@ -11,7 +11,7 @@ import json
 import os
 import re
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_FLOOR, Decimal, InvalidOperation
 from typing import TYPE_CHECKING
 from urllib.parse import quote
 
@@ -19,6 +19,7 @@ from sova.llm.payload import trim_payload
 from sova.utils.logging import get_logger
 from sova.utils.markdown import mask_fenced_blocks
 from sova.utils.prompt_quoting import quote_untrusted
+from sova.utils.prompt_rules import EXTEND_EXISTING_TEST
 from sova.utils.shell import run
 
 if TYPE_CHECKING:
@@ -206,15 +207,41 @@ class CoverageReport:
     """Coverage analysis results from SonarCloud for a PR.
 
     Attributes:
-        coverage_pct: Actual coverage percentage on new code.
+        coverage_pct: Coverage on new code, or ``None`` when SonarCloud sent no figure (nothing to cover) or one
+            that cannot be read: unknown, never 0%.
         required_pct: Quality gate threshold percentage (configurable via
             ``sonarcloud.coverage_threshold`` in SOVA config, default 80.0).
         findings: File/line-level uncovered-code issues from SonarCloud API.
     """
 
-    coverage_pct: Decimal
+    coverage_pct: Decimal | None
     required_pct: Decimal
     findings: list[ExternalFinding]
+
+
+def _measure_value(measure: dict) -> object:
+    """A measure's raw value: in the ``periods`` list SonarCloud sends for new code, an older ``period``, or bare."""
+    periods = measure.get("periods")
+    holder = periods[0] if isinstance(periods, list) and periods else measure.get("period", measure)
+    return holder.get("value") if isinstance(holder, dict) else None
+
+
+def _new_coverage(measures_data: object) -> Decimal | None:
+    """SonarCloud's ``new_coverage`` for the PR, or ``None`` when it sent none or one that is not a percentage."""
+    component = measures_data.get("component") if isinstance(measures_data, dict) else None
+    measures = component.get("measures") if isinstance(component, dict) else None
+    for measure in measures if isinstance(measures, list) else []:
+        if not isinstance(measure, dict) or measure.get("metric") != "new_coverage":
+            continue
+        raw = _measure_value(measure)
+        try:
+            value = Decimal(str(raw))
+        except InvalidOperation:
+            value = Decimal("NaN")
+        if value.is_finite() and 0 <= value <= 100:
+            return value
+        log.warning("external_reviews.sonarcloud_coverage_unreadable", value=str(raw)[:40])
+    return None
 
 
 async def fetch_sonarcloud_coverage_issues(
@@ -227,7 +254,8 @@ async def fetch_sonarcloud_coverage_issues(
 
     Queries the measures API for coverage metrics and the issues API for
     uncovered-line findings. Returns ``None`` when SonarCloud is not
-    configured or unreachable.
+    configured or unreachable. A report whose ``coverage_pct`` is ``None``
+    means SonarCloud answered without a usable figure.
     """
     if not project_key:
         return None
@@ -260,15 +288,7 @@ async def fetch_sonarcloud_coverage_issues(
         log.warning("external_reviews.sonarcloud_measures_unavailable", pr=pr_number)
         return None
 
-    coverage_pct = Decimal("0")
-    try:
-        for measure in measures_data.get("component", {}).get("measures", []):
-            if measure.get("metric") == "new_coverage":
-                period = measure.get("period", {})
-                coverage_pct = Decimal(str(period.get("value", 0)))
-    except (ValueError, InvalidOperation):
-        log.warning("external_reviews.sonarcloud_measures_parse_failed", exc_info=True)
-
+    coverage_pct = _new_coverage(measures_data)
     findings = _parse_sonarcloud_issues(
         issues_data.get("issues", []) if issues_data else [],
         source="sonarcloud-coverage",
@@ -289,18 +309,41 @@ async def fetch_sonarcloud_coverage_issues(
     )
 
 
-def format_coverage_findings_for_prompt(
-    report: CoverageReport,
-    *,
-    diff_files: list[str] | None = None,
-) -> str:
-    """Format coverage gap data into a test-writing prompt for the LLM agent."""
-    lines: list[str] = []
-    lines.append(
-        f"SonarCloud reports {report.coverage_pct:.1f}% coverage on new code "
-        f"(required >= {report.required_pct:.1f}%). "
-        f"Write tests to close this coverage gap.\n\n"
+def coverage_test_rules(test_cmd: str = "") -> str:
+    """How to write the tests that close a coverage gap: one text for this module's prompt and check_new_code's."""
+    # Backticks would close the inline code span the command sits in.
+    command = " ".join(test_cmd.split()).replace("`", "'")
+    runner = (
+        f" (this project's full test command is `{command}`; use the runner it calls on those files alone)"
+        if command
+        else " with this project's own test runner"
     )
+    return (
+        "How to write the tests:\n"
+        f"1. Extend before adding. {EXTEND_EXISTING_TEST}\n"
+        "2. One call, one test: the ways one call can fail (each exception, each bad input) are cases of one "
+        "parametrized (table-driven) test, not a test each.\n"
+        "3. Check the result: each case asserts what the code returns, raises, writes or sends. Never add a test "
+        "that only makes a line run.\n"
+        "4. Leave what nobody would notice: write no test for a line whose failure no caller, user or operator could "
+        "see (a log call, a branch the public entry points cannot reach), and leave it uncovered. The requirement "
+        "still has to be met: when it cannot be met without such lines, cover the fewest that meet it.\n"
+        f"5. To check your cases, run only the test files you added or changed{runner}. Do not run the whole suite "
+        "for that.\n"
+    )
+
+
+def format_coverage_findings_for_prompt(report: CoverageReport, *, test_cmd: str = "") -> str:
+    """The test-writing prompt for a coverage gap, or "" when the coverage is unknown or meets the requirement."""
+    if report.coverage_pct is None or report.coverage_pct >= report.required_pct:
+        return ""
+    # Rounded down, so a figure just under the requirement never prints as equal to it.
+    shown = report.coverage_pct.quantize(Decimal("0.1"), rounding=ROUND_FLOOR)
+    lines: list[str] = [
+        f"SonarCloud reports {shown}% coverage on new code (required >= {report.required_pct:.1f}%). "
+        "Add tests until the requirement is met, then stop: it is a share of this pull request's new lines, "
+        "not every line.\n\n"
+    ]
 
     if report.findings:
         lines.append("## Uncovered code locations\n\n")
@@ -310,21 +353,13 @@ def format_coverage_findings_for_prompt(
         lines.append("\n")
 
     lines.append(
-        "Instructions:\n"
-        "1. Run `pytest --cov --cov-report=term-missing` to identify uncovered lines\n"
-        "2. For each uncovered code path (especially `except` blocks and error branches):\n"
-        "   - Write a pytest test that exercises the path\n"
-        "   - Use `unittest.mock.patch` to trigger error conditions\n"
-        "   - Name tests descriptively: `test_<function>_<scenario>`\n"
-        "3. Place tests in the appropriate `tests/test_*.py` file\n"
-        "4. Stage and commit with a message like 'test(<scope>): cover uncovered paths in <module>'. "
+        "Find the uncovered new lines in SonarCloud's list above when there is one; otherwise run this project's "
+        "test suite with coverage once to find them.\n\n"
+        f"{coverage_test_rules(test_cmd)}\n"
+        "Stage and commit with a message like 'test(<scope>): cover <what the new cases check>'. "
         f"{_COMMIT_SCOPE_GUIDANCE}\n"
-        "5. Only add tests. Do NOT modify production code unless other findings also require it\n"
+        "Only add or extend tests. Do NOT modify production code unless other findings also require it\n"
     )
-
-    if diff_files:
-        lines.append(f"\nFiles changed in this PR: {', '.join(diff_files)}\n")
-
     return "".join(lines)
 
 
@@ -823,6 +858,7 @@ def format_findings_for_prompt(findings: list[ExternalFinding], *, security: Sec
         "'fix(<scope>): address <tool> finding in <file>'. "
         f"{_COMMIT_SCOPE_GUIDANCE}\n\n"
         "If a finding is a false positive that cannot be fixed, skip it.\n"
-        "Do not modify test files unless the finding specifically targets them.\n"
+        "For the findings above, change a test only when a finding targets one or asks for one. "
+        f"{EXTEND_EXISTING_TEST}\n"
     )
     return "".join(lines)

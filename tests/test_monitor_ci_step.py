@@ -1339,10 +1339,17 @@ class TestMonitorCISonarCloud:
             result = await MonitorCIStep._fetch_sonarcloud_coverage_prompt(ctx, [sonar])
 
         assert "65.0%" in result
-        assert "pytest" in result
+        assert "make test" in result
         assert "sova/core/workflow.py:235" in result
 
-    async def test_fetch_coverage_prompt_coverage_ok(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        ("coverage_pct", "listed"),
+        [(Decimal("85.0"), False), (None, False), (Decimal("85.0"), True)],
+        ids=["met", "unknown", "met-with-a-listed-line"],
+    )
+    async def test_fetch_coverage_prompt_coverage_ok(
+        self, tmp_path: Path, coverage_pct: Decimal | None, listed: bool
+    ) -> None:
         ext = ExternalReviewsConfig(
             enabled=True,
             tools=["sonarcloud"],
@@ -1352,7 +1359,8 @@ class TestMonitorCISonarCloud:
         ctx = _make_ctx(tmp_path, pr_number=10, config=config)
         sonar = _make_ci_check("SonarCloud Code Analysis", passed=False)
 
-        report = CoverageReport(coverage_pct=Decimal("85.0"), required_pct=Decimal("80.0"), findings=[])
+        findings = [ExternalFinding("sonarcloud-coverage", "sova/app.py", 7, "MAJOR", "Uncovered")] if listed else []
+        report = CoverageReport(coverage_pct=coverage_pct, required_pct=Decimal("80.0"), findings=findings)
         with patch(
             "sova.adapters.external_reviews.fetch_sonarcloud_coverage_issues",
             new_callable=AsyncMock,
@@ -1392,7 +1400,6 @@ class TestMonitorCISonarCloud:
         assert error is None
         prompt_arg = mock_invoke.call_args[0][0]
         assert "65.0%" in prompt_arg
-        assert "pytest" in prompt_arg
 
     async def test_invoke_fix_combined_sonar_and_other_failures(self, tmp_path: Path) -> None:
         """When both SonarCloud and other checks fail, logs are fetched for non-Sonar checks only."""

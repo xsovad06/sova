@@ -80,7 +80,10 @@ class TestCheckNewCodeStep:
         assert "50.0% < 80.0%" in result.summary
         assert "not re-measured" in result.summary
         dispatch.assert_awaited_once()
-        assert "sova/mod.py: not run: 6" in dispatch.await_args.args[1]
+        prompt = dispatch.await_args.args[1]
+        assert "sova/mod.py: not run: 6" in prompt
+        assert git(repo, "rev-parse", "main").strip()[:12] in prompt
+        assert "make test" in prompt
 
     async def test_a_finding_one_pass_adds_and_a_later_pass_fixes_is_still_reported(self, repo: Path) -> None:
         _write_below_threshold(repo)
