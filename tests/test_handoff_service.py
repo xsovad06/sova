@@ -818,6 +818,24 @@ class TestExecuteAction:
 
         assert (own.exists(), other.exists()) == (False, True)
 
+    async def test_an_action_of_a_handoff_that_names_no_target_clears_only_the_legacy_file(
+        self, tmp_path: Path
+    ) -> None:
+        from unittest.mock import AsyncMock
+
+        from sova.runs import lifecycle as agent_lifecycle
+
+        control = _control_dir(tmp_path)
+        legacy = _write(control, "handoff.json", next_actions=[_AGENT_ACTION])
+        others = [_write(control, "handoff-1.json", issue="1"), _write(control, "handoff-pr-7.json", pr_number=7)]
+
+        with patch.object(agent_lifecycle, "start_agent", AsyncMock(return_value={"status": "started"})):
+            result = await handoff_store.execute_action("go")
+
+        assert result.outcome is ActionOutcome.STARTED
+        assert not legacy.exists()
+        assert all(f.exists() for f in others)
+
     @pytest.mark.parametrize(
         ("name", "ref", "fields"),
         [("handoff.json", "pr:7", {"pr_number": 7}), ("handoff-1.json", "1", {"issue": "1"})],
