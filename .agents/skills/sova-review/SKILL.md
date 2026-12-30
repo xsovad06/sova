@@ -5,13 +5,13 @@ description: "Review changed code as a senior engineer before pushing. Scores fi
 
 # Code Review
 
-Act as an independent senior software engineer who specializes in code reviews. You are also a domain expert in the project's tech stack and the patterns used in this codebase. Your job is to find real problems, not to nitpick style or add noise.
+Act as an independent senior engineer and a domain expert in the project's tech stack and patterns. Find real problems; do not nitpick style or add noise.
 
 Scope: the arguments provided when this skill is invoked
 
 ## 1. Gather the Diff
 
-Resolve the base branch at runtime, then read the commit structure to understand intent. Each fenced bash block in this command may run in a separate shell, so later blocks re-assign `BASE` rather than relying on it surviving:
+Resolve the base branch, then read the commit structure to understand intent. Later blocks may run in a separate shell, so they re-assign `BASE`:
 
 ```bash
 BASE=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##')
@@ -23,7 +23,7 @@ git log --oneline "origin/$BASE..HEAD"
 Determine the review scope:
 
 - **No arguments**: review all commits on the current branch vs the base branch (`git diff "origin/$BASE"...HEAD`) plus tracked uncommitted changes, staged and unstaged (`git diff HEAD`); list and inspect untracked files separately with `git ls-files --others --exclude-standard`
-- **PR number**: fetch that PR's diff via `gh pr diff <number>`
+- **PR number**: fetch its diff via `gh pr diff <number>`. Only on HTTP 406 `too_large`, read local git (no checkout or `FETCH_HEAD`): with `<base>` and `<sha>` from `gh pr view <number> --json baseRefName,headRefOid`, run `git fetch --no-write-fetch-head --no-tags --no-recurse-submodules --refmap= origin refs/pull/<number>/head "+refs/heads/<base>:refs/remotes/origin/<base>"` and `git cat-file -e "<sha>^{commit}"`, then `git diff -M "origin/<base>...<sha>"` (and `--name-only`). A failed command or empty diff: stop and report, never a clean review
 - **File paths or module names**: focus review on those files only, but still read full diff for context
 - **An `## Issue Acceptance Criteria` block**: review as with no arguments, and check the diff meets each criterion; an unmet one scores at least 7/10
 - **An `## Autonomous Run Limits` block** (autonomous runs only): review as with no arguments, and keep every test run within it
@@ -31,7 +31,7 @@ Determine the review scope:
 ## 2. Read Changed Files in Full
 
 For every file touched in the diff:
-- Read the **entire file** (not just the diff hunk) to understand surrounding context
+- Read the **entire file** (not just the diff hunk) for surrounding context
 - Identify the module's role in the architecture
 - Note any related files that interact with the changed code
 
@@ -58,7 +58,7 @@ Review across these dimensions, in priority order. Reference the project's guide
 - Backward compatibility: does existing behavior still work?
 
 ### Scope and Deletions (Critical)
-A branch forked before another fix landed can silently revert that fix in a rebase or squash, hidden in an otherwise legitimate diff. List every deleted or renamed file, every file losing 20 or more lines, and any uncommitted deletions:
+A branch forked before another fix landed can silently revert that fix in a rebase or squash. List every deleted or renamed file, every file losing 20 or more lines, and any uncommitted deletions:
 
 ```bash
 BASE=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##')
@@ -125,7 +125,7 @@ For each issue found, assign a **fix value score from 1-10**:
 
 Scoring guidance: bump to 3+ (not 1-2) if the finding:
 - Prevents a runtime failure or data corruption
-- Removes code or reduces duplication (less code = fewer bugs)
+- Removes code or reduces duplication
 - Improves error handling (catches specific exceptions, removes silent failures)
 - Fixes a doc inconsistency that misleads contributors or agents
 - Eliminates dead code or unused imports
@@ -210,8 +210,7 @@ This step writes nothing to the knowledge system. If the session taught somethin
 
 ## Rules
 
-- All findings are addressed by default. A finding may only be acknowledged (not fixed) if it is a false positive, not applicable in context, or requires a human decision. Each acknowledged finding must include a one-line justification.
-- Be thorough but not pedantic. Don't flag things that are correct and clear.
+- Address every finding; acknowledge one only under Step 6's exception, with its one-line justification.
 - Search the codebase for existing patterns before suggesting a new one.
 - If a finding requires understanding of business logic you don't have, flag it for human review.
 - Do NOT add comments, docstrings, or type annotations unless they fix a real issue.

@@ -21,11 +21,8 @@ gh pr view <PR_NUMBER> --json title,body,author,state,additions,deletions,files,
 
 # Fill in HEAD_SHA from the headRefOid field above.
 HEAD_SHA="<headRefOid from the metadata just fetched>"
-# Run-unique artifact prefix inside a fresh private temp directory. Several
-# reviews of the same PR can overlap on one machine (a manual review racing an
-# autonomous reviewer, or two retries), and a fixed path keyed only by PR
-# number lets one run's diff/findings/payload overwrite another's mid-flight.
-# mktemp -d creates a directory no other run shares.
+# A private directory per run: reviews of one PR can overlap on this machine,
+# and a path keyed only by the PR number lets one overwrite another's files.
 ARTIFACT_DIR=$(mktemp -d "${TMPDIR:-/tmp}/sova-review-<PR_NUMBER>-XXXXXX")
 ARTIFACT_PREFIX="$ARTIFACT_DIR/review"
 echo "ARTIFACT_PREFIX=$ARTIFACT_PREFIX"
@@ -48,19 +45,34 @@ gh api repos/<OWNER>/<REPO>/pulls/<PR_NUMBER>/reviews --jq '.[] | "\(.user.login
 # CI checks
 gh pr checks <PR_NUMBER>
 
-# Re-check headRefOid immediately after the diff fetch: the two are separate
-# requests, so a push landing between them means the saved diff no longer
-# matches the SHA captured above.
+# Re-check headRefOid after the diff fetch: a push landing between the two
+# requests means the saved diff no longer matches the SHA captured above.
 CURRENT_SHA=$(gh pr view <PR_NUMBER> --json headRefOid --jq '.headRefOid')
 ```
+
+**Diff refused as too large**: only when `gh pr diff` fails with HTTP 406 `too_large`, read the diff from local git at the same commit. It checks out nothing and skips `FETCH_HEAD`, which agents share:
+
+```bash
+ARTIFACT_PREFIX="<the exact value printed above>"
+BASE="<baseRefName>"
+HEAD_SHA="<headRefOid>"
+DIFF="${ARTIFACT_PREFIX}-diff.txt"
+git fetch --no-write-fetch-head --no-tags --no-recurse-submodules --refmap= origin "refs/pull/<PR_NUMBER>/head" "+refs/heads/${BASE}:refs/remotes/origin/${BASE}" &&
+  git cat-file -e "$HEAD_SHA^{commit}" &&
+  git -c core.quotePath=false diff --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ -U3 --inter-hunk-context=0 -M "origin/$BASE...$HEAD_SHA" > "$DIFF" &&
+  git -c core.quotePath=false diff --name-only -M "origin/$BASE...$HEAD_SHA" && [ -s "$DIFF" ] ||
+  { echo "GitHub refused the diff and local git could not read it: STOP" >&2; exit 1; }
+```
+
+If that fails, stop and report it: a missing diff is never a clean review.
 
 Extract: author, linked issue, `headRefOid` (the commit under review; it becomes the `sha` field in Step 6), whether AI-generated (bot prefixes, agent comments).
 
 If `CURRENT_SHA` differs from `HEAD_SHA`, the PR moved mid-fetch: restart this step from the top (re-fetch metadata and diff with a fresh `ARTIFACT_PREFIX`) so the saved SHA actually identifies the diff used to map findings.
 
-Every artifact path referenced in the rest of this command (Steps 6 and 7) is `${ARTIFACT_PREFIX}-<name>` (`-diff.txt`, `-findings.json`, `-thresholds.sh`, `-body.md`, `-payload.json`), never a fixed, shared temp-directory path. Each fenced bash block in this command may run as a separate shell invocation (only the working directory carries over between them, not shell variables), so `ARTIFACT_PREFIX` does not survive from this step's block into Step 6's or Step 7's automatically. Carry the concrete value forward the same way `<PR_NUMBER>`, `<OWNER>`, and `<REPO>` are carried forward: note the exact string this step computed, and re-assign it literally (`ARTIFACT_PREFIX="<that exact value>"`) as the first line of Step 6's and Step 7's bash blocks before anything else in those blocks references it.
+Every artifact path in Steps 6 and 7 is `${ARTIFACT_PREFIX}-<name>`, never a fixed, shared path. Each fenced bash block may run in a separate shell, where no variable of an earlier block survives: note the exact string printed above and re-assign it literally (`ARTIFACT_PREFIX="<that exact value>"`) as the first line of each later block that uses it.
 
-**CI failures do NOT block the review.** If CI checks are failing, note the failures briefly in the review summary (what failed, likely cause if obvious) but proceed with the full code review. A PR with failing CI still needs its code reviewed.
+**CI failures do NOT block the review.** If CI checks are failing, note the failures briefly in the review summary (what failed, likely cause if obvious) but proceed with the full code review.
 
 ## 1.5. Catalog Existing Bot Findings (if external reviews are configured)
 
@@ -174,8 +186,7 @@ With no linked issue or no criteria section, say so in the summary and record no
 Collect your findings into a JSON object. Save it to a temporary file:
 
 ```bash
-# ARTIFACT_PREFIX must equal the exact value computed in Step 1 (this block
-# does not inherit shell variables from that step's block; re-enter it here).
+# ARTIFACT_PREFIX must equal the exact value computed in Step 1.
 ARTIFACT_PREFIX="<the exact value computed in Step 1>"
 cat > "${ARTIFACT_PREFIX}-findings.json" <<'REVIEW_JSON'
 {
@@ -272,8 +283,7 @@ reads the text back out of the inline comment. Both artifacts are read with
 still builds: only line structure matters for the inline comments.
 
 ```bash
-# ARTIFACT_PREFIX must equal the exact value computed in Step 1 (this block
-# does not inherit shell variables or functions from an earlier block).
+# ARTIFACT_PREFIX must equal the exact value computed in Step 1.
 ARTIFACT_PREFIX="<the exact value computed in Step 1>"
 # Set EVENT based on your verdict above: APPROVE, REQUEST_CHANGES or COMMENT
 export EVENT=REQUEST_CHANGES

@@ -37,6 +37,17 @@ The GitHub adapter centralizes this in a private `_gh()` method so every call in
 - **`gh pr create` returns plain text (URL), not JSON**: parse PR number from the URL path
 - **`gh pr edit --title/--body` requires `read:org`/`read:discussion` scope, even for a title-only edit**: `gh pr edit` resolves suggested reviewers/labels via a GraphQL query that touches organization fields regardless of which flags you pass, so it fails the same way whether you edit title, body, or both together. The error text varies by `gh` version: sometimes the short `missing required scopes [read:org]`, sometimes a longer per-field GraphQL error naming `login`/`name`/`slug` fields and the scopes each requires. Either way, the fix is the same: use the REST API instead. `gh api -X PATCH repos/<owner>/<repo>/pulls/<number> -f title="..."` needs only `repo` scope. For the body, `-F body=@<file>` reads the value directly from a file (`-F`, capital, not `-f`) and handles multi-line markdown without any quoting or a separate `--input file.json` JSON wrapper: `gh api repos/<owner>/<repo>/pulls/<number> -X PATCH -F body=@/tmp/pr-body.md`. Combine title and body in one call by passing both flags together, or split into two calls if that is simpler to script.
 
+### Very Large PR Diffs
+
+GitHub answers `gh pr diff` with HTTP 406 and the error code `too_large` above 20,000 diff lines (context lines count) or 300 files, `--name-only` included. `get_pr_diff()` and `get_pr_files()` (`sova/git/pr.py`) raise `PRDiffTooLargeError` for that answer only, told by the status and the code rather than the wording; it is a `RuntimeError`, so a caller that does not care sees an ordinary failure.
+
+On that error alone the reviewer takes both the patch and the file list from local git (`read_local_pr_diff()`, `sova/git/diff.py`):
+
+- It fetches `refs/pull/<N>/head` and the PR's own base branch from `origin`, then diffs the merge base against the head SHA the run already holds, checked by its SHA. Only `refs/remotes/origin/<base>` moves: `FETCH_HEAD` is neither written nor read, since agents share one repository.
+- A fetch that fails twice (another agent's fetch may hold the same ref; one that timed out is not retried), an unknown or absent head, a missing merge base, a failing `git diff` and an empty result each fail the run with "GitHub refused the diff ... as too large and the local copy could not be read". An older `origin/<base>` is never used instead: it could show other people's changes.
+- The log tells such a review from a normal one: `reviewer.diff_read_from_local_git`, or `reviewer.local_diff_failed` with the failure state.
+- The diff is split and budgeted like any other, so expect many parts (about 20 for 2 MB). The "pull request files" API is no substitute: it leaves out the patch of a large file.
+
 ### PR Reviews vs Comments
 
 | Method | API | Result |
