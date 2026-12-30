@@ -155,6 +155,7 @@ async def _crash_recovery_cleanup(agent: AgentState) -> None:
                 pr=agent.pr_number,
                 failed=merged.failed,
                 labels_left=merged.labels_left,
+                labels_missing=merged.labels_missing,
             )
         return
 

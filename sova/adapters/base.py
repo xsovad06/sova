@@ -7,9 +7,11 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import NamedTuple
 
 from sova.adapters.priority import Priority
 from sova.config.loader import load_config
+from sova.config.models import EXCLUSIVE_LABELS_BY_KEY
 from sova.llm.egress import EgressMode, filter_egress
 from sova.utils.logging import get_logger
 
@@ -69,6 +71,20 @@ class TaskState(StrEnum):
 # HUMAN_ONLY and NEEDS_SPEC are a person's call and ON_QA and DONE are past review;
 # transition_state() replaces every state label, so moving those would erase that call.
 IN_REVIEW_FROM = frozenset({TaskState.BACKLOG, TaskState.TRIAGED, TaskState.RESEARCHED, TaskState.IN_PROGRESS})
+
+# The states a person sets to keep SOVA from starting on an issue, the one that decides first.
+PERSONS_CALL_STATES = (TaskState.HUMAN_ONLY, TaskState.NEEDS_SPEC)
+# The labels that decide what an issue is owed after review: the person's calls and the suitability verdicts.
+REVIEW_RETURN_LABELS = frozenset(EXCLUSIVE_LABELS_BY_KEY.values()) | {"agent:needs-spec"}
+
+
+class ReviewReturn(NamedTuple):
+    """What an issue is owed once it leaves review, and what the read behind that saw."""
+
+    # The ``PERSONS_CALL_STATES`` to put back, in that order.
+    owed: tuple[TaskState, ...] = ()
+    # The ``REVIEW_RETURN_LABELS`` the issue carried, so a writer can tell that one changed since.
+    carried: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -214,6 +230,15 @@ class TaskAdapter(ABC):
         *accept_label* is the label with which a maintainer accepts an issue from an outsider (empty: none).
         """
         return OriginCheck(trusted=False, reason="the tracker reports no issue origin")
+
+    # Async without awaiting: the default answers at once, but callers await every adapter's override.
+    async def states_taken_by_review(self, task_id: str) -> ReviewReturn | None:  # NOSONAR(S7503)
+        """The ``PERSONS_CALL_STATES`` the task is owed once it leaves review; None when unreadable.
+
+        A person's start on the task's PR replaces such a state with IN_REVIEW; one a person has since given up is
+        not owed. Empty by default: only a GitHub issue is moved that way.
+        """
+        return ReviewReturn()
 
     @abstractmethod
     async def list_tasks(self, filters: TaskFilters | None = None) -> list[Task]:

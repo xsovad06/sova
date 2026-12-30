@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from sova.adapters.base import Task, TaskState
+from sova.adapters.base import ReviewReturn, Task, TaskState
 from sova.config.models import IntegrationConfig
 from sova.git.merge import (
     _MERGED_STRIP_LABELS,
@@ -437,13 +437,20 @@ def _removed_labels(calls: list[tuple[str, ...]]) -> list[tuple[str, str]]:
     return removed
 
 
-def _state_adapter(states: dict[str, TaskState]) -> AsyncMock:
-    """An adapter whose transition_state_if() judges *states* (an issue it lacks raises) and records its moves."""
+def _state_adapter(
+    states: dict[str, TaskState], taken: tuple[TaskState, ...] | None = (), *, labels: tuple[str, ...] = ()
+) -> AsyncMock:
+    """An adapter whose transition_state_if() judges *states* (an issue it lacks raises) and records its moves.
+
+    *taken* is what states_taken_by_review() says every issue is owed (it saw none carried), and *labels* what every
+    issue carries at the write.
+    """
     adapter = AsyncMock()
     adapter.moves = []
+    adapter.states_taken_by_review.return_value = None if taken is None else ReviewReturn(taken)
 
     async def move(issue: str, new_state: TaskState, eligible: Callable[[Task], bool]) -> tuple[Task, bool]:
-        task = Task(id=issue, title="", state=states[issue])
+        task = Task(id=issue, title="", state=states[issue], labels=list(labels))
         moved = eligible(task)
         if moved:
             adapter.moves.append((issue, new_state))
@@ -527,6 +534,109 @@ class TestHandleMergedPrIssues:
 
         assert outcome == MergedIssues(failed=["1"], returned=["2"], labels_left={"2": ("sova:approved",)})
 
+    @pytest.mark.parametrize(
+        "taken",
+        [
+            pytest.param((TaskState.HUMAN_ONLY,), id="human-only"),
+            pytest.param((TaskState.NEEDS_SPEC,), id="needs-spec"),
+            pytest.param((TaskState.HUMAN_ONLY, TaskState.NEEDS_SPEC), id="both"),
+        ],
+    )
+    async def test_a_part_of_issue_goes_back_to_the_persons_call_its_review_took(
+        self, taken: tuple[TaskState, ...]
+    ) -> None:
+        """#1587 went to triaged, so nothing said any more that it was meant for a person (#1863)."""
+        fake_run, calls = _fake_gh("Part of #779", labels={"779": ["sova:approved"]})
+        adapter = _state_adapter({"779": TaskState.IN_REVIEW}, taken)
+        with patch("sova.git.merge.list_open_prs", new=AsyncMock(return_value=[])):
+            outcome = await _handle(fake_run, adapter=adapter)
+
+        assert outcome == MergedIssues(restored={"779": taken})
+        assert adapter.moves == [("779", taken[0])]
+        # One write sets one state label, so the second of two is added after it.
+        assert [c.args for c in adapter.add_label.await_args_list] == [("779", "agent:needs-spec")] * (len(taken) - 1)
+        assert _removed_labels(calls) == [("779", "sova:approved")]
+
+    @pytest.mark.parametrize(
+        ("state", "expected"),
+        [
+            pytest.param(TaskState.IN_REVIEW, "failed", id="in-review"),
+            pytest.param(TaskState.HUMAN_ONLY, "part_of", id="nothing-to-decide"),
+        ],
+    )
+    async def test_an_unreadable_label_history_leaves_the_issue_in_review(
+        self, state: TaskState, expected: str
+    ) -> None:
+        """Guessing triaged is what lets SOVA start on a person's issue; a second --apply tries again."""
+        fake_run, calls = _fake_gh("Part of #779", labels={"779": ["sova:approved"]})
+        adapter = _state_adapter({"779": state}, taken=None)
+        with patch("sova.git.merge.list_open_prs", new=AsyncMock(return_value=[])):
+            outcome = await _handle(fake_run, adapter=adapter)
+
+        assert outcome == MergedIssues(**{expected: ["779"]})
+        assert adapter.moves == []
+        assert _removed_labels(calls) == []
+
+    @pytest.mark.parametrize(
+        ("carried", "labels", "refused"),
+        [
+            pytest.param((), ("agent:needs-spec",), True, id="added-since"),
+            pytest.param(("agent:needs-spec",), (), True, id="removed-since"),
+            pytest.param((), ("agent:ready",), True, id="ready-chosen-since"),
+            pytest.param(("agent:needs-spec",), ("agent:needs-spec",), False, id="unchanged"),
+        ],
+    )
+    async def test_a_label_changed_since_the_history_read_refuses_the_write(
+        self, carried: tuple[str, ...], labels: tuple[str, ...], refused: bool
+    ) -> None:
+        fake_run, calls = _fake_gh("Part of #779", labels={"779": ["sova:approved"]})
+        adapter = _state_adapter({"779": TaskState.IN_REVIEW}, labels=labels)
+        adapter.states_taken_by_review.return_value = ReviewReturn((TaskState.NEEDS_SPEC,), frozenset(carried))
+        with patch("sova.git.merge.list_open_prs", new=AsyncMock(return_value=[])):
+            outcome = await _handle(fake_run, adapter=adapter)
+
+        if refused:
+            assert outcome == MergedIssues(failed=["779"])
+            assert adapter.moves == []
+            assert _removed_labels(calls) == []
+        else:
+            assert outcome == MergedIssues(restored={"779": (TaskState.NEEDS_SPEC,)})
+            assert adapter.moves == [("779", TaskState.NEEDS_SPEC)]
+
+    async def test_an_issue_out_of_review_gets_no_second_label(self) -> None:
+        fake_run, _ = _fake_gh("Part of #779")
+        adapter = _state_adapter({"779": TaskState.TRIAGED}, (TaskState.HUMAN_ONLY, TaskState.NEEDS_SPEC))
+        with patch("sova.git.merge.list_open_prs", new=AsyncMock(return_value=[])):
+            outcome = await _handle(fake_run, adapter=adapter)
+
+        assert outcome == MergedIssues(part_of=["779"])
+        assert adapter.moves == []
+        assert adapter.add_label.await_args_list == []
+
+    async def test_an_issue_another_open_pr_links_costs_no_history_read(self) -> None:
+        fake_run, _ = _fake_gh("Part of #779")
+        adapter = _state_adapter({"779": TaskState.IN_REVIEW}, taken=None)
+        with patch("sova.git.merge.list_open_prs", new=AsyncMock(return_value=[{"number": 9, "body": "Part of #779"}])):
+            outcome = await _handle(fake_run, adapter=adapter)
+
+        assert outcome == MergedIssues(part_of=["779"])
+        adapter.states_taken_by_review.assert_not_awaited()
+
+    async def test_a_second_label_that_cannot_be_put_back_is_a_failure(self) -> None:
+        fake_run, _ = _fake_gh("Part of #779, part of #780")
+        adapter = _state_adapter(
+            {"779": TaskState.IN_REVIEW, "780": TaskState.IN_REVIEW}, (TaskState.HUMAN_ONLY, TaskState.NEEDS_SPEC)
+        )
+        adapter.add_label.side_effect = [RuntimeError("gh down"), None]
+        with patch("sova.git.merge.list_open_prs", new=AsyncMock(return_value=[])):
+            outcome = await _handle(fake_run, adapter=adapter)
+
+        assert outcome == MergedIssues(
+            restored={"779": (TaskState.HUMAN_ONLY,), "780": (TaskState.HUMAN_ONLY, TaskState.NEEDS_SPEC)},
+            labels_missing={"779": ("agent:needs-spec",)},
+        )
+        assert outcome.has_failures
+
     async def test_on_qa_applies_to_closing_issues_only(self) -> None:
         fake_run, calls = _fake_gh("Fixes #5\n\n## Issue\nPart of #6")
         outcome = await _handle(fake_run, post_merge_state="on_qa")
@@ -554,7 +664,9 @@ class TestHandleMergedPrIssues:
             failed=["3"],
             part_of=["7"],
             returned=["8"],
+            restored={"9": (TaskState.HUMAN_ONLY,), "10": (TaskState.HUMAN_ONLY, TaskState.NEEDS_SPEC)},
             labels_left={"2": ("sova:block",), "4": None},
+            labels_missing={"9": ("agent:needs-spec",)},
         )
         assert outcome.describe("done") == [
             "issue #1 moved to done",
@@ -563,7 +675,10 @@ class TestHandleMergedPrIssues:
             "issue #3 not updated (see log)",
             "issue #2 still labeled sova:block: remove by hand",
             "issue #4 labels unreadable: workflow labels may remain, remove them by hand",
+            "issue #9 lost agent:needs-spec: add by hand",
             "issue #8 left open (Part of): back to triaged",
+            "issue #9 left open (Part of): back to human-only",
+            "issue #10 left open (Part of): back to human-only and needs-spec",
             "issue #7 left open (Part of): state unchanged",
         ]
         assert outcome.has_failures
