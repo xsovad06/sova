@@ -18,6 +18,7 @@ from sova.core.steps import (
     without_retired_steps,
 )
 from sova.utils.logging import get_logger
+from sova.work.state import run_action
 
 log = get_logger(component="dashboard.agent_progress")
 
@@ -107,6 +108,11 @@ def on_address_review(current_step: str | None, pr_number: int | None) -> bool:
 
 _STANDALONE_ROLES = frozenset({"reviewer", "planner"})
 _RESEARCHER_ONLY = frozenset({"fetch_task", "research"})
+
+
+def started_run_label(role: str | None, pr_number: int | None) -> str:
+    """What the dashboard calls a run started as *role*: a developer run given a PR addresses its review."""
+    return run_action(role, _detect_pipeline(None, role, pr_number)[1]).label
 
 
 def _detect_pipeline(
