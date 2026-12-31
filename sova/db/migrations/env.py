@@ -20,7 +20,9 @@ from sova.db.models import Base
 from sova.db.session import _get_database_url
 
 config = context.config
-if config.config_file_name is not None:
+# Only for the `alembic` command: fileConfig() replaces the root logger's handlers, so a server that migrated a database
+# at its start would lose its log file's library messages and print the rest of its life in Alembic's format.
+if config.config_file_name is not None and config.attributes.get("connection") is None:
     # Keep loggers created before a migration (httpx, the app's own) alive: the default disables them process-wide.
     fileConfig(config.config_file_name, disable_existing_loggers=False)
 
