@@ -2,7 +2,7 @@
   "version": 1,
   "commands": {
     "address-pr.md": {
-      "hash": "8f1df3c2166450c8",
+      "hash": "b541d5c533623c4f",
       "managed": true
     },
     "after-merge.md": {
@@ -34,7 +34,7 @@
       "managed": true
     },
     "develop.md": {
-      "hash": "b84dc869e7336a4d",
+      "hash": "06266a1ee295ef28",
       "managed": true
     },
     "extract-knowledge.md": {
@@ -94,7 +94,7 @@
       "managed": true
     },
     "simplify.md": {
-      "hash": "8f736cee95b52539",
+      "hash": "f4ba0ff5a04bd1a4",
       "managed": true
     },
     "spec.md": {

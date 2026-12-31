@@ -211,7 +211,17 @@ This command runs as a headless agent. You MUST execute every step below through
 
    **Before starting**: run `git fetch origin || { echo "Fetch failed: STOP" >&2; exit 1; }`, then verify `git branch --show-current` equals `headRefName`. If not, STOP: never reset commits while on the wrong branch.
 
-   a. Run the project's linter and tests (see CLAUDE.md for commands). All must pass before proceeding. If the project has pre-push invariant scripts (`invariants/*.sh`), run them too, re-assigning `BASE` first as in step 2 (`for s in invariants/*.sh; do bash "$s" . "$BASE" || echo "FAIL: $s"; done`) and fix every failure: a commit-format or prose invariant that fails only at push time costs a full squash cycle. Never bypass a failing hook with `--no-verify`.
+   a. Run the project's fast check, skipping only when an identical check already passed earlier in this autonomous pipeline cycle for this exact worktree state (never outside the autonomous pipeline):
+      ```bash
+      if sova checks should-skip "{{ fast_check_cmd }}"; then
+        echo "Check already passed for this worktree state earlier in the pipeline cycle; skipping re-run."
+      else
+        {{ fast_check_cmd }} && { sova checks record "{{ fast_check_cmd }}" --passed || true; }
+      fi
+      ```
+      A check that runs must pass before proceeding: fix a failure and run the block again. If the output says `NOT RUN` (another full check was running on this machine), do not run the block again: run only the tests for the files you changed, fix any failure before proceeding, and report the check as not run, never as passing. The whole suite for the fixed head runs in CI.
+
+      If the project has pre-push invariant scripts (`invariants/*.sh`), run them too, re-assigning `BASE` first as in step 2 (`for s in invariants/*.sh; do bash "$s" . "$BASE" || echo "FAIL: $s"; done`) and fix every failure: a commit-format or prose invariant that fails only at push time costs a full squash cycle. Never bypass a failing hook with `--no-verify`.
 
    b. Record the fork point and the original commits for replay, before anything else touches history. The reset below targets the fork point (`git merge-base`), never `origin/$BASE` itself: if the base branch moved since this branch was last rebased, re-committing the branch's tree on top of the newer base would silently revert everything the base gained in between. Step 11 rebases afterwards.
       ```bash

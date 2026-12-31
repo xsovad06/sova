@@ -16,9 +16,9 @@ would claim a full-check pass for content the full check never ran against.
 Reuse is content-addressed (a hash of the merge base, the content of every
 changed or untracked file, and the check command itself) and scoped to
 autonomous pipeline invocations only via ``PIPELINE_STAGE_ENV_KEY``: a
-standalone ``/develop``, ``/simplify``, ``/review``, or ``/pr`` invocation never sees that env var, so
+standalone ``/develop``, ``/simplify``, ``/review``, ``/address-pr`` or ``/pr`` invocation never sees that env var, so
 ``should_skip()`` always returns False for it and the command runs its documented check: the configured fast
-check for develop, simplify and review (their own command text, falling back to the full check when no fast
+check for develop, simplify, review and address-pr (their own command text, falling back to the full check when no fast
 check is configured), the full check for ``pr.md``.
 DevelopStep's inner check loop is the one in-process caller: it uses
 ``has_recorded_pass()`` for its first run only, since it is itself the

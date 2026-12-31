@@ -1,7 +1,7 @@
 {
   "version": "0.2.0",
   "source_hashes": {
-    "sova/commands/data/commands/develop.md": "68b66570f35840a1ab625228e088abdf0b79b5a8bf7e6e5a140b45d7fefc0c70",
+    "sova/commands/data/commands/develop.md": "6c801d3dcb4e4c3de4dddb4494fa845a8ebb4fd74d96fcf00ea2e55b30f4d05b",
     "sova/commands/data/commands/spec.md": "2f3f8b4fcb03ad1c50d0070c9a6534391e7323f9be1b4414d723cf4f0f9b10a3",
     "sova/commands/data/commands/review.md": "ff02ef378b9a8b1987f0b021a64147c9d43b24ae4bea196820805c0732245fe6",
     "sova/commands/data/commands/pr.md": "173066e0a3bbb9cfe44479fad60b4ca6914b2d039133dd9dd7afc6e9b551a595",

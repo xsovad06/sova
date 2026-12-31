@@ -34,25 +34,11 @@ _SLACK_CHARS = 1_000
 # Command file name -> cap. Only files over _DEFAULT_COMMAND_CAP belong here. Lower an entry in
 # the same diff as any cut, and delete it once the file is at or under the default.
 _COMMAND_CAPS: dict[str, int] = {
-    # Issue #1361 lowered this from 40,000: dropping the per-round cookbook append freed more than the
-    # no-double-dash rule on replies and summary comments added.
-    # Issue #1479 raised this by 1,500 for step 18: the closing summary, recorded before the report on every exit
-    # through `sova handoff-summary` (the summary goes through a quoted heredoc, never a shell word).
-    # Issue #1662 raised this by 400: in a person's run (`SOVA_OPERATOR_START`) every reviewer's comment is assessed
-    # as an unverified claim, so a newly encountered reviewer needs no allowlist edit.
-    # Raised by 350 for the `SOVA_OPERATOR_START` exception in the identity check: a person's Address PR from the
-    # dashboard goes ahead on a PR another login opened, and the command must not stop that run late. The
-    # exception is a shell test of an environment variable, so text read from GitHub cannot imitate it.
-    # Issue #1322 added about 1,150 characters for dependency-bot PRs: the bot exception in the identity check,
-    # the Dependabot caveats in the guard summary, and the rule never to revert a bump that itself breaks CI (no
-    # retry spent on it, straight to the closing summary and the report).
-    # Issue #1176 moved the round's writes into `sova finish-address`; its CI-fix loop (`--amend-round`) and the
-    # rewritten-summary and no-checks rules take about 300 characters of that saving back.
-    # Issue #1669 raised this by 200: a declined thread with a reason is now answered and resolved, so the
-    # dispositions and phase 1 steps state that its `reply` is the reason and that it closes as declined, not fixed.
-    # Issue #1724 raised this by 400 for the rule that a PR body changes only through `sova pr set-body`, after
-    # an empty file written back with `gh api -X PATCH` dropped PR #1715's closing link.
-    "address-pr.md": 41_700,  # #1777: a CI wait's exit 1 also means unreadable or a moved head
+    # Carries the closing summary, the `SOVA_OPERATOR_START` identity exception (an env test that text read from
+    # GitHub cannot imitate), dependency-bot and CI-fix rules (#1322, #1176), declined-thread replies (#1669),
+    # `sova pr set-body` (#1724: a raw PATCH dropped a closing link), the CI wait's exit 1 that also means
+    # unreadable or a moved head (#1777) and, as the latest raise, the guarded fast check (#1862).
+    "address-pr.md": 42_500,
     "find-task.md": 15_500,
     # Raised from the #1363 target of 24,000 by 2,500 for folding open issues before filing: the fold search,
     # the fold comment posted only after confirmation, and the separate `folded=` and `deferred=` tracker

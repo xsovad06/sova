@@ -204,9 +204,9 @@ REGISTRY: list[SettingMeta] = [
     SettingMeta(
         "fast_check_cmd",
         "Fast check command",
-        "Quicker check the develop, simplify and review commands run instead of the full check, which the "
-        "pipeline runs once in the develop step (e.g. make ci-fast). Set it to get that single full run: "
-        "if empty, they run the check command (or lint + test when that is empty too)",
+        "Quicker check the develop, simplify, review and address-pr commands run instead of the full check "
+        "(e.g. make ci-fast). The pipeline runs the full check once in the develop step; after address-pr fixes, "
+        "CI runs it. If empty, they run the check command (or lint + test when that is empty too)",
         "project",
     ),
     SettingMeta(
