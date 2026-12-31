@@ -10,8 +10,11 @@ from sova.adapters.priority import Priority
 # The planner always assigns an explicit priority, so UNDEFINED ("no priority label present") is excluded by
 # design here, not by omission in the prompt.
 PLANNER_PRIORITY_CHOICES: tuple[str, ...] = tuple(p.value for p in Priority if p is not Priority.UNDEFINED)
+# No epic: a proposal is work for one pull request, and nobody can start an epic.
 PLANNER_TYPE_CHOICES: tuple[str, ...] = tuple(
-    label["name"].removeprefix("type: ") for label in REQUIRED_LABELS if label["name"].startswith("type: ")
+    label["name"].removeprefix("type: ")
+    for label in REQUIRED_LABELS
+    if label["name"].startswith("type: ") and label["name"] != "type: epic"
 )
 
 MAX_GOAL_CHARS = 2000

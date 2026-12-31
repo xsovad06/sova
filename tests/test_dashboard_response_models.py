@@ -27,7 +27,7 @@ from tests.conftest import restored_default_project
 # The broader ratchet also counts parametrized mappings (18), lists of mappings and API routes with no response model:
 # 185 when typing the Agents page routes began, 184 once ``GET /agents/next-tasks`` got ``NextTasksResponse``,
 # 183 when ``GET /quota/pr-queue`` was removed.
-UNTYPED_ROUTE_CEILING = 176
+UNTYPED_ROUTE_CEILING = 171
 
 _MAPPING_ORIGINS = (dict, collections.abc.Mapping, collections.abc.MutableMapping)
 # JSON-schema-less API prefixes: a ``-> Response`` route under them still counts, since it is an API answer.

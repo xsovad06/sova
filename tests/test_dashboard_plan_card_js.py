@@ -6,28 +6,35 @@ The shipped modules run against a fake DOM and fetch, with their sibling modules
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
+from html import unescape
 from pathlib import Path
 
 import pytest
 
-_AGENTS_JS = Path(__file__).parent.parent / "sova" / "dashboard" / "static" / "js" / "pages" / "agents"
+_JS = Path(__file__).parent.parent / "sova" / "dashboard" / "static" / "js"
+_AGENTS_JS = _JS / "pages" / "agents"
+_ACTION_STATE_JS = _JS / "core" / "action-state.js"
 
 pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node is a dev requirement for dashboard JS tests")
 
 _STUBS = {
     "agents/actions.js": "export const actions = {};\n"
     "export function registerActions(map) { Object.assign(actions, map); }\n"
-    'export function actionAttrs(name) { return ` data-action="${name}"`; }\n',
+    "export function actionAttrs(name, args) {\n"
+    '  return ` data-action="${name}"` + (args ? ` data-args="${escapeHtml(JSON.stringify(args))}"` : "");\n}\n',
     "agents/log-viewer.js": "export function updateLogTabs() {}\nexport function _autoOpenLogsIfIdle() {}\n",
     "agents/live-status.js": "export async function checkInterrupted() {}\n",
     "work/board.js": "export async function loadBoard() {}\n",
 }
 
 _PRELUDE = r"""
+import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-const [modDir, inputJson] = process.argv.slice(2);
+import vm from 'node:vm';
+const [modDir, actionState, inputJson] = process.argv.slice(2);
 const input = JSON.parse(inputJson);
 const nodes = new Map();
 function node(id) {
@@ -44,19 +51,25 @@ function node(id) {
   }
   return nodes.get(id);
 }
-// The card's checkboxes: new ones, ticked as drawn, each time its body is written.
-let boxes = [], html = '';
+// The card's checkboxes and status lines: new ones, as drawn, each time its body is written.
+let boxes = [], statuses = [], html = '';
 Object.defineProperty(node('planner-plan-body'), 'innerHTML', {
   get: () => html,
   set(value) {
     html = value;
     boxes = [...value.matchAll(/<input type="checkbox"( checked)?[^>]* data-idx="(\d+)"/g)]
       .map(([, checked, index]) => ({ checked: !!checked, getAttribute: () => index }));
+    statuses = [...value.matchAll(/data-plan-status="([^"]*)"/g)]
+      .map(([, key]) => ({ key, innerHTML: '', getAttribute: () => key }));
   },
 });
+const status = (key) => statuses.find((s) => s.key.startsWith(key))?.innerHTML.replace(/<[^>]*>/g, '');
 node('planner-proposals').querySelectorAll = () => boxes;
 const offered = () => boxes.map((b) => [Number(b.getAttribute('data-idx')), b.checked]);
-globalThis.document = { getElementById: node, createElement: () => node(Symbol('new')), activeElement: null };
+globalThis.document = {
+  getElementById: node, createElement: () => node(Symbol('new')), activeElement: null, addEventListener() {},
+  querySelectorAll: () => statuses,
+};
 globalThis.window = {};
 globalThis.apiUrl = (p) => p;
 globalThis.pageUrl = (p) => p;
@@ -73,6 +86,7 @@ globalThis.renderStatusBadge = (s) => s;
 globalThis.renderSectionError = (id, message) => { node(id).innerHTML = 'ERROR ' + message; };
 globalThis.getErrorDetail = async (res) => (await res.json()).detail;
 globalThis.showToast = () => {};
+vm.runInThisContext(readFileSync(actionState, 'utf8'));
 const reply = (status, body) => ({ ok: status < 400, status, json: async () => body, clone() { return this; } });
 const load = (name) => import(pathToFileURL(`${modDir}/${name}`).href);
 const settle = () => new Promise((r) => setTimeout(r, 20));
@@ -92,7 +106,11 @@ def _run(tmp_path: Path, scenario: str, data: object = None) -> dict:
     script = tmp_path / "runner.mjs"
     script.write_text(_PRELUDE + scenario + _EPILOGUE, encoding="utf-8")
     done = subprocess.run(
-        ["node", str(script), str(modules), json.dumps(data)], capture_output=True, text=True, timeout=30, check=False
+        ["node", str(script), str(modules), str(_ACTION_STATE_JS), json.dumps(data)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
     )
     assert done.returncode == 0, done.stderr
     return json.loads(done.stdout)
@@ -113,13 +131,29 @@ _PLAN = {
             "reason": "r",
         },
     ],
-    "operator_track": [],
+    "operator_track": [{"issue": 4, "title": "four", "after": [], "reason": "r", "prompt": f"Work on #4 {_X}"}],
     "waiting": [{"issue": 3, "title": "three", "reason": f"held {_X}"}],
     "corrections": [{"issue": 3, "rule": f"rule {_X}"}],
     "proposals": [
-        {"title": f"new {_X}", "description": "d", "priority": "low", "rationale": f"why {_X}", "created_issue": ""},
-        {"title": "made", "description": "d", "priority": "low", "rationale": "", "created_issue": "51"},
+        {
+            "title": f"new {_X}",
+            "description": "d",
+            "priority": "low",
+            "rationale": f"why {_X}",
+            "created_issue": "",
+            "quality_score": 6,
+        },
+        {
+            "title": "made",
+            "description": "d",
+            "priority": "low",
+            "rationale": "",
+            "created_issue": "51",
+            "quality_score": None,
+        },
     ],
+    "max_quality_score": 8,
+    "queue": [9, 2],
 }
 
 _CARD = r"""
@@ -135,14 +169,19 @@ def test_the_card_shows_every_part_of_the_plan_with_its_text_escaped(tmp_path: P
     html = _run(tmp_path, _CARD, {"status": 200, "body": {"plan": _PLAN}})["html"]
 
     assert "<img src=x" not in html
-    # Goal, summary, a title, two reasons, a correction, a proposal and its rationale.
-    assert html.count("&lt;img src=x") == 8
+    # Goal, summary, a title, two reasons, a prompt, a correction, a proposal and its rationale.
+    assert html.count("&lt;img src=x") == 9
     assert "Start now" in html
     assert "Start after</span> #1, PR #40" in html
     assert "SOVA corrected 1 thing" in html
     assert html.count('type="checkbox"') == 1, "a proposal that became an issue is not offered again"
     assert "created #51" in html
-    assert "submit-planner-issues" in html
+    assert html.count("Quality score") == 1
+    assert "Quality score 6/8" in html
+    # Everything the card offers to do: nothing in it starts an agent.
+    assert re.findall(r'data-action="([^"]+)"', html) == ["use-plan-order", "work-copy-prompt", "submit-planner-issues"]
+    (args,) = re.findall(r'data-action="work-copy-prompt" data-args="([^"]*)"', html)
+    assert json.loads(unescape(args)) == [4, None, f"Work on #4 {_X}"]
 
     unrecorded = {**_PLAN, "run_id": None}
     html = _run(tmp_path / "unrecorded", _CARD, {"status": 200, "body": {"plan": unrecorded}})["html"]
@@ -167,7 +206,7 @@ def test_no_plan_hides_the_card_and_an_unreadable_one_says_so(
 
 def _with_proposals(*created: str, run_id: int = 7) -> dict:
     """A plan with one proposal per item, which became that issue ("" for none)."""
-    proposal = {"title": "p", "description": "d", "priority": "low", "rationale": ""}
+    proposal = {"title": "p", "description": "d", "priority": "low", "rationale": "", "quality_score": 6}
     return {**_PLAN, "run_id": run_id, "proposals": [{**proposal, "created_issue": number} for number in created]}
 
 
@@ -209,24 +248,49 @@ out.unlocked = !node('planner-create').disabled;
     assert out == {"offered": offered, "redrawn": redrawn, "locked": reloaded is None, "unlocked": True}
 
 
+_NOT_RECORDED = (
+    "The stored plan does not show this issue. If it is offered again, do not create it a second time",
+    "Not on the project board: adding it failed",
+)
+
+
 @pytest.mark.parametrize(
-    ("loads", "offered"),
+    ("loads", "answer", "offered", "status"),
     [
-        pytest.param({"during": _with_proposals("", "", "")}, [[1, False]], id="answered-during-the-create"),
-        pytest.param({"after": _with_proposals("", "", "")}, [[1, False]], id="answered-after-it"),
-        pytest.param({"during": _with_proposals("", "", "52")}, [[1, False]], id="with-another-tabs-issue"),
-        pytest.param({"during": _with_proposals("", run_id=8)}, [[0, True]], id="a-newer-runs-plan"),
+        pytest.param(
+            {"during": _with_proposals("", "", "")}, {}, [[1, False]], "Created #51, #52", id="answered-during-it"
+        ),
+        pytest.param({"after": _with_proposals("", "", "")}, {}, [[1, False]], "Created #51, #52", id="after-it"),
+        pytest.param(
+            {"during": _with_proposals("", "", "52")}, {}, [[1, False]], "Created #51, #52", id="another-tabs-issue"
+        ),
+        pytest.param(
+            {"during": _with_proposals("", run_id=8)}, {}, [[0, True]], "Created #51, #52", id="a-newer-runs-plan"
+        ),
+        # The rows that would show the notes are gone, so the card's own line keeps them.
+        pytest.param(
+            {"during": _with_proposals("", run_id=8)},
+            {"recorded": False, "created": [{"number": "51", "board_warning": "adding it failed"}, {"number": "52"}]},
+            [[0, True]],
+            f"Created #51, #52; #51: {_NOT_RECORDED[1]}; #51: {_NOT_RECORDED[0]}; #52: {_NOT_RECORDED[0]}",
+            id="a-newer-runs-plan-with-warnings",
+        ),
+        pytest.param(
+            {"during": _with_proposals("", run_id=8)},
+            {"failed": [{"ok": True, "number": "51"}, {"ok": False, "error": "Issue creation failed"}]},
+            [[0, True]],
+            "Created #51. 1 issue could not be created; p: Not created: Issue creation failed",
+            id="a-newer-runs-plan-with-a-failure",
+        ),
     ],
 )
 def test_a_load_that_crosses_a_create_never_offers_the_created_issues_again(
-    tmp_path: Path, loads: dict, offered: list
+    tmp_path: Path, loads: dict, answer: dict, offered: list, status: str
 ) -> None:
     """The load was answered from the plan as it was before the server recorded the new issues."""
     out = _run(
         tmp_path,
         r"""
-const toasts = [];
-globalThis.showToast = (message, kind) => toasts.push([kind, message]);
 let answerPost, answerLoad;
 globalThis.fetch = (url, opts) => opts
   ? new Promise((resolve) => { answerPost = resolve; })
@@ -236,46 +300,189 @@ const stubs = await load('agents/actions.js');
 card.init();
 answerLoad(input.plan); await settle();
 boxes[1].checked = false;
-stubs.actions['submit-planner-issues']({ disabled: false });
+stubs.actions['submit-planner-issues']();
 card.loadPlan();
 if (input.loads.during) { answerLoad(input.loads.during); await settle(); }
-answerPost(reply(200, { created: [{ number: '51' }, { number: '52' }], recorded: true })); await settle();
+const { failed, ...answer } = input.answer;
+answerPost(failed
+  ? reply(502, { detail: { results: failed, recorded: true } })
+  : reply(200, { created: [{ number: '51' }, { number: '52' }], recorded: true, ...answer }));
+await settle();
 if (input.loads.after) { answerLoad(input.loads.after); await settle(); }
 out.offered = offered();
-out.kinds = toasts.map(([kind]) => kind);
+out.status = status('plan:create').replace('Dismiss', '').replace('Details', ' ');
+out.line = card.renderPlan({ ...input.plan, goal: '', proposals: [] }).includes('data-plan-status="plan:create"');
 """,
-        {"plan": _with_proposals("", "", ""), "loads": loads},
+        {"plan": _with_proposals("", "", ""), "loads": loads, "answer": answer},
     )
-    assert out == {"offered": offered, "kinds": ["success"]}
+    assert out == {"offered": offered, "status": status, "line": True}, "a plan without proposals keeps the line"
 
 
-@pytest.mark.parametrize("partial", [False, True])
-def test_created_issues_the_plan_could_not_record_are_named_and_stay_marked(tmp_path: Path, partial: bool) -> None:
-    results = [{"ok": True, "number": "51"}, {"ok": False, "title": "p"}]
-    if partial:
-        answer = {"status": 502, "body": {"detail": {"message": "m", "results": results, "recorded": False}}}
+_MADE = {"ok": True, "number": "51", "dropped_labels": [], "board_warning": ""}
+
+
+@pytest.mark.parametrize(
+    ("second", "recorded", "offered", "status", "notes"),
+    [
+        pytest.param({}, True, [], "Created #51, #52", [], id="all-created"),
+        pytest.param(
+            {"board_warning": "no project board found", "dropped_labels": ["a", "b"]},
+            True,
+            [],
+            "Created #51, #52",
+            ["Labels not applied: a, b", "Not on the project board: no project board found"],
+            id="created-in-part",
+        ),
+        pytest.param(
+            {"ok": False, "error": "Issue creation failed"},
+            True,
+            [[1, True]],
+            "Created #51. 1 issue could not be created",
+            ["Not created: Issue creation failed"],
+            id="one-failed",
+        ),
+        pytest.param(
+            {"ok": False, "error": "Issue creation failed"},
+            False,
+            [[1, True]],
+            "Created #51. 1 issue could not be created",
+            ["The stored plan does not show this issue.", "Not created: Issue creation failed"],
+            id="one-failed-one-not-recorded",
+        ),
+    ],
+)
+def test_a_create_reports_on_the_card_and_keeps_its_notes(
+    tmp_path: Path, second: dict, recorded: bool, offered: list, status: str, notes: list[str]
+) -> None:
+    """The plan loaded afterwards still offers both: this tab knows better."""
+    results = [_MADE, {**_MADE, "number": "52", **second}]
+    if all(result["ok"] for result in results):
+        answer = {"status": 200, "body": {"created": results, "recorded": recorded}}
     else:
-        answer = {"status": 200, "body": {"created": [{"number": "51"}, {"number": "52"}], "recorded": False}}
+        answer = {"status": 502, "body": {"detail": {"message": "m", "results": results, "recorded": recorded}}}
     out = _run(
         tmp_path,
         r"""
-const toasts = [];
-globalThis.showToast = (message, kind) => toasts.push([kind, message]);
 const fresh = () => JSON.parse(JSON.stringify(input.plan));
 globalThis.fetch = async (url, opts) => (opts ? reply(input.status, input.body) : reply(200, { plan: fresh() }));
 const card = await load('agents/plan-card.js');
 const stubs = await load('agents/actions.js');
 card.init(); await settle();
-stubs.actions['submit-planner-issues']({ disabled: false }); await settle();
+stubs.actions['submit-planner-issues'](); await settle();
 await card.loadPlan();
 out.offered = offered();
-out.warnings = toasts.filter(([kind]) => kind === 'warning').map(([, message]) => message);
+out.status = status('plan:create').replace('Dismiss', '');
+const drawn = () => [...html.matchAll(/text-accent-(?:red|yellow)">([^<]*)</g)].map((m) => m[1]);
+out.notes = drawn();
+// Another tab then creates whatever this one could not.
+input.plan.proposals.forEach((p) => { p.created_issue = '60'; });
+await card.loadPlan();
+out.after = drawn();
 """,
-        {"plan": _with_proposals("", ""), **answer},
+        {"plan": {**_with_proposals("", ""), "sova_track": []}, **answer},
     )
-    assert out["offered"] == ([[1, True]] if partial else [])
-    (warning,) = out["warnings"]
-    assert f"does not show that {'#51' if partial else '#51, #52'} was created" in warning
+    assert (out["offered"], out["status"]) == (offered, status)
+    assert [note[: len(start)] for note, start in zip(out["notes"], notes, strict=True)] == notes
+    assert out["after"] == [note for note in out["notes"] if not note.startswith("Not created")]
+
+
+_CHANGED = "The queue changed since this plan was made, so it was left as it is: run the planner again"
+
+
+@pytest.mark.parametrize(
+    ("answers", "status"),
+    [
+        pytest.param([[200, {"queue": [1, 2]}]], "The queue now holds this track: 2 issues", id="replaced"),
+        pytest.param([[409, {"detail": "changed"}], [200, {"queue": [9]}]], _CHANGED, id="changed-since-the-plan"),
+        pytest.param([[409, {"detail": "changed"}], [500, {}]], _CHANGED, id="changed-and-unreadable"),
+        pytest.param(
+            [[409, {"detail": "changed"}], [200, {"queue": [1, 2]}]], "The queue already has this order", id="twice"
+        ),
+        pytest.param([[503, {"detail": "Failed to persist"}]], "Failed to persist", id="not-saved"),
+    ],
+)
+def test_use_this_order_replaces_only_the_queue_the_plan_was_made_from(
+    tmp_path: Path, answers: list, status: str
+) -> None:
+    out = _run(
+        tmp_path,
+        r"""
+const requests = [];
+globalThis.fetch = async (url, opts) => {
+  if (url === '/agents/planner/plan') return reply(200, { plan: input.plan });
+  requests.push([opts ? opts.method : 'GET', url, opts ? JSON.parse(opts.body) : null]);
+  return reply(...input.answers.shift());
+};
+globalThis.fetchAPI = async (url) => {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error('down');
+  return res.json();
+};
+const card = await load('agents/plan-card.js');
+const stubs = await load('agents/actions.js');
+card.init(); await settle();
+stubs.actions['use-plan-order']();
+out.locked = node('planner-order').disabled;
+stubs.actions['use-plan-order'](); await settle();
+out.unlocked = !node('planner-order').disabled;
+out.status = status('plan:order').replace('Dismiss', '');
+out.requests = requests;
+input.plan = { ...input.plan, run_id: 8 };
+await card.loadPlan();
+out.newer_plan = status('plan:order');
+""",
+        {"plan": _PLAN, "answers": answers},
+    )
+    put = ["PUT", "/supervisor/queue", {"issue_numbers": [1, 2], "based_on": [9, 2], "expected": [9, 2]}]
+    read = [["GET", "/supervisor/queue", None]] if len(answers) == 2 else []
+    # The result is about this plan: a refusal under the next one would ask for yet another run.
+    assert out == {"locked": True, "unlocked": True, "status": status, "requests": [put, *read], "newer_plan": ""}
+
+
+@pytest.mark.parametrize(
+    ("sova_track", "reload_fails"),
+    [pytest.param([], False, id="an-empty-track"), pytest.param(_PLAN["sova_track"], True, id="a-stale-plan")],
+)
+def test_an_order_that_could_lose_the_queue_is_not_offered(
+    tmp_path: Path, sova_track: list, reload_fails: bool
+) -> None:
+    out = _run(
+        tmp_path,
+        r"""
+const methods = [];
+let down = false;
+globalThis.fetch = async (url, opts) => {
+  if (opts) methods.push(opts.method);
+  return down ? reply(500, { detail: 'down' }) : reply(200, { plan: input.plan });
+};
+const card = await load('agents/plan-card.js');
+const stubs = await load('agents/actions.js');
+card.init(); await settle();
+down = input.reload_fails;
+await card.loadPlan();
+out.disabled = node('planner-order').disabled;
+stubs.actions['use-plan-order'](); await settle();
+out.methods = methods;
+""",
+        {"plan": {**_PLAN, "sova_track": sova_track}, "reload_fails": reload_fails},
+    )
+    assert out == {"disabled": True, "methods": []}
+
+
+def test_a_copied_prompt_reports_on_its_line(tmp_path: Path) -> None:
+    """The copy is the Work board's action, whose result is kept by issue."""
+    out = _run(
+        tmp_path,
+        r"""
+globalThis.fetch = async () => reply(200, { plan: input });
+const card = await load('agents/plan-card.js');
+card.init(); await settle();
+await runTrackedAction(actionKey(4), 'Copying', async () => 'Copied');
+out.status = status('issue:4');
+""",
+        _PLAN,
+    )
+    assert out == {"status": "Copied"}
 
 
 def test_a_planner_run_that_ends_reloads_the_plan_once(tmp_path: Path) -> None:

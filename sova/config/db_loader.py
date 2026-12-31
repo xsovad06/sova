@@ -161,7 +161,7 @@ _QUEUE_SWAP_ATTEMPTS = 8
 
 
 class TaskQueueConflictError(RuntimeError):
-    """Raised when every compare-and-swap round lost to a concurrent queue write; nothing was saved."""
+    """The stored queue is not the expected one, or every compare-and-swap round was lost. Nothing was saved."""
 
 
 def merge_task_queue(stored: Sequence[Any], based_on: Sequence[Any], queue: Sequence[Any]) -> list[Any]:
@@ -181,8 +181,8 @@ async def _swap_task_queue(project_dir: Path | None, rebuild: Callable[[Any], li
     The write is a conditional UPDATE matching the exact stored text (or an INSERT that the unique key rejects
     when another writer created the row first), so a writer in another process (the CLI's post-merge prune, the
     daemon, a second dashboard) can never be overwritten from a stale read: the losing writer re-reads and
-    rebuilds. ``rebuild`` gets the decoded stored value (``None`` when unset or unreadable) and returns the new
-    queue, or ``None`` to write nothing. Returns what was saved, or ``None`` when nothing was. Raises
+    rebuilds. ``rebuild`` gets the decoded stored value (``None`` when unset, the raw text when it is not JSON) and
+    returns the new queue, or ``None`` to write nothing. Returns what was saved, or ``None`` when nothing was. Raises
     ``TaskQueueConflictError`` after ``_QUEUE_SWAP_ATTEMPTS`` lost rounds, and on a persistence failure.
     """
     from datetime import datetime, timezone
@@ -197,7 +197,7 @@ async def _swap_task_queue(project_dir: Path | None, rebuild: Callable[[Any], li
         try:
             stored = json.loads(raw) if raw is not None else None
         except (json.JSONDecodeError, TypeError):
-            stored = None
+            stored = raw
         updated = rebuild(stored)
         if updated is None:
             return None
@@ -226,28 +226,42 @@ async def _swap_task_queue(project_dir: Path | None, rebuild: Callable[[Any], li
     raise TaskQueueConflictError(f"supervisor.task_queue changed concurrently {_QUEUE_SWAP_ATTEMPTS} times")
 
 
+def _rebuild_task_queue(
+    stored: Any, *, queue: Sequence[int], based_on: Sequence[int] | None, expected: Sequence[int] | None
+) -> list[Any]:
+    """The queue ``save_task_queue()`` writes over ``stored``; raises when that is not the ``expected`` one."""
+    if expected is not None:
+        current = _usable_queue(stored)
+        # A malformed queue reads as [], which must not pass for the expected empty one.
+        malformed = stored is not None and stored != current
+        if malformed or current != list(expected):
+            raise TaskQueueConflictError("supervisor.task_queue is not the expected queue")
+    if based_on is None or not isinstance(stored, list):
+        # No stored queue (never saved, or unreadable) means no other writer removed anything: merging
+        # against [] would read every based_on entry as a removal and save an empty queue.
+        return list(queue)
+    return merge_task_queue(stored, list(based_on), list(queue))
+
+
 async def save_task_queue(
-    project_dir: Path | None, queue: list[int], *, based_on: Sequence[int] | None = None
+    project_dir: Path | None,
+    queue: list[int],
+    *,
+    based_on: Sequence[int] | None = None,
+    expected: Sequence[int] | None = None,
 ) -> list[int]:
     """Persist the supervisor task_queue to the DB and return what was saved.
 
     Without ``based_on`` the stored queue is replaced outright (a deliberate full replace, such as the
     dashboard's reorder or clear). With ``based_on``, the queue the caller read before computing ``queue``,
     the write is rebased onto whatever is stored now (``merge_task_queue()``) and saved by compare-and-swap,
-    so a concurrent writer's change, in this process or another, is kept rather than overwritten. Shared by
+    so a concurrent writer's change, in this process or another, is kept rather than overwritten. With
+    ``expected``, a stored queue that is not exactly that one raises ``TaskQueueConflictError`` instead. Shared by
     the dashboard API and the daemon's queue maintenance. Raises on failure so callers can handle rollback or
     HTTP errors.
     """
-    if based_on is not None:
-
-        def rebuild(stored: Any) -> list[Any]:
-            if stored is None:
-                # No stored queue (never saved, or unreadable) means no other writer removed anything: merging
-                # against [] would read every based_on entry as a removal and save an empty queue.
-                return list(queue)
-            current = stored if isinstance(stored, list) else []
-            return merge_task_queue(current, list(based_on), list(queue))
-
+    if based_on is not None or expected is not None:
+        rebuild = functools.partial(_rebuild_task_queue, queue=queue, based_on=based_on, expected=expected)
         saved = await _swap_task_queue(project_dir, rebuild)
         return saved if saved is not None else list(queue)
 
@@ -259,15 +273,26 @@ async def save_task_queue(
 
 
 async def load_task_queue(project_dir: Path | None) -> list[int]:
-    """Load the supervisor task_queue from the DB (async).
-
-    Returns [] if not set or if the stored data is malformed.
-    Validates that every element is a positive int (rejects bool subclass,
-    zero, and negative values). Shared by dashboard API endpoints that need
-    the current queue state without going through the sync load_config().
-    """
+    """Load the supervisor task_queue from the DB without the sync load_config(); [] when unset or malformed."""
     async with await get_session(project_dir=project_dir) as session:
-        queue = await get_setting(session, TASK_QUEUE_KEY)
+        return _usable_queue(await get_setting(session, TASK_QUEUE_KEY))
+
+
+async def load_stored_task_queue(project_dir: Path | None) -> list[int] | None:
+    """Like ``load_task_queue()``, but None when no queue is stored, so an emptied queue stays apart from no queue."""
+    async with await get_session(project_dir=project_dir) as session:
+        stored = await get_setting(session, TASK_QUEUE_KEY)
+    return None if stored is None else _usable_queue(stored)
+
+
+async def seed_task_queue(project_dir: Path | None, queue: list[int]) -> bool:
+    """Save ``queue`` only while no queue is stored, by compare-and-swap; True when it was written."""
+    saved = await _swap_task_queue(project_dir, lambda stored: list(queue) if stored is None else None)
+    return saved is not None
+
+
+def _usable_queue(queue: Any) -> list[int]:
+    """The decoded stored value as a queue; [] when it is unset or an entry is not a positive int (a bool is not)."""
     if not isinstance(queue, list):
         return []
     if not all(type(x) is int and x > 0 for x in queue):

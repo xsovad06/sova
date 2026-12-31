@@ -18,15 +18,17 @@ from starlette.requests import Request
 from starlette.responses import StreamingResponse
 
 from sova.config.context import set_project_context
+from sova.config.loader import load_config
 from sova.config.models import RUNTIME_MODEL_PIN_ROLES
 from sova.core.planning import normalize_goal
 from sova.core.state import TASK_RUN_TERMINAL
+from sova.dashboard.config_errors import load_config_or_http
 from sova.dashboard.project import ActiveProject
 from sova.dashboard.security import validate_websocket_origin
 from sova.dashboard.services import llm_suggestion_service, planner_issue_service, work_service
 from sova.dashboard.services.action_registry import tracked_action
 from sova.dashboard.services.llm_suggestion_service import IssueComplexityResponse
-from sova.dashboard.services.planner_issue_service import CreatePlannerIssuesResponse
+from sova.dashboard.services.planner_issue_service import CreatePlannerIssuesResponse, PlanView
 from sova.dashboard.services.run_service import DismissInterruptedResponse, InterruptedRunsResponse
 from sova.dashboard.services.snapshot_service import (
     get_snapshot,
@@ -50,7 +52,7 @@ from sova.db.models import TaskRun
 from sova.db.session import ProjectNotResolvedError, get_session
 from sova.ipc.handoff import UnreadableHandoffError
 from sova.llm.backends import TIER_NAMES
-from sova.roles.plan import Plan, read_plan
+from sova.roles.plan import read_plan
 from sova.runs import approval as agent_approval
 from sova.runs import lifecycle as agent_lifecycle
 from sova.runs import output as agent_output
@@ -629,6 +631,7 @@ class RunCommandRequest(BaseModel):
 class PlannedTaskRequest(BaseModel):
     title: str
     description: str = ""
+    type: str = ""
     component: str = ""
     priority: str = ""
     # The task's position in the stored plan's proposals, for a request that names the plan's run.
@@ -651,7 +654,7 @@ class CreateIssuesRequest(BaseModel):
 
 
 class PlannerPlanResponse(BaseModel):
-    plan: Plan | None
+    plan: PlanView | None
 
 
 _PLAN_UNREADABLE = "The stored plan cannot be read. Run the planner again."
@@ -664,7 +667,12 @@ class DismissInterruptedRequest(BaseModel):
 
 @router.get(
     "/planner/plan",
-    responses={500: {"description": "The stored plan file is there but cannot be read"}},
+    responses={
+        400: {"description": "The project config is missing or unparsable"},
+        422: {"description": "The project configuration failed validation (the detail names the fields)"},
+        500: {"description": "The stored plan file is there but cannot be read"},
+        503: {"description": "Project configuration could not be loaded"},
+    },
 )
 async def get_planner_plan(project_dir: ActiveProject) -> PlannerPlanResponse:
     """The project's latest stored plan; ``plan`` is null when no planner run has stored one."""
@@ -673,7 +681,12 @@ async def get_planner_plan(project_dir: ActiveProject) -> PlannerPlanResponse:
     except (OSError, UnreadableHandoffError) as exc:
         log.warning("agents.plan_unreadable", project_dir=str(project_dir), exc_info=True)
         raise HTTPException(status_code=500, detail=_PLAN_UNREADABLE) from exc
-    return PlannerPlanResponse(plan=plan)
+    if plan is None:
+        return PlannerPlanResponse(plan=None)
+    config = await asyncio.to_thread(
+        load_config_or_http, lambda: load_config(project_dir), event="agents.plan.config_load_failed"
+    )
+    return PlannerPlanResponse(plan=planner_issue_service.plan_view(plan, config.task_source))
 
 
 @router.post(
@@ -716,7 +729,13 @@ async def create_planner_issues(req: CreateIssuesRequest, project_dir: ActivePro
         )
     return {
         "created": [
-            {"number": r["number"], "url": r["url"], "title": r["title"], "dropped_labels": r["dropped_labels"]}
+            {
+                "number": r["number"],
+                "url": r["url"],
+                "title": r["title"],
+                "dropped_labels": r["dropped_labels"],
+                "board_warning": r["board_warning"],
+            }
             for r in outcome.results
         ],
         "recorded": outcome.recorded,

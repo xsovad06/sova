@@ -64,7 +64,7 @@ async def _gather(
     *,
     prs: list[dict] | Exception = (),
     pr_files: dict[int, list[str] | Exception] | None = None,
-    queue: list[int] | Exception = (),
+    queue: list[int] | Exception | None = (),
     run_id: int | None = None,
     config: ProjectConfig | None = None,
 ) -> PlannerFacts:
@@ -75,12 +75,14 @@ async def _gather(
         return answer
 
     def source(answer: object) -> AsyncMock:
-        return AsyncMock(side_effect=answer) if isinstance(answer, Exception) else AsyncMock(return_value=list(answer))
+        if isinstance(answer, Exception):
+            return AsyncMock(side_effect=answer)
+        return AsyncMock(return_value=None if answer is None else list(answer))
 
     with (
         patch.object(planner_facts, "list_open_prs", source(prs)) as list_prs,
         patch.object(planner_facts, "get_pr_files", files),
-        patch.object(planner_facts, "load_task_queue", source(queue)),
+        patch.object(planner_facts, "load_stored_task_queue", source(queue)),
     ):
         facts = await gather_planner_facts(
             adapter,
@@ -113,6 +115,7 @@ async def test_every_open_issue_with_its_lane_priority_and_queue(tmp_path: Path)
             _task(5, "", state=TaskState.DONE),
         ),
         queue=[4, 1],
+        config=ProjectConfig(github_repo="owner/repo", supervisor={"task_queue": [9]}),
     )
 
     lanes = {number: (issue.lane, issue.priority) for number, issue in _by_number(facts).items()}
@@ -123,6 +126,9 @@ async def test_every_open_issue_with_its_lane_priority_and_queue(tmp_path: Path)
         4: (None, "undefined"),
     }
     assert facts.queue == (4, 1)
+    toml_only = ProjectConfig(github_repo="owner/repo", supervisor={"task_queue": [2, 3]})
+    assert (await _gather(tmp_path, _adapter(_task(1)), config=toml_only, queue=None)).queue == (2, 3)
+    assert (await _gather(tmp_path, _adapter(_task(1)), config=toml_only, queue=[])).queue == ()
 
 
 async def test_the_open_issue_listing_is_paged_through(tmp_path: Path) -> None:

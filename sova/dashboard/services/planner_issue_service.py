@@ -12,7 +12,9 @@ from typing import Protocol, TypedDict
 from sova.adapters.label_catalog import AREA_CHOICES
 from sova.adapters.priority import Priority
 from sova.config.loader import load_config
-from sova.roles.plan import Plan, read_plan, record_created_issues
+from sova.config.models import TaskSourceConfig
+from sova.core.planning import PLANNER_TYPE_CHOICES
+from sova.roles.plan import Plan, PlanLine, Proposal, issue_title, read_plan, record_created_issues
 from sova.utils.aio import uninterrupted
 from sova.utils.logging import get_logger
 
@@ -20,14 +22,73 @@ log = get_logger(component="dashboard.planner_issues")
 
 _CREATE_CONCURRENCY = 4
 
+# ``board_warning`` by board outcome. Fixed texts: an outcome's own detail can quote gh's stderr, so it is only logged.
+_BOARD_WARNINGS = {
+    "added": "",
+    "failed": "adding it failed; see the server log",
+    "skip": "no single project board was found; set task_source.github_project_number",
+}
+
+
+class OperatorLineView(PlanLine):
+    """A line of the operator track, with the line that starts a session on its issue."""
+
+    prompt: str
+
+
+class ProposalView(Proposal):
+    """A proposed issue, with the ``compute_quality_score()`` total of its body; None once it was created."""
+
+    quality_score: int | None
+
+
+class PlanView(Plan):
+    """The stored plan as the Work page's card draws it."""
+
+    operator_track: list[OperatorLineView]
+    proposals: list[ProposalView]
+    max_quality_score: int
+
+
+def plan_view(plan: Plan, task_source: TaskSourceConfig) -> PlanView:
+    """The stored *plan* as the card draws it, its prompts naming issues the way *task_source*'s tracker does."""
+    from sova.roles.triage import MAX_QUALITY_SCORE, compute_quality_score
+
+    def score(proposal: Proposal) -> int | None:
+        return None if proposal.created_issue else compute_quality_score(proposal.description).total
+
+    return PlanView.model_validate(
+        {
+            **plan.model_dump(),
+            "operator_track": [
+                {**line.model_dump(), "prompt": _start_prompt(line.issue, task_source)} for line in plan.operator_track
+            ],
+            "proposals": [{**p.model_dump(), "quality_score": score(p)} for p in plan.proposals],
+            "max_quality_score": MAX_QUALITY_SCORE,
+        }
+    )
+
+
+def _start_prompt(issue: int, task_source: TaskSourceConfig) -> str:
+    """Names the issue only: its title is tracker text, which must not reach a session as the operator's words."""
+    name = task_source.jira_issue_key(str(issue)) if task_source.is_jira else f"#{issue}"
+    return (
+        f"Work with me on issue {name}. Read the issue and its comments first, then tell me what you need me to "
+        "decide before you change anything."
+    )
+
 
 class CreatedPlannerIssue(TypedDict):
-    """One issue ``POST /agents/planner/create-issues`` created: the tracker's id and URL, and labels it dropped."""
+    """One issue ``POST /agents/planner/create-issues`` created: the tracker's id and URL, and labels it dropped.
+
+    ``board_warning`` says why the issue is not on the project board, "" when it is or the tracker has none.
+    """
 
     number: str
     url: str
     title: str
     dropped_labels: list[str]
+    board_warning: str
 
 
 class CreatePlannerIssuesResponse(TypedDict):
@@ -57,6 +118,7 @@ class PlannedTask(Protocol):
 
     title: str
     description: str
+    type: str
     component: str
     priority: str
     proposal: int | None
@@ -88,7 +150,8 @@ def planner_task_labels(task: PlannedTask, *, is_github: bool) -> list[str] | No
     """
     if not is_github:
         return None
-    labels = []
+    kind = task.type.strip().lower()
+    labels = [f"type: {kind if kind in PLANNER_TYPE_CHOICES else 'task'}"]
     if task.component:
         component = task.component.strip().lower()
         if component in AREA_CHOICES:
@@ -98,7 +161,16 @@ def planner_task_labels(task: PlannedTask, *, is_github: bool) -> list[str] | No
     priority = planner_task_priority(task)
     if priority is not Priority.UNDEFINED:
         labels.append(priority.github_label)
-    return labels or None
+    return labels
+
+
+def _tracker_title(task: PlannedTask, *, is_github: bool) -> str:
+    """The summary to file: GitHub carries the type as a label, any other tracker only in the title."""
+    title = issue_title(task.title)
+    kind = task.type.strip().lower()
+    if is_github or kind == "task" or kind not in PLANNER_TYPE_CHOICES:
+        return title
+    return f"{kind.capitalize()}: {title}"
 
 
 def planner_task_priority(task: PlannedTask) -> Priority:
@@ -164,10 +236,10 @@ async def _create_issues(
 ) -> list[dict]:
     """Create one tracker issue per task and return one result per task, in order.
 
-    A created item is ``{"ok": True, "number", "url", "title", "dropped_labels"}``; a failed one is
+    A created item is ``{"ok": True, "number", "url", "title", "dropped_labels", "board_warning"}``; a failed one is
     ``{"ok": False, "title", "error": "Issue creation failed"}`` (a fixed reason: the cause is logged, never
-    returned). ``title`` is always the title the task was submitted with (not the tracker's echo of it), so a caller
-    can match a result to its proposal. One failure never aborts the batch.
+    returned). ``title`` is always the title the task was submitted with (neither the cleaned one nor the tracker's
+    echo of it), so a caller can match a result to its proposal. One failure never aborts the batch.
     """
     from sova.adapters import create_adapter
 
@@ -183,7 +255,7 @@ async def _create_issues(
         try:
             async with sem:
                 result = await adapter.create_issue(
-                    title=task.title,
+                    title=_tracker_title(task, is_github=is_github),
                     body=task.description,
                     labels=planner_task_labels(task, is_github=is_github),
                     priority=Priority.UNDEFINED if is_github else planner_task_priority(task),
@@ -194,6 +266,7 @@ async def _create_issues(
                 "url": result.url,
                 "title": task.title,
                 "dropped_labels": result.metadata.get("dropped_labels", []),
+                "board_warning": "",
             }
         except Exception:  # noqa: BLE001 (one failed issue must not abort the rest of the batch)
             log.warning("planner.create_issue_failed", title=task.title, exc_info=True)
@@ -207,4 +280,33 @@ async def _create_issues(
     for result in results:
         if isinstance(result, BaseException):
             raise result
+    if is_github:
+        created = [r for r in results if r["ok"]]
+        await _add_to_board(created, cfg.task_source.github_project_number, cfg.github_user)
     return results
+
+
+async def _add_to_board(created: list[dict], board: int, github_user: str) -> None:
+    """Put the created issues on the project board and set the ``board_warning`` of each one that is not on it."""
+    from sova.git.board import add_issues_to_board, issue_url_owner
+
+    # The owner comes from the new issues' URLs: the server's working directory may be another project's repo.
+    owners = {r["url"]: issue_url_owner(r["url"]) for r in created}
+    urls = [url for url, owner in owners.items() if owner]
+    try:
+        outcomes = []
+        if urls:
+            outcomes = await add_issues_to_board(urls, board, repo_owner=owners[urls[0]], github_user=github_user)
+        # A "skip" has no URL and stands for every issue; a "board" note only names the board that was used.
+        reasons = {o.url: _BOARD_WARNINGS[o.status] for o in outcomes if o.status != "board"}
+        for outcome in outcomes:
+            if reasons.get(outcome.url):
+                log.warning("planner.not_on_board", url=outcome.url, status=outcome.status, detail=outcome.detail)
+    except Exception:  # noqa: BLE001 (the issues exist by now so a board crash must not read as a failed creation)
+        log.warning("planner.board_step_crashed", urls=urls, exc_info=True)
+        reasons = {"": "adding it failed unexpectedly; see the server log"}
+    for result in created:
+        if not owners[result["url"]]:
+            result["board_warning"] = "the tracker returned no issue URL"
+        else:
+            result["board_warning"] = reasons.get(result["url"], reasons.get("", "no result for this issue"))

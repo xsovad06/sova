@@ -20,7 +20,7 @@ SOVA has four main components:
   - **Researcher pipeline** (3 steps): fetch_task -> research -> spec
 - `core/agent_dispatch.py`: dispatch boundary between the text-only LLMProvider path and AgentRuntime. A step declaring `requires_tools = True` dispatches through `get_runtime()` and fails fast when that runtime is unusable, never degrading to a provider that cannot edit files. Every step that edits the worktree sets the flag; `ResearchStep` does not, and on a text-only provider runs a read-only agent through `dispatch_runtime_prompt()` and writes the section itself (full entry: docs/architecture-deep-dive.md, "Agent dispatch boundary").
 - `roles/`: AgentRole ABC with 5 implementations: triage, researcher, developer, reviewer, planner
-- **The planner is one checked model call**: it orders every open issue for the Work page (full entry: docs/architecture-deep-dive.md).
+- **The planner is one checked model call**: it orders every open issue for a Work page card that never starts an agent (full entry: docs/architecture-deep-dive.md).
 - `roles/dispatcher.py`: routes tasks to appropriate roles based on state; roles are the built-in ones only, resolved without the database
 - **Role chaining**: Developer -> Reviewer -> Developer runs autonomously by default (budget below, toggles under Handoff system). Issue stays `IN_REVIEW` until a human merges via `/integrate-pr` (full entry: docs/architecture-deep-dive.md).
 - **Address-review budget is a resolver state, not a separate gate**: `resolve_next_action()`'s `review_budget_exhausted` rule counts completed `sova-addressed` cycles against `pipeline.max_address_review_cycles` ahead of the verdict and thread rules (conflict, draft and CI win; findings a cycle left for the operator, `PR_NEEDS_DECISION`, too) and gives `PR_REVIEW_EXHAUSTED` with Integrate; an unreadable history or a pending bot re-review holds (full entry: docs/architecture-deep-dive.md).
@@ -108,8 +108,7 @@ The project's full name is **SOVA** (Software Orchestration Via Agents).
 - **Config files**: `sova.toml`, `sova.db`
 
 ## Development Workflow
-- `make check`: lint + test
-- `make format`: ruff auto-format
+- `make check`: lint + test; `make format`: Ruff
 - `make test`: bash (shellcheck + invariant --help) + python (pytest)
 - `make lint`: shellcheck + ruff + `lint-js` (static JS and inline template scripts) + `lint-tree` (whole-tree `no-double-dash`, `file-encoding`, `logger-name` and warning-only `function-complexity` scans, also CI's Static Checks job, not in pytest) + `lint-imports` (layers contract; full entry: docs/architecture-deep-dive.md, "Target layout")
 

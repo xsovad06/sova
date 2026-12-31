@@ -98,26 +98,35 @@ def deduplicate(items: list[int]) -> list[int]:
     return list(dict.fromkeys(items))
 
 
-async def persist_queue(project_dir: Path | None, queue: list[int], *, based_on: list[int] | None = None) -> list[int]:
+async def persist_queue(
+    project_dir: Path | None, queue: list[int], *, based_on: list[int] | None = None, expected: list[int] | None = None
+) -> list[int]:
     """Persist task_queue via the shared DB helper and return what was saved.
 
     ``based_on`` (the queue the edit was computed from) rebases a single-entry edit onto the stored queue, so
     a write another process saved in between (the CLI's post-merge prune, the daemon) is kept. Raises
-    ``QueuePersistError`` on a DB-layer failure and its subclass ``QueueConflictError`` on a concurrent write.
+    ``QueuePersistError`` on a DB-layer failure and its subclass ``QueueConflictError`` on a concurrent write, or
+    when the stored queue is not ``expected``.
     """
     from sqlalchemy.exc import SQLAlchemyError
 
     from sova.config.db_loader import TaskQueueConflictError, save_task_queue
-    from sova.dashboard.services.work_board_service import refresh_board_snapshots
 
     try:
-        saved = await save_task_queue(project_dir, queue, based_on=based_on)
+        saved = await save_task_queue(project_dir, queue, based_on=based_on, expected=expected)
     except TaskQueueConflictError as exc:
         log.info("supervisor.queue.persist_conflict")
         raise QueueConflictError("The queue changed; reload and retry") from exc
     except SQLAlchemyError as exc:
         log.error("supervisor.queue.persist_failed", exc_info=True)
         raise QueuePersistError("Failed to persist queue to database") from exc
+    _refresh_boards(project_dir)
+    return saved
+
+
+def _refresh_boards(project_dir: Path | None) -> None:
+    from sova.dashboard.services.work_board_service import refresh_board_snapshots
+
     # The boards keep answering until their rebuild lands; a writer that reloads next awaits
     # work_board_service.board_rebuilds_settled() once it holds no lock. The queue is already saved, so a failed
     # refresh must not turn the write into an error the client would retry: the board catches up on its cadence.
@@ -125,7 +134,6 @@ async def persist_queue(project_dir: Path | None, queue: list[int], *, based_on:
         refresh_board_snapshots(project_dir)
     except Exception:  # noqa: BLE001 (the write succeeded; the board snapshot rebuild is best-effort)
         log.warning("supervisor.queue.board_refresh_failed", exc_info=True)
-    return saved
 
 
 async def read_queue(project_dir: Path | None) -> list[int]:
@@ -164,29 +172,36 @@ def reset_toml_migrated() -> None:
     _toml_migrated.clear()
 
 
-async def maybe_migrate_queue_from_toml(project_dir: Path | None) -> None:
-    """One-time migration: copy task_queue from sova.toml to DB if DB is empty.
+async def maybe_migrate_queue_from_toml(project_dir: Path | None) -> bool:
+    """One-time migration: copy task_queue from sova.toml to DB if the DB stores no queue.
 
-    Must be called under the task queue lock to prevent races with concurrent writes.
+    Must be called under the task queue lock to prevent races with concurrent writes. False when the copy
+    failed, so the database queue may not stand for the project's queue yet.
     """
     cache_key = str(project_dir) if project_dir else "__default__"
     if cache_key in _toml_migrated:
-        return
+        return True
 
     db_queue = await read_queue(project_dir)
     if db_queue:
         _toml_migrated.add(cache_key)
-        return
+        return True
 
     try:
         cfg = await asyncio.to_thread(load_config, project_dir)
         toml_queue = cfg.supervisor.task_queue
         if toml_queue:
             log.info("supervisor.queue.toml_migration", count=len(toml_queue))
-            await persist_queue(project_dir, toml_queue)
+            from sova.config.db_loader import seed_task_queue
+
+            # Writes only if still unset: another process may have saved a queue (an empty one included).
+            if await seed_task_queue(project_dir, toml_queue):
+                _refresh_boards(project_dir)
         _toml_migrated.add(cache_key)
     except Exception:  # noqa: BLE001 (one-time migration is best-effort; the queue works without it)
         log.debug("supervisor.queue.toml_migration_skipped", exc_info=True)
+        return False
+    return True
 
 
 # CI budget

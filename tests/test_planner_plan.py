@@ -403,11 +403,30 @@ class TestParseAnswer:
         assert [entry["event"] for entry in logs] == ["plan.proposals_missing"]
 
     def test_proposal_labels_fall_back_and_a_claimed_issue_is_ignored(self) -> None:
-        raw = [{**_PROPOSAL, "created_issue": "5"}, {**_PROPOSAL, "type": "chore", "priority": None, "component": None}]
+        raw = [{**_PROPOSAL, "created_issue": "5"}, {**_PROPOSAL, "type": "epic", "priority": None, "component": None}]
         first, second = parse_answer(json.dumps({**_VALID, "proposals": raw}), with_proposals=True).proposals
 
         assert (first.type, first.priority, first.created_issue) == ("feature", "high", "")
         assert (second.type, second.priority, second.component) == ("task", "medium", "")
+
+
+@pytest.mark.parametrize(
+    ("title", "cleaned"),
+    [
+        ("feat(cli): Add export", "Add export"),
+        ("Bug: Export fails", "Export fails"),
+        ("BUG: Export fails", "Export fails"),
+        ("FEAT(cli): Add export", "Add export"),
+        ("Test the export", "Test the export"),
+        ("Export: write CSV", "Export: write CSV"),
+        ("fix: ", "fix:"),
+        ("Docs: the guide", "The guide"),
+        ("feat: fix: Export fails", "Export fails"),
+        ("test:e2e target fails", "test:e2e target fails"),
+    ],
+)
+def test_a_proposal_title_loses_its_type_prefix(title: str, cleaned: str) -> None:
+    assert Proposal(title=title, description="d").title == cleaned
 
 
 def _plan(run_id: int = 7, started_at: str = _STARTED, proposals: int = 0) -> Plan:

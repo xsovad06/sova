@@ -10,9 +10,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, BeforeValidator, Field, StringConstraints, ValidationError
+from pydantic import AfterValidator, BaseModel, BeforeValidator, Field, StringConstraints, ValidationError
 
+from sova.config.commit_lists import CONVENTIONAL_TYPES
 from sova.core.planning import PLANNER_PRIORITY_CHOICES, PLANNER_TYPE_CHOICES, IssueFacts, PlannerFacts
+from sova.core.steps.commit_convention import match_type_prefix
 from sova.ipc.handoff import (
     DashboardHandoff,
     HandoffAction,
@@ -36,6 +38,9 @@ NOT_PLACED = "not placed by the planner"
 _NO_REASON = "the planner gave no reason"
 # Lanes an agent never takes, by their label.
 _OPERATOR_LANES = {"human": "human-only", "interactive": "interactive-recommended"}
+_TITLE_TYPES = tuple(
+    form for name in (*CONVENTIONAL_TYPES, *PLANNER_TYPE_CHOICES) for form in (name, name.capitalize(), name.upper())
+)
 
 
 # The model's answer ---------------------------------------------------------
@@ -62,10 +67,21 @@ def _choice_or(default: str, choices: tuple[str, ...]) -> BeforeValidator:
     return BeforeValidator(pick)
 
 
+def issue_title(title: str) -> str:
+    """*title* without a leading ``feat(scope):`` or ``Bug:``, since an issue carries its type as a label."""
+    title = title.strip()
+    # Every stacked prefix goes, so validating a stored title again changes nothing.
+    # Without a space after the colon it is part of a word ("test:e2e"), not a prefix.
+    while (prefix := match_type_prefix(title, _TITLE_TYPES)) and prefix.group()[-1].isspace():
+        rest = title[prefix.end() :]
+        title = rest[0].upper() + rest[1:]
+    return title
+
+
 class Proposal(BaseModel):
     """An issue the planner suggests creating, and the number of the issue once one was."""
 
-    title: _RequiredText
+    title: Annotated[_RequiredText, AfterValidator(issue_title)]
     description: _RequiredText
     type: Annotated[str, _choice_or("task", PLANNER_TYPE_CHOICES)] = "task"
     priority: Annotated[str, _choice_or("medium", PLANNER_PRIORITY_CHOICES)] = "medium"

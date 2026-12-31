@@ -391,11 +391,49 @@ class TestTaskQueueCompareAndSwap:
 
         assert await load_task_queue(tmp_path) == [1, 2, 107]
 
-    async def test_unreadable_stored_queue_is_replaced_by_a_based_on_save(self, tmp_path: Path) -> None:
-        async with await get_session(project_dir=tmp_path) as session, session.begin():
-            session.add(ProjectSetting(key="supervisor.task_queue", value="not json"))
+    @pytest.mark.parametrize(
+        ("stored", "concurrent", "saved"),
+        [
+            pytest.param([1, 2], [], True, id="unchanged"),
+            pytest.param(None, [], False, id="never-saved"),
+            pytest.param([2, 1], [], False, id="reordered"),
+            pytest.param([1, 2, 3], [], False, id="grown"),
+            pytest.param([1, 2], [[1, 2, 9]], False, id="written-between-read-and-write"),
+        ],
+    )
+    async def test_an_expected_queue_is_replaced_whole_or_not_at_all(
+        self, tmp_path: Path, stored: list[int] | None, concurrent: list[list[int]], saved: bool
+    ) -> None:
+        if stored is not None:
+            await save_task_queue(tmp_path, stored)
+        left = concurrent[-1] if concurrent else stored or []
 
-        assert await save_task_queue(tmp_path, [3], based_on=[]) == [3]
+        with patch("sova.config.db_loader.get_session", _racing_get_session(list(concurrent))):
+            if saved:
+                assert await save_task_queue(tmp_path, [7, 2], based_on=[1, 2], expected=[1, 2]) == [7, 2]
+            else:
+                with pytest.raises(TaskQueueConflictError):
+                    await save_task_queue(tmp_path, [7, 2], based_on=[1, 2], expected=[1, 2])
+
+        assert await load_task_queue(tmp_path) == ([7, 2] if saved else left)
+
+    async def test_an_unset_queue_is_an_expected_empty_one(self, tmp_path: Path) -> None:
+        assert await save_task_queue(tmp_path, [5], expected=[]) == [5]
+        assert await load_task_queue(tmp_path) == [5]
+
+        await save_task_queue(tmp_path, [0])
+        assert await load_task_queue(tmp_path) == [], "a malformed queue reads as an empty one"
+        with pytest.raises(TaskQueueConflictError):
+            await save_task_queue(tmp_path, [5], expected=[])
+
+    @pytest.mark.parametrize("raw", ["not json", '{"1": 1}'])
+    async def test_unreadable_stored_queue_is_replaced_by_a_based_on_save(self, tmp_path: Path, raw: str) -> None:
+        async with await get_session(project_dir=tmp_path) as session, session.begin():
+            session.add(ProjectSetting(key="supervisor.task_queue", value=raw))
+
+        with pytest.raises(TaskQueueConflictError):
+            await save_task_queue(tmp_path, [3], based_on=[3], expected=[])
+        assert await save_task_queue(tmp_path, [3], based_on=[3]) == [3]
         assert await load_task_queue(tmp_path) == [3]
 
 

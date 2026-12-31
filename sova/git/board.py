@@ -10,8 +10,10 @@ from __future__ import annotations
 import json
 import os
 import re
+from contextvars import ContextVar
 from dataclasses import dataclass
 
+from sova.utils.gh import resolve_gh_env
 from sova.utils.shell import ShellResult, run
 
 _GH_TIMEOUT_SECONDS = 60
@@ -72,9 +74,14 @@ class BoardOutcome:
         return f"{self.url}: {self.status}{suffix}"
 
 
+# The configured account's environment for the calls of one add_issues_to_board(); None inherits ambient auth.
+_gh_env: ContextVar[dict[str, str] | None] = ContextVar("board_gh_env", default=None)
+
+
 async def _gh(*args: str) -> ShellResult:
     try:
-        return await run("gh", *args, timeout=_GH_TIMEOUT_SECONDS)
+        env = _gh_env.get()
+        return await run("gh", *args, timeout=_GH_TIMEOUT_SECONDS, **({"env": env} if env else {}))
     except OSError as exc:
         return ShellResult(returncode=127, stdout="", stderr=f"could not run gh: {exc}")
 
@@ -272,12 +279,23 @@ async def _add_one(url: str, target: tuple[str, int], fallback: _GraphqlFallback
     return await _add_after_item_add_failure(url, result, issue, target, fallback, state)
 
 
-async def add_issues_to_board(urls: list[str], number: int, *, repo_owner: str = "") -> list[BoardOutcome]:
+async def add_issues_to_board(
+    urls: list[str], number: int, *, repo_owner: str = "", github_user: str = ""
+) -> list[BoardOutcome]:
     """Add issue URLs to project board ``number`` (0 discovers the repo owner's only board).
 
     ``repo_owner`` names the board's owner for a caller whose working directory is not the repository (a dashboard
     service in a multi-project server); empty resolves it with ``gh repo view`` in the working directory.
+    ``github_user`` is the account gh acts as; empty leaves gh's own.
     One outcome per URL, preceded by a url-less note when the board was discovered, or alone when skipped."""
+    token = _gh_env.set(await resolve_gh_env(github_user))
+    try:
+        return await _add_urls(urls, number, repo_owner)
+    finally:
+        _gh_env.reset(token)
+
+
+async def _add_urls(urls: list[str], number: int, repo_owner: str) -> list[BoardOutcome]:
     if not repo_owner:
         repo = await _resolve_repo()
         if repo is None:

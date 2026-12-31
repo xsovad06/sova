@@ -129,7 +129,7 @@ The wizard (CLI or UI) walks the user through these decisions:
 ## Agent Pipeline
 
 ### Planner
-One model call that orders every open issue: a track SOVA takes, a track for the operator, and a waiting list. SOVA gathers the facts (lanes, dependencies, file overlaps, running agents, open PRs, the queue), corrects the answer against them, and shows the stored plan on the Work page. With a goal, it also proposes new issues for what no open issue covers. It starts and queues nothing by itself.
+One model call that orders every open issue: a track SOVA takes, a track for the operator, and a waiting list. SOVA gathers the facts (lanes, dependencies, file overlaps, running agents, open PRs, the queue), corrects the answer against them, and shows the stored plan on the Work page. With a goal, it also proposes new issues for what no open issue covers. From the plan the operator can replace the queue with SOVA's track, copy a starting prompt for each issue of their own track, and create the proposed issues. The planner starts and queues nothing by itself, and no button of the plan starts an agent.
 
 ### Developer Pipeline
 Sync -> Assess -> CreateWorktree -> CaptureBaseline -> Develop -> CheckNewCode -> CheckNewCodeRules -> Commit -> Validate -> Review -> AddressReview -> Revalidate -> Push -> CreatePR -> PostReviewSummary -> WaitForExternalReviews -> AddressExternalFindings -> MonitorCI -> AddressSonarCloudFindings -> ConfidenceScore -> HandoffToReviewer

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, TypedDict
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
@@ -29,13 +29,19 @@ class QueueSetRequest(BaseModel):
     # The queue the new order was computed from. When present, the write is rebased onto the stored queue so a
     # concurrent add or removal is kept; absent, the stored queue is replaced outright.
     based_on: list[int] | None = None
+    # The write is refused (409) unless the stored queue is exactly this one.
+    expected: list[int] | None = None
 
-    @field_validator("issue_numbers", "based_on")
+    @field_validator("issue_numbers", "based_on", "expected")
     @classmethod
     def _all_positive(cls, v: list[int] | None) -> list[int] | None:
         if v is not None and any(n < 1 for n in v):
             raise ValueError("All issue numbers must be positive integers")
         return v
+
+
+class QueueResponse(TypedDict):
+    queue: list[int]
 
 
 class QueueAddRequest(BaseModel):
@@ -246,10 +252,12 @@ async def skip_plan_item(issue_number: int, project_dir: ActiveProject) -> dict:
 # Task Queue CRUD
 
 
-async def _persist_queue(project_dir: Path, queue: list[int], *, based_on: list[int] | None = None) -> list[int]:
+async def _persist_queue(
+    project_dir: Path, queue: list[int], *, based_on: list[int] | None = None, expected: list[int] | None = None
+) -> list[int]:
     """Save the queue, answering a concurrent write with a 409 and a persistence failure with a 503."""
     try:
-        return await supervisor_service.persist_queue(project_dir, queue, based_on=based_on)
+        return await supervisor_service.persist_queue(project_dir, queue, based_on=based_on, expected=expected)
     except supervisor_service.QueueConflictError as exc:
         raise HTTPException(status_code=409, detail="The queue changed; reload and retry") from exc
     except supervisor_service.QueuePersistError as exc:
@@ -272,7 +280,7 @@ async def _board_shows_the_write(project_dir: Path) -> None:
 
 
 @router.get("/queue")
-async def get_queue(project_dir: ActiveProject) -> dict:
+async def get_queue(project_dir: ActiveProject) -> QueueResponse:
     """Return the current task queue."""
     async with _queue_lock:
         await supervisor_service.maybe_migrate_queue_from_toml(project_dir)
@@ -282,16 +290,20 @@ async def get_queue(project_dir: ActiveProject) -> dict:
 @router.put(
     "/queue",
     responses={
-        409: {"description": "The queue changed since it was read; reload and retry"},
-        503: {"description": "Failed to save queue to database"},
+        409: {"description": "The queue changed since it was read, or is not the expected one; reload and retry"},
+        503: {"description": "Failed to save queue to database, or to copy the sova.toml queue there first"},
     },
 )
-async def set_queue(body: QueueSetRequest, project_dir: ActiveProject) -> dict:
+async def set_queue(body: QueueSetRequest, project_dir: ActiveProject) -> QueueResponse:
     """Replace the entire task queue (supports reordering)."""
     async with _queue_lock:
         queue = supervisor_service.deduplicate(body.issue_numbers)
         based_on = supervisor_service.deduplicate(body.based_on) if body.based_on is not None else None
-        saved = await _persist_queue(project_dir, queue, based_on=based_on)
+        if body.expected is not None:
+            # A queue still only in sova.toml is compared too, not taken for an empty one.
+            if not await supervisor_service.maybe_migrate_queue_from_toml(project_dir):
+                raise HTTPException(status_code=503, detail="Could not copy the sova.toml queue to the database")
+        saved = await _persist_queue(project_dir, queue, based_on=based_on, expected=body.expected)
         await supervisor_service.notify_daemon_queue_change(project_dir)
     await _board_shows_the_write(project_dir)
     return {"queue": saved}
@@ -305,7 +317,7 @@ async def set_queue(body: QueueSetRequest, project_dir: ActiveProject) -> dict:
         503: {"description": "Failed to save queue to database"},
     },
 )
-async def add_to_queue(body: QueueAddRequest, project_dir: ActiveProject) -> dict:
+async def add_to_queue(body: QueueAddRequest, project_dir: ActiveProject) -> QueueResponse:
     """Add a single issue to the end of the queue.
 
     The supervisor drains the queue as automatic work, which leaves an issue another login owns alone, so such an
@@ -334,7 +346,7 @@ async def add_to_queue(body: QueueAddRequest, project_dir: ActiveProject) -> dic
         503: {"description": "Failed to save queue to database"},
     },
 )
-async def remove_from_queue(issue_number: int, project_dir: ActiveProject) -> dict:
+async def remove_from_queue(issue_number: int, project_dir: ActiveProject) -> QueueResponse:
     """Remove a single issue from the queue."""
     async with _queue_lock:
         queue = await supervisor_service.read_queue(project_dir)
@@ -355,7 +367,7 @@ async def remove_from_queue(issue_number: int, project_dir: ActiveProject) -> di
         503: {"description": "Failed to save queue to database"},
     },
 )
-async def clear_queue(project_dir: ActiveProject) -> dict:
+async def clear_queue(project_dir: ActiveProject) -> QueueResponse:
     """Clear the entire task queue."""
     async with _queue_lock:
         await _persist_queue(project_dir, [])
