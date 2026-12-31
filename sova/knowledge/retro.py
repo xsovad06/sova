@@ -774,14 +774,13 @@ def build_report(rows: Iterable[PrRetro], *, since: str | None = None, top: int 
 
 @dataclass(frozen=True)
 class TopRule:
-    """A most-repeated rule with its current bullet text. ``note`` remains in the CLI JSON for compatibility."""
+    """A most-repeated rule with its current bullet text."""
 
     file: str
     label: str
     count: int
     prs: list[int]
     text: str
-    note: str | None = None
 
 
 def with_rule_text(ranked: Iterable[RuleCount], bullets: Sequence[RuleBullet]) -> list[TopRule]:
