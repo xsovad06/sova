@@ -79,10 +79,10 @@ jira_project_key = "MYPROJ"
 Enter the token in the project's dashboard settings page. SOVA stores it in the
 OS Keychain when available and keeps only a marker in the project settings
 database. `load_config()` resolves the marker, so every Jira consumer gets the
-token. In a linked worktree with neither a `sova.toml` nor a settings database of its
+token. In a linked worktree with no settings database of its
 own, `load_config()` reads the primary checkout's settings and looks the Keychain
 entry up under that checkout's path (`sova/config/root.py`). A worktree that
-carries its own `sova.toml` is a config source in its own right and keeps
+has its own database is a config source in its own right and keeps
 resolving to itself, so it reads its own settings and Keychain entry. The lookup happens only when the config
 is (re)loaded, since `load_config()` is cached, so a token added to the Keychain
 after a process started is picked up on the next settings change or restart.
@@ -340,7 +340,7 @@ Any other name resolves to `undefined` and logs `priority.unmapped` once per nam
 sova config set task_source.jira_priority_mapping '{"P1 - Urgent": "critical", "Nice to have": "low"}'
 ```
 
-The settings page edits the same value as JSON text. Saving replaces the whole mapping, and an unknown level is rejected. If `sova.toml` also sets the mapping and cannot be updated, the save warns that entries removed here stay in effect until the file is edited.
+The settings page edits the same value as JSON text. Saving replaces the whole mapping, and an unknown level is rejected.
 
 A planner-created ticket gets the planner's priority in the native field, using a name the project's create screen allows for that issue type. When the screen has no priority field, or its scheme has no name for the level, the field is left out (logged as `create_issue.priority_omitted`) and Jira applies its default. SOVA reads every page of the create metadata (going by Jira's `isLast` or `total`, since Jira may return fewer entries per page than asked for), and a lookup that fails (Jira unreachable or erroring) is not remembered, so the next ticket retries it.
 

@@ -40,7 +40,7 @@ from sova.settings.shared_key import save_shared_key
 from sova.settings.store import shared_key_usage, update_config
 from sova.utils.diagnostics import _check_keyring_secrets, _check_shared_key
 from sova.utils.shell import ShellResult
-from tests.conftest import DASHBOARD_DIR
+from tests.conftest import DASHBOARD_DIR, seed_project_settings
 
 pytestmark = pytest.mark.usefixtures("_dispose_project_engines", "migrated_db_from_template", "own_databases")
 
@@ -111,9 +111,7 @@ def codex(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPa
 def _project(tmp_path: Path, name: str, *, provider: str = "openai") -> Path:
     project = tmp_path / name
     project.mkdir()
-    (project / "sova.toml").write_text(
-        f'[llm]\nprovider = "{provider}"\nmodel = "openai/gpt-6.2-sol"\n', encoding="utf-8"
-    )
+    seed_project_settings(project, {"llm": {"provider": provider, "model": "openai/gpt-6.2-sol"}})
     registry.register_project(project)
     return project
 
@@ -341,9 +339,7 @@ class TestUsage:
         user, _not_user = _project(tmp_path, "user"), _project(tmp_path, "not-user")
         gone, corrupt = _project(tmp_path, "gone"), _project(tmp_path, "corrupt")
         await _opt_in(user)
-        (gone / "sova.toml").unlink()
-        gone.rmdir()
-        (corrupt / ".claude").mkdir()
+        shutil.rmtree(gone)
         (corrupt / ".claude" / "sova.db").write_bytes(b"not a database" * 100)
 
         usage = shared_key_usage(None)
@@ -381,8 +377,7 @@ class TestUsage:
         if entry_exists:
             vault[SHARED] = NEW
         gone = _project(tmp_path, "gone")
-        (gone / "sova.toml").unlink()
-        gone.rmdir()
+        shutil.rmtree(gone)
         (check,) = _check_shared_key(_project(tmp_path, "here"))
         assert check.passed is entry_exists
         assert "used by no project" not in check.detail
@@ -455,7 +450,7 @@ class TestCli:
 
     def test_an_unloadable_config_is_reported(self, tmp_path: Path, vault: dict[str, str]) -> None:
         project = _project(tmp_path, "one")
-        (project / "sova.toml").write_text('[llm]\nprovider = "no-such-provider"\n', encoding="utf-8")
+        seed_project_settings(project, {"llm.provider": "no-such-provider"})
         result = self._set("-", "--shared", "--project", str(project))
         assert result.exit_code == 1, result.output
         assert vault == {}

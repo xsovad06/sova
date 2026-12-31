@@ -15,6 +15,7 @@ import respx
 
 from sova.llm import ComplexityTier, assess_complexity
 from sova.llm.models import BatchRequest, CostSource, LLMResult, StreamEvent, resolve_model_alias
+from tests.conftest import seed_project_settings
 
 # ---------------------------------------------------------------------------
 # LLMResult dataclass
@@ -665,7 +666,7 @@ class TestTryLoadConfigAsync:
     async def test_returns_same_result_as_sync_variant(self, tmp_path: Path) -> None:
         from sova.llm.client import _try_load_config, _try_load_config_async
 
-        (tmp_path / "sova.toml").write_text("")
+        seed_project_settings(tmp_path, {"github_repo": "owner/repo"})
         assert await _try_load_config_async(tmp_path) == _try_load_config(tmp_path)
 
 

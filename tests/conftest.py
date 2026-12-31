@@ -2,10 +2,9 @@
 
 The key fixture here is ``seed_config``, which seeds DB-backed project settings
 for a test project directory. Production SOVA stores configuration in
-``.claude/sova.db`` (the ``project_settings`` table), not in ``sova.toml``, so
-tests that need configured values should seed the DB rather than writing a TOML
-file. Writing ``sova.toml`` only works today because ``load_config()`` still has
-an auto-migration fallback that epic #550 intends to remove. See issue #557.
+``.claude/sova.db`` (the ``project_settings`` table), so a test that needs
+configured values seeds the DB; ``seed_project_settings()`` is the same for code
+that is not a fixture consumer.
 """
 
 from __future__ import annotations
@@ -2101,7 +2100,33 @@ def _reset_dashboard_snapshots() -> None:
     reset_snapshots()
 
 
-def _seed_project_settings(project_dir: Path, values: dict[str, Any]) -> None:
+# Directories seeded in the running test, read from their own database file even while ``SOVA_DATABASE_URL`` names the
+# shared in-memory one: the sync bridge behind ``load_config()`` cannot read a database that lives in a connection.
+_seeded_dirs: set[Path] = set()
+
+
+@pytest.fixture(autouse=True)
+def _config_reads_seeded_settings() -> Iterator[None]:
+    from sqlalchemy.engine import URL
+
+    from sova.config import db_loader
+
+    resolve = db_loader._sync_url_for
+
+    def sync_url_for(project_dir: Path | None) -> URL:
+        url = resolve(project_dir)
+        in_memory = url.get_backend_name() == "sqlite" and not url.database
+        if in_memory and project_dir is not None and project_dir.resolve() in _seeded_dirs:
+            return URL.create("sqlite", database=str(project_dir / ".claude" / "sova.db"))
+        return url
+
+    with pytest.MonkeyPatch.context() as patcher:
+        patcher.setattr(db_loader, "_sync_url_for", sync_url_for)
+        yield
+    _seeded_dirs.clear()
+
+
+def seed_project_settings(project_dir: Path, values: dict[str, Any] | None = None) -> None:
     """Upsert flattened, JSON-encoded config values into ``project_settings``.
 
     Creates the SQLite DB and schema under ``{project_dir}/.claude/sova.db`` if
@@ -2112,12 +2137,15 @@ def _seed_project_settings(project_dir: Path, values: dict[str, Any]) -> None:
     from sqlalchemy import create_engine
 
     from sova.config.db_loader import _flatten_config_dict, _write_flat_config
+    from sova.config.loader import invalidate_config_cache
     from sova.db.models import Base
 
+    values = values or {}
     flat = _flatten_config_dict(values)
 
     db_path = project_dir / ".claude" / "sova.db"
     db_path.parent.mkdir(parents=True, exist_ok=True)
+    _seeded_dirs.add(project_dir.resolve())
 
     engine = create_engine(
         f"sqlite:///{db_path}",
@@ -2129,6 +2157,7 @@ def _seed_project_settings(project_dir: Path, values: dict[str, Any]) -> None:
             _write_flat_config(conn, values, flat)
     finally:
         engine.dispose()
+    invalidate_config_cache(project_dir)
 
 
 @pytest.fixture
@@ -2137,8 +2166,7 @@ def seed_config():
 
     Returns a callable ``seed(project_dir, values=None, **kwargs)`` that writes
     ``ProjectSetting`` rows into ``{project_dir}/.claude/sova.db``, mirroring
-    production (config lives in the DB, not sova.toml). This replaces the legacy
-    test pattern of writing a ``sova.toml`` file.
+    production.
 
     Values may be provided as a mapping and/or keyword arguments. Nested dicts
     are flattened to dot-notation (``{"pipeline": {"auto_handoff": False}}`` ->
@@ -2158,7 +2186,7 @@ def seed_config():
     table, matching an empty (installed but unconfigured) project.
 
     Note: ``SOVA_*`` environment variables still take precedence over seeded
-    values (env > DB > TOML > defaults), matching production config priority.
+    values (env > DB > defaults), matching production config priority.
     """
 
     def _seed(project_dir: Path | str, values: dict[str, Any] | None = None, **kwargs: Any) -> None:
@@ -2166,7 +2194,7 @@ def seed_config():
         if values:
             merged.update(values)
         merged.update(kwargs)
-        _seed_project_settings(Path(project_dir), merged)
+        seed_project_settings(Path(project_dir), merged)
 
     return _seed
 

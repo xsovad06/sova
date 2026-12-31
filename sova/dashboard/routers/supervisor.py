@@ -6,13 +6,18 @@ import asyncio
 from pathlib import Path
 from typing import Annotated, Any, TypedDict
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
+from sqlalchemy.exc import SQLAlchemyError
 
 from sova.config.db_loader import task_queue_lock
+from sova.config.legacy_toml import ImportStatus, LegacyConfigError, import_legacy_config
 from sova.config.loader import load_config
+from sova.config.root import owning_config_dir
+from sova.dashboard.config_errors import config_http_error
 from sova.dashboard.project import ActiveProject, OptionalActiveProject
 from sova.dashboard.services import daemon_registry, supervisor_service
+from sova.db.session import init_db_for_project
 from sova.runs.validation import check_write_ownership
 from sova.supervisor import decisions as supervisor_decisions
 from sova.utils.logging import get_logger
@@ -252,6 +257,28 @@ async def skip_plan_item(issue_number: int, project_dir: ActiveProject) -> dict:
 # Task Queue CRUD
 
 
+async def _project_with_its_queue(project_dir: ActiveProject) -> Path:
+    """The active project once an old config file is imported; a 400 or 503 when it cannot be.
+
+    That file can hold the queue. Until it is imported the stored queue is not the project's, and one saved in the
+    meantime would win over the file's when the import succeeds. A missing database is created here for the same
+    reason: the queue's own session would create it, and then hold no queue.
+    """
+    try:
+        result = await asyncio.to_thread(import_legacy_config, project_dir)
+        if result.status is ImportStatus.NO_DATABASE:
+            await init_db_for_project(await asyncio.to_thread(owning_config_dir, project_dir))
+            await asyncio.to_thread(import_legacy_config, project_dir)
+    except (LegacyConfigError, OSError, SQLAlchemyError) as exc:
+        raise config_http_error(exc, event="supervisor.queue.legacy_config_not_imported") from exc
+    return project_dir
+
+
+QueueProject = Annotated[Path, Depends(_project_with_its_queue)]
+_IMPORT_FAILED = "The project's old config file cannot be read or parsed, or its values are invalid"
+_NOT_SAVED = "Failed to save queue to database, or to import the project's old config file into it"
+
+
 async def _persist_queue(
     project_dir: Path, queue: list[int], *, based_on: list[int] | None = None, expected: list[int] | None = None
 ) -> list[int]:
@@ -279,30 +306,31 @@ async def _board_shows_the_write(project_dir: Path) -> None:
         log.warning("supervisor.queue.board_wait_failed", exc_info=True)
 
 
-@router.get("/queue")
-async def get_queue(project_dir: ActiveProject) -> QueueResponse:
+@router.get(
+    "/queue",
+    responses={
+        400: {"description": _IMPORT_FAILED},
+        503: {"description": "Failed to import the project's old config file into the database"},
+    },
+)
+async def get_queue(project_dir: QueueProject) -> QueueResponse:
     """Return the current task queue."""
-    async with _queue_lock:
-        await supervisor_service.maybe_migrate_queue_from_toml(project_dir)
     return {"queue": await supervisor_service.read_queue(project_dir)}
 
 
 @router.put(
     "/queue",
     responses={
+        400: {"description": _IMPORT_FAILED},
         409: {"description": "The queue changed since it was read, or is not the expected one; reload and retry"},
-        503: {"description": "Failed to save queue to database, or to copy the sova.toml queue there first"},
+        503: {"description": _NOT_SAVED},
     },
 )
-async def set_queue(body: QueueSetRequest, project_dir: ActiveProject) -> QueueResponse:
+async def set_queue(body: QueueSetRequest, project_dir: QueueProject) -> QueueResponse:
     """Replace the entire task queue (supports reordering)."""
     async with _queue_lock:
         queue = supervisor_service.deduplicate(body.issue_numbers)
         based_on = supervisor_service.deduplicate(body.based_on) if body.based_on is not None else None
-        if body.expected is not None:
-            # A queue still only in sova.toml is compared too, not taken for an empty one.
-            if not await supervisor_service.maybe_migrate_queue_from_toml(project_dir):
-                raise HTTPException(status_code=503, detail="Could not copy the sova.toml queue to the database")
         saved = await _persist_queue(project_dir, queue, based_on=based_on, expected=body.expected)
         await supervisor_service.notify_daemon_queue_change(project_dir)
     await _board_shows_the_write(project_dir)
@@ -313,11 +341,12 @@ async def set_queue(body: QueueSetRequest, project_dir: ActiveProject) -> QueueR
     "/queue",
     status_code=201,
     responses={
+        400: {"description": _IMPORT_FAILED},
         409: {"description": "Issue already in queue, owned by another login, or the queue changed since it was read"},
-        503: {"description": "Failed to save queue to database"},
+        503: {"description": _NOT_SAVED},
     },
 )
-async def add_to_queue(body: QueueAddRequest, project_dir: ActiveProject) -> QueueResponse:
+async def add_to_queue(body: QueueAddRequest, project_dir: QueueProject) -> QueueResponse:
     """Add a single issue to the end of the queue.
 
     The supervisor drains the queue as automatic work, which leaves an issue another login owns alone, so such an
@@ -341,12 +370,13 @@ async def add_to_queue(body: QueueAddRequest, project_dir: ActiveProject) -> Que
 @router.delete(
     "/queue/{issue_number}",
     responses={
+        400: {"description": _IMPORT_FAILED},
         404: {"description": "Issue not in queue"},
         409: {"description": "The queue changed since it was read; reload and retry"},
-        503: {"description": "Failed to save queue to database"},
+        503: {"description": _NOT_SAVED},
     },
 )
-async def remove_from_queue(issue_number: int, project_dir: ActiveProject) -> QueueResponse:
+async def remove_from_queue(issue_number: int, project_dir: QueueProject) -> QueueResponse:
     """Remove a single issue from the queue."""
     async with _queue_lock:
         queue = await supervisor_service.read_queue(project_dir)
@@ -363,11 +393,12 @@ async def remove_from_queue(issue_number: int, project_dir: ActiveProject) -> Qu
 @router.delete(
     "/queue",
     responses={
+        400: {"description": _IMPORT_FAILED},
         409: {"description": "The queue changed since it was read; reload and retry"},
-        503: {"description": "Failed to save queue to database"},
+        503: {"description": _NOT_SAVED},
     },
 )
-async def clear_queue(project_dir: ActiveProject) -> QueueResponse:
+async def clear_queue(project_dir: QueueProject) -> QueueResponse:
     """Clear the entire task queue."""
     async with _queue_lock:
         await _persist_queue(project_dir, [])

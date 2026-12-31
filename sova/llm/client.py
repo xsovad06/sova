@@ -1206,7 +1206,7 @@ def _config_root(cwd: Path | str | None) -> Path | None:
     """Return the checkout that owns *cwd*'s config, or None for the process default.
 
     A linked git worktree carries no config of its own: ``.claude/sova.db`` is
-    gitignored and ``sova.toml`` is frequently untracked. Pipeline steps pass
+    gitignored. Pipeline steps pass
     ``ctx.working_dir`` (that worktree) as *cwd*, so a lookup scoped to it
     returned bare defaults and silently emptied ``llm.routing``,
     ``agent.fallback_models``, and ``compression`` for every worktree-scoped

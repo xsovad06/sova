@@ -12,7 +12,7 @@ import typer
 from rich.console import Console
 from rich.markup import escape
 
-from sova.cli._project import resolve_cli_project
+from sova.cli._project import init_project_db, resolve_cli_project
 from sova.config.loader import load_config
 
 if TYPE_CHECKING:
@@ -122,13 +122,12 @@ def review_pr(
 async def _review_pr(*, pr: int, project_dir: Path | None) -> None:
     from sova.adapters import create_adapter
     from sova.core.context import ExecutionContext
-    from sova.db.session import init_db
     from sova.roles.reviewer import ReviewerRole
     from sova.utils.gh import resolve_linked_issue
 
     resolved_dir = resolve_cli_project(project_dir)
     config = load_config(resolved_dir)
-    await init_db(resolved_dir)
+    await init_project_db(resolved_dir)
 
     adapter = create_adapter(config)
 
@@ -356,7 +355,7 @@ def _merge_subject_config(root: Path) -> ProjectConfig:
         console.print(f"[red]Could not load the SOVA config: {escape(str(exc))}[/red]")
         raise typer.Exit(code=MERGE_SUBJECT_CHECK_FAILED) from None
     if db_read_failed():
-        # load_config then holds the TOML or default commit convention, not the stored one: a title the stored
+        # load_config then holds the default commit convention, not the stored one: a title the stored
         # convention rejects could pass and become the squash subject.
         console.print("[red]Stored settings unreadable: the commit convention is unverified.[/red]")
         raise typer.Exit(code=MERGE_SUBJECT_CHECK_FAILED)

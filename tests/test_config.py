@@ -23,10 +23,9 @@ from typer.testing import CliRunner
 from sova.adapters.priority import Priority
 from sova.cli.app import app
 from sova.cli.commands.project import _verify_install
-from sova.config import db_loader, registry
+from sova.config import registry
 from sova.config.db_loader import (
     _flatten_config_dict,
-    _is_db_confirmed_empty,
     _rows_to_nested,
     _save_config_to_db_sync,
     _try_load_from_db,
@@ -52,9 +51,10 @@ from sova.config.models import (
 )
 from sova.config.registry import _validate_project_path
 from sova.core.steps import get_address_review_step_names, get_developer_step_names, get_researcher_step_names
-from sova.dashboard.services.setup_service import TomlConfig, generate_config_dict
+from sova.dashboard.services.setup_service import SetupConfig, generate_config_dict
 from sova.db.models import ProjectSetting
 from sova.db.session import get_session, init_db
+from tests.conftest import seed_project_settings
 
 pytestmark = pytest.mark.usefixtures("migrated_db_from_template")
 
@@ -74,15 +74,8 @@ def test_server_config_log_rotation_defaults() -> None:
     assert cfg.log_backup_count == 5
 
 
-def test_check_cmd_loaded_from_toml(tmp_path: Path) -> None:
-    """check_cmd is loaded from root-level TOML key."""
-    toml_content = """
-github_repo = "user/repo"
-test_cmd = "pytest"
-lint_cmd = "ruff check ."
-check_cmd = "make check"
-"""
-    (tmp_path / "sova.toml").write_text(toml_content)
+def test_check_cmd_loaded_from_a_root_level_setting(tmp_path: Path) -> None:
+    seed_project_settings(tmp_path, {"test_cmd": "pytest", "check_cmd": "make check"})
     cfg = load_config(tmp_path)
     assert cfg.check_cmd == "make check"
 
@@ -316,24 +309,6 @@ class TestSaveConfigToDbSync:
         assert "jira_project_key" not in loaded.get("task_source", {})
         assert "jira_status_mapping" not in loaded.get("task_source", {})
 
-    def test_immediate_lock_rolls_back_and_is_swallowed(self, tmp_path: Path) -> None:
-        """A write failure under only_if_empty rolls back, re-raises, and is swallowed by the sync bridge."""
-        asyncio.run(init_db(tmp_path))
-        with (
-            patch.object(db_loader, "_write_flat_config", side_effect=RuntimeError("disk full")),
-            capture_logs() as logs,
-        ):
-            db_loader._save_config_to_db_sync(tmp_path, {"github_repo": "a/b"}, only_if_empty=True)
-
-        assert [e["event"] for e in logs if e["log_level"] == "warning"] == ["db_loader.save_sync_failed"]
-        assert db_loader._try_load_from_db(tmp_path) is None
-
-    def test_is_db_confirmed_empty_fails_closed_on_error(self, tmp_path: Path) -> None:
-        """Any error probing the DB reports not-confirmed-empty rather than raising."""
-        asyncio.run(init_db(tmp_path))
-        with patch("sqlalchemy.create_engine", side_effect=RuntimeError("engine unavailable")):
-            assert _is_db_confirmed_empty(tmp_path) is False
-
 
 async def _load_all_settings(session: object) -> dict[str, object] | None:
     """Read back every row written by save_config_to_db, as a nested dict."""
@@ -379,7 +354,7 @@ class TestSaveConfigToDbAsync:
 
 class TestGenerateConfigDict:
     def test_jira_config(self) -> None:
-        cfg = TomlConfig(
+        cfg = SetupConfig(
             task_source="jira",
             jira_base_url="https://jira.example.com",
             jira_email="user@example.com",
@@ -402,17 +377,7 @@ class TestVerifyInstall:
         (tmp_path / ".claude" / "commands" / "test.md").write_text("# test")
         (tmp_path / ".claude" / "agent-memory").mkdir(parents=True)
         problems, warnings = _verify_install(tmp_path)
-        assert any("no configuration found" in p for p in problems)
-
-    def test_warns_about_legacy_toml_alongside_db(self, tmp_path: Path) -> None:
-        asyncio.run(init_db(tmp_path))
-        _save_config_to_db_sync(tmp_path, {"github_repo": "a/b"})
-        (tmp_path / "sova.toml").write_text("github_repo = 'a/b'")
-        (tmp_path / ".claude" / "commands").mkdir(parents=True, exist_ok=True)
-        (tmp_path / ".claude" / "commands" / "test.md").write_text("# test")
-        (tmp_path / ".claude" / "agent-memory").mkdir(parents=True, exist_ok=True)
-        problems, warnings = _verify_install(tmp_path)
-        assert any("legacy sova.toml" in w for w in warnings)
+        assert "config: no settings stored in the database" in problems
 
 
 def test_validate_config_defaults() -> None:
@@ -447,9 +412,9 @@ class TestNetworkGuardConfig:
 
     def test_env_overrides(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         # The fourth registration leg, the one that is easy to miss: sections
-        # work end-to-end through TOML and the dashboard without it, and only
+        # work end-to-end through the database and the dashboard without it, and only
         # the env var path silently no-ops (confirmed twice, #860 and #945).
-        (tmp_path / "sova.toml").write_text("[network_guard]\nauto_resume = true\nrecovery_grace_seconds = 120\n")
+        seed_project_settings(tmp_path, {"network_guard": {"auto_resume": True, "recovery_grace_seconds": 120}})
         monkeypatch.setenv("SOVA_NETWORK_GUARD_AUTO_RESUME", "false")
         monkeypatch.setenv("SOVA_NETWORK_GUARD_RECOVERY_GRACE_SECONDS", "300")
         monkeypatch.setenv("SOVA_NETWORK_GUARD_MAX_AUTO_RESUMES_PER_HOUR", "9")
@@ -579,11 +544,11 @@ class TestConfigGet:
 
     Mirrors `TestConfigCommand` in tests/test_cli.py, but stays here with the
     other `load_config()` tests: that module's autouse in-memory
-    `SOVA_DATABASE_URL` fixture would hide the sova.toml these read.
+    `SOVA_DATABASE_URL` fixture would hide the project database these read.
     """
 
     def test_get_prints_a_string_value(self, tmp_path: Path) -> None:
-        (tmp_path / "sova.toml").write_text('[task_source]\njira_jql_filter = "project = PROJ"\n')
+        seed_project_settings(tmp_path, {"task_source.jira_jql_filter": "project = PROJ"})
 
         result = _run_config_get("task_source.jira_jql_filter", tmp_path)
 
@@ -591,7 +556,7 @@ class TestConfigGet:
         assert result.output.strip() == "project = PROJ"
 
     def test_get_masks_a_secret_value(self, tmp_path: Path) -> None:
-        (tmp_path / "sova.toml").write_text('[llm]\napi_key = "sk-super-secret-token"\n')
+        seed_project_settings(tmp_path, {"llm.api_key": "sk-super-secret-token"})
 
         result = _run_config_get("llm.api_key", tmp_path)
 
@@ -607,7 +572,7 @@ class TestConfigGet:
 
     def test_get_reports_the_real_error_for_an_unloadable_config(self, tmp_path: Path) -> None:
         """The validation message names the bad key; "No configuration found" does not."""
-        (tmp_path / "sova.toml").write_text('[agent]\nmax_budget = "not-a-number"\n')
+        seed_project_settings(tmp_path, {"agent.max_budget": "not-a-number"})
 
         result = _run_config_get("agent.model", tmp_path)
 

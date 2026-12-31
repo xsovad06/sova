@@ -423,9 +423,7 @@ def create_provider(cfg: LLMConfig, project_dir: Path | None = None) -> LLMProvi
         project_dir: The project this provider is being created for, used to
             scope the keyring lookup. Defaults to the dashboard's
             request-scoped project (multi-project mode) or the current
-            working directory (single-project/CLI mode), matching the
-            convention used elsewhere for project-scoped file paths (e.g.
-            ``sova/settings/store.py:get_config_file_path``).
+            working directory (single-project/CLI mode).
 
     Returns:
         An LLMProvider instance.

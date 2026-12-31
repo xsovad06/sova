@@ -20,8 +20,7 @@ import structlog
 from sqlalchemy.exc import SQLAlchemyError
 
 from sova.adapters.base import Task, TaskState
-from sova.config.loader import load_config
-from sova.config.models import NotificationConfig
+from sova.config.models import NotificationConfig, ProjectConfig
 from sova.core.context import ExecutionContext
 from sova.core.steps._handoff_helpers import HandoffSpec, write_step_handoff
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
@@ -1003,10 +1002,9 @@ class TestWorkflowEngineKinds:
     @pytest.fixture
     async def engine_parts(self, tmp_path: Path, reset_db_rows):
         await run("git", "init", cwd=tmp_path)
-        (tmp_path / "sova.toml").write_text("github_repo = 'test/repo'\n", encoding="utf-8")
         ctx = ExecutionContext(
             project_dir=tmp_path,
-            config=load_config(tmp_path),
+            config=ProjectConfig(github_repo="test/repo"),
             adapter=MagicMock(repo="test/repo"),
             issue_number="42",
             role="developer",

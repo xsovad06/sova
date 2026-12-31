@@ -11,7 +11,7 @@ import structlog
 from typer.testing import CliRunner
 
 from sova.cli.app import app
-from tests.conftest import configure_test_logging
+from tests.conftest import configure_test_logging, seed_project_settings
 
 runner = CliRunner()
 
@@ -22,7 +22,7 @@ pytestmark = pytest.mark.usefixtures("migrated_db_from_template")
 def _log_to_stderr() -> Iterator[None]:
     """Send structlog output to stderr, as production does, so stdout carries only the command's own output.
 
-    The suite's default (tests/conftest.py) logs to stdout; a first-load event such as the sova.toml to DB migration
+    The suite's default (tests/conftest.py) logs to stdout; an event of the first config load
     would then land in the stdout these pipeable commands are checked on.
     """
     structlog.configure(logger_factory=lambda *_args: structlog.PrintLogger(file=sys.stderr))
@@ -35,7 +35,7 @@ def _invoke(*args: str, project: Path) -> object:
 
 
 def _write_repo(project: Path, repo: str = "owner/repo") -> None:
-    (project / "sova.toml").write_text(f'github_repo = "{repo}"\n')
+    seed_project_settings(project, {"github_repo": repo})
 
 
 class TestAssessSetGet:
@@ -62,15 +62,16 @@ class TestAssessSetGet:
 
 class TestProjectValidation:
     def test_uninstalled_project_rejected_before_db_creation(self, tmp_path: Path) -> None:
-        """A directory with no sova.db, sova.toml, or registry entry must not get a throwaway DB."""
+        """A directory with no sova.db or registry entry must not get a throwaway DB."""
         result = _invoke("get", "1", project=tmp_path)
         assert result.exit_code == 1
         assert not (tmp_path / ".claude" / "sova.db").exists()
 
     @staticmethod
     def _write_jira_repo(project: Path, *, jira_project_key: str = "PROJ") -> None:
-        (project / "sova.toml").write_text(
-            f'github_repo = "owner/repo"\n[task_source]\ntype = "jira"\njira_project_key = "{jira_project_key}"\n'
+        seed_project_settings(
+            project,
+            {"github_repo": "owner/repo", "task_source": {"type": "jira", "jira_project_key": jira_project_key}},
         )
 
     def test_foreign_jira_prefix_rejected(self, tmp_path: Path) -> None:

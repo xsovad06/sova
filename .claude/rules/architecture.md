@@ -6,7 +6,7 @@ SOVA has four main components:
 
 ### 1. CLI (`sova/cli/`)
 - Typer CLI, entry point `sova` (via pyproject.toml)
-- Subcommands: `run`, `watch`, `parallel`, `triage`, `harden`, `install`, `setup`, `uninstall`, `dashboard`, `server`, `commands`, `status`, `costs`, `cleanup`, `doctor`, `address-pr`, `maintain-pr`, `review-pr`, `linked-issues`, `pr-verdict`, `merge-subject`, `finish-address`, `handoff-summary`, `init-db`, `migrate-config`, `config` (show, `get`, `set`), `mcp`, `supervisor`, `briefing`, `assess` (`set`, `get`, `clear`), `db` (`status`, `backup`, `restore`), `checks` (`should-skip`, `record`, `prose`, `turn`), `board` (`add`), `audit` (`report-path`, `disclosure`), `retro` (`record`, `backfill`, `report`, `top-rules`), `pr` (the `/pr` and `/integrate-pr` phases, one verdict each)
+- Subcommands: `run`, `watch`, `parallel`, `triage`, `harden`, `install`, `setup`, `uninstall`, `dashboard`, `server`, `commands`, `status`, `costs`, `cleanup`, `doctor`, `address-pr`, `maintain-pr`, `review-pr`, `linked-issues`, `pr-verdict`, `merge-subject`, `finish-address`, `handoff-summary`, `init-db`, `config` (show, `get`, `set`), `mcp`, `supervisor`, `briefing`, `assess` (`set`, `get`, `clear`), `db` (`status`, `backup`, `restore`), `checks` (`should-skip`, `record`, `prose`, `turn`), `board` (`add`), `audit` (`report-path`, `disclosure`), `retro` (`record`, `backfill`, `report`, `top-rules`), `pr` (the `/pr` and `/integrate-pr` phases, one verdict each)
 - Registered in `sova/cli/app.py`, implementations in `sova/cli/commands/`
 
 ### 2. Agent Core (`sova/core/`, `sova/roles/`)
@@ -91,7 +91,7 @@ Deep-dive per-module notes (what each `sova/` subpackage does, and the non-obvio
 - Benchmark logs are for interactive sessions only; must not double-count SOVA's own autonomous runs
 
 ## Config System
-- **SOVA config**: `sova.toml` per project (Pydantic Settings, env var overrides via `SOVA_` prefix)
+- **SOVA config**: environment (`SOVA_`), then database, then defaults; an old `sova.toml` is imported once
 - **DB URL**: `SOVA_DATABASE_URL` for PostgreSQL, default `.claude/sova.db`; one database per project, never shared (full entry: docs/architecture-deep-dive.md).
 - **`load_config()` is cached**: process-wide per project, validated by a file-stamp fingerprint (SQLite) or a short TTL (PostgreSQL), and reads the same database as `get_session()`; call `invalidate_config_cache()` after a committed settings write (full entry: docs/database-guidelines.md, "Config Cache").
 - **Budget limits**: per-run and per-issue caps prevent runaway costs. See `docs/performance-guidelines.md` for defaults and config keys.
@@ -105,7 +105,7 @@ The project's full name is **SOVA** (Software Orchestration Via Agents).
 
 - **CLI command**: `sova`
 - **PyPI package**: `sova`
-- **Config files**: `sova.toml`, `sova.db`
+- **Config database**: `sova.db`
 
 ## Development Workflow
 - `make check`: lint + test; `make format`: Ruff

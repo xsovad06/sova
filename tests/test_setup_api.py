@@ -22,12 +22,13 @@ from sova.commands.manifest import ManifestEntry, create_manifest, file_hash, re
 from sova.commands.tech_guidance import get_tech_guidelines_dir
 from sova.dashboard.app import create_app
 from sova.dashboard.routers.setup import _is_safe_sync_filename
-from sova.dashboard.services.setup_service import TomlConfig, _read_existing_toml, _validate_jira_base_url
+from sova.dashboard.services.setup_service import SetupConfig, _validate_jira_base_url
 from sova.db.models import ProjectSetting
 from sova.db.session import get_session
 from sova.git.artifact_refresh import WorktreeRefresh
 from sova.settings import model_profile
 from tests.conftest import csrf_request_headers as _csrf_request_headers
+from tests.conftest import seed_project_settings
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``). A test here that leaves a
@@ -103,7 +104,7 @@ class TestSetupAPI:
         project = tmp_path / "proj"
         project.mkdir()
         (project / "Pipfile").write_text('fastapi = "*"\n', encoding="utf-8")
-        (project / "sova.toml").write_text('github_repo = "owner/myapp"\ngithub_user = "owner"\n', encoding="utf-8")
+        seed_project_settings(project, {"github_repo": "owner/myapp", "github_user": "owner"})
 
         resp = await client.post("/api/setup/install", json={"project_path": str(project)})
 
@@ -358,11 +359,11 @@ class TestSyncFilenameValidation:
         assert _is_safe_sync_filename(filename) is expected
 
 
-class TestTomlConfigGeneration:
-    """Tests for TomlConfig dataclass defaults."""
+class TestSetupConfigGeneration:
+    """Tests for SetupConfig dataclass defaults."""
 
     def test_default_toml_config(self) -> None:
-        cfg = TomlConfig()
+        cfg = SetupConfig()
         assert cfg.base_branch == "main"
         assert cfg.task_source == "github"
         assert cfg.agent_model is None
@@ -370,7 +371,7 @@ class TestTomlConfigGeneration:
         assert cfg.ai_coauthor is True
 
     def test_toml_config_jira_defaults(self) -> None:
-        cfg = TomlConfig()
+        cfg = SetupConfig()
         assert cfg.jira_base_url == ""
         assert cfg.jira_email == ""
         assert cfg.jira_project_key == ""
@@ -500,7 +501,7 @@ class TestCreateStarterMilestones:
     async def test_returns_error_when_no_config(self, tmp_path: Path) -> None:
         with patch(
             "sova.adapters.starter_milestones.load_config",
-            side_effect=FileNotFoundError("sova.toml not found"),
+            side_effect=FileNotFoundError("no such file"),
         ):
             result = await create_starter_milestones(tmp_path)
 
@@ -521,26 +522,6 @@ class TestCreateStarterMilestones:
         assert result["status"] == "ok"
         assert len(result["failed"]) == 4
         assert "permissions" in result["failed"][0]["error"].lower()
-
-
-# ---------------------------------------------------------------------------
-# _read_existing_toml
-# ---------------------------------------------------------------------------
-
-
-class TestReadExistingToml:
-    def test_returns_empty_when_no_file(self, tmp_path: Path) -> None:
-        assert _read_existing_toml(tmp_path) == {}
-
-    def test_reads_flat_and_nested_keys(self, tmp_path: Path) -> None:
-        (tmp_path / "sova.toml").write_text('github_repo = "owner/repo"\n\n[task_source]\ntype = "github"\n')
-        result = _read_existing_toml(tmp_path)
-        assert result["github_repo"] == "owner/repo"
-        assert result["task_source.type"] == "github"
-
-    def test_returns_empty_on_invalid_toml(self, tmp_path: Path) -> None:
-        (tmp_path / "sova.toml").write_text("invalid toml {{{{")
-        assert _read_existing_toml(tmp_path) == {}
 
 
 # ---------------------------------------------------------------------------
@@ -605,11 +586,9 @@ class TestInstallationAPI:
         """Dashboard client with a project that has commands and guidelines installed."""
         project_dir = tmp_path / "myproject"
         project_dir.mkdir()
-        (project_dir / ".claude").mkdir()
-
-        # Create sova.toml
-        (project_dir / "sova.toml").write_text(
-            'github_repo = "owner/myapp"\ngithub_user = "owner"\ntest_cmd = "pytest"\nlint_cmd = "ruff"\n'
+        seed_project_settings(
+            project_dir,
+            {"github_repo": "owner/myapp", "github_user": "owner", "test_cmd": "pytest", "lint_cmd": "ruff"},
         )
 
         commands_dir = project_dir / ".claude" / "commands"

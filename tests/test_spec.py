@@ -13,7 +13,7 @@ from pydantic import ValidationError
 from structlog.testing import capture_logs
 
 from sova.adapters.base import Task, TaskState
-from sova.config.loader import _NESTED_SECTIONS
+from sova.config.legacy_toml import _NESTED_SECTIONS
 from sova.config.models import ProjectConfig, RolesConfig, SpecConfig
 from sova.config.settings_meta import GROUP_ORDER, GROUPS
 from sova.core import spec_utils

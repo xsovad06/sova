@@ -153,7 +153,7 @@ class SupervisorDaemon:
         every phase of this cycle agree on exactly one config source. A
         mid-poll reload_config() call still cannot mix old and new settings
         within one cycle since the local `cfg` below is fixed for the rest
-        of this method. A failed reload (corrupt TOML, locked DB) falls back
+        of this method. A failed reload (invalid value, locked DB) falls back
         to the previous snapshot and continues the cycle rather than
         crashing the daemon loop or counting as a poll failure.
         """

@@ -4,7 +4,7 @@ Provides async CRUD functions for storing project settings in the DB
 (key-value with JSON-serialized values and dot-notation keys), plus a
 sync bridge for use inside the synchronous ``load_config()`` path.
 
-Priority chain: env vars > DB > TOML > defaults.
+Priority chain: env vars > DB > defaults.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ import threading
 import time
 from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple, get_origin
 
 from pydantic import ValidationError
 from sqlalchemy import select
@@ -26,7 +26,9 @@ from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError, OperationalError, ProgrammingError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from sova.config.legacy_toml import IMPORT_MARKER_KEY
 from sova.config.loader import invalidate_config_cache, load_config
+from sova.config.models import ProjectConfig
 from sova.db.models import ProjectSetting
 from sova.db.session import _get_database_url, get_session
 from sova.utils.logging import get_logger
@@ -37,6 +39,10 @@ log = get_logger(component="config.db_loader")
 # they read as absent.
 _RETIRED_KEY_PREFIX = "telemetry."
 _RETIRED_KEY = "fleet.telemetry_window_days"
+
+# Rows SOVA keeps for itself beside the settings (the import marker of ``legacy_toml``). No reader of settings returns
+# them, so the config, the Settings page, a reset and a leftover listing never see one.
+INTERNAL_KEY_PREFIX = "internal."
 
 # The failures load_config() is expected to raise, its database read included; anything else is a bug and goes to
 # the dashboard's catch-all handler. A caller that handles a load failure itself catches this tuple, never a bare
@@ -278,19 +284,6 @@ async def load_task_queue(project_dir: Path | None) -> list[int]:
         return _usable_queue(await get_setting(session, TASK_QUEUE_KEY))
 
 
-async def load_stored_task_queue(project_dir: Path | None) -> list[int] | None:
-    """Like ``load_task_queue()``, but None when no queue is stored, so an emptied queue stays apart from no queue."""
-    async with await get_session(project_dir=project_dir) as session:
-        stored = await get_setting(session, TASK_QUEUE_KEY)
-    return None if stored is None else _usable_queue(stored)
-
-
-async def seed_task_queue(project_dir: Path | None, queue: list[int]) -> bool:
-    """Save ``queue`` only while no queue is stored, by compare-and-swap; True when it was written."""
-    saved = await _swap_task_queue(project_dir, lambda stored: list(queue) if stored is None else None)
-    return saved is not None
-
-
 def _usable_queue(queue: Any) -> list[int]:
     """The decoded stored value as a queue; [] when it is unset or an entry is not a positive int (a bool is not)."""
     if not isinstance(queue, list):
@@ -344,10 +337,10 @@ def _positive_ids(stored: Any) -> list[int]:
 
 
 async def load_hidden_issues(project_dir: Path | None) -> list[int]:
-    """The effective ``dashboard.hidden_issues`` (env, then DB, then TOML, then default), positive ints only.
+    """The effective ``dashboard.hidden_issues`` (env, then DB, then default), positive ints only.
 
-    Read through ``load_config()`` rather than the DB alone, so a list set in ``sova.toml`` or by an environment
-    override hides issues too. The load is synchronous (TOML and DB reads on a cache miss), so it runs in a thread.
+    Read through ``load_config()`` rather than the DB alone, so a list set by an environment override hides issues
+    too. The load is synchronous (a DB read on a cache miss), so it runs in a thread.
     """
     config = await asyncio.to_thread(load_config, project_dir)
     return _positive_ids(config.dashboard.hidden_issues)
@@ -398,6 +391,58 @@ async def save_config_to_db(session: AsyncSession, config: dict[str, Any]) -> No
         await save_setting(session, key, value)
 
 
+class SetupSave(NamedTuple):
+    """The setting keys ``save_setup_config()`` stored, and those whose different stored value it left alone."""
+
+    written: tuple[str, ...]
+    kept: tuple[str, ...]
+
+
+def _is_mapping_setting(section: str, name: str) -> bool:
+    """Whether ``section.name`` holds free-form entries (a ``dict`` field), as opposed to a nested settings model."""
+    field = ProjectConfig.model_fields.get(section)
+    fields = getattr(field.annotation, "model_fields", {}) if field is not None else {}
+    return name in fields and get_origin(fields[name].annotation) is dict
+
+
+async def _delete_replaced_mappings(session: AsyncSession, config: dict[str, Any]) -> None:
+    """Delete each mapping *config* names: it is one setting, so an entry the new value lacks must not stay."""
+    for section, fields in config.items():
+        if not isinstance(fields, dict):
+            continue
+        for name in fields:
+            if _is_mapping_setting(section, name):
+                await delete_setting(session, f"{section}.{name}", with_children=True)
+
+
+async def save_setup_config(session: AsyncSession, config: dict[str, Any], *, stored_wins: bool) -> SetupSave:
+    """Save what a setup wizard detected or was given, without losing what an old config file set.
+
+    ``save_config_to_db()`` for a project that never had such a file. One that had (its import marker is stored,
+    whichever call did the import) keeps every row *config* does not name, and with *stored_wins* those it names too.
+    The marker is read in the caller's transaction, so a database that cannot be read raises and nothing is saved.
+    """
+    rows = await session.execute(select(ProjectSetting.key, ProjectSetting.value))
+    stored: dict[str, str] = {row.key: row.value for row in rows}
+    flat = _flatten_config_dict(config)
+    if IMPORT_MARKER_KEY not in stored:
+        await save_config_to_db(session, config)
+        return SetupSave(tuple(flat), ())
+    if not stored_wins:
+        await _delete_replaced_mappings(session, config)
+    winning = stored if stored_wins else {}
+    written: list[str] = []
+    kept: list[str] = []
+    for key, value in flat.items():
+        row = next((name for name in winning if key == name or key.startswith(f"{name}.")), None)
+        if row is None:
+            await save_setting(session, key, value)
+            written.append(key)
+        elif stored[row] != json.dumps(value):
+            kept.append(key)
+    return SetupSave(tuple(written), tuple(kept))
+
+
 def _write_flat_config(conn: Any, config: dict[str, Any], flat: dict[str, Any], *, insert_only: bool = False) -> None:
     """Write flat config entries into DB, deleting stale keys under replaced sections.
 
@@ -433,39 +478,6 @@ def _write_flat_config(conn: Any, config: dict[str, Any], flat: dict[str, Any], 
             )
 
 
-def _save_with_immediate_lock(engine: Any, config: dict[str, Any], flat: dict[str, Any]) -> None:
-    """Acquire a SQLite write lock via BEGIN IMMEDIATE before checking emptiness.
-
-    Prevents a concurrent writer from inserting rows between the COUNT check
-    and the migration writes.
-    """
-    from sqlalchemy import text
-
-    conn = engine.connect().execution_options(isolation_level="AUTOCOMMIT")
-    try:
-        try:
-            conn.execute(text("SELECT 1 FROM project_settings LIMIT 0"))
-        except (OperationalError, ProgrammingError):
-            log.debug("db_loader.project_settings_table_missing")
-            return
-
-        conn.execute(text("BEGIN IMMEDIATE"))
-        try:
-            row_count = conn.execute(text("SELECT COUNT(*) FROM project_settings")).fetchone()
-            if row_count and row_count[0] > 0:
-                log.debug("db_loader.migration_skipped_not_empty", row_count=row_count[0])
-                conn.execute(text("ROLLBACK"))
-                return
-
-            _write_flat_config(conn, config, flat)
-            conn.execute(text("COMMIT"))
-        except Exception:  # noqa: BLE001 (rolled back then re-raised; the caller decides how to handle it)
-            conn.execute(text("ROLLBACK"))
-            raise
-    finally:
-        conn.close()
-
-
 def _save_within_transaction(
     engine: Any, config: dict[str, Any], flat: dict[str, Any], *, insert_only: bool = False
 ) -> None:
@@ -482,9 +494,7 @@ def _save_within_transaction(
         _write_flat_config(conn, config, flat, insert_only=insert_only)
 
 
-def _save_config_to_db_sync(
-    project_dir: Path, config: dict[str, Any], *, only_if_empty: bool = False, insert_only: bool = False
-) -> None:
+def _save_config_to_db_sync(project_dir: Path, config: dict[str, Any], *, insert_only: bool = False) -> None:
     """Sync bridge: save config dict to DB using a sync engine.
 
     Follows the same pattern as ``_try_load_from_db`` to avoid
@@ -493,7 +503,6 @@ def _save_config_to_db_sync(
     Args:
         project_dir: Project directory containing the DB.
         config: Nested config dict to flatten and save.
-        only_if_empty: When True, migration is skipped if any rows exist (atomic check).
         insert_only: When True, a key that already has a row is not overwritten (checked in the same transaction).
     """
     try:
@@ -502,16 +511,9 @@ def _save_config_to_db_sync(
         _warn_once(f"Configuration was not saved: {exc}")
         return
     db_file = _sqlite_file(url)
-    is_sqlite = url.get_backend_name() == "sqlite"
-    if is_sqlite and (db_file is None or not db_file.exists()):
+    if url.get_backend_name() == "sqlite" and (db_file is None or not db_file.exists()):
         log.debug("db_loader.db_file_missing", project_dir=str(project_dir))
         return
-    if only_if_empty and not is_sqlite:
-        # The atomic emptiness check is BEGIN IMMEDIATE, a SQLite statement. Say so rather than
-        # return as if the migration ran.
-        _warn_once("Automatic migration of sova.toml into the database is only supported for SQLite; run it manually")
-        return
-
     flat = _flatten_config_dict(config)
     if not flat:
         return
@@ -521,14 +523,11 @@ def _save_config_to_db_sync(
 
         engine = create_engine(url, **_engine_kwargs(url))
         try:
-            if only_if_empty:
-                _save_with_immediate_lock(engine, config, flat)
-            else:
-                _save_within_transaction(engine, config, flat, insert_only=insert_only)
+            _save_within_transaction(engine, config, flat, insert_only=insert_only)
         finally:
             engine.dispose()
         touch_settings_stamp(project_dir)
-    except Exception:  # noqa: BLE001 (config save is best-effort; the file-based config remains authoritative)
+    except Exception:  # noqa: BLE001 (config save is best-effort; the caller re-reads what was stored)
         log.warning("db_loader.save_sync_failed", exc_info=True)
 
 
@@ -761,7 +760,7 @@ def config_fingerprint(project_dir: Path) -> tuple[tuple[Any, ...], float | None
     """A cheap staleness stamp for ``load_config(project_dir)``, plus a cache TTL (None for no limit).
 
     Covers every input of the load that can change without this process knowing:
-    ``sova.toml``, the ``SOVA_*`` environment, and the settings. A SQLite database is
+    the ``SOVA_*`` environment and the settings. A SQLite database is
     stamped by its inode (a replaced file) and its settings stamp file, never by the
     database or its ``-wal`` sidecar: in WAL mode every run-output, TaskRun or cost write
     changes those, which would make nearly every call on a busy server a cache miss.
@@ -769,19 +768,18 @@ def config_fingerprint(project_dir: Path) -> tuple[tuple[Any, ...], float | None
     database gets a long one as a backstop for a writer that does not touch the stamp.
     """
     env = hash(tuple(sorted((key, val) for key, val in os.environ.items() if key.upper().startswith("SOVA_"))))
-    toml = _file_stamp(project_dir / "sova.toml")
     try:
         url = _sync_url_for(project_dir)
     except UnsupportedDatabaseError:
-        return (env, toml, "unsupported"), None
+        return (env, "unsupported"), None
     if url.get_backend_name() != "sqlite":
-        return (env, toml, "remote", url.render_as_string(hide_password=True)), PG_CONFIG_CACHE_TTL_S
+        return (env, "remote", url.render_as_string(hide_password=True)), PG_CONFIG_CACHE_TTL_S
     db_file = _sqlite_file(url)
     if db_file is None:
-        return (env, toml, "memory"), None
+        return (env, "memory"), None
     db_stamp = _file_stamp(db_file)
     stamp = _file_stamp(db_file.with_name(db_file.name + SETTINGS_STAMP_SUFFIX))
-    return (env, toml, str(db_file), db_stamp[2] if db_stamp else None, stamp), SQLITE_CONFIG_CACHE_TTL_S
+    return (env, str(db_file), db_stamp[2] if db_stamp else None, stamp), SQLITE_CONFIG_CACHE_TTL_S
 
 
 def reset_db_read_failure() -> None:
@@ -798,42 +796,68 @@ def db_read_failed() -> bool:
     return bool(getattr(_read_state, "failed", False))
 
 
-def _is_db_confirmed_empty(project_dir: Path | str | None) -> bool:
-    """Return True only when the DB exists, the table exists, and it has zero rows.
+def _settings_rows_only() -> tuple[Any, ...]:
+    """The conditions that leave the retired and internal rows out of a ``project_settings`` query."""
+    key = ProjectSetting.__table__.c.key
+    return (~key.startswith(_RETIRED_KEY_PREFIX), key != _RETIRED_KEY, ~key.startswith(INTERNAL_KEY_PREFIX))
 
-    Returns False on any error or when the DB/table is unreachable (fail-closed).
+
+def stored_row_text(project_dir: Path, key: str) -> tuple[bool, str | None]:
+    """Whether a settings table exists, and the JSON text of *key*'s row in it (None without that row).
+
+    Raises instead of answering for a database it cannot read: ``UnsupportedDatabaseError``, ``SQLAlchemyError``.
     """
-    try:
-        url = _sync_url_for(Path(project_dir) if project_dir is not None else None)
-    except UnsupportedDatabaseError:
-        return False
-    # Auto-migration is SQLite-only (`_save_config_to_db_sync(only_if_empty=True)` refuses
-    # anything else), so a remote database is never probed: that connection would do nothing.
-    if url.get_backend_name() != "sqlite":
-        return False
+    from sqlalchemy import create_engine, inspect
+
+    url = _sync_url_for(project_dir)
     db_file = _sqlite_file(url)
-    if db_file is None or not db_file.exists():
-        return False
-
+    if url.get_backend_name() == "sqlite" and (db_file is None or not db_file.exists()):
+        return False, None
+    engine = create_engine(url, **_engine_kwargs(url))
     try:
-        from sqlalchemy import create_engine, inspect, text
+        with engine.connect() as conn:
+            if not inspect(conn).has_table(ProjectSetting.__tablename__):
+                return False, None
+            return True, conn.execute(select(ProjectSetting.value).where(ProjectSetting.key == key)).scalar()
+    finally:
+        engine.dispose()
 
-        engine = create_engine(url, **_engine_kwargs(url))
-        try:
-            with engine.connect() as conn:
-                if not inspect(conn).has_table(ProjectSetting.__tablename__):
-                    return False
-                row = conn.execute(text("SELECT COUNT(*) FROM project_settings")).fetchone()
-                return row is not None and row[0] == 0
-        finally:
-            engine.dispose()
-    except Exception:  # noqa: BLE001 (fail-closed: docstring guarantees False on any error)
-        log.debug("db_config.emptiness_probe_failed", exc_info=True)
-        return False
+
+def insert_missing_settings(
+    project_dir: Path, marker_key: str, marker: Any, build: Callable[[dict[str, str]], dict[str, Any]]
+) -> bool:
+    """Store *marker* and the rows *build* returns in one transaction; no existing row is changed or deleted.
+
+    False, with nothing written, when *marker_key* is already stored. *build* gets the stored settings as ``{key: JSON
+    text}`` and returns ``{key: value}``; an exception from it rolls everything back. The marker goes in first: its
+    unique key is what makes a second process wait for this transaction, and then lose. Raises on any failure.
+    """
+    from sqlalchemy import create_engine
+    from sqlalchemy.dialects import postgresql, sqlite
+
+    url = _sync_url_for(project_dir)
+    dialect_insert = sqlite.insert if url.get_backend_name() == "sqlite" else postgresql.insert
+    table = ProjectSetting.__table__
+
+    def insert_row(conn: Any, key: str, value: Any) -> bool:
+        statement = dialect_insert(table).values(key=key, value=json.dumps(value)).on_conflict_do_nothing()
+        return conn.execute(statement.returning(table.c.id)).first() is not None
+
+    engine = create_engine(url, **_engine_kwargs(url))
+    try:
+        with engine.begin() as conn:
+            if not insert_row(conn, marker_key, marker):
+                return False
+            rows = conn.execute(select(table.c.key, table.c.value).where(*_settings_rows_only()))
+            for key, value in build({row.key: row.value for row in rows}).items():
+                insert_row(conn, key, value)
+        return True
+    finally:
+        engine.dispose()
 
 
 def _read_setting_rows(project_dir: Path | str | None, *, flag_failure: bool) -> list[Any] | None:
-    """Every ``project_settings`` row but the retired ones, or None when they could not be read.
+    """Every ``project_settings`` row but the retired and internal ones, or None when they could not be read.
 
     A missing database file and a pre-migration database without the table hold no rows (``[]``). None is an
     unsupported dialect (logged once) or a read error, which *flag_failure* also records for ``db_read_failed()``.
@@ -859,14 +883,11 @@ def _read_setting_rows(project_dir: Path | str | None, *, flag_failure: bool) ->
                 if not inspect(conn).has_table(ProjectSetting.__tablename__):
                     return []
 
-                key = ProjectSetting.__table__.c.key
-                statement = sa_select(ProjectSetting.__table__).where(
-                    ~key.startswith(_RETIRED_KEY_PREFIX), key != _RETIRED_KEY
-                )
-                return list(conn.execute(statement.order_by(key)))
+                statement = sa_select(ProjectSetting.__table__).where(*_settings_rows_only())
+                return list(conn.execute(statement.order_by(ProjectSetting.__table__.c.key)))
         finally:
             engine.dispose()
-    except Exception:  # noqa: BLE001 (fallback to file-based config on any DB failure; flagged for the cache)
+    except Exception:  # noqa: BLE001 (any DB failure degrades to the other layers; flagged for the cache)
         if flag_failure:
             _read_state.failed = True
         log.debug("db_loader.load_skipped", exc_info=True)

@@ -18,11 +18,11 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from sova.adapters import create_adapter
 from sova.adapters.starter_milestones import DEFAULT_PHASE_TITLES, create_starter_milestones
-from sova.cli._project import resolve_cli_project
-from sova.config.loader import invalidate_config_cache, load_config, persist_commit_lists
+from sova.cli._project import import_legacy_config_or_exit, resolve_cli_project
+from sova.config.loader import config_source_findings, invalidate_config_cache, load_config, persist_commit_lists
 from sova.db.session import get_session
 from sova.git.artifact_exclusions import INFO_EXCLUDE_ENTRIES
-from sova.utils.files import read_text_or_none
+from sova.utils.git_exclude import append_exclude_entries, escape_gitignore
 from sova.utils.logging import get_logger
 from sova.utils.shell import check_git_identity, run
 
@@ -50,11 +50,13 @@ async def _install(*, path: Path | None, no_dashboard: bool, update: bool) -> No
     claude_dir.mkdir(exist_ok=True)
 
     # Stage 1: Config (write defaults to DB; skip if DB rows already exist)
-    from sova.config.db_loader import _try_load_from_db, save_config_to_db
+    from sova.config.db_loader import read_stored_settings, save_config_to_db
 
     _exit_if_config_db_unreadable(project_dir)
+    await _import_legacy_config(project_dir)
 
-    if _try_load_from_db(project_dir) is None and not update:
+    # An empty table only: None is a failed read, and defaults written after one could shadow what is stored.
+    if not update and read_stored_settings(project_dir) == {}:
         try:
             from sova.db.session import init_db
 
@@ -103,7 +105,7 @@ async def _install(*, path: Path | None, no_dashboard: bool, update: bool) -> No
 
         # If Stage 1's init_db failed but Stage 3 succeeded, config was never
         # populated. Backfill defaults now.
-        if _try_load_from_db(project_dir) is None and not update:
+        if not update and read_stored_settings(project_dir) == {}:
             try:
                 async with await get_session(project_dir=project_dir) as session:
                     async with session.begin():
@@ -321,11 +323,6 @@ def _sync_tech_guidance(project_dir: Path, cfg: ProjectConfig) -> None:
         console.print(f"  [yellow]! {name}: {reason}[/yellow]")
 
 
-def _escape_gitignore(text: str) -> str:
-    """Backslash-escape the gitignore glob metacharacters in a literal path."""
-    return re.sub(r"([\\*?\[\]])", r"\\\1", text)
-
-
 async def _exclude_runtime_files(project_dir: Path) -> None:
     """Append SOVA's runtime paths to the repository's ``.git/info/exclude``, skipping entries already there.
 
@@ -341,28 +338,16 @@ async def _exclude_runtime_files(project_dir: Path) -> None:
     if not git_path:
         console.print("[yellow]Warning: not a git repository; skipped .git/info/exclude update[/yellow]")
         return
-    project_prefix = _escape_gitignore(lines[1]) if len(lines) > 1 else ""
+    project_prefix = escape_gitignore(lines[1]) if len(lines) > 1 else ""
 
     exclude_path = project_dir / git_path
-    existing = read_text_or_none(exclude_path)
-    if existing is None:
-        if exclude_path.exists():
-            log.warning("install.info_exclude_unreadable", path=str(exclude_path))
-            console.print(f"[yellow]Warning: could not read {exclude_path}; skipped .git/info/exclude update[/yellow]")
-            return
-        existing = ""
-    present = {line.strip() for line in existing.splitlines()}
-    # Entries are anchored (`/.sova/`); an unanchored line an earlier install or the operator wrote counts too.
     wanted = [f"/{project_prefix}{entry.removeprefix('/')}" for entry in INFO_EXCLUDE_ENTRIES]
-    missing = [entry for entry in wanted if entry not in present and entry.removeprefix("/") not in present]
-    if not missing:
-        return
-
-    exclude_path.parent.mkdir(parents=True, exist_ok=True)
-    prefix = "" if not existing or existing.endswith("\n") else "\n"
-    with exclude_path.open("a", encoding="utf-8") as fh:
-        fh.write(prefix + "\n".join(missing) + "\n")
-    log.info("install.info_exclude_updated", path=str(exclude_path), added=len(missing))
+    added = append_exclude_entries(exclude_path, wanted)
+    if added is None:
+        log.warning("install.info_exclude_unreadable", path=str(exclude_path))
+        console.print(f"[yellow]Warning: could not read {exclude_path}; skipped .git/info/exclude update[/yellow]")
+    elif added:
+        log.info("install.info_exclude_updated", path=str(exclude_path), added=added)
 
 
 def _configure_agent_permissions(claude_dir: Path, *, update: bool) -> None:
@@ -496,6 +481,29 @@ def _create_agent_memory(claude_dir: Path) -> None:
             mem_file.write_text(f"# {name.replace('.md', '').replace('-', ' ').title()}\n", encoding="utf-8")
 
 
+async def _import_legacy_config(project_dir: Path) -> None:
+    """Import an old config file before any default is stored, so its values win; exits when that is not possible.
+
+    A database that cannot be opened ends the install too: a later stage would store defaults the file cannot replace.
+    """
+    from sova.config.legacy_toml import LEGACY_CONFIG_FILE, has_legacy_config
+    from sova.db.session import init_db
+
+    if not has_legacy_config(project_dir):
+        return
+    try:
+        await init_db(project_dir)
+    except Exception as exc:  # noqa: BLE001 (any failure to open the database ends the install with a clear message)
+        log.warning("install.legacy_import_database_failed", project_dir=str(project_dir), exc_info=True)
+        console.print(
+            f"[red]Could not import {project_dir / LEGACY_CONFIG_FILE}: "
+            f"the settings database cannot be opened ({type(exc).__name__})[/red]"
+        )
+        raise typer.Exit(code=1) from exc
+    if import_legacy_config_or_exit(project_dir):
+        console.print("[green]Settings of the old config file imported into the database.[/green]")
+
+
 def _verify_install(project_dir: Path, *, update: bool = False) -> tuple[list[str], list[str]]:
     """Check that a SOVA installation has all critical artifacts.
 
@@ -508,14 +516,9 @@ def _verify_install(project_dir: Path, *, update: bool = False) -> tuple[list[st
     warnings: list[str] = []
 
     try:
-        from sova.config.db_loader import _try_load_from_db
-
-        has_db_config = _try_load_from_db(project_dir) is not None
-        has_toml = (project_dir / "sova.toml").exists()
-        if not has_db_config and not has_toml:
-            problems.append("no configuration found (database or sova.toml)")
-        if has_toml and has_db_config:
-            warnings.append("legacy sova.toml exists alongside DB config (DB takes priority)")
+        for finding in config_source_findings(project_dir):
+            if not finding.passed:
+                (problems if finding.check == "config" else warnings).append(f"{finding.check}: {finding.detail}")
 
         commands_dir = project_dir / ".claude" / "commands"
         command_count = len(list(commands_dir.glob("*.md"))) if commands_dir.is_dir() else 0
@@ -543,19 +546,18 @@ def uninstall(
     remove_commands: Annotated[bool, typer.Option("--remove-commands", help="Remove SOVA-managed commands.")] = False,
     remove_rules: Annotated[bool, typer.Option("--remove-rules", help="Remove SOVA-managed guidelines/rules.")] = False,
     remove_memory: Annotated[bool, typer.Option("--remove-memory", help="Remove agent memory data.")] = False,
-    remove_config: Annotated[bool, typer.Option("--remove-config", help="Remove sova.toml.")] = False,
 ) -> None:
     """Remove SOVA from a project directory.
 
-    By default keeps commands, rules, memory, and config. Use --remove-* flags to opt in to deleting them.
-    Database and ephemeral files (worktrees, agent-control) are always removed.
+    By default keeps commands, rules, and memory. Use --remove-* flags to opt in to deleting them.
+    The database, the copy of an old config file imported into it, and ephemeral files (worktrees, agent-control)
+    are always removed.
     """
     _uninstall(
         path=path,
         remove_commands=remove_commands,
         remove_rules=remove_rules,
         remove_memory=remove_memory,
-        remove_config=remove_config,
     )
 
 
@@ -597,10 +599,12 @@ def _uninstall_rules_step(claude_dir: Path) -> tuple[list[str], list[str]]:
 
 
 def _uninstall_database_files_step(claude_dir: Path) -> tuple[list[str], list[str]]:
-    """Step 3: database files (always removed)."""
+    """Step 3: database files and the imported config file, a copy of the same settings (always removed)."""
+    from sova.config.legacy_toml import ARCHIVE_PATH
+
     removed: list[str] = []
     failed: list[str] = []
-    for db_name in ("sova.db", "sova.db.bak"):
+    for db_name in ("sova.db", "sova.db.bak", Path(ARCHIVE_PATH).name):
         db_file = claude_dir / db_name
         try:
             if db_file.is_file():
@@ -701,22 +705,8 @@ def _uninstall_agent_memory_step(claude_dir: Path) -> tuple[list[str], list[str]
     return removed, failed
 
 
-def _uninstall_config_file_step(project_dir: Path) -> tuple[list[str], list[str]]:
-    """Step 8: config file (opt-in removal)."""
-    removed: list[str] = []
-    failed: list[str] = []
-    try:
-        toml_file = project_dir / "sova.toml"
-        if toml_file.exists():
-            toml_file.unlink()
-            removed.append("sova.toml")
-    except OSError as exc:
-        failed.append(f"config: {exc}")
-    return removed, failed
-
-
 def _uninstall_empty_claude_dir_step(claude_dir: Path) -> list[str]:
-    """Step 9: remove .claude/ if empty."""
+    """Step 8: remove .claude/ if empty."""
     removed: list[str] = []
     try:
         if claude_dir.is_dir() and not any(claude_dir.iterdir()):
@@ -728,7 +718,7 @@ def _uninstall_empty_claude_dir_step(claude_dir: Path) -> list[str]:
 
 
 def _uninstall_registry_entry_step(project_dir: Path) -> tuple[list[str], list[str]]:
-    """Step 10: unregister from project registry."""
+    """Step 9: unregister from project registry."""
     removed: list[str] = []
     failed: list[str] = []
     try:
@@ -751,7 +741,6 @@ def _uninstall(
     remove_commands: bool = False,
     remove_rules: bool = False,
     remove_memory: bool = False,
-    remove_config: bool = False,
 ) -> list[str]:
     project_dir = resolve_cli_project(path)
 
@@ -776,7 +765,6 @@ def _uninstall(
     ]
     trailing_opt_in_steps: list[tuple[bool, Callable[[], tuple[list[str], list[str]]]]] = [
         (remove_memory, lambda: _uninstall_agent_memory_step(claude_dir)),
-        (remove_config, lambda: _uninstall_config_file_step(project_dir)),
     ]
 
     for enabled, step in opt_in_steps:
@@ -920,14 +908,24 @@ async def _setup(*, path: Path | None) -> None:
         raise typer.Exit(code=1)
 
     config = _default_config(repo=repo, test_cmd=test_cmd, github_user=github_user)
+    import_legacy_config_or_exit(project_dir)
     try:
-        from sova.config.db_loader import save_config_to_db
+        from sova.config.db_loader import save_setup_config
 
         async with await get_session(project_dir=project_dir) as session:
             async with session.begin():
-                await save_config_to_db(session, config)
+                # What an old config file set wins over these detected defaults.
+                saved = await save_setup_config(session, config, stored_wins=True)
         invalidate_config_cache(project_dir)
-        console.print("\n[green]Configuration saved to database.[/green]")
+        if saved.written:
+            console.print("\n[green]Configuration saved to database.[/green]")
+        else:
+            console.print("\nThe stored configuration was not changed.")
+        if saved.kept:
+            # Names only: a stored value can be a secret.
+            console.print(
+                f"[yellow]Kept stored values for: {', '.join(saved.kept)} (change with sova config set)[/yellow]"
+            )
     except Exception as exc:  # noqa: BLE001 (any save failure aborts the wizard with a clear message)
         console.print(f"[red]Failed to save configuration: {exc}[/red]")
         raise typer.Exit(code=1)

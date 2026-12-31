@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from sova.adapters.external_reviews import CoverageReport, ExternalFinding
-from sova.config.loader import _NESTED_SECTIONS
+from sova.config.legacy_toml import _NESTED_SECTIONS
 from sova.config.models import AgentConfig, ExternalReviewsConfig, LLMConfig, ProjectConfig, SonarCloudConfig
 from sova.core.steps.address_external_findings import ExternalBatch
 from sova.core.steps.base import StepResult

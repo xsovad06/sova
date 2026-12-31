@@ -127,7 +127,7 @@ class AgentWatchdog:
         self._wake_event = asyncio.Event()
 
     def reload_config(self, config: WatchdogConfig, memory_guard: MemoryGuardConfig | None = None) -> None:
-        """Hot-reload config (called by settings router after TOML update)."""
+        """Hot-reload config (called by settings router after a save)."""
         self._config = config
         if memory_guard is not None:
             self._memory_guard = memory_guard

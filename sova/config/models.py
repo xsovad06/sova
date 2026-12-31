@@ -724,7 +724,7 @@ class NotificationConfig(BaseSettings):
         """Normalize to a list of lowercase, stripped kind strings; never raise and never return a non-list.
 
         Accepts comma-separated text, a JSON array string (an env override arrives as text), or a real list
-        (TOML or DB). Malformed text such as ``[needs_human`` falls back to comma splitting, non-string
+        (database). Malformed text such as ``[needs_human`` falls back to comma splitting, non-string
         elements are coerced with ``str()``, and empty entries are dropped. An unknown kind is not rejected
         here: notify() ignores it with a warning (a stored value must never make load_config() raise).
         """

@@ -10,7 +10,6 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from sova.config.loader import invalidate_config_cache
 from sova.config.models import LLMConfig
 from sova.llm import client
 from sova.llm.errors import (
@@ -23,6 +22,7 @@ from sova.llm.errors import (
 )
 from sova.llm.models import BatchRequest, LLMResult, StreamEvent
 from sova.llm.provider import LLMProvider
+from tests.conftest import seed_project_settings
 
 
 @pytest.fixture(autouse=True)
@@ -87,8 +87,8 @@ def world(monkeypatch: pytest.MonkeyPatch) -> _World:
 def project(tmp_path: Path) -> Path:
     root = tmp_path / "rbac"
     root.mkdir()
-    (root / "sova.toml").write_text(
-        '[llm]\nprovider = "openai"\nmodel = "openai/a"\n[agent]\nfallback_models = ["openai/b"]\n', encoding="utf-8"
+    seed_project_settings(
+        root, {"llm": {"provider": "openai", "model": "openai/a"}, "agent.fallback_models": ["openai/b"]}
     )
     return root
 
@@ -176,8 +176,7 @@ class TestNoRebuild:
     async def test_a_project_switched_to_a_provider_without_a_keyring_key(
         self, world: _World, cached: _Keyed, project: Path
     ) -> None:
-        (project / "sova.toml").write_text('[llm]\nprovider = "claude-code"\n', encoding="utf-8")
-        invalidate_config_cache(project)
+        seed_project_settings(project, {"llm": {"provider": "claude-code"}})
         assert await client.rebuild_rejected_provider(cached, project) is None
         assert world.built == [cached]
 

@@ -53,7 +53,7 @@ class MergeQueueMonitor:
         integration_config: IntegrationConfig,
         notification_config: Any = None,
     ) -> None:
-        """Hot-reload config (called by settings router after TOML update)."""
+        """Hot-reload config (called by settings router after a save)."""
         self.integration_config = integration_config
         if notification_config is not None:
             self.notification_config = notification_config

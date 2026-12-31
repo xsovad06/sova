@@ -10,7 +10,7 @@ from typing import Annotated, Optional
 import typer
 from rich.console import Console
 
-from sova.cli._project import resolve_cli_project
+from sova.cli._project import init_project_db, resolve_cli_project
 from sova.config.loader import load_config
 
 app = typer.Typer(
@@ -65,10 +65,9 @@ def status(
 
     # Show recent decisions
     async def _show_recent() -> None:
-        from sova.db.session import init_db
         from sova.supervisor.decisions import get_recent_decisions
 
-        await init_db(resolved)
+        await init_project_db(resolved)
         decisions = await get_recent_decisions(resolved, limit=10)
         if not decisions:
             console.print("\n[dim]No recent decisions.[/dim]")
@@ -100,10 +99,10 @@ def poll(
         raise typer.Exit(code=1)
 
     async def _run_poll() -> dict:
-        from sova.db.session import get_session_factory, init_db
+        from sova.db.session import get_session_factory
         from sova.supervisor.daemon import SupervisorDaemon
 
-        await init_db(resolved)
+        await init_project_db(resolved)
         session_factory = await get_session_factory(resolved)
         daemon = SupervisorDaemon(
             config=cfg,

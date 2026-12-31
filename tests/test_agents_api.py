@@ -37,6 +37,7 @@ from sova.runs import lifecycle as agent_lifecycle
 from sova.runs import pool as agent_pool
 from sova.runs.pool import AgentState, CompletedAgent, ProjectAgents
 from sova.runs.progress import _detect_pipeline
+from tests.conftest import seed_project_settings
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``). A test here that leaves a
@@ -555,15 +556,11 @@ class TestStoredPlan:
         assert (await client.get(url)).json()["plan"]["summary"] == "Start here"
 
         # A config that does not load is not the plan's fault, so running the planner again is not the remedy.
-        toml = tmp_path / "sova.toml"
-        for text, status, detail in (
-            ("github_repo = [", 400, "Failed to load project config"),
-            ('[task_source]\ntype = "nope"', 422, "Invalid configuration: task_source.type: "),
-        ):
-            toml.write_text(text, encoding="utf-8")
-            resp = await client.get(url)
-            assert (resp.status_code, resp.json()["detail"][: len(detail)]) == (status, detail)
-        toml.unlink()
+        detail = "Invalid configuration: task_source.type: "
+        seed_project_settings(tmp_path, {"task_source.type": "nope"})
+        resp = await client.get(url)
+        assert (resp.status_code, resp.json()["detail"][: len(detail)]) == (422, detail)
+        seed_project_settings(tmp_path, {"task_source.type": "github"})
 
         (tmp_path / ".claude" / "agent-control" / "planner-plan.json").write_text("{broken", encoding="utf-8")
         resp = await client.get(url)

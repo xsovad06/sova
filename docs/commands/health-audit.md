@@ -138,10 +138,10 @@ A token can lack `project` or `read:org`, and they need different remedies:
   or use a token with `read:org`.
 
 `sova board add` reads the configured board number from the project root, as `sova audit` does (the nearest
-ancestor holding `.claude/sova.db` or `sova.toml`, else the git root), so a subdirectory cwd
-or a SOVA project nested in a larger repo cannot make it discover a different board. Any load error (a
-malformed or unreadable `sova.toml`, a locked database) falls back to discovery with the
-error on stderr. Issue URLs on any host are accepted, GitHub Enterprise included.
+ancestor that is a SOVA project, else the git root), so a subdirectory cwd
+or a SOVA project nested in a larger repo cannot make it discover a different board. Any load error (an
+invalid setting, an old `sova.toml` that cannot be imported, a locked database) falls back to
+discovery with the error on stderr. Issue URLs on any host are accepted, GitHub Enterprise included.
 
 `gh project view` hits the same owner-type resolution as `item-add`, so Phase D cannot
 count on it where `read:org` is missing. The fallback's project query therefore also

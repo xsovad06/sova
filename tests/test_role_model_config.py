@@ -370,25 +370,18 @@ class TestStepModelRows:
         assert result["status"] == "ok"
         assert "could not be read back" in result["warning"]
 
-    async def test_a_cancelled_clear_still_removes_the_toml_setting(self, tmp_path: Path) -> None:
+    async def test_a_cancelled_clear_finishes_before_the_lock_is_released(self, tmp_path: Path) -> None:
         started = asyncio.Event()
         release = asyncio.Event()
-        order: list[str] = []
+        finished: list[bool] = []
 
         async def slow_delete(*_args: object, **_kwargs: object) -> int:
             started.set()
             await release.wait()
-            order.append("db")
+            finished.append(True)
             return 1
 
-        def remove_toml(*_args: object, **_kwargs: object) -> bool:
-            order.append("toml")
-            return True
-
-        with (
-            patch.object(store, "_write_routing_rows", slow_delete),
-            patch.object(store, "_remove_setting_from_toml", remove_toml),
-        ):
+        with patch.object(store, "_write_routing_rows", slow_delete):
             task = asyncio.create_task(store.clear_step_model(tmp_path, step="develop"))
             await started.wait()
             task.cancel()
@@ -397,7 +390,7 @@ class TestStepModelRows:
             with pytest.raises(asyncio.CancelledError):
                 await task
 
-        assert order == ["db", "toml"]
+        assert finished == [True]
         assert not store._get_update_lock(tmp_path).locked()
 
     async def test_a_cancelled_bulk_write_finishes_before_the_lock_is_released(self, tmp_path: Path) -> None:

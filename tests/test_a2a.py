@@ -19,6 +19,7 @@ from sova.dashboard.routers import a2a as a2a_router
 from sova.db.models import TaskRun
 from sova.db.session import get_session
 from sova.runs import mcp_token
+from tests.conftest import seed_project_settings
 
 
 def _cancel_auth_headers(project_dir, run_id: int) -> dict[str, str]:
@@ -41,15 +42,13 @@ pytestmark = pytest.mark.usefixtures("reset_db_rows")
 
 @pytest.fixture
 def project_dir(tmp_path):
-    toml = tmp_path / "sova.toml"
-    toml.write_text('[project]\ngithub_repo = "test/repo"\ngithub_user = "testuser"\n\n[a2a]\nenabled = true\n')
+    seed_project_settings(tmp_path, {"github_repo": "test/repo", "github_user": "testuser", "a2a": {"enabled": True}})
     return tmp_path
 
 
 @pytest.fixture
 def disabled_project_dir(tmp_path):
-    toml = tmp_path / "sova.toml"
-    toml.write_text('[project]\ngithub_repo = "test/repo"\ngithub_user = "testuser"\n')
+    seed_project_settings(tmp_path, {"github_repo": "test/repo", "github_user": "testuser"})
     return tmp_path
 
 

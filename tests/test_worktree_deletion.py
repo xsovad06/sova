@@ -8,7 +8,6 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from sova.config.loader import load_config
 from sova.config.models import ProjectConfig
 from sova.core.context import ExecutionContext
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
@@ -30,8 +29,7 @@ async def _setup_git_repo(tmp_path: Path) -> ProjectConfig:
     await run("git", "config", "user.email", "test@example.com", cwd=tmp_path)
     await run("git", "config", "user.name", "Test User", cwd=tmp_path)
 
-    (tmp_path / "sova.toml").write_text("github_repo = 'test/repo'\n")
-    return load_config(tmp_path)
+    return ProjectConfig(github_repo="test/repo")
 
 
 class TestGateCheckTimeout:

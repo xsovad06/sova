@@ -29,6 +29,13 @@ def _no_provider_init(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(importlib.import_module("sova.cli.app"), "_init_llm_provider", lambda: None)
 
 
+@pytest.fixture(autouse=True)
+def _no_project_above_the_test_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The lookup walks up to ``/``: a stray ``/tmp/.claude/sova.db`` on the machine must not decide a verdict."""
+    real = audit.is_project_dir
+    monkeypatch.setattr(audit, "is_project_dir", lambda path: path.is_relative_to(tmp_path) and real(path))
+
+
 REPORT = "docs/HEALTH-AUDIT.md"
 
 

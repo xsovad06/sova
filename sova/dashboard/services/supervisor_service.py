@@ -163,47 +163,6 @@ async def notify_daemon_queue_change(project_dir: Path | None) -> None:
         log.debug("supervisor.queue.daemon_notify_failed", exc_info=True)
 
 
-# Per-process memo of the projects whose sova.toml queue was already considered for migration.
-_toml_migrated: set[str] = set()
-
-
-def reset_toml_migrated() -> None:
-    """Forget which projects were already migrated (for tests)."""
-    _toml_migrated.clear()
-
-
-async def maybe_migrate_queue_from_toml(project_dir: Path | None) -> bool:
-    """One-time migration: copy task_queue from sova.toml to DB if the DB stores no queue.
-
-    Must be called under the task queue lock to prevent races with concurrent writes. False when the copy
-    failed, so the database queue may not stand for the project's queue yet.
-    """
-    cache_key = str(project_dir) if project_dir else "__default__"
-    if cache_key in _toml_migrated:
-        return True
-
-    db_queue = await read_queue(project_dir)
-    if db_queue:
-        _toml_migrated.add(cache_key)
-        return True
-
-    try:
-        cfg = await asyncio.to_thread(load_config, project_dir)
-        toml_queue = cfg.supervisor.task_queue
-        if toml_queue:
-            log.info("supervisor.queue.toml_migration", count=len(toml_queue))
-            from sova.config.db_loader import seed_task_queue
-
-            # Writes only if still unset: another process may have saved a queue (an empty one included).
-            if await seed_task_queue(project_dir, toml_queue):
-                _refresh_boards(project_dir)
-        _toml_migrated.add(cache_key)
-    except Exception:  # noqa: BLE001 (one-time migration is best-effort; the queue works without it)
-        log.debug("supervisor.queue.toml_migration_skipped", exc_info=True)
-        return False
-    return True
-
-
 # CI budget
 
 CI_BUDGET_ZERO = {

@@ -71,6 +71,9 @@ RUNTIME_STATE_PATHS = (
     # ignore list names only `sova.db` appends the stamp to `.git/info/exclude` (#1522).
     ".claude/sova.db.settings-stamp",
     ".claude/sova.log",
+    # Where the old config file goes after its import (`legacy_toml.ARCHIVE_PATH`, a literal for the same reason as
+    # above): it can hold a plaintext token.
+    ".claude/sova.toml.old",
     ".claude/agent-control/",
     ".claude/agent-output/",
     ".claude/worktrees/",

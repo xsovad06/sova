@@ -445,7 +445,7 @@ class TestDetectorScript:
             (["tests/test_ci_docs_only.py"], "true"),
             ([".github/workflows/ci.yml"], "true"),
             (["Makefile"], "true"),
-            (["sova.toml"], "true"),
+            (["pyproject.toml"], "true"),
             # A command, skill, persona, or guideline is executable behavior
             # authored as markdown, not documentation, regardless of extension.
             (["sova/commands/data/commands/develop.md"], "true"),

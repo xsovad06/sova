@@ -4,7 +4,7 @@ Mirrors ``setup_service.get_auth_status()`` (#933): resolves the project's
 configured provider (``layer="llm"``) or agent runtime (``layer="runtime"``),
 calls its ``list_available_models()``, and caches the result per layer and
 project directory so the model dropdowns this feeds do not re-run
-``load_config()`` (a blocking TOML + DB read) and ``create_provider()`` on
+``load_config()`` (a blocking DB read) and ``create_provider()`` on
 every poll.
 
 Two independent caches are involved, and both stay: the provider's own

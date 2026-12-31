@@ -51,7 +51,6 @@ pytestmark = pytest.mark.usefixtures("reset_db_rows")
 
 def _scaffold_install_artifacts(tmp_path: Path) -> None:
     """Create the minimum directory structure that _check_install_completeness expects."""
-    (tmp_path / "sova.toml").write_text("[task_source]\ntype = 'github'\n")
     commands_dir = tmp_path / ".claude" / "commands"
     commands_dir.mkdir(parents=True, exist_ok=True)
     (commands_dir / "dummy.md").write_text("---\nname: dummy\n---\n")
@@ -1349,43 +1348,27 @@ async def test_a_raising_check_does_not_swallow_cancellation(tmp_path: Path) -> 
 class TestSovaConfigCheck:
     """`_check_sova_config` reports where config came from, then validates it."""
 
-    def test_config_source_is_the_toml_path_when_only_a_toml_exists(self, tmp_path: Path) -> None:
-        (tmp_path / "sova.toml").write_text("[task_source]\ntype = 'github'\n")
+    def test_an_unconfigured_project_is_reported_and_not_validated(self, tmp_path: Path) -> None:
+        checks = _check_sova_config(tmp_path)
 
-        with patch("sova.config.db_loader._try_load_from_db", return_value=None):
-            with patch("sova.utils.diagnostics._validate_sova_config", return_value=[]):
-                checks = _check_sova_config(tmp_path)
+        assert [(c.name, c.passed, c.required) for c in checks] == [("config", False, False)]
+        assert checks[0].detail == "no settings stored in the database"
 
-        config_rows = [c for c in checks if c.name == "config"]
-        assert config_rows[0].passed is True
-        assert config_rows[0].detail == str(tmp_path / "sova.toml")
+    def test_a_database_that_cannot_be_read_is_not_reported_as_empty(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
+        (tmp_path / ".claude").mkdir()
+        (tmp_path / ".claude" / "sova.db").write_bytes(b"not a database" * 100)
 
-    def test_a_toml_alongside_db_config_reports_a_legacy_row(self, tmp_path: Path) -> None:
-        """Both present is actionable: the DB wins and the toml is silently ignored."""
-        (tmp_path / "sova.toml").write_text("[task_source]\ntype = 'github'\n")
+        config = _check_sova_config(tmp_path)[0]
 
-        with patch("sova.config.db_loader._try_load_from_db", return_value=MagicMock()):
-            with patch("sova.utils.diagnostics._validate_sova_config", return_value=[]):
-                checks = _check_sova_config(tmp_path)
-
-        legacy = [c for c in checks if c.name == "legacy sova.toml"]
-        assert len(legacy) == 1
-        assert legacy[0].passed is False
-        assert legacy[0].required is False
-        assert "DB takes priority" in legacy[0].detail
-
-    def test_missing_config_names_both_places_it_looked(self, tmp_path: Path) -> None:
-        with patch("sova.config.db_loader._try_load_from_db", return_value=None):
-            checks = _check_sova_config(tmp_path)
-
-        assert len(checks) == 1
-        assert checks[0].passed is False
-        assert "not found (checked DB and" in checks[0].detail
-        assert str(tmp_path / "sova.toml") in checks[0].detail
+        assert (config.name, config.passed) == ("config", False)
+        assert config.detail == "the settings database could not be read"
 
     def test_validation_rows_are_appended_once_config_is_found(self, tmp_path: Path) -> None:
         sentinel = DiagnosticCheck("task_source.type", True, "github", False)
-        with patch("sova.config.db_loader._try_load_from_db", return_value=MagicMock()):
+        with patch("sova.config.db_loader.read_stored_settings", return_value={"github_repo": "o/r"}):
             with patch("sova.utils.diagnostics._validate_sova_config", return_value=[sentinel]) as mock_validate:
                 checks = _check_sova_config(tmp_path)
 

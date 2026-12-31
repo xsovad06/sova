@@ -386,7 +386,7 @@ def test_uninstall_removes_patternfly_mcp(tmp_path: Path) -> None:
     (project_dir / ".mcp.json").write_text(json.dumps({"mcpServers": {"patternfly-mcp": pf_config}}))
     (claude_dir / "settings.json").write_text(json.dumps({"enabledMcpjsonServers": ["patternfly-mcp"]}))
 
-    _uninstall(path=project_dir, remove_config=False, remove_memory=False)
+    _uninstall(path=project_dir, remove_memory=False)
 
     assert not (project_dir / ".mcp.json").exists()
     data = json.loads((claude_dir / "settings.json").read_text())
@@ -402,7 +402,7 @@ def test_uninstall_removes_legacy_settings_mcp_entry(tmp_path: Path) -> None:
     pf_config = {"command": "npx", "args": ["-y", "@patternfly/patternfly-mcp@latest"]}
     (claude_dir / "settings.json").write_text(json.dumps({"mcpServers": {"patternfly-mcp": pf_config}}))
 
-    _uninstall(path=project_dir, remove_config=False, remove_memory=False)
+    _uninstall(path=project_dir, remove_memory=False)
 
     data = json.loads((claude_dir / "settings.json").read_text())
     assert "patternfly-mcp" not in data.get("mcpServers", {})
@@ -417,7 +417,7 @@ def test_uninstall_removes_atlassian_mcp(tmp_path: Path) -> None:
     atlassian_config = {"command": "uvx", "args": ["mcp-atlassian"], "env": {}}
     (project_dir / ".mcp.json").write_text(json.dumps({"mcpServers": {"atlassian-mcp": atlassian_config}}))
 
-    _uninstall(path=project_dir, remove_config=False, remove_memory=False)
+    _uninstall(path=project_dir, remove_memory=False)
 
     assert not (project_dir / ".mcp.json").exists()
 

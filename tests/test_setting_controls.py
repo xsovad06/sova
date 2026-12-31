@@ -272,11 +272,11 @@ return { afterSave, afterPoll: state(el) };
         out = _run(
             tmp_path,
             _SWITCH,
-            post=_ok({"warning": "Saved to sova.toml only"}),
+            post=_ok({"warning": "Restart to apply"}),
             config={"supervisor.auto_triage": True},
         )
 
-        assert {"message": "Saved to sova.toml only", "type": "warning"} in out["toasts"]
+        assert {"message": "Restart to apply", "type": "warning"} in out["toasts"]
 
     def test_loads_its_value_when_none_is_given(self, tmp_path: Path) -> None:
         script = """

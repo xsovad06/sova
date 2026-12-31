@@ -24,6 +24,7 @@ from sova.supervisor.pr_monitor import (
 )
 from sova.utils.shell import ShellResult
 from sova.work.pr_state import ComputedPRState, compute_pr_state
+from tests.conftest import seed_project_settings
 
 
 @pytest.fixture(autouse=True)
@@ -309,9 +310,7 @@ class TestCodeRabbitAutoRetry:
 
 
 def _set_respect_ownership(project_dir: Path, value: bool) -> None:
-    (project_dir / "sova.toml").write_text(
-        f"[supervisor]\nrespect_ownership = {str(value).lower()}\n", encoding="utf-8"
-    )
+    seed_project_settings(project_dir, {"supervisor.respect_ownership": value})
 
 
 async def _poll_with_gh(monitor: PRMonitor, prs: list[dict], *, limited: bool) -> list[tuple[str, str]]:

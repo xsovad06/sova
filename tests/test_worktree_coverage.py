@@ -363,12 +363,12 @@ class TestCreateWorktreeCopyFiles:
                 branch="feat/login",
                 base_branch="main",
                 project_dir=Path("/repo"),
-                copy_files=["sova.toml"],
+                copy_files=["local.cfg"],
             )
             mock_copy.assert_called_once_with(
                 Path("/repo"),
                 Path("/repo") / WORKTREE_DIR / "42",
-                ["sova.toml"],
+                ["local.cfg"],
             )
 
 

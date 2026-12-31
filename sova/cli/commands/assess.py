@@ -15,6 +15,7 @@ import typer
 from rich.console import Console
 
 from sova.config.loader import load_config
+from sova.config.root import is_project_dir
 from sova.db.session import get_session
 
 console = Console(stderr=True)
@@ -24,25 +25,6 @@ app = typer.Typer(name="assess", help="Manage local suitability assessments.", n
 _PROJECT_OPTION = typer.Option("--project", "-p", exists=True, file_okay=False, help="Project directory.")
 _ISSUE_ARGUMENT = typer.Argument(help="Issue number or key, e.g. 1234, #1234, PROJ-1234.")
 _SUITABILITY_CHOICES = "ready, interactive, human-only"
-
-
-def _is_installed_project(project_dir: Path) -> bool:
-    """Return True if ``project_dir`` already looks like an installed SOVA project.
-
-    A mistyped or non-SOVA path must not silently create a brand new database:
-    ``init_db`` runs every migration and happily creates `.claude/sova.db` for
-    any writable directory, reporting success for a record no supervisor will
-    ever read. Accepts an existing project DB, a not-yet-migrated `sova.toml`
-    (the legacy config format `load_config` auto-migrates on first read), or a
-    registry entry (a project registered but not yet given its first write).
-    """
-    from sova.config.registry import find_slug_for_path
-
-    if (project_dir / ".claude" / "sova.db").exists():
-        return True
-    if (project_dir / "sova.toml").exists():
-        return True
-    return find_slug_for_path(project_dir) is not None
 
 
 def _expected_tracker_prefix(task_source, github_repo: str) -> str:
@@ -103,10 +85,12 @@ async def _resolve_target(project_dir: Path | None, issue: str) -> tuple[Path, s
     from sova.git.worktree import get_primary_worktree_root
 
     resolved_dir = (project_dir or await get_primary_worktree_root()).resolve()
-    if not _is_installed_project(resolved_dir):
+    # init_db() creates a database in any writable directory, so a mistyped path would report success for a record
+    # no supervisor ever reads.
+    if not is_project_dir(resolved_dir):
         typer.echo(
             f"'{resolved_dir}' does not look like an installed SOVA project "
-            "(no .claude/sova.db, sova.toml, or registry entry). Run `sova install` first.",
+            "(no .claude/sova.db or registry entry). Run `sova install` first.",
             err=True,
         )
         raise typer.Exit(code=1)

@@ -10,13 +10,15 @@ from typing import TYPE_CHECKING
 import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
+from sqlalchemy.exc import SQLAlchemyError
 
 from sova.adapters import starter_milestones
 from sova.config.context import resolve_project_dir_or_none
+from sova.config.legacy_toml import LegacyConfigError, import_legacy_config
 from sova.config.loader import load_config
 from sova.config.models import DashboardConfig, ProjectConfig
 from sova.config.registry import register_project
-from sova.dashboard.config_errors import load_config_or_http
+from sova.dashboard.config_errors import config_http_error, load_config_or_http
 from sova.dashboard.project import ActiveProject
 from sova.dashboard.services import setup_service
 from sova.db.session import get_session
@@ -206,12 +208,26 @@ async def browse_directory(req: BrowseRequest) -> dict:
     return result
 
 
-@router.post("/scan", responses={403: {"description": "Path is outside the allowed setup roots"}})
+@router.post(
+    "/scan",
+    responses={
+        400: {"description": "The project's old config file could not be imported"},
+        403: {"description": "Path is outside the allowed setup roots"},
+        503: {"description": "The project database could not be read"},
+    },
+)
 async def scan_project(req: ScanRequest) -> dict:
     """Scan a project to detect tech stack and suggest configuration."""
     roots = await asyncio.to_thread(_allowed_roots)
     project = await asyncio.to_thread(resolve_allowed_setup_path, req.project_path, roots)
-    return await setup_service.scan_project(str(project))
+    try:
+        return await setup_service.scan_project(str(project))
+    except LegacyConfigError as exc:
+        raise config_http_error(exc, event="setup.legacy_config_not_imported") from exc
+    except setup_service.SettingsUnreadableError as exc:
+        # Never answered as "not installed": the form would then save detected defaults over the real settings.
+        log.warning("setup.scan.settings_unreadable", project=str(project))
+        raise HTTPException(status_code=503, detail=exc.user_message) from exc
 
 
 @router.post(
@@ -272,8 +288,10 @@ def _sync_guidance_into(
     "/configure",
     responses={
         403: {"description": "Path is outside the allowed setup roots"},
+        400: {"description": "The project's old config file could not be imported"},
         404: {"description": "Directory not found"},
         422: {"description": "The configured database cannot be read back by load_config()"},
+        503: {"description": "The project database could not be read or written"},
     },
 )
 async def configure_project(req: ConfigureRequest) -> dict:
@@ -290,7 +308,7 @@ async def configure_project(req: ConfigureRequest) -> dict:
     if reason is not None:
         raise HTTPException(status_code=422, detail=f"Configuration not saved: {reason}")
 
-    toml_cfg = setup_service.TomlConfig(
+    setup_config = setup_service.SetupConfig(
         github_repo=req.github_repo,
         github_user=req.github_user,
         base_branch=req.base_branch,
@@ -311,18 +329,26 @@ async def configure_project(req: ConfigureRequest) -> dict:
         jira_status_mapping=req.jira_status_mapping,
         jira_track_agent_work=req.jira_track_agent_work,
     )
-    config_dict = setup_service.generate_config_dict(toml_cfg)
+    config_dict = setup_service.generate_config_dict(setup_config)
 
-    from sova.config.db_loader import save_config_to_db
+    from sova.config.db_loader import save_setup_config
     from sova.db.session import init_db_for_project
 
-    await init_db_for_project(project)
-    async with await get_session(project_dir=project) as session:
-        async with session.begin():
-            had_models = await keep_stored_model_settings(
-                session, config_dict, replace_agent_model=req.agent_model is not None
-            )
-            await save_config_to_db(session, config_dict)
+    try:
+        await init_db_for_project(project)
+        await asyncio.to_thread(import_legacy_config, project)
+        async with await get_session(project_dir=project) as session:
+            async with session.begin():
+                had_models = await keep_stored_model_settings(
+                    session, config_dict, replace_agent_model=req.agent_model is not None
+                )
+                await save_setup_config(session, config_dict, stored_wins=False)
+    except LegacyConfigError as exc:
+        raise config_http_error(exc, event="setup.legacy_config_not_imported") from exc
+    except (OSError, SQLAlchemyError) as exc:
+        # The error text can quote a bound value, so only its class is logged.
+        log.warning("setup.configure_failed", project=str(project), error=type(exc).__name__)
+        raise HTTPException(status_code=503, detail="The project database could not be read or written") from exc
 
     from sova.config.loader import invalidate_config_cache
 

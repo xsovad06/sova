@@ -8,6 +8,7 @@ from typing import Annotated, Optional
 import typer
 from rich.console import Console
 
+from sova.cli._project import import_legacy_config_or_exit
 from sova.cli.commands.admin import cleanup, costs, status
 from sova.cli.commands.assess import app as assess_app
 from sova.cli.commands.audit import app as audit_app
@@ -21,7 +22,6 @@ from sova.cli.commands.doctor import doctor
 from sova.cli.commands.finish_address import finish_address
 from sova.cli.commands.harden import harden
 from sova.cli.commands.mcp import app as mcp_app
-from sova.cli.commands.migrate import migrate_config
 from sova.cli.commands.pr import (
     address_pr,
     handoff_summary,
@@ -73,9 +73,6 @@ app.command(name="finish-address")(finish_address)
 
 # Configuration
 app.add_typer(config_app, name="config")
-
-# Migration
-app.command(name="migrate-config")(migrate_config)
 
 # Admin
 app.command(name="status")(status)
@@ -130,7 +127,7 @@ _CONFIG_TOLERANT_COMMANDS = frozenset({"doctor", "config"})
 
 # Commands that never use the LLM provider, so the callback skips provider setup for them entirely. Catching the
 # config errors is not enough: load_config() can also raise OSError, sqlite3.Error or SQLAlchemyError (an unreadable
-# sova.toml, a locked database), which would escape the callback as a traceback and take both health-audit gates down.
+# or locked database), which would escape the callback as a traceback and take both health-audit gates down.
 _LLM_FREE_COMMANDS = frozenset({"audit", "board", "checks", "pr"})
 
 
@@ -194,6 +191,8 @@ def init_db_cmd(
     from sova.db.session import init_db
 
     asyncio.run(init_db(project))
+    if project is not None:
+        import_legacy_config_or_exit(project.resolve())
     console.print("[green]Database initialized successfully.[/green]")
 
 

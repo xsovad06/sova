@@ -168,11 +168,9 @@ class TestRunIssue:
 
     @pytest.mark.parametrize("role_args", [("triage", "--canonical-role"), ("triage-alias",)])
     def test_tracker_selected_role_is_not_reinterpreted_as_a_nickname(
-        self, run_project: Path, role_args: tuple[str, ...]
+        self, run_project: Path, role_args: tuple[str, ...], monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        (run_project / "sova.toml").write_text(
-            '[roles.nicknames]\ntriage = "developer"\ntriage-alias = "triage"\n', encoding="utf-8"
-        )
+        monkeypatch.setenv("SOVA_ROLES_NICKNAMES", '{"triage": "developer", "triage-alias": "triage"}')
         run_id = asyncio.run(_seed_run(run_project, issue_number="42", status="running"))
 
         result = _run("42", "--run-id", str(run_id), "--role", *role_args, project=run_project)

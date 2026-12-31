@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import typer
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import create_async_engine
 from structlog.testing import capture_logs
@@ -34,6 +35,7 @@ from sova.cli.commands.project import (
 from sova.cli.commands.triage import _apply_config_overrides, _apply_triage_actions, _fetch_triage_tasks
 from sova.commands.distribution import DiffResult, UpdateResult
 from sova.commands.manifest import MANIFEST_FILENAME
+from sova.config.legacy_toml import ARCHIVE_PATH
 from sova.config.models import (
     DEFAULT_COMMIT_SCOPES,
     DEFAULT_COMMIT_TYPES,
@@ -47,6 +49,7 @@ from sova.roles.base import RoleResult, TaskAssessment
 from sova.roles.triage import TriageRole
 from sova.utils.permissions import inject_agent_permissions
 from sova.utils.shell import GitIdentityResult, ShellResult
+from tests.conftest import seed_project_settings
 
 runner = CliRunner()
 
@@ -58,7 +61,7 @@ def _printed(mock_console: MagicMock) -> str:
 
 def _scaffold_install_artifacts(tmp_path: Path) -> None:
     """Create the minimum directory structure that _verify_install expects."""
-    (tmp_path / "sova.toml").write_text("[task_source]\ntype = 'github'\n")
+    seed_project_settings(tmp_path, {"task_source.type": "github"})
     commands_dir = tmp_path / ".claude" / "commands"
     commands_dir.mkdir(parents=True, exist_ok=True)
     (commands_dir / "dummy.md").write_text("---\nname: dummy\n---\n")
@@ -142,8 +145,7 @@ class TestConfigCommand:
     """`sova config set` is the CLI half of DB-backed configuration.
 
     Five places in docs/ told users to run it years before it existed
-    (docs/awareness-setup.md, docs/jira-configuration-guide.md); sova.toml was
-    removed in #900, so without it the documented fallback for a list-typed
+    (docs/awareness-setup.md, docs/jira-configuration-guide.md); without it the documented fallback for a list-typed
     setting was hand-editing .claude/sova.db with sqlite3.
     """
 
@@ -390,8 +392,7 @@ class TestProjectCommands:
 
     async def test_install_command_failure_exits_with_error(self, tmp_path: Path) -> None:
         """Command installation failure triggers verification failure."""
-        (tmp_path / "sova.toml").write_text("[task_source]\ntype = 'github'\n")
-        (tmp_path / ".claude").mkdir(exist_ok=True)
+        seed_project_settings(tmp_path, {"task_source.type": "github"})
 
         with (
             patch("sova.db.session.init_db", new_callable=AsyncMock),
@@ -437,7 +438,7 @@ class TestProjectCommands:
         with (
             patch("sova.db.session.init_db", new_callable=AsyncMock),
             patch("sova.cli.commands.project.get_session", new_callable=AsyncMock, return_value=mock_session),
-            patch("sova.config.db_loader._try_load_from_db", return_value=None),
+            patch("sova.config.db_loader.read_stored_settings", return_value={}),
             patch("sova.config.db_loader.save_config_to_db", side_effect=SQLAlchemyError("locked")),
             patch("sova.commands.distribution.install_commands") as mock_install_cmds,
             patch("sova.commands.distribution.install_guidelines") as mock_install_guides,
@@ -447,8 +448,9 @@ class TestProjectCommands:
         ):
             mock_install_cmds.return_value = MagicMock(installed=1)
             mock_install_guides.return_value = MagicMock(installed=0)
-            # Neither the early Stage 1 attempt nor the Stage 3 backfill raises past _install.
-            with capture_logs() as logs:
+            # Neither the early Stage 1 attempt nor the Stage 3 backfill raises past _install, which then exits because
+            # its final check finds no configuration.
+            with capture_logs() as logs, pytest.raises(typer.Exit):
                 await _install(path=tmp_path, no_dashboard=True, update=False)
 
         warnings = [e["event"] for e in logs if e["log_level"] == "warning"]
@@ -545,14 +547,6 @@ class TestProjectCommands:
 
             saved_config.update(_flatten_config_dict(config))
 
-        _try_load_calls = [0]
-
-        def _try_load_side_effect(project_dir):
-            _try_load_calls[0] += 1
-            if _try_load_calls[0] == 1:
-                return None
-            return {"github_repo": ""} if not saved_config else {"github_repo": saved_config.get("github_repo", "")}
-
         mock_session = AsyncMock()
         mock_session.__aenter__ = AsyncMock(return_value=mock_session)
         mock_session.__aexit__ = AsyncMock(return_value=False)
@@ -562,7 +556,7 @@ class TestProjectCommands:
         with (
             patch("sova.db.session.init_db", new_callable=AsyncMock),
             patch("sova.cli.commands.project.get_session", new_callable=AsyncMock, return_value=mock_session),
-            patch("sova.config.db_loader._try_load_from_db", side_effect=_try_load_side_effect),
+            patch("sova.config.db_loader.read_stored_settings", side_effect=lambda _project_dir: dict(saved_config)),
             patch("sova.config.db_loader.save_config_to_db", side_effect=_capture_save),
             patch("sova.commands.distribution.install_commands") as mock_install_cmds,
             patch("sova.commands.distribution.install_guidelines") as mock_install_guides,
@@ -670,14 +664,14 @@ class TestProjectCommands:
 
     def test_verify_install_missing_commands(self, tmp_path: Path) -> None:
         """Verification catches missing commands directory."""
-        (tmp_path / "sova.toml").write_text("")
+        seed_project_settings(tmp_path, {"task_source.type": "github"})
         (tmp_path / ".claude" / "agent-memory").mkdir(parents=True)
         problems, _warnings = _verify_install(tmp_path)
         assert any("commands" in p for p in problems)
 
     def test_verify_install_missing_memory(self, tmp_path: Path) -> None:
         """Verification catches missing agent-memory directory."""
-        (tmp_path / "sova.toml").write_text("")
+        seed_project_settings(tmp_path, {"task_source.type": "github"})
         commands_dir = tmp_path / ".claude" / "commands"
         commands_dir.mkdir(parents=True)
         (commands_dir / "test.md").write_text("# test")
@@ -902,25 +896,17 @@ class TestUninstallCommand:
             _uninstall(path=tmp_path, remove_memory=True)
 
         assert not (tmp_path / ".claude" / "agent-memory").exists()
-        assert (tmp_path / "sova.toml").exists()
-
-    def test_uninstall_remove_config_flag(self, tmp_path: Path) -> None:
-        """--remove-config removes sova.toml."""
-        _scaffold_full_install(tmp_path)
-
-        with patch("sova.config.registry.list_projects", return_value={}):
-            _uninstall(path=tmp_path, remove_config=True)
-
-        assert not (tmp_path / "sova.toml").exists()
         assert not (tmp_path / ".claude" / "sova.db").exists()
 
     def test_uninstall_ephemeral_dirs(self, tmp_path: Path) -> None:
-        """Worktrees and agent-control dirs are always removed."""
+        """Worktrees, agent-control dirs and the imported config file's copy are always removed."""
         _scaffold_full_install(tmp_path)
+        (tmp_path / ARCHIVE_PATH).write_text("", encoding="utf-8")
 
         with patch("sova.config.registry.list_projects", return_value={}):
             _uninstall(path=tmp_path)
 
+        assert not (tmp_path / ARCHIVE_PATH).exists()
         assert not (tmp_path / ".claude" / "worktrees").exists()
         assert not (tmp_path / ".claude" / "agent-control").exists()
 
@@ -1235,7 +1221,7 @@ class TestOfferStarterMilestones:
     async def test_skips_when_config_not_found(self, tmp_path: Path) -> None:
         """Returns early when config cannot be loaded."""
         with (
-            patch(f"{self._MOD}.load_config", side_effect=FileNotFoundError("sova.toml not found")),
+            patch(f"{self._MOD}.load_config", side_effect=FileNotFoundError("no such file")),
             patch(f"{self._MOD}.create_adapter") as mock_create_adapter,
             patch(f"{self._MOD}.console") as mock_console,
         ):
@@ -1451,6 +1437,7 @@ class TestSetupFunction:
         mock_session.__aexit__ = AsyncMock(return_value=False)
         mock_begin = AsyncMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
         mock_session.begin = MagicMock(return_value=mock_begin)
+        mock_session.execute.return_value = MagicMock(**{"scalars.return_value": []})
 
         with (
             patch(f"{self._MOD}._detect_github_repo", new_callable=AsyncMock, return_value="owner/repo"),

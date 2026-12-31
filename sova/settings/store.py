@@ -15,7 +15,6 @@ import copy
 import functools
 import json
 import os
-import tomllib
 import types
 import typing
 from dataclasses import dataclass
@@ -94,7 +93,7 @@ def _get_raw_config(project_dir: Path | None = None) -> dict:
     """
     try:
         cfg = load_config(project_dir)
-    except Exception:  # noqa: BLE001 (config may fail for many reasons (missing file, bad TOML))
+    except Exception:  # noqa: BLE001 (config may fail for many reasons: an unreadable database or an invalid value)
         log.warning("settings.config_load_failed", project_dir=str(project_dir), exc_info=True)
         return {"_error": "No configuration found"}
 
@@ -489,11 +488,11 @@ async def _delete_stored_value(project_dir: Path | None, key: str, meta: Setting
 async def reset_config(project_dir: Path | None = None, *, key: str) -> dict:
     """Delete the value stored for *key*, so its default applies again.
 
-    Removes the database row (every row under an object-valued setting), a keychain entry behind a
-    keyring-backed secret, and the key in ``sova.toml``, which would otherwise apply again on the next load. A
-    stored row no setting reads (a leftover) can be removed the same way. Refused when a ``SOVA_`` variable
-    overrides the setting (``env_var`` names it), when the default would make the project config unloadable,
-    and for a key that is neither a setting nor stored (``unknown``). Returns ``{"status": "ok", "key",
+    Removes the database row (every row under an object-valued setting) and a keychain entry behind a
+    keyring-backed secret. A stored row no setting reads (a leftover) can be removed the same way. Refused when a
+    ``SOVA_`` variable overrides the setting (``env_var`` names it), when the default would make the project config
+    unloadable, while an old config file could still set the key again (``_pending_import_error()``), and for a key
+    that is neither a setting nor stored (``unknown``). Returns ``{"status": "ok", "key",
     "value", "deleted"}`` with the value now in effect, plus ``warning`` when a keychain entry could not be
     removed or the value in effect still differs from the default, or ``{"error": ...}``.
     """
@@ -504,10 +503,13 @@ async def reset_config(project_dir: Path | None = None, *, key: str) -> dict:
         return await _reset_route(project_dir, key, step)
 
     meta = META_BY_KEY.get(key)
-    refusal = _reset_refusal(project_dir, key, meta) or unreadable_database_error(project_dir)
+    refusal = (
+        await _pending_import_error(project_dir)
+        or _reset_refusal(project_dir, key, meta)
+        or unreadable_database_error(project_dir)
+    )
     if refusal:
         return refusal
-    toml_cleared = True
 
     async with _get_update_lock(project_dir):
         if meta is not None:
@@ -519,14 +521,13 @@ async def reset_config(project_dir: Path | None = None, *, key: str) -> dict:
         except (OSError, RuntimeError, SQLAlchemyError):
             log.warning("settings.reset_failed", key=key, exc_info=True)
             return {"error": "Failed to remove the stored value (DB unavailable)", "unavailable": True}
-        toml_cleared = _remove_setting_from_toml(project_dir, key)
         _invalidate_config_cache(project_dir)
 
     result: dict[str, Any] = {"status": "ok", "key": key, "value": None, "deleted": deleted}
     if meta is not None:
         result["value"] = get_config(project_dir).get(key)
         if meta.value_type != "secret" and result["value"] != _default_values().get(key):
-            warning = warning or _still_set_warning(key, result["value"], toml_cleared=toml_cleared)
+            warning = warning or _still_set_warning(key, result["value"])
     if warning:
         result["warning"] = warning
     return result
@@ -538,14 +539,9 @@ async def _reset_route(project_dir: Path | None, key: str, step: str) -> dict:
     return cleared if "error" in cleared else {**cleared, "key": key, "value": cleared["model"]}
 
 
-def _still_set_warning(key: str, value: object, *, toml_cleared: bool) -> str:
-    """The warning for a removed stored value that *key* still has (*value*), naming the layer that may set it."""
-    reason = (
-        "it could not be removed from sova.toml, which may still set it"
-        if not toml_cleared
-        else "another config layer still sets it"
-    )
-    return f"The stored value was removed, but '{key}' is still {value!r}: {reason}."
+def _still_set_warning(key: str, value: object) -> str:
+    """The warning for a removed stored value that *key* still has (*value*)."""
+    return f"The stored value was removed, but '{key}' is still {value!r}: another config layer still sets it."
 
 
 _ROUTING_KEY = "llm.routing"
@@ -687,34 +683,28 @@ async def set_step_model(project_dir: Path | None, *, step: str, model: str, ski
         except (OSError, RuntimeError, SQLAlchemyError):
             log.warning("settings.route_write_failed", step=step, exc_info=True)
             return {"error": "Failed to save the step's model (DB unavailable)", "unavailable": True}
-    _save_setting_to_toml(project_dir, f"{_ROUTING_KEY}.{step}", model)
     return {"status": "ok", "step": step, "model": model}
 
 
 async def clear_step_model(project_dir: Path | None, *, step: str, skip_if_unchanged: bool = False) -> dict:
     """Delete ``llm.routing.<step>``, so the step uses its role's model again ("Use the role model").
 
-    Also removes the step from ``sova.toml``, which would otherwise set it again on the next load. With
-    *skip_if_unchanged*, a step already unset (checked under the update lock) is not written and the result
+    With *skip_if_unchanged*, a step already unset (checked under the update lock) is not written and the result
     carries ``unchanged``. Returns ``{"status": "ok", "step", "model": None, "deleted"}`` or ``{"error": ...}``.
     """
-    refusal = _clear_refusal(project_dir, step) or unreadable_database_error(project_dir)
+    refusal = (
+        await _pending_import_error(project_dir)
+        or _clear_refusal(project_dir, step)
+        or unreadable_database_error(project_dir)
+    )
     if refusal:
         return refusal
     async with _get_update_lock(project_dir):
         if skip_if_unchanged and _step_unchanged(project_dir, step, None):
             return {"status": "ok", "step": step, "model": None, "unchanged": True}
 
-        async def clear() -> tuple[int, bool]:
-            # One unit that a cancellation cannot split: a row deleted while sova.toml still sets the step would
-            # bring the override back on the next config load.
-            removed = await _write_routing_rows(project_dir, set_rows={}, delete=(step,))
-            cleared = _remove_setting_from_toml(project_dir, f"{_ROUTING_KEY}.{step}")
-            _invalidate_config_cache(project_dir)
-            return removed, cleared
-
         try:
-            deleted, toml_cleared = await _run_to_completion(clear())
+            deleted = await _write_routing_rows_to_completion(project_dir, set_rows={}, delete=(step,))
         except (OSError, RuntimeError, SQLAlchemyError):
             log.warning("settings.route_delete_failed", step=step, exc_info=True)
             return {"error": "Failed to remove the step's model (DB unavailable)", "unavailable": True}
@@ -727,7 +717,7 @@ async def clear_step_model(project_dir: Path | None, *, step: str, skip_if_uncha
             "so whether another config layer still sets it is unknown."
         )
     elif still is not None:
-        result["warning"] = _still_set_warning(f"{_ROUTING_KEY}.{step}", still, toml_cleared=toml_cleared)
+        result["warning"] = _still_set_warning(f"{_ROUTING_KEY}.{step}", still)
     return result
 
 
@@ -821,7 +811,9 @@ async def replace_routing(project_dir: Path | None, *, routes: dict[str, str]) -
     table that would make the config unloadable. Returns ``{"status": "ok", "key", "value"}`` (``unchanged``
     when the table in effect already is *routes*, with no write) or ``{"error": ...}``.
     """
-    refusal = _routing_env_refusal() or unreadable_database_error(project_dir)
+    refusal = (
+        _routing_env_refusal() or await _pending_import_error(project_dir) or unreadable_database_error(project_dir)
+    )
     if refusal:
         return refusal
     result: dict[str, Any] = {"status": "ok", "key": _ROUTING_KEY, "value": json.dumps(routes)}
@@ -832,47 +824,13 @@ async def replace_routing(project_dir: Path | None, *, routes: dict[str, str]) -
         if consistency_error:
             return {"error": consistency_error}
 
-        async def replace() -> bool:
-            # One unit that a cancellation cannot split: a table replaced while sova.toml still lists a dropped
-            # step would bring that route back on the next config load.
-            await _replace_routing_rows(project_dir, routes)
-            try:
-                cleared = _remove_setting_from_toml(project_dir, _ROUTING_KEY)
-                if routes:
-                    # False here can only mean there is no sova.toml, so it is no sign of a route left behind.
-                    _save_setting_to_toml(project_dir, _ROUTING_KEY, routes)
-            except OSError:
-                # The rows are committed and in effect: only the sova.toml mirror failed, which is no DB failure.
-                log.warning("settings.routes_toml_failed", exc_info=True)
-                return False
-            return cleared
-
         try:
-            toml_cleared = await _run_to_completion(replace())
+            await _run_to_completion(_replace_routing_rows(project_dir, routes))
         except (OSError, RuntimeError, SQLAlchemyError):
             log.warning("settings.routes_replace_failed", exc_info=True)
             return {"error": "Failed to save the routing table (DB unavailable)", "unavailable": True}
-    left_behind = None if toml_cleared else _routes_left_behind_warning(project_dir, routes)
-    warning = " ".join(w for w in (left_behind, _short_name_warning(routes.values())) if w)
+    warning = _short_name_warning(routes.values())
     return {**result, "warning": warning} if warning else result
-
-
-def _routes_left_behind_warning(project_dir: Path | None, routes: dict[str, str]) -> str | None:
-    """After a whole-table replace whose ``sova.toml`` cleanup failed: a warning naming a dropped step still set."""
-    effective = _current_routing(project_dir)
-    if effective is None:
-        return (
-            f"The routing table was replaced, but '{_ROUTING_KEY}' could not be read back and could not be removed "
-            "from sova.toml, so whether sova.toml still sets a dropped step is unknown."
-        )
-    left = sorted(set(effective) - set(routes))
-    if not left:
-        return None
-    names = ", ".join(f"'{_ROUTING_KEY}.{step}'" for step in left)
-    return (
-        f"The routing table was replaced, but {names} still applies: it could not be removed from sova.toml, "
-        "which may still set it."
-    )
 
 
 def _stored_routing(project_dir: Path | None) -> dict[str, Any] | None:
@@ -1033,46 +991,7 @@ async def pin_short_names(
                     "committed": committed,
                     "unavailable": True,
                 }
-        for step, model in routes.items():
-            _save_setting_to_toml(project_dir, f"{_ROUTING_KEY}.{step}", model)
     return {"status": "ok", "pinned": pinned, "skipped": skipped}
-
-
-def _remove_setting_from_toml(project_dir: Path | None, key: str) -> bool:
-    """Best-effort removal of *key* from sova.toml, the counterpart of ``_save_setting_to_toml()``.
-
-    Returns False only when the key may still be there because the removal failed; True when it was removed or
-    was never in the file.
-    """
-    toml_path = get_config_file_path(project_dir)
-    if not toml_path.exists():
-        return True
-    try:
-        import tomlkit
-
-        doc = tomlkit.parse(toml_path.read_text(encoding="utf-8"))
-        # A top-level field may sit at the root or in the [project] table, which the loader maps onto the root.
-        parts = key.split(".")
-        if len(parts) == 1 and key not in doc and key in doc.get("project", {}):
-            parts = ["project", key]
-        target = doc
-        for part in parts[:-1]:
-            if part not in target:
-                return True
-            target = target[part]
-        if parts[-1] not in target:
-            return True
-        del target[parts[-1]]
-        tmp_path = toml_path.with_suffix(".toml.tmp")
-        tmp_path.write_text(tomlkit.dumps(doc), encoding="utf-8")
-        tmp_path.replace(toml_path)
-    except ImportError:
-        log.debug("tomlkit not available")
-        return False
-    except Exception:  # noqa: BLE001 (tomlkit surfaces arbitrary parse errors; the stored row is already gone)
-        log.warning("settings.toml_remove_failed", key=key, exc_info=True)
-        return False
-    return True
 
 
 def flatten_dict(prefix: str, obj: dict, result: dict, registered: frozenset[str] | None = None) -> None:
@@ -1096,18 +1015,9 @@ def flatten_dict(prefix: str, obj: dict, result: dict, registered: frozenset[str
             result[full_key] = value
 
 
-def get_config_file_path(project_dir: Path | None = None) -> Path:
-    """Get the path to sova.toml for this project."""
-    if project_dir is None:
-        project_dir = Path.cwd()
-    return project_dir / "sova.toml"
-
-
 async def update_config(project_dir: Path | None = None, *, key: str, value: str, provider: str = "") -> dict:
-    """Update a single config key in the DB and sova.toml.
+    """Update a single config key in the database; a write that fails is an error result.
 
-    Writes to the DB first (authoritative store read by load_config),
-    then best-effort updates sova.toml for human readability.
     Only registered settings (present in settings_meta) can be updated.
 
     *provider* scopes a keyring-backed secret write to the provider the key
@@ -1137,6 +1047,9 @@ async def update_config(project_dir: Path | None = None, *, key: str, value: str
     cast = _cast_value(value, meta.value_type, meta.item_type)
 
     unreadable = unreadable_database_error(project_dir)
+    if unreadable is None and meta.json_editable:
+        # The save replaces the whole mapping: an entry removed here must not come back with a later import.
+        unreadable = await _pending_import_error(project_dir)
     if unreadable:
         return unreadable
 
@@ -1145,7 +1058,6 @@ async def update_config(project_dir: Path | None = None, *, key: str, value: str
         if consistency_error:
             return {"error": consistency_error}
 
-        # Secrets are DB-only: never written to sova.toml in plaintext.
         if meta.value_type == "secret":
             db_ok, warning = await _save_secret(project_dir, key, str(cast), provider=provider)
             if not db_ok:
@@ -1168,27 +1080,9 @@ async def update_config(project_dir: Path | None = None, *, key: str, value: str
             db_ok = await _save_setting_to_db(project_dir, key, cast)
         if not db_ok:
             log.warning("settings.db_write_failed", key=key)
+            return {"error": "Failed to save the setting (DB unavailable)", "unavailable": True}
 
-    toml_ok = _save_setting_to_toml(project_dir, key, cast)
-    if not toml_ok:
-        log.debug("settings.toml_write_skipped", key=key)
-    if not db_ok and not toml_ok:
-        return {"error": "Failed to persist setting (neither DB nor TOML available)"}
-
-    result = {"status": "ok", "key": key, "value": value}
-    if not db_ok:
-        result["warning"] = (
-            "Saved to sova.toml only: the database write failed, so a value already stored there "
-            "still applies. Retry the save."
-        )
-    # The loader deep-merges sova.toml's table with the DB value, so an entry this save removed stays in
-    # effect while an un-updated sova.toml still lists it: say so rather than report plain success.
-    if meta.json_editable and not toml_ok and _toml_sets_key(project_dir, key):
-        result["warning"] = (
-            f"Saved, but sova.toml could not be updated and still sets '{key}': "
-            "entries removed here stay in effect until it is edited."
-        )
-    return result
+    return {"status": "ok", "key": key, "value": value}
 
 
 async def update_config_many(
@@ -1210,9 +1104,7 @@ async def update_config_many(
 
     Secret keys are rejected: they route through ``_save_secret``'s
     keyring-aware path, which has no place in a bulk DB-only write.
-    Returns ``{"status": "ok"}`` or ``{"error": ...}``; ``sova.toml`` is
-    updated best-effort per key afterward, same as ``update_config()``: a
-    TOML write failure never rolls back the authoritative DB transaction.
+    Returns ``{"status": "ok"}`` or ``{"error": ...}``.
 
     *expected* maps a key to the value the caller read before computing its update. It is compared under the
     write lock, and a key that changed since is refused (``conflict``) rather than overwritten with a value
@@ -1250,10 +1142,6 @@ async def update_config_many(
         except Exception:  # noqa: BLE001 (any persist failure must return the error contract, never escape uncaught)
             log.warning("settings.atomic_db_write_failed", keys=sorted(casted), exc_info=True)
             return {"error": "Failed to persist settings (DB unavailable); no keys were changed"}
-
-    for key, value in casted.items():
-        if not _save_setting_to_toml(project_dir, key, value):
-            log.debug("settings.toml_write_skipped", key=key)
 
     return {"status": "ok"}
 
@@ -1621,6 +1509,34 @@ def unreadable_database_error(project_dir: Path | None) -> dict | None:
     return {"error": f"Setting not saved: {reason}", "unreadable_database": True}
 
 
+async def _pending_import_error(project_dir: Path | None) -> dict | None:
+    """Import an old config file before a stored value is removed; an error result when that fails, else None.
+
+    A file imported later would set the removed value again, so the database is created here if there is none yet.
+    ``unavailable`` is set only when the database is at fault: a file that must be edited fails every retry.
+    """
+    from sova.config.legacy_toml import ImportStatus, LegacyConfigError, import_legacy_config
+    from sova.config.root import owning_config_dir
+    from sova.db.session import init_db_for_project
+
+    try:
+        # The import works on the main checkout, so that is where a linked worktree's database must be created.
+        root = await asyncio.to_thread(owning_config_dir, project_dir if project_dir is not None else Path.cwd())
+        result = await asyncio.to_thread(import_legacy_config, root)
+        if result.status is ImportStatus.NO_DATABASE:
+            await init_db_for_project(root)
+            result = await asyncio.to_thread(import_legacy_config, root)
+    except LegacyConfigError as exc:
+        return {"error": f"Not changed: {exc}", **({"unavailable": True} if exc.unavailable else {})}
+    except (OSError, RuntimeError, SQLAlchemyError):
+        log.warning("settings.import_database_failed", exc_info=True)
+        return {"error": "Not changed (DB unavailable)", "unavailable": True}
+    if result.status is ImportStatus.NO_DATABASE:
+        log.warning("settings.import_database_missing", project_dir=str(root))
+        return {"error": "Not changed (DB unavailable)", "unavailable": True}
+    return None
+
+
 def _invalidate_config_cache(project_dir: Path | None) -> None:
     """Drop the cached config after a committed write, so the next load reads the new value."""
     from sova.config.loader import invalidate_config_cache
@@ -1658,52 +1574,6 @@ async def _replace_object_setting_in_db(project_dir: Path | None, key: str, valu
         return True
     except (OSError, RuntimeError, SQLAlchemyError):
         log.warning("settings.db_save_failed", key=key, exc_info=True)
-        return False
-
-
-def _toml_sets_key(project_dir: Path | None, key: str) -> bool:
-    """Whether sova.toml sets ``key`` (a dotted path). An unreadable or unparseable file counts as setting it."""
-    toml_path = get_config_file_path(project_dir)
-    if not toml_path.exists():
-        return False
-    try:
-        node: object = tomllib.loads(toml_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-        return True
-    for part in key.split("."):
-        if not isinstance(node, dict) or part not in node:
-            return False
-        node = node[part]
-    return True
-
-
-def _save_setting_to_toml(project_dir: Path | None, key: str, value: object) -> bool:
-    """Best-effort update of sova.toml. Returns True on success."""
-    toml_path = get_config_file_path(project_dir)
-    if not toml_path.exists():
-        return False
-
-    try:
-        import tomlkit
-
-        doc = tomlkit.parse(toml_path.read_text(encoding="utf-8"))
-        parts = key.split(".")
-        target = doc
-        for part in parts[:-1]:
-            if part not in target:
-                target[part] = tomlkit.table()
-            target = target[part]
-
-        target[parts[-1]] = value
-        tmp_path = toml_path.with_suffix(".toml.tmp")
-        tmp_path.write_text(tomlkit.dumps(doc), encoding="utf-8")
-        tmp_path.replace(toml_path)
-        return True
-    except ImportError:
-        log.debug("tomlkit not available")
-        return False
-    except Exception:  # noqa: BLE001 (tomlkit surfaces arbitrary parse errors; the write is reported as failed)
-        log.warning("settings.toml_write_failed", exc_info=True)
         return False
 
 

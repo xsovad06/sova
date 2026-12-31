@@ -60,7 +60,7 @@ class OversightAgent:
         return self._config
 
     def reload_config(self, cfg: ProjectConfig | None = None) -> OversightConfig:
-        """Hot-reload config (called by settings router after TOML update).
+        """Hot-reload config (called by settings router after a save).
 
         When *cfg* is provided, uses it directly instead of re-reading from
         disk. Falls back to disk re-read when called without arguments

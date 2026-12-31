@@ -20,7 +20,7 @@ from sova.cli.app import app
 from sova.cli.commands import project
 from sova.cli.commands.project import _install
 from sova.config.db_loader import insert_setting_if_absent, save_setting
-from sova.config.loader import invalidate_config_cache, load_config
+from sova.config.loader import invalidate_config_cache
 from sova.config.models import RolesConfig
 from sova.db.models import ProjectSetting
 from sova.db.session import close_db, get_session
@@ -122,33 +122,6 @@ class TestSetRoutingObject:
 
         assert result["unavailable"] is True
         assert _routes(await _stored(tmp_path)) == {"llm.routing.review": "claude-opus-5-5"}
-
-    async def test_a_route_left_in_sova_toml_is_named_in_a_warning(self, tmp_path: Path) -> None:
-        (tmp_path / "sova.toml").write_text('[llm.routing]\nreview = "x-model"\n', encoding="utf-8")
-        await _store_rows(tmp_path, {"github_repo": "owner/repo"})
-
-        with patch.object(store, "_remove_setting_from_toml", return_value=False):
-            result = await store.update_config(tmp_path, key="llm.routing", value="{}")
-
-        assert result["status"] == "ok"
-        assert "'llm.routing.review' still applies" in result["warning"]
-        assert "sova.toml" in result["warning"]
-
-    async def test_a_failed_toml_cleanup_with_nothing_left_behind_has_no_warning(self, tmp_path: Path) -> None:
-        await _store_rows(tmp_path, {"llm.routing.review": "claude-opus-5-5"})
-
-        with patch.object(store, "_remove_setting_from_toml", return_value=False):
-            result = await store.update_config(tmp_path, key="llm.routing", value='{"develop": "claude-sonnet-5-5"}')
-
-        assert result["status"] == "ok"
-        assert "warning" not in result
-
-    def test_routes_left_behind_warning_when_the_table_cannot_be_read_back(self, tmp_path: Path) -> None:
-        with patch.object(store, "_current_routing", return_value=None):
-            warning = store._routes_left_behind_warning(tmp_path, {})
-
-        assert warning is not None
-        assert "could not be read back" in warning
 
 
 class TestSetRoutingStep:
@@ -252,16 +225,6 @@ class TestRoutingWrites:
         assert "is a short model name" in _short_name_warning(["opus"])
         assert _short_name_warning(["claude-opus-5-5"]) is None
 
-    async def test_a_sova_toml_failure_after_the_commit_is_not_reported_as_a_database_failure(
-        self, tmp_path: Path
-    ) -> None:
-        with patch.object(store, "_remove_setting_from_toml", side_effect=OSError("read-only")):
-            result = await store.replace_routing(tmp_path, routes={"develop": "claude-sonnet-5-5"})
-
-        assert result["status"] == "ok"
-        assert "unavailable" not in result
-        assert load_config(tmp_path).llm.routing == {"develop": "claude-sonnet-5-5"}
-
 
 class TestSaveModelProfile:
     async def test_a_whole_table_routing_row_is_saved_as_per_step_keys(self, tmp_path: Path) -> None:
@@ -364,39 +327,6 @@ class TestApplyModelProfile:
         await _store_rows(tmp_path, {"llm.routing": {"develop": "x-model"}})
 
         assert await apply_model_profile(tmp_path) == {"applied": ["agent.model"]}
-
-    async def test_a_key_sova_toml_sets_keeps_its_toml_value(self, tmp_path: Path) -> None:
-        _write_profile(
-            json.dumps(
-                {
-                    "agent.model": "profile-model",
-                    "llm.routing.review": "profile-model",
-                    "llm.routing.develop": "profile-model",
-                    "roles.reviewer_model": "profile-model",
-                }
-            )
-        )
-        (tmp_path / "sova.toml").write_text(
-            '[agent]\nmodel = "project-model"\n\n[llm.routing]\nreview = "project-model"\n', encoding="utf-8"
-        )
-        # The install's default rows: the database is not empty, so sova.toml is never migrated into it.
-        await _store_rows(tmp_path, {"github_repo": "owner/repo"})
-
-        result = await apply_model_profile(tmp_path)
-
-        assert result == {"applied": ["llm.routing.develop", "roles.reviewer_model"]}
-        cfg = load_config(tmp_path)
-        assert cfg.agent.model == "project-model"
-        assert cfg.llm.routing == {"review": "project-model", "develop": "profile-model"}
-
-    async def test_an_unreadable_sova_toml_applies_nothing(self, tmp_path: Path) -> None:
-        _write_profile(json.dumps({"agent.model": "profile-model"}))
-        (tmp_path / "sova.toml").write_text("[agent\n", encoding="utf-8")
-
-        result = await apply_model_profile(tmp_path)
-
-        assert "sova.toml could not be read" in result["error"]
-        assert await _stored(tmp_path) == {}
 
 
 class TestInstallAppliesTheProfile:

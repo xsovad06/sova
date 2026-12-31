@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import StaticPool
 from structlog.testing import capture_logs
 
-from sova.config.loader import _NESTED_SECTIONS
+from sova.config.legacy_toml import _NESTED_SECTIONS
 from sova.config.models import OversightConfig, TaskSourceConfig
 from sova.config.settings_meta import GROUP_ORDER, GROUPS
 from sova.db.models import Base, OversightFinding, OversightRun, OversightRunStatus

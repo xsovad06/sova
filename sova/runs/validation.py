@@ -817,7 +817,7 @@ def check_network_connectivity(project_dir: Path) -> tuple[dict | None, str | No
         from sova.supervisor.network_health import get_connectivity_status
 
         # Tracker first, config second. The tracker read is in-memory while
-        # load_config() is a blocking TOML + DB read, and if the network is up
+        # load_config() is a blocking DB read, and if the network is up
         # there is nothing to block whatever the config says, so the common path
         # does no I/O at all rather than paying a config load on every spawn.
         status = get_connectivity_status()

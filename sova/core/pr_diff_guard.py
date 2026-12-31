@@ -23,7 +23,7 @@ log = get_logger(component="core.pr_diff_guard")
 # Bumped from the module's original 15s: a large repo or a slow link can
 # legitimately take longer than that to fetch the base branch, and a timeout
 # here degrades the whole guard to "inconclusive" rather than a real verdict.
-# Not config-derived (no `sova.toml` knob exists for this specific fetch);
+# Not config-derived (no setting exists for this specific fetch);
 # raise this constant directly if a project still finds it too tight.
 _FETCH_TIMEOUT_SECONDS = 60
 

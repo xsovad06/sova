@@ -316,7 +316,7 @@ SCOPE_PATHS: dict[str, tuple[str, ...]] = {
         ".github/",
     ),
     "commands": (".claude/commands/", ".agents/", "plugins/", "sova/commands/", ".claude-plugin/"),
-    "config": ("sova/config/", "sova/settings/", _DASHBOARD_PATH, "sova/llm/", "sova.toml", "sova.toml.default"),
+    "config": ("sova/config/", "sova/settings/", _DASHBOARD_PATH, "sova/llm/"),
     "db": ("sova/db/",),
     "deps": ("pyproject.toml", "uv.lock"),
     "docs": ("docs/",),

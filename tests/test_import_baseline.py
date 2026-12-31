@@ -36,7 +36,6 @@ EXPECTED_BASELINE = frozenset(
         "sova.roles.developer -> sova.supervisor.labels",
         "sova.roles.triage -> sova.supervisor.dependency_graph",
         "sova.utils.diagnostics -> sova.awareness",
-        "sova.utils.diagnostics -> sova.config.db_loader",
         "sova.utils.diagnostics -> sova.config.loader",
         "sova.utils.diagnostics -> sova.config.models",
         "sova.utils.diagnostics -> sova.db.session",

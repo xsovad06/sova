@@ -8,8 +8,7 @@ function showUninstallDialog(slug) {
     var checkboxes = [
       { id: 'remove_commands', label: 'Remove managed commands' },
       { id: 'remove_rules', label: 'Remove guidelines/rules' },
-      { id: 'remove_memory', label: 'Remove agent memory' },
-      { id: 'remove_config', label: 'Remove config (sova.toml)' }
+      { id: 'remove_memory', label: 'Remove agent memory' }
     ];
 
     var backdrop = document.createElement('div');
@@ -19,7 +18,7 @@ function showUninstallDialog(slug) {
       '<div class="sova-modal-dialog sova-modal-dialog-md">' +
         '<div class="px-5 pt-5 pb-4 overflow-y-auto">' +
           '<p class="text-sm font-medium text-gray-200 mb-1" data-modal-title>Uninstall SOVA from "' + escapeHtml(slug) + '"</p>' +
-          '<p class="text-xs text-gray-500 mb-3">Database and ephemeral files are always removed.</p>' +
+          '<p class="text-xs text-gray-500 mb-3">The database, the copy of an imported config file and ephemeral files are always removed.</p>' +
           '<div class="space-y-1 pl-1" data-uninstall-options></div>' +
         '</div>' +
         '<div class="flex justify-end gap-2 px-5 pb-4">' +
@@ -79,8 +78,7 @@ async function uninstallProject(e, slug) {
         remove_files: true,
         remove_commands: opts.remove_commands || false,
         remove_rules: opts.remove_rules || false,
-        remove_memory: opts.remove_memory || false,
-        remove_config: opts.remove_config || false
+        remove_memory: opts.remove_memory || false
       })
     });
     if (resp.ok) {

@@ -560,7 +560,7 @@ class TestConnectionsAPI:
         from unittest.mock import AsyncMock, patch
 
         runtime = _FakeNoAuthDetailsProvider(True, "ok")
-        saved = {"status": "ok", "warning": "Saved to sova.toml only"}
+        saved = {"status": "ok", "warning": "Restart to apply"}
         with (
             patch("sova.dashboard.services.setup_service.load_config", return_value=_fake_full_cfg()),
             patch("sova.ipc.runtime.create_runtime", return_value=runtime),
@@ -572,7 +572,7 @@ class TestConnectionsAPI:
                 json={"runtime": "aider"},
                 headers=_csrf_request_headers(client),
             )
-        assert resp.json() == {"status": "ok", "runtime": "aider", "warning": "Saved to sova.toml only"}
+        assert resp.json() == {"status": "ok", "runtime": "aider", "warning": "Restart to apply"}
 
     async def test_activate_runtime_reloads_in_process_runtime(self, client: AsyncClient) -> None:
         """Mirrors test_activate_llm_reloads_in_process_provider: this path
