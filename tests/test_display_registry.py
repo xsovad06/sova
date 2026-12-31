@@ -13,11 +13,12 @@ import json
 import re
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import pytest
 
 from sova.adapters.base import TaskState
+from sova.core.planning import WaitingKind
 from sova.core.state import LifecyclePhase, PhaseStatus, TaskStatus
 from sova.core.steps import STEP_REGISTRY
 from sova.dashboard import display as dashboard_display
@@ -110,6 +111,9 @@ class TestTablesCoverTheirValues:
 
     def test_spec_statuses(self) -> None:
         assert set(display.SPEC_STATUSES) == {"draft", "approved", "rejected", "missing"}
+
+    def test_plan_waiting_kinds(self) -> None:
+        assert set(display.PLAN_WAITING) == set(get_args(WaitingKind))
 
     def test_suitability_modes_each_with_a_node_tag(self) -> None:
         assert set(display.SUITABILITY_MODES) == _values(SuitabilityMode)
@@ -222,11 +226,13 @@ class TestTokens:
 # The state tables (work item, tracker, stage, history) are settled by #1210, so aligning one of these means changing a
 # colour decision outside this registry move: each is listed for that decision, not endorsed.
 LABEL_COLOUR_EXCEPTIONS: dict[str, str] = {
-    "blocked": "suitability mode (yellow graph badge) and Work board column (gray-dim, a #1210 stage)",
+    "blocked": "suitability mode (yellow graph badge), Work board column (gray-dim, a #1210 stage) and a plan's "
+    "waiting kind (peach, the board's colour for what a card waits for)",
     "done": "run status blue, step status green (a finished bar segment), work state green-strong (#1210)",
     "epic": "the top of the complexity ramp (red), an issue type and a suitability mode (purple)",
     "human only": "work state gray-dim (#1210) and suitability mode red (the supervisor graph's human marker)",
-    "in progress": "run status green (every active run status is green), step status and work state blue",
+    "in progress": "run status green (every active run status is green), step status and work state blue, a plan's "
+    "waiting kind yellow (the Work board's Running column)",
     "in review": "tracker state green (#1210) and the Work board's review column purple (a stage)",
     "pending": "run status gray and phase status gray-dim: both neutral, one badge fill, text shade apart",
     "researched": "run status green (an active run status) and work state purple (#1210)",
