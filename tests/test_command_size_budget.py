@@ -37,8 +37,9 @@ _COMMAND_CAPS: dict[str, int] = {
     # Carries the closing summary, the `SOVA_OPERATOR_START` identity exception (an env test that text read from
     # GitHub cannot imitate), dependency-bot and CI-fix rules (#1322, #1176), declined-thread replies (#1669),
     # `sova pr set-body` (#1724: a raw PATCH dropped a closing link), the CI wait's exit 1 that also means
-    # unreadable or a moved head (#1777) and, as the latest raise, the guarded fast check (#1862).
-    "address-pr.md": 42_500,
+    # unreadable or a moved head (#1777), the guarded fast check (#1862) and, as the latest raise, the per-call
+    # token line that replaced switching the machine's GitHub account (#1867).
+    "address-pr.md": 43_050,
     "find-task.md": 15_500,
     # Raised from the #1363 target of 24,000 by 2,500 for folding open issues before filing: the fold search,
     # the fold comment posted only after confirmation, and the separate `folded=` and `deferred=` tracker
@@ -54,7 +55,8 @@ _COMMAND_CAPS: dict[str, int] = {
     # Issue #1337 moved the base lookup, the step 9 text checks and the step 15 CI wait into `sova pr`
     # subcommands, lowering this from 37,800.
     # Issue #1703 raised this by 150 for `--push-checks`, which keeps `/pr` from starting the full suite.
-    "pr.md": 23_150,
+    # Issue #1867 raised this by 300 for the per-call token that replaced switching the machine's GitHub account.
+    "pr.md": 23_450,
     # Issue #1383 took this over the default with the Test Coverage check that flags a diff adding far more
     # test lines than production lines, the main source of test-suite growth.
     # Issue #1361 added the most-repeated-rules pass, paid for by cutting the "Read related files as needed"
