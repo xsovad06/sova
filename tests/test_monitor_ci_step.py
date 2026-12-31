@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import itertools
 import json
+from collections.abc import Iterator
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -36,7 +37,7 @@ _HEAD = "abc123def456"
 
 
 @pytest.fixture(autouse=True)
-def _no_workflow_runs():
+def _no_workflow_runs() -> Iterator[None]:
     """The head has no workflow run, so its checks alone decide; TestUnfinishedRunsHoldAPass scripts its own."""
     with patch("sova.core.steps.monitor_ci.try_head_runs", AsyncMock(return_value={})):
         yield
@@ -819,6 +820,9 @@ class TestUnfinishedRunsHoldAPass:
             nonlocal now
             now += int(seconds)
 
+        def monotonic() -> int:
+            return now
+
         step = MonitorCIStep()
         module = "sova.core.steps.monitor_ci"
         with (
@@ -830,7 +834,7 @@ class TestUnfinishedRunsHoldAPass:
             patch(f"{module}.get_ci_checks", AsyncMock(return_value=[])),
             patch(f"{module}.sha_has_workflow_runs", AsyncMock(return_value=has_runs)),
             patch(f"{module}.get_pr_head_sha", AsyncMock(return_value=pr_head)),
-            patch(f"{module}.time.monotonic", lambda: now),
+            patch(f"{module}.time.monotonic", monotonic),
             patch("sova.core.steps.base.asyncio.sleep", sleep),
         ):
             return await step.execute(ctx), lookups
@@ -851,7 +855,9 @@ class TestUnfinishedRunsHoldAPass:
 
     @pytest.mark.parametrize("entry", ["poll", "resume", "no_new_commits"])
     @pytest.mark.parametrize("runs", [{10: "in_progress"}, _FORBIDDEN], ids=["going", "unreadable"])
-    async def test_a_registered_failure_never_waits_for_its_run(self, tmp_path: Path, entry: str, runs) -> None:
+    async def test_a_registered_failure_never_waits_for_its_run(
+        self, tmp_path: Path, entry: str, runs: dict[int, str] | str
+    ) -> None:
         result, lookups = await self._execute(tmp_path, entry=entry, runs=[runs], checks=[[_LINT, _LATE_FAILURE]])
 
         assert not result.success
@@ -889,7 +895,12 @@ class TestUnfinishedRunsHoldAPass:
         ],
     )
     async def test_the_timeout_names_what_held_the_pass(
-        self, tmp_path: Path, runs, checks: list[list[CICheck] | None], exclude: tuple[str, ...], named: str
+        self,
+        tmp_path: Path,
+        runs: dict[int, str] | str,
+        checks: list[list[CICheck] | None],
+        exclude: tuple[str, ...],
+        named: str,
     ) -> None:
         """Only the last poll counts, and a check that is pending or unreadable there is not the runs' fault."""
         result, lookups = await self._execute(tmp_path, runs=[runs], checks=checks, exclude=exclude)
