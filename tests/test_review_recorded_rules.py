@@ -79,6 +79,24 @@ async def _record_repeats(root: Path, *rules: tuple[str, str], text: str = _RULE
 
 
 class TestLoadRulesBlock:
+    async def test_a_repeated_rule_without_current_text_is_left_out(self, project: Path) -> None:
+        await _record_repeats(project, ("AGENTS.md", "Fan-out audit"), ("AGENTS.md", "Removed rule"))
+
+        block = await load_rules_block(project)
+
+        assert _RULE in block
+        assert "Removed rule" not in block
+        assert "rule text unavailable" not in block
+
+    async def test_an_empty_rule_catalog_is_not_a_read_failure(self, project: Path) -> None:
+        await _record_repeats(project, ("AGENTS.md", "Removed rule"), text="")
+
+        with capture_logs() as logs:
+            block = await load_rules_block(project)
+
+        assert block == ""
+        assert not [entry for entry in logs if entry["log_level"] == "warning"]
+
     async def test_a_repeated_mistake_followed_by_prose_and_a_heading_appears_once(self, project: Path) -> None:
         _write_mistakes(project, f"{_MISTAKE}\n\nSeen twice since.\n\n## Shell\n\n- **Other**: x\n")
         await _record_repeats(project, (COMMON_MISTAKES_PATH, "Falsy default"))
