@@ -508,7 +508,7 @@ def known_command_names(project_dir: Path) -> frozenset[str]:
     `sova.commands.catalog.discover()`: that filters to files with a valid
     frontmatter `name:` field, which is a stricter criterion than
     `_resolve_command_prompt`'s and would reject a real, resolvable command
-    file that happens to lack one (e.g. `agent-resume.md`, `request-review.md`).
+    file that happens to lack one (e.g. `request-review.md`).
     """
     dirs = (
         project_dir / _CLAUDE_DIR / "commands",
@@ -598,7 +598,7 @@ def _resolve_command_prompt(
     SOVA's current recipe rendered with this project's config
     (:mod:`sova.commands.recipes`), never SOVA's own rendered
     ``.claude/commands/`` copy, which was rendered with SOVA's config. Only a
-    command with no packaged template (``agent-resume``) is inlined from that
+    command with no packaged template (``request-review``) is inlined from that
     copy, and only when the caller did not ask for the current recipe.
     ``use_current_recipe`` is set when the copy the run would read is stale;
     ``run_dir`` is where the run reads the recipes it follows.

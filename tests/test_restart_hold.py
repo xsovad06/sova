@@ -101,7 +101,7 @@ async def test_start_command_holds_only_an_automatic_start(project_agents, fake_
         patch.object(restart_hold, "get_code_staleness", return_value=STALE),
         patch.object(restart_hold, "notify", return_value=True) as send,
     ):
-        result = await lifecycle.start_command("agent-resume", autonomous=autonomous)
+        result = await lifecycle.start_command("request-review", autonomous=autonomous)
 
     if autonomous:
         assert result["code"] == restart_hold.RESTART_REQUIRED_CODE

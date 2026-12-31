@@ -1463,7 +1463,7 @@ async def start_command(
     before_launch: BeforeLaunch | None = None,
     _skip_handoff_clear: bool = False,
 ) -> dict:
-    """Start a Claude Code command (e.g. /agent-resume, /integrate-pr).
+    """Start a Claude Code command (e.g. /address-pr, /integrate-pr).
 
     *autonomous* is ``start_agent()``'s flag of the same name, also failing closed by default. An ``address-pr``
     a person started is told so (``OPERATOR_START_ENV`` in its environment), since the command by itself stops on a

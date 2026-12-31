@@ -38,7 +38,6 @@ _ROLE_TO_PHASE: dict[str, str] = {
     "command:address-pr": "address_review",
     "command:integrate-pr": "integrate",
     "command:after-merge": "post_merge",
-    "command:agent-resume": "",  # determined by context
 }
 
 
@@ -572,8 +571,6 @@ async def build_lifecycle_view(
 
     for run in runs:
         phase = _ROLE_TO_PHASE.get(run.role, "development")
-        if not phase:
-            phase = "development"
 
         if run.pr_number:
             pr_number = run.pr_number
