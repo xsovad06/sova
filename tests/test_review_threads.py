@@ -623,7 +623,7 @@ class TestHeadCiUnfinishedRuns:
         ("label", "names"), [("", ()), ("", ("lint",)), ("full-ci", ())], ids=["no-rules", "required", "label"]
     )
     async def test_a_run_that_can_still_start_a_job_is_pending_under_its_name(
-        self, base_requires, label: str, names: tuple[str, ...]
+        self, base_requires: Callable[..., list[str]], label: str, names: tuple[str, ...]
     ) -> None:
         lookups = base_requires(*names, going=(20,))
         required = _required(label)
@@ -639,7 +639,9 @@ class TestHeadCiUnfinishedRuns:
             base_requires(*names)
             assert (await read_head_ci_state(_HEAD, required)).state == PASSING
 
-    async def test_an_unreadable_run_list_is_unknown_and_read_again(self, base_requires) -> None:
+    async def test_an_unreadable_run_list_is_unknown_and_read_again(
+        self, base_requires: Callable[..., list[str]]
+    ) -> None:
         base_requires(fail="run list")
         required = _required()
         with patch("sova.git.head_ci.get_ci_checks_for_sha", new=AsyncMock(return_value=[_passed("lint")])):
