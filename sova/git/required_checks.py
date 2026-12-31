@@ -17,9 +17,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from sova.config.models import CIConfig
-from sova.git.pr import CheckConclusion, CICheck
+from sova.git.pr import CheckConclusion, CICheck, actions_unavailable
 from sova.utils.gh import resolve_gh_env
-from sova.utils.shell import run
+from sova.utils.shell import ShellResult, run
 
 if TYPE_CHECKING:
     from sova.git.pr_phases import LabeledRun
@@ -176,16 +176,22 @@ class HeadRun:
     status: str  # "completed", or any of GitHub's names for a run that is not
 
 
+class NoActionsError(PhaseError):
+    """The run lookup answered 404: no runs, unless a check of the commit links to an Actions run."""
+
+
 async def head_runs(sha: str, *, repo: str, env: dict[str, str] | None) -> dict[str, HeadRun]:
     """The workflow runs of *sha*, by run id."""
     fields = "databaseId,workflowDatabaseId,createdAt,status"
     args = ("run", "list", "--repo", repo, "--commit", sha, "--limit", "100", "--json", fields)
     ok, out, err = await run_gh(*args, env=env)
+    if not ok and actions_unavailable(ShellResult(returncode=1, stdout=out, stderr=err)):
+        raise NoActionsError(f"Unable to list the workflow runs of {sha}: {err.strip()}")
     try:
         rows = json.loads(out) if ok else None
     except json.JSONDecodeError:
         rows = None
-    if not isinstance(rows, list):
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
         raise PhaseError(f"Unable to list the workflow runs of {sha}: {err.strip() or 'unexpected output'}")
     return {
         str(row.get("databaseId", "")): HeadRun(
@@ -199,6 +205,59 @@ def run_of(check: CICheck, repo: str) -> str:
     """The id of the workflow run *check* links to, or "" for another service's check."""
     match = re.search(rf"/{re.escape(repo)}/(?:actions/)?runs/(\d+)", check.details_url, re.IGNORECASE)
     return match.group(1) if match else ""
+
+
+async def try_head_runs(sha: str, *, repo: str, env: dict[str, str] | None) -> dict[str, HeadRun] | PhaseError:
+    """:func:`head_runs`, or the error of a failed lookup, for a caller that must judge the checks first."""
+    try:
+        return await head_runs(sha, repo=repo, env=env)
+    except PhaseError as exc:
+        return exc
+
+
+def run_label(run_id: str, info: HeadRun) -> str:
+    return f"workflow run {run_id} ({info.status or 'status unknown'})"
+
+
+def unfinished_runs(
+    runs: dict[str, HeadRun], *, checks: Collection[CICheck] = (), exclude: Collection[str] = (), repo: str = ""
+) -> dict[str, str]:
+    """Those of *runs* that can still register a job, by run id, with the name to show for each.
+
+    A job registers only once the jobs it needs are done, so a run can be going with no check pending. The runs must
+    have been read before the checks they are held against: one that ends in between then stays unfinished.
+
+    With *exclude* patterns, a run that waits only for *checks* they match is left out. One with no unfinished check
+    is not: nothing says that the job it has yet to register is an excluded one.
+    """
+    going = {run_id: run_label(run_id, info) for run_id, info in runs.items() if info.status != "completed"}
+    if not going or not exclude:
+        return going
+    waits_for: dict[str, list[str]] = {}
+    for check in checks:
+        if not check.is_completed:
+            waits_for.setdefault(run_of(check, repo), []).append(check.name)
+    excused = {run for run, names in waits_for.items() if all(any(pat in name for pat in exclude) for name in names)}
+    return {run_id: label for run_id, label in going.items() if run_id not in excused}
+
+
+def run_hold(
+    runs: dict[str, HeadRun] | PhaseError,
+    *,
+    checks: Collection[CICheck] = (),
+    exclude: Collection[str] = (),
+    repo: str = "",
+) -> str:
+    """Why *runs* keep green checks from being a pass, or "" when they do not."""
+    # Only an /actions/runs/ link proves Actions is on: another service's check run can link to /runs/<id>.
+    if isinstance(runs, NoActionsError) and not any(
+        "/actions/runs/" in check.details_url and run_of(check, repo) for check in checks
+    ):
+        return ""
+    if isinstance(runs, PhaseError):
+        return str(runs)
+    going = unfinished_runs(runs, checks=checks, exclude=exclude, repo=repo)
+    return f"not completed: {', '.join(sorted(going.values()))}" if going else ""
 
 
 def missing_checks(checks: list[CICheck], names: Collection[str]) -> list[str]:
@@ -247,7 +306,7 @@ class PushJudge:
     emit: Callable[[str], None]
     repo: str
     env: dict[str, str] | None
-    unfinished: set[str] = field(default_factory=set)  # the head's runs that can still register a job
+    runs: dict[str, HeadRun] = field(default_factory=dict)  # the head's
     held: tuple[list[str], float] | None = None  # the required checks registered when the pass began, and when
     # A pass began when its last check finished, not when it was first seen, so that a single read can tell whether it
     # held. *clock* is then the time of day, which is what GitHub's dates compare with.
@@ -255,8 +314,7 @@ class PushJudge:
 
     async def snapshot(self, sha: str) -> None:
         """Read the head's runs. Call before reading the checks: a run ending in between stays unfinished."""
-        runs = await head_runs(sha, repo=self.repo, env=self.env)
-        self.unfinished = {run for run, info in runs.items() if info.status != "completed"}
+        self.runs = await head_runs(sha, repo=self.repo, env=self.env)
 
     def weigh(self, checks: list[CICheck], names: list[str]) -> tuple[Verdict | None, str, list[str]]:
         """The judgement of one poll, and the names in force: those of *names* a pass still depends on, and any
@@ -272,10 +330,11 @@ class PushJudge:
         counted = [check for check in checks if check.name not in beside or check in own]
         verdict, detail = judge_checks(counted, sorted({*present, *beside}), self.emit)
         in_force = present
-        if verdict is not None and verdict.token == CI_PASSED and (going := sorted(runs & self.unfinished)):
-            # A job registers only once the jobs it needs are done, so a run can be going with no check pending.
-            verdict, detail = None, f"{verdict.detail}; not completed: workflow run {', '.join(going)}"
-            in_force = [*present, *(f"workflow run {run_id}" for run_id in going)]
+        # Without required names every check decides, so a job of any run does.
+        deciding = {run_id: info for run_id, info in self.runs.items() if run_id in runs or not names}
+        if verdict is not None and verdict.token == CI_PASSED and (hold := run_hold(deciding)):
+            verdict, detail = None, f"{verdict.detail}; {hold}"
+            in_force = [*present, *unfinished_runs(deciding).values()]
         if verdict is None or verdict.token != CI_PASSED:
             self.held = None
         elif (began := self._pass_began(counted)) is not None:
@@ -323,6 +382,7 @@ class RequiredChecks:
     github_user: str = ""
     clock: Callable[[], float] = time.time
     _names: list[str] | None = field(default=None, init=False)
+    _env: dict[str, str] | None = field(default=None, init=False)  # of the last lookup
     _push: PushJudge | None = field(default=None, init=False)
     _suite: LabeledRun | None = field(default=None, init=False)  # set while the PR carries the label
     _owed: str | None = field(default=None, init=False)  # why the label still owes a run
@@ -342,6 +402,15 @@ class RequiredChecks:
         if self._suite is not None:
             await self._suite.snapshot(sha)
             self._owed = await self._suite.owed() if self._suite.deciding([], []) is None else None
+
+    async def head_runs(self, sha: str) -> dict[str, HeadRun]:
+        """The runs whose jobs all count beside what :meth:`weigh` holds. Call it after `prepare`, before the checks.
+
+        Empty with ``ci.full_suite_label``: there `weigh` holds a pass for the runs that decide.
+        """
+        if self.ci.full_suite_label:
+            return {}
+        return await head_runs(sha, repo=self.repo, env=self._env)
 
     def expire(self) -> None:
         """Look the base branch, its rules and the label up again on the next read: none is bound to a commit."""
@@ -396,7 +465,7 @@ class RequiredChecks:
         return carries_label(await pr_view(self.pr, "labels", repo=self.repo, env=push.env), push.label)
 
     async def _look_up(self) -> None:
-        env = await resolve_gh_env(self.github_user)
+        self._env = env = await resolve_gh_env(self.github_user)
         label = self.ci.full_suite_label
         data = await pr_view(self.pr, "baseRefName,labels" if label else "baseRefName", repo=self.repo, env=env)
         base = str(data.get("baseRefName") or "")

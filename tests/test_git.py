@@ -32,6 +32,7 @@ from sova.git.operations import (
     find_pr_for_issue,
     get_ci_checks,
     get_ci_checks_for_sha,
+    get_ci_checks_with_head,
     get_ci_failure_logs,
     get_current_branch,
     get_pr_body,
@@ -995,6 +996,84 @@ class TestGetCIChecks:
                 check="Mystery",
                 state="WEIRD_STATE",
             )
+
+
+def _rollup_page(oid: str, *contexts: dict) -> str:
+    return json.dumps({"oid": oid, "statusCheckRollup": {"contexts": {"nodes": list(contexts)}} if contexts else None})
+
+
+def _rollup_run(conclusion: str | None, started: str | None, *, event: str = "pull_request", run_id: int = 1) -> dict:
+    return {
+        "name": "test",
+        "status": "COMPLETED" if conclusion else "WAITING",
+        "conclusion": conclusion,
+        "detailsUrl": f"https://github.com/user/repo/actions/runs/{run_id}/job/1",
+        "startedAt": started,
+        "checkSuite": {"workflowRun": {"event": event, "workflow": {"name": "CI"}}},
+    }
+
+
+class TestGetCIChecksWithHead:
+    """The PR-level checks and the commit they are of, in one call (issue #1868)."""
+
+    @staticmethod
+    async def _read(result: ShellResult) -> tuple[list[CICheck] | None, str]:
+        with patch("sova.git.pr.run", new_callable=AsyncMock, return_value=result) as mock_run:
+            found = await get_ci_checks_with_head(42, repo="user/repo")
+        mock_run.assert_awaited_once()
+        command = mock_run.await_args.args
+        assert {"--paginate", "owner=user", "name=repo", "number=42"} <= set(command)
+        [query] = [arg for arg in command if arg.startswith("query=")]
+        assert "$endCursor" in query
+        assert "pageInfo{hasNextPage endCursor}" in query
+        return found
+
+    async def test_every_page_is_read_and_a_rerun_replaces_the_result_of_its_own_event(self) -> None:
+        status = {"context": "jenkins", "state": "PENDING", "targetUrl": "https://ci.example.invalid/1"}
+        external = {"name": "sonar", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": None}
+        pages = [
+            _rollup_page("abc", _rollup_run("SUCCESS", "2026-01-02T00:00:00Z", run_id=3), status),
+            _rollup_page(
+                "abc",
+                _rollup_run("FAILURE", "2026-01-01T00:00:00Z", run_id=1),
+                _rollup_run("FAILURE", "2026-01-01T00:00:00Z", run_id=2, event="push"),
+                {**external, "startedAt": None, "checkSuite": {"workflowRun": None}},
+            ),
+        ]
+
+        checks, head = await self._read(_shell_ok(stdout="\n".join(pages) + "\n"))
+
+        assert head == "abc"
+        assert checks is not None
+        assert {(check.name, check.conclusion, check.details_url.split("/job/")[0]) for check in checks} == {
+            ("test", CheckConclusion.SUCCESS, "https://github.com/user/repo/actions/runs/3"),
+            ("test", CheckConclusion.FAILURE, "https://github.com/user/repo/actions/runs/2"),
+            ("jenkins", None, "https://ci.example.invalid/1"),
+            ("sonar", CheckConclusion.SUCCESS, ""),
+        }
+
+    async def test_an_unfinished_check_is_not_completed(self) -> None:
+        checks, _ = await self._read(_shell_ok(stdout=_rollup_page("abc", _rollup_run(None, None))))
+        assert checks is not None
+        assert [check.is_completed for check in checks] == [False]
+
+    async def test_a_head_without_checks_is_an_empty_list(self) -> None:
+        assert await self._read(_shell_ok(stdout=_rollup_page("abc"))) == ([], "abc")
+
+    @pytest.mark.parametrize(
+        "result",
+        [
+            _shell_fail(stderr="HTTP 502: Bad Gateway"),
+            _shell_ok(stdout=""),
+            _shell_ok(stdout="null\n"),
+            _shell_ok(stdout="not json"),
+            _shell_ok(stdout=_rollup_page("abc", {"name": "test"})),
+            _shell_ok(stdout=f"{_rollup_page('abc')}\n{_rollup_page('def')}"),
+        ],
+        ids=["http", "empty", "null", "not-json", "malformed-check", "a-push-between-two-pages"],
+    )
+    async def test_an_unreadable_answer_is_never_an_empty_list(self, result: ShellResult) -> None:
+        assert await self._read(result) == (None, "")
 
 
 class TestShaHasWorkflowRuns:

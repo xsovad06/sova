@@ -15,7 +15,15 @@ from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, replace
 
 from sova.git.pr import CheckConclusion, CICheck, UnknownCommitError, get_ci_checks_for_sha
-from sova.git.required_checks import RequiredChecks, bucket, missing_checks
+from sova.git.required_checks import (
+    HeadRun,
+    NoActionsError,
+    RequiredChecks,
+    bucket,
+    missing_checks,
+    run_hold,
+    unfinished_runs,
+)
 from sova.utils.logging import get_logger
 from sova.utils.review_markers import inert_name
 
@@ -44,9 +52,10 @@ NO_CHECKS = "no_checks"
 class HeadCiState:
     """The CI state of one commit: passing, failing, pending, no_checks or unknown (a lookup failed).
 
-    ``pending`` also names each required check that has not registered yet. ``cancelled`` names the failing checks
-    that were cancelled rather than failed, and ``head_moved`` says a wait stopped because the commit is no longer
-    the PR's head (its state then describes a superseded commit).
+    ``pending`` also names each required check that has not registered yet and, once no check is pending, each
+    workflow run that can still start a job. ``cancelled`` names the failing checks that were cancelled rather than
+    failed, and ``head_moved`` says a wait stopped because the commit is no longer the PR's head (its state then
+    describes a superseded commit).
     """
 
     state: str
@@ -72,7 +81,7 @@ class HeadCiState:
             return f"CI on `{short}`: pending ({names})."
         if self.state == NO_CHECKS:
             return f"CI on `{short}`: no check ran."
-        return f"CI on `{short}`: unknown (the checks, or which ones are required, could not be read)."
+        return f"CI on `{short}`: unknown (the checks, the workflow runs or what is required could not be read)."
 
     def to_dict(self) -> dict:
         data = {"state": self.state, "failing": list(self.failing), "pending": list(self.pending)}
@@ -89,12 +98,17 @@ def _is_failing(check: CICheck) -> bool:
     return check.is_failed or _is_cancelled(check)
 
 
-def classify_checks(checks: list[CICheck] | None, required: Collection[str] | None) -> HeadCiState:
+def classify_checks(
+    checks: list[CICheck] | None, required: Collection[str] | None, unfinished: Collection[str] | None
+) -> HeadCiState:
     """Fold a commit's checks and the names it is *required* to have into one state. A failing check wins.
 
     ``None`` for either (the lookup failed) is unknown. A required check that has not registered is pending. With
     none required, so is an empty or all-skipped list: GitHub may not have registered the checks that count yet.
     A completed check with no conclusion is pending too: it has not said it passed.
+
+    *unfinished* names the workflow runs, read before the checks, that can still start a job: they only turn what
+    would be a pass into pending, and ``None`` (the lookup failed) turns it into unknown.
     """
     if checks is None:
         return HeadCiState(UNKNOWN)
@@ -105,10 +119,10 @@ def classify_checks(checks: list[CICheck] | None, required: Collection[str] | No
         return HeadCiState(FAILING, failing=failing, pending=pending, cancelled=cancelled)
     if required is None:
         return HeadCiState(UNKNOWN)
-    pending = tuple(sorted({*pending, *missing_checks(checks, required)}))
+    pending = tuple(sorted({*pending, *missing_checks(checks, required)})) or tuple(sorted(unfinished or ()))
     if pending or (not required and all(bucket(c) == "skipping" for c in checks)):
         return HeadCiState(PENDING, pending=pending)
-    return HeadCiState(PASSING)
+    return HeadCiState(UNKNOWN if unfinished is None else PASSING)
 
 
 async def read_head_ci_state(sha: str, required: RequiredChecks) -> HeadCiState:
@@ -122,6 +136,7 @@ async def read_head_ci_state(sha: str, required: RequiredChecks) -> HeadCiState:
     except Exception:  # noqa: BLE001 (gh or JSON or shell errors alike; the checks may still show a failure)
         log.warning("git.head_ci.required_checks_unreadable", sha=sha[:8], pr=required.pr, exc_info=True)
         requirement_known = False
+    runs = await _read_runs(sha, required) if requirement_known else None
     try:
         checks = await get_ci_checks_for_sha(sha, repo=required.repo, github_user=required.github_user)
     except UnknownCommitError:
@@ -132,7 +147,25 @@ async def read_head_ci_state(sha: str, required: RequiredChecks) -> HeadCiState:
         return HeadCiState(UNKNOWN)
     weighed = _weigh(sha, required, checks) if requirement_known and checks is not None else None
     # Unweighed checks still report a failure; with no names to hold them to, they never pass.
-    return classify_checks(*(weighed or (checks, None)))
+    return classify_checks(*(weighed or (checks, None)), _unfinished(runs, checks or [], required.repo))
+
+
+async def _read_runs(sha: str, required: RequiredChecks) -> dict[str, HeadRun] | NoActionsError | None:
+    """The runs of ``sha``, the 404 answer for :func:`_unfinished` to judge, or ``None`` when they could not be read."""
+    try:
+        return await required.head_runs(sha)
+    except NoActionsError as exc:
+        return exc
+    except Exception:  # noqa: BLE001 (gh or JSON or shell errors alike; the checks may still show a failure)
+        log.warning("git.head_ci.workflow_runs_unreadable", sha=sha[:8], pr=required.pr, exc_info=True)
+        return None
+
+
+def _unfinished(runs: dict[str, HeadRun] | NoActionsError | None, checks: list[CICheck], repo: str) -> list[str] | None:
+    """The names of the *runs* that can still start a job, or ``None`` when that is not known."""
+    if isinstance(runs, NoActionsError):
+        return None if run_hold(runs, checks=checks, repo=repo) else []
+    return None if runs is None else list(unfinished_runs(runs).values())
 
 
 def _weigh(sha: str, required: RequiredChecks, checks: list[CICheck]) -> tuple[list[CICheck], list[str]] | None:

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import itertools
+import json
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,8 @@ from sova.config.models import AgentConfig, ExternalReviewsConfig, LLMConfig, Pr
 from sova.core.steps.address_external_findings import ExternalBatch
 from sova.core.steps.base import StepResult
 from sova.core.steps.monitor_ci import _CI_LOG_LIMIT, MonitorCIStep
-from sova.git.operations import CheckConclusion, UnknownCommitError
+from sova.git.operations import CheckConclusion, CheckStatus, CICheck, UnknownCommitError
+from sova.git.required_checks import try_head_runs
 from sova.llm.errors import LLMTimeoutError
 from sova.llm.models import LLMResult
 from sova.utils.shell import ShellResult, run, run_checked
@@ -29,6 +31,15 @@ from tests.core_helpers import _make_ctx
 # Every test in this module runs against the shared per-worker in-memory DB
 # (see ``tests/conftest.py:reset_db_rows``).
 pytestmark = pytest.mark.usefixtures("reset_db_rows")
+
+_HEAD = "abc123def456"
+
+
+@pytest.fixture(autouse=True)
+def _no_workflow_runs():
+    """The head has no workflow run, so its checks alone decide; TestUnfinishedRunsHoldAPass scripts its own."""
+    with patch("sova.core.steps.monitor_ci.try_head_runs", AsyncMock(return_value={})):
+        yield
 
 
 # ---------------------------------------------------------------------------
@@ -343,12 +354,12 @@ class TestMonitorCIStep:
 
         with (
             patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value=""),
-            patch("sova.core.steps.monitor_ci.get_ci_checks", new_callable=AsyncMock) as mock_pr_checks,
+            patch("sova.core.steps.monitor_ci.get_ci_checks_with_head", new_callable=AsyncMock) as mock_pr_checks,
             patch("sova.core.steps.monitor_ci.get_pr_head_sha", new_callable=AsyncMock) as mock_head_sha,
             patch("sova.core.steps.monitor_ci.sha_has_workflow_runs", new_callable=AsyncMock) as mock_runs,
         ):
-            mock_pr_checks.return_value = []
-            mock_head_sha.return_value = "abc123def456"
+            mock_pr_checks.return_value = ([], _HEAD)
+            mock_head_sha.return_value = _HEAD
             mock_runs.return_value = False
             result, _ = await step._poll_ci(ctx)
 
@@ -740,6 +751,205 @@ class TestMonitorCIStep:
         assert all(line.startswith("CI poll: ") for line in lines)
 
 
+def _job(name: str, conclusion: CheckConclusion | None = CheckConclusion.SUCCESS, *, run_id: int = 10) -> CICheck:
+    """A job of workflow run *run_id*, in progress without a *conclusion*; run 0 is another service's check."""
+    url = f"https://github.com/owner/repo/actions/runs/{run_id}/job/1" if run_id else "https://ci.example.invalid/1"
+    return CICheck(name, CheckStatus.COMPLETED if conclusion else CheckStatus.IN_PROGRESS, conclusion, url)
+
+
+_LINT = _job("lint")
+_LATE_FAILURE = _job("package", CheckConclusion.FAILURE)
+_FORBIDDEN = "HTTP 403: Resource not accessible by personal access token"
+
+
+class TestUnfinishedRunsHoldAPass:
+    """A job registers only once the jobs it needs are done: green checks of a going run are no pass (issue #1868)."""
+
+    @staticmethod
+    async def _execute(
+        tmp_path: Path,
+        *,
+        runs: list[dict[int, str] | str],
+        checks: list[list[CICheck] | None],
+        entry: str = "poll",
+        heads: list[str] | None = None,
+        pr_head: str = _HEAD,
+        exclude: tuple[str, ...] = (),
+        grace: int = 0,
+        max_wait: int = 40,
+        has_runs: bool = True,
+    ) -> tuple[StepResult, list[str]]:
+        """Run the step against scripted lookups, and return its result with the lookups in order.
+
+        *runs* gives each run list as run id to status, or as the error of a failed lookup; *checks* a failed one as
+        None; *heads* the commit each PR-level read reports, with the local HEAD unresolved. The last answer of each
+        repeats. *pr_head* is what the head lookup answers, "" when it fails.
+        """
+        config = ProjectConfig(github_repo="owner/repo")
+        config.ci.exclude_checks = list(exclude)
+        config.ci.no_checks_grace_period = grace
+        config.ci.poll_interval = 10
+        config.ci.max_wait = max_wait
+        config.ci.max_fix_attempts = 0
+        ctx = _make_ctx(tmp_path, pr_number=10, config=config, resume_run_id=5 if entry == "resume" else None)
+        ctx.no_new_commits = entry == "no_new_commits"
+        run_lists, check_lists, pr_heads = (
+            itertools.chain(script, itertools.repeat(script[-1])) for script in (runs, checks, heads or [_HEAD])
+        )
+        lookups: list[str] = []
+        now = 0
+
+        async def run_gh(*args: str, **_kwargs: object) -> tuple[bool, str, str]:
+            assert args[:2] == ("run", "list")
+            lookups.append(f"runs {args[args.index('--commit') + 1]}")
+            found = next(run_lists)
+            if isinstance(found, str):
+                return False, "", found
+            return True, json.dumps([{"databaseId": run_id, "status": status} for run_id, status in found.items()]), ""
+
+        async def sha_checks(sha: str, **_kwargs: object) -> list[CICheck] | None:
+            lookups.append(f"checks {sha}")
+            return next(check_lists)
+
+        async def pr_checks(*_args: object, **_kwargs: object) -> tuple[list[CICheck] | None, str]:
+            lookups.append("checks PR")
+            return next(check_lists), next(pr_heads)
+
+        async def sleep(seconds: float) -> None:
+            nonlocal now
+            now += int(seconds)
+
+        step = MonitorCIStep()
+        module = "sova.core.steps.monitor_ci"
+        with (
+            patch.object(step, "_get_local_head_sha", AsyncMock(return_value="" if heads else _HEAD)),
+            patch("sova.git.required_checks.run_gh", run_gh),
+            patch(f"{module}.try_head_runs", try_head_runs),
+            patch(f"{module}.get_ci_checks_for_sha", sha_checks),
+            patch(f"{module}.get_ci_checks_with_head", pr_checks),
+            patch(f"{module}.get_ci_checks", AsyncMock(return_value=[])),
+            patch(f"{module}.sha_has_workflow_runs", AsyncMock(return_value=has_runs)),
+            patch(f"{module}.get_pr_head_sha", AsyncMock(return_value=pr_head)),
+            patch(f"{module}.time.monotonic", lambda: now),
+            patch("sova.core.steps.base.asyncio.sleep", sleep),
+        ):
+            return await step.execute(ctx), lookups
+
+    @pytest.mark.parametrize("entry", ["poll", "resume", "no_new_commits"])
+    async def test_a_late_job_still_fails_the_step(self, tmp_path: Path, entry: str) -> None:
+        """The run list is read before the checks each time: a run that ends in between must stay unfinished."""
+        result, lookups = await self._execute(
+            tmp_path,
+            entry=entry,
+            runs=[{10: "in_progress"}, {10: "completed"}],
+            checks=[[_LINT], [_LINT, _LATE_FAILURE]],
+        )
+
+        assert not result.success
+        assert result.summary == "CI failed: package"
+        assert [lookup.split()[0] for lookup in lookups] == ["runs", "checks"] * 2
+
+    @pytest.mark.parametrize("entry", ["poll", "resume", "no_new_commits"])
+    @pytest.mark.parametrize("runs", [{10: "in_progress"}, _FORBIDDEN], ids=["going", "unreadable"])
+    async def test_a_registered_failure_never_waits_for_its_run(self, tmp_path: Path, entry: str, runs) -> None:
+        result, lookups = await self._execute(tmp_path, entry=entry, runs=[runs], checks=[[_LINT, _LATE_FAILURE]])
+
+        assert not result.success
+        assert "package" in result.summary
+        assert len(lookups) == 2
+
+    @pytest.mark.parametrize(
+        ("runs", "checks", "exclude", "named"),
+        [
+            pytest.param({10: "completed", 11: "queued"}, [[_LINT]], (), "workflow run 11 (queued)", id="queued"),
+            pytest.param({10: "waiting"}, [[_LINT]], (), "workflow run 10 (waiting)", id="awaiting-approval"),
+            pytest.param({10: "queued"}, [[]], (), "workflow run 10 (queued)", id="no-check-yet"),
+            pytest.param(_FORBIDDEN, [[_LINT]], (), _FORBIDDEN, id="unreadable"),
+            pytest.param(_FORBIDDEN, [[_LINT, _job("test", None)]], (), "", id="unreadable-beside-a-pending-check"),
+            pytest.param(_FORBIDDEN, [[_LINT], None], (), "", id="held-before-the-checks-became-unreadable"),
+            pytest.param("HTTP 404: secondary rate limit", [[_LINT]], (), "rate limit", id="rate-limited"),
+            pytest.param("HTTP 404: Not Found", [[_LINT]], (), "HTTP 404", id="404-beside-an-actions-check"),
+            pytest.param(
+                {10: "in_progress"}, [[_LINT]], ("deploy",), "workflow run 10 (in_progress)", id="no-check-to-exclude"
+            ),
+            pytest.param(
+                {10: "in_progress"},
+                [[_LINT, _job("deploy", None, run_id=0)]],
+                ("deploy",),
+                "workflow run 10 (in_progress)",
+                id="excluded-check-of-no-run",
+            ),
+            pytest.param(
+                {10: "in_progress", 11: "queued"},
+                [[_job("deploy", None)]],
+                ("deploy",),
+                "workflow run 11 (queued)",
+                id="every-check-excluded-beside-a-queued-run",
+            ),
+        ],
+    )
+    async def test_the_timeout_names_what_held_the_pass(
+        self, tmp_path: Path, runs, checks: list[list[CICheck] | None], exclude: tuple[str, ...], named: str
+    ) -> None:
+        """Only the last poll counts, and a check that is pending or unreadable there is not the runs' fault."""
+        result, lookups = await self._execute(tmp_path, runs=[runs], checks=checks, exclude=exclude)
+
+        assert not result.success
+        assert named in result.summary
+        assert named in result.error
+        if not named:
+            assert (result.summary, result.error) == ("CI monitoring timed out", "Timed out after 40s")
+        assert lookups == [f"runs {_HEAD}", f"checks {_HEAD}"] * 4
+
+    @pytest.mark.parametrize(
+        ("runs", "checks", "exclude"),
+        [
+            pytest.param(
+                [{10: "in_progress"}], [_LINT, _job("deploy", None)], ("deploy",), id="only-an-excluded-check"
+            ),
+            pytest.param([{10: "in_progress"}], [_job("deploy", None)], ("deploy",), id="every-check-excluded"),
+            pytest.param(["HTTP 404: Not Found"], [_job("jenkins", run_id=0)], (), id="no-actions"),
+            pytest.param([_FORBIDDEN, {10: "completed"}], [_LINT], (), id="readable-again"),
+        ],
+    )
+    async def test_a_pass_no_run_can_change_goes_through(
+        self, tmp_path: Path, runs: list, checks: list[CICheck], exclude: tuple[str, ...]
+    ) -> None:
+        result, lookups = await self._execute(tmp_path, runs=runs, checks=[checks], exclude=exclude)
+
+        assert result.success
+        assert len(lookups) == 2 * len(runs)
+
+    @pytest.mark.parametrize("entry", ["poll", "resume", "no_new_commits"])
+    @pytest.mark.parametrize("pr_head", [_HEAD, ""], ids=["push-after-the-run-list", "head-unresolved"])
+    async def test_runs_and_checks_of_two_heads_are_never_combined(
+        self, tmp_path: Path, entry: str, pr_head: str
+    ) -> None:
+        """Without the runs of the head the checks are of, a poll never passes: the next one reads those."""
+        first_read = [*([f"runs {pr_head}"] if pr_head else []), "checks PR"]
+        result, lookups = await self._execute(
+            tmp_path, entry=entry, runs=[{10: "completed"}], checks=[[_LINT]], heads=["def456"], pr_head=pr_head
+        )
+
+        assert result.success
+        assert lookups == [*first_read * (1 if entry == "poll" else 2), "runs def456", "checks PR"]
+
+    async def test_a_new_head_gets_its_own_no_checks_grace_period(self, tmp_path: Path) -> None:
+        """Without the restart, the head pushed at 20s would pass as CI-less on its first read."""
+        result, lookups = await self._execute(
+            tmp_path,
+            runs=[{}],
+            checks=[[]],
+            heads=[_HEAD, _HEAD, "def456"],
+            grace=20,
+            max_wait=60,
+            has_runs=False,
+        )
+
+        assert result.success
+        assert lookups.count("checks PR") == 5
+
+
 # ---------------------------------------------------------------------------
 
 
@@ -767,8 +977,8 @@ class TestCheckExistingCI:
 
         check = MagicMock(is_completed=True, is_failed=False)
         check.name = "CI"
-        with patch("sova.core.steps.monitor_ci.get_ci_checks", new_callable=AsyncMock) as mock_checks:
-            mock_checks.return_value = [check]
+        with patch("sova.core.steps.monitor_ci.get_ci_checks_with_head", new_callable=AsyncMock) as mock_checks:
+            mock_checks.return_value = ([check], _HEAD)
             result = await step.execute(ctx)
 
         assert result.success
@@ -783,8 +993,8 @@ class TestCheckExistingCI:
 
         check = MagicMock(is_completed=True, is_failed=True)
         check.name = "lint"
-        with patch("sova.core.steps.monitor_ci.get_ci_checks", new_callable=AsyncMock) as mock_checks:
-            mock_checks.return_value = [check]
+        with patch("sova.core.steps.monitor_ci.get_ci_checks_with_head", new_callable=AsyncMock) as mock_checks:
+            mock_checks.return_value = ([check], _HEAD)
             result = await step.execute(ctx)
 
         assert not result.success
@@ -805,10 +1015,10 @@ class TestCheckExistingCI:
         passed = MagicMock(is_completed=True, is_failed=False)
         passed.name = "CI"
         with (
-            patch("sova.core.steps.monitor_ci.get_ci_checks", new_callable=AsyncMock) as mock_checks,
+            patch("sova.core.steps.monitor_ci.get_ci_checks_with_head", new_callable=AsyncMock) as mock_checks,
             patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
         ):
-            mock_checks.side_effect = [[running], [passed]]
+            mock_checks.side_effect = [([running], _HEAD), ([passed], _HEAD)]
             result = await step.execute(ctx)
 
         assert result.success
@@ -831,11 +1041,11 @@ class TestCheckExistingCI:
 
         with (
             patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value=""),
-            patch("sova.core.steps.monitor_ci.get_ci_checks", new_callable=AsyncMock) as mock_checks,
+            patch("sova.core.steps.monitor_ci.get_ci_checks_with_head", new_callable=AsyncMock) as mock_checks,
             patch("sova.core.steps.monitor_ci.get_pr_head_sha", new_callable=AsyncMock) as mock_head_sha,
             patch("sova.core.steps.monitor_ci.sha_has_workflow_runs", new_callable=AsyncMock) as mock_runs,
         ):
-            mock_checks.return_value = []
+            mock_checks.return_value = ([], _HEAD)
             mock_head_sha.return_value = "abc123def456"
             mock_runs.return_value = False
             result = await step.execute(ctx)
@@ -864,11 +1074,12 @@ class TestCheckExistingCI:
         with (
             patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
             patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_sha_checks,
-            patch("sova.core.steps.monitor_ci.get_ci_checks", new_callable=AsyncMock) as mock_pr_checks,
+            patch("sova.core.steps.monitor_ci.get_ci_checks_with_head", new_callable=AsyncMock) as mock_pr_checks,
+            patch("sova.core.steps.monitor_ci.get_ci_checks", new_callable=AsyncMock, return_value=[in_flight]),
             patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
             patch("sova.core.steps.monitor_ci.time.monotonic", side_effect=[0, 10, 20]),
         ):
-            mock_pr_checks.side_effect = [[], [in_flight]]
+            mock_pr_checks.return_value = ([], _HEAD)
             mock_sha_checks.return_value = []
             result = await step.execute(ctx)
 
@@ -887,10 +1098,10 @@ class TestCheckExistingCI:
         passed = MagicMock(is_completed=True, is_failed=False)
         passed.name = "CI"
         with (
-            patch("sova.core.steps.monitor_ci.get_ci_checks", new_callable=AsyncMock) as mock_checks,
+            patch("sova.core.steps.monitor_ci.get_ci_checks_with_head", new_callable=AsyncMock) as mock_checks,
             patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
         ):
-            mock_checks.side_effect = [None, [passed]]
+            mock_checks.side_effect = [(None, ""), ([passed], _HEAD)]
             result = await step.execute(ctx)
 
         assert result.success
@@ -907,8 +1118,8 @@ class TestCheckExistingCI:
         good.name = "tests"
         flaky = MagicMock(is_completed=True, is_failed=True)
         flaky.name = "flaky-sonar-check"
-        with patch("sova.core.steps.monitor_ci.get_ci_checks", new_callable=AsyncMock) as mock_checks:
-            mock_checks.return_value = [good, flaky]
+        with patch("sova.core.steps.monitor_ci.get_ci_checks_with_head", new_callable=AsyncMock) as mock_checks:
+            mock_checks.return_value = ([good, flaky], _HEAD)
             result = await step.execute(ctx)
 
         assert result.success
@@ -939,12 +1150,12 @@ class TestCheckExistingCI:
 
         with (
             patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
-            patch("sova.core.steps.monitor_ci.get_ci_checks", new_callable=AsyncMock) as mock_pr_checks,
+            patch("sova.core.steps.monitor_ci.get_ci_checks_with_head", new_callable=AsyncMock) as mock_pr_checks,
             patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_sha_checks,
             patch("sova.core.steps.monitor_ci.sha_has_workflow_runs", new_callable=AsyncMock) as mock_runs,
             patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
         ):
-            mock_pr_checks.return_value = [excluded]
+            mock_pr_checks.return_value = ([excluded], _HEAD)
             mock_sha_checks.side_effect = [[excluded], [excluded, failing]]
             result = await step.execute(ctx)
 
