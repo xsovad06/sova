@@ -589,7 +589,12 @@ class TestUnfinishedRunsWithoutRequiredNames:
         ids=["its-own-run", "a-run-without-a-check"],
     )
     async def test_a_late_job_still_decides(
-        self, monkeypatch, full_suite, labels, going: dict[int, str], named: str
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        full_suite: FullSuiteLabel | None,
+        labels: tuple[str, ...],
+        going: dict[int, str],
+        named: str,
     ) -> None:
         runs = ((11, BEFORE), (20, AFTER))
         scenario = {**NO_NAMES, "view": [_pr(*labels)], "events": [_events((LABEL, LABELED_AT))]}
@@ -604,7 +609,7 @@ class TestUnfinishedRunsWithoutRequiredNames:
         assert (await wait(gh, full_suite=full_suite)).token == "CI FAILED"
         assert gh.calls["checks"] == 2
 
-    async def test_the_runs_are_read_before_the_checks(self, monkeypatch) -> None:
+    async def test_the_runs_are_read_before_the_checks(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A run that completes between the two reads has registered every job by the second, never by the first."""
         gh = FakeGitHub(monkeypatch, **NO_NAMES, run_list=[_runs((20, AFTER))])
 
@@ -625,7 +630,9 @@ class TestUnfinishedRunsWithoutRequiredNames:
         ],
         ids=["failure-of-a-going-run", "failure-unreadable", "pending-unreadable", "readable-again"],
     )
-    async def test_only_a_pass_waits_for_the_run_list(self, monkeypatch, run_list, bucket: str, token: str) -> None:
+    async def test_only_a_pass_waits_for_the_run_list(
+        self, monkeypatch: pytest.MonkeyPatch, run_list: list[tuple[bool, str, str]], bucket: str, token: str
+    ) -> None:
         gh = FakeGitHub(monkeypatch, **NO_NAMES, run_list=run_list, checks=[[run_check("lint", bucket, 20)]])
         assert (await wait(gh)).token == token
         assert gh.calls["checks"] == (POLLS if token == "CI PENDING" else len(run_list))
@@ -645,12 +652,16 @@ class TestUnfinishedRunsWithoutRequiredNames:
             await wait(actions)
 
     @pytest.mark.parametrize("answer", [GH_ERROR, (True, "[1]", "")], ids=["http", "malformed"])
-    async def test_a_run_list_that_stays_unreadable_is_an_error_never_a_pass(self, monkeypatch, answer) -> None:
+    async def test_a_run_list_that_stays_unreadable_is_an_error_never_a_pass(
+        self, monkeypatch: pytest.MonkeyPatch, answer: tuple[bool, str, str]
+    ) -> None:
         gh = FakeGitHub(monkeypatch, **NO_NAMES, run_list=[answer], checks=[[self.LINT]])
         with pytest.raises(PhaseError, match=f"Unable to list the workflow runs of {SHA}"):
             await wait(gh)
 
-    async def test_with_required_names_a_check_beside_them_and_its_run_decide_nothing(self, monkeypatch) -> None:
+    async def test_with_required_names_a_check_beside_them_and_its_run_decide_nothing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         gh = FakeGitHub(
             monkeypatch,
             rules=[rules(["lint"])],
@@ -1129,7 +1140,7 @@ class TestChangeRequests:
         ids=["no-label", "labelled-docs-only", "labelled-docs-only-run-before-the-label"],
     )
     async def test_a_run_that_can_still_start_a_job_holds_the_dismissal(
-        self, monkeypatch, label: str, created: str, named: str
+        self, monkeypatch: pytest.MonkeyPatch, label: str, created: str, named: str
     ) -> None:
         """No check is required. Path filters excuse a labelled PR only from a run the head does not have."""
         scenario = TestFullSuiteLabel._docs_only(
@@ -1143,7 +1154,7 @@ class TestChangeRequests:
         assert named in verdict.detail
         assert calls == []
 
-    async def test_an_unreadable_run_list_dismisses_nothing(self, monkeypatch) -> None:
+    async def test_an_unreadable_run_list_dismisses_nothing(self, monkeypatch: pytest.MonkeyPatch) -> None:
         calls = self.setup(monkeypatch, [_review(1, "coderabbitai", "CHANGES_REQUESTED", "old")], run_list=[GH_ERROR])
         with pytest.raises(PhaseError, match="Unable to list the workflow runs"):
             await self.check()
