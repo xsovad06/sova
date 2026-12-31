@@ -116,6 +116,24 @@ _SENSITIVE_PATTERNS = re.compile(
 
 `_redact_logs()` replaces matches with `[REDACTED]`. Apply whenever passing external log output to the LLM or dashboard.
 
+## Private Names in a Public Repository
+
+This repository is public, but the data SOVA keeps on a developer's machine is not: recorded review findings in `.claude/sova.db`, run output under `.claude/agent-output/` and the registry in `~/.config/sova/projects.json` name private projects, companies, people and hosts. None of those names may appear in a file, commit message, PR, review or issue. Evidence drawn from such data is given as a count per rule or per cause, never per project.
+
+Before committing work that used local data, search the change for every registered project name:
+
+```bash
+names="$(mktemp)"
+change="$(mktemp)"
+jq -r 'keys[] | select(. != "sova")' ~/.config/sova/projects.json > "$names"
+git diff origin/main...HEAD > "$change"
+git log origin/main..HEAD --format=%B >> "$change"
+wc -l "$names" "$change"
+grep -n -i -F -f "$names" "$change"
+```
+
+No line from `grep` means no name was found, provided `wc` shows that neither file is empty. The search knows only project names. Read the change once more for people, companies and hosts.
+
 ## Input Sanitization
 
 ### Branch Names

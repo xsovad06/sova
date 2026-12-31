@@ -81,7 +81,6 @@ This project uses **GitHub Issues** with a project board.
 ### Code Patterns: Python (CLI, agent, dashboard)
 - **Type hints**: required on all function signatures
 - **f-strings**: preferred for string formatting
-- **No emojis**: not in code or documentation
 - **No double dashes**: never use `--` as a separator in any text (prose, comments, commits, PR, review and issue bodies, docs). Use a colon, period, comma or parentheses: `Fixed: updated type hint`. Enforced on the whole tree: `make lint` and CI run `invariants/no-double-dash.sh --all`, and the same script checks added lines in pre-push and CI.
 - **Line length**: 120 max
 - **Formatter**: Ruff (lint + format) when available
@@ -100,7 +99,6 @@ This project uses **GitHub Issues** with a project board.
 ### Code Patterns: Markdown (commands, personas, knowledge)
 - **Frontmatter**: commands use YAML frontmatter (`name`, `description`, `user-invocable`)
 - **Headings**: use ATX style (`#`, `##`, `###`)
-- **No emojis**: not in documentation
 - **Code blocks**: always specify language (```bash, ```python, etc.)
 
 ### Dependencies
@@ -171,6 +169,7 @@ Examples:
 - Add AI co-author lines or AI branding in commits/PRs
 - Force-push to main/master
 - Commit secrets (`.env`, credentials, API keys)
+- Publish a private project, company, person or host name: this repo is public
 - Commit generated files (`.DS_Store`, `__pycache__/`, `*.pyc`, `dashboard/.venv/`)
 - Use fix-on-fix commits: squash fixes into the commit they fix
 - Create separate doc commits for changes in the same PR
