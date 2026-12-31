@@ -394,6 +394,19 @@ def note_content_filtered_models(exc: BaseException, models: list[str]) -> None:
         setattr(exc, CONTENT_FILTERED_MODELS_ATTR, tuple(models))
 
 
+FAILED_MODELS_ATTR = "failed_models"
+
+
+def note_failed_models(exc: BaseException, failures: list[tuple[str, type[LLMError]]]) -> None:
+    """Record on *exc* every chain hop that was asked and the category it failed with, in order."""
+    setattr(exc, FAILED_MODELS_ATTR, tuple(failures))
+
+
+def failed_models(exc: object) -> tuple[tuple[str, type[LLMError]], ...]:
+    """The hops ``note_failed_models()`` recorded; empty when the error did not come from a model chain."""
+    return getattr(exc, FAILED_MODELS_ATTR, ())
+
+
 def was_content_filtered(exc: object) -> bool:
     """Return True if a safety classifier blocked the prompt, on any hop of the model chain.
 

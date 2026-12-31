@@ -7,15 +7,27 @@ from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from structlog.testing import capture_logs
 
 from sova.adapters.base import Task, TaskState
 from sova.config.models import ProjectConfig, SupervisorConfig
 from sova.db.models import CostRecord, TaskRun
 from sova.db.session import get_session_factory
-from sova.llm.errors import ContentFilteredError, LLMInvocationError, LLMTimeoutError, note_content_filtered_models
+from sova.llm.errors import (
+    BillingError,
+    ContentFilteredError,
+    LLMError,
+    LLMInvocationError,
+    LLMTimeoutError,
+    ModelUnavailableError,
+    RateLimitError,
+    note_content_filtered_models,
+    note_failed_models,
+)
 from sova.llm.models import LLMResult
 from sova.supervisor.coderabbit_quota import QuotaStatus
 from sova.supervisor.decisions import get_planner_health
@@ -297,6 +309,70 @@ class TestPlanOutcome:
                 await get_feed_service().drain_persist()
 
         assert store.await_count == 2
+
+    @pytest.mark.parametrize(
+        ("categories", "asked_again"),
+        [
+            pytest.param((RateLimitError, ModelUnavailableError), True, id="transient-primary"),
+            pytest.param((ModelUnavailableError, RateLimitError), True, id="transient-fallback"),
+            pytest.param((ModelUnavailableError, BillingError), False, id="both-refused"),
+        ],
+    )
+    async def test_only_a_chain_refused_at_every_model_pauses(
+        self,
+        planner: SupervisorPlanner,
+        mock_adapter: AsyncMock,
+        categories: tuple[type[LLMError], type[LLMError]],
+        asked_again: bool,
+    ) -> None:
+        error = categories[-1]("no")
+        note_failed_models(error, list(zip(("first", "second"), categories, strict=True)))
+        with capture_logs() as logs:
+            assert await self._plan(planner, mock_adapter, error) is None
+        (told,) = [entry for entry in logs if entry["event"] == "planner.llm_call_error"]
+        assert told["model"] == "second"
+        assert (await self._plan(planner, mock_adapter, _GOOD_PLAN) is not None) is asked_again
+
+    async def test_a_refusal_that_lasts_pauses_the_calls_but_not_forever(
+        self, planner: SupervisorPlanner, mock_adapter: AsyncMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A key without access to the model was once asked again every minute for days."""
+        now = 1000.0
+        monkeypatch.setattr("sova.supervisor.planner.time", SimpleNamespace(monotonic=lambda: now))
+        refused = ModelUnavailableError("Project `p` does not have access to model `gpt-6.2-sol`")
+        with capture_logs() as logs:
+            assert await self._plan(planner, mock_adapter, refused) is None
+            now += 599
+            assert await self._plan(planner, mock_adapter, _GOOD_PLAN) is None
+            now += 1
+            assert await self._plan(planner, mock_adapter, _GOOD_PLAN) is not None
+
+        health = get_planner_health(planner._project_dir)
+        assert (health["success_count"], health["failure_count"]) == (1, 1)
+        told = [entry for entry in logs if entry["log_level"] in ("info", "warning")]
+        assert [entry["event"] for entry in told] == [
+            "planner.llm_call_error",
+            "planner.recovered",
+            "planner.llm_call_complete",
+        ]
+        assert (told[0]["category"], told[0]["exc_info"]) == ("ModelUnavailableError", False)
+
+    async def test_another_model_is_tried_at_once_after_a_refusal(
+        self, config: ProjectConfig, tmp_path: Path, mock_adapter: AsyncMock
+    ) -> None:
+        def with_model(model: str) -> SupervisorPlanner:
+            roles = config.roles.model_copy(update={"planner_model": model})
+            return SupervisorPlanner(config.model_copy(update={"roles": roles}), tmp_path, _mock_session_factory())
+
+        assert await self._plan(with_model("claude-opus-5-6"), mock_adapter, BillingError("used up")) is None
+        assert await self._plan(with_model("claude-haiku-5-5"), mock_adapter, _GOOD_PLAN) is not None
+
+    @pytest.mark.parametrize("passing", [LLMInvocationError("exit 1"), LLMTimeoutError("too slow"), _REFUSAL])
+    async def test_a_failure_that_may_pass_is_retried_next_cycle(
+        self, planner: SupervisorPlanner, mock_adapter: AsyncMock, passing: Exception
+    ) -> None:
+        assert await self._plan(planner, mock_adapter, passing) is None
+        assert await self._plan(planner, mock_adapter, _GOOD_PLAN) is not None
 
     async def test_a_recording_error_still_reaches_the_feed(
         self, planner: SupervisorPlanner, mock_adapter: AsyncMock, feed_events: MagicMock

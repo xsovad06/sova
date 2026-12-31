@@ -197,6 +197,11 @@ def record_planner_outcome(project_dir: Path, event_type: str) -> object | None:
     return None
 
 
+def planner_is_failing(project_dir: Path) -> bool:
+    """Whether the project's last recorded planner outcome was a failure."""
+    return project_dir.resolve() in _planner_failing
+
+
 def rearm_planner_report(project_dir: Path, run: object) -> None:
     """Report the next failure again, the report of *run* not being stored. A later run of failures is left alone."""
     key = project_dir.resolve()

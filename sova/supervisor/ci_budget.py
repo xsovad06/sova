@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
+from sova.utils.log_dedup import warn_once
 from sova.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -25,6 +26,8 @@ log = get_logger(component="supervisor.ci_budget")
 
 _DEFAULT_TTL_SECONDS = 600.0
 _UNLIMITED_SENTINEL = 999_999
+# What the token may read does not change from poll to poll, so it is said once a day.
+_NO_ENDPOINT_WARN_TTL_SECONDS = 86_400.0
 
 _PLAN_INCLUDED_MINUTES: dict[str, int] = {
     "free": 2000,
@@ -217,7 +220,7 @@ class CIBudgetTracker:
                 truncated = result.stderr[:200] if result.stderr else ""
                 log.warning("ci_budget.api_error", endpoint=endpoint, stderr=truncated)
                 return None
-        log.warning("ci_budget.no_billing_endpoint", owner=owner)
+        warn_once(log, "ci_budget.no_billing_endpoint", owner, ttl_seconds=_NO_ENDPOINT_WARN_TTL_SECONDS, owner=owner)
         return None
 
 
