@@ -316,7 +316,8 @@ async def get_all_agents(slug: str | None = None) -> ActiveAgentsResponse:
     db_states = await _fetch_run_states(all_run_ids)
 
     agents: list[ActiveAgentEntry] = []
-    for agent in pa.agents.values():
+    # A copy: the loop awaits, and a run that starts or ends meanwhile changes the dict.
+    for agent in list(pa.agents.values()):
         elapsed = now - agent.started_at
         db = db_states.get(agent.run_id, {})
         current_step = db.get("current_step", "agent")

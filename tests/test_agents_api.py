@@ -270,6 +270,26 @@ class TestAgentsAPI:
         assert result["agents"][0]["cost_usd"] == "0.000000"
         assert result["completed"][0]["cost_usd"] == "0.000000"
 
+    async def test_a_run_that_ends_while_the_list_is_built_does_not_break_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The list awaits once per run, so a run finishing meanwhile changed the dict it iterated."""
+        pa = ProjectAgents()
+        for run_id in (1, 2):
+            pa.agents[run_id] = AgentState(
+                run_id=run_id, issue=str(run_id), role="developer", process=MagicMock(pid=run_id)
+            )
+
+        async def finish_the_first(*_args: object, **_kwargs: object) -> dict:
+            pa.agents.pop(1, None)
+            return {"step_index": 0, "total_steps": 1}
+
+        monkeypatch.setattr(agent_lifecycle, "get_project_agents", lambda slug=None: pa)
+        monkeypatch.setattr(agent_lifecycle, "get_step_progress", finish_the_first)
+
+        result = await agent_lifecycle.get_all_agents()
+        assert [agent["run_id"] for agent in result["agents"]] == [1, 2]
+
     async def test_agents_interrupted_empty(self, client: AsyncClient) -> None:
         resp = await client.get("/api/agents/interrupted")
         assert resp.status_code == 200
