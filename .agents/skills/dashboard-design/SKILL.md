@@ -132,6 +132,7 @@ With MOTION_INTENSITY at 2 (Static), interactions should be:
 ### Polling & Dynamic Content
 - Polling `innerHTML` refresh kills open dropdowns: track interactive state flags, skip re-renders while menus are open
 - Clear stale UI on negative polling path (state gone = clear innerHTML or add `hidden`)
+- A redraw that replaces the focused control drops keyboard focus to the body: record its `data-action` and `data-args` first, then call `focus({ preventScroll: true })` on the match (`_focusedControl()` and `_restoreFocus()` in `pages/work/board.js`). A plain `focus()` scrolls the page back to the control on every background redraw. A control redrawn `disabled` takes no focus, so keep the record and restore the focus on the redraw that enables it again
 - `parseFloat(value || 0).toFixed(N)` for all API cost fields (Decimal serializes as string)
 
 ## 5. Color System Quick Reference
