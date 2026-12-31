@@ -42,10 +42,12 @@ from sova.llm.errors import (
     BillingError,
     ContentFilteredError,
     CredentialRejectedError,
+    LLMError,
     LLMInvocationError,
     ModelUnavailableError,
     is_fallback_eligible,
     note_content_filtered_models,
+    note_failed_models,
     resolve_error_category,
 )
 from sova.llm.models import (
@@ -1032,13 +1034,18 @@ async def walk_model_chain(
     if identity is not None:
         chain = _drop_unavailable(chain, identity, normalize=normalize)
     if len(chain) == 1:
-        return await attempt(chain[0], caller_fallback, timeout, max_budget_usd)
+        try:
+            return await attempt(chain[0], caller_fallback, timeout, max_budget_usd)
+        except Exception as exc:
+            note_failed_models(exc, [(str(chain[0]), resolve_error_category(exc))])
+            raise
 
     # A running total of time no attempt's timeout counts (a wait for the check turn): the shared deadline skips it too.
     excluded = excluded_seconds or (lambda: 0.0)
     deadline = time.monotonic() + timeout * _DEADLINE_SAFETY_MARGIN - excluded()
     last_error: Exception | None = None
     filtered_models: list[str] = []
+    failures: list[tuple[str, type[LLMError]]] = []
 
     for index, model in enumerate(chain):
         remaining = deadline + excluded() - time.monotonic()
@@ -1066,8 +1073,10 @@ async def walk_model_chain(
             category = resolve_error_category(exc)
             if category is ContentFilteredError:
                 filtered_models.append(str(model))
+            failures.append((str(model), category))
             if not is_fallback_eligible(exc) or not is_eligible(exc):
                 note_content_filtered_models(exc, filtered_models)
+                note_failed_models(exc, failures)
                 raise
             # Providers still raise bare RuntimeError, so eligibility and the
             # unavailable-model signal both come from the resolved category,
@@ -1093,6 +1102,7 @@ async def walk_model_chain(
         raise LLMInvocationError("Model fallback chain produced no attempt")
     log.error("llm.fallback.exhausted", chain=[str(m) for m in chain], role=current_role(), error=str(last_error)[:200])
     note_content_filtered_models(last_error, filtered_models)
+    note_failed_models(last_error, failures)
     raise last_error
 
 

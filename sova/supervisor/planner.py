@@ -9,6 +9,9 @@ When the LLM provider is unavailable or any error occurs, ``plan()`` returns
 ``None`` and the engine runs in current deterministic mode. Each such cycle
 counts as a failure in planner health, and the first of consecutive failures
 also reaches the activity feed, again on each later one until the feed stores it.
+A refusal no retry can change (no access to the model, an exhausted budget, a
+rejected key) pauses the calls for ``_REFUSAL_PAUSE_SECONDS``; the skipped cycles
+count as nothing.
 """
 
 from __future__ import annotations
@@ -23,8 +26,17 @@ from typing import TYPE_CHECKING
 
 from sova.config.models import DEFAULT_SONNET_MODEL
 from sova.llm.client import invoke, resolve_model, runs_as_role
-from sova.llm.errors import LLMTimeoutError, was_content_filtered
-from sova.supervisor.decisions import rearm_planner_report, record_planner_outcome
+from sova.llm.errors import (
+    BillingError,
+    ConfigurationError,
+    LLMInvocationError,
+    LLMTimeoutError,
+    ModelUnavailableError,
+    failed_models,
+    resolve_error_category,
+    was_content_filtered,
+)
+from sova.supervisor.decisions import planner_is_failing, rearm_planner_report, record_planner_outcome
 from sova.utils.json import extract_json
 from sova.utils.logging import get_logger
 from sova.utils.retry import retry_async
@@ -46,6 +58,12 @@ log = get_logger(component="supervisor.planner")
 _DEFAULT_MODEL = DEFAULT_SONNET_MODEL
 _MAX_TOKENS = 1024
 _UNRECORDED = object()
+
+# How long the planner leaves a model alone after a refusal that asking again cannot change.
+_REFUSAL_PAUSE_SECONDS = 600.0
+_LASTING_REFUSALS = (BillingError, ConfigurationError, ModelUnavailableError)
+# (project directory, model) -> when to ask again. Keyed by model, so choosing another one is tried at once.
+_refused_until: dict[tuple[Path, str], float] = {}
 
 _VALID_ACTIONS = frozenset(
     {
@@ -166,12 +184,15 @@ class SupervisorPlanner:
         the response is unparseable, or any other error occurs.
         """
         try:
+            model = self._resolve_model()
+            if time.monotonic() < _refused_until.get(self._refusal_key(model), 0.0):
+                log.debug("planner.paused_after_refusal", model=model)
+                return None
             user_prompt = await self._assemble_context(adapter, candidates)
             persona = self._load_persona()
             safe_persona = persona.replace("{", "{{").replace("}", "}}")
             system_prompt = _SYSTEM_PROMPT.format(persona=safe_persona)
 
-            model = self._resolve_model()
             log.debug("planner.llm_call_start", model=model, prompt_length=len(user_prompt))
             start = time.monotonic()
 
@@ -185,6 +206,8 @@ class SupervisorPlanner:
                 self._report_failure("the response had no 'reasoning' text")
                 return None
 
+            if planner_is_failing(self._project_dir):
+                log.info("planner.recovered", model=model)
             self._record_outcome("success")
             log.info(
                 "planner.llm_call_complete",
@@ -498,6 +521,9 @@ class SupervisorPlanner:
             log.warning("supervisor.planner.issue_health_failed", exc_info=True)
             return "## Issue Health\nData unavailable"
 
+    def _refusal_key(self, model: str) -> tuple[Path, str]:
+        return self._project_dir.resolve(), model
+
     def _resolve_model(self) -> str:
         """Resolve the planner model, honouring ``roles.planner_model``."""
         resolved = resolve_model(
@@ -553,7 +579,21 @@ class SupervisorPlanner:
             self._report_failure(cause, exc, attempts=max_attempts)
             return None
         except Exception as exc:  # noqa: BLE001 (any provider error falls back to deterministic mode)
-            log.warning("planner.llm_call_error", exc_info=True)
+            category = resolve_error_category(exc)
+            # The error is the last hop's: pause only when no model of the chain could do better next time.
+            failures = failed_models(exc) or ((model, category),)
+            lasting = all(issubclass(failed, _LASTING_REFUSALS) for _name, failed in failures)
+            if lasting:
+                _refused_until[self._refusal_key(model)] = time.monotonic() + _REFUSAL_PAUSE_SECONDS
+            log.warning(
+                "planner.llm_call_error",
+                model=failures[-1][0],
+                category=category.__name__,
+                error=_SENSITIVE_RE.sub("[REDACTED]", str(exc))[:300],
+                retry_in_s=int(_REFUSAL_PAUSE_SECONDS) if lasting else None,
+                # A classified failure is told by its category and message; only an unknown one needs the frames.
+                exc_info=category is LLMInvocationError,
+            )
             self._report_failure(
                 "the model refused the prompt" if was_content_filtered(exc) else "the LLM call failed", exc
             )

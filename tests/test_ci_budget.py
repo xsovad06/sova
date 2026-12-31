@@ -5,6 +5,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from structlog.testing import capture_logs
 
 from sova.supervisor.ci_budget import (
     _UNLIMITED_SENTINEL,
@@ -184,6 +185,19 @@ class TestCIBudgetTracker:
         tracker = CIBudgetTracker()
         budget = await tracker.get_budget("", "user")
         assert budget == _zero_budget()
+
+    async def test_an_unreadable_billing_page_is_said_once(self) -> None:
+        """The token's scopes do not change from poll to poll: this warning once came every ten minutes."""
+        refused = MagicMock(success=False, stderr="HTTP 404: Not Found")
+        with (
+            patch("sova.utils.shell.run", new_callable=AsyncMock, return_value=refused),
+            patch("sova.utils.gh.resolve_gh_env", new_callable=AsyncMock, return_value=None),
+            capture_logs() as logs,
+        ):
+            for owner in ("one", "one", "two"):
+                await CIBudgetTracker().get_budget(f"{owner}/repo", "user")
+
+        assert [e["owner"] for e in logs if e["event"] == "ci_budget.no_billing_endpoint"] == ["one", "two"]
 
     async def test_run_exception_returns_zero(self) -> None:
         tracker = CIBudgetTracker()
