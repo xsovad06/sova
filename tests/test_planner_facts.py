@@ -164,13 +164,13 @@ async def test_dependencies_are_split_into_open_issues_open_prs_and_what_holds_t
     issues = _by_number(facts)
     assert 40 not in issues
     assert (issues[1].open_dependencies, issues[1].pr_dependencies, issues[1].held) == ((2,), (40,), "")
-    assert {number: issue.held for number, issue in issues.items() if issue.held} == {
-        3: "depends on #99, which could not be found",
-        4: "an epic only groups other issues",
-        6: "on hold (agent:on-hold)",
-        7: "blocked by other/repo#3",
-        8: "its dependencies could not be read",
-        9: "awaiting QA",
+    assert {number: (issue.held, issue.held_kind) for number, issue in issues.items() if issue.held} == {
+        3: ("depends on #99, which could not be found", "blocked"),
+        4: ("an epic only groups other issues", "other"),
+        6: ("on hold (agent:on-hold)", "hold"),
+        7: ("blocked by other/repo#3", "blocked"),
+        8: ("its dependencies could not be read", "blocked"),
+        9: ("awaiting QA", "progress"),
     }
 
 

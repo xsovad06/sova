@@ -13,7 +13,13 @@ from typing import Annotated, Any, Literal
 from pydantic import AfterValidator, BaseModel, BeforeValidator, Field, StringConstraints, ValidationError
 
 from sova.config.commit_lists import CONVENTIONAL_TYPES
-from sova.core.planning import PLANNER_PRIORITY_CHOICES, PLANNER_TYPE_CHOICES, IssueFacts, PlannerFacts
+from sova.core.planning import (
+    PLANNER_PRIORITY_CHOICES,
+    PLANNER_TYPE_CHOICES,
+    IssueFacts,
+    PlannerFacts,
+    WaitingKind,
+)
 from sova.core.steps.commit_convention import match_type_prefix
 from sova.ipc.handoff import (
     DashboardHandoff,
@@ -183,6 +189,8 @@ class WaitingLine(BaseModel):
     issue: int
     title: str
     reason: str
+    # None in a plan stored before the kinds existed.
+    kind: WaitingKind | None = None
 
 
 class Correction(BaseModel):
@@ -232,7 +240,7 @@ class _PlanCheck:
         self._open_prs = {pr.number for pr in facts.pull_requests}
         self.sova: list[_Line] = []
         self.operator: list[_Line] = []
-        self.waiting: dict[int, str] = {}
+        self.waiting: dict[int, tuple[str, WaitingKind | None]] = {}
         self.corrections: list[Correction] = []
 
     def run(self, answer: PlanAnswer) -> None:
@@ -279,10 +287,10 @@ class _PlanCheck:
                     )
         for line in answer.waiting:
             if self._accept(line.issue, seen):
-                self.waiting[line.issue] = self._reason_of(line)
+                self.waiting[line.issue] = (self._reason_of(line), _fact_kind(self._issues[line.issue]))
         for number in self._issues:
             if number not in seen:
-                self.waiting[number] = NOT_PLACED
+                self.waiting[number] = (NOT_PLACED, "unplaced")
                 self._correct(number, f"{NOT_PLACED}, added to the waiting list")
 
     def _move_operator_lanes(self) -> None:
@@ -293,23 +301,23 @@ class _PlanCheck:
                 self.operator.append(line)
                 self._correct(line.issue, f"{label}, moved from the SOVA track to the operator track")
 
-    def _hold(self, line: _Line, reason: str) -> None:
+    def _hold(self, line: _Line, reason: str, kind: WaitingKind | None) -> None:
         """Move an ordered line to the waiting list."""
         (self.sova if line in self.sova else self.operator).remove(line)
-        self.waiting[line.issue] = reason
+        self.waiting[line.issue] = (reason, kind)
         self._correct(line.issue, f"{reason}, moved to the waiting list")
 
     def _hold_unstartable(self) -> None:
         for line in [*self.sova, *self.operator]:
             issue = self._issues[line.issue]
             if issue.agent:
-                self._hold(line, f"{_article(issue.agent)} {issue.agent} agent is already running on it")
+                self._hold(line, f"{_article(issue.agent)} {issue.agent} agent is already running on it", "progress")
             elif role := issue.awaiting_approval:
-                self._hold(line, f"{_article(role)} {role} run on it is waiting for your approval")
+                self._hold(line, f"{_article(role)} {role} run on it is waiting for your approval", "progress")
             elif issue.open_prs:
-                self._hold(line, f"PR #{issue.open_prs[0]} is open for it")
+                self._hold(line, f"PR #{issue.open_prs[0]} is open for it", "progress")
             elif issue.held:
-                self._hold(line, issue.held)
+                self._hold(line, issue.held, issue.held_kind)
 
     def _clean_conditions(self) -> None:
         """Keep only start conditions that name something open: another open issue or an open pull request."""
@@ -341,7 +349,7 @@ class _PlanCheck:
         lines = [*self.sova, *self.operator]
         edges = {line.issue: self._dependencies(line.issue) for line in lines}
         for line in [line for line in lines if line.issue in _upstream(line.issue, edges)]:
-            self._hold(line, "its dependencies form a cycle that leads back to it")
+            self._hold(line, "its dependencies form a cycle that leads back to it", "blocked")
 
     def _is_unplanned(self, number: int) -> bool:
         return number in self.waiting and not self._issues[number].in_flight
@@ -354,7 +362,7 @@ class _PlanCheck:
             for line in [*self.sova, *self.operator]:
                 blocker = next((d for d in self._dependencies(line.issue) if self._is_unplanned(d)), None)
                 if blocker is not None:
-                    self._hold(line, f"depends on #{blocker}, which is in the waiting list")
+                    self._hold(line, f"depends on #{blocker}, which is in the waiting list", "blocked")
                     moved = True
         for line in [*self.sova, *self.operator]:
             unplanned = [number for number in line.after_issues if self._is_unplanned(number)]
@@ -462,6 +470,15 @@ def _article(word: str) -> str:
     return "an" if word[:1] in "aeiou" else "a"
 
 
+def _fact_kind(issue: IssueFacts) -> WaitingKind | None:
+    """The kind of wait the facts give for an issue the model itself put in the waiting list."""
+    if issue.in_flight:
+        return "progress"
+    if issue.held:
+        return issue.held_kind
+    return "blocked" if issue.open_dependencies or issue.pr_dependencies else "other"
+
+
 def build_plan(answer: PlanAnswer, facts: PlannerFacts, *, run_id: int | None, goal: str = "") -> Plan:
     """The plan to store: *answer* corrected until it holds for *facts*, with every correction listed."""
     check = _PlanCheck(facts)
@@ -489,7 +506,10 @@ def build_plan(answer: PlanAnswer, facts: PlannerFacts, *, run_id: int | None, g
         queue=list(facts.queue),
         sova_track=lines(check.sova),
         operator_track=lines(check.operator),
-        waiting=[WaitingLine(issue=n, title=titles[n], reason=reason) for n, reason in check.waiting.items()],
+        waiting=[
+            WaitingLine(issue=n, title=titles[n], reason=reason, kind=kind)
+            for n, (reason, kind) in check.waiting.items()
+        ],
         summary=answer.summary.strip(),
         proposals=answer.proposals if goal else [],
         proposals_note=answer.proposals_note if goal else "",
