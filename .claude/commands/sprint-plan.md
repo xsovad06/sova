@@ -12,11 +12,11 @@ Review your assigned GitHub Issues, prioritize them, and manage your sprint queu
 
 1. **Fetch assigned issues**:
    ```bash
-   gh issue list --assignee @me --state open --limit 50 --json number,title,labels,milestone,updatedAt,body
+   gh issue list --assignee @me --state open --limit 200 --json number,title,labels,milestone,updatedAt,body
    ```
-   If the project uses GitHub Projects, also fetch board state:
+   When `sova config get task_source.github_project_number` prints a number, fetch the board state too, and say so when the call fails:
    ```bash
-   gh project item-list --owner <OWNER> --format json 2>/dev/null || true
+   gh project item-list <NUMBER> --owner <OWNER> --limit 1000 --query 'is:issue is:open' --format json
    ```
 
 2. **Categorize by status**:

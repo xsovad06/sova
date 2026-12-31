@@ -327,10 +327,8 @@ _SUBSTITUTIONS: list[tuple[re.Pattern[str], _Replacement]] = [
     ),
     (
         re.compile(
-            r"This key is not in the `sova config` table, so resolve it through the config loader:\n"
-            r"    ```bash\n"
-            r"    python3 -c \"from pathlib import Path; from sova\.config\.loader import load_config; \\\n"
-            r"print\(load_config\(Path\('\.'\)\)\.external_reviews\.coderabbit\.trigger_review\)\"\n"
+            r"```bash\n"
+            r"    sova config get external_reviews\.coderabbit\.trigger_review\n"
             r"    ```\n"
             r"    If it prints `True` and the PR"
         ),

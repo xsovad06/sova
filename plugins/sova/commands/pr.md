@@ -163,6 +163,8 @@ Create a pull request for the current branch using the project's standard PR tem
    The test files (and test names) that cover this change, and how they were run.
    ```
 
+   Copy the `## Test Failure Evidence` section from the `develop` report when there is one.
+
    Do not include preamble or commentary before the first heading. Do not use emojis.
 
    **Link the issue in the PR body** based on the task source:
@@ -176,9 +178,9 @@ Create a pull request for the current branch using the project's standard PR tem
    - The PR title MUST start with `[PROJECT_KEY-NUMBER]` followed by a human-readable description (NOT the branch name)
 
    **GitHub** (default):
-   - If `$ARGUMENTS` contains a GitHub Issue number (e.g., #42), add a `## Issue` section containing `Closes #42`. Every PR closes the issue it is for; whether the issue's acceptance criteria are all met is checked in review, not here.
+   - If `$ARGUMENTS` contains a GitHub Issue number (e.g., #42), add a `## Issue` section containing `Closes #42`. Whether the issue's acceptance criteria are all met is checked in review, not here.
    - Always place it under its own `## Issue` heading, not as trailing text inside another section, so a later review round can find and replace it without disturbing other sections.
-   - If the PR should not finish the issue, file a separate issue for the remaining work. This PR still writes `Closes #42` under `## Issue`.
+   - Aim for one PR that finishes the issue. When you know that work stays open on it, write `Part of #42 (still open: <what>)` instead, so the merge does not close it.
 
    **Save the body to a file** so step 9 can check it and step 11 can submit it unchanged. Note the printed path: later shell blocks are fresh shells and must re-assign `BODY_FILE` to it.
    ```bash
@@ -332,8 +334,8 @@ These phases run after the PR is created/updated. They enable autonomous operati
     1. Fetch the PR number from the branch
     2. Fetch the diff, read every changed file, and analyse it deeply
     3. Post the review on GitHub
-    4. If the verdict has no findings >= 3/10: skip step 18, go to step 19
-    5. If there are findings >= 3/10: continue to step 18
+    4. If the review lists no finding, advisory ones included: skip step 18, go to step 19
+    5. Otherwise: continue to step 18
 
 18. **Address review findings**:
     Fix the findings:

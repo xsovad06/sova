@@ -38,19 +38,19 @@ Sum insertions and deletions.
 
 ### 3. GitHub PRs Authored (Merged)
 ```bash
-gh pr list --author @me --state merged --limit 100 --json number,title,mergedAt,additions,deletions,changedFiles,createdAt
+gh pr list --author @me --state merged --search "merged:QUARTER_START..QUARTER_END" --limit 1000 --json number,title,mergedAt,additions,deletions,changedFiles,createdAt
 ```
 Filter to the quarter by mergedAt date. Calculate total PRs, additions/deletions, avg cycle time.
 
 ### 4. GitHub PRs Reviewed
 ```bash
-gh search prs --reviewed-by @me --repo <OWNER/REPO> --limit 100 --json number,title,updatedAt,state
+gh search prs --reviewed-by @me --repo <OWNER/REPO> --updated "QUARTER_START..QUARTER_END" --limit 1000 --json number,title,updatedAt,state
 ```
 Filter to the quarter. Count total reviews given.
 
 ### 5. GitHub Issues Completed
 ```bash
-gh issue list --assignee @me --state closed --limit 100 --json number,title,labels,closedAt
+gh issue list --assignee @me --state closed --search "closed:QUARTER_START..QUARTER_END" --limit 1000 --json number,title,labels,closedAt
 ```
 Filter to the quarter by closedAt date. Count by label/type. List each with number, title, and labels.
 

@@ -224,33 +224,34 @@ When the user approves, update the spec:
 
 After approval, ask: "Write the spec back to the issue/ticket description?"
 
-If the user agrees, update the tracker with the spec appended to the original description:
+If the user agrees, write the description as it is now, never as you read it earlier (it may have been edited during this session), under `## Original Description`, followed by the spec. Keep both headings: SOVA reads them to tell whether the issue changed after its spec was written.
 
 **GitHub**:
 ```bash
+CURRENT=$(mktemp)
 BODY=$(mktemp)
-cat > "$BODY" <<'ISSUE_BODY'
-<updated body>
-ISSUE_BODY
-gh issue edit <arguments> --body-file "$BODY"
-```
-
-**JIRA** (requires `jira-cli` by ankitpokhrel):
-```bash
-jira issue edit <arguments> -b "<updated body>" --no-input
-```
-
-Format the updated body as:
-```markdown
-## Original Description
-
-{original description preserved verbatim}
+gh issue view <arguments> --json body --jq .body > "$CURRENT" || { echo "Could not re-read the issue body; stopping" >&2; exit 1; }
+grep -q '[^[:space:]]' "$CURRENT" || { echo "Issue body is empty on re-read; stopping" >&2; exit 1; }
+{
+  printf '## Original Description\n\n'
+  cat "$CURRENT"
+  cat <<'ISSUE_BODY'
 
 ---
 
 ## Implementation Spec
 
-{spec content from Step 4, without the frontmatter header}
+<spec content from Step 4, without the frontmatter header>
+ISSUE_BODY
+} > "$BODY"
+gh issue edit <arguments> --body-file "$BODY"
+```
+
+If the description already starts with `## Original Description`, keep that part as it is and replace only its `## Implementation Spec` section.
+
+**JIRA** (requires `jira-cli` by ankitpokhrel): the updated body has the same two sections, with the current description from a fresh `jira issue view the arguments provided when this skill is invoked` copied unchanged into the first:
+```bash
+jira issue edit <arguments> -b "<updated body>" --no-input
 ```
 
 If the user declines, skip this step; the spec file in `.claude/specs/` is the primary artifact.

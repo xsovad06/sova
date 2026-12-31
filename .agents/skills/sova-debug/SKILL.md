@@ -26,6 +26,7 @@ Debug an issue in the project.
 ### 3. Diagnose
 - Trace the execution flow from entry point to the error
 - Identify the root cause, not just the symptom
+- Before naming the commit that broke a test, run the test alone, in the full suite and on an older commit
 - Check common issues:
   - Missing migrations or schema changes
   - Import errors / circular imports

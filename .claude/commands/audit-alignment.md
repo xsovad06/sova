@@ -40,10 +40,11 @@ Extract:
 ### 1b. Project Board
 
 ```bash
-gh api graphql -f query='query { user(login:"xsovad06") { projectV2(number:2) { items(first:50) { nodes { content { ... on Issue { number title state } } order: fieldValueByName(name:"Priority Order") { ... on ProjectV2ItemFieldNumberValue { number } } phase: fieldValueByName(name:"Phase") { ... on ProjectV2ItemFieldSingleSelectValue { name } } status: fieldValueByName(name:"Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } } } } } } }'
+gh project item-list 2 --owner xsovad06 --limit 1000 --format json --jq '.items[] | {number: .content.number, title: .content.title, status, order: ."priority Order", phase}'
+gh issue list --state open --limit 1000 --json number --jq '[.[].number]'
 ```
 
-Extract:
+The board list carries no open or closed state: an item is OPEN when its number is in the second list. Extract:
 - Board items where issue is CLOSED but board status is not "Done"
 - Board items where issue is OPEN but board status is "Done"
 - Items with no Priority Order assigned
@@ -66,7 +67,7 @@ Collect current counts to cross-reference against documentation:
 find tests/ -name "test_*.py" -exec grep -c "def test_" {} + | awk -F: '{sum+=$NF} END {print sum}'
 
 # Command count
-ls commands/*.md | wc -l
+ls .claude/commands/*.md | wc -l
 
 # Dashboard services
 ls sova/dashboard/services/*.py | grep -v __init__ | wc -l
@@ -169,7 +170,7 @@ One paragraph: overall alignment health (good/fair/poor), top 3 issues.
 Numbered list, ordered by priority:
 1. Quick fixes (close issues, close milestones, rename titles)
 2. Content updates (issue bodies, vision sections)
-3. Structural changes (milestone reorganization, new issues needed)
+3. Structural changes (milestone reorganization, new issues needed: search the open issues first and add the work to one that fits)
 
 ## Phase 4: Fix (Optional)
 

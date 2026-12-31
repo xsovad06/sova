@@ -157,7 +157,7 @@ Review across these dimensions, in priority order. Reference `AGENTS.md` and `.c
 ## 5. Check Scope
 
 - Does the PR include unrelated changes? Flag them.
-- PR too large? Suggest splitting if >500 lines of non-spec/non-test changes.
+- PR too large? Suggest splitting only when it mixes unrelated concerns.
 - Are all changes covered by the ticket scope?
 
 ### Deletions and Renames (Critical)

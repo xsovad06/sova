@@ -60,7 +60,7 @@ Follow the `/develop` command workflow:
 2. **Implement the solution**: follow existing codebase conventions.
 3. **Scout check**: for every file touched, fix pre-existing issues you notice (failing tests, lint warnings, dead code, obvious bugs). Keep fixes small and low-risk.
 4. **Run the project-specific build steps** from the `develop` workflow's Step 5 (CSS rebuilds, static cache version bumps, translation catalogs) when your change calls for them.
-5. **Run the full CI-equivalent checks**: `{{ check_cmd }}`. It is only as complete as the project configured it: if `{{ check_cmd }}` is not the same target CI runs, also run the CI steps it omits (read the CI workflow file to list them).
+5. **Run the fast check**: `{{ fast_check_cmd }}`. The full CI-equivalent check runs once, in `/pr`.
 6. If any check fails, fix and re-run (up to 3 attempts).
 
 ### Phase 2: Self-Review
