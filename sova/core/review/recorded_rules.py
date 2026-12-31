@@ -92,7 +92,7 @@ async def _read_top_rules(root: Path, *, include_mistakes: bool) -> list[str]:
     except Exception:  # noqa: BLE001 (the review must still run without the recorded rules)
         log.warning("review.top_rules_unreadable", project_dir=str(root), exc_info=True)
         return []
-    return [rule.text or f"- **{rule.label}** ({rule.file}): {rule.note}" for rule in rules]
+    return [rule.text for rule in rules]
 
 
 def _render_block(rules: list[str], mistakes: list[str]) -> str:
