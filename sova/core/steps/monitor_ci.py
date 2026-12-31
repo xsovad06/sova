@@ -54,6 +54,7 @@ log = get_logger(component="step.monitor_ci")
 
 _CI_LOG_LIMIT = 12_000
 _CI_POLL_LABEL = "CI poll"
+_PASS_HELD_EVENT = "step.monitor_ci.pass_held"
 
 # Operator-facing wording for each _pr_confirms_no_checks() non-confirmation
 # reason, keyed by the reason string it returns.
@@ -245,7 +246,7 @@ class MonitorCIStep(BaseStep):
             return StepResult(success=False, summary=f"CI already failed: {names}", error=f"Failed checks: {names}")
 
         if hold:
-            log.info("step.monitor_ci.pass_held", pr=ctx.pr_number, reason=hold)
+            log.info(_PASS_HELD_EVENT, pr=ctx.pr_number, reason=hold)
             return None
 
         return StepResult(success=True, summary=f"All {len(checks)} CI checks already passed (no new push)")
@@ -551,7 +552,7 @@ class MonitorCIStep(BaseStep):
                         [],
                     )
                 held = hold
-                log.info("step.monitor_ci.pass_held", pr=ctx.pr_number, elapsed=elapsed, reason=held)
+                log.info(_PASS_HELD_EVENT, pr=ctx.pr_number, elapsed=elapsed, reason=held)
 
             completed_count = sum(1 for c in checks if c.is_completed)
             await self._sleep_between_polls(
@@ -618,7 +619,7 @@ class MonitorCIStep(BaseStep):
                 error=f"No passing checks: {names}",
             )
         if hold:
-            log.info("step.monitor_ci.pass_held", pr=ctx.pr_number, reason=hold)
+            log.info(_PASS_HELD_EVENT, pr=ctx.pr_number, reason=hold)
             return None
         return StepResult(success=True, summary=f"CI already passed (resumed after interruption, {len(checks)} checks)")
 
