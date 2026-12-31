@@ -206,10 +206,10 @@ class TestGetActions:
         assert "integrate" not in all_ids
         assert all(a["handler_args"].get("command") != "integrate-pr" for a in secondary)
 
-    def test_pr_conflicted_without_issue_has_no_primary(self) -> None:
-        """attempt_auto_rebase() resolves via issue number; no issue means no rebase action."""
+    def test_pr_conflicted_without_issue_rebases_the_pr_itself(self) -> None:
         primary, _ = get_actions(WorkItemState.PR_CONFLICTED, issue_number=None, pr_number=99)
-        assert primary is None
+        assert primary is not None
+        assert (primary["handler"], primary["handler_args"]) == ("trigger_rebase", {"pr": 99})
 
     def test_standalone_agent_omits_empty_issue(self) -> None:
         primary, _ = get_actions(WorkItemState.PR_SOVA_CHANGES, issue_number=None, pr_number=99)

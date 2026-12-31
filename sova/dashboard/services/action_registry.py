@@ -106,10 +106,11 @@ def _prune(actions: dict[str, _Action], now: float) -> None:
         del actions[stale.id]
 
 
-def running_action(project_dir: Path | None, kind: str, issue: int | None) -> dict | None:
-    """The running action of this kind for this issue, if any (so a second click cannot start a duplicate)."""
+def running_action(project_dir: Path | None, kind: str, issue: int | None, pr: int | None = None) -> dict | None:
+    """The running action of this kind for this issue (for this PR without one), so a second click starts no other."""
     for action in _actions.get(_project_key(project_dir), {}).values():
-        if action.status == RUNNING and action.kind == kind and action.issue == issue:
+        same_target = action.issue == issue and (issue is not None or action.pr == pr)
+        if action.status == RUNNING and action.kind == kind and same_target:
             return action.payload()
     return None
 

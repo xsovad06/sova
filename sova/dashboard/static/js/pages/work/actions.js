@@ -171,7 +171,7 @@ async function _runServerAction(issue, action) {
     if (!ok) return;
   }
   if (action.handler === 'start_agent') return _startRole(a.issue || issue, a.role, a.pr, 'Starting ' + action.label);
-  if (action.handler === 'trigger_rebase') return _rebase(a.issue || issue);
+  if (action.handler === 'trigger_rebase') return _rebase(a.issue || issue, a.pr);
   if (action.handler === 'run_command') {
     var args = {};
     if (a.issue) args.issue = String(a.issue);
@@ -187,13 +187,15 @@ function _approve(runId, issue) {
   });
 }
 
-function _rebase(issue) {
+function _rebase(issue, pr) {
+  // By issue, or by the PR itself when it links none, like the card's key.
+  var target = issue != null ? '/work/issue/' + encodeURIComponent(issue) : '/work/pr/' + encodeURIComponent(pr);
   // The server runs the rebase in the background and lists it as a running action, so the card keeps
   // showing "Rebasing..." until it ends, through refreshes and reloads; this only reports the request.
   return _track(issue, 'Starting the rebase', async function() {
-    var result = await _send('POST', '/work/issue/' + encodeURIComponent(issue) + '/rebase', undefined, 'Could not start the rebase');
+    var result = await _send('POST', target + '/rebase', undefined, 'Could not start the rebase');
     return result.status === 'running' ? 'A rebase is already running' : 'Rebase started';
-  });
+  }, pr);
 }
 
 function _setHidden(issue, hidden) {
@@ -319,7 +321,7 @@ export function init() {
     'work-approve': function(el, e, runId, issue) { _approve(runId, issue); },
     'work-retry': function(el, e, issue, role, prNumber) { _startRole(issue, role, prNumber, 'Retrying'); },
     'work-triage': function(el, e, issue) { _startRole(issue, 'triage', null, 'Starting triage'); },
-    'work-rebase': function(el, e, issue) { _rebase(issue); },
+    'work-rebase': function(el, e, issue, prNumber) { _rebase(issue, prNumber); },
     'work-hide': function(el, e, issue) { _setHidden(issue, true); },
     'work-unhide': function(el, e, issue) { _setHidden(issue, false); },
     'work-ask': function(el, e, issue, pr, message) { _ask(issue, pr, message); },

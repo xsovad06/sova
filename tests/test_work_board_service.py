@@ -225,6 +225,26 @@ class TestColumns:
         assert (result["running"][0]["run_id"], result["running"][0]["role"]) == (7, "supervisor:rebase")
         assert result["running"][0]["elapsed_seconds"] == 70
 
+    async def test_rebase_run_of_a_pr_with_no_issue_moves_that_card_to_running(self) -> None:
+        items = [_item(None, "pr_conflicted", mode=None, pr_number=pr, pr_details={"number": pr}) for pr in (70, 71)]
+        run = {
+            "id": 7,
+            "issue_number": None,
+            "pr_number": 70,
+            "role": "supervisor:rebase",
+            "status": "running",
+            "current_step": "rebase",
+            "started_at": "2026-12-31T10:00:00Z",
+        }
+        with _sources(items=items, runs=board._index_runs([run])):
+            result = await board.build_board(PROJECT)
+
+        assert [(e["pr"]["number"], e["run_id"], e["role"]) for e in result["running"]] == [
+            (70, 7, "supervisor:rebase")
+        ]
+        assert [e["pr"]["number"] for e in result["review"]] == [71]
+        assert result["other_runs"] == []
+
     async def test_a_run_without_a_work_item_keeps_its_owner_and_leaves_up_next(self) -> None:
         run = {
             "id": 7,

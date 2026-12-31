@@ -56,7 +56,7 @@ class AutoRebaseFailure(StrEnum):
     and ``recovery_ref``), never ``error``, which can carry exception text or git output.
     """
 
-    PR_LOOKUP = "pr_lookup"  # GitHub could not be asked for the issue's PR
+    PR_LOOKUP = "pr_lookup"  # GitHub could not be asked for the PR (the issue's, or one named by number)
     SETUP = "setup"  # the config or the PR facts could not be read before the run started
     WORKTREE_CHECK = "worktree_check"  # the check for an agent using the branch's worktree failed
     CHECKS = "checks"  # the rebase succeeded but the pre-push checks failed, so nothing was pushed
@@ -122,38 +122,46 @@ def _get_rebase_lock(pr_number: int) -> asyncio.Lock:
 
 
 async def attempt_auto_rebase(
-    issue_number: int,
+    issue_number: int | None,
     project_dir: Path,
     session_factory: async_sessionmaker,
     *,
+    pr_number: int | None = None,
     retry_failed: bool = False,
     ops: RebaseOperations | None = None,
 ) -> dict[str, Any]:
     """Attempt to auto-rebase a PR branch onto the base branch.
 
+    The PR is *issue_number*'s, or *pr_number* itself for a PR that links no issue.
     A user-triggered retry may revisit a failed attempt at the same HEAD;
     scheduler calls keep the default deduplication to avoid repeated failures.
     """
+    if issue_number is None and pr_number is None:
+        raise ValueError("A rebase needs an issue or a PR number")
     ops = ops if ops is not None else _default_ops()
     try:
         cfg = ops.load_config(project_dir)
         if not cfg.github_repo:
             return {"status": "skipped", "reason": "No github_repo configured"}
 
-        pr_info = await ops.get_pr_info(issue_number, cfg.github_repo, cfg.github_user, session_factory)
+        pr_info = await ops.get_pr_info(
+            issue_number, cfg.github_repo, cfg.github_user, session_factory, pr_number=pr_number
+        )
         if pr_info is None:
+            if pr_number is not None:
+                return {"status": "skipped", "reason": f"PR #{pr_number} is not open"}
             return {"status": "skipped", "reason": f"No open PR found for issue #{issue_number}"}
     except PRLookupError as exc:
-        log.warning("auto_rebase.pr_lookup_failed", issue=issue_number, error=str(exc))
+        log.warning("auto_rebase.pr_lookup_failed", issue=issue_number, pr=pr_number, error=str(exc))
         return {
             "status": "failed",
-            "pr_number": None,
+            "pr_number": pr_number,
             "error": f"PR lookup failed: {exc}",
             "cause": AutoRebaseFailure.PR_LOOKUP,
         }
     except Exception as exc:  # noqa: BLE001 (no TaskRun exists yet; nothing to finalize)
-        log.exception("auto_rebase.setup_error", issue=issue_number)
-        return {"status": "failed", "pr_number": None, "error": str(exc), "cause": AutoRebaseFailure.SETUP}
+        log.exception("auto_rebase.setup_error", issue=issue_number, pr=pr_number)
+        return {"status": "failed", "pr_number": pr_number, "error": str(exc), "cause": AutoRebaseFailure.SETUP}
 
     pr_number = pr_info["number"]
     branch = pr_info["branch"]
@@ -182,7 +190,7 @@ async def attempt_auto_rebase(
 
 async def _run_locked_rebase(
     *,
-    issue_number: int,
+    issue_number: int | None,
     pr_number: int,
     branch: str,
     base_branch: str,
@@ -282,7 +290,7 @@ async def _run_locked_rebase(
 
 async def _resolve_rebase_worktree(
     *,
-    issue_number: int,
+    issue_number: int | None,
     pr_number: int,
     branch: str,
     base_branch: str,
@@ -393,7 +401,7 @@ async def _worktree_is_clean(worktree_path: Path, ops: RebaseOperations) -> bool
 
 async def _run_rebase_and_push(
     *,
-    issue_number: int,
+    issue_number: int | None,
     pr_number: int,
     branch: str,
     base_branch: str,
@@ -471,10 +479,16 @@ async def _run_rebase_and_push(
 
 
 async def _get_pr_info(
-    issue_number: int, repo: str, github_user: str, session_factory: async_sessionmaker
+    issue_number: int | None,
+    repo: str,
+    github_user: str,
+    session_factory: async_sessionmaker,
+    *,
+    pr_number: int | None = None,
 ) -> dict[str, Any] | None:
-    """Fetch PR number, branch, and HEAD SHA for an issue.
+    """Fetch PR number, branch, and HEAD SHA for an issue, or for *pr_number* when the caller names the PR.
 
+    A named PR is read directly, with no lifecycle lookup or search, and gives None when it is not open.
     The PR recorded on the issue's lifecycle wins while it is open, so a rebase works even when the
     search cannot recognize the PR (a Jira key in the branch name). Otherwise the PR is searched for.
 
@@ -483,6 +497,9 @@ async def _get_pr_info(
     "no PR found". A database error while reading the lifecycle is logged and the search still runs,
     but an empty search then raises too, because the lifecycle's PR could not be checked.
     """
+    if pr_number is not None:
+        return await _open_pr_facts(pr_number, repo, github_user)
+
     recorded_pr: int | None = None
     lifecycle_unreadable = False
     try:
@@ -492,12 +509,9 @@ async def _get_pr_info(
         lifecycle_unreadable = True
 
     if recorded_pr is not None:
-        data = await _view_pr(recorded_pr, repo, github_user, "state,headRefOid,headRefName,baseRefName")
-        state = data.get("state")
-        if state == "OPEN":
-            return _pr_facts(recorded_pr, repo, data)
-        if state not in ("CLOSED", "MERGED"):
-            raise PRLookupError(f"gh pr view returned no usable state for PR #{recorded_pr} in {repo!r}")
+        facts = await _open_pr_facts(recorded_pr, repo, github_user)
+        if facts is not None:
+            return facts
 
     pr = await find_pr_for_issue_checked(str(issue_number), repo=repo, github_user=github_user)
     if pr is None:
@@ -510,6 +524,17 @@ async def _get_pr_info(
 
     data = await _view_pr(pr.number, repo, github_user, "headRefOid,headRefName,baseRefName")
     return _pr_facts(pr.number, repo, data)
+
+
+async def _open_pr_facts(pr_number: int, repo: str, github_user: str) -> dict[str, Any] | None:
+    """The PR's facts while it is open, None once it is closed or merged; raises PRLookupError when unreadable."""
+    data = await _view_pr(pr_number, repo, github_user, "state,headRefOid,headRefName,baseRefName")
+    state = data.get("state")
+    if state == "OPEN":
+        return _pr_facts(pr_number, repo, data)
+    if state not in ("CLOSED", "MERGED"):
+        raise PRLookupError(f"gh pr view returned no usable state for PR #{pr_number} in {repo!r}")
+    return None
 
 
 async def _lifecycle_pr_number(issue_number: int, session_factory: async_sessionmaker) -> int | None:
@@ -636,7 +661,7 @@ def _started_at_suffix(started_at: datetime | None) -> str:
 
 
 async def _create_rebase_run(
-    issue_number: int,
+    issue_number: int | None,
     pr_number: int,
     branch: str,
     session_factory: async_sessionmaker,
@@ -644,7 +669,7 @@ async def _create_rebase_run(
     """Create a TaskRun to track the rebase attempt."""
     async with session_factory() as session:
         task_run = TaskRun(
-            issue_number=str(issue_number),
+            issue_number=str(issue_number) if issue_number is not None else None,
             role=ROLE_SUPERVISOR_REBASE,
             status=TaskStatus.RUNNING,
             current_step="rebase",
@@ -714,13 +739,19 @@ async def _run_pre_push_hook(worktree_path: Path, branch: str, project_dir: Path
 
 def _write_manual_handoff(
     project_dir: Path,
-    issue_number: int,
+    issue_number: int | None,
     pr_number: int,
     branch: str,
     summary: str,
     validation_error: str = "",
 ) -> None:
-    """Write a manual-only handoff for human intervention."""
+    """Write a manual-only handoff for human intervention.
+
+    A PR with no issue gets none: its handoff would replace whatever the shared ``handoff.json`` holds, and the
+    card that started the rebase already shows the failure and its fix.
+    """
+    if issue_number is None:
+        return
     details: dict[str, Any] = {}
     if validation_error:
         details["validation_error"] = validation_error

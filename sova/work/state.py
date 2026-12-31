@@ -357,9 +357,15 @@ def build_action(
     }
 
 
-def retry_rebase_action(issue_number: int | str) -> dict:
-    """The action that starts the auto-rebase of *issue_number*'s PR again (a fix for a transient failure)."""
-    return build_action("rebase", "Retry rebase", "warning", "trigger_rebase", {"issue": str(issue_number)})
+def _rebase_args(issue_number: int | str | None, pr_number: int | None) -> dict:
+    """What a rebase is started by: the issue, or the PR itself when it links none."""
+    return {"issue": str(issue_number)} if issue_number else {"pr": pr_number}
+
+
+def retry_rebase_action(issue_number: int | str | None, pr_number: int | None = None) -> dict:
+    """The action that restarts the rebase of the issue's PR, or of *pr_number*: the fix for a transient failure."""
+    args = _rebase_args(issue_number, pr_number)
+    return build_action("rebase", "Retry rebase", "warning", "trigger_rebase", args)
 
 
 def address_pr_action(issue_number: int | str | None, pr_number: int) -> dict:
@@ -402,9 +408,9 @@ def get_actions(
     integrate = cmd("integrate", "Integrate PR", "neutral", "integrate-pr")
 
     def rebase() -> dict | None:
-        if not i:
+        if not i and not p:
             return None
-        return build_action("rebase", "Rebase", "danger", "trigger_rebase", {"issue": i})
+        return build_action("rebase", "Rebase", "danger", "trigger_rebase", _rebase_args(i, p))
 
     actions: dict[WorkItemState, tuple[dict | None, list[dict]]] = {
         S.BACKLOG: (agent("triage", "Triage", "warning", "triage"), []),

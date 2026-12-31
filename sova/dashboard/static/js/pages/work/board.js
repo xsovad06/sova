@@ -660,7 +660,7 @@ export function cardParts(entry, stage) {
         buttons += _btn('', 'Address PR', 'work-address', [n, entry.pr_number], Object.assign({ icon: 'play' }, off));
       }
     }
-    if (entry.pr && entry.pr.mergeable === 'CONFLICTING') buttons += _btn('warning', 'Rebase', 'work-rebase', [n], off);
+    if (entry.pr && entry.pr.mergeable === 'CONFLICTING') buttons += _btn('warning', 'Rebase', 'work-rebase', [n, entry.pr.number], off);
   } else if (stage === 'needs') {
     body = _chips([entry.reason ? _notePill(entry.reason, 'bg-accent-peach/15 text-accent-peach') : '']) +
       _prStrip(entry) + (entry.kind === 'spec' ? specFactsHtml(entry.spec) : '') + _sub([lastRunHtml(entry)]);

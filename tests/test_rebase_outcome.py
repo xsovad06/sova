@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from sova.dashboard.services.rebase_outcome import _FAILURES, describe_rebase_result
+from sova.dashboard.services.rebase_outcome import _FAILURES, describe_rebase_crash, describe_rebase_result
 from sova.git.rebase import RebaseFailure
 from sova.supervisor.rebase import AutoRebaseFailure
 
@@ -38,6 +38,27 @@ class TestFixActions:
         assert outcome.fix is not None
         assert (outcome.fix["label"], outcome.fix["handler"]) == ("Address PR", "run_command")
         assert outcome.fix["handler_args"] == {"command": "address-pr", "pr": 77, "issue": "42"}
+
+    @pytest.mark.parametrize(
+        ("result", "handler", "args"),
+        [
+            (_failed(RebaseFailure.CONFLICTS), "run_command", {"command": "address-pr", "pr": 77}),
+            (_failed(RebaseFailure.FETCH), "trigger_rebase", {"pr": 77}),
+            # The lookup itself failed, so the result names no PR: the card's own number keeps the retry usable.
+            ({**_failed(AutoRebaseFailure.PR_LOOKUP), "pr_number": None}, "trigger_rebase", {"pr": 77}),
+        ],
+    )
+    def test_the_fix_of_a_pr_with_no_issue_names_the_pr(self, result: dict, handler: str, args: dict) -> None:
+        outcome = describe_rebase_result(result, issue_number=None, pr_number=77)
+
+        assert outcome.fix is not None
+        assert (outcome.fix["handler"], outcome.fix["handler_args"]) == (handler, args)
+
+    def test_a_crash_on_a_pr_with_no_issue_offers_a_retry_of_that_pr(self) -> None:
+        outcome = describe_rebase_crash(None, pr_number=77)
+
+        assert outcome.fix is not None
+        assert outcome.fix["handler_args"] == {"pr": 77}
 
     def test_a_rebase_that_could_not_be_undone_names_the_ref_that_keeps_the_work(self) -> None:
         """It is not in the stash: the worktree may have been clean, or the stash itself failed."""
