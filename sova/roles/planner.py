@@ -72,7 +72,9 @@ or its pull request in "after_prs".
 them one after the other and name the earlier one as the start condition. Unknown files are a risk, not a clear path.
 6. Within these rules, order by priority, then by how much other work an issue unblocks.
 7. Empty "after_issues" and "after_prs" mean the issue can start now.
-8. Each reason is one short sentence the operator can check. The summary is two or three sentences on what to do first.
+8. Each reason is one short sentence the operator can check.
+9. The summary is at most two sentences on what to watch: a risk the lists do not show, such as two issues in \
+flight that touch the same files. It repeats no order and no reason, and is "" when there is nothing to watch.
 
 ## Answer
 
