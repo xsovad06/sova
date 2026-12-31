@@ -135,7 +135,7 @@ def write_handoff_file(project_dir: Path, handoff: DashboardHandoff) -> Path:
     cdir.mkdir(parents=True, exist_ok=True)
     filename = handoff_filename(handoff.issue)
     if filename == "handoff.json":
-        log.warning("handoff_file.no_issue", source=handoff.source)
+        log.debug("handoff_file.no_issue", source=handoff.source)
     path = cdir / filename
     # Atomic, not write_text(): the dashboard polls these files every few seconds, and a read
     # that caught a truncated file would report a healthy handoff as unreadable.

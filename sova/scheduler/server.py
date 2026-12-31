@@ -154,10 +154,12 @@ class SOVAServer:
         host: str = "127.0.0.1",
         port: int = 8111,
         multi_project: bool = False,
+        verbose_log: bool = False,
     ) -> None:
         self._config = config
         self._project_dir = project_dir
         self._multi_project = multi_project
+        self._verbose_log = verbose_log
         self.host = host
         self.port = port
         self._running = False
@@ -185,10 +187,20 @@ class SOVAServer:
 
         # Build the dashboard app
         if self._multi_project:
-            dashboard_app = create_dashboard_app(project_dir=None, multi_project=True, host=self.host, port=self.port)
+            dashboard_app = create_dashboard_app(
+                project_dir=None,
+                multi_project=True,
+                host=self.host,
+                port=self.port,
+                verbose_log=self._verbose_log,
+            )
         else:
             dashboard_app = create_dashboard_app(
-                project_dir=self._project_dir, multi_project=False, host=self.host, port=self.port
+                project_dir=self._project_dir,
+                multi_project=False,
+                host=self.host,
+                port=self.port,
+                verbose_log=self._verbose_log,
             )
 
         # Replace lifespan to add scheduler startup/shutdown
@@ -701,8 +713,11 @@ class SOVAServer:
             # dashboard's own JS polling plus /api/scheduler/* and /api/health probes
             # would otherwise write an access-log line per poll forever, growing
             # journald/log files unbounded. Application logs (setup_logging's rotating
-            # file handler) are unaffected.
-            config = uvicorn.Config(app, host=self.host, port=self.port, log_level="info", access_log=False)
+            # file handler) are unaffected. log_config=None: uvicorn's own messages go through SOVA's readable
+            # console, which the lifespan sets up, not through a second format.
+            config = uvicorn.Config(
+                app, host=self.host, port=self.port, log_level="info", access_log=False, log_config=None
+            )
             try:
                 _build_ready_notifying_server(config).run()
             except KeyboardInterrupt:

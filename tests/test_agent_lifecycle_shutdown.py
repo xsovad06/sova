@@ -20,6 +20,7 @@ from sova.runs import resource as agent_resource
 from sova.runs.outcome import OutcomeValidation
 from sova.runs.pool import AgentState, ProjectAgents
 from sova.runs.resource import cancel_background_tasks
+from sova.utils.logging import _log_scope
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``). A test here that leaves a
@@ -155,8 +156,11 @@ class TestShutdownTasks:
 
     async def test_the_step_retention_sweep_prunes_each_project_in_turn(self, tmp_path: Path) -> None:
         first, second = tmp_path / "a", tmp_path / "b"
+        scopes: list[str] = []
         with patch("sova.core.output.cleanup_old_step_executions", new_callable=AsyncMock) as cleanup:
+            cleanup.side_effect = lambda *_args: scopes.append(_log_scope.get()["project_path"])
             await _step_retention_sweep([(first, 365), (second, 90)])
+        assert scopes == [str(first), str(second)]
         assert [c.args for c in cleanup.await_args_list] == [(first, 365), (second, 90)]
 
     async def test_a_watchdog_failing_to_stop_does_not_leave_the_others_running(self) -> None:

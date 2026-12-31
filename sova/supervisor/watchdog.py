@@ -31,7 +31,7 @@ from sova.db.models import OutputLine, TaskRun
 from sova.db.session import get_session
 from sova.roles.dispatcher import runs_pipeline
 from sova.utils import daemon_health
-from sova.utils.logging import get_logger
+from sova.utils.logging import bind_log_scope, get_logger, project_scope
 from sova.utils.memory import MemoryLevel, MemoryReason, memory_verdict, read_memory
 from sova.utils.process import is_process_alive
 from sova.work.feed import FeedEventSeverity, emit_safe
@@ -158,6 +158,7 @@ class AgentWatchdog:
 
     async def _run_loop(self) -> None:
         """Main loop: scan immediately (to catch runs stuck before the watchdog started), then sleep between scans."""
+        bind_log_scope(**project_scope(self._project_dir))
         daemon_health.loop_started(
             self._project_dir, daemon_health.WATCHDOG, interval_s=self._config.check_interval_seconds
         )

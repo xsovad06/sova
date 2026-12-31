@@ -23,7 +23,7 @@ from sova.config.models import PRMonitorConfig
 from sova.core.coderabbit_requests import REVIEW_COMMENT, forget_request, queue_after_refusal, request_loop_alive
 from sova.core.ownership import pr_owned_by_other
 from sova.utils import daemon_health
-from sova.utils.logging import get_logger
+from sova.utils.logging import bind_log_scope, get_logger, project_scope
 from sova.work.pr_state import ComputedPRState
 from sova.work.state import state_label
 
@@ -121,6 +121,7 @@ class PRMonitor:
 
     async def run_loop(self) -> None:
         """Main polling loop. Runs until cancelled."""
+        bind_log_scope(**project_scope(self.project_dir))
         log.info("pr_monitor.started", poll_interval=self.monitor_config.poll_interval)
         daemon_health.loop_started(
             self.project_dir, daemon_health.PR_MONITOR, interval_s=self.monitor_config.poll_interval

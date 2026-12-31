@@ -19,10 +19,10 @@ sova briefing                       # Show awareness briefing
 sova dashboard --project /path      # Start web UI at http://localhost:8111
 
 # Server management (dashboard + scheduler daemon)
-sova server start                   # Start the server
-sova server restart                 # Restart the server
+sova server start                   # Start it (-v: every log event)
+sova server restart                 # Restart it
 sova server stop                    # Stop the server
-sova server status                  # Check if server is running
+sova server status                  # Is the server running?
 sova server digest --hours 24       # Show activity summary
 sova server install-service --type systemd  # Install as system service
 

@@ -1201,7 +1201,7 @@ async def ensure_worktree_usable(
 
     missing = missing_claude_artifacts(project_dir, worktree_path)
     if missing:
-        log.warning("worktree.reuse_missing_artifacts", path=str(worktree_path), missing=missing)
+        log.info("worktree.reuse_missing_artifacts", path=str(worktree_path), missing=missing)
         dirs, files = _CLAUDE_DIRS, _CLAUDE_FILES
     else:
         # Refresh even when nothing is missing: in a project that gitignores

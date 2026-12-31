@@ -73,7 +73,7 @@ from sova.runs.validation import (
     suitability_blocked_detail,
 )
 from sova.utils.formatting import iso_utc
-from sova.utils.logging import get_logger
+from sova.utils.logging import bind_log_scope, get_logger, project_scope
 from sova.work.feed import get_feed_service
 
 router = APIRouter(prefix="/agents", tags=["agents"])
@@ -270,6 +270,7 @@ class _ConnectionManager:
             # task so it scopes only this producer's context copy. The slug is optional: an unprefixed socket
             # has none, and the services fall back to their default slug.
             set_project_context(project_dir, self._slugs.get(project_dir))
+            bind_log_scope(**project_scope(project_dir))
         last_sent: dict[str, str] = {}
         tick = 0
         # The active runs at the previous successful tick; None until the first one, which only records.
@@ -463,6 +464,7 @@ async def _run_probe(project_dir: Path | None, slug: str | None = None) -> None:
     try:
         if project_dir is not None:
             set_project_context(project_dir, slug)
+            bind_log_scope(**project_scope(project_dir))
         await run_github_probe(
             _resolve_group_project(project_dir),
             interval=_GITHUB_PROBE_INTERVAL,

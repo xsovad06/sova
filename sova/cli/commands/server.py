@@ -55,7 +55,9 @@ def _launchd_path(sova_bin: str) -> str:
     return ":".join(dict.fromkeys(dirs))
 
 
-def _start_server(project: Path | None, host: str, port: int, no_scheduler: bool, multi: bool | None) -> None:
+def _start_server(
+    project: Path | None, host: str, port: int, no_scheduler: bool, multi: bool | None, *, verbose: bool = False
+) -> None:
     """Common server startup logic."""
     from sova.scheduler.server import SOVAServer, resolve_multi_mode
 
@@ -95,6 +97,7 @@ def _start_server(project: Path | None, host: str, port: int, no_scheduler: bool
         host=host,
         port=port,
         multi_project=multi,
+        verbose_log=verbose,
     )
     server.run()
 
@@ -109,6 +112,9 @@ def start(
         Optional[bool],
         typer.Option("--multi/--no-multi", help="Multi-project mode. Auto-detected when omitted."),
     ] = None,
+    verbose: Annotated[
+        bool, typer.Option("--verbose", "-v", help="Show every log event, not only what matters.")
+    ] = False,
 ) -> None:
     """Start the SOVA server (dashboard + scheduler)."""
     from sova.scheduler.server import _is_port_listening, locate_running_server, resolve_multi_mode
@@ -127,7 +133,7 @@ def start(
         console.print(f"[yellow]Server already running (PID {existing_pid}).[/yellow]")
         raise typer.Exit(code=1)
 
-    _start_server(project, host, port, no_scheduler, multi)
+    _start_server(project, host, port, no_scheduler, multi, verbose=verbose)
 
 
 @app.command()
@@ -201,6 +207,9 @@ def restart(
         Optional[bool],
         typer.Option("--multi/--no-multi", help="Multi-project mode. Auto-detected when omitted."),
     ] = None,
+    verbose: Annotated[
+        bool, typer.Option("--verbose", "-v", help="Show every log event, not only what matters.")
+    ] = False,
 ) -> None:
     """Restart the SOVA server (stop, then start)."""
     from sova.scheduler.server import (
@@ -237,7 +246,7 @@ def restart(
     else:
         console.print("[dim]No server was running.[/dim]")
 
-    _start_server(project, host, port, no_scheduler, multi)
+    _start_server(project, host, port, no_scheduler, multi, verbose=verbose)
 
 
 @app.command()
