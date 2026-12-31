@@ -16,6 +16,8 @@ from structlog.testing import capture_logs
 from sova.config.loader import _NESTED_SECTIONS
 from sova.config.models import MemoryGuardConfig, WatchdogConfig
 from sova.config.settings_meta import GROUP_ORDER, GROUPS, META_BY_KEY
+from sova.db.models import OutputLine, TaskRun
+from sova.db.session import get_session
 from sova.supervisor.watchdog import (
     AgentWatchdog,
     AnomalySignal,
@@ -127,14 +129,29 @@ class TestDetectAnomalies:
         findings = wd._detect_anomalies(run, now, {run.id: now - timedelta(minutes=20)})
         assert [f.signal for f in findings] == [AnomalySignal.NO_OUTPUT_WARN]
 
-    @pytest.mark.parametrize("role", [None, "developer", "reviewer"])
+    @pytest.mark.parametrize(
+        ("role", "expected"),
+        [
+            ("developer", [AnomalySignal.PIPELINE_NOT_ADOPTED]),
+            ("researcher", [AnomalySignal.PIPELINE_NOT_ADOPTED]),
+            pytest.param(None, [AnomalySignal.PIPELINE_NOT_ADOPTED], id="no role counts as developer"),
+            pytest.param("", [AnomalySignal.PIPELINE_NOT_ADOPTED], id="empty role counts as developer"),
+            ("reviewer", []),
+            ("planner", []),
+            ("triage", []),
+            ("command:address-pr", []),
+            pytest.param("auditor", [], id="unknown role"),
+        ],
+    )
     @patch("sova.supervisor.watchdog.is_process_alive", return_value=True)
-    def test_non_command_run_still_killed_when_not_adopted(self, _mock_alive: MagicMock, role: str | None) -> None:
+    def test_only_a_pipeline_role_is_killed_when_not_adopted(
+        self, _mock_alive: MagicMock, role: str | None, expected: list[AnomalySignal]
+    ) -> None:
         wd = _make_watchdog(pipeline_adopt_timeout_minutes=5)
         now = datetime.now(timezone.utc)
         run = _make_run(role=role, current_step="agent", started_at=now - timedelta(minutes=10))
         findings = wd._detect_anomalies(run, now, {})
-        assert [f.signal for f in findings] == [AnomalySignal.PIPELINE_NOT_ADOPTED]
+        assert [f.signal for f in findings] == expected
 
     @patch("sova.supervisor.watchdog.is_process_alive", return_value=False)
     def test_zombie_process(self, _mock_alive: MagicMock) -> None:
@@ -360,6 +377,51 @@ class TestScanOnce:
         findings = await wd._scan_once()
         assert len(findings) == 1
         assert findings[0].signal == AnomalySignal.NO_OUTPUT_WARN
+
+    @pytest.mark.usefixtures("reset_db_rows")
+    @patch("sova.supervisor.watchdog.emit_safe")
+    async def test_scan_stops_hung_reviews_and_a_stuck_developer_but_not_a_healthy_review(
+        self, _mock_emit: MagicMock, tmp_path: Path
+    ) -> None:
+        """Every run here still holds the "agent" sentinel; only the healthy review is left running."""
+        now = datetime.now(timezone.utc)
+        dead_pid = 103
+        runs = {  # name: (role, pid, minutes since start, minutes since the last output)
+            "healthy review": ("reviewer", 101, 10, 1),
+            "silent review": ("reviewer", 102, 40, 30),
+            "dead review": ("reviewer", dead_pid, 10, 1),
+            "stuck developer": ("developer", 104, 10, 1),
+        }
+        names: dict[int, str] = {}
+        async with await get_session(project_dir=tmp_path) as session, session.begin():
+            for name, (role, pid, age, silent) in runs.items():
+                run = TaskRun(
+                    role=role,
+                    status="running",
+                    current_step="agent",
+                    pid=pid,
+                    started_at=now - timedelta(minutes=age),
+                )
+                session.add(run)
+                await session.flush()
+                names[run.id] = name
+                session.add(
+                    OutputLine(task_run_id=run.id, line_number=1, text="x", created_at=now - timedelta(minutes=silent))
+                )
+        wd = AgentWatchdog(config=_make_config(), project_dir=tmp_path, memory_guard=MemoryGuardConfig(enabled=False))
+
+        with (
+            patch("sova.supervisor.watchdog.is_process_alive", side_effect=lambda pid: pid != dead_pid),
+            # Imported inside _kill_agent(), so patched where it is defined.
+            patch("sova.runs.lifecycle.stop_agent", new_callable=AsyncMock) as mock_stop,
+        ):
+            await wd._scan_once()
+
+        assert {names[c.kwargs["run_id"]]: c.kwargs["cause"] for c in mock_stop.await_args_list} == {
+            "silent review": "no_output_kill",
+            "dead review": "zombie_process",
+            "stuck developer": "pipeline_not_adopted",
+        }
 
     @patch("sova.supervisor.watchdog.emit_safe")
     @patch("sova.supervisor.watchdog.is_process_alive", return_value=True)

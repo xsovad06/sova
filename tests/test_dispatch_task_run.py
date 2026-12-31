@@ -26,10 +26,8 @@ from sova.db.session import get_session
 from sova.llm.models import CostSource, LLMResult
 from sova.roles import dispatcher
 from sova.roles.base import AgentRole, RoleResult, TaskAssessment
-from sova.roles.dispatcher import dispatch
-from sova.roles.planner import PlannerRole
-from sova.roles.reviewer import ReviewerRole
-from sova.roles.triage import TriageRole
+from sova.roles.dispatcher import BUILTIN_ROLE_NAMES, dispatch, runs_pipeline
+from sova.runs.lifecycle import ENGINE_WRITER_ROLES
 
 pytestmark = pytest.mark.usefixtures("reset_db_rows")
 
@@ -168,7 +166,7 @@ class TestDispatchOpensTaskRun:
         assert await _runs() == []
 
     def test_only_the_engine_roles_record_their_own_run(self) -> None:
-        assert not any(role.creates_own_task_run for role in (ReviewerRole, TriageRole, PlannerRole))
+        assert {name for name in BUILTIN_ROLE_NAMES if runs_pipeline(name)} == ENGINE_WRITER_ROLES
 
 
 class TestTerminalReviewerRunIsRecorded:

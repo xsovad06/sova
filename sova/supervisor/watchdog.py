@@ -1,12 +1,12 @@
 """Agent watchdog: detects stuck, zombie, and bypassed agent processes.
 
 Runs as a background asyncio task inside the dashboard lifespan.
-Periodically scans active TaskRun records, detects four anomaly types
-(pipeline not adopted, no output, step timeout, zombie process), and
-takes corrective action (warn via feed event, kill via stop_agent).
+Periodically scans active TaskRun records, detects five anomaly types
+(pipeline not adopted, no output, step timeout, zombie process, memory
+pressure), and takes corrective action (warn via feed event, kill via stop_agent).
 
-Killed agents flow through the existing _wait_and_finalize -> _schedule_retry()
-path for auto-retry. The watchdog never independently retries.
+A killed run is closed by _wait_and_finalize() (sova/runs/finalize.py); the
+watchdog never restarts one.
 """
 
 from __future__ import annotations
@@ -29,12 +29,12 @@ from sova.core.output import FULL_CHECK_LINE_PREFIX
 from sova.core.state import TASK_RUN_TERMINAL
 from sova.db.models import OutputLine, TaskRun
 from sova.db.session import get_session
+from sova.roles.dispatcher import runs_pipeline
 from sova.utils import daemon_health
 from sova.utils.logging import get_logger
 from sova.utils.memory import MemoryLevel, MemoryReason, memory_verdict, read_memory
 from sova.utils.process import is_process_alive
 from sova.work.feed import FeedEventSeverity, emit_safe
-from sova.work.state import COMMAND_PREFIX
 
 log = get_logger(component="supervisor.watchdog")
 
@@ -315,12 +315,12 @@ class AgentWatchdog:
         return findings
 
     def _check_pipeline_not_adopted(self, run: TaskRun, now: datetime) -> WatchdogFinding | None:
-        """Kill if pipeline was never adopted within timeout.
+        """Kill if a pipeline role never adopted its pipeline within timeout.
 
-        A command run (`command:*` role) holds the "agent" sentinel for its whole life,
-        so it is left to the zombie and no-output checks instead of being killed here.
+        Any other run (a review, a plan, a triage, a `command:*` run) holds the "agent" sentinel while it
+        works, so it is left to the zombie and no-output checks. A run with no role counts as a developer.
         """
-        if (run.role or "").startswith(COMMAND_PREFIX):
+        if not runs_pipeline(run.role or "developer"):
             return None
         if run.started_at is None:
             return None

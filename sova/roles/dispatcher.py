@@ -104,6 +104,12 @@ def list_roles() -> list[AgentRole]:
     return [cls() for cls in _ROLES.values()]
 
 
+def runs_pipeline(role_name: str) -> bool:
+    """Whether a run stored as *role_name* runs a step pipeline; False for a command run or an unknown role."""
+    role_cls = _ROLES.get(role_name)
+    return role_cls is not None and role_cls.creates_own_task_run
+
+
 async def get_role_async(name: str, *, config: RolesConfig | None = None) -> AgentRole:  # NOSONAR(S7503)
     """``get_role()`` for async callers: the built-in role *name* resolves to, with no I/O.
 
