@@ -190,10 +190,10 @@ _SUBSTITUTIONS: list[tuple[re.Pattern[str], _Replacement]] = [
     # "execute fenced bash blocks literally" contract would try to run.
     (
         re.compile(
-            r"(?P<indent>[ \t]*)if sova checks should-skip \"\{\{\s*(?P<cmd>(?:fast_)?check_cmd)\s*\}\}\"; then\n"
+            r"(?P<indent>[ \t]*)if sova checks should-skip \{\{\s*(?P<cmd>(?:fast_)?check_cmd)_q\s*\}\}; then\n"
             r"[ \t]*echo \"[^\"\n]*\"\n"
             r"[ \t]*else\n"
-            r"[ \t]*\{\{\s*(?P=cmd)\s*\}\} && \{ sova checks record \"\{\{\s*(?P=cmd)\s*\}\}\" --passed "
+            r"[ \t]*\{\{\s*(?P=cmd)\s*\}\} && \{ sova checks record \{\{\s*(?P=cmd)_q\s*\}\} --passed "
             r"\|\| true; \}\n"
             r"[ \t]*fi\n"
         ),

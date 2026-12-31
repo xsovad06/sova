@@ -401,8 +401,8 @@ class TestCanonicalCommandCallSites:
         "pr": "check_cmd",
     }
     GUARDED_BLOCK = (
-        'if sova checks should-skip "{{ %s }}"; then',
-        '{{ %s }} && { sova checks record "{{ %s }}" --passed || true; }',
+        "if sova checks should-skip {{ %s_q }}; then",
+        "{{ %s }} && { sova checks record {{ %s_q }} --passed || true; }",
     )
 
     @staticmethod

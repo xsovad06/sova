@@ -213,10 +213,10 @@ This command runs as a headless agent. You MUST execute every step below through
 
    a. Run the project's fast check, skipping only when an identical check already passed earlier in this autonomous pipeline cycle for this exact worktree state (never outside the autonomous pipeline):
       ```bash
-      if sova checks should-skip "{{ fast_check_cmd }}"; then
+      if sova checks should-skip {{ fast_check_cmd_q }}; then
         echo "Check already passed for this worktree state earlier in the pipeline cycle; skipping re-run."
       else
-        {{ fast_check_cmd }} && { sova checks record "{{ fast_check_cmd }}" --passed || true; }
+        {{ fast_check_cmd }} && { sova checks record {{ fast_check_cmd_q }} --passed || true; }
       fi
       ```
       A check that runs must pass before proceeding: fix a failure and run the block again. If the output says `NOT RUN` (another full check was running on this machine), do not run the block again: run only the tests for the files you changed, fix any failure before proceeding, and report the check as not run, never as passing. The whole suite for the fixed head runs in CI.

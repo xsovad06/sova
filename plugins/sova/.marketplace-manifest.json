@@ -1,10 +1,10 @@
 {
   "version": "0.2.0",
   "source_hashes": {
-    "sova/commands/data/commands/develop.md": "6c801d3dcb4e4c3de4dddb4494fa845a8ebb4fd74d96fcf00ea2e55b30f4d05b",
+    "sova/commands/data/commands/develop.md": "07550f058a59f129ac840b799b788f698faa3bedac3ac3cc5bd8c7e4605935b5",
     "sova/commands/data/commands/spec.md": "2f3f8b4fcb03ad1c50d0070c9a6534391e7323f9be1b4414d723cf4f0f9b10a3",
-    "sova/commands/data/commands/review.md": "ff02ef378b9a8b1987f0b021a64147c9d43b24ae4bea196820805c0732245fe6",
-    "sova/commands/data/commands/pr.md": "173066e0a3bbb9cfe44479fad60b4ca6914b2d039133dd9dd7afc6e9b551a595",
+    "sova/commands/data/commands/review.md": "2846c27fbfc22215a3ebbb06ce54b2219c97bcd11546a06f2e0922e80733331a",
+    "sova/commands/data/commands/pr.md": "5786163060a18e007f301cfb55656779582ec9988ad7efd1754e19784dfe55d4",
     "sova/commands/data/commands/debug.md": "a8c97223a8140652710873bcd7eb8a0e5918270d73ef3e0a5b2b9a6429d51417",
     "sova/commands/data/commands/test.md": "c2bf1d035f053d05e1f0abf340f1aa28162df02799d8da8fc3ed002fd63e6b08"
   }

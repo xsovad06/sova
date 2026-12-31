@@ -50,6 +50,9 @@ SELF_VARIABLES: dict[str, str] = {
     # runs this in /develop, /simplify, /review and /address-pr; the whole suite runs once in DevelopStep's own
     # gate, in /pr and in CI, all through check_cmd.
     "fast_check_cmd": "make check-fast",
+    # Derived by build_variables(), which ignores these two; pinned only so the placeholders count as known.
+    "check_cmd_q": "'make check'",
+    "fast_check_cmd_q": "'make check-fast'",
     "test_cmd": "make test",
     "lint_cmd": "make lint",
     "format_cmd": "make format",

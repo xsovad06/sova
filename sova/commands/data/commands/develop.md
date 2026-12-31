@@ -89,10 +89,10 @@ Check CLAUDE.md, AGENTS.md or the Makefile for build steps like these, and run e
 
 Run the project's fast check, skipping only when an identical check already passed earlier in this autonomous pipeline cycle for this exact worktree state (a no-op outside the autonomous pipeline: `sova checks should-skip` only ever reports a skip there):
 ```bash
-if sova checks should-skip "{{ fast_check_cmd }}"; then
+if sova checks should-skip {{ fast_check_cmd_q }}; then
   echo "Check already passed for this worktree state earlier in the pipeline cycle; skipping re-run."
 else
-  {{ fast_check_cmd }} && { sova checks record "{{ fast_check_cmd }}" --passed || true; }
+  {{ fast_check_cmd }} && { sova checks record {{ fast_check_cmd_q }} --passed || true; }
 fi
 ```
 
