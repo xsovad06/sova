@@ -112,7 +112,7 @@ Review across these dimensions, in priority order. Reference `AGENTS.md` and `.c
 
 **Recorded mistakes first.** If the project keeps a mistakes list (`.claude/agent-memory/common-mistakes.md`, or the mistakes section of `.claude/agent-memory/cookbook.md`), read it and check the diff against every entry before the dimensions below. A diff that repeats a recorded mistake is a finding scored at least 6/10, citing the entry.
 
-**Most-repeated rules.** Run `sova retro top-rules --limit 3` (JSON: `label`, `text`, `note`); name what in the diff each `text` applies to (or that nothing does) and check it, in the review summary. A violation scores at least 6/10, citing the rule. `[]` or no `sova` on PATH: skip and say so in the summary. A non-zero exit or unparsable output: report "could not read the repeated rules" there. A `note` means no text: say so, never invent it.
+**Most-repeated rules.** Run `sova retro top-rules --limit 3` (JSON: `label`, `text`); name what in the diff each `text` applies to (or that nothing does) and check it, in the review summary. A violation scores at least 6/10, citing the rule. `[]` or no `sova` on PATH: skip and say so in the summary. A non-zero exit or unparsable output: report "could not read the repeated rules" there.
 
 ### Security (Critical)
 - Auth/permission checks correct?

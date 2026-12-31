@@ -407,10 +407,10 @@ class TestRetroTopRulesCli:
         result = runner.invoke(retro_app, ["top-rules", "--limit", "3"])
 
         assert result.exit_code == 0
-        assert [(rule["label"], rule["text"], rule["note"]) for rule in json.loads(result.stdout)] == [
-            ("A", "- **A**: text a", None),
-            ("C", "- **C**: rule text", None),
-            ("D", "- **D**: rule text", None),
+        assert [(rule["label"], rule["text"]) for rule in json.loads(result.stdout)] == [
+            ("A", "- **A**: text a"),
+            ("C", "- **C**: rule text"),
+            ("D", "- **D**: rule text"),
         ]
 
     @pytest.mark.parametrize("labels", [[], ["A"]], ids=["none", "fewer than the limit"])
