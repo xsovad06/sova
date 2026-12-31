@@ -1091,7 +1091,7 @@ async def walk_model_chain(
 
     if last_error is None:  # pragma: no cover (the loop always returns or sets it)
         raise LLMInvocationError("Model fallback chain produced no attempt")
-    log.error("llm.fallback.exhausted", chain=[str(m) for m in chain], error=str(last_error)[:200])
+    log.error("llm.fallback.exhausted", chain=[str(m) for m in chain], role=current_role(), error=str(last_error)[:200])
     note_content_filtered_models(last_error, filtered_models)
     raise last_error
 

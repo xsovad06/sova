@@ -121,6 +121,8 @@ _CONFIGURATION_PATTERNS: tuple[str, ...] = ("sova_configuration_error",)
 _MODEL_UNAVAILABLE_PATTERNS: tuple[str, ...] = (
     "is not available",
     "not_available",
+    # OpenAI's 403 for a key whose project may not use the model, which LiteLLM raises as a plain APIError.
+    "does not have access to model",
 )
 
 # The leading space in " 429" avoids false positives on file paths and port
@@ -281,6 +283,8 @@ def classify_exception(exc: BaseException) -> type[LLMError]:
         return CredentialRejectedError
     if _is_credential_failure(exc):
         return ConfigurationError
+    if _is_exhausted_quota(exc):
+        return BillingError
 
     for cls in type(exc).__mro__:
         mapped = _EXCEPTION_NAMES.get(cls.__name__)
@@ -315,6 +319,39 @@ def _is_credential_failure(exc: BaseException) -> bool:
         return False
     lower = str(exc).lower()
     return any(p in lower for p in _CREDENTIAL_PATTERNS)
+
+
+def _is_exhausted_quota(exc: BaseException) -> bool:
+    """Whether a 429 means the account's budget is used up (OpenAI's ``insufficient_quota``), not too many calls.
+
+    Checked ahead of the class-name table: both are a ``RateLimitError``, but waiting or another model on the same
+    account helps only the second.
+    """
+    if not any(cls.__name__ == "RateLimitError" for cls in type(exc).__mro__):
+        return False
+    text = str(exc)
+    # Only OpenAI's wording: Gemini says the same of a short-lived rate limit.
+    if "insufficient_quota" in text or (
+        getattr(exc, "llm_provider", None) == "openai" and "exceeded your current quota" in text.lower()
+    ):
+        return True
+    return _carries_exhausted_quota(exc)
+
+
+def _carries_exhausted_quota(exc: BaseException) -> bool:
+    """Whether ``code`` or ``type`` says so on *exc*, its body or a cause: LiteLLM's message drops the token."""
+    current: BaseException | None = exc
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        body = getattr(current, "body", None)
+        values = [getattr(current, "code", None), getattr(current, "type", None)]
+        if isinstance(body, dict):
+            values += [body.get("code"), body.get("type")]
+        if "insufficient_quota" in values:
+            return True
+        current = current.__cause__ or current.__context__
+    return False
 
 
 def _is_sdk_exception(exc: BaseException) -> bool:

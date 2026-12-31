@@ -378,7 +378,8 @@ REGISTRY: list[SettingMeta] = [
     SettingMeta(
         "agent.fallback_models",
         "Fallback models",
-        "Ordered list of models to try when the primary hits billing or rate-limit errors. "
+        "Ordered list of models to try when the primary hits rate-limit or model-availability errors. A used-up "
+        "budget or quota stops the run, also when a fallback belongs to another provider. "
         "Pin explicit IDs (e.g. claude-sonnet-5), not bare aliases",
         "agent",
         "list",
