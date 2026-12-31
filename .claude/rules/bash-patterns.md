@@ -45,6 +45,7 @@ main "$@"
 ## Common Gotchas
 - **Boolean short-circuit**: `some_command && echo "ok"` returns exit 1 if command fails and `set -e` is active. Use `if some_command; then ...` instead.
 - **Word splitting**: unquoted `$var` splits on spaces. Always quote.
+- **On macOS the interactive shell is zsh, not bash**: it does not split `$var`, stops on an unmatched glob (quote `--include='*.py'`), and reads `$SHA:t` as a modifier (write `${SHA}:path`). Run anything longer through `bash -c` or a script file.
 - **Subshell scope**: `var=x | while ...`. The while runs in a subshell, var changes are lost. Use process substitution: `while ... done < <(command)`.
 - **readlink -f**: not available on macOS by default. Use `cd "$(dirname "$0")" && pwd` pattern instead.
 - **Arrays**: `"${arr[@]+"${arr[@]}"}"` for safe expansion of potentially empty arrays.

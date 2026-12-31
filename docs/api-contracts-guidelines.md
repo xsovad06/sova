@@ -416,6 +416,8 @@ Stream parsing in `sova/runs/output.py`:
 - `result`: extract cost for tracking
 - Malformed lines: return raw text (graceful degradation)
 
+In a prompt built with `str.format()`, double every literal JSON brace, and escape braces in user text before inserting it.
+
 ## Handoff Models
 
 Two Pydantic models for inter-agent state (`sova/ipc/handoff.py`):
@@ -423,6 +425,7 @@ Two Pydantic models for inter-agent state (`sova/ipc/handoff.py`):
 **HandoffAction**: button definition:
 - `id`, `label`, `style` (`approve|neutral|danger`), `mode` (`agent|claude-command|shell`)
 - `command`, `args`, `auto_execute`
+- Match an action on any of `id`, `action`, `command` or `label` (`_matches_action()`); every consumer uses the same set
 
 **DashboardHandoff**: file-based state:
 - `source`, `status` (`awaiting_action|completed|failed`), `issue`, `pr_number`

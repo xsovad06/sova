@@ -65,8 +65,7 @@ This project uses **GitHub Issues** with a project board.
 1. Pick an open issue
 2. Create feature branch: `feat/<name>`, `fix/<name>`, or `refactor/<name>`
 3. Develop using TDD approach (`/develop`, `/test`)
-4. PR links to issue via `Closes #<number>`
-5. After merge: run `/after-merge`
+4. After merge: run `/after-merge`
 
 ## Key Conventions
 
@@ -133,7 +132,6 @@ The `ci` type is scopeless (repo-wide infrastructure); all other types require a
 
 Examples:
 - `feat(adapters): add Linear task source adapter`
-- `fix(dashboard): correct cost tracking calculation`
 - `ci: add invariants job to CI pipeline`
 
 ### Silent Reverts
@@ -143,8 +141,9 @@ Examples:
 
 ### Pull Requests
 - Always assign PRs to the configured `github_user` (`sova config get github_user`)
-- Link to issue via `Closes #<number>` in PR body
-- Never include "Generated with Claude Code" or similar AI branding in PR descriptions
+- Link the issue in the PR body: `Closes #<number>`, or `Part of #<number>` while work stays open on it
+- One PR for related changes in one area. Before filing an issue, add the work to an open one that fits
+- Fix every relevant review finding, low severity too; decline only a false positive, with its reason
 - Include a Test Plan section
 
 ### Agent Autonomy Boundaries
@@ -181,11 +180,10 @@ Examples:
 Agents chain autonomously (Developer -> Reviewer -> Developer -> Reviewer); `pipeline.max_address_review_cycles` (default 3, 0=unlimited) caps address cycles per PR, then the PR resolves to `PR_REVIEW_EXHAUSTED` with Integrate (full entry: docs/architecture-deep-dive.md, "Role Chaining and the Address-Review Budget").
 
 ## Development Workflow
-- **SSH**: repo-level `core.sshCommand` is configured for the personal key
 - **Before any push**: ask the user for explicit approval
 - **After any merge**: run `/after-merge` (pull main, delete branches, clean worktrees)
 - **Before creating PR**: run `/review` (lint, test, review changes)
-- **Commit policy**: no fix-on-fix, no separate doc commits for changes in the same PR. Use `/rearrange-commits` before pushing.
+- **Commits**: tidy them with `/rearrange-commits` before pushing
 
 ## Agentic Workflow Commands
 
