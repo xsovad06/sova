@@ -9,7 +9,8 @@ Two ways out of this module:
   `state_color()`, `stage_label()`, ...), which attaches the label and token to each API row;
 - `display_payload()` is what `base.html` emits once per page as `window.SOVA_DISPLAY`, for the values a page
   script labels or colours itself (run and step status, steps, lifecycle phases, complexity, spec status, queue actions,
-  issue types, suitability modes, Settings sync statuses, supervisor decision log entries, priorities, kinds of run).
+  issue types, suitability modes, Settings sync statuses, supervisor decision log entries, a plan's waiting kinds,
+  priorities, kinds of run).
 
 Every value table, priorities included, has the one entry shape `{label, color}`, read on the client by
 `displayEntry(table, value)`; an entry may add a `tag` (`Display`), and a priority adds its `rank` and `icon`. Steps
@@ -207,6 +208,8 @@ VARIANT_ACTIONS: dict[str, dict[str, str]] = {"developer": {"address_review": "a
 
 # --- Values page scripts label or colour themselves (emitted as window.SOVA_DISPLAY) --------------------------------
 
+_IN_PROGRESS = "In progress"
+
 # A run's status: TaskStatus values (sova.core.state), interrupted and stopped included, and an oversight cycle's
 # error (OversightRunStatus). Active statuses are green, the three that wait on something outside
 # the run peach. Every run status pill and badge reads this table, the Work board's last run and the Oversight runs
@@ -216,7 +219,7 @@ RUN_STATUSES: dict[str, Display] = {
     "running": Display("Running", "green"),
     "assessing": Display("Assessing", "green"),
     "researched": Display("Researched", "green"),
-    "in_progress": Display("In progress", "green"),
+    "in_progress": Display(_IN_PROGRESS, "green"),
     "developing": Display("Developing", "green"),
     "reviewing": Display("Reviewing", "green"),
     "committing": Display("Committing", "green"),
@@ -282,7 +285,7 @@ STEP_STATUSES: dict[str, Display] = {
     "error": Display("Error", "red"),
     "gate_failed": Display("Gate failed", "yellow"),
     "running": Display("Running", "blue"),
-    "in_progress": Display("In progress", "blue"),
+    "in_progress": Display(_IN_PROGRESS, "blue"),
     "skipped": Display("Skipped", "gray-dim"),
 }
 
@@ -385,6 +388,16 @@ DECISION_EVENTS: dict[str, Display] = {
     "decision": Display("decision", "blue"),
 }
 
+# Why an issue is in a plan's waiting list (sova.core.planning.WaitingKind), in the order the plan card counts them.
+# In progress has the Work board's Running colour, and Blocked the colour of "what it waits for" on a card.
+PLAN_WAITING: dict[str, Display] = {
+    "progress": Display(_IN_PROGRESS, "yellow"),
+    "hold": Display("On hold", "gray"),
+    "blocked": Display("Blocked", "peach"),
+    "unplaced": Display("Not placed", "gray-dim"),
+    "other": Display("Other", "gray-dim"),
+}
+
 # Priority levels (sova.adapters.priority.Priority), most to least urgent; the payload adds each level's rank and icon
 # stem. The colour is the supervisor graph's priority stripe, and follows the tracker icons beside it: blocker and
 # critical share red, as their icons share one colour.
@@ -412,6 +425,7 @@ _PAGE_TABLES: dict[str, dict[str, Display]] = {
     "sync_statuses": SYNC_STATUSES,
     "decision_actions": DECISION_ACTIONS,
     "decision_events": DECISION_EVENTS,
+    "plan_waiting": PLAN_WAITING,
 }
 
 
