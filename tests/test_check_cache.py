@@ -392,11 +392,12 @@ class TestSeededOutputs:
 class TestCanonicalCommandCallSites:
     """The reuse contract lives in markdown, so the markdown is what has to hold it."""
 
-    # The three agent-facing commands run the configured fast check; pr.md keeps the full one.
+    # The agent-facing commands run the configured fast check; pr.md keeps the full one.
     CALL_SITES = {
         "develop": "fast_check_cmd",
         "simplify": "fast_check_cmd",
         "review": "fast_check_cmd",
+        "address-pr": "fast_check_cmd",
         "pr": "check_cmd",
     }
     GUARDED_BLOCK = (

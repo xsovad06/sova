@@ -108,7 +108,7 @@ the project's CI-equivalent check command (see its Makefile, package.json script
 
 That command is only as complete as the project configured it: if it is not the same target CI runs, also run the CI steps it omits (read the CI workflow file).
 
-If the output says `NOT RUN` (another full check was running on this machine), the tests neither passed nor failed: do not run the block again, run only the tests for the files you changed, and report the full check as not run, never as passing.
+If the output says `NOT RUN` (another full check was running on this machine), the tests neither passed nor failed: do not run the block again, run only the tests for the files you changed, fix any failure before proceeding, and report the full check as not run, never as passing.
 
 If any check fails, fix and re-run (up to 3 attempts).
 

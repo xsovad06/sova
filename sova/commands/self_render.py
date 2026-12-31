@@ -47,8 +47,8 @@ log = get_logger(component="commands.self_render")
 SELF_VARIABLES: dict[str, str] = {
     "check_cmd": "make check",
     # The linters plus only the tests the branch's changes select (scripts/affected_tests.py, #1695). An agent
-    # runs this in /develop, /simplify and /review; the whole suite runs once in DevelopStep's own gate, in /pr
-    # and in CI, all through check_cmd.
+    # runs this in /develop, /simplify, /review and /address-pr; the whole suite runs once in DevelopStep's own
+    # gate, in /pr and in CI, all through check_cmd.
     "fast_check_cmd": "make check-fast",
     "test_cmd": "make test",
     "lint_cmd": "make lint",

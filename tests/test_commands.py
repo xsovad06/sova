@@ -209,6 +209,16 @@ class TestTemplates:
         assert variables["arguments"] == "$ARGUMENTS"
         assert render_command("Task: {{ arguments }}\n", variables) == "Task: $ARGUMENTS\n"
 
+    @pytest.mark.parametrize(("fast", "expected"), [("make quick", "make quick"), ("", "make everything")])
+    def test_address_pr_runs_the_guarded_fast_check(self, fast: str, expected: str) -> None:
+        cfg = ProjectConfig(check_cmd="make everything", fast_check_cmd=fast)
+        body = (get_canonical_dir() / "address-pr.md").read_text(encoding="utf-8")
+        step = render_command(body, build_variables(cfg)).split("   a. Run the project's fast check")[1]
+        step = step.split("   b. Record the fork point")[0]
+
+        assert f'if sova checks should-skip "{expected}"; then' in step
+        assert f'{expected} && {{ sova checks record "{expected}" --passed || true; }}' in step
+
 
 class TestFenceAwareProse:
     """split_fenced_lines()/dedash_prose(): the shared code-vs-prose split both renderers rely on."""
