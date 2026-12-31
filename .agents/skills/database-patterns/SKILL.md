@@ -36,7 +36,9 @@ SQLAlchemy `JSON` defaults to `none_as_null=False`. Python `None` becomes JSON `
 
 ```python
 _TERMINAL = frozenset({TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.REJECTED})  # state machine
-TASK_RUN_TERMINAL = frozenset({"done", "failed", "rejected", "interrupted"})  # DB queries
+TASK_RUN_TERMINAL = frozenset(
+    {"done", "failed", "rejected", "interrupted", "paused", "awaiting_approval", "stopped"}
+)  # DB queries, sova/core/state.py
 ```
 Use `TASK_RUN_TERMINAL` for DB queries. Always guard finalization:
 ```python
@@ -54,4 +56,4 @@ if task_run.status in TASK_RUN_TERMINAL:
 
 ## Multi-Project
 
-`get_session(project_dir=...)` routes to per-project engine. Each project gets its own `.Codex/sova.db`.
+`get_session(project_dir=...)` routes to per-project engine. Each project gets its own `.claude/sova.db`.

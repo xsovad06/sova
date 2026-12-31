@@ -13,7 +13,7 @@ Read this skill BEFORE writing any template HTML, CSS, or frontend JavaScript un
 Before making changes, read these:
 
 1. `sova/dashboard/static/style.css`: CSS variables (Catppuccin Mocha), component classes
-2. `sova/dashboard/templates/_head.html`: shared Tailwind config (centralized)
+2. `tailwind.config.js` (repo root): Tailwind config. Run `make css` after adding or removing a class: the page loads a prebuilt file
 3. `sova/dashboard/templates/_icons.html`: SVG icon macro (Heroicons v2 outline)
 4. `sova/dashboard/templates/_components.html`: Jinja2 component macros (stat_card, card_header)
 5. `docs/design-system.md`: full design system reference
@@ -186,10 +186,16 @@ Use the fuel-gauge model: a full bar means all capacity is available, an empty b
 
 ### Notifications
 - Ephemeral: `showToast(message, type)` (types: info, warning, error, success)
-- Persistent: `_addNotification(message, type)`
 
 ### Dialogs
 Never native `confirm()`/`alert()`/`prompt()`. `sovaConfirm(message, opts)` returns a Promise: `confirmClass: 'danger'` for destructive actions, `'warning'` for proceeding past a known problem, `details: [...]` lists items under the message. A page modal is template markup (`.sova-modal-backdrop` with `hidden`, `.sova-modal-dialog` and the `.sova-modal-header|body|footer` layout) opened and closed with `sovaModalOpen(backdrop, opts)` / `sovaModalClose(backdrop, reason)`, which own Escape, backdrop click, the Tab trap, focus return, ARIA and the fade; never a hand-written `fixed inset-0` overlay (docs/design-system.md, "Modal Dialogs").
+
+### Owl avatar
+Never clip the SOVA owl into a circle: the circle is a backdrop and the ears overflow it. Use `owl_avatar(size)` or `owlAvatarHtml(size)` (docs/design-system.md, "Owl Avatar").
+
+### Clickable containers and removed pages
+- Never nest `<a>` tags: a link inside a clickable container needs a non-anchor container.
+- When removing a page, update its redirect, `NAV_PAGES`, in-page links, the page counts in the docs and both `visual-audit` skill copies, and delete helpers only that page called.
 
 ## 7. AI-Tell Detection
 
@@ -211,7 +217,7 @@ Common patterns that reveal AI-generated code:
 `base.html` swaps the sidebar for a top bar, a tab bar with the owl in its centre and a More sheet; side panels become full-screen sheets (docs/design-system.md, "Phone Shell").
 
 - A new page goes in `NAV_PAGES` (`sova/dashboard/navigation.py`): the sidebar, the tab bar and the More sheet all render from it. Never hand-write a nav link in a template.
-- Nothing scrolls the page sideways at 390 px: a wide table scrolls inside its own box (`max-md:overflow-x-auto` where the box is missing, so 768 px and wider keep their layout), and a header row that cannot fit wraps below 768 px only (`max-md:flex-wrap`), leaving the desktop layout as it was.
+- Check every UI change at 375 px, 425 px and a desktop width, with long labels and a running card in the data. Nothing scrolls the page sideways: a wide table scrolls inside its own box (`max-md:overflow-x-auto` where the box is missing, so 768 px and wider keep their layout), and a header row that cannot fit wraps below 768 px only (`max-md:flex-wrap`), leaving the desktop layout as it was.
 - Controls are at least 44 px tall and text fields use 16 px text under 768 px; the shared classes do this, so a page rule must not shrink them back.
 - Height uses `dvh`, never `vh`, and anything fixed to an edge pads itself with `env(safe-area-inset-*)`.
 - A tooltip is hover help only: on a touch screen it shows on keyboard focus, so never put information only in a tooltip.
@@ -246,5 +252,5 @@ Before delivering UI work:
 - [ ] No scroll-triggered animations
 - [ ] Tooltips use `data-tooltip`, not native `title`
 - [ ] No AI-tell patterns (side-stripes, gradient text, identical triplets)
-- [ ] At 390 px the page does not scroll sideways and its controls are 44 px tall; at 768 px and wider it is unchanged
+- [ ] At 375 and 425 px the page does not scroll sideways, no label leaves its card and controls are 44 px tall; at 768 px and wider it is unchanged
 - [ ] No emojis, no placeholder text, no AI cliches

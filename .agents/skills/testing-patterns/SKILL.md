@@ -82,6 +82,7 @@ Call `create_app()` yourself only for an app built differently (build-time env o
 - **`MagicMock(name="foo")` sets repr, not `.name`**: `name=` is a reserved constructor arg. Assign after construction: `mock = MagicMock(); mock.name = "foo"`.
 - **Spawn mock functions must use `**kwargs`**: `async def _capture_spawn(prompt, cwd, **kwargs)` absorbs new parameters without breaking when `spawn()` gains kwargs.
 - **`TaskRun` uses `started_at`, not `created_at`**: most ORM models use `created_at`, but `TaskRun` uses `started_at`/`ended_at`. Referencing `TaskRun.created_at` raises `AttributeError` silently swallowed by broad `except Exception`.
+- **Never let a mocked `Path` reach `/`**: the result's `str()` becomes a real file named `<MagicMock ...>` once something creates it. Return real `tmp_path` entries instead.
 
 ## Running
 
