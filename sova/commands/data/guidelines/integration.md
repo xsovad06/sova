@@ -29,8 +29,8 @@ await run("gh", "pr", "view", ..., env=env)
 
 ### Common Gotchas
 
-- **`GH_TOKEN` env var overrides `gh auth switch`**: unset it before switching accounts
-- **`gh auth switch` does not persist across subprocesses**: inject token per-call
+- **Never run `gh auth switch` from code or an agent**: it changes the active account for every session and project on the machine, and a set `GH_TOKEN` still wins over it. Instead, pass the token per call
+- **An empty `GH_TOKEN` counts as unset**: `gh` falls back to the active account, so a shell line that sets it from `gh auth token` must stop when that command fails
 - **`gh pr create` returns plain text (URL), not JSON**: parse PR number from the URL path
 
 ### JSON Parsing

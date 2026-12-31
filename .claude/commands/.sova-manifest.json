@@ -2,7 +2,7 @@
   "version": 1,
   "commands": {
     "address-pr.md": {
-      "hash": "0020f980c9529e38",
+      "hash": "dcfd2930a09fcea6",
       "managed": true
     },
     "after-merge.md": {
@@ -30,7 +30,7 @@
       "managed": true
     },
     "develop-full.md": {
-      "hash": "30372e652e260a60",
+      "hash": "6f1fccebcbb03864",
       "managed": true
     },
     "develop.md": {
@@ -70,11 +70,11 @@
       "managed": true
     },
     "pr.md": {
-      "hash": "66374787d4c3efa5",
+      "hash": "2330d2ae32367d89",
       "managed": true
     },
     "rearrange-commits.md": {
-      "hash": "973c7921a8d4368b",
+      "hash": "310421fd241f2c6f",
       "managed": true
     },
     "research.md": {

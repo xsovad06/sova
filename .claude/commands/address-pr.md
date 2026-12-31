@@ -38,7 +38,11 @@ This command runs as a headless agent. You MUST execute every step below through
 
 3. **Verify this is your PR and that you can push to it** (STOP if not, before any worktree or commit work happens). A STOP anywhere in this step must end the run as a failure (a non-zero exit / an incomplete-run outcome), never a clean summary: the supervisor's address-cycle counter only increments on a posted `sova-addressed` marker (step 14), so a guard STOP that reports cleanly looks like "nothing to do" and the supervisor respawns `/address-pr` on the same PR every poll with no cap on it.
 
-   a. **Reconcile the GitHub account before resolving identity**, since comparing against the wrong account produces a false "not your PR": `gh auth status` must show the account the project configures as its GitHub user (for SOVA projects, `sova config get github_user` prints it). If it differs, run `gh auth switch --user <github_user>` now, before step b.
+   a. **Reconcile the GitHub account before resolving identity**, since comparing against the wrong account produces a false "not your PR": `gh auth status` must show the account the project configures as its GitHub user (for SOVA projects, `sova config get github_user` prints it). If it differs, never change the machine's active account, which other sessions and projects use. From step b on, start every shell block that calls `gh`, `git fetch` or `git push` with this line (git's `gh` credential helper reads it too; a fresh shell has lost it):
+      ```bash
+      GH_TOKEN=$(gh auth token --user "<github_user>") || exit 1; export GH_TOKEN
+      ```
+      If it finds no token, STOP and tell the user to log in to that account with `gh auth login`. Never print the token.
 
    b. Resolve your authenticated login and the PR's author, state, and head repository, and print both so the comparison in step c has an input to compare against (every shell block is fresh, so nothing here survives into the next one):
       ```bash
@@ -131,7 +135,7 @@ This command runs as a headless agent. You MUST execute every step below through
         || { echo "Dry-run push failed: STOP, the remote is unreachable on this credential" >&2; exit 1; }
       ```
 
-   f. **Verify the GitHub account** before any thread or review write: `gh auth status` must show the account the project configures as its GitHub user (for SOVA projects, `sova config get github_user` prints it). Resolving threads or dismissing reviews as the wrong account fails with FORBIDDEN after the code is already pushed. If it differs, run `gh auth switch --user <github_user>`.
+   f. **Verify the GitHub account** before any thread or review write: `gh auth status` must show the account the project configures as its GitHub user (for SOVA projects, `sova config get github_user` prints it). Resolving threads or dismissing reviews as the wrong account fails with FORBIDDEN after the code is already pushed. If it differs, start this and every later block that calls `gh`, `git fetch` or `git push` with step 3a's `GH_TOKEN` line, and STOP as it says when there is no token.
 
 5. **Classify comment sources**: Separate human reviewer comments from bot comments (e.g., `sourcery-ai[bot]`, `coderabbitai[bot]`). Both get scored the same way, but bot comments are addressed in bulk and may warrant a re-review request.
 

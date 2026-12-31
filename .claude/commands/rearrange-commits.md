@@ -76,7 +76,7 @@ type(scope): short description
 Detailed explanation of WHAT, WHY, and HOW.
 ```
 
-Types and scopes come from the project's commit format invariant (for example `invariants/commit-format.sh`) or AGENTS.md; use only those. A common set is feat, fix, refactor, test, docs, chore, ci (`ci` alone may omit the scope). Do NOT invent types such as `perf` or new scopes: pre-push hooks reject them. The scope names the directory the diff actually touches, not a semantically related area.
+Types and scopes come from the project's commit format invariant (for example `invariants/commit-format.sh`) or AGENTS.md; use only those. A common set is feat, fix, refactor, test, docs, chore, ci (`ci` alone may omit the scope). Do NOT invent other types or scopes: the pre-push hook rejects one the project does not list. The scope names the directory the diff actually touches, not a semantically related area.
 
 ### Step 4: Verify
 

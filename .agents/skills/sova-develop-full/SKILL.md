@@ -74,7 +74,7 @@ Follow the `sova-rearrange-commits` skill approach:
 1. **Separate concerns**: schema/model changes, core logic, tests, config in distinct commits.
 2. **Each commit should be self-contained** and reviewable on its own.
 3. **Commit message format**: `type(scope): description`
-   - Types and scopes: only those the project's commit format invariant or AGENTS.md lists (commonly feat, fix, refactor, test, docs, chore, ci); never invent one such as `perf`, since pre-push hooks reject it
+   - Types and scopes: only those the project's commit format invariant or AGENTS.md lists (commonly feat, fix, refactor, test, docs, chore, ci); never invent another one, since the pre-push hook rejects a type the project does not list
    - Example: `feat(auth): add token refresh endpoint`
 4. **NEVER create a single monolithic commit** with all changes.
 5. Commit messages should explain the 'why', not just the 'what'.

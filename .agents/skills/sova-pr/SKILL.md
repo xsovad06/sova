@@ -16,7 +16,7 @@ Create a pull request for the current branch using the project's standard PR tem
    echo "Base branch: $BASE"
    ```
    - **Never check out the base branch**: in a linked worktree it is usually checked out elsewhere, so `git checkout "$BASE"` fails. Rebase onto the remote-tracking ref instead.
-   - **Verify the GitHub account**: `gh auth status` must show the account the project configures as its GitHub user (for SOVA projects, `sova config get github_user` prints it). Otherwise `--assignee @me` in step 11 assigns the wrong user and later thread writes fail with FORBIDDEN. If it differs, run `gh auth switch --user <github_user>`.
+   - **Verify the GitHub account**: `gh auth status` must show the account the project configures as its GitHub user (for SOVA projects, `sova config get github_user` prints it). Otherwise `--assignee @me` in step 11 assigns the wrong user and later thread writes fail with FORBIDDEN. If it differs, never change the machine's active account, which other sessions and projects use: start every later shell block that calls `gh`, `git fetch` or `git push` (git's `gh` credential helper reads the token too) with `GH_TOKEN=$(gh auth token --user "<github_user>") || exit 1; export GH_TOKEN`. If that finds no token, STOP and tell the user to log in to that account with `gh auth login`. Never print the token.
 
 2. **Gather branch information**. These commands do not need `$BASE` and can run in parallel:
    - `git status`: check for uncommitted changes

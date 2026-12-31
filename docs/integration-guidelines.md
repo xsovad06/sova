@@ -32,8 +32,8 @@ The GitHub adapter centralizes this in a private `_gh()` method so every call in
 
 ### Gotchas
 
-- **`GH_TOKEN` env var overrides `gh auth switch`**: unset it before switching accounts
-- **`gh auth switch` does not persist across subprocesses**: use `resolve_gh_env()` per-call
+- **Never run `gh auth switch` from code or an agent**: it changes the active account for every session and project on the machine, and a set `GH_TOKEN` still wins over it. Instead, pass the token per call with `resolve_gh_env()`
+- **An empty `GH_TOKEN` counts as unset**: `gh` falls back to the active account, so a shell line that sets it from `gh auth token` must stop when that command fails
 - **`gh pr create` returns plain text (URL), not JSON**: parse PR number from the URL path
 - **`gh pr edit --title/--body` requires `read:org`/`read:discussion` scope, even for a title-only edit**: `gh pr edit` resolves suggested reviewers/labels via a GraphQL query that touches organization fields regardless of which flags you pass, so it fails the same way whether you edit title, body, or both together. The error text varies by `gh` version: sometimes the short `missing required scopes [read:org]`, sometimes a longer per-field GraphQL error naming `login`/`name`/`slug` fields and the scopes each requires. Either way, the fix is the same: use the REST API instead. `gh api -X PATCH repos/<owner>/<repo>/pulls/<number> -f title="..."` needs only `repo` scope. For the body, `-F body=@<file>` reads the value directly from a file (`-F`, capital, not `-f`) and handles multi-line markdown without any quoting or a separate `--input file.json` JSON wrapper: `gh api repos/<owner>/<repo>/pulls/<number> -X PATCH -F body=@/tmp/pr-body.md`. Combine title and body in one call by passing both flags together, or split into two calls if that is simpler to script.
 - **`gh pr merge --admin` does not bypass a ruleset**: only a repository admin can change the ruleset, and must put it back afterwards

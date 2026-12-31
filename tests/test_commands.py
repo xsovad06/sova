@@ -244,6 +244,31 @@ class TestTemplates:
         assert re.search(r"record \{\{ (fast_)?check_cmd_q \}\} --passed", restored)
         assert re.search(r"\{\{ (fast_)?check_cmd \}\} && \{", restored)
 
+    def test_no_command_switches_the_machines_github_account(self) -> None:
+        texts = {p.name: p.read_text(encoding="utf-8") for p in get_canonical_dir().glob("*.md")}
+        assert texts
+        assert [name for name, text in texts.items() if "gh auth switch" in text] == []
+
+    @pytest.mark.parametrize("command", ["address-pr.md", "pr.md"])
+    @pytest.mark.parametrize(("stub", "code", "out"), [("echo tok", 0, "tok"), ("exit 1", 1, "")])
+    def test_the_per_call_token_line_stops_without_a_token(
+        self, tmp_path: Path, command: str, stub: str, code: int, out: str
+    ) -> None:
+        """An empty GH_TOKEN counts as unset, so going on would act as the machine's active account."""
+        body = (get_canonical_dir() / command).read_text(encoding="utf-8")
+        line = re.search(r"GH_TOKEN=\$\(gh auth token .*?export GH_TOKEN", body)
+        assert line is not None
+        assert "calls `gh`, `git fetch` or `git push`" in body
+        gh = tmp_path / "gh"
+        gh.write_text(f"#!/bin/sh\n{stub}\n", encoding="utf-8")
+        gh.chmod(0o755)
+
+        script = f"{line[0]}\nsh -c 'echo $GH_TOKEN'\n"
+        env = {"PATH": f"{tmp_path}:/usr/bin:/bin"}
+        ran = subprocess.run(["bash"], input=script, env=env, capture_output=True, text=True, timeout=10)
+
+        assert (ran.returncode, ran.stdout.strip()) == (code, out)
+
 
 class TestFenceAwareProse:
     """split_fenced_lines()/dedash_prose(): the shared code-vs-prose split both renderers rely on."""
