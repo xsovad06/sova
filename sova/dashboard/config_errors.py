@@ -55,3 +55,8 @@ def load_config_or_http(loader: Callable[[], ProjectConfig], *, event: str) -> P
         return loader()
     except CONFIG_LOAD_ERRORS as exc:
         raise config_http_error(exc, event=event) from exc
+    except RuntimeError as exc:
+        # load_config() wraps a config that fails validation in one; any other RuntimeError is a bug.
+        if not isinstance(exc.__cause__, ValidationError):
+            raise
+        raise config_http_error(exc, event=event) from exc

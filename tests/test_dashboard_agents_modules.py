@@ -4842,6 +4842,8 @@ _TYPED_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", "/api/agents/issue/{issue_number}/complexity"),
     ("POST", "/api/agents/planner/create-issues"),
     ("GET", "/api/agents/planner/plan"),
+    ("PUT", "/api/supervisor/queue"),
+    ("GET", "/api/supervisor/queue"),
     ("GET", "/api/auth/status"),
     ("GET", "/api/connections"),
     ("GET", "/api/handoff"),
@@ -5194,9 +5196,11 @@ async def _open_prs_payload(tmp_path: Path) -> dict:
 
 
 async def _plan_payload(tmp_path: Path) -> dict:
-    """A stored plan with every kind of line, as the handoff file holds it."""
+    """A stored plan with every kind of line, as the card gets it."""
+    from sova.config.models import TaskSourceConfig
     from sova.core.planning import IssueFacts, PlannerFacts
-    from sova.roles.plan import PlanAnswer, build_plan, read_plan, store_plan
+    from sova.dashboard.services.planner_issue_service import plan_view
+    from sova.roles.plan import PlanAnswer, build_plan
 
     facts = PlannerFacts(
         started_at=_NOW, issues=tuple(IssueFacts(number=n, title=f"T{n}") for n in (1, 2, 3)), queue=(2,)
@@ -5210,8 +5214,7 @@ async def _plan_payload(tmp_path: Path) -> dict:
             "proposals": [{"title": "t", "description": "d"}],
         }
     )
-    store_plan(tmp_path, build_plan(answer, facts, run_id=7, goal="g"))
-    return {"plan": read_plan(tmp_path).model_dump()}
+    return {"plan": plan_view(build_plan(answer, facts, run_id=7, goal="g"), TaskSourceConfig()).model_dump()}
 
 
 # Built by the real service where the route's payload comes from one (see the builders above). The rest keep a
@@ -5244,11 +5247,21 @@ _ROUND_TRIP_PAYLOADS: dict[str, tuple[str, str, object]] = {
         "POST",
         "/api/agents/planner/create-issues",
         {
-            "created": [{"number": "12", "url": "https://t.example/12", "title": "Add docs", "dropped_labels": ["x"]}],
+            "created": [
+                {
+                    "number": "12",
+                    "url": "https://t.example/12",
+                    "title": "Add docs",
+                    "dropped_labels": ["x"],
+                    "board_warning": "no project board found",
+                }
+            ],
             "recorded": True,
         },
     ),
     "plan": ("GET", "/api/agents/planner/plan", _plan_payload),
+    "queue": ("GET", "/api/supervisor/queue", {"queue": [5, 7]}),
+    "queue-set": ("PUT", "/api/supervisor/queue", {"queue": [5, 7]}),
     "auth-status": ("GET", "/api/auth/status", _auth_status_payload),
     "auth-status-logged-out": ("GET", "/api/auth/status", _auth_logged_out_payload),
     "auth-status-misconfigured": ("GET", "/api/auth/status", _auth_misconfigured_payload),

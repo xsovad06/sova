@@ -18,6 +18,7 @@ import pytest
 
 _DASHBOARD = Path(__file__).parent.parent / "sova" / "dashboard"
 _CARDS_JS = _DASHBOARD / "static" / "js" / "pages" / "agents" / "plan-card.js"
+_ACTION_STATE_JS = _DASHBOARD / "static" / "js" / "core" / "action-state.js"
 _SUPERVISOR_PLAN_JS = _DASHBOARD / "static" / "js" / "pages" / "supervisor" / "plan.js"
 _SETTINGS_WIDGETS_JS = _DASHBOARD / "static" / "js" / "pages" / "settings" / "widgets.js"
 
@@ -27,8 +28,10 @@ pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node is a 
 # the fetch answer for the next POST to create-issues; the runner submits every proposal still offered and reports
 # what was sent, which proposals are offered afterwards and how often the plan was fetched.
 _CARDS_RUNNER = r"""
+import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-const [modDir, scenarioJson] = process.argv.slice(2);
+import vm from 'node:vm';
+const [modDir, actionState, scenarioJson] = process.argv.slice(2);
 const scenario = JSON.parse(scenarioJson);
 
 const nodes = new Map();
@@ -43,6 +46,8 @@ globalThis.document = {
   getElementById: (id) => (id === 'planner-proposals'
     ? { querySelectorAll: () => drawn().map((i) => ({ checked: true, getAttribute: () => i })) }
     : node(id)),
+  addEventListener() {},
+  querySelectorAll: () => [],
 };
 globalThis.window = {};
 globalThis.apiUrl = (p) => p;
@@ -53,10 +58,12 @@ globalThis.escapeHtml = (s) => String(s);
 globalThis.priorityIconUrl = () => '';
 globalThis.getErrorDetail = async () => 'error';
 globalThis.showToast = () => {};
+vm.runInThisContext(readFileSync(actionState, 'utf8'));
 const plan = {
   run_id: 7, started_at: '2026-12-30T10:00:00+00:00', goal: 'g', summary: 's',
   sova_track: [], operator_track: [], waiting: [], corrections: [],
-  proposals: scenario.tasks.map((t) => ({ title: t, description: 'd', priority: 'low', created_issue: '' })),
+  proposals: scenario.tasks.map((title) => (
+    { title, description: 'd', type: 'bug', priority: 'low', created_issue: '' })),
 };
 let planFetches = 0;
 const posts = [];
@@ -74,14 +81,13 @@ const settle = () => new Promise((r) => setTimeout(r, 30));
 await settle();
 const out = { steps: [] };
 for (let i = 0; i < scenario.answers.length; i++) {
-  const button = { disabled: false };
-  stubs.actions['submit-planner-issues'](button);
+  stubs.actions['submit-planner-issues']();
   // A second click while the first request is out sends nothing.
-  stubs.actions['submit-planner-issues'](button);
+  stubs.actions['submit-planner-issues']();
   await settle();
   out.steps.push({
     run: posts[i].plan_run_id,
-    sent: posts[i].tasks.map((t) => [t.title, t.proposal]),
+    sent: posts[i].tasks.map((t) => [t.title, t.type, t.proposal]),
     drawnAfter: drawn().map(Number),
   });
 }
@@ -170,11 +176,11 @@ class TestPlannerRetryAfterAPartialFailure:
             ],
         }
 
-        out = _run_node(_CARDS_RUNNER, [str(modules), json.dumps(scenario)], tmp_path)
+        out = _run_node(_CARDS_RUNNER, [str(modules), str(_ACTION_STATE_JS), json.dumps(scenario)], tmp_path)
 
         first, second = out["steps"]
-        assert first == {"run": 7, "sent": [["A", 0], ["B", 1], ["C", 2]], "drawnAfter": [1]}
-        assert second["sent"] == [["B", 1]], "the retry never re-submits a created task"
+        assert first == {"run": 7, "sent": [["A", "bug", 0], ["B", "bug", 1], ["C", "bug", 2]], "drawnAfter": [1]}
+        assert second["sent"] == [["B", "bug", 1]], "the retry never re-submits a created task"
         assert out["posts"] == 2, "a click during a request sends nothing"
         assert out["planFetches"] == 1, "the redraw needs no second read of the plan"
 

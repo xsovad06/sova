@@ -779,7 +779,11 @@ async def _execute_file_issue(proposal: Proposal, ctx: ActionContext, draft: _Dr
     # The owner comes from the new issue's URL: the server's working directory may be another project's repo.
     try:
         owner = issue_url_owner(task.url) if task.url else ""
-        outcomes = await add_issues_to_board([task.url], draft.facts["board"], repo_owner=owner) if owner else []
+        outcomes = []
+        if owner:
+            outcomes = await add_issues_to_board(
+                [task.url], draft.facts["board"], repo_owner=owner, github_user=cfg.github_user
+            )
         board = "; ".join(o.line() for o in outcomes) or "no issue URL to add to the board"
     except Exception:  # noqa: BLE001 (the issue exists, so a board crash is a warning, never a failed action)
         # A failed result would invite a re-proposal that files a duplicate.
