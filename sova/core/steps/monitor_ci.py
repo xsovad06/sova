@@ -33,10 +33,12 @@ from sova.git.operations import (
     UnknownCommitError,
     get_ci_checks,
     get_ci_checks_for_sha,
+    get_ci_checks_with_head,
     get_ci_failure_logs,
     get_pr_head_sha,
     sha_has_workflow_runs,
 )
+from sova.git.required_checks import HeadRun, PhaseError, run_hold, try_head_runs
 from sova.llm.egress import scan_and_redact
 from sova.llm.errors import format_fix_llm_failure
 from sova.llm.payload import trim_payload
@@ -199,11 +201,9 @@ class MonitorCIStep(BaseStep):
         """
         log.info("step.monitor_ci.no_new_commits", pr=ctx.pr_number)
         try:
-            checks = await get_ci_checks(
-                ctx.pr_number,
-                repo=ctx.repo,
-                github_user=ctx.config.github_user,
-            )
+            env = await resolve_gh_env(ctx.config.github_user)
+            pr_head = await get_pr_head_sha(ctx.pr_number, repo=ctx.repo, github_user=ctx.config.github_user)
+            runs, checks, _ = await self._read_pr_checks(ctx, pr_head, env)
         except (RuntimeError, OSError):
             log.warning("step.monitor_ci.existing_check_failed", exc_info=True)
             return None
@@ -221,6 +221,7 @@ class MonitorCIStep(BaseStep):
             log.info("step.monitor_ci.no_existing_checks")
             return None
 
+        hold = self._run_hold(ctx, runs, checks)
         exclude = ctx.config.ci.exclude_checks
         if exclude:
             checks = [c for c in checks if not any(pat in c.name for pat in exclude)]
@@ -243,7 +244,44 @@ class MonitorCIStep(BaseStep):
             names = ", ".join(c.name for c in failed)
             return StepResult(success=False, summary=f"CI already failed: {names}", error=f"Failed checks: {names}")
 
+        if hold:
+            log.info("step.monitor_ci.pass_held", pr=ctx.pr_number, reason=hold)
+            return None
+
         return StepResult(success=True, summary=f"All {len(checks)} CI checks already passed (no new push)")
+
+    # ------------------------------------------------------------------
+    # Workflow runs: green checks are a pass only once no run can start another job
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    async def _read_runs(
+        ctx: ExecutionContext, sha: str, env: dict[str, str] | None
+    ) -> dict[str, HeadRun] | PhaseError:
+        """The workflow runs of *sha*, or why they are unknown. Call it before reading the checks of *sha*."""
+        if not sha:
+            return PhaseError("Unable to list the workflow runs: the PR head could not be resolved")
+        return await try_head_runs(sha, repo=ctx.repo, env=env)
+
+    async def _read_pr_checks(
+        self, ctx: ExecutionContext, pr_head: str, env: dict[str, str] | None
+    ) -> tuple[dict[str, HeadRun] | PhaseError, list[CICheck] | None, str]:
+        """The workflow runs of *pr_head*, then the PR's checks and the head these are of.
+
+        A push in between leaves the runs unknown: those of one commit say nothing about the checks of another.
+        """
+        runs = await self._read_runs(ctx, pr_head, env)
+        checks, checks_head = await get_ci_checks_with_head(
+            ctx.pr_number, repo=ctx.repo, github_user=ctx.config.github_user
+        )
+        if checks is not None and pr_head and checks_head != pr_head:
+            runs = PhaseError(f"the workflow runs are of {pr_head[:8]}, but the PR head moved to {checks_head[:8]}")
+        return runs, checks, checks_head
+
+    @staticmethod
+    def _run_hold(ctx: ExecutionContext, runs: dict[str, HeadRun] | PhaseError, checks: list[CICheck]) -> str:
+        """Why *runs* keep green *checks* (those ``ci.exclude_checks`` matches included) from being a pass, or ""."""
+        return run_hold(runs, checks=checks, exclude=ctx.config.ci.exclude_checks, repo=ctx.repo)
 
     # ------------------------------------------------------------------
     # CI polling (shared between initial check and post-fix re-checks)
@@ -286,13 +324,14 @@ class MonitorCIStep(BaseStep):
         effect of a superseding push); an all-SKIPPED or all-NEUTRAL set is a
         deliberate non-blocking outcome and still passes. Falls back to the
         PR-level lookup only when the local HEAD SHA cannot be resolved; that
-        fallback is not exempt from the two-source cross-check either, since
-        it resolves the PR's current head via ``get_pr_head_sha`` to
-        corroborate against, and keeps polling (rather than passing
-        uncorroborated) when even that cannot be read.
+        fallback is not exempt from the two-source cross-check either, which
+        then corroborates against the head the lookup reports with the checks.
         Elapsed time is measured from a real monotonic clock, not by
         counting polls, so extra API round trips per iteration never drift
         the loop past ``max_wait``.
+        Green checks pass only when no workflow run of the same commit, read
+        before them, can still start a job (:meth:`_run_hold`); a failure
+        never waits for that.
         """
         poll_interval = ctx.config.ci.poll_interval
         max_wait = ctx.config.ci.max_wait
@@ -306,11 +345,18 @@ class MonitorCIStep(BaseStep):
             if not expected_sha:
                 log.warning("step.monitor_ci.head_sha_unresolved", pr=ctx.pr_number)
 
+        env = await resolve_gh_env(ctx.config.github_user)
+        pr_head = expected_sha
+        if not pr_head:
+            pr_head = await get_pr_head_sha(ctx.pr_number, repo=ctx.repo, github_user=ctx.config.github_user)
+        held = ""  # why the runs kept the last poll from being a pass; empty when its checks had not settled
         sha_short = expected_sha[:8] if expected_sha else ""
         log.info("step.monitor_ci.poll", pr=ctx.pr_number, max_wait=max_wait, expected_sha=sha_short)
 
         while elapsed < max_wait:
+            held = ""
             if expected_sha:
+                runs = await self._read_runs(ctx, expected_sha, env)
                 try:
                     checks = await get_ci_checks_for_sha(
                         expected_sha,
@@ -346,11 +392,11 @@ class MonitorCIStep(BaseStep):
                     self._write_heartbeat(ctx, msg)
                     return (StepResult(success=False, summary=msg, error=str(exc)), [])
             else:
-                checks = await get_ci_checks(
-                    ctx.pr_number,
-                    repo=ctx.repo,
-                    github_user=ctx.config.github_user,
-                )
+                runs, checks, checks_head = await self._read_pr_checks(ctx, pr_head, env)
+                if checks is not None and checks_head != pr_head:
+                    if pr_head:  # a new head has a registration window of its own
+                        grace_start = time.monotonic()
+                    pr_head = checks_head
 
             if checks is None:
                 log.warning("step.monitor_ci.fetch_failed", elapsed=elapsed)
@@ -365,6 +411,7 @@ class MonitorCIStep(BaseStep):
                 elapsed = int(time.monotonic() - start_time)
                 continue
 
+            hold = self._run_hold(ctx, runs, checks)
             exclude = ctx.config.ci.exclude_checks
             all_excluded = False
             if exclude:
@@ -376,16 +423,16 @@ class MonitorCIStep(BaseStep):
                     all_excluded = not checks
 
             if not checks:
+                held = hold
                 grace_elapsed = time.monotonic() - grace_start >= grace_period
                 if all_excluded:
-                    if grace_elapsed:
+                    if grace_elapsed and not hold:
                         # Every check on this lookup matched ci.exclude_checks: the
-                        # checks are registered, just excluded, so there is no
-                        # registration ambiguity to corroborate against a workflow
-                        # run, and the run corroboration is skipped. The grace
-                        # period itself still applies: a poll this early could be
-                        # seeing only the excluded check because the rest haven't
-                        # registered yet, not because there are no others.
+                        # checks are registered, just excluded, so only the
+                        # sha_has_workflow_runs() lookup is skipped. The grace
+                        # period and the wait for unfinished runs still apply: a
+                        # poll could be seeing only the excluded check because the
+                        # rest haven't registered yet, not because it is alone.
                         log.info("step.monitor_ci.all_checks_excluded", elapsed=elapsed, patterns=exclude)
                         return (
                             StepResult(
@@ -395,27 +442,10 @@ class MonitorCIStep(BaseStep):
                             [],
                         )
                 elif grace_elapsed:
-                    confirm_sha = expected_sha
-                    if not confirm_sha:
-                        # No local HEAD to bind to (e.g. an unresolvable
-                        # working tree): fall back to the PR's current head so
-                        # the cross-check still has a SHA to corroborate
-                        # against, rather than exempting this path from it.
-                        confirm_sha = await get_pr_head_sha(
-                            ctx.pr_number, repo=ctx.repo, github_user=ctx.config.github_user
-                        )
-                    if not confirm_sha:
-                        log.info("step.monitor_ci.no_checks_head_unresolvable", elapsed=elapsed)
-                        await self._sleep_between_polls(
-                            ctx,
-                            poll_interval,
-                            label=_CI_POLL_LABEL,
-                            elapsed=elapsed,
-                            max_wait=max_wait,
-                            progress="no checks registered yet (PR head unresolvable, retrying)",
-                        )
-                        elapsed = int(time.monotonic() - start_time)
-                        continue
+                    # With no local HEAD to bind to, the cross-check
+                    # corroborates against the head the PR-level lookup
+                    # reported the checks of.
+                    confirm_sha = expected_sha or pr_head
                     # On the PR-level fallback path (expected_sha unresolved), `checks`
                     # above is already this exact PR-level lookup, empty; reuse it
                     # instead of making _pr_confirms_no_checks() re-fetch it.
@@ -459,7 +489,7 @@ class MonitorCIStep(BaseStep):
                     label=_CI_POLL_LABEL,
                     elapsed=elapsed,
                     max_wait=max_wait,
-                    progress="no checks registered yet",
+                    progress="no checks registered yet" + (f" ({held})" if held else ""),
                 )
                 elapsed = int(time.monotonic() - start_time)
                 continue
@@ -512,13 +542,16 @@ class MonitorCIStep(BaseStep):
                         StepResult(success=False, summary=msg, error=f"No passing checks: {names}"),
                         [],
                     )
-                return (
-                    StepResult(
-                        success=True,
-                        summary=f"All {len(checks)} CI checks passed",
-                    ),
-                    [],
-                )
+                if not hold:
+                    return (
+                        StepResult(
+                            success=True,
+                            summary=f"All {len(checks)} CI checks passed",
+                        ),
+                        [],
+                    )
+                held = hold
+                log.info("step.monitor_ci.pass_held", pr=ctx.pr_number, elapsed=elapsed, reason=held)
 
             completed_count = sum(1 for c in checks if c.is_completed)
             await self._sleep_between_polls(
@@ -527,15 +560,16 @@ class MonitorCIStep(BaseStep):
                 label=_CI_POLL_LABEL,
                 elapsed=elapsed,
                 max_wait=max_wait,
-                progress=f"{completed_count}/{len(checks)} checks completed",
+                progress=f"{completed_count}/{len(checks)} checks completed" + (f", {held}" if held else ""),
             )
             elapsed = int(time.monotonic() - start_time)
 
+        reason = f" ({held})" if held else ""
         return (
             StepResult(
                 success=False,
-                summary="CI monitoring timed out",
-                error=f"Timed out after {max_wait}s",
+                summary=f"CI monitoring timed out{reason}",
+                error=f"Timed out after {max_wait}s{reason}",
             ),
             [],
         )
@@ -543,7 +577,9 @@ class MonitorCIStep(BaseStep):
     async def _check_ci_on_resume(self, ctx: ExecutionContext) -> StepResult | None:
         """On resume, check CI once. Return a result if CI already completed, else None to continue polling."""
         expected_sha = await self._get_local_head_sha(ctx)
+        env = await resolve_gh_env(ctx.config.github_user)
         if expected_sha:
+            runs = await self._read_runs(ctx, expected_sha, env)
             try:
                 checks = await get_ci_checks_for_sha(
                     expected_sha,
@@ -555,13 +591,11 @@ class MonitorCIStep(BaseStep):
                 return None
         else:
             log.warning("step.monitor_ci.head_sha_unresolved", pr=ctx.pr_number)
-            checks = await get_ci_checks(
-                ctx.pr_number,
-                repo=ctx.repo,
-                github_user=ctx.config.github_user,
-            )
+            pr_head = await get_pr_head_sha(ctx.pr_number, repo=ctx.repo, github_user=ctx.config.github_user)
+            runs, checks, _ = await self._read_pr_checks(ctx, pr_head, env)
         if checks is None or not checks:
             return None
+        hold = self._run_hold(ctx, runs, checks)
         exclude = ctx.config.ci.exclude_checks
         if exclude:
             checks = [c for c in checks if not any(pat in c.name for pat in exclude)]
@@ -583,6 +617,9 @@ class MonitorCIStep(BaseStep):
                 summary=f"CI checks completed without any passing: {names}",
                 error=f"No passing checks: {names}",
             )
+        if hold:
+            log.info("step.monitor_ci.pass_held", pr=ctx.pr_number, reason=hold)
+            return None
         return StepResult(success=True, summary=f"CI already passed (resumed after interruption, {len(checks)} checks)")
 
     @staticmethod
@@ -644,9 +681,8 @@ class MonitorCIStep(BaseStep):
 
         *pr_checks*, when given, is used in place of a fresh PR-level
         lookup: passed only by ``_poll_ci()``'s PR-level fallback path,
-        where the caller already made that identical ``get_ci_checks()``
-        call to produce the empty list it is now trying to corroborate, so
-        issuing it again would be a redundant round trip carrying no new
+        where the caller already read the same PR-level list and found it
+        empty, so reading it again would be a redundant round trip carrying no new
         information. The workflow-run lookup below remains the only
         independent half of the cross-check on that path. Always omitted
         on the SHA-scoped path, where the PR-level lookup genuinely is

@@ -275,6 +275,7 @@ class TestNoChecks:
             await wait(gh)
 
 
+NO_NAMES: dict[str, object] = {"rules": [(True, "[]", "")], "required": [NO_REQUIRED]}
 LABEL = "full-ci"
 BEFORE, LABELED_AT, AFTER = "2026-12-24T10:00:00Z", "2026-12-24T11:00:00Z", "2026-12-24T11:00:05Z"
 
@@ -567,6 +568,97 @@ class TestFullSuiteLabel:
             **label_scenario(checks=[[run_check("test", "pass", 20), run_check("experimental", "fail", 20)]]),
         )
         assert (await wait(gh, full_suite=self.WANTED)).token == "CI PASSED"
+
+
+class TestUnfinishedRunsWithoutRequiredNames:
+    """Every check decides, so a green list is no pass while a run of the head can still start a job (issue #1868)."""
+
+    LINT = run_check("lint", "pass", 20)
+
+    @pytest.mark.parametrize(
+        ("full_suite", "labels"),
+        [(None, ()), (FullSuiteLabel(LABEL, request=False, grace=0), ()), (FullSuiteLabel(LABEL, grace=0), (LABEL,))],
+        ids=["no-label", "push-checks", "labelled"],
+    )
+    @pytest.mark.parametrize(
+        ("going", "named"),
+        [
+            ({20: "in_progress"}, "workflow run 20 (in_progress)"),
+            ({11: "waiting"}, "workflow run 11 (waiting)"),
+        ],
+        ids=["its-own-run", "a-run-without-a-check"],
+    )
+    async def test_a_late_job_still_decides(
+        self, monkeypatch, full_suite, labels, going: dict[int, str], named: str
+    ) -> None:
+        runs = ((11, BEFORE), (20, AFTER))
+        scenario = {**NO_NAMES, "view": [_pr(*labels)], "events": [_events((LABEL, LABELED_AT))]}
+        gh = FakeGitHub(monkeypatch, **scenario, run_list=[_runs(*runs, going=going)], checks=[[self.LINT]])
+        verdict = await wait(gh, full_suite=full_suite)
+        assert verdict.token == "CI PENDING"
+        assert named in verdict.detail
+
+        late = [self.LINT, run_check("package", "fail", 20)]
+        run_list = [_runs(*runs, going=going), _runs(*runs)]
+        gh = FakeGitHub(monkeypatch, **scenario, run_list=run_list, checks=[[self.LINT], late])
+        assert (await wait(gh, full_suite=full_suite)).token == "CI FAILED"
+        assert gh.calls["checks"] == 2
+
+    async def test_the_runs_are_read_before_the_checks(self, monkeypatch) -> None:
+        """A run that completes between the two reads has registered every job by the second, never by the first."""
+        gh = FakeGitHub(monkeypatch, **NO_NAMES, run_list=[_runs((20, AFTER))])
+
+        async def checks_after_the_runs(_sha: str, **_kwargs: object) -> list[CICheck]:
+            assert gh.calls.get("run_list", 0) == 1
+            return [self.LINT]
+
+        monkeypatch.setattr(pr_phases, "get_ci_checks_for_sha", checks_after_the_runs)
+        assert (await wait(gh)).token == "CI PASSED"
+
+    @pytest.mark.parametrize(
+        ("run_list", "bucket", "token"),
+        [
+            ([_runs((20, AFTER), going={20: "in_progress"})], "fail", "CI FAILED"),
+            ([GH_ERROR], "fail", "CI FAILED"),
+            ([GH_ERROR], "pending", "CI PENDING"),
+            ([GH_ERROR, _runs((20, AFTER))], "pass", "CI PASSED"),
+        ],
+        ids=["failure-of-a-going-run", "failure-unreadable", "pending-unreadable", "readable-again"],
+    )
+    async def test_only_a_pass_waits_for_the_run_list(self, monkeypatch, run_list, bucket: str, token: str) -> None:
+        gh = FakeGitHub(monkeypatch, **NO_NAMES, run_list=run_list, checks=[[run_check("lint", bucket, 20)]])
+        assert (await wait(gh)).token == token
+        assert gh.calls["checks"] == (POLLS if token == "CI PENDING" else len(run_list))
+
+    async def test_a_404_means_no_actions_only_without_an_actions_check(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        not_found = [(False, "", "HTTP 404: Not Found")]
+        external = FakeGitHub(monkeypatch, **NO_NAMES, run_list=not_found, checks=[checks("pass", names=["jenkins"])])
+        assert (await wait(external)).token == "CI PASSED"
+
+        check_run = run_check("sonar", "pass", 5)
+        check_run.details_url = f"https://github.com/{REPO}/runs/5"
+        linked = FakeGitHub(monkeypatch, **NO_NAMES, run_list=not_found, checks=[[check_run]])
+        assert (await wait(linked)).token == "CI PASSED"
+
+        actions = FakeGitHub(monkeypatch, **NO_NAMES, run_list=not_found, checks=[[run_check("lint", "pass", 20)]])
+        with pytest.raises(pr_phases.PhaseError, match="HTTP 404"):
+            await wait(actions)
+
+    @pytest.mark.parametrize("answer", [GH_ERROR, (True, "[1]", "")], ids=["http", "malformed"])
+    async def test_a_run_list_that_stays_unreadable_is_an_error_never_a_pass(self, monkeypatch, answer) -> None:
+        gh = FakeGitHub(monkeypatch, **NO_NAMES, run_list=[answer], checks=[[self.LINT]])
+        with pytest.raises(PhaseError, match=f"Unable to list the workflow runs of {SHA}"):
+            await wait(gh)
+
+    async def test_with_required_names_a_check_beside_them_and_its_run_decide_nothing(self, monkeypatch) -> None:
+        gh = FakeGitHub(
+            monkeypatch,
+            rules=[rules(["lint"])],
+            run_list=[_runs((20, AFTER), (31, AFTER), going={31: "in_progress"})],
+            checks=[[self.LINT, run_check("nightly", "fail", 31)]],
+        )
+        assert (await wait(gh)).token == "CI PASSED"
+        assert "run_list" not in gh.calls
 
 
 class TestPushChecksOnly:
@@ -1018,12 +1110,43 @@ class TestChangeRequests:
             {"checks": [checks("pass", "pending")]},
             {"checks": [[]], "runs": [True]},
             {"checks": [checks("pass", names=["lint"])], "rules": [rules(["lint", "test"])], "required": [required()]},
+            {"checks": [checks("pass", "fail")], "run_list": [GH_ERROR]},
         ],
-        ids=["failing", "pending", "runs-without-checks", "required-check-missing"],
+        ids=["failing", "pending", "runs-without-checks", "required-check-missing", "failing-with-unreadable-runs"],
     )
     async def test_a_head_without_passing_ci_dismisses_nothing(self, monkeypatch, scenario) -> None:
         calls = self.setup(monkeypatch, [_review(1, "coderabbitai", "CHANGES_REQUESTED", "old")], **scenario)
         assert (await self.check()).token == "CI_NOT_PASSED"
+        assert calls == []
+
+    @pytest.mark.parametrize(
+        ("label", "created", "named"),
+        [
+            ("", AFTER, "workflow run 20 (queued)"),
+            (LABEL, AFTER, "workflow run 20 (queued)"),
+            (LABEL, BEFORE, "the head has an earlier run"),
+        ],
+        ids=["no-label", "labelled-docs-only", "labelled-docs-only-run-before-the-label"],
+    )
+    async def test_a_run_that_can_still_start_a_job_holds_the_dismissal(
+        self, monkeypatch, label: str, created: str, named: str
+    ) -> None:
+        """No check is required. Path filters excuse a labelled PR only from a run the head does not have."""
+        scenario = TestFullSuiteLabel._docs_only(
+            view=[_pr(LABEL)],
+            checks=[[run_check("lint", "pass", 20)]],
+            run_list=[_runs((20, created), going={20: "queued"})],
+        )
+        calls = self.setup(monkeypatch, [_review(1, "coderabbitai", "CHANGES_REQUESTED", "old")], **scenario)
+        verdict = await self.check(full_suite_label=label)
+        assert verdict.token == "CI_NOT_PASSED"
+        assert named in verdict.detail
+        assert calls == []
+
+    async def test_an_unreadable_run_list_dismisses_nothing(self, monkeypatch) -> None:
+        calls = self.setup(monkeypatch, [_review(1, "coderabbitai", "CHANGES_REQUESTED", "old")], run_list=[GH_ERROR])
+        with pytest.raises(PhaseError, match="Unable to list the workflow runs"):
+            await self.check()
         assert calls == []
 
     @pytest.mark.parametrize(

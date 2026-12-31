@@ -43,7 +43,11 @@ from sova.git.required_checks import (
     read_branch_rules,
     required_check_names,
     run_gh,
+    run_hold,
+    run_label,
     run_of,
+    try_head_runs,
+    unfinished_runs,
 )
 from sova.git.workflow_paths import owed_run
 from sova.utils.files import read_text_or_none
@@ -272,6 +276,8 @@ class LabeledRun:
         # Every check decides: one whose workflow did not start again is owed, not dropped with its result.
         rerun = {runs[run].workflow for run in started}
         owed |= {check.name for check in checks if check not in counted and self._workflow(check, runs) not in rerun}
+        # So is an earlier run of such a workflow that can still register one.
+        owed |= set(unfinished_runs({run: info for run, info in runs.items() if info.workflow not in rerun}).values())
         return counted, sorted(owed | {check.name for check in counted}) if owed else []
 
     async def owed(self) -> str | None:
@@ -299,6 +305,7 @@ class LabeledRun:
         """
         suite: set[str] = set()
         owed: set[str] = set()
+        going = unfinished_runs({run_id: runs[run_id] for run_id in started})
         for run_id in started:
             info = runs[run_id]
             own = [check for check in counted if self._run_of(check) == run_id]
@@ -307,11 +314,10 @@ class LabeledRun:
                 suite |= reported
             elif own:
                 continue
-            # A job registers only once the jobs it needs are done, so a run can be going with no check pending. A
-            # completed run without a check never started (awaiting approval, invalid workflow): that is no pass.
-            unfinished = info.status != "completed" or not reported
+            # A completed run without a check never started (awaiting approval, invalid workflow): that is no pass.
+            unfinished = run_id in going or not reported
             if unfinished and not any(bucket(check) == "pending" for check in own):
-                owed.add(f"workflow run {run_id} ({info.status or 'status unknown'})")
+                owed.add(run_label(run_id, info))
         return suite, owed
 
     def _workflow(self, check: CICheck, runs: dict[str, HeadRun]) -> str:
@@ -384,7 +390,8 @@ async def wait_ci(
 
     Every required check name of the base branch must register with bucket pass or skipping. The names
     `gh pr checks --required` reports join the deciding set only when the rulesets name at least one check
-    (#1321 as corrected by #1434); otherwise every check decides.
+    (#1321 as corrected by #1434); otherwise every check decides, and a pass waits until no workflow run of the head
+    can start another job.
 
     With a *full_suite* label, a PR without it gets it and only what ran since then decides (issue #1703), unless
     path filters keep the label from starting anything (issue #1792).
@@ -420,16 +427,26 @@ async def _poll_ci(
     ruleset_names = required_check_names(await read_branch_rules(repo, base, env=env))
     judge = await _judge_for(pr, sha, base, full_suite, labeled, emit, clock, repo=repo, env=env)
     label_decides = isinstance(judge, _LabeledJudge)
+    every_run_decides = not full_suite.name and not ruleset_names  # the label's judges hold for their own runs
     no_ci_polls = 0
     while True:
         if isinstance(judge, _LabeledJudge | PushJudge):
             await judge.snapshot(sha)
+        runs = await try_head_runs(sha, repo=repo, env=env) if every_run_decides else {}
         checks = await _read_checks(sha, repo=repo, github_user=github_user)
         decide = await deciding_names(pr, ruleset_names, repo=repo, env=env)
         if decide and (moved := await _moved_head(pr, sha, repo=repo, env=env)):
             # `gh pr checks --required` reads the PR's current head: names from another head must not decide this one.
             return Verdict("CI PENDING", f"the PR head moved from {sha} to {moved} during the wait; run it again")
         verdict, pending_detail = await _judge_poll(judge, sha, checks, decide)
+        unreadable = None
+        if (
+            verdict is not None
+            and verdict.token == CI_PASSED
+            and (hold := run_hold(runs, checks=checks or [], repo=repo))
+        ):
+            unreadable = runs if isinstance(runs, PhaseError) else None
+            verdict, pending_detail = None, f"{verdict.detail}; {hold}"
         if verdict is not None:
             return verdict
         # A head without any run is what the label's grace period waits out: only that may call it NO CI TRIGGERED.
@@ -440,6 +457,8 @@ async def _poll_ci(
             if no_ci_polls >= NO_CI_POLLS:
                 return _never_ran(sha)
         if clock() + interval >= deadline:
+            if unreadable is not None:
+                raise unreadable
             return _undecided(bool(checks) or label_decides, pending_detail)
         await sleep(interval)
 
@@ -640,6 +659,18 @@ def change_request_hold(review: dict, head: str, findings: list[ReviewFinding]) 
     return None
 
 
+def _verdict_hold(
+    verdict: Verdict, runs: dict[str, HeadRun] | PhaseError, head: str, checks: list[CICheck], repo: str
+) -> str | None:
+    """Why a settled *verdict* does not allow a dismissal; unreadable *runs* raise only when the checks passed."""
+    if verdict.token != CI_PASSED:
+        return f"{verdict.token}: {verdict.detail}"
+    hold = run_hold(runs, checks=checks, repo=repo)
+    if hold and isinstance(runs, PhaseError):
+        raise runs
+    return f"CI on {head} has not passed: {hold}" if hold else None
+
+
 async def ci_hold(
     pr: int, head: str, *, repo: str, env: dict[str, str] | None, github_user: str, full_suite_label: str = ""
 ) -> str | None:
@@ -657,6 +688,8 @@ async def ci_hold(
     suite = LabeledRun(pr, full_suite_label, repo, env, base)
     if full_suite_label:
         await suite.snapshot(head)
+    every_run_decides = not full_suite_label and not ruleset_names
+    runs = await try_head_runs(head, repo=repo, env=env) if every_run_decides else {}
     checks = await _read_checks(head, repo=repo, github_user=github_user)
     decide = await deciding_names(pr, ruleset_names, repo=repo, env=env)
     if full_suite_label:
@@ -665,9 +698,10 @@ async def ci_hold(
             checks, decide = found
         elif owed := await suite.owed():
             return f"no workflow run for {head} followed the label {full_suite_label}: {owed}"
+        # Neither: the head has no workflow run at all (`owed` names an earlier one), so none can be unfinished.
     verdict, pending_detail = judge_checks(checks, decide, lambda _line: None)
     if verdict is not None:
-        return None if verdict.token == CI_PASSED else f"{verdict.token}: {verdict.detail}"
+        return _verdict_hold(verdict, runs, head, checks, repo)
     if not checks and not decide and await sha_has_workflow_runs(head, repo=repo, github_user=github_user) is False:
         return None
     return f"CI on {head} has not passed: {pending_detail}"

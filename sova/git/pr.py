@@ -1155,23 +1155,89 @@ async def get_ci_checks(pr_number: int, *, repo: str, github_user: str = "") -> 
         log.warning("git.ci_checks.bad_json", stdout=result.stdout[:200])
         return None
 
-    checks: list[CICheck] = []
-    for item in checks_data:
-        state_raw = item.get("state", "PENDING")
-        if state_raw not in _GH_STATE_MAP:
-            log.warning("git.ci_checks.unknown_state", check=item.get("name"), state=state_raw)
-        status, conclusion = _GH_STATE_MAP.get(state_raw, (CheckStatus.IN_PROGRESS, None))
+    return [_check_in_state(item["name"], item.get("state", "PENDING"), item.get("link", "")) for item in checks_data]
 
-        checks.append(
-            CICheck(
-                name=item["name"],
-                status=status,
-                conclusion=conclusion,
-                details_url=item.get("link", ""),
-            )
-        )
 
-    return checks
+def _check_in_state(name: str, state: str, details_url: str) -> CICheck:
+    if state not in _GH_STATE_MAP:
+        log.warning("git.ci_checks.unknown_state", check=name, state=state)
+    status, conclusion = _GH_STATE_MAP.get(state, (CheckStatus.IN_PROGRESS, None))
+    return CICheck(name=name, status=status, conclusion=conclusion, details_url=details_url)
+
+
+# One page of the checks of the PR's last commit. `event` is what tells two runs of one workflow apart below.
+_PR_CHECKS_QUERY = (
+    "query($owner:String!,$name:String!,$number:Int!,$endCursor:String){repository(owner:$owner,name:$name)"
+    "{pullRequest(number:$number){commits(last:1){nodes{commit{oid statusCheckRollup"
+    "{contexts(first:100,after:$endCursor){pageInfo{hasNextPage endCursor} nodes{"
+    "... on CheckRun{name status conclusion detailsUrl startedAt checkSuite{workflowRun{event workflow{name}}}} "
+    "... on StatusContext{context state targetUrl createdAt}}}}}}}}}}"
+)
+
+
+async def get_ci_checks_with_head(
+    pr_number: int, *, repo: str, github_user: str = ""
+) -> tuple[list[CICheck] | None, str]:
+    """The checks :func:`get_ci_checks` reports, and the head commit they are of, read in one call.
+
+    ``gh pr checks`` does not say which commit it read, so a caller that also reads something else of the head cannot
+    tell whether a push landed in between. ``(None, "")`` when the lookup failed.
+    """
+    env = await resolve_gh_env(github_user)
+    owner, _, name = repo.partition("/")
+    fields = (
+        "-f",
+        f"query={_PR_CHECKS_QUERY}",
+        "-f",
+        f"owner={owner}",
+        "-f",
+        f"name={name}",
+        "-F",
+        f"number={pr_number}",
+    )
+    pages = ("--paginate", "--jq", ".data.repository.pullRequest.commits.nodes[0].commit | tojson")
+    result = await run("gh", "api", "graphql", *fields, *pages, env=env)
+    _track_gh_rate_limit(result, github_user)
+    if not result.success:
+        log.warning("git.ci_checks_with_head.failed", pr=pr_number, stderr=result.stderr[:200])
+        return None, ""
+    try:
+        commits = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+        [head] = {commit["oid"] for commit in commits}  # more than one: a push landed between two pages
+        contexts = [
+            context
+            for commit in commits
+            for context in ((commit["statusCheckRollup"] or {}).get("contexts") or {}).get("nodes") or []
+        ]
+        return [_rollup_check(context) for context in _latest_contexts(contexts)], head
+    except (ValueError, KeyError, TypeError, AttributeError):
+        log.warning("git.ci_checks_with_head.unexpected_output", pr=pr_number, stdout=result.stdout[:200])
+        return None, ""
+
+
+def _latest_contexts(contexts: list[dict]) -> list[dict]:
+    """The newest check of each name, workflow and event, the ones ``gh pr checks`` keeps: a rerun replaces a result."""
+    latest: dict[tuple[str, ...], dict] = {}
+    for context in sorted(contexts, key=lambda c: c.get("startedAt") or c.get("createdAt") or ""):
+        if "context" in context:
+            latest[(context["context"],)] = context
+            continue
+        workflow_run = (context.get("checkSuite") or {}).get("workflowRun") or {}
+        workflow = (workflow_run.get("workflow") or {}).get("name") or ""
+        latest[(context["name"], workflow, workflow_run.get("event") or "")] = context
+    return list(latest.values())
+
+
+def _rollup_check(context: dict) -> CICheck:
+    if "context" in context:
+        return _check_in_state(context["context"], context["state"], context.get("targetUrl") or "")
+    state = (context["conclusion"] or "PENDING") if context["status"] == "COMPLETED" else context["status"]
+    return _check_in_state(context["name"], state, context.get("detailsUrl") or "")
+
+
+def actions_unavailable(result: ShellResult) -> bool:
+    """Whether a failed run lookup means the repository has no Actions, by the rule of :func:`sha_has_workflow_runs`."""
+    return not result.is_rate_limited and "HTTP 404" in (result.stderr or "")
 
 
 async def sha_has_workflow_runs(sha: str, *, repo: str, github_user: str = "") -> bool | None:
@@ -1234,7 +1300,7 @@ async def sha_has_workflow_runs(sha: str, *, repo: str, github_user: str = "") -
         if result.is_rate_limited:
             log.warning("git.workflow_runs.rate_limited", sha=sha[:8], stderr=stderr[:200])
             return None
-        if "HTTP 404" in stderr:
+        if actions_unavailable(result):
             log.info("git.workflow_runs.actions_unavailable", sha=sha[:8], stderr=stderr[:200])
             return False
         log.warning("git.workflow_runs.failed", sha=sha[:8], stderr=stderr[:200])

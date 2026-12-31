@@ -500,6 +500,7 @@ def base_requires(monkeypatch: pytest.MonkeyPatch) -> Callable[..., list[str]]:
         labels: tuple[str, ...] = (),
         going: tuple[int, ...] = (),
         fail: str = "",
+        error: str = "HTTP 502: Bad Gateway",
     ) -> list[str]:
         lookups: list[str] = []
         rule = {
@@ -524,7 +525,7 @@ def base_requires(monkeypatch: pytest.MonkeyPatch) -> Callable[..., list[str]]:
             lookups.append(lookup)
             # A broken lookup fails once, then answers.
             if lookup == fail and lookups.count(lookup) == 1:
-                return False, "", "HTTP 502: Bad Gateway"
+                return False, "", error
             return True, json.dumps(answers[lookup]), ""
 
         monkeypatch.setattr(required_checks, "run_gh", run_gh)
@@ -536,27 +537,39 @@ def base_requires(monkeypatch: pytest.MonkeyPatch) -> Callable[..., list[str]]:
 
 class TestHeadCi:
     @pytest.mark.parametrize(
-        ("checks", "required", "state", "pending"),
+        ("checks", "required", "unfinished", "state", "pending"),
         [
-            (None, [], UNKNOWN, ()),
-            ([], [], PENDING, ()),
-            ([_passed("test")], [], PASSING, ()),
-            ([_SKIPPED], [], PENDING, ()),
-            ([_SKIPPED, _passed("test")], [], PASSING, ()),
-            ([_FAILED, _RUNNING], [], FAILING, ("e2e",)),
-            ([_check("test", CheckStatus.COMPLETED, CheckConclusion.CANCELLED)], [], FAILING, ()),
-            ([_SKIPPED], ["docs"], PASSING, ()),
-            ([_SKIPPED], ["e2e"], PENDING, ("e2e",)),
-            ([_passed("lint"), _RUNNING], ["lint", "test"], PENDING, ("e2e", "test")),
-            ([_FAILED], ["e2e"], FAILING, ()),
-            ([_passed("test")], None, UNKNOWN, ()),
-            ([_FAILED], None, FAILING, ()),
+            (None, [], [], UNKNOWN, ()),
+            ([], [], [], PENDING, ()),
+            ([_passed("test")], [], [], PASSING, ()),
+            ([_SKIPPED], [], [], PENDING, ()),
+            ([_SKIPPED, _passed("test")], [], [], PASSING, ()),
+            ([_FAILED, _RUNNING], [], [], FAILING, ("e2e",)),
+            ([_check("test", CheckStatus.COMPLETED, CheckConclusion.CANCELLED)], [], [], FAILING, ()),
+            ([_SKIPPED], ["docs"], [], PASSING, ()),
+            ([_SKIPPED], ["e2e"], [], PENDING, ("e2e",)),
+            ([_passed("lint"), _RUNNING], ["lint", "test"], [], PENDING, ("e2e", "test")),
+            ([_FAILED], ["e2e"], [], FAILING, ()),
+            ([_passed("test")], None, [], UNKNOWN, ()),
+            ([_FAILED], None, [], FAILING, ()),
+            ([_passed("test")], ["test"], ["run 10"], PENDING, ("run 10",)),
+            ([_SKIPPED], [], ["run 10"], PENDING, ("run 10",)),
+            ([_RUNNING], [], ["run 10"], PENDING, ("e2e",)),
+            ([_FAILED], [], ["run 10"], FAILING, ()),
+            ([_passed("test")], [], None, UNKNOWN, ()),
+            ([_RUNNING], [], None, PENDING, ("e2e",)),
+            ([_FAILED], [], None, FAILING, ()),
         ],
     )
     def test_classify(
-        self, checks: list[CICheck] | None, required: list[str] | None, state: str, pending: tuple[str, ...]
+        self,
+        checks: list[CICheck] | None,
+        required: list[str] | None,
+        unfinished: list[str] | None,
+        state: str,
+        pending: tuple[str, ...],
     ) -> None:
-        found = classify_checks(checks, required)
+        found = classify_checks(checks, required, unfinished)
         assert (found.state, found.pending) == (state, pending)
 
     async def test_pending_after_the_timeout_names_the_checks(self) -> None:
@@ -601,6 +614,38 @@ class TestHeadCiRequiredChecks:
         base_requires(base="")
         with self._reads([_passed("lint")]):
             assert (await read_head_ci_state(_HEAD, _required())).state == UNKNOWN
+
+
+class TestHeadCiUnfinishedRuns:
+    """A job registers only once the jobs it needs are done: green checks of a going run are no pass (issue #1868)."""
+
+    @pytest.mark.parametrize(
+        ("label", "names"), [("", ()), ("", ("lint",)), ("full-ci", ())], ids=["no-rules", "required", "label"]
+    )
+    async def test_a_run_that_can_still_start_a_job_is_pending_under_its_name(
+        self, base_requires, label: str, names: tuple[str, ...]
+    ) -> None:
+        lookups = base_requires(*names, going=(20,))
+        required = _required(label)
+
+        async def checks(*_args: object, **_kwargs: object) -> list[CICheck]:
+            lookups.append("checks")
+            return [_passed("lint", run=10)]
+
+        with patch("sova.git.head_ci.get_ci_checks_for_sha", new=checks):
+            state = await read_head_ci_state(_HEAD, required)
+            assert (state.state, state.pending) == (PENDING, ("workflow run 20 (in_progress)",))
+            assert lookups[-2:] == ["run list", "checks"]
+            base_requires(*names)
+            assert (await read_head_ci_state(_HEAD, required)).state == PASSING
+
+    async def test_an_unreadable_run_list_is_unknown_and_read_again(self, base_requires) -> None:
+        base_requires(fail="run list")
+        required = _required()
+        with patch("sova.git.head_ci.get_ci_checks_for_sha", new=AsyncMock(return_value=[_passed("lint")])):
+            states = [(await read_head_ci_state(_HEAD, required)).state for _ in range(2)]
+
+        assert states == [UNKNOWN, PASSING]
 
 
 class TestHeadCiFullSuiteLabel:
@@ -692,6 +737,14 @@ class TestHeadCiFullSuiteLabel:
         base_requires("lint", fail="run list")
         with patch("sova.git.head_ci.get_ci_checks_for_sha", new=AsyncMock(return_value=[_passed("lint")])):
             assert (await read_head_ci_state(_HEAD, _required("full-ci"))).state == UNKNOWN
+
+    @pytest.mark.parametrize(("run", "state"), [(0, PASSING), (7, UNKNOWN)], ids=["external", "actions-check"])
+    async def test_a_404_means_no_actions_only_without_an_actions_check(
+        self, base_requires, run: int, state: str
+    ) -> None:
+        base_requires("lint", fail="run list", error="HTTP 404: Not Found")
+        with patch("sova.git.head_ci.get_ci_checks_for_sha", new=AsyncMock(return_value=[_passed("lint", run=run)])):
+            assert (await read_head_ci_state(_HEAD, _required())).state == state
 
 
 # ---------------------------------------------------------------------------
@@ -1308,7 +1361,7 @@ class TestSummaryText:
 
 class TestHeadCiEdges:
     def test_completed_check_without_a_conclusion_is_pending(self) -> None:
-        state = classify_checks([_check("test", CheckStatus.COMPLETED)], [])
+        state = classify_checks([_check("test", CheckStatus.COMPLETED)], [], [])
         assert (state.state, state.pending) == (PENDING, ("test",))
 
     async def test_unknown_commit_reads_as_unknown(self, base_requires) -> None:
