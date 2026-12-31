@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sova.core.state import TaskStatus
 from sova.db.models import Base, IssueLifecycle, TaskRun
 from sova.git.pr import PRLookupError
+from sova.git.pr_checkout import PRCheckout, PRCheckoutCheck
 from sova.git.rebase import RebaseFailure, RebaseResult
 from sova.supervisor import rebase as rebase_module
 from sova.supervisor.rebase import (
@@ -84,6 +85,8 @@ def _make_ops(**overrides: object) -> RebaseOperations:
         already_attempted=AsyncMock(return_value=False),
         create_worktree=AsyncMock(),
         find_worktree_by_branch=AsyncMock(return_value=None),
+        branch_start_point=AsyncMock(return_value="feat/x"),
+        verify_checkout=AsyncMock(return_value=PRCheckoutCheck(PRCheckout.READY)),
         check_worktree_active_agent=AsyncMock(return_value=None),
         cleanup_worktree=AsyncMock(),
         rebase_with_conflict_resolution=AsyncMock(),
@@ -381,6 +384,20 @@ class TestAttemptAutoRebasePrLookup:
         ops = _make_ops(get_pr_info=AsyncMock(return_value=None))
         result = await attempt_auto_rebase(None, Path("/fake"), factory, pr_number=1875, ops=ops)
         assert result == {"status": "skipped", "reason": "PR #1875 is not open"}
+
+    async def test_a_pr_from_a_fork_is_skipped_before_a_run_starts(self) -> None:
+        """Its branch name can match a branch of this repository, which the push would then overwrite."""
+        view = _view("OPEN", "feat/x")
+        view.stdout = json.dumps({**json.loads(view.stdout), "isCrossRepository": True})
+        ops = _make_ops(get_pr_info=_get_pr_info)
+
+        with patch.object(rebase_module, "run", AsyncMock(return_value=view)) as mock_run:
+            result = await attempt_auto_rebase(None, Path("/fake"), MagicMock(), pr_number=1875, ops=ops)
+
+        assert "isCrossRepository" in mock_run.await_args.args[-1]
+        assert (result["status"], result["pr_number"]) == ("skipped", 1875)
+        assert "fork" in result["reason"]
+        ops.create_rebase_run.assert_not_awaited()
 
     async def test_neither_an_issue_nor_a_pr_is_a_caller_error(self) -> None:
         factory, ops = MagicMock(), _make_ops()
@@ -798,7 +815,8 @@ class TestRebaseWithRealDatabase:
             result = await attempt_auto_rebase(None, Path("/fake"), real_session_factory, pr_number=1875, ops=ops)
 
         assert result == {"status": "success", "pr_number": 1875, "conflicts_resolved": 1}
-        assert ops.run.await_args.args == ("git", "push", "origin", "feat/plan-card", "--force-with-lease")
+        lease = "--force-with-lease=refs/heads/feat/plan-card:abc123"
+        assert ops.run.await_args.args == ("git", "push", "origin", "feat/plan-card", lease)
         async with real_session_factory() as session:
             row = (await session.execute(TaskRun.__table__.select())).one()
         assert (row.issue_number, row.pr_number, row.status) == (None, 1875, TaskStatus.DONE)
@@ -826,7 +844,8 @@ class TestRebaseWithRealDatabase:
             result = await attempt_auto_rebase(50990, Path("/fake"), real_session_factory, ops=ops)
 
         assert result == {"status": "success", "pr_number": 123, "conflicts_resolved": 1}
-        assert ops.run.await_args.args == ("git", "push", "origin", branch, "--force-with-lease")
+        lease = f"--force-with-lease=refs/heads/{branch}:abc123"
+        assert ops.run.await_args.args == ("git", "push", "origin", branch, lease)
         mock_find.assert_not_awaited()
 
     @pytest.mark.parametrize(
@@ -943,3 +962,133 @@ class TestRebaseWithRealDatabase:
         assert rival.id == first.id
         # A different PR is never a rival.
         assert await _find_running_rival(second.id, 56, real_session_factory, stale_after=stale_after) is None
+
+
+class TestRebaseKeepsThePushedCommits:
+    """A rebase force-pushes, so it must start from the PR's pushed head, whatever this machine holds of the branch."""
+
+    @pytest.fixture
+    async def repos(self, tmp_path: Path) -> tuple[Path, Path]:
+        """``project`` (SOVA's checkout) and ``other`` (the machine the PR is pushed from), sharing one origin.
+
+        The PR branch ``feat/x`` has one commit on origin, and main has moved past its fork point.
+        """
+        await _git(tmp_path, "init", "-q", "--bare", "-b", "main", "origin.git")
+        other = tmp_path / "other"
+        await _init_repo(other)
+        await _git(other, "remote", "add", "origin", str(tmp_path / "origin.git"))
+        await _git(other, "push", "-q", "origin", "main")
+        await _git(other, "checkout", "-q", "-b", "feat/x")
+        await self._commit(other, "first")
+        await _git(other, "push", "-q", "origin", "feat/x")
+        project = tmp_path / "project"
+        await _git(tmp_path, "clone", "-q", "origin.git", "project")
+        await _git(project, "config", "user.email", "test@example.com")
+        await _git(project, "config", "user.name", "Test User")
+        await _git(other, "checkout", "-q", "main")
+        await self._commit(other, "main moved")
+        await _git(other, "push", "-q", "origin", "main")
+        await _git(other, "checkout", "-q", "feat/x")
+        return project, other
+
+    @staticmethod
+    async def _commit(repo: Path, name: str) -> None:
+        (repo / name).write_text(name, encoding="utf-8")
+        await _git(repo, "add", name)
+        await _git(repo, "commit", "-q", "-m", name)
+
+    @staticmethod
+    async def _rebase(project: Path, other: Path, factory: object, **overrides: object) -> dict:
+        info = {**_PR_INFO, "head_sha": await _git(other, "rev-parse", "feat/x")}
+        ops = rebase_module._default_ops()
+        ops.load_config = MagicMock()
+        ops.load_config.return_value.github_repo = "owner/repo"
+        ops.load_config.return_value.worktree.copy_files = []
+        ops.get_pr_info = AsyncMock(return_value=info)
+        ops.write_manual_handoff = MagicMock()
+        for name, value in overrides.items():
+            setattr(ops, name, value)
+        with patch("sova.git.worktree.ensure_claude_artifacts"):
+            return await attempt_auto_rebase(None, project, factory, pr_number=55, ops=ops)
+
+    @staticmethod
+    async def _pushed(other: Path) -> list[str]:
+        await _git(other, "fetch", "-q", "origin")
+        return (await _git(other, "log", "--format=%s", "origin/feat/x")).splitlines()
+
+    @pytest.mark.parametrize("local", ["none", "behind"])
+    async def test_a_branch_this_machine_lacks_or_holds_behind_is_rebased_from_origin(
+        self, repos: tuple[Path, Path], real_session_factory, local: str
+    ) -> None:
+        project, other = repos
+        if local == "behind":
+            await _git(project, "branch", "feat/x", "origin/feat/x")
+        await self._commit(other, "second")
+        await _git(other, "push", "-q", "origin", "feat/x")
+        await _git(project, "fetch", "-q", "origin")
+
+        result = await self._rebase(project, other, real_session_factory)
+
+        assert result["status"] == "success"
+        assert await self._pushed(other) == ["second", "first", "main moved", "init"]
+
+    @pytest.mark.parametrize("has_worktree", [True, False])
+    async def test_a_local_copy_that_never_held_the_pushed_commits_is_not_pushed(
+        self, repos: tuple[Path, Path], real_session_factory, has_worktree: bool
+    ) -> None:
+        project, other = repos
+        await _git(project, "branch", "feat/x", "main")
+        await _git(project, "worktree", "add", "-q", str(project / "wt"), "feat/x")
+        await self._commit(project / "wt", "unrelated")
+        if not has_worktree:
+            await _git(project, "worktree", "remove", str(project / "wt"))
+
+        result = await self._rebase(project, other, real_session_factory)
+
+        assert (result["status"], result["cause"]) == ("failed", "checkout")
+        assert await self._pushed(other) == ["first", "init"]
+        async with real_session_factory() as session:
+            row = (await session.execute(TaskRun.__table__.select())).one()
+        assert (row.status, row.handoff_json["attempted"]) == (TaskStatus.FAILED, False)
+        # A worktree the rebase created for itself must not keep the branch checked out.
+        assert len((await _git(project, "worktree", "list")).splitlines()) == (2 if has_worktree else 1)
+
+    async def test_a_fetch_that_cannot_run_is_an_unfetched_refusal(
+        self, repos: tuple[Path, Path], real_session_factory
+    ) -> None:
+        project, other = repos
+        await _git(project, "update-ref", "-d", "refs/remotes/origin/feat/x")
+
+        with patch("sova.git.pr_checkout._fetch_head", AsyncMock(side_effect=OSError("cannot spawn git"))):
+            result = await self._rebase(project, other, real_session_factory)
+
+        assert (result["status"], result["cause"]) == ("failed", "unfetched")
+
+    async def test_a_branch_that_cannot_be_fetched_creates_nothing(
+        self, repos: tuple[Path, Path], real_session_factory
+    ) -> None:
+        project, other = repos
+        await _git(project, "update-ref", "-d", "refs/remotes/origin/feat/x")
+        await _git(project, "remote", "set-url", "origin", str(project / "gone.git"))
+
+        result = await self._rebase(project, other, real_session_factory)
+
+        assert (result["status"], result["cause"]) == ("failed", "unfetched")
+        assert await _git(project, "branch", "--list", "feat/x") == ""
+
+    async def test_a_commit_pushed_and_fetched_during_the_rebase_is_kept(
+        self, repos: tuple[Path, Path], real_session_factory
+    ) -> None:
+        """A plain lease trusts origin/<branch>, which any fetch in the shared repository moves."""
+        project, other = repos
+
+        async def push_from_elsewhere(*_args: object, **_kwargs: object) -> dict:
+            await self._commit(other, "late")
+            await _git(other, "push", "-q", "origin", "feat/x")
+            await _git(project, "fetch", "-q", "origin")
+            return {"passed": True, "output": ""}
+
+        result = await self._rebase(project, other, real_session_factory, run_pre_push_hook=push_from_elsewhere)
+
+        assert result == {"status": "skipped", "pr_number": 55, "reason": "Branch HEAD changed during rebase"}
+        assert await self._pushed(other) == ["late", "first", "init"]

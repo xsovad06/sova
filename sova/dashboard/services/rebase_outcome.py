@@ -82,8 +82,18 @@ _FAILURES: dict[str, tuple[str, _Fix]] = {
         "the project config or the database could not be read. Check the Settings page, then retry.",
         "retry",
     ),
+    AutoRebaseFailure.UNFETCHED: (
+        "the PR's branch is not on this machine and could not be fetched from origin, so nothing was changed. Check "
+        "that the branch still exists on GitHub, the network and the GitHub sign-in, then retry.",
+        "retry",
+    ),
     AutoRebaseFailure.WORKTREE_CHECK: (
         "SOVA could not check whether an agent is using the branch's worktree, so it left it alone. Retry.",
+        "retry",
+    ),
+    AutoRebaseFailure.CHECKOUT: (
+        "this machine's copy of the branch could not be matched with the PR on GitHub, and pushing it could remove "
+        "commits from the PR, so nothing was changed. Bring the local branch up to date with GitHub, then retry.",
         "retry",
     ),
     AutoRebaseFailure.CHECKS: (

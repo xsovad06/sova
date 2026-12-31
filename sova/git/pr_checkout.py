@@ -16,7 +16,10 @@ from enum import StrEnum
 from pathlib import Path
 
 from sova.git.worktree import WORKTREE_DIR
-from sova.utils.shell import run
+from sova.utils.logging import get_logger
+from sova.utils.shell import ShellResult, run
+
+log = get_logger(component="git.pr_checkout")
 
 # Local git calls; the fetch talks to the remote, so it gets longer but is still bounded.
 _GIT_TIMEOUT = 30
@@ -112,23 +115,26 @@ async def _branch_once_held(worktree: Path, branch: str, sha: str) -> bool:
     return reflog.success and sha in reflog.stdout.split()
 
 
+async def _fetch_head(cwd: Path, branch: str) -> ShellResult:
+    """Fetch the pushed *branch* into ``origin/<branch>``."""
+    return await run(
+        "git",
+        "fetch",
+        "origin",
+        f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
+        cwd=cwd,
+        timeout=_FETCH_TIMEOUT,
+        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+    )
+
+
 async def _check_pr_head(worktree: Path, branch: str, *, fetch: bool = True) -> PRCheckoutCheck:
     """Compare the checkout with the pushed ``origin/<branch>``; see ``check_pr_checkout()``."""
     head_ref = f"origin/{branch}"
     cannot_compare = PRCheckoutCheck(PRCheckout.UNKNOWN, f"cannot compare {branch} with {head_ref} in {worktree}")
     try:
-        if fetch:
-            fetched = await run(
-                "git",
-                "fetch",
-                "origin",
-                f"+refs/heads/{branch}:refs/remotes/{head_ref}",
-                cwd=worktree,
-                timeout=_FETCH_TIMEOUT,
-                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-            )
-            if not fetched.success:
-                return PRCheckoutCheck(PRCheckout.UNKNOWN, f"cannot fetch the pushed head of {branch} into {head_ref}")
+        if fetch and not (await _fetch_head(worktree, branch)).success:
+            return PRCheckoutCheck(PRCheckout.UNKNOWN, f"cannot fetch the pushed head of {branch} into {head_ref}")
         shas = await run("git", "rev-parse", "HEAD", head_ref, cwd=worktree, timeout=_GIT_TIMEOUT)
         if not shas.success or len(shas.stdout.split()) != 2:
             return cannot_compare
@@ -203,6 +209,20 @@ async def verify_checkout(
     if check.state is PRCheckout.BEHIND_HEAD and await fast_forward(worktree, branch):
         check = await check_pr_checkout(worktree, branch, base_branch, pr_head=True, fetch=False)
     return check
+
+
+async def branch_start_point(project_dir: Path, branch: str, *, local_timeout: float = _GIT_TIMEOUT) -> str | None:
+    """The ref a new worktree for *branch* starts from: the local branch, else ``origin/<branch>`` (fetched when not
+    yet known), or None when neither is found. *local_timeout* bounds each local git call.
+
+    A git call that cannot run or times out raises OSError: it is no proof that the branch is new. A PR branch must
+    never be created from the base branch or the primary checkout's HEAD, which hold none of the PR's commits.
+    """
+    for ref in (branch, f"origin/{branch}"):
+        known = await run("git", "rev-parse", "--verify", "--quiet", ref, cwd=project_dir, timeout=local_timeout)
+        if known.success:
+            return ref
+    return f"origin/{branch}" if (await _fetch_head(project_dir, branch)).success else None
 
 
 async def free_worktree_id(project_dir: Path, branch: str, candidates: Iterable[str]) -> str:

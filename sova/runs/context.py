@@ -19,7 +19,13 @@ from sova.commands.staleness import SAFETY_CRITICAL_COMMANDS
 from sova.config.loader import load_config, stored_settings_unavailable
 from sova.config.models import ProjectConfig
 from sova.git.artifact_exclusions import STASH_EXCLUDED_PATHS, unstage_command
-from sova.git.pr_checkout import PRCheckout, current_branch, free_worktree_id, verify_checkout
+from sova.git.pr_checkout import (
+    PRCheckout,
+    branch_start_point,
+    current_branch,
+    free_worktree_id,
+    verify_checkout,
+)
 from sova.git.untracked_collisions import (
     clear_conflicting_runtime_files,
     runtime_stash_pathspecs,
@@ -393,7 +399,9 @@ async def _create_branch_worktree(
                 return project_dir
             stashed = freed
 
-        start = await _branch_start_point(project_dir, branch_name, pr_number)
+        start = await branch_start_point(project_dir, branch_name, local_timeout=10)
+        if start is None and pr_number is None:
+            start = "HEAD"  # no PR, so a new branch
         if start is None:
             if reasons is not None:
                 reasons.append(f"PR branch {branch_name} exists neither locally nor on origin; SOVA created nothing")
@@ -412,26 +420,6 @@ async def _create_branch_worktree(
         log.warning("command.create_worktree_failed", branch=branch_name, exc_info=True)
         await _pop_stash(stashed, project_dir)
     return project_dir
-
-
-async def _branch_start_point(project_dir: Path, branch_name: str, pr_number: int | None) -> str | None:
-    """The ref a new worktree for *branch_name* starts from.
-
-    The local branch, else ``origin/<branch>`` (fetched when not yet known), the same order as
-    ``EnsureWorktreeStep``: a PR branch pushed from another machine must never be recreated from the primary
-    checkout's HEAD, which leaves a bogus base-commit branch that every later start refuses. A PR whose branch
-    exists nowhere returns None; without a PR, HEAD stays the start point of a new branch.
-    """
-    for ref in (branch_name, f"origin/{branch_name}"):
-        if (await run_shell("git", "rev-parse", "--verify", "--quiet", ref, cwd=project_dir, timeout=10)).success:
-            return ref
-    fetched = await run_shell(
-        "git", "fetch", "origin", f"+refs/heads/{branch_name}:refs/remotes/origin/{branch_name}",
-        cwd=project_dir, timeout=60,
-    )  # fmt: skip
-    if fetched.success:
-        return f"origin/{branch_name}"
-    return None if pr_number is not None else "HEAD"
 
 
 async def _runtime_files_clear(default_branch: str, project_dir: Path) -> bool:
