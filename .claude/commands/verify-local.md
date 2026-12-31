@@ -68,14 +68,13 @@ Report PASS if all artifacts exist and install exits 0.
 
 ### Phase 4: Command Sync
 
-Test multi-project command synchronization:
+Check the installed commands without writing anything (`sova commands sync` would rewrite every registered project):
 
 ```bash
-sova commands sync
+sova commands diff
 ```
 
-If registered projects exist: verify it reports per-project results and a summary line.
-If no projects registered: verify it prints the "no projects" message and exits 0. Report as PASS (expected on fresh machines).
+PASS when it exits 0 and prints a result. Drift it reports is information for the summary, not a failure.
 
 ### Phase 5: Adapter Factory
 
@@ -124,25 +123,25 @@ Exit 0 = PASS.
 
 ### Phase 6: Dashboard Smoke Test
 
-Start the dashboard, verify it responds, then shut it down:
+Start a dashboard for a throwaway project on a spare port, check that it answers, and stop it, in one block (each block is its own shell, so `$DASH_PID` would be gone in the next). Never use this project's own directory or port 8111: a second server on the same database can take over, and on exit stop, the agents of the running one.
 
 ```bash
-sova dashboard --project . &
+PROJ=$(mktemp -d)
+git -C "$PROJ" init -q
+sova dashboard --project "$PROJ" --port 8119 > /dev/null 2>&1 &
 DASH_PID=$!
+RESULT=FAIL
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  sleep 1
+  if curl -sfL -o /dev/null http://localhost:8119/; then RESULT=PASS; break; fi
+done
+kill "$DASH_PID" 2>/dev/null
+wait "$DASH_PID" 2>/dev/null
+rm -rf "$PROJ"
+echo "$RESULT"
 ```
 
-Wait for startup (max 5 seconds), then check:
-```bash
-sleep 3
-curl -sf http://localhost:8111/api/overview > /dev/null 2>&1
-CURL_EXIT=$?
-kill $DASH_PID 2>/dev/null
-wait $DASH_PID 2>/dev/null
-```
-
-If curl exits 0: PASS. If not, retry once after 2 more seconds. If still failing: FAIL.
-
-If port 8111 is already in use (dashboard already running), just curl it without starting a new one.
+This proves only that the server starts. For a change to templates, CSS or JavaScript, also open the changed pages as the `visual-audit` skill's Step 3.5 describes.
 
 ### Report
 
@@ -154,7 +153,7 @@ Print a summary table:
 Phase 1: CLI entrypoints ............ PASS/FAIL
 Phase 2: sova doctor ................ PASS/FAIL
 Phase 3: Fresh project install ...... PASS/FAIL
-Phase 4: Command sync ............... PASS/SKIP (N projects)
+Phase 4: Command drift .............. PASS/FAIL
 Phase 5: Adapter factory ............ PASS/FAIL
 Phase 6: Dashboard smoke test ....... PASS/FAIL
 
@@ -169,4 +168,3 @@ If any phase fails, list the failure details below the table.
 - Clean up all temp files and background processes, even on failure
 - Do NOT modify the SOVA project or its config. This is read-only verification
 - If a phase fails, continue to the next phase (report all results, not just first failure)
-- Phase 4 (sync) is SKIP, not FAIL, when no projects are registered

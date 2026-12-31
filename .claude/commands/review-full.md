@@ -48,7 +48,7 @@ Follow the `/review` command workflow:
 
 1. Review all changed files for bugs, security, performance, test coverage, consistency, doc freshness, and scout rule (fix pre-existing issues in touched files).
 2. Score each finding (1-10 priority). Address all findings (fix or acknowledge with justification).
-3. Run the full CI-equivalent checks: `make check`. Fix any failures before proceeding.
+3. Run the fast check: `make check-fast`. Fix any failures before proceeding. The full CI-equivalent check runs once, in `/pr`.
 4. Report findings in the standard review format.
 
 See `/review` for the full review checklist and scoring criteria.

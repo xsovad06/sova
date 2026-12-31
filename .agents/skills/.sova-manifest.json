@@ -14,7 +14,7 @@
       "managed": true
     },
     "sova-address-pr/SKILL.md": {
-      "hash": "d3563672659680cb",
+      "hash": "f3b9071cf72705fd",
       "managed": true
     },
     "sova-after-merge/SKILL.md": {
@@ -30,7 +30,7 @@
       "managed": true
     },
     "sova-debug/SKILL.md": {
-      "hash": "f281453863aa2232",
+      "hash": "212d0d953840909d",
       "managed": true
     },
     "sova-decisions/SKILL.md": {
@@ -38,7 +38,7 @@
       "managed": true
     },
     "sova-develop/SKILL.md": {
-      "hash": "29e124a98e325606",
+      "hash": "29f4f90602a678de",
       "managed": true
     },
     "sova-develop-explain/SKILL.md": {
@@ -46,7 +46,7 @@
       "managed": true
     },
     "sova-develop-full/SKILL.md": {
-      "hash": "a58b8e960e7640c4",
+      "hash": "f290d06959a68c64",
       "managed": true
     },
     "sova-extract-knowledge/SKILL.md": {
@@ -54,15 +54,15 @@
       "managed": true
     },
     "sova-find-task/SKILL.md": {
-      "hash": "7ddc8c5dea64db7c",
+      "hash": "3c85f4f40356a681",
       "managed": true
     },
     "sova-health-audit/SKILL.md": {
-      "hash": "5cb7fbf71c93b764",
+      "hash": "e99b10f387cc28f6",
       "managed": true
     },
     "sova-ingest-review/SKILL.md": {
-      "hash": "4ce645e04382fbb7",
+      "hash": "e5196d6a949a7994",
       "managed": true
     },
     "sova-integrate-pr/SKILL.md": {
@@ -78,15 +78,15 @@
       "managed": true
     },
     "sova-optimize-knowledge/SKILL.md": {
-      "hash": "d8136554d285484d",
+      "hash": "3d7d472b9fbfdd77",
       "managed": true
     },
     "sova-pr/SKILL.md": {
-      "hash": "b0eb1976d75bef39",
+      "hash": "03965ec0e0ffd3b9",
       "managed": true
     },
     "sova-rearrange-commits/SKILL.md": {
-      "hash": "ed2f0c488ea8163d",
+      "hash": "84b579a4697b1c61",
       "managed": true
     },
     "sova-research/SKILL.md": {
@@ -94,15 +94,15 @@
       "managed": true
     },
     "sova-review/SKILL.md": {
-      "hash": "ad5547bc0fa60ab2",
+      "hash": "4f61f3d389a1a987",
       "managed": true
     },
     "sova-review-full/SKILL.md": {
-      "hash": "7c24baef7efa41f1",
+      "hash": "e7329819695b200c",
       "managed": true
     },
     "sova-review-pr/SKILL.md": {
-      "hash": "6763d2eaaa0b867b",
+      "hash": "118bb3fe57ac2cb5",
       "managed": true
     },
     "sova-simplify/SKILL.md": {
@@ -110,7 +110,7 @@
       "managed": true
     },
     "sova-spec/SKILL.md": {
-      "hash": "73ac2af86813ef34",
+      "hash": "8519b6e423f3671a",
       "managed": true
     },
     "sova-standup/SKILL.md": {
@@ -122,7 +122,7 @@
       "managed": true
     },
     "sova-test/SKILL.md": {
-      "hash": "4b7f126c34cf9adb",
+      "hash": "5e1f7545c41b9350",
       "managed": true
     },
     "sova-update-docs/SKILL.md": {

@@ -157,4 +157,5 @@ git branch -D "$BACKUP"
 - Earlier commits should not depend on later ones
 - Keep commits small: easier to review and revert
 - Never create standalone doc-count commits (e.g., "docs: update counts"): fold doc/count updates into the commit that introduced the change (the one that added the service, step, test, etc.)
+- Never run tests through `git rebase --exec` or a git hook: git exports `GIT_DIR` there, so a test that runs git can change this repository. Test a commit in a temporary worktree instead
 - NEVER use emojis in any output

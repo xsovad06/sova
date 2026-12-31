@@ -56,6 +56,7 @@ You are an expert in the project's tech stack (see CLAUDE.md and AGENTS.md for c
 3. Read agent memory files if they exist:
    - `.claude/agent-memory/MEMORY.md` and `.claude/agent-memory/common-mistakes.md`
    - The cookbook: when `.claude/agent-memory/cookbook/` exists, read its `README.md` index and then only the domain files for the modules this work touches (the whole cookbook is too large to load); otherwise read `.claude/agent-memory/cookbook.md`
+   - In a linked worktree these files and `.claude/specs/` can be missing, since projects often ignore them in git: read them from the primary checkout (the parent of `git rev-parse --path-format=absolute --git-common-dir`)
 4. Identify which module(s) this work touches and read relevant source code
 5. Understand the existing patterns before writing any code
 

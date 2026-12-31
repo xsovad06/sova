@@ -104,9 +104,9 @@ Collect codebase stats in parallel: source and template line counts (excluding v
 
 ### Step 3: Run checks
 
-Run the project's checks to verify current health: `{{ test_cmd }}`, `{{ lint_cmd }}`,
-and `{{ check_cmd }}` when the project has one single CI-equivalent target. If those
-targets do not exist, discover the real commands from the `Makefile`, `package.json`
+Run the project's checks once to verify current health: `{{ check_cmd }}`, or
+`{{ test_cmd }}` and `{{ lint_cmd }}` when it has no single CI-equivalent target. If
+those targets do not exist, discover the real commands from the `Makefile`, `package.json`
 scripts, or CI config.
 
 ### Step 4: Incremental mode check

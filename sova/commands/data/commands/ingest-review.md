@@ -26,27 +26,27 @@ Parse structured review findings from TaskRun records and update agent memory.
    expression evaluated via `python3 -c`, so unvalidated text here is a code
    injection risk, not just a bad query:
    ```bash
-   # Find the reviewer run's handoff data
+   # Every finished review of the PR, oldest first, from the primary checkout's database
    python3 -c "
-   import asyncio, json, os
-   os.environ.setdefault('SOVA_DATABASE_URL', 'sqlite+aiosqlite:///.claude/sova.db')
+   import asyncio, json, subprocess
+   from pathlib import Path
    from sova.db.session import init_db, get_session
    from sova.db.models import TaskRun
    from sqlalchemy import select
 
+   GIT_DIR = subprocess.check_output(['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'], text=True)
+   ROOT = Path(GIT_DIR.strip()).parent
+
    async def main():
-       await init_db(run_migrations=False)
-       async with await get_session() as session:
+       await init_db(ROOT, run_migrations=False)
+       async with await get_session(ROOT) as session:
            stmt = select(TaskRun).where(
                TaskRun.pr_number == <PR_NUMBER>,
                TaskRun.role.in_(['reviewer', 'command:review-pr']),
                TaskRun.status == 'done',
-           ).order_by(TaskRun.id.desc()).limit(1)
-           run = (await session.execute(stmt)).scalar_one_or_none()
-           if not run or not run.handoff_json:
-               print('NO_FINDINGS')
-               return
-           print(json.dumps(run.handoff_json, indent=2))
+           ).order_by(TaskRun.id)
+           reviews = [run.handoff_json for run in (await session.execute(stmt)).scalars() if run.handoff_json]
+           print(json.dumps(reviews, indent=2) if reviews else 'NO_FINDINGS')
 
    asyncio.run(main())
    "
@@ -54,7 +54,7 @@ Parse structured review findings from TaskRun records and update agent memory.
 
 3. If the output is `NO_FINDINGS`, do not stop here: the SOVA reviewer may simply not have run a TaskRun for this PR while external reviewers (CodeRabbit, human reviewers) still left comments. Continue to step 4 (there is nothing to parse from this source, so skip it) and step 5. Only report "No reviewer findings found for PR #N (no SOVA reviewer TaskRun and no external review comments)" and stop if step 5 also finds nothing.
 
-4. Parse the `pending_findings` array from the handoff JSON (skip this step if step 2 returned `NO_FINDINGS`). Each finding has:
+4. Parse the `pending_findings` array of each review in the printed list, and count a finding that a later review repeats once (skip this step if step 2 returned `NO_FINDINGS`). Each finding has:
    - `file`: file path
    - `line`: line number
    - `severity`: 1-10 score

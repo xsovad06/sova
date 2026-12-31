@@ -129,4 +129,6 @@ If `the arguments provided when this skill is invoked` specifies a focus area (e
 - Prioritize by real impact, not completeness
 - The goal is better Claude output, not more documentation
 - Present findings before making changes: never auto-implement
+- Change a command or skill that `.sova-manifest.json` marks as managed at its source, never the rendered copy: the next sync reverts an edit there
+- Write `.claude/agent-memory/` only in the primary checkout: a worktree's copy is deleted with the worktree
 - NEVER use emojis in any output

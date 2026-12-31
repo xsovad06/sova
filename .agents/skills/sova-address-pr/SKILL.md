@@ -177,12 +177,12 @@ This command runs as a headless agent. You MUST execute every step below through
         /*) PRIMARY_ROOT="${COMMON_DIR%/.git}" ;;   # linked worktree
         *)  PRIMARY_ROOT="$(git rev-parse --show-toplevel)" ;;  # already primary
       esac
-      QUEUE="$PRIMARY_ROOT/.claude/agent-control/pending-docs.md"
+      echo "$PRIMARY_ROOT/.claude/agent-control/pending-docs.md"
       ```
-      If `$QUEUE` exists, apply each entry to its destination file, then clear
-      the queue:
+      If that file exists, apply each entry to its destination file, then
+      delete it:
       ```bash
-      rm -f "$QUEUE"
+      rm -f "<path printed above>"
       ```
 
    b. **Fix documentation drift**: run the project's verification commands

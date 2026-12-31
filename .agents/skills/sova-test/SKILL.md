@@ -30,7 +30,8 @@ Run the project's test command: `make test`
 If tests fail:
 - Analyze the test failures
 - Fix the code or tests as needed
-- Re-run until they pass
+- Re-run the failed tests until they pass, then the whole command once
+- Before naming the commit that broke a test, run the test alone, in the full suite and on an older commit: a result that differs depends on state, not on a commit
 
 ### Step 4: Scout Check
 
@@ -53,4 +54,5 @@ Repeat Steps 2-4 until both linter and tests pass completely.
 - After fixing issues, re-run to verify the fix
 - Continue iterating until both pass
 - Report final status when everything is green
+- Never commit in a worktree while its test suite is running: a HEAD that moves mid-run can fail tests that have no defect
 - NEVER use emojis in any output

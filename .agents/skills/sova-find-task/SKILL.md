@@ -144,7 +144,7 @@ Print item 4 of the output contract, `Labeled: N  Recorded: M`: `N` counts only 
 ### 8. When the User Selects a Ticket
 
 - Assign it (if not already): Jira `jira issue assign <KEY> $(jira me)`, or GitHub `gh issue edit <NUMBER> --add-assignee @me`.
-- Suggest creating a feature branch: `git checkout -b feat/<short-name> main`.
+- Suggest the `sova-new-feature` skill <short-name> to set up the branch.
 
 ## Cross-References
 

@@ -12,8 +12,8 @@ Apply the SOVA design system to the specified UI work. Context: $ARGUMENTS
 
 Read these files before making any UI decisions:
 - `sova/dashboard/static/style.css`: CSS variables (Catppuccin Mocha), component classes
-- `sova/dashboard/templates/base.html`: layout, Tailwind config, icon macro, notification panel
-- `sova/dashboard/templates/_head.html`: shared Tailwind config (centralized)
+- `sova/dashboard/templates/base.html`: layout, icon macro, notification panel
+- `tailwind.config.js` (repo root): Tailwind config. Run `make css` after adding or removing a class: the page loads a prebuilt file
 - `sova/dashboard/templates/_icons.html`: icon macro (Heroicons v2 outline)
 - `sova/dashboard/templates/_components.html`: Jinja2 component macros (stat_card, card_header)
 - `sova/dashboard/static/js/core/`: the shared classic scripts in load order (`templates/_core_scripts.html`): SOVA_COLORS (`colors.js`), toasts and browser notifications (`notifications.js`), the modal (`modal.js`), the component helpers (`components.js`), shared utilities
@@ -63,7 +63,6 @@ Optionally view the living style guide at `/style-guide` in the running dashboar
 
 ### Notifications
 - Ephemeral feedback: `showToast(message, type)`, types: info, warning, error, success
-- Persistent notifications: `_addNotification(message, type)`, auto-fires toast + browser notification
 - Browser notifications fire only when tab is unfocused
 
 ### Sizing

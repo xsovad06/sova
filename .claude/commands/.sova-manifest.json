@@ -2,7 +2,7 @@
   "version": 1,
   "commands": {
     "address-pr.md": {
-      "hash": "5e4f355b809bded4",
+      "hash": "0020f980c9529e38",
       "managed": true
     },
     "after-merge.md": {
@@ -18,7 +18,7 @@
       "managed": true
     },
     "debug.md": {
-      "hash": "a8c97223a8140652",
+      "hash": "9d49f724b555f98b",
       "managed": true
     },
     "decisions.md": {
@@ -30,11 +30,11 @@
       "managed": true
     },
     "develop-full.md": {
-      "hash": "0f96f17fc8912596",
+      "hash": "30372e652e260a60",
       "managed": true
     },
     "develop.md": {
-      "hash": "a4a6eb6de2eb0499",
+      "hash": "6b30b2946055de4b",
       "managed": true
     },
     "extract-knowledge.md": {
@@ -42,15 +42,15 @@
       "managed": true
     },
     "find-task.md": {
-      "hash": "a9dda5c65d14a197",
+      "hash": "2ddfe243b4a0e389",
       "managed": true
     },
     "health-audit.md": {
-      "hash": "814b3793ebf7b35f",
+      "hash": "e5ec86e0cc5f3766",
       "managed": true
     },
     "ingest-review.md": {
-      "hash": "51e7a6a3151cf1f3",
+      "hash": "a6d748f2f242e0f1",
       "managed": true
     },
     "integrate-pr.md": {
@@ -66,15 +66,15 @@
       "managed": true
     },
     "optimize-knowledge.md": {
-      "hash": "cf4c88c12bbd8320",
+      "hash": "f430e3dc921dd332",
       "managed": true
     },
     "pr.md": {
-      "hash": "1b511743f4e41d7c",
+      "hash": "66374787d4c3efa5",
       "managed": true
     },
     "rearrange-commits.md": {
-      "hash": "3f1a2c2d33e77e03",
+      "hash": "973c7921a8d4368b",
       "managed": true
     },
     "research.md": {
@@ -82,15 +82,15 @@
       "managed": true
     },
     "review-full.md": {
-      "hash": "774012559657f5ca",
+      "hash": "5b0bda54a9b83688",
       "managed": true
     },
     "review-pr.md": {
-      "hash": "330f3dc17b9ef9f0",
+      "hash": "b566d79fc2294ec6",
       "managed": true
     },
     "review.md": {
-      "hash": "76a0a4a62e4210c6",
+      "hash": "a781c782064de11a",
       "managed": true
     },
     "simplify.md": {
@@ -98,7 +98,7 @@
       "managed": true
     },
     "spec.md": {
-      "hash": "c4c5432d66037645",
+      "hash": "44b14593b0a6cad7",
       "managed": true
     },
     "standup.md": {
@@ -110,7 +110,7 @@
       "managed": true
     },
     "test.md": {
-      "hash": "e8decbe82462d227",
+      "hash": "57cf3f268a4b2ee0",
       "managed": true
     },
     "update-docs.md": {
