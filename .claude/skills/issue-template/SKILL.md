@@ -36,6 +36,9 @@ gh issue list --state open --limit 1000 --search '"<file path>" in:title,body' -
 Never put "file a follow-up" in acceptance criteria. List deferred work under
 `## Out of Scope / Constraints`, so whoever picks it up runs this search.
 
+Before a run starts on an older issue, check that every path under
+`## Files / Modules to Change` still exists, and rewrite the body when one is gone.
+
 ## Canonical Body
 
 ```markdown
@@ -193,3 +196,6 @@ hand here to keep both creation paths consistent). Leave `agent:` labels to
 triage. A multi-issue tracking container gets `type: epic` plus
 `agent:human-only`: epics are excluded from `get_ready_tasks()`, skipped by
 the dependency gate, and closed automatically once every child reaches DONE.
+
+`agent:ready` is a suitability label, not a state: an issue put back in the queue also needs
+`agent:triaged` or `agent:researched`, or it falls back to the backlog.

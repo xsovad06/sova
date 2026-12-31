@@ -127,6 +127,7 @@ For each template in scope, check:
 | **Icon system** | Using `{{ icon("name") }}` not inline SVG or ASCII? | High |
 | **Button variants** | Only `.sova-btn-primary|success|danger|warning|purple|secondary|ghost` used? | High |
 | **Badge shapes** | `rounded-full` for indicators, `rounded` for buttons? | Medium |
+| **Phone widths** | No sideways scroll and no label outside its card at 375 and 425 px? | High |
 | **Tooltip system** | `data-tooltip` not native `title` attribute? | Medium |
 
 #### E. Interaction Quality
