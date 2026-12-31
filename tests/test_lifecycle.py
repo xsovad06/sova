@@ -432,12 +432,12 @@ class TestReconstructionDuplicatePhases:
         assert len(dev_phases) == 1
         assert dev_phases[0]["error_message"] == "Tests failed"
 
-    async def test_agent_resume_role_defaults_to_development(self, session: AsyncSession):
-        """command:agent-resume maps to empty string, which falls back to development."""
+    async def test_unmapped_command_role_defaults_to_development(self, session: AsyncSession):
+        """A command role with no phase of its own counts as development."""
         async with session.begin():
             run = TaskRun(
                 issue_number="42",
-                role="command:agent-resume",
+                role="command:request-review",
                 status="done",
                 started_at=datetime.now(timezone.utc),
                 ended_at=datetime.now(timezone.utc),

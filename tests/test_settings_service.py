@@ -732,10 +732,10 @@ class TestBuildInstallationDiff:
         commands_dir = project_dir / ".claude" / "commands"
         install_commands(canonical_dir, commands_dir, cfg)
 
-        (commands_dir / "agent-resume.md").write_text("# SOVA-only command\n")
+        (commands_dir / "request-review.md").write_text("# SOVA-only command\n")
 
         result = build_installation_diff(project_dir, cfg)
-        entry = next(f for f in result.files if f.filename == "agent-resume.md")
+        entry = next(f for f in result.files if f.filename == "request-review.md")
         assert entry.status == "local_only"
         assert entry.canonical_content is None
         assert "SOVA-only command" in entry.local_content

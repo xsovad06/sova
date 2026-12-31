@@ -116,7 +116,6 @@ This repo has Claude Code commands in `.claude/commands/`:
 
 ### Shipping Pipeline
 - `/integrate-pr`: full pipeline: rebase, CI, merge, cleanup, learn (one click)
-- `/agent-resume`: smart router: assess PR state and decide next action
 
 ### Post-Work
 - `/after-merge`: post-merge cleanup
