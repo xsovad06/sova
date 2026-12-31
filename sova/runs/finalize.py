@@ -31,6 +31,7 @@ from sova.runs.db import (
     _engine_announced_finish,
     _engine_announced_pause,
     _finalize_task_run,
+    _get_run_report,
     _get_task_run_status,
 )
 from sova.runs.outcome import (
@@ -43,6 +44,7 @@ from sova.runs.pool import (
     CompletedAgent,
     ProjectAgents,
 )
+from sova.runs.progress import started_run_label
 from sova.runs.validation import (
     _check_pr_merged_on_failure,
 )
@@ -869,7 +871,19 @@ async def _wait_and_finalize(pa: ProjectAgents, agent: AgentState) -> None:
     except Exception:  # noqa: BLE001 (notification is best-effort; config and OS notifier both fail in many ways)
         log.debug("notify.failed", run_id=run_id, exc_info=True)
 
-    log.info("agent.completed", run_id=run_id, issue=agent.issue, status=status, cost=cost)
+    report = await _get_run_report(run_id, agent.project_dir)
+    log.info(
+        "agent.completed",
+        run_id=run_id,
+        action=started_run_label(agent.role, agent.pr_number),
+        issue=agent.issue,
+        pr=agent.pr_number,
+        status=str(announced_status),
+        findings=report.findings,
+        cost=cost if report.cost is None else report.cost,
+        reason=report.reason,
+        summary=report.summary,
+    )
 
     if exit_code == 0:
         await _process_auto_handoff(agent, pa)

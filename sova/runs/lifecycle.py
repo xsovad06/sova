@@ -89,6 +89,7 @@ from sova.runs.pool import (
 )
 from sova.runs.progress import (
     get_step_progress,
+    started_run_label,
 )
 from sova.runs.resource import (
     _background_tasks,
@@ -1315,7 +1316,16 @@ async def start_agent(
     _watch_started_agent(plan)
 
     issue, role, run_id, pid = plan.issue, plan.effective_role, plan.run_id, plan.agent.process.pid
-    log.info("agent.started", issue=issue, pid=pid, run_id=run_id, cwd=str(plan.cwd), project_dir=str(project_dir))
+    log.info(
+        "agent.started",
+        action=started_run_label(role, plan.pr_number),
+        issue=issue,
+        pr=plan.pr_number,
+        pid=pid,
+        run_id=run_id,
+        cwd=str(plan.cwd),
+        project_dir=str(project_dir),
+    )
     label = f"#{issue}" if issue else "Agent"
     hooks.emit_feed(
         f"{label} {role.capitalize()} started",
@@ -1374,7 +1384,7 @@ async def stop_agent(
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
 
-    log.info("agent.stopped", pid=pid, run_id=agent.run_id)
+    log.info("agent.stopped", pid=pid, run_id=agent.run_id, cause=cause, requester=requester)
     return {"status": "stopped", "pid": pid, "run_id": agent.run_id}
 
 
@@ -1721,5 +1731,14 @@ async def start_command(
     child_lease = acquire_lease_for(process.pid)
     wait_task.add_done_callback(lambda _task: release_lease(child_lease))
 
-    log.info("command.started", command=command, pid=process.pid, run_id=run_id, cwd=str(cwd))
+    log.info(
+        "command.started",
+        command=command,
+        action=started_run_label(role, pr_number),
+        issue=issue,
+        pr=pr_number,
+        pid=process.pid,
+        run_id=run_id,
+        cwd=str(cwd),
+    )
     return _with_notice({"status": "started", "pid": process.pid, "run_id": run_id}, notice)

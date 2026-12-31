@@ -480,6 +480,39 @@ async def _get_task_run_status(run_id: int, project_dir: Path) -> str | None:
         return None
 
 
+class RunReport(NamedTuple):
+    """What a finished run's row says about it, for the server log."""
+
+    reason: str = ""
+    summary: str = ""
+    findings: int | None = None
+    cost: float | None = None
+
+
+async def _get_run_report(run_id: int, project_dir: Path) -> RunReport:
+    """The finished run's failure reason, summary, review findings and cost; None or empty for what cannot be read."""
+    try:
+        from sova.db.models import TaskRun
+
+        async with await get_session(project_dir=project_dir) as session:
+            run = await session.get(TaskRun, run_id)
+            if run is None:
+                return RunReport()
+            handoff = run.handoff_json if isinstance(run.handoff_json, dict) else {}
+            reviewed = run.role == "reviewer"
+            pending = handoff.get("pending_findings")
+            return RunReport(
+                reason=run.error_message or "",
+                # A reviewer's summary is the review's text, too long for a log line; its findings say enough.
+                summary="" if reviewed else str(handoff.get("summary") or ""),
+                findings=len(pending) if reviewed and isinstance(pending, list) else None,
+                cost=float(run.total_cost_usd or 0),
+            )
+    except Exception:  # noqa: BLE001 (only the log reads this and the auto-handoff that follows must still run)
+        log.debug("task_run.report_read_failed", run_id=run_id, exc_info=True)
+        return RunReport()
+
+
 async def _engine_announced_failure(run_id: int, project_dir: Path) -> bool:
     """True when the workflow engine already sent the FAILED push for this run (its newest FailureRecord says so).
 

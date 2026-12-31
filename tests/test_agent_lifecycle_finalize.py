@@ -178,6 +178,44 @@ class TestAFinishedAgentIsFinalized:
         assert run.ended_at is not None
         assert result["run_id"] not in project_agents.agents
 
+    async def test_the_server_log_says_what_the_run_did(self, project_agents: ProjectAgents) -> None:
+        """The terminal tells a finished run from this one event, so it carries the result, not only an exit code."""
+        agent = await _exited_agent(project_agents, issue="", role="reviewer", pr_number=88, exit_code=1)
+        async with await get_session() as session, session.begin():
+            run = await session.get(TaskRun, agent.run_id)
+            assert run is not None
+            run.handoff_json = {"summary": "Long review text", "pending_findings": [{}, {}]}
+            run.total_cost_usd = Decimal("1.45")
+
+        with capture_logs() as logs:
+            await _wait_and_finalize(project_agents, agent)
+
+        (told,) = [entry for entry in logs if entry["event"] == "agent.completed"]
+        assert {key: told[key] for key in ("action", "pr", "status", "findings", "cost", "summary")} == {
+            "action": "Review",
+            "pr": 88,
+            "status": "failed",
+            "findings": 2,
+            "cost": 1.45,
+            "summary": "",
+        }
+        assert "exited with code 1" in told["reason"]
+
+    async def test_a_run_whose_record_cannot_be_read_keeps_the_cost_its_process_reported(
+        self, project_agents: ProjectAgents
+    ) -> None:
+        """A developer run on a PR is an address review, as the dashboard calls it."""
+        agent = await _exited_agent(project_agents, issue="", role="developer", pr_number=88, exit_code=1)
+        agent.last_result_cost = 0.75
+        async with await get_session() as session, session.begin():
+            await session.delete(await session.get(TaskRun, agent.run_id))
+
+        with capture_logs() as logs:
+            await _wait_and_finalize(project_agents, agent)
+
+        (told,) = [entry for entry in logs if entry["event"] == "agent.completed"]
+        assert (told["action"], told["cost"], told["findings"]) == ("Address review", 0.75, None)
+
     async def test_a_handoff_without_an_automatic_action_is_left_for_the_user(
         self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime
     ) -> None:
