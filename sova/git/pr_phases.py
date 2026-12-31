@@ -103,6 +103,8 @@ VERDICTS: dict[str, dict[str, int]] = {
     },
 }
 ERROR_EXIT = 1
+# `post-merge` ran its actions and one FAILED. Not 1: a process that died on an import or a failed lookup exits 1.
+POST_MERGE_FAILED_EXIT = 90
 
 # The Bash tool caps one call at 600 s, so a wait-ci call returns within this many seconds.
 WAIT_CI_BUDGET_SECONDS = 540.0

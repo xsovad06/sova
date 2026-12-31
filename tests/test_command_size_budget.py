@@ -48,7 +48,9 @@ _COMMAND_CAPS: dict[str, int] = {
     # the CI wait, the merge and the cleanup) into `sova pr` subcommands, lowering this from 69,500.
     # Issue #1703 raised this by 250: Phase 4 says that the wait may add `ci.full_suite_label` and start a full run,
     # and allows 4 calls while checks are pending, since a full run and its scan can outlast two.
-    "integrate-pr.md": 30_250,
+    # PR #1870 raised this by 150: Phase 6 names the one FAILED line that stops the other cleanup actions
+    # (SOVA could not start again on the pulled code) and says to run the command again.
+    "integrate-pr.md": 30_400,
     # Issue #1337 moved the base lookup, the step 9 text checks and the step 15 CI wait into `sova pr`
     # subcommands, lowering this from 37,800.
     # Issue #1703 raised this by 150 for `--push-checks`, which keeps `/pr` from starting the full suite.

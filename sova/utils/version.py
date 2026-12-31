@@ -149,6 +149,11 @@ def _resolve_head_sha(source_dir: Path) -> str | None:
     return _resolve_ref_sha(git_dir, head[len("ref:") :].strip())
 
 
+def read_code_sha() -> str | None:
+    """HEAD of the checkout this code runs from, read now: ``get_code_staleness()`` can lag by its cache's TTL."""
+    return _resolve_head_sha(_SOURCE_DIR)
+
+
 _startup_code_sha: str | None = None
 _startup_code_sha_recorded = False
 _current_code_sha_cache: tuple[float, str | None] | None = None
@@ -160,7 +165,7 @@ def _current_code_sha() -> str | None:
     now = time.monotonic()
     if _current_code_sha_cache is not None and now - _current_code_sha_cache[0] < _CODE_SHA_TTL_SECONDS:
         return _current_code_sha_cache[1]
-    sha = _resolve_head_sha(_SOURCE_DIR)
+    sha = read_code_sha()
     _current_code_sha_cache = (now, sha)
     return sha
 
