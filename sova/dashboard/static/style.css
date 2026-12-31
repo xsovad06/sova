@@ -2255,6 +2255,162 @@ body[data-sidebar-collapsed="true"] .sidebar [data-tooltip]::after {
 .sova-work-card .sova-work-btn-quiet,
 .sova-work-drawer .sova-work-btn-quiet { padding: 0.25rem 0.375rem; }
 
+/* Plan card (static/js/pages/agents/plan-card.js): what SOVA runs and what the operator does, as two numbered queues,
+   then the issues proposed for a goal, the waiting list as one line, and the corrections. The queues sit side by side
+   only while the card is wide enough for both; the phone shell block puts an action under its text. */
+.sova-plan { container: plan / inline-size; }
+.sova-plan-body { display: flex; flex-direction: column; gap: 1rem; padding: 1rem; }
+
+/* The card's small print. */
+.sova-plan-goal,
+.sova-plan-text,
+.sova-plan-reason,
+.sova-plan-hint,
+.sova-plan-wait-reason,
+.sova-plan-corrections { font-size: 0.75rem; line-height: 1.125rem; color: var(--ctp-overlay1); overflow-wrap: anywhere; }
+.sova-plan-goal { padding: 0 0.5rem; white-space: pre-wrap; }
+.sova-plan-goal span { color: var(--ctp-subtext0); }
+/* The planner's note: only what the rows cannot say. */
+.sova-plan-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  max-width: 88ch;
+  padding: 0 0.5rem;
+  font-size: 0.875rem;
+  line-height: 1.375rem;
+  color: var(--ctp-subtext1);
+  overflow-wrap: anywhere;
+}
+.sova-plan-note svg { width: 1rem; height: 1rem; margin-top: 0.1875rem; color: var(--ctp-overlay1); }
+.sova-plan-text { padding: 0.25rem 0.5rem; }
+
+.sova-plan-lanes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.sova-plan-lane { display: flex; flex-direction: column; gap: 0.25rem; min-width: 0; }
+.sova-plan-lane:first-child { padding-right: 1.25rem; }
+.sova-plan-lane + .sova-plan-lane { padding-left: 1.25rem; border-left: 1px solid rgb(var(--ctp-surface1-rgb) / 0.3); }
+.sova-plan-label { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--ctp-overlay0); }
+.sova-plan-head { display: flex; align-items: baseline; gap: 0.5rem; padding: 0 0.5rem; margin-bottom: 0.125rem; }
+.sova-plan-count { font-size: 0.75rem; color: var(--ctp-overlay1); font-variant-numeric: tabular-nums; }
+
+/* One issue of a queue, or one proposed issue: a marker, its text, then its action or its score. */
+.sova-plan-rows { display: flex; flex-direction: column; gap: 0.125rem; }
+.sova-plan-row,
+.sova-plan-proposal {
+  display: grid;
+  grid-template-columns: 1.5rem minmax(0, 1fr) auto;
+  column-gap: 0.625rem;
+  align-items: start;
+  padding: 0.5rem;
+}
+/* What a click opens or ticks. */
+.sova-plan-row-later,
+.sova-plan-toggle,
+label.sova-plan-proposal { cursor: pointer; }
+.sova-plan-row-later:hover,
+.sova-plan-toggle:hover,
+label.sova-plan-proposal:hover { background: rgb(var(--ctp-surface0-rgb) / 0.5); }
+/* What an issue reference can point at. While the reference is hovered or focused, it takes the board's colour for
+   "what it waits for". */
+.sova-plan-row,
+.sova-plan-toggle,
+.sova-plan-wait-item {
+  border: 1px solid transparent;
+  border-radius: 0.5rem;
+  transition: background-color 150ms ease, border-color 150ms ease;
+}
+.sova-plan-row.is-ref,
+.sova-plan-toggle.is-ref,
+.sova-plan-wait-item.is-ref { border-color: var(--ctp-peach); background: rgb(var(--ctp-peach-rgb) / 0.08); }
+
+/* Filled green: can start now. Outlined: waits. */
+.sova-plan-step {
+  display: grid;
+  place-items: center;
+  width: 1.5rem;
+  height: 1.5rem;
+  border: 1px solid transparent;
+  border-radius: 9999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.sova-plan-step-ready { color: var(--ctp-green); background: rgb(var(--ctp-green-rgb) / 0.2); }
+.sova-plan-step-later { color: var(--ctp-overlay1); border-color: var(--ctp-surface1); }
+
+.sova-plan-title { font-size: 0.875rem; line-height: 1.375rem; font-weight: 500; color: var(--ctp-text); overflow-wrap: anywhere; }
+.sova-plan-row-later .sova-plan-title,
+.sova-plan-wait-item .sova-plan-title { font-weight: 400; color: var(--ctp-subtext0); }
+.sova-plan-issue { margin-right: 0.375rem; font-size: 0.75rem; font-weight: 700; color: var(--ctp-blue); font-variant-numeric: tabular-nums; }
+.sova-plan-when {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.375rem;
+  margin-top: 0.125rem;
+  font-size: 0.75rem;
+  line-height: 1.25rem;
+  color: var(--ctp-overlay1);
+}
+.sova-plan-ready { color: var(--ctp-green); }
+.sova-plan-ref {
+  padding: 0 0.375rem;
+  border-radius: 0.25rem;
+  color: var(--ctp-peach);
+  background: rgb(var(--ctp-peach-rgb) / 0.18);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  transition: background-color 150ms ease;
+}
+.sova-plan-ref:hover { background: rgb(var(--ctp-peach-rgb) / 0.3); }
+.sova-plan-ref a { color: inherit; }
+.sova-plan-pill { padding: 0 0.375rem; border-radius: 0.25rem; color: var(--ctp-blue); background: rgb(var(--ctp-blue-rgb) / 0.15); }
+.sova-plan-reason { max-width: 64ch; margin-top: 0.25rem; }
+.sova-plan-status { min-width: 0; font-size: 0.75rem; overflow-wrap: anywhere; }
+/* As wide as its button on a wide card: the result wraps under it, so a short one does not move the rows below. */
+.sova-plan-act { display: flex; flex-direction: column; gap: 0.375rem; width: min-content; min-width: 0; }
+.sova-plan-act .sova-btn { white-space: nowrap; }
+.sova-plan-more { display: flex; flex-wrap: wrap; align-items: center; gap: 0.375rem 0.75rem; margin-top: 0.5rem; cursor: default; }
+.sova-plan-chev { color: var(--ctp-overlay1); }
+
+/* A queue's own action, under its list and in line with the rows' text. */
+.sova-plan-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.75rem; padding: 0.5rem 0.5rem 0 2.625rem; }
+.sova-plan-hint,
+.sova-plan-foot .sova-plan-status { flex: 1 1 14rem; min-width: 0; }
+.sova-plan-done { display: inline-flex; align-items: center; gap: 0.375rem; font-size: 0.75rem; font-weight: 500; color: var(--ctp-green); }
+
+/* Below the queues: the proposed issues and the waiting list, each set off by a hairline. */
+.sova-plan-section { padding-top: 0.5rem; border-top: 1px solid rgb(var(--ctp-surface1-rgb) / 0.3); }
+.sova-plan-section > .sova-plan-head { padding-top: 0.5rem; }
+.sova-plan-toggle { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 0.75rem; width: 100%; padding: 0.5rem; text-align: left; }
+.sova-plan-toggle:focus-visible { outline: 2px solid var(--ctp-blue); outline-offset: 2px; }
+.sova-plan-toggle-name { display: inline-flex; align-items: center; gap: 0.5rem; color: var(--ctp-overlay1); }
+.sova-plan-kind { display: inline-flex; align-items: center; gap: 0.375rem; font-size: 0.75rem; color: var(--ctp-overlay1); white-space: nowrap; }
+.sova-plan-dot { flex-shrink: 0; width: 0.375rem; height: 0.375rem; border-radius: 9999px; }
+.sova-plan-wait { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 2rem; padding: 0.25rem 0.5rem 0.25rem 1.625rem; }
+.sova-plan-wait-item { display: grid; grid-template-columns: 0.375rem minmax(0, 1fr); column-gap: 0.625rem; padding: 0.375rem 0.5rem; }
+.sova-plan-wait-item .sova-plan-dot { margin-top: 0.5rem; }
+
+.sova-plan-proposal { border-radius: 0.5rem; transition: background-color 150ms ease; }
+.sova-plan-proposal input { width: 1rem; height: 1rem; margin: 0.1875rem auto 0; accent-color: var(--ctp-blue); cursor: pointer; }
+.sova-plan-proposal-mark { display: grid; place-items: center; height: 1.375rem; color: var(--ctp-green); }
+.sova-plan-proposal img { display: inline-block; margin: -0.125rem 0.375rem 0 0; vertical-align: middle; }
+.sova-plan-quality { font-size: 0.75rem; line-height: 1.375rem; color: var(--ctp-overlay1); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.sova-plan-corrections { padding: 0 0.5rem; }
+.sova-plan-corrections summary { cursor: pointer; }
+.sova-plan-corrections summary:hover { color: var(--ctp-subtext0); }
+.sova-plan-corrections ul { margin-top: 0.25rem; }
+
+/* A card too narrow for two queues stacks them. */
+@container plan (max-width: 56rem) {
+  .sova-plan-lanes { grid-template-columns: minmax(0, 1fr); row-gap: 1rem; }
+  .sova-plan-lane:first-child { padding-right: 0; }
+  .sova-plan-lane + .sova-plan-lane { padding-left: 0; border-left: 0; padding-top: 1rem; border-top: 1px solid rgb(var(--ctp-surface1-rgb) / 0.3); }
+}
+@container plan (max-width: 40rem) {
+  .sova-plan-wait { grid-template-columns: minmax(0, 1fr); padding-left: 0.5rem; }
+}
+
 /* Option picker (static/js/components/option-picker.js): a button with the current choice's picture that opens a menu
    of the choices, each with its picture, since a native select cannot show images. */
 .sova-option-picker-btn {
@@ -2735,6 +2891,18 @@ span.out-text { border-left: 2px solid transparent; padding-left: 0.6rem; }
   #filter-number,
   #history-from,
   #history-to { min-height: 44px; }
+  /* Plan card: an action sits under its text, as wide as the row. */
+  .sova-plan .sova-btn { justify-content: center; }
+  .sova-plan-row-ready,
+  .sova-plan-proposal { grid-template-columns: 1.5rem minmax(0, 1fr); }
+  .sova-plan-row-ready .sova-plan-act,
+  .sova-plan-quality { grid-column: 2; }
+  .sova-plan-row-ready .sova-plan-act { width: auto; margin-top: 0.5rem; }
+  .sova-plan-more .sova-btn,
+  .sova-plan-foot .sova-btn { width: 100%; }
+  .sova-plan-foot { padding-left: 0.5rem; }
+  .sova-plan-hint { flex-basis: 100%; }
+  .sova-plan-toggle { min-height: 44px; }
   /* The Work search shares its row with Mine and All. */
   #work-toolbar { flex-wrap: nowrap; }
   #work-toolbar > .sova-work-search { flex: 1 1 0; min-width: 0; }

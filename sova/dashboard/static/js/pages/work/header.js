@@ -15,7 +15,12 @@
 
 var _limitControl = null;
 var _supervisorOn = null;
+var _supervisorListeners = [];
 var _lastBoard = null;
+
+// Whether the supervisor is on; null until the switch has read it.
+export function supervisorOn() { return _supervisorOn; }
+export function onSupervisorChange(fn) { _supervisorListeners.push(fn); }
 
 function _renderAgents(board, limitIsStale) {
   var agents = (board && board.agents) || {};
@@ -445,6 +450,7 @@ export function init() {
       onValue: function(on) {
         _supervisorOn = on;
         _renderSupervisorText();
+        _supervisorListeners.forEach(function(fn) { fn(); });
       },
     }));
   }

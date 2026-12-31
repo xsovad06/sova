@@ -108,6 +108,8 @@ All component classes are defined in `sova/dashboard/static/style.css`.
 | `.sova-stat-value` | Large bold number |
 | `.sova-stat-detail` | Small detail text below stat value |
 
+The Work page's plan card is a `.sova-card` with its own parts, the `.sova-plan-*` classes (`static/js/pages/agents/plan-card.js`): two numbered queues (`.sova-plan-lanes`, side by side only while the card itself is wider than 56rem, through a container query), a row per issue (`.sova-plan-row`, its number filled green when it can start now and outlined when it waits), one action under a queue (`.sova-plan-foot`) and a one-line waiting list (`.sova-plan-toggle`). On a wide card an action's result wraps under its own button (`.sova-plan-act`), so a short one does not move the rows below. Under 768 px an action and its result go under the text at full width, and the row grows.
+
 To recolour a stat value or a badge after it renders, call `setColorClasses(el, colorClasses)` (`core/components.js`): it swaps only the palette colour classes (text and background colours such as `text-accent-red`, `bg-gray-600/30`, `text-white`, plus `border-accent-*`) and keeps every other class, the component's own (`sova-stat-value` and its size, `sova-badge`) and size or alignment utilities (`text-xs`, `text-right`) alike, which a `className` write would drop.
 
 ### Buttons

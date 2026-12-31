@@ -113,18 +113,20 @@
 
 <!-- Icons the board's modules render, from the shared icon macro -->
 <template id="work-icons">
-  {%- for name in ["play", "stop", "arrow-up", "arrow-down", "arrow-right", "close", "external-link", "chevron-down", "chevron-right", "check", "trash", "queue", "chat-bubble", "user"] %}
+  {%- for name in ["play", "stop", "arrow-up", "arrow-down", "arrow-right", "close", "external-link", "chevron-down", "chevron-right", "check", "trash", "queue", "chat-bubble", "user", "info"] %}
   <span data-icon="{{ name }}">{{ icon(name, "w-3.5 h-3.5 shrink-0") }}</span>
   {%- endfor %}
 </template>
 
 <!-- The latest stored plan and the issues it proposes (static/js/pages/agents/plan-card.js) -->
-<section id="planner-plan" class="hidden sova-card mb-6" aria-labelledby="planner-plan-title">
+<section id="planner-plan" class="hidden sova-card sova-plan mb-6" aria-labelledby="planner-plan-title">
   <div class="sova-card-header justify-start gap-3">
     <h3 id="planner-plan-title" class="text-sm font-semibold text-gray-200">Plan</h3>
-    <span id="planner-plan-meta" class="text-xs text-gray-500"></span>
+    <span id="planner-plan-meta" class="text-xs text-gray-500 tabular-nums min-w-0"></span>
+    {{ btn("Plan again", variant="ghost", size="xs", cls="ml-auto shrink-0",
+           attrs={"data-action": "start-planner", "aria-label": "Plan again: order the open issues for SOVA and for you"}) }}
   </div>
-  <div id="planner-plan-body" class="sova-card-body space-y-3"></div>
+  <div id="planner-plan-body" class="sova-plan-body"></div>
 </section>
 
 <!-- A planner run that just ended without a plan (static/js/pages/agents/agent-cards.js) -->

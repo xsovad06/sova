@@ -36,22 +36,23 @@ const scenario = JSON.parse(scenarioJson);
 
 const nodes = new Map();
 function node(id) {
-  if (!nodes.has(id)) nodes.set(id, { id, innerHTML: '', classList: { toggle() {}, add() {}, remove() {} } });
+  if (!nodes.has(id)) {
+    nodes.set(id, {
+      id, innerHTML: '', classList: { toggle() {}, add() {}, remove() {} },
+      addEventListener() {}, contains: () => false, querySelectorAll: () => [],
+    });
+  }
   return nodes.get(id);
 }
+// The proposals the card still offers, by position: each has a box to tick.
 function drawn() {
-  return [...node('planner-plan-body').innerHTML.matchAll(/data-idx="(\d+)"/g)].map((m) => m[1]);
+  const boxes = node('planner-plan-body').innerHTML.matchAll(/data-action="plan-tick" data-args="\[(\d+)\]"/g);
+  return [...boxes].map((m) => m[1]);
 }
-globalThis.document = {
-  getElementById: (id) => (id === 'planner-proposals'
-    ? { querySelectorAll: () => drawn().map((i) => ({ checked: true, getAttribute: () => i })) }
-    : node(id)),
-  addEventListener() {},
-  querySelectorAll: () => [],
-};
+globalThis.document = { getElementById: node, activeElement: null, addEventListener() {}, querySelectorAll: () => [] };
 globalThis.window = {};
 globalThis.apiUrl = (p) => p;
-globalThis.liveElapsed = () => '1s';
+globalThis.timeAgo = () => '1s ago';
 globalThis.issueLink = (n) => '#' + n;
 globalThis.prLink = (n) => 'PR #' + n;
 globalThis.escapeHtml = (s) => String(s);
@@ -136,17 +137,28 @@ def _run_node(runner: str, args: list[str], cwd: Path) -> dict:
 
 
 def _write_cards_modules(root: Path) -> None:
-    """plan-card.js as shipped, next to stubs for the two modules it imports."""
+    """plan-card.js as shipped, next to stubs for the modules it imports."""
     (root / "agents").mkdir(parents=True)
     (root / "work").mkdir()
     (root / "agents" / "plan-card.js").write_text(_CARDS_JS.read_text(encoding="utf-8"), encoding="utf-8")
     (root / "agents" / "actions.js").write_text(
         "export const actions = {};\n"
         "export function registerActions(map) { Object.assign(actions, map); }\n"
-        "export function actionAttrs() { return ''; }\n",
+        "export function actionAttrs(name, args) {\n"
+        '  return ` data-action="${name}"` + (args ? ` data-args="${JSON.stringify(args)}"` : "");\n}\n',
         encoding="utf-8",
     )
-    (root / "work" / "board.js").write_text("export async function loadBoard() {}\n", encoding="utf-8")
+    (root / "work" / "board.js").write_text(
+        "export async function loadBoard() {}\n"
+        "export function getBoard() { return null; }\n"
+        "export function onBoard() {}\n"
+        "export function iconHtml() { return ''; }\n",
+        encoding="utf-8",
+    )
+    (root / "work" / "header.js").write_text(
+        "export function supervisorOn() { return null; }\nexport function onSupervisorChange() {}\n",
+        encoding="utf-8",
+    )
 
 
 def _results(*oks: bool) -> dict:

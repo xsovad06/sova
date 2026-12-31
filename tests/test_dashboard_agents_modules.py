@@ -2199,6 +2199,22 @@ class TestAgentsPageMarkup:
         assert scripts == [""]
         assert '<script type="module" src="/static/js/pages/work/index.js"></script>' in html
 
+    def test_every_icon_a_work_module_draws_is_in_the_template(self) -> None:
+        """iconHtml() (work/board.js) returns nothing for a name the template lacks, so the icon would only vanish."""
+        html = _WORK_TEMPLATE.read_text(encoding="utf-8")
+        names = re.search(r'<template id="work-icons">.*?for name in \[(.*?)\]', html, re.DOTALL)
+        assert names is not None
+        listed = set(re.findall(r'"([\w-]+)"', names.group(1)))
+        asked = {
+            name
+            for folder in ("work", "agents")
+            for path in sorted((_PAGES_JS / folder).glob("*.js"))
+            for call in re.findall(r"\biconHtml\(([^)]*)\)", path.read_text(encoding="utf-8"))
+            for name in re.findall(r"'([\w-]+)'", call)
+        }
+        assert asked, "the pattern above no longer finds the calls"
+        assert asked <= listed
+
     @pytest.mark.parametrize("name", _PAGE_MODULES)
     def test_each_module_is_imported_and_initialised(self, name: str) -> None:
         entry = _WORK_ENTRY.read_text(encoding="utf-8")
