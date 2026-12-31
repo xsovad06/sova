@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import shlex
+import subprocess
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -43,6 +45,9 @@ from sova.commands.manifest import (
 )
 from sova.commands.templates import build_variables, dedash_prose, render_command, reverse_render, split_fenced_lines
 from sova.config.models import ProjectConfig
+
+# A check command whose own quotes and parentheses break a block that wraps it in double quotes.
+QUOTED_CHECK = 'python -m pytest -k "(cache or commands) and not slow"'
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -209,15 +214,35 @@ class TestTemplates:
         assert variables["arguments"] == "$ARGUMENTS"
         assert render_command("Task: {{ arguments }}\n", variables) == "Task: $ARGUMENTS\n"
 
-    @pytest.mark.parametrize(("fast", "expected"), [("make quick", "make quick"), ("", "make everything")])
-    def test_address_pr_runs_the_guarded_fast_check(self, fast: str, expected: str) -> None:
-        cfg = ProjectConfig(check_cmd="make everything", fast_check_cmd=fast)
-        body = (get_canonical_dir() / "address-pr.md").read_text(encoding="utf-8")
-        step = render_command(body, build_variables(cfg)).split("   a. Run the project's fast check")[1]
-        step = step.split("   b. Record the fork point")[0]
+    @pytest.mark.parametrize(
+        ("command", "check", "fast", "expected"),
+        [
+            ("address-pr.md", "make everything", "make quick", "make quick"),
+            ("address-pr.md", "make everything", "", "make everything"),
+            ("address-pr.md", "make everything", QUOTED_CHECK, QUOTED_CHECK),
+            ("address-pr.md", QUOTED_CHECK, "", QUOTED_CHECK),
+            ("address-pr.md", "make everything", "pytest", "pytest"),
+            ("pr.md", QUOTED_CHECK, "make quick", QUOTED_CHECK),
+        ],
+    )
+    def test_address_pr_runs_the_guarded_fast_check(self, command: str, check: str, fast: str, expected: str) -> None:
+        variables = build_variables(ProjectConfig(check_cmd=check, fast_check_cmd=fast))
+        body = (get_canonical_dir() / command).read_text(encoding="utf-8")
+        rendered = render_command(body, variables)
+        fences = [b.split("```")[0] for b in rendered.split("```bash\n")]
+        block = next(b for b in fences if "checks should-skip" in b)
 
-        assert f'if sova checks should-skip "{expected}"; then' in step
-        assert f'{expected} && {{ sova checks record "{expected}" --passed || true; }}' in step
+        argument = shlex.quote(expected)
+        assert f"if sova checks should-skip {argument}; then" in block
+        assert f"{expected} && {{ sova checks record {argument} --passed || true; }}" in block
+        parsed = subprocess.run(["bash", "-n"], input=block, capture_output=True, text=True, timeout=10)
+        assert parsed.returncode == 0, parsed.stderr
+
+        # Back-porting must keep the argument positions quoted and the run line bare.
+        restored = reverse_render(block, variables)
+        assert re.search(r"should-skip \{\{ (fast_)?check_cmd_q \}\};", restored)
+        assert re.search(r"record \{\{ (fast_)?check_cmd_q \}\} --passed", restored)
+        assert re.search(r"\{\{ (fast_)?check_cmd \}\} && \{", restored)
 
 
 class TestFenceAwareProse:

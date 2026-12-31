@@ -168,10 +168,10 @@ git diff  # review your own fixes
 
 Run the project's fast check, skipping only when an identical check already passed earlier in this autonomous pipeline cycle for this exact worktree state (never outside the autonomous pipeline):
 ```bash
-if sova checks should-skip "{{ fast_check_cmd }}"; then
+if sova checks should-skip {{ fast_check_cmd_q }}; then
   echo "Check already passed for this worktree state earlier in the pipeline cycle; skipping re-run."
 else
-  {{ fast_check_cmd }} && { sova checks record "{{ fast_check_cmd }}" --passed || true; }
+  {{ fast_check_cmd }} && { sova checks record {{ fast_check_cmd_q }} --passed || true; }
 fi
 ```
 If `{{ fast_check_cmd }}` differs from `{{ check_cmd }}`, run only `{{ fast_check_cmd }}`; the autonomous pipeline runs `{{ check_cmd }}` once in its own gate. If they match, run it and, when it is not the target CI runs, also run the CI steps it omits (read the CI workflow file). If any check fails, fix the issue and loop back to Step 6. A `NOT RUN` is no failure and no pass: run the changed files' tests and report it.

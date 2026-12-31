@@ -7,6 +7,7 @@ values from SOVA config / ProjectConfig using regex substitution.
 from __future__ import annotations
 
 import re
+import shlex
 
 from sova.config.models import ProjectConfig
 
@@ -107,6 +108,9 @@ def reverse_render(content: str, variables: dict[str, str]) -> str:
     corruption when a shorter variable value is a substring of a previously
     inserted placeholder name (e.g., ``project_name="repo"`` corrupting
     ``{{ github_repo }}``).
+
+    A ``_q`` variable is restored only as a ``sova checks`` argument, where it
+    goes first: for a single-word command its value equals the unquoted one.
     """
     if not variables:
         return content
@@ -123,9 +127,12 @@ def reverse_render(content: str, variables: dict[str, str]) -> str:
     # Start with the full content as a single unprotected segment.
     segments: list[str] = [content]
 
-    for key, value in sorted(variables.items(), key=lambda kv: len(kv[1]), reverse=True):
+    for key, value in sorted(variables.items(), key=lambda kv: (not kv[0].endswith("_q"), -len(kv[1]))):
         if not value:
             continue
+        pattern = re.escape(value)
+        if key.endswith("_q"):
+            pattern = rf"(?<=sova checks should-skip ){pattern}(?=;)|(?<=sova checks record ){pattern}(?= --passed)"
         placeholder = f"{_SENTINEL_L} {key} {_SENTINEL_R}"
         new_segments: list[str] = []
         for seg in segments:
@@ -134,7 +141,7 @@ def reverse_render(content: str, variables: dict[str, str]) -> str:
                 new_segments.append(seg)
             else:
                 # Unprotected segment: replace and interleave with placeholder.
-                parts = seg.split(value)
+                parts = re.split(pattern, seg)
                 for i, part in enumerate(parts):
                     new_segments.append(part)
                     if i < len(parts) - 1:
@@ -154,12 +161,16 @@ def build_variables(cfg: ProjectConfig) -> dict[str, str]:
     """
     # A whitespace-only value counts as unset: rendered into a command chain it is a bash syntax error.
     check_cmd = (cfg.check_cmd or "").strip() or f"{cfg.lint_cmd} && {cfg.test_cmd}"
+    fast_check_cmd = (cfg.fast_check_cmd or "").strip() or check_cmd
     variables: dict[str, str] = {
         "test_cmd": cfg.test_cmd,
         "lint_cmd": cfg.lint_cmd,
         "format_cmd": cfg.format_cmd,
         "check_cmd": check_cmd,
-        "fast_check_cmd": (cfg.fast_check_cmd or "").strip() or check_cmd,
+        "fast_check_cmd": fast_check_cmd,
+        # One shell word each, for passing the command as an argument: it may hold quotes of its own.
+        "check_cmd_q": shlex.quote(check_cmd),
+        "fast_check_cmd_q": shlex.quote(fast_check_cmd),
         "base_branch": cfg.base_branch,
         "github_repo": cfg.github_repo,
         "github_user": cfg.github_user,
