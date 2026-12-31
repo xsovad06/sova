@@ -18,7 +18,7 @@ from sqlalchemy import func, or_, select
 from sova.adapters.base import Task, TaskState
 from sova.config.db_loader import load_task_queue
 from sova.config.models import ProjectConfig
-from sova.core.planning import IssueFacts, PlannerFacts, PullRequestFacts
+from sova.core.planning import IssueFacts, PlannerFacts, PullRequestFacts, WaitingKind
 from sova.core.state import TASK_RUN_TERMINAL, TaskStatus
 from sova.db.models import TaskRun
 from sova.db.session import get_session
@@ -95,6 +95,7 @@ async def gather_planner_facts(
         issue_deps, pr_deps, unknown_deps = _split_dependencies(number, graph, set(tasks), tracker_prs)
         files = expected[number]
         own_prs = tuple(sorted(prs_of.get(number, ())))
+        held, held_kind = _held_reason(number, task, graph, unknown_deps)
         issues.append(
             IssueFacts(
                 number=number,
@@ -109,7 +110,8 @@ async def gather_planner_facts(
                 agent=agents.get(number, ""),
                 awaiting_approval=waiting_approval.get(number, ""),
                 open_prs=own_prs,
-                held=_held_reason(number, task, graph, unknown_deps),
+                held=held,
+                held_kind=held_kind,
             )
         )
     pull_requests = tuple(
@@ -208,18 +210,20 @@ def _split_dependencies(
     return issues, prs, tuple(dep for dep in pending if dep not in open_issues and dep not in open_prs)
 
 
-def _held_reason(number: int, task: Task, graph: DependencyGraph, unknown_deps: tuple[int, ...]) -> str:
-    """Why nobody can start the issue now, "" when nothing holds it."""
+def _held_reason(
+    number: int, task: Task, graph: DependencyGraph, unknown_deps: tuple[int, ...]
+) -> tuple[str, WaitingKind | None]:
+    """Why nobody can start the issue now and the kind of wait that is; ("", None) when nothing holds it."""
     if task.state == TaskState.ON_QA:
-        return "awaiting QA"
+        return "awaiting QA", "progress"
     if is_epic(task.labels):
-        return "an epic only groups other issues"
+        return "an epic only groups other issues", "other"
     if is_on_hold(task.labels):
-        return "on hold (agent:on-hold)"
+        return "on hold (agent:on-hold)", "hold"
     if external := graph.external_blockers(number):
-        return f"blocked by {external[0]}"
+        return f"blocked by {external[0]}", "blocked"
     if unknown_deps:
-        return f"depends on #{unknown_deps[0]}, which could not be found"
+        return f"depends on #{unknown_deps[0]}, which could not be found", "blocked"
     if graph.relationships_unverified(number):
-        return "its dependencies could not be read"
-    return ""
+        return "its dependencies could not be read", "blocked"
+    return "", None

@@ -333,11 +333,59 @@ class TestCorrections:
                 left.discard(front)
                 next(t for t in tracks if t and t[0] == front).pop(0)
 
+    def test_each_waiting_line_says_what_kind_of_wait_it_is(self) -> None:
+        """The card counts the waiting list by kind. The checks move 1 to 6; the model omits 7 and places the rest."""
+        facts = _facts(
+            _issue(1, agent="developer"),
+            _issue(2, awaiting_approval="researcher"),
+            _issue(3, open_prs=(40,)),
+            _issue(4, held="on hold", held_kind="hold"),
+            _issue(5, held="blocked by X-1", held_kind="blocked"),
+            _issue(6, open_dependencies=(4,)),
+            _issue(7),
+            _issue(8),
+            _issue(9, agent="reviewer"),
+            _issue(10, open_dependencies=(7,)),
+            _issue(11, held="an epic only groups other issues", held_kind="other"),
+            _issue(12, pr_dependencies=(40,)),
+            _issue(13, open_dependencies=(14,)),
+            _issue(14, open_dependencies=(13,)),
+            prs=(40,),
+        )
+
+        plan = build_plan(
+            _answer([*(_line(n) for n in range(1, 7)), _line(13, 14), _line(14, 13)], waiting=[8, 9, 10, 11, 12]),
+            facts,
+            run_id=7,
+        )
+
+        assert {line.issue: line.kind for line in plan.waiting} == {
+            1: "progress",
+            2: "progress",
+            3: "progress",
+            4: "hold",
+            5: "blocked",
+            6: "blocked",
+            7: "unplaced",
+            8: "other",
+            9: "progress",
+            10: "blocked",
+            11: "other",
+            12: "blocked",
+            13: "blocked",
+            14: "blocked",
+        }
+
     def test_plan_keeps_what_the_card_and_the_queue_button_need(self) -> None:
         plan = build_plan(_answer([_line(1)]), _facts(_issue(1), queue=(5, 1)), run_id=7, goal="ship it")
 
         assert (plan.run_id, plan.started_at, plan.goal, plan.queue) == (7, _STARTED, "ship it", [5, 1])
         assert plan.sova_track[0].title == "Issue 1"
+
+    def test_an_empty_summary_is_an_answer(self) -> None:
+        answer = parse_answer(json.dumps({**_VALID, "summary": ""}), with_proposals=False)
+
+        assert build_plan(answer, _facts(_issue(1)), run_id=7).summary == ""
 
 
 _VALID = {"sova_track": [_line(1)], "operator_track": [], "waiting": [], "summary": "s"}
@@ -438,6 +486,12 @@ class TestStorage:
         assert read_plan(tmp_path) is None
         assert store_plan(tmp_path, _plan()) is None
         assert read_plan(tmp_path) == _plan()
+
+    def test_a_plan_stored_before_the_waiting_kinds_reads_without_them(self, tmp_path: Path) -> None:
+        stored = {**_plan().model_dump(), "waiting": [{"issue": 3, "title": "Issue 3", "reason": "on hold"}]}
+        self._plan_file(tmp_path, json.dumps(stored))
+
+        assert [line.kind for line in read_plan(tmp_path).waiting] == [None]
 
     def test_an_older_run_never_replaces_a_newer_plan(self, tmp_path: Path) -> None:
         newer = _plan(run_id=8, started_at="2026-12-30T11:00:00+00:00")

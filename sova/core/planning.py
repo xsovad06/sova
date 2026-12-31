@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 from sova.adapters.label_catalog import REQUIRED_LABELS
 from sova.adapters.priority import Priority
@@ -18,6 +19,10 @@ PLANNER_TYPE_CHOICES: tuple[str, ...] = tuple(
 )
 
 MAX_GOAL_CHARS = 2000
+
+# Why an issue waits, as the plan card counts it: work in flight, a hold someone set, something it cannot start
+# before, an issue the planner left out, or anything else (an epic, the planner's own reason).
+WaitingKind = Literal["progress", "hold", "blocked", "unplaced", "other"]
 
 
 def normalize_goal(goal: str | None) -> str:
@@ -53,6 +58,8 @@ class IssueFacts:
     open_prs: tuple[int, ...] = ()
     # Why nobody can start the issue whatever its place in the plan (an epic, a hold, an outside blocker).
     held: str = ""
+    # The kind of wait `held` is, None while `held` is empty.
+    held_kind: WaitingKind | None = None
 
     @property
     def in_flight(self) -> bool:
