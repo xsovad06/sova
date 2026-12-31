@@ -20,7 +20,7 @@ from sova.config.loader import load_config
 from sova.config.models import ProjectConfig
 from sova.db.models import SupervisorDecision
 from sova.utils import daemon_health
-from sova.utils.logging import get_logger
+from sova.utils.logging import bind_log_scope, get_logger, project_scope
 
 log = get_logger(component="supervisor.daemon")
 
@@ -106,6 +106,7 @@ class SupervisorDaemon:
         Applies exponential backoff on consecutive failures (capped at 600s). The first retry comes after one plain
         interval, so a single failed cycle stays within the three intervals daemon_health allows.
         """
+        bind_log_scope(**project_scope(self._project_dir))
         daemon_health.loop_started(
             self._project_dir, daemon_health.SUPERVISOR, interval_s=self._config.supervisor.poll_interval_seconds
         )

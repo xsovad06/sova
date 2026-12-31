@@ -134,6 +134,23 @@ The allowed time is three intervals, and never less than 300 seconds, so a slow 
 
 A daemon's switch is read where the daemon itself reads it. The supervisor and oversight follow a change saved in the dashboard at once, and one made with `sova config set` at their next cycle, if their loop is running. Enabling the CodeRabbit quota in the dashboard starts `review_requests` at once; for the other daemons, and for turning `review_requests` off, the state follows the settings the hub started with until it restarts. When a project's settings could not be read at startup, all its daemons count as on, so the ones that did not start show as `stalled`. A project registered while the hub runs has an empty `daemons` map until a restart (unless its supervisor or review request loop is started from its settings), and one unregistered since is not listed.
 
+**Reading the terminal**: `sova server start` and `sova dashboard` print one plain sentence per thing that happened, with the local time and, on a hub, the project:
+
+```text
+14:20:18  sova                     Review started: PR #1875 (run 2942)
+14:24:41  sova                     Review finished: PR #1875, 12 findings, $1.45 (run 2942).
+14:29:16  sova              FAILED Address review failed: PR #1875 (run 2944). address-pr completed without pushing changes.
+14:51:50  web-shop          WARN   Planner: OpenAI gives no access to gpt-6.2-sol. The supervisor follows its fixed rules meanwhile.
+                                   Fix: check the key's budget and allowed models at OpenAI, or choose another model in Settings, Models.
+15:52:01  web-shop          WARN   Planner: same problem, 5 more times since 14:51
+```
+
+- Routine checks are left out; a warning or error is shown unless another line already told the same failure, and `.claude/sova.log` holds every one. `--verbose` (`-v`) shows every event, with tracebacks.
+- A problem that repeats is told once an hour per project, with a count. One that was solved and comes back is told at once.
+- A line that belongs to no project says `server`.
+- `.claude/sova.log` keeps every event, one JSON object per line, with its `project` and, for an agent run, its `run_id`: `grep '"run_id": 2944' .claude/sova.log`. The same traceback is written in full once an hour; later records carry its last line and `traceback_logged_at`, the time of the full one.
+- A service's log file (launchd, systemd) gets the same lines with the date and without colours. A `sova run` keeps structlog's `key=value` lines, which the run page parses.
+
 **Log rotation**: The server and every `sova run` write `.claude/sova.log`, but only one process rotates it at a time (10 MB max, 5 backups by default). The server is its rotation owner (the only `setup_logging(rotate=True)` caller, guarded by a test): it rotates only while it holds `.claude/sova.log.rotate.lock`, which it keeps for its lifetime. A server that starts while another process still holds the lock (the previous server during a restart) appends and retries without waiting, taking over rotation once the lock is free. Every other writer appends without rotating and reopens the file after it was rolled over (`setup_logging()`'s default, a `WatchedFileHandler`), so concurrent processes never rename the file under one another. Without `fcntl` (non-POSIX) there is no lock: the server rotates alone and other writers never do. With no server running for the project (a standalone `sova run`, or a hub serving other projects), each `sova run` rolls an oversized file over once at its start, only while it can take that lock, so the limits still bound the file. The server reads the two settings at startup, so a change takes effect on the next restart. Configure via:
 
 ```toml

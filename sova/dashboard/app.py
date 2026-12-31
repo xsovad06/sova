@@ -122,7 +122,8 @@ from sova.runs import pool as agent_pool
 from sova.runs.recovery import recover_stale_runs
 from sova.runs.restart_hold import notify_restart_required_once
 from sova.utils import daemon_health
-from sova.utils.logging import get_logger
+from sova.utils.log_console import mark_told
+from sova.utils.logging import get_logger, log_scope, project_scope
 from sova.utils.origin import is_loopback_host
 from sova.utils.process import is_process_alive
 from sova.utils.retry import retry_async
@@ -558,12 +559,13 @@ async def _liveness_sweep_once(project_dir: Path | None, *, is_multi: bool) -> b
 
     swept_all = True
     for d in _collect_sweep_dirs(project_dir, is_multi=is_multi):
-        dead_runs = await _find_dead_runs(d, managed_run_ids_by_dir.get(d, set()))
-        if not dead_runs:
-            continue
-        await _apply_merge_checks(dead_runs, d)
-        if not await _mark_dead_runs(dead_runs, d):
-            swept_all = False
+        with log_scope(**project_scope(d)):
+            dead_runs = await _find_dead_runs(d, managed_run_ids_by_dir.get(d, set()))
+            if not dead_runs:
+                continue
+            await _apply_merge_checks(dead_runs, d)
+            if not await _mark_dead_runs(dead_runs, d):
+                swept_all = False
     return swept_all
 
 
@@ -627,7 +629,7 @@ async def _periodic_recovery_loop(project_dir: Path | None, is_multi: bool) -> N
         try:
             failed = 0
             for d in _collect_sweep_dirs(project_dir, is_multi=is_multi):
-                if not await _periodic_recovery_pass(d):
+                if not await _scoped_recovery_pass(d):
                     failed += 1
             recovered_all = failed == 0
         except asyncio.CancelledError:
@@ -635,6 +637,11 @@ async def _periodic_recovery_loop(project_dir: Path | None, is_multi: bool) -> N
         except Exception:  # noqa: BLE001 (background recovery must survive any single-cycle error)
             log.warning("periodic_recovery.error", exc_info=True)
         daemon_health.record_cycle(None, daemon_health.RECOVERY, ok=recovered_all, interval_s=_RECOVERY_INTERVAL)
+
+
+async def _scoped_recovery_pass(d: Path) -> bool:
+    with log_scope(**project_scope(d)):
+        return await _periodic_recovery_pass(d)
 
 
 async def _periodic_recovery_pass(d: Path) -> bool:
@@ -675,6 +682,26 @@ async def _periodic_recovery_pass(d: Path) -> bool:
     return recovered and kept_up
 
 
+async def _prepare_hub_project(p: Path) -> ProjectConfig | None:
+    """Ready one of a hub's projects at startup: its database, then what a stopped server left behind.
+
+    Returns its config, or None when the project cannot be served until its settings are repaired.
+    """
+    from sova.runs.recovery import _kill_terminal_zombies
+
+    pcfg = _try_load_config(p)
+    if pcfg is None:
+        return None
+    await init_db_for_project(p)
+    if await asyncio.to_thread(_try_import_legacy_config, p) is not None:
+        return None
+    await recover_stale_runs(p)
+    await mark_interrupted_turns(p)
+    await _kill_terminal_zombies(p)
+    await maintenance_service.run_retention_cleanups(p, pcfg, seed_feed_counter=True)
+    return pcfg
+
+
 async def _startup_gc(project_dir: Path) -> None:
     """Run issue-aware GC in the background after startup."""
     try:
@@ -702,7 +729,8 @@ async def _step_retention_sweep(targets: list[tuple[Path, int]]) -> None:
     from sova.core.output import cleanup_old_step_executions
 
     for project_dir, retention_days in targets:
-        await cleanup_old_step_executions(project_dir, retention_days)
+        with log_scope(**project_scope(project_dir)):
+            await cleanup_old_step_executions(project_dir, retention_days)
 
 
 async def _shutdown_tasks(
@@ -910,6 +938,7 @@ async def _unhandled_exception_handler(request: Request, exc: Exception) -> Resp
         route=request.url.path,
         exc_info=True,
     )
+    mark_told(exc)
     return JSONResponse({"detail": "Internal error"}, status_code=500)
 
 
@@ -919,6 +948,7 @@ def create_app(
     multi_project: bool | None = None,
     host: str | None = None,
     port: int | None = None,
+    verbose_log: bool | None = None,
 ) -> FastAPI:
     """Create and configure the SOVA dashboard FastAPI app.
 
@@ -930,8 +960,12 @@ def create_app(
             path, which cannot receive direct kwargs), then "127.0.0.1".
         port: Bind port, used the same way. Falls back to `SOVA_DASHBOARD_PORT`, then
             `dashboard.port` from config.
+        verbose_log: Show every log event on the terminal, not only what matters. Falls back to
+            `SOVA_DASHBOARD_VERBOSE` (the `--reload` path), then False.
     """
     register_dashboard_run_hooks()
+    if verbose_log is None:
+        verbose_log = os.environ.get("SOVA_DASHBOARD_VERBOSE", "").lower() in {"1", "true", "yes"}
     if project_dir is None:
         env_project = os.environ.get("SOVA_DASHBOARD_PROJECT")
         if env_project:
@@ -951,7 +985,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        from sova.utils.logging import rotation_kwargs, setup_logging
+        from sova.utils.logging import ReadableOptions, rotation_kwargs, setup_logging
 
         cfg = _load_config_or_fail(resolved)
 
@@ -960,6 +994,7 @@ def create_app(
         setup_logging(
             log_file=log_file,
             rotate=True,
+            console=ReadableOptions(verbose=verbose_log, show_project=is_multi),
             **rotation_kwargs(cfg.server.log_max_bytes, cfg.server.log_backup_count),
         )
 
@@ -989,17 +1024,10 @@ def create_app(
             for path_str in list_projects().values():
                 p = Path(path_str)
                 if p.is_dir():
-                    pcfg = _try_load_config(p)
-                    if pcfg is None:
-                        continue
-                    await init_db_for_project(p)
-                    if await asyncio.to_thread(_try_import_legacy_config, p) is not None:
-                        continue
-                    await recover_stale_runs(p)
-                    await mark_interrupted_turns(p)
-                    await _kill_terminal_zombies(p)
-                    await maintenance_service.run_retention_cleanups(p, pcfg, seed_feed_counter=True)
-                    step_retention_targets.append((p, pcfg.output.step_retention_days))
+                    with log_scope(**project_scope(p)):
+                        pcfg = await _prepare_hub_project(p)
+                    if pcfg is not None:
+                        step_retention_targets.append((p, pcfg.output.step_retention_days))
         else:
             await init_db(resolved)
             await asyncio.to_thread(_import_legacy_config_or_fail, resolved)
@@ -1136,6 +1164,11 @@ def create_app(
             daemon_registry[str(resolved)] = daemon
 
         set_daemon_registry(daemon_registry)
+        log.info(
+            "server.projects",
+            projects=[d.name for d in _collect_sweep_dirs(resolved, is_multi=is_multi)],
+            supervised=[Path(p).name for p in daemon_registry],
+        )
 
         try:
             yield

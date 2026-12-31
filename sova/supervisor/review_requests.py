@@ -27,7 +27,7 @@ from sova.supervisor.coderabbit_quota import get_quota_status, sync_from_github
 from sova.supervisor.github_quota import get_github_quota_tracker, track_rate_limit
 from sova.utils import daemon_health
 from sova.utils.gh import resolve_gh_env
-from sova.utils.logging import get_logger
+from sova.utils.logging import bind_log_scope, get_logger, project_scope
 from sova.utils.shell import ShellResult, run
 
 log = get_logger(component="supervisor.review_requests")
@@ -184,6 +184,7 @@ class ReviewRequestLoop:
 
     async def run(self) -> None:
         """Post pending requests until cancelled, and take the heartbeat away on the way out."""
+        bind_log_scope(**project_scope(self._project_dir))
         daemon_health.loop_started(self._project_dir, daemon_health.REVIEW_REQUESTS, interval_s=LOOP_INTERVAL_SECONDS)
         failures = 0
         try:

@@ -27,7 +27,7 @@ from sova.config.models import IntegrationConfig, ProjectConfig
 from sova.db.session import get_session
 from sova.ipc.notifications import NotificationKind
 from sova.utils import daemon_health
-from sova.utils.logging import get_logger
+from sova.utils.logging import bind_log_scope, get_logger, project_scope
 
 if TYPE_CHECKING:
     from sova.git.merge import MergeQueueStatus
@@ -84,6 +84,7 @@ class MergeQueueMonitor:
     async def run_loop(self) -> None:
         """Main polling loop. Runs until cancelled or stopped."""
         interval = self.integration_config.merge_queue_poll_interval
+        bind_log_scope(**project_scope(self.project_dir))
         log.info("merge_queue_monitor.started", poll_interval=interval, repo=self.repo)
         daemon_health.loop_started(self.project_dir, daemon_health.MERGE_QUEUE_MONITOR, interval_s=interval)
         while not self._stop_event.is_set():

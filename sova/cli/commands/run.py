@@ -114,7 +114,7 @@ async def _run_workflow(
     from sova.git.worktree import get_primary_worktree_root
     from sova.roles.dispatcher import dispatch
     from sova.utils.agent_leases import acquire_lease, release_lease
-    from sova.utils.logging import rotation_kwargs, setup_logging
+    from sova.utils.logging import bind_log_scope, project_scope, rotation_kwargs, setup_logging
 
     # When called from inside a linked git worktree (e.g. a dashboard-spawned
     # agent running in .claude/worktrees/<id>), Path.cwd() is the worktree
@@ -131,6 +131,7 @@ async def _run_workflow(
         rotate=False,
         **rotation_kwargs(config.server.log_max_bytes, config.server.log_backup_count),
     )
+    bind_log_scope(**project_scope(resolved_dir), **({} if task_run_id is None else {"run_id": task_run_id}))
     await init_project_db(resolved_dir)
 
     adapter = create_adapter(config)

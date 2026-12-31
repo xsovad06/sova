@@ -202,6 +202,9 @@ def dashboard(
     host: Annotated[str, typer.Option("--host", help="Host to bind to.")] = "127.0.0.1",
     port: Annotated[int, typer.Option("--port", help="Port to serve on.")] = 8111,
     reload: Annotated[bool, typer.Option("--reload", help="Auto-reload on source changes.")] = False,
+    verbose: Annotated[
+        bool, typer.Option("--verbose", "-v", help="Show every log event, not only what matters.")
+    ] = False,
 ) -> None:
     """Start the SOVA dashboard web UI."""
     import uvicorn
@@ -215,6 +218,8 @@ def dashboard(
             os.environ["SOVA_DASHBOARD_PROJECT"] = str(project.resolve())
         os.environ["SOVA_DASHBOARD_HOST"] = host
         os.environ["SOVA_DASHBOARD_PORT"] = str(port)
+        if verbose:
+            os.environ["SOVA_DASHBOARD_VERBOSE"] = "1"
         sova_root = Path(__file__).resolve().parent.parent
         # Watch only dashboard and CLI modules to avoid triggering reloads on core logic changes.
         # Core modules (ipc, core, roles) require full restart to maintain agent state integrity.
@@ -229,6 +234,7 @@ def dashboard(
             host=host,
             port=port,
             log_level="info",
+            access_log=False,
             reload=True,
             reload_dirs=reload_dirs,
             timeout_graceful_shutdown=5,
@@ -236,5 +242,6 @@ def dashboard(
     else:
         from sova.dashboard.app import create_app
 
-        app = create_app(project_dir=project, host=host, port=port)
-        uvicorn.run(app, host=host, port=port, log_level="info")
+        app = create_app(project_dir=project, host=host, port=port, verbose_log=verbose)
+        # log_config=None: uvicorn's own messages go through SOVA's readable console instead of a second format.
+        uvicorn.run(app, host=host, port=port, log_level="info", log_config=None, access_log=False)

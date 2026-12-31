@@ -3,17 +3,28 @@
 Importing this module installs a fallback configuration (stderr, WARNING and above,
 plain tracebacks without frame locals; see ``_configure_fallback()``) unless structlog
 is already configured. ``setup_logging()`` replaces it for ``sova run`` and the dashboard.
+
+A server's terminal is the readable console (``sova.utils.log_console``); ``.claude/sova.log`` keeps every event as one
+JSON object per line, library messages included.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import logging.handlers
 import os
 import sys
+import threading
 import time
+from collections import OrderedDict
+from collections.abc import Iterator, Mapping, MutableMapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import IO
+from typing import IO, Any
 
 import structlog
 
@@ -31,6 +42,27 @@ _NAME_TO_LEVEL: dict[str, int] = {
 }
 
 _log_file_handle: object | None = None
+# The root handler of a server's readable console, kept so that the next setup removes it.
+_readable_handler: logging.Handler | None = None
+
+# Libraries that log every request, model call or plugin at INFO: only their warnings and errors are kept.
+_CHATTY_LIBRARIES = (
+    "LiteLLM",
+    "LiteLLM Router",
+    "LiteLLM Proxy",
+    "alembic",
+    "httpcore",
+    "httpx",
+    "uvicorn.access",
+)
+
+# What the running work belongs to (project, run_id). Not structlog's own contextvars: those would also reach the
+# captured console output of a `sova run`, which the run page parses line by line.
+_log_scope: ContextVar[Mapping[str, str | int] | None] = ContextVar("sova_log_scope", default=None)
+
+# How long the same traceback is written only once to the log file; later records point back to the first.
+_TRACEBACK_WINDOW_S = 3600.0
+_MAX_TRACEBACKS = 200
 
 # Beside the log (``sova.log.rotate.lock``): the server holds it for its lifetime, which makes it the file's one
 # rotation owner; a non-rotating writer rolls the file over only while it can take the lock itself.
@@ -40,6 +72,31 @@ _ROTATION_LOCK_SUFFIX = ".rotate.lock"
 _OWNER_RETRY_S = 1.0
 # Every log file whose rotation lock this process holds, keyed by resolved path, and the open lock file holding it.
 _rotation_locks: dict[Path, IO[str]] = {}
+
+
+def project_scope(project_dir: Path) -> dict[str, str]:
+    """The scope fields of a project: the name a line shows and the path that tells two of that name apart."""
+    return {"project": project_dir.name, "project_path": str(project_dir)}
+
+
+def bind_log_scope(**fields: str | int) -> None:
+    """Add *fields* (``project``, ``run_id``) to every event this task, and each task it starts, logs from here on."""
+    _log_scope.set({**(_log_scope.get() or {}), **fields})
+
+
+@contextmanager
+def log_scope(**fields: str | int) -> Iterator[None]:
+    """``bind_log_scope()`` for the length of a ``with`` block."""
+    token = _log_scope.set({**(_log_scope.get() or {}), **fields})
+    try:
+        yield
+    finally:
+        _log_scope.reset(token)
+
+
+def _with_scope(event_dict: MutableMapping[str, Any]) -> dict[str, Any]:
+    """A copy of *event_dict* with the running work's scope added; a field the event names itself wins."""
+    return {**(_log_scope.get() or {}), **event_dict}
 
 
 def _stderr_logger_factory(*_args: object) -> structlog.PrintLogger:
@@ -277,6 +334,14 @@ def _rotate_unowned_log(log_file: Path, max_bytes: int, backup_count: int) -> OS
     return None
 
 
+@dataclass(frozen=True)
+class ReadableOptions:
+    """A server's terminal: *verbose* shows every event, *show_project* names the project on each line."""
+
+    verbose: bool = False
+    show_project: bool = False
+
+
 def setup_logging(
     *,
     json_output: bool = False,
@@ -285,6 +350,7 @@ def setup_logging(
     max_bytes: int = 10_485_760,  # 10 MB
     backup_count: int = 5,
     rotate: bool = False,
+    console: ReadableOptions | None = None,
 ) -> None:
     """Configure structlog for SOVA.
 
@@ -305,8 +371,14 @@ def setup_logging(
             ``max_bytes`` and ``backup_count``, only while no process holds that lock (no server runs for the
             project). Without ``fcntl`` (non-POSIX) there is no lock: the server rotates as the single owner
             and the other writers never rotate.
+        console: How a server's terminal reads (one plain sentence per thing that happened). None keeps structlog's
+            own key=value line, which the run page parses in the captured output of a ``sova run``.
     """
-    global _log_file_handle
+    global _log_file_handle, _readable_handler
+
+    if _readable_handler is not None:
+        logging.getLogger().removeHandler(_readable_handler)
+        _readable_handler = None
 
     shared_processors: list[structlog.types.Processor] = [
         structlog.contextvars.merge_contextvars,
@@ -328,6 +400,8 @@ def setup_logging(
     owner_pending = False
     lock_error: OSError | None = None
     rotation_error: OSError | None = None
+    # One memory for both writers, so the log file holds each traceback once whoever logged it.
+    tracebacks = _TracebackMemory()
     if log_file:
         log_file.parent.mkdir(parents=True, exist_ok=True)
 
@@ -341,6 +415,7 @@ def setup_logging(
             rotation_error = _rotate_unowned_log(log_file, max_bytes, backup_count)
             rotating_handler = logging.handlers.WatchedFileHandler(log_file, encoding="utf-8")
         rotating_handler.setLevel(_NAME_TO_LEVEL.get(level.upper(), logging.INFO))
+        rotating_handler.setFormatter(_JsonLineFormatter(tracebacks))
 
         # Add the handler to Python's root logger so structlog can use it
         root_logger = logging.getLogger()
@@ -348,10 +423,14 @@ def setup_logging(
         root_logger.setLevel(_NAME_TO_LEVEL.get(level.upper(), logging.INFO))
 
         _log_file_handle = rotating_handler
-        processors.append(_FileLogProcessor(rotating_handler))
+        processors.append(_FileLogProcessor(rotating_handler, tracebacks))
     else:
         _log_file_handle = None
 
+    for library in _CHATTY_LIBRARIES:
+        logging.getLogger(library).setLevel(logging.WARNING)
+    if console is not None and not json_output:
+        renderer = _install_readable_console(console)
     processors.append(renderer)
 
     structlog.configure(
@@ -374,6 +453,90 @@ def setup_logging(
         )
 
 
+def _install_readable_console(options: ReadableOptions) -> structlog.types.Processor:
+    """Point uvicorn's and every other library's records at the readable console, and return its processor."""
+    from sova.utils.log_console import ReadableConsole, ReadableStdlibHandler
+
+    global _readable_handler
+
+    readable = ReadableConsole(verbose=options.verbose, show_project=options.show_project)
+    root = logging.getLogger()
+    _readable_handler = ReadableStdlibHandler(readable, _record_event)
+    root.addHandler(_readable_handler)
+    if root.level == logging.NOTSET or root.level > logging.INFO:
+        root.setLevel(logging.INFO)
+    # uvicorn's own handlers print the same records a second time, in uvicorn's format.
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        library_logger = logging.getLogger(name)
+        library_logger.handlers.clear()
+        library_logger.propagate = True
+
+    def render(logger: object, method_name: str, event_dict: MutableMapping[str, Any]) -> str:
+        return readable(logger, method_name, _with_scope(event_dict))
+
+    return render
+
+
+def _record_event(record: logging.LogRecord) -> dict[str, Any]:
+    """A library's log record as an event of the same shape as SOVA's own."""
+    event = _with_scope(
+        {
+            "component": record.name,
+            "event": record.getMessage(),
+            "level": record.levelname.lower(),
+            "timestamp": datetime.fromtimestamp(record.created, timezone.utc).isoformat().replace("+00:00", "Z"),
+        }
+    )
+    if record.exc_info and record.exc_info[0] is not None:
+        event["exception"] = logging.Formatter().formatException(record.exc_info)
+    if record.stack_info:
+        event["stack"] = record.stack_info
+    return event
+
+
+class _JsonLineFormatter(logging.Formatter):
+    """Writes a library's record as a JSON line too; ``_FileLogProcessor``'s records already are one."""
+
+    def __init__(self, tracebacks: _TracebackMemory) -> None:
+        super().__init__()
+        self._tracebacks = tracebacks
+
+    def format(self, record: logging.LogRecord) -> str:
+        if getattr(record, "sova_json", False):
+            return record.getMessage()
+        # A rotating handler formats a record twice (to size it, then to write it); the second must not shorten it.
+        line = getattr(record, "sova_line", None)
+        if line is None:
+            line = record.sova_line = json.dumps(self._tracebacks.shorten(_record_event(record)), default=str)
+        return line
+
+
+class _TracebackMemory:
+    """Writes each distinct traceback once an hour: a failure repeated every minute once filled 80% of the log file."""
+
+    def __init__(self) -> None:
+        self._seen: OrderedDict[int, tuple[float, str]] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def shorten(self, event: dict[str, Any]) -> dict[str, Any]:
+        """*event*, its traceback replaced by its last line and the time of the full one when that was just written."""
+        trace = event.get("exception")
+        if not isinstance(trace, str):
+            return event
+        from sova.utils.log_sentences import exception_line
+
+        key, now = hash((event.get("event"), trace)), time.monotonic()
+        with self._lock:
+            seen = self._seen.get(key)
+            if seen is not None and now - seen[0] < _TRACEBACK_WINDOW_S:
+                return {**event, "exception": exception_line(trace), "traceback_logged_at": seen[1]}
+            self._seen[key] = (now, str(event.get("timestamp", "")))
+            self._seen.move_to_end(key)
+            while len(self._seen) > _MAX_TRACEBACKS:
+                self._seen.popitem(last=False)
+            return event
+
+
 class _FileLogProcessor:
     """Structlog processor that writes a JSON copy of each event to a file via handler.emit().
 
@@ -381,14 +544,16 @@ class _FileLogProcessor:
     (shouldRollover / doRollover) is triggered on each log line.
     """
 
-    def __init__(self, handler: logging.Handler) -> None:
+    def __init__(self, handler: logging.Handler, tracebacks: _TracebackMemory) -> None:
         self._handler = handler
         self._json_serializer = structlog.processors.JSONRenderer()
+        self._tracebacks = tracebacks
 
     def __call__(self, logger: object, method_name: str, event_dict: dict) -> dict:
         if self._handler:
             try:
-                json_line = self._json_serializer(logger, method_name, dict(event_dict))
+                event = self._tracebacks.shorten(_with_scope(event_dict))
+                json_line = self._json_serializer(logger, method_name, event)
                 level = _NAME_TO_LEVEL.get(event_dict.get("level", "").upper(), logging.INFO)
                 record = logging.LogRecord(
                     name="sova",
@@ -399,6 +564,7 @@ class _FileLogProcessor:
                     args=None,
                     exc_info=None,
                 )
+                record.sova_json = True
                 self._handler.emit(record)
             except Exception:  # noqa: BLE001 (logging from inside a log processor would recurse; drop the record)
                 pass

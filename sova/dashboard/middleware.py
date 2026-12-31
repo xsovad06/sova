@@ -14,6 +14,7 @@ from starlette.responses import Response
 
 from sova.config.context import clear_project_context, set_project_context
 from sova.config.registry import get_project_path
+from sova.utils.logging import log_scope, project_scope
 
 SAFE_SLUG_RE = re.compile(r"^[a-z0-9-]+$")
 
@@ -23,6 +24,7 @@ class ProjectContextMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         path = request.url.path
+        scope: dict[str, str] = {}
 
         if path.startswith("/p/"):
             parts = path.split("/", 3)
@@ -35,8 +37,10 @@ class ProjectContextMiddleware(BaseHTTPMiddleware):
                         request.state.project_slug = slug
                         request.state.project_path = project_path
                         request.state.project_name = project_path.name
+                        scope.update(project_scope(project_path))
 
         try:
-            return await call_next(request)
+            with log_scope(**scope):
+                return await call_next(request)
         finally:
             clear_project_context()
