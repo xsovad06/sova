@@ -200,12 +200,14 @@ class RuleCatalog:
         return offered
 
 
-async def load_rule_bullets(rules_root: Path, *, include_mistakes: bool = True) -> list[RuleBullet]:
+async def load_rule_bullets(
+    rules_root: Path, *, include_mistakes: bool = True, allow_empty: bool = False
+) -> list[RuleBullet]:
     """Read the rule bullets under *rules_root*, without dating them (no git call).
 
     ``common-mistakes.md`` is read from the primary checkout, since ``.claude/agent-memory/`` lives only there;
-    ``include_mistakes=False`` leaves it out. Raises ``RetroError`` when a rule file is unreadable or no bullet is
-    found.
+    ``include_mistakes=False`` leaves it out. Raises ``RetroError`` when a rule file is unreadable, or when no
+    bullet is found and ``allow_empty`` is false.
     """
     from sova.git.worktree import get_primary_worktree_root
 
@@ -223,7 +225,7 @@ async def load_rule_bullets(rules_root: Path, *, include_mistakes: bool = True) 
         if content is None:
             raise RetroError(f"cannot read rule file {path}")
         bullets.extend(parse_rule_bullets(rel_path, content))
-    if not bullets:
+    if not bullets and not allow_empty:
         raise RetroError(f"no recorded rules (bold-labelled bullets) found under {rules_root}")
     return bullets
 
@@ -772,42 +774,30 @@ def build_report(rows: Iterable[PrRetro], *, since: str | None = None, top: int 
 
 @dataclass(frozen=True)
 class TopRule:
-    """A most-repeated rule with its bullet text. ``text`` is None, with a ``note``, when the bullet is gone."""
+    """A most-repeated rule with its current bullet text. ``note`` remains in the CLI JSON for compatibility."""
 
     file: str
     label: str
     count: int
     prs: list[int]
-    text: str | None
+    text: str
     note: str | None = None
 
 
 def with_rule_text(ranked: Iterable[RuleCount], bullets: Sequence[RuleBullet]) -> list[TopRule]:
-    """Pair each ranked rule (from ``build_report().top_rules``) with today's bullet text.
-
-    A ranked rule whose bullet no longer exists in *bullets* (reworded or removed since the PR was classified)
-    carries a note instead of invented text.
-    """
+    """Pair ranked rules with today's bullet text, omitting rules whose bullet is gone."""
     texts = {(b.file, b.label): b.text for b in bullets}
     return [
-        TopRule(
-            file=r.file,
-            label=r.label,
-            count=r.count,
-            prs=r.prs,
-            text=texts.get((r.file, r.label)),
-            note=None
-            if (r.file, r.label) in texts
-            else "rule text unavailable: the bullet is no longer in the catalog",
-        )
+        TopRule(file=r.file, label=r.label, count=r.count, prs=r.prs, text=texts[r.file, r.label])
         for r in ranked
+        if (r.file, r.label) in texts
     ]
 
 
 async def load_top_rules(
     project_dir: Path, *, limit: int = TOP_RULES_LIMIT, since: str | None = None, include_mistakes: bool = True
 ) -> list[TopRule]:
-    """The most repeated rules with their text, most repeated first. ``[]`` means a readable database ranks none.
+    """The most repeated rules that still have text, most repeated first. ``[]`` means none match.
 
     Raises (``RetroError``, ``SQLAlchemyError``, ``OSError``) when the retro data or a rule file cannot be read, so
     a failure never reads as "no rules". ``include_mistakes=False`` drops the ranked rules of ``common-mistakes.md``
@@ -818,7 +808,7 @@ async def load_top_rules(
     ranked = build_report(rows, since=since, top=None).top_rules
     if not include_mistakes:
         ranked = [rule for rule in ranked if rule.file != COMMON_MISTAKES_PATH]
-    ranked = ranked[:limit]
-    # The bullets are read (never dated through git) only once a rule ranks: with nothing recorded there is no text.
-    bullets = await load_rule_bullets(project_dir, include_mistakes=include_mistakes) if ranked else []
-    return with_rule_text(ranked, bullets)
+    if not ranked:
+        return []
+    bullets = await load_rule_bullets(project_dir, include_mistakes=include_mistakes, allow_empty=True)
+    return with_rule_text(ranked, bullets)[:limit]

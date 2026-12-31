@@ -400,12 +400,27 @@ class TestRetroTopRulesCli:
         ):
             yield
 
-    def test_prints_the_note_for_a_rule_missing_from_the_catalog(self) -> None:
+    def test_missing_rule_does_not_take_a_place_in_the_limit(self) -> None:
+        self.rows[0].findings.extend([_f("F3", "high", ("AGENTS.md", "C")), _f("F4", "high", ("AGENTS.md", "D"))])
+        self.bullets.return_value.extend([_rule("AGENTS.md", "C"), _rule("AGENTS.md", "D")])
+
+        result = runner.invoke(retro_app, ["top-rules", "--limit", "3"])
+
+        assert result.exit_code == 0
+        assert [(rule["label"], rule["text"], rule["note"]) for rule in json.loads(result.stdout)] == [
+            ("A", "- **A**: text a", None),
+            ("C", "- **C**: rule text", None),
+            ("D", "- **D**: rule text", None),
+        ]
+
+    @pytest.mark.parametrize("labels", [[], ["A"]], ids=["none", "fewer than the limit"])
+    def test_returns_only_rules_with_current_text(self, labels: list[str]) -> None:
+        self.bullets.return_value = [_rule("AGENTS.md", label) for label in labels]
+
         result = runner.invoke(retro_app, ["top-rules"])
 
-        missing = json.loads(result.stdout)[1]
-        assert (missing["label"], missing["text"]) == ("B", None)
-        assert "unavailable" in missing["note"]
+        assert result.exit_code == 0
+        assert [rule["label"] for rule in json.loads(result.stdout)] == labels
 
     def test_an_unreadable_rule_catalog_exits_1_instead_of_printing_rules_without_text(self) -> None:
         self.bullets.side_effect = RetroError("no rules")

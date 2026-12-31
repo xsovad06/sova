@@ -289,7 +289,7 @@ def top_rules_cmd(
     since: Annotated[Optional[str], _SINCE_OPTION] = None,
     project: Annotated[Optional[Path], _PROJECT_OPTION] = None,
 ) -> None:
-    """Print the most repeated recorded rules as JSON, with each rule's text. `[]` means none recorded.
+    """Print the most repeated recorded rules that still have text as JSON. `[]` means none match.
 
     Exits 1 (message on stderr) when the retro data or the rule files cannot be read, so an unreadable
     database never reads as `[]`; exits 2 on a malformed --since or a --limit below 1.
