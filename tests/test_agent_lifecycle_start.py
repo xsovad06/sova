@@ -1096,7 +1096,6 @@ class TestStartCommandWorktreeResolution:
             success_result,  # unstage runtime paths
             stash_result,
             success_result,  # checkout
-            success_result,  # branch start point
             pop_result,
         ]
 
@@ -1111,6 +1110,9 @@ class TestStartCommandWorktreeResolution:
                 new_callable=AsyncMock,
                 return_value=tmp_path,
             ),
+            patch(
+                "sova.runs.context.branch_start_point", new_callable=AsyncMock, return_value="fix/stuff"
+            ) as start_point,
             patch(
                 "sova.runs.context.run_shell",
                 mock_shell,
@@ -1145,9 +1147,9 @@ class TestStartCommandWorktreeResolution:
                 timeout=10,
             ),
             call("git", "checkout", "main", cwd=tmp_path, timeout=10),
-            call("git", "rev-parse", "--verify", "--quiet", "fix/stuff", cwd=tmp_path, timeout=10),
             call("git", "stash", "pop", cwd=tmp_path, timeout=10),
         ]
+        start_point.assert_awaited_once_with(tmp_path, "fix/stuff", local_timeout=10)
         # The stash-pathspec probe runs on this request path too, so it gets the same 10 s budget.
         stash_pathspecs.assert_awaited_once_with(STASH_EXCLUDED_PATHS, tmp_path, timeout=10)
 
@@ -1161,7 +1163,6 @@ class TestStartCommandWorktreeResolution:
                 SimpleNamespace(success=True, stdout="", stderr=""),
                 SimpleNamespace(success=True, stdout="No local changes to save\n", stderr=""),
                 SimpleNamespace(success=True, stdout="", stderr=""),
-                SimpleNamespace(success=True, stdout="abc123\n", stderr=""),  # branch start point
             ]
         )
         with (
@@ -1175,6 +1176,7 @@ class TestStartCommandWorktreeResolution:
                 new_callable=AsyncMock,
                 return_value=tmp_path,
             ),
+            patch("sova.runs.context.branch_start_point", new_callable=AsyncMock, return_value="fix/stuff"),
             patch("sova.runs.context.run_shell", mock_shell),
             patch(
                 "sova.git.worktree.create_worktree",
@@ -1265,7 +1267,7 @@ class TestStartCommandWorktreeResolution:
         success_result.success = True
         success_result.stdout = "origin/main\n"
 
-        mock_shell.side_effect = [success_result, clean_status, success_result, success_result]
+        mock_shell.side_effect = [success_result, clean_status, success_result]
 
         with (
             patch(
@@ -1273,13 +1275,28 @@ class TestStartCommandWorktreeResolution:
                 new_callable=AsyncMock,
                 return_value=tmp_path,
             ),
+            patch("sova.runs.context.branch_start_point", new_callable=AsyncMock, return_value="fix/clean"),
             patch("sova.runs.context.run_shell", mock_shell),
             patch("sova.git.worktree.create_worktree", new_callable=AsyncMock, return_value=fake_info),
         ):
             result = await _locate_issue_worktree("", tmp_path, branch_name="fix/clean", pr_number=50)
 
         assert result == wt_path
-        assert mock_shell.await_count == 4
+        assert mock_shell.await_count == 3
+
+        # A lookup that could not run is no proof the branch is new: nothing is created from HEAD.
+        mock_shell.side_effect = [success_result, clean_status, success_result]
+        create = AsyncMock()
+        with (
+            patch("sova.runs.context.find_worktree_by_branch", new_callable=AsyncMock, return_value=tmp_path),
+            patch("sova.runs.context.branch_start_point", new_callable=AsyncMock, side_effect=TimeoutError),
+            patch("sova.runs.context.run_shell", mock_shell),
+            patch("sova.git.worktree.create_worktree", create),
+        ):
+            result = await _locate_issue_worktree("", tmp_path, branch_name="fix/clean", pr_number=None)
+
+        assert result == tmp_path
+        create.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------

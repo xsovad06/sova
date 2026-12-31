@@ -26,6 +26,7 @@ from sova.core.state import TaskStatus
 from sova.core.steps.validate import build_pre_push_stdin
 from sova.db.models import TaskRun
 from sova.git.pr import PRLookupError, find_pr_for_issue_checked
+from sova.git.pr_checkout import branch_start_point, verify_checkout
 from sova.git.rebase import RebaseFailure, rebase_with_conflict_resolution
 from sova.git.worktree import check_worktree_active_agent, cleanup_worktree, create_worktree, find_worktree_by_branch
 from sova.ipc.handoff import DashboardHandoff, HandoffAction, write_handoff_file
@@ -58,7 +59,9 @@ class AutoRebaseFailure(StrEnum):
 
     PR_LOOKUP = "pr_lookup"  # GitHub could not be asked for the PR (the issue's, or one named by number)
     SETUP = "setup"  # the config or the PR facts could not be read before the run started
+    UNFETCHED = "unfetched"  # no local branch, and origin's could not be looked up or fetched
     WORKTREE_CHECK = "worktree_check"  # the check for an agent using the branch's worktree failed
+    CHECKOUT = "checkout"  # the local branch could not be brought to the PR's pushed head, so it was not rebased
     CHECKS = "checks"  # the rebase succeeded but the pre-push checks failed, so nothing was pushed
     PUSH = "push"  # GitHub refused the push of the rebased branch
     UNEXPECTED = "unexpected"  # any other failure (logged with its traceback)
@@ -92,6 +95,8 @@ class RebaseOperations:
     already_attempted: Callable[..., Any]
     create_worktree: Callable[..., Any]
     find_worktree_by_branch: Callable[..., Any]
+    branch_start_point: Callable[..., Any]
+    verify_checkout: Callable[..., Any]
     check_worktree_active_agent: Callable[..., Any]
     cleanup_worktree: Callable[..., Any]
     rebase_with_conflict_resolution: Callable[..., Any]
@@ -151,6 +156,10 @@ async def attempt_auto_rebase(
             if pr_number is not None:
                 return {"status": "skipped", "reason": f"PR #{pr_number} is not open"}
             return {"status": "skipped", "reason": f"No open PR found for issue #{issue_number}"}
+        if pr_info.get("cross_repository"):
+            # Its branch is not on origin, or is another branch of the same name.
+            reason = f"PR #{pr_info['number']} comes from a fork, and an auto-rebase pushes only to this repository"
+            return {"status": "skipped", "pr_number": pr_info["number"], "reason": reason}
     except PRLookupError as exc:
         log.warning("auto_rebase.pr_lookup_failed", issue=issue_number, pr=pr_number, error=str(exc))
         return {
@@ -241,7 +250,6 @@ async def _run_locked_rebase(
             issue_number=issue_number,
             pr_number=pr_number,
             branch=branch,
-            base_branch=base_branch,
             project_dir=project_dir,
             cfg=cfg,
             task_run=task_run,
@@ -252,6 +260,18 @@ async def _run_locked_rebase(
         if isinstance(resolution, dict):
             return resolution
         worktree_path, reused_worktree = resolution
+
+        # The push replaces the PR's commits, so a local copy that lacks any of them must not be rebased.
+        checkout = await ops.verify_checkout(worktree_path, branch)
+        if not checkout.ready:
+            return await _refuse_checkout(
+                checkout.reason,
+                pr_number,
+                task_run=task_run,
+                head_sha=head_sha,
+                session_factory=session_factory,
+                ops=ops,
+            )
 
         outcome = await _run_rebase_and_push(
             issue_number=issue_number,
@@ -293,7 +313,6 @@ async def _resolve_rebase_worktree(
     issue_number: int | None,
     pr_number: int,
     branch: str,
-    base_branch: str,
     project_dir: Path,
     cfg: Any,
     task_run: TaskRun,
@@ -329,11 +348,27 @@ async def _resolve_rebase_worktree(
         return {"status": "skipped", "pr_number": pr_number, "reason": reason}
 
     if existing_wt is None:
+        try:
+            start = await ops.branch_start_point(project_dir, branch)
+        except OSError:
+            log.warning("auto_rebase.start_point_failed", pr=pr_number, branch=branch, exc_info=True)
+            start = None
+        if start is None:
+            reason = f"{branch} is not on this machine and could not be fetched from origin"
+            return await _refuse_checkout(
+                reason,
+                pr_number,
+                cause=AutoRebaseFailure.UNFETCHED,
+                task_run=task_run,
+                head_sha=head_sha,
+                session_factory=session_factory,
+                ops=ops,
+            )
         worktree_id = f"rebase-pr-{pr_number}"
         worktree_info = await ops.create_worktree(
             issue_id=worktree_id,
             branch=branch,
-            base_branch=base_branch,
+            base_branch=start,
             project_dir=project_dir,
             copy_files=cfg.worktree.copy_files,
         )
@@ -379,6 +414,22 @@ async def _resolve_rebase_worktree(
 
     log.info("auto_rebase.reusing_worktree", issue=issue_number, pr=pr_number, path=str(existing_wt))
     return existing_wt, True
+
+
+async def _refuse_checkout(
+    reason: str,
+    pr_number: int,
+    *,
+    cause: AutoRebaseFailure = AutoRebaseFailure.CHECKOUT,
+    task_run: TaskRun,
+    head_sha: str,
+    session_factory: async_sessionmaker,
+    ops: RebaseOperations,
+) -> dict[str, Any]:
+    """Finalize the run as refused because no local copy of the PR's pushed head can be rebased."""
+    log.warning("auto_rebase.checkout_refused", pr=pr_number, reason=reason)
+    await ops.finalize_run(task_run.id, "failed", reason, head_sha, session_factory, attempted=False)
+    return {"status": "failed", "pr_number": pr_number, "error": reason, "cause": cause}
 
 
 async def _worktree_is_clean(worktree_path: Path, ops: RebaseOperations) -> bool:
@@ -456,7 +507,8 @@ async def _run_rebase_and_push(
         "push",
         "origin",
         branch,
-        "--force-with-lease",
+        # The PR's own head: a bare lease trusts origin/<branch>, which any fetch in the repository moves.
+        f"--force-with-lease=refs/heads/{branch}:{head_sha}",
         cwd=worktree_path,
         env=scrub_check_env(project_dir=project_dir, quiet=True),
     )
@@ -476,6 +528,9 @@ async def _run_rebase_and_push(
     log.info("auto_rebase.success", issue=issue_number, pr=pr_number, conflicts_resolved=result.conflicts_resolved)
     await ops.finalize_run(task_run.id, "done", None, head_sha, session_factory)
     return {"status": "success", "pr_number": pr_number, "conflicts_resolved": result.conflicts_resolved}
+
+
+_PR_FACT_FIELDS = "headRefOid,headRefName,baseRefName,isCrossRepository"
 
 
 async def _get_pr_info(
@@ -522,13 +577,13 @@ async def _get_pr_info(
             )
         return None
 
-    data = await _view_pr(pr.number, repo, github_user, "headRefOid,headRefName,baseRefName")
+    data = await _view_pr(pr.number, repo, github_user, _PR_FACT_FIELDS)
     return _pr_facts(pr.number, repo, data)
 
 
 async def _open_pr_facts(pr_number: int, repo: str, github_user: str) -> dict[str, Any] | None:
     """The PR's facts while it is open, None once it is closed or merged; raises PRLookupError when unreadable."""
-    data = await _view_pr(pr_number, repo, github_user, "state,headRefOid,headRefName,baseRefName")
+    data = await _view_pr(pr_number, repo, github_user, f"state,{_PR_FACT_FIELDS}")
     state = data.get("state")
     if state == "OPEN":
         return _pr_facts(pr_number, repo, data)
@@ -580,6 +635,7 @@ def _pr_facts(pr_number: int, repo: str, data: dict[str, Any]) -> dict[str, Any]
         "branch": branch,
         "head_sha": head_sha,
         "base_branch": data.get("baseRefName", ""),
+        "cross_repository": bool(data.get("isCrossRepository")),
     }
 
 
@@ -790,6 +846,8 @@ def _default_ops() -> RebaseOperations:
         already_attempted=_already_attempted,
         create_worktree=create_worktree,
         find_worktree_by_branch=find_worktree_by_branch,
+        branch_start_point=branch_start_point,
+        verify_checkout=verify_checkout,
         check_worktree_active_agent=check_worktree_active_agent,
         cleanup_worktree=cleanup_worktree,
         rebase_with_conflict_resolution=rebase_with_conflict_resolution,
