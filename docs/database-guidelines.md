@@ -85,6 +85,8 @@ transaction a write lands in, and the injected session can outlive the work it w
 | Input normalization | `@validates("issue_number")` strips `#` prefix |
 | JSON columns | `Mapped[dict | None] = mapped_column(JSON)` |
 
+A query for the latest row orders by its timestamp and then by `id.desc()`: equal timestamps otherwise make `limit(1)` pick either row.
+
 ## JSON Column NULL Gotcha
 
 SQLAlchemy's `JSON` type defaults to `none_as_null=False`. Python `None` is stored as JSON text `"null"`, not SQL `NULL`.
@@ -205,8 +207,8 @@ columns that way). Listing a server default is the only allowed exception. Migra
 
 ### SQLite WAL mode, synchronous, and busy timeout
 
-Before running migrations, `init_db()` calls `_enable_sqlite_wal(engine)` which runs
-`PRAGMA journal_mode=WAL`. WAL mode persists in the DB file after the first set. All
+After running migrations, `init_db()` calls `_enable_sqlite_wal(engine)` which runs
+`PRAGMA journal_mode=WAL` (see "SQLite foreign keys" for why it must come after). WAL mode persists in the DB file after the first set. All
 subsequent connections automatically use WAL without re-running the PRAGMA.
 
 `_enable_sqlite_wal()` also calls `_register_sqlite_pragmas(engine)`, which registers a
@@ -296,6 +298,7 @@ rather than each creating an engine and racing to dispose the other's mid-migrat
 5. **Narrowed fallback**: Alembic failing on a database that already has tables (pre-Alembic with real data, or behind head) re-raises instead of being swallowed, so `init_db()` fails loudly. `create_all` + stamp only runs for a genuinely fresh database (no tables, no `alembic_version`) in the first place
 6. **Cross-process serialization**: `init_db()`/`init_db_for_project()` wrap both `_run_migrations()` and `_enable_sqlite_wal()` (WAL mode and pragmas, now run strictly *after* migrations, see "SQLite foreign keys" below) in a `flock()`-based lock file (`<db>.migrate.lock`, i.e. `sova.db.migrate.lock` beside the database: appended to the filename, not substituted for its suffix, so it cannot collide with a sibling SQLite file sharing the same stem), since the CLI, the dashboard/scheduler server, and every `sova run` subprocess are separate processes that can otherwise race the same `.claude/sova.db` with nothing stronger than SQLite's busy timeout between them. Released automatically if the holding process crashes. A hung (not crashed) holder is bounded too: acquisition polls with a non-blocking `flock()`, logs a warning naming the lock path after 5s of contention, and gives up with a clear error after 120s rather than hanging forever. The in-process guard (`_get_init_lock()`, an `asyncio.Lock`) is keyed per database url, not global, so `init_db_for_project()` calls for two different projects never queue behind each other even while one holds the cross-process flock for tens of seconds
 7. **A hand-run Alembic command names its database**: `sova/db/alembic.ini` pins no `sqlalchemy.url`, and `env.py` (`_named_database_url()`) takes the URL from a `sqlalchemy.url` set on the Config, then `-x db_url=...`, then `SOVA_DATABASE_URL`, and refuses to run with none, so `alembic downgrade` never acts on a database its caller did not name (`alembic -c sova/db/alembic.ini -x db_url=sqlite+aiosqlite:////path/to/project/.claude/sova.db current`). `init_db()` is unaffected: it hands `env.py` an open connection.
+8. **Never run a branch's migration on the live `sova.db`**: main then fails with "Can't locate revision". Point `SOVA_DATABASE_URL` at a copy made with `sova db backup`.
 
 ### The five alembic_version cases
 

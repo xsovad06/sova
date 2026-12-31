@@ -36,6 +36,8 @@ The GitHub adapter centralizes this in a private `_gh()` method so every call in
 - **`gh auth switch` does not persist across subprocesses**: use `resolve_gh_env()` per-call
 - **`gh pr create` returns plain text (URL), not JSON**: parse PR number from the URL path
 - **`gh pr edit --title/--body` requires `read:org`/`read:discussion` scope, even for a title-only edit**: `gh pr edit` resolves suggested reviewers/labels via a GraphQL query that touches organization fields regardless of which flags you pass, so it fails the same way whether you edit title, body, or both together. The error text varies by `gh` version: sometimes the short `missing required scopes [read:org]`, sometimes a longer per-field GraphQL error naming `login`/`name`/`slug` fields and the scopes each requires. Either way, the fix is the same: use the REST API instead. `gh api -X PATCH repos/<owner>/<repo>/pulls/<number> -f title="..."` needs only `repo` scope. For the body, `-F body=@<file>` reads the value directly from a file (`-F`, capital, not `-f`) and handles multi-line markdown without any quoting or a separate `--input file.json` JSON wrapper: `gh api repos/<owner>/<repo>/pulls/<number> -X PATCH -F body=@/tmp/pr-body.md`. Combine title and body in one call by passing both flags together, or split into two calls if that is simpler to script.
+- **`gh pr merge --admin` does not bypass a ruleset**: only a repository admin can change the ruleset, and must put it back afterwards
+- **A body edited in GitHub's web editor has CRLF line ends**: end a line-anchored pattern with `[ \t\r]*$`, or it silently matches nothing
 
 ### Very Large PR Diffs
 
@@ -56,6 +58,12 @@ On that error alone the reviewer takes both the patch and the file list from loc
 | `post_pr_review()` | `gh api repos/{repo}/pulls/{pr}/reviews` | Formal review with inline code comments |
 
 `post_pr_review()` sends JSON via stdin (`--input -`). If inline comments fail (422), retries body-only. GitHub returns 422 for `APPROVE`/`REQUEST_CHANGES` on own PRs; fall back to `event=COMMENT`.
+
+**Before and after a review**:
+
+- Reviewers judge the issue's wording literally, so put a departure from an acceptance criterion that the owner approved into the issue text before the review, and name it in the PR body.
+- A posted `revise` review makes a running server start its own address run in the PR's worktree. Check `sova status` before editing there, and fetch before pushing.
+- Read the PR body again after an address run: `refresh_pr_body` rewrites it from at most `commit.pr_body_diff_cap` characters of the diff.
 
 **SOVA's review markers**: hidden comments in a review body SOVA's own login posted (`sova/utils/review_markers.py`); a marker from any other login is ignored, and an older marker without the optional parts still parses.
 
@@ -115,6 +123,7 @@ For setup instructions, JQL filter recipes, and status mapping configuration, se
 - `fetch_sonarcloud_issues()` returns `None` on a failed request so a caller can tell "unreadable" from "no issues"; the CodeRabbit fetch returns an empty result on any failure
 - `fetch_sonarcloud_coverage_issues()` returns `None` when the measures request failed, and a report whose `coverage_pct` is `None` when SonarCloud answered without a `new_coverage` figure (a PR with nothing to cover) or with one that is not a percentage: unknown, never 0%, and no test-writing prompt
 - **When they are read**: `address_external_findings` reads both before `monitor_ci`, unless `external_reviews.batch_fixes` leaves them to the fixes after CI (`monitor_ci`'s fixes of a red head, which leave their threads open, and `address_sonarcloud_findings`' fix of a green one) to share their push (never with `ci.max_fix_attempts` 0); `address_sonarcloud_findings` reads SonarCloud again once CI has passed (SonarCloud analyses only a green PR), in both the developer and address-review pipelines, and skips itself unless SonarCloud is enabled, listed in `external_reviews.tools` and has a `project_key` (full entry: docs/architecture-deep-dive.md, "SonarCloud findings are read again after CI passes")
+- **After a flaky CI job is rerun green, rerun the SonarCloud run that the passing CI started**, not the old red one: that one replays the event that triggered it.
 - `_fetch_coderabbit_threads()` condenses each comment with `condense_coderabbit_comment()` (drops badge markup, HTML comments and the collapsed script-log, learnings and agent-prompt sections; keeps the title, explanation and suggested fix), then caps it at 4000 chars via `trim_payload(keep="head")`. `parse_coderabbit_severity()` reads CodeRabbit's own rating (Critical, Major, Minor, Trivial) from the condensed comment's first non-empty line, into `ExternalFinding.severity` and, through `CODERABBIT_SEVERITY_SCORES`, the 9/6/3/2 score address-review shows; an unrated comment stays MAJOR (6) and logs `external_reviews.coderabbit_severity_unknown`. The re-review prompt shows each addressed finding capped at 500 chars (`_format_addressed_findings()`)
 
 ## Address Decisions Pilot

@@ -18,6 +18,8 @@ Moved from `.claude/rules/workflow.md` (issue #1338), which keeps a short rule l
 
 - **Do non-trivial work in a dedicated worktree, not the primary checkout.** The primary checkout should stay on `main`; every other active branch in this repo already lives under `.claude/worktrees/<issue-number>` (`git worktree list` shows the current set). An interactive session is not exempt just because no autonomous SOVA agent spawned it: on 2026-10-02 a full feature (5 commits, PR #1116) was developed and pushed entirely from the primary checkout before the user noticed and asked for it to be relocated. Before starting feature work: create the branch if it doesn't exist, then `git worktree add .claude/worktrees/<issue-or-topic> <branch>` and do all editing from that directory. If work already started in the primary checkout and the branch is pushed, it relocates losslessly: `git checkout main` in the primary checkout (frees the branch), then `git worktree add .claude/worktrees/<id> <branch>` to attach it elsewhere.
 
+- **Other agents can move your checkout or force-push your PR branch.** Fetch before every push, pin the lease to the commit you last saw (`--force-with-lease=<branch>:<sha>`), and move a stacked branch with `git rebase --onto <new-parent> <old-parent-tip>`.
+
 ## Mirrored Command Pairs
 
 - **Mirror changes across SOVA/distributable command pairs**: when a command exists in both `.claude/commands/` (SOVA-specific) and `sova/commands/data/commands/` (distributable), changes to shared sections must be applied to both files. CodeRabbit only reviews `sova/commands/data/commands/` (`.claude/` is excluded via path filters), so inconsistencies in the SOVA variant go undetected. After editing one, always diff the pair.

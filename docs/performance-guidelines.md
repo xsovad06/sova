@@ -94,6 +94,8 @@ PR synthesis and issue-PR lookups in `sova/runs/recovery.py` use `time.monotonic
 
 The Agents page Tasks list reads two 120-second caches: `queue_service._queue_cache` (the adapter's sorted task list) and `pr_state._pr_cache` (open PRs). Cache only the remote round trip, never local data derived alongside it: `get_priority_queue()` rebuilds `last_run` (DB) and `spec_status` (spec files) on every call, because baking them into the cached entry hid a finished run's `awaiting_approval` status for the full TTL (#1149). Agent finalization drops both caches (`invalidate_queue_cache()`, `invalidate_pr_cache()`) and broadcasts an `agent_finished` WebSocket event after the agent leaves `pa.agents`, which the Agents page answers with a debounced work-items refetch. Both caches also carry a generation counter (`_queue_cache_generation`, `_pr_cache_generation`), bumped alongside the pop: a fetch already in flight when invalidation fires captures its generation via `setdefault` before awaiting and skips caching its result if the generation moved, so it can't resurrect the pre-invalidation data for the rest of the TTL (#1149, PR #1152).
 
+Key a cache of tracker or GitHub data by repository and, where the answer depends on the account, by `github_user`. Guard it with a single-flight lock that checks the TTL again inside, and clear it on every path that changes the data.
+
 ### LRU caches
 
 `@lru_cache(maxsize=1)` on the schema loaders in `sova/core/schemas/__init__.py` and the version reads in `sova/utils/version.py`: results that never change while the process runs. The command catalog does change when a command file is edited, so `get_available_commands()` (`command_catalog_service.py`) caches per project for 30 seconds instead.
@@ -110,6 +112,8 @@ The Agents page Tasks list reads two 120-second caches: `queue_service._queue_ca
 | Batch harden | 2 | per-batch `max_concurrency` | `sova/dashboard/services/batch_service.py` |
 
 Pattern: `async with semaphore:` before spawning work. Per-issue dedup (`_check_issue_conflict()`) runs independently of slot checks.
+
+A decision that is carried out in a later pass reads the state again and runs `check_already_running()` first.
 
 ### Background task lifecycle
 
@@ -179,6 +183,8 @@ await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
 Active interval: 300s (`watch.interval_active`), idle interval: 1800s (`watch.interval_idle`). Allows immediate shutdown via `_stop_event.set()`.
 
 ## Health and Metrics
+
+On macOS, memory in use is `total - available`: psutil's `used` leaves out wired and compressed memory.
 
 `GET /api/health` is the liveness and readiness signal: HTTP 503 when `degraded` (stalled watch loop, a stalled hub daemon, or a database probe that fails or exceeds its 2s bound), 200 otherwise, with the same JSON body either way. The systemd watchdog ping (`sova/scheduler/service.py`) is gated on process liveness only (the event loop answers), from its own task that pings every `WatchdogSec / 4` on a fixed monotonic schedule (a probe's duration is never added to the gap, and the probe is constant-true today, so only a wedged event loop stops the pings), so ping cadence does not depend on `watch.interval_*` and a tracker outage, expired token or unreachable database, which turn `/api/health` `degraded` (503) but that a restart cannot fix, never restarts the server. The unit sets `WatchdogSignal=SIGTERM` so a hung server is stopped cleanly rather than aborted with a core dump.
 
