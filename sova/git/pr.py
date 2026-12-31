@@ -1211,7 +1211,9 @@ async def get_ci_checks_with_head(
         ]
         return [_rollup_check(context) for context in _latest_contexts(contexts)], head
     except (ValueError, KeyError, TypeError, AttributeError):
-        log.warning("git.ci_checks_with_head.unexpected_output", pr=pr_number, stdout=result.stdout[:200])
+        log.warning(
+            "git.ci_checks_with_head.unexpected_output", pr=pr_number, stdout=result.stdout[:200], exc_info=True
+        )
         return None, ""
 
 
