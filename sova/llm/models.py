@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
@@ -771,6 +772,12 @@ _OPENAI_PREFIXES = ("openai/", "azure/")
 _LITELLM_UNAVAILABLE = False
 
 
+def drop_litellm_log_handlers() -> None:
+    """Call after ``import litellm``: its loggers print through a handler of their own as well as propagating."""
+    for name in ("LiteLLM", "LiteLLM Router", "LiteLLM Proxy"):
+        logging.getLogger(name).handlers.clear()  # stdlib-logging: LiteLLM's own loggers
+
+
 def reset_litellm_price_table() -> None:
     """Forget a failed LiteLLM import, so the next ``load_litellm_price_table()`` tries again (tests)."""
     global _LITELLM_UNAVAILABLE
@@ -803,6 +810,7 @@ def load_litellm_price_table() -> dict[str, Any] | None:
             exc_info=True,
         )
         return None
+    drop_litellm_log_handlers()
     table = getattr(litellm, "model_cost", None)
     return table if isinstance(table, dict) else None
 

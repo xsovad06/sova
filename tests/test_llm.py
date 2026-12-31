@@ -1589,6 +1589,23 @@ class TestLiteLLMProvider:
         assert len(messages) == 1
         assert messages[0]["role"] == "user"
 
+    async def test_what_is_left_of_a_deadline_does_not_open_a_client_per_call(self, mock_litellm: MagicMock) -> None:
+        """LiteLLM keeps one HTTP client per distinct timeout and leaks the evicted ones ("Unclosed client session")."""
+        from sova.llm.litellm_provider import LiteLLMProvider
+
+        mock_litellm.acompletion.return_value = _MockResponse(content="ok", model="gpt-4o")
+        provider = LiteLLMProvider(model="gpt-4o")
+        for remaining in (56.99998, 56.99991, 0.4, 599.2, 586.0):
+            await provider.invoke("Hello", timeout=remaining)
+
+        assert [call.kwargs["timeout"] for call in mock_litellm.acompletion.call_args_list] == [
+            56.0,
+            56.0,
+            1.0,
+            585.0,
+            585.0,
+        ]
+
     async def test_invoke_passes_explicit_api_key_not_env(self, mock_litellm: MagicMock) -> None:
         """A provider constructed with api_key= forwards it to acompletion() directly,
         rather than relying on an OPENAI_API_KEY environment variable (#1148)."""

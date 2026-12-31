@@ -34,6 +34,7 @@ from sova.llm.models import (
     ModelInfo,
     StreamEvent,
     classify_model_family,
+    drop_litellm_log_handlers,
     is_local_model_id,
     model_tier_for_id,
 )
@@ -152,12 +153,17 @@ def _vertex_model_id(entry: dict) -> str:
     return name.rsplit("/", 1)[-1] if name else ""
 
 
+# From this many seconds on, a call's timeout is rounded down to a multiple of the step.
+_TIMEOUT_STEP_FROM_S = 60
+_TIMEOUT_STEP_S = 15
+
 try:
     import litellm  # type: ignore[import-untyped]
 
     # LiteLLM prints a "Give Feedback / Get Help" banner to stdout on every failed call, which lands in each
     # run's output between SOVA's own structured error lines.
     litellm.suppress_debug_info = True
+    drop_litellm_log_handlers()
     _HAS_LITELLM = True
 except Exception:  # noqa: BLE001 (catch broken installs (AttributeError, SyntaxError, etc.))
     _HAS_LITELLM = False
@@ -693,7 +699,12 @@ class LiteLLMProvider(LLMProvider):
         messages = _build_messages(prompt, system_prompt=system_prompt)
         kwargs = self._base_kwargs(model, max_tokens=max_tokens)
         if timeout:
-            kwargs["timeout"] = timeout
+            # LiteLLM keeps one HTTP client per distinct timeout and never closes it ("Unclosed client session"), and
+            # what is left of a shared deadline differs on every call. Coarse steps keep the number of clients small.
+            seconds = int(timeout)
+            if seconds >= _TIMEOUT_STEP_FROM_S:
+                seconds -= seconds % _TIMEOUT_STEP_S
+            kwargs["timeout"] = float(max(1, seconds))
 
         log.info("llm.litellm.invoke", model=model, prompt_len=len(prompt))
 

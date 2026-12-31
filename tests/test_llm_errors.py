@@ -102,6 +102,28 @@ class TestClassifyException:
     def test_unknown_exception_is_invocation_error(self) -> None:
         assert classify_exception(ValueError("cannot parse")) is LLMInvocationError
 
+    def test_a_model_the_openai_project_may_not_use_is_unavailable(self) -> None:
+        """LiteLLM raises OpenAI's 403 as a plain APIError, so only its message tells it from an unknown failure."""
+        message = (
+            "litellm.APIError: APIError: OpenAIException - Project `proj_x` does not have access to model `gpt-6.2-sol`"
+        )
+        exc = _sdk_exc("APIError", message, status_code=403)
+        assert classify_exception(exc) is ModelUnavailableError
+        assert is_fallback_eligible(ModelUnavailableError(message))
+
+    def test_an_exhausted_quota_is_a_billing_error_not_a_rate_limit(self) -> None:
+        """Both are a 429 RateLimitError, but no other model helps once the account's budget is used up."""
+        exc = _sdk_exc("RateLimitError", "You exceeded your current quota. code: insufficient_quota", status_code=429)
+        assert classify_exception(exc) is BillingError
+
+        # LiteLLM's own text has no token: the SDK error it wraps still carries it.
+        text = "litellm.RateLimitError: RateLimitError: OpenAIException - You exceeded your current quota"
+        original = _sdk_exc("RateLimitError", "429", body={"type": "insufficient_quota"})
+        wrapped = _sdk_exc("RateLimitError", text, status_code=429, __context__=original)
+        assert classify_exception(wrapped) is BillingError
+        assert classify_exception(_sdk_exc("RateLimitError", text, llm_provider="openai")) is BillingError
+        assert classify_exception(_sdk_exc("RateLimitError", text, llm_provider="gemini")) is RateLimitError
+
     def test_exception_name_wins_over_message(self) -> None:
         """A typed rate limit stays a rate limit even when the text mentions billing."""
         assert classify_exception(_sdk_exc("RateLimitError", "billing tier throttle")) is RateLimitError
