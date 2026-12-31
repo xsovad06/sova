@@ -49,7 +49,7 @@ sova/commands/data/    # canonical commands, skills, guidelines, personas: edit 
 .agents/skills/        # rendered copy Codex loads (make skills-render)
 plugins/sova/          # generated Claude Code plugin (make marketplace)
 invariants/            # pre-push and CI constraint checks (bash)
-tests/                 # pytest suite (13000+ tests)
+tests/                 # pytest suite (16200+ tests)
 .githooks/  .github/scripts/  knowledge/  templates/  deploy/  docs/  assets/
 ```
 

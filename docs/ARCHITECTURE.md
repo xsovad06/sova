@@ -81,7 +81,7 @@ sova/
     KNOWLEDGE.md                   # 3-tier knowledge management system
   templates/                       # Project scaffolding templates
   deploy/                          # systemd + launchd service files
-  tests/                           # pytest suite (13000+ tests)
+  tests/                           # pytest suite (16200+ tests)
   docs/
     VISION.md                      # Product vision and roadmap
     ARCHITECTURE.md                # Architecture overview (points to .claude/rules/)
