@@ -55,7 +55,7 @@ Codex spawns also scrub `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN` (via `extra_s
 |----|--------|
 | Use `resolve_gh_env()` for subprocess auth | Set `GH_TOKEN` globally in your shell |
 | Use `repr=False` on secret Pydantic fields | Log config objects containing tokens |
-| Keep secrets in `.env` (gitignored) | Add secrets to `sova.toml` or the DB |
+| Keep secrets in `.env` (gitignored) | Add secrets to a tracked file or the DB |
 
 ## Subprocess Execution Safety
 
@@ -188,7 +188,7 @@ marked passes raw HTML in its input straight through, so its output must never r
 
 ### Manifest Path Traversal
 
-`_remove_managed_commands()` in `sova/cli/commands/project.py` reads filenames from `.sova-manifest.json`. A tampered entry like `../../sova.toml` could escape the managed directory. Guard with `resolve()` + `is_relative_to()`.
+`_remove_managed_commands()` in `sova/cli/commands/project.py` reads filenames from `.sova-manifest.json`. A tampered entry like `../../pyproject.toml` could escape the managed directory. Guard with `resolve()` + `is_relative_to()`.
 
 ## Third-Party Browser Assets
 
@@ -217,7 +217,7 @@ reason still gets the hard budget stop). Per-run budget is checked at step bound
 
 The two dollar limits go blind against a provider that reports `cost_usd=0` for every call, so
 `WorkflowEngine._check_runaway_guard()` backstops them with cost-independent wall-clock,
-step-count, and LLM-call-count limits (`[runaway]` config section), also enforced at step
+step-count, and LLM-call-count limits (the `runaway.*` settings), also enforced at step
 boundaries. Wall clock is scaled by task complexity (same multiplier as `agent.step_timeout`,
 via `sova.llm.complexity.complexity_multiplier`), so a legitimate EPIC-complexity run is not
 paused by a limit sized for the default tier. `max_run_steps` counts completed steps within a
@@ -252,7 +252,7 @@ A config that cannot be loaded starts the agent with the defaults above, never w
 
 ### Sandboxed Steps (`agent.sandbox`)
 
-Off by default, Claude Code only. With it on, a step whose agent edits code but neither commits nor needs the network starts in Claude Code's own sandbox: `develop`, `check_new_code` (both passes), `address_review` and conflict resolution. `sandbox_settings()` (`sova/llm/agent_sandbox.py`) builds the settings, and they go on the command line, where a file in the worktree cannot loosen them. A run's agent starts with the config the run started with (the sandbox, the Google token path, the MCP settings), never a later read: not the worktree's own `sova.toml`, nor a read that lacks the stored settings (an unreachable database). The supervisor's auto rebase has no run, so it reads the project's config and starts no agent when that read lacks the stored settings. A sandboxed start checks and runs the same `claude`, found in an absolute `PATH` folder, both times in the agent's own folder and environment.
+Off by default, Claude Code only. With it on, a step whose agent edits code but neither commits nor needs the network starts in Claude Code's own sandbox: `develop`, `check_new_code` (both passes), `address_review` and conflict resolution. `sandbox_settings()` (`sova/llm/agent_sandbox.py`) builds the settings, and they go on the command line, where a file in the worktree cannot loosen them. A run's agent starts with the config the run started with (the sandbox, the Google token path, the MCP settings), never a later read: not a file in the worktree, nor a read that lacks the stored settings (an unreachable database). The supervisor's auto rebase has no run, so it reads the project's config and starts no agent when that read lacks the stored settings. A sandboxed start checks and runs the same `claude`, found in an absolute `PATH` folder, both times in the agent's own folder and environment.
 
 **It lowers risk; it is not a hard boundary.** The shell commands of an agent that was talked into something can no longer reach the network, and neither they nor its file tools can read the listed credential paths or write outside the allowed folders, except as listed under "What stays open". What it writes in the worktree is still code that SOVA's own check runs outside the sandbox.
 

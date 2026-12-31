@@ -10,16 +10,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.exc import OperationalError
-from structlog.testing import capture_logs
 
-import sova.dashboard.services.supervisor_service as sup_mod
-from sova.config.db_loader import TaskQueueConflictError, load_task_queue, save_task_queue
+from sova.config.db_loader import TaskQueueConflictError
 from sova.config.models import ProjectConfig, SupervisorConfig
 from sova.dashboard.app import create_app
 from sova.dashboard.routers.supervisor import QueueAddRequest, QueueSetRequest
 from sova.dashboard.services import daemon_registry as registry_mod
 from sova.dashboard.services.daemon_registry import set_daemon_registry
-from sova.dashboard.services.supervisor_service import execute_plan_decisions, maybe_migrate_queue_from_toml
+from sova.dashboard.services.supervisor_service import execute_plan_decisions
 from sova.db.models import SupervisorDecision
 from sova.db.session import get_session, get_session_factory
 from sova.runs.validation import WriteOwnership
@@ -38,6 +36,7 @@ from sova.supervisor.decisions import (
 )
 from sova.supervisor.progression import ProgressionAction, ProgressionDecision
 from tests.conftest import csrf_request_headers as _csrf_request_headers
+from tests.conftest import seed_project_settings
 
 # Every test in this module runs against the shared per-worker in-memory DB
 # (see ``tests/conftest.py:reset_db_rows``).
@@ -667,8 +666,7 @@ class TestTaskQueueRouter:
 
     @pytest.fixture
     def app(self, project_dir):
-        # Write a minimal sova.toml so queue writes have a file to update
-        (project_dir / "sova.toml").write_text('[project]\ngithub_repo = "test/repo"\n')
+        seed_project_settings(project_dir, {"github_repo": "test/repo"})
 
         with patch("sova.dashboard.app.recover_stale_runs", new_callable=AsyncMock):
             with patch("sova.dashboard.app.list_projects", return_value={}):
@@ -722,17 +720,11 @@ class TestTaskQueueRouter:
             resp = await client.put("/api/supervisor/queue", json={"issue_numbers": [20, 10], "based_on": [10, 20]})
         assert resp.json()["queue"] == [20]
 
-    @pytest.mark.parametrize("only_in_toml", [False, True])
-    async def test_set_queue_refuses_when_the_stored_queue_is_not_the_expected_one(
-        self, app, project_dir, only_in_toml: bool
-    ) -> None:
+    async def test_set_queue_refuses_when_the_stored_queue_is_not_the_expected_one(self, app) -> None:
         """The plan card's order replaces the queue only while it is the one the plan was made from."""
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             client.headers.update(_csrf_request_headers(client))
-            if only_in_toml:
-                (project_dir / "sova.toml").write_text("[supervisor]\ntask_queue = [10, 20]\n", encoding="utf-8")
-            else:
-                await client.put("/api/supervisor/queue", json={"issue_numbers": [10, 20]})
+            await client.put("/api/supervisor/queue", json={"issue_numbers": [10, 20]})
             order = {"issue_numbers": [30, 20], "based_on": [10, 20], "expected": [10, 20]}
             first = await client.put("/api/supervisor/queue", json=order)
             again = await client.put("/api/supervisor/queue", json={**order, "issue_numbers": [40]})
@@ -740,17 +732,6 @@ class TestTaskQueueRouter:
         assert (first.status_code, first.json()) == (200, {"queue": [30, 20]})
         assert (again.status_code, again.json()["detail"]) == (409, "The queue changed; reload and retry")
         assert stored.json()["queue"] == [30, 20]
-
-    async def test_a_toml_queue_that_cannot_be_copied_is_not_taken_for_an_empty_one(self, app, project_dir) -> None:
-        (project_dir / "sova.toml").write_text("[supervisor]\ntask_queue = [10, 20]\n", encoding="utf-8")
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            client.headers.update(_csrf_request_headers(client))
-            sup_mod.reset_toml_migrated()
-            with patch.object(sup_mod, "load_config", side_effect=ValueError("bad config")):
-                resp = await client.put("/api/supervisor/queue", json={"issue_numbers": [30], "expected": []})
-            stored = await client.get("/api/supervisor/queue")
-        assert (resp.status_code, resp.json()["detail"]) == (503, "Could not copy the sova.toml queue to the database")
-        assert stored.json()["queue"] == [10, 20]
 
     async def test_set_queue_deduplicates(self, app) -> None:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -814,7 +795,7 @@ class TestTaskQueueDaemonNotify:
 
     @pytest.fixture
     def app(self, project_dir):
-        (project_dir / "sova.toml").write_text('[project]\ngithub_repo = "test/repo"\n')
+        seed_project_settings(project_dir, {"github_repo": "test/repo"})
 
         with patch("sova.dashboard.app.recover_stale_runs", new_callable=AsyncMock):
             with patch("sova.dashboard.app.list_projects", return_value={}):
@@ -931,7 +912,7 @@ class TestTaskQueueErrorPaths:
 
     @pytest.fixture
     def app(self, project_dir):
-        (project_dir / "sova.toml").write_text('[project]\ngithub_repo = "test/repo"\n')
+        seed_project_settings(project_dir, {"github_repo": "test/repo"})
 
         with patch("sova.dashboard.app.recover_stale_runs", new_callable=AsyncMock):
             with patch("sova.dashboard.app.list_projects", return_value={}):
@@ -997,66 +978,3 @@ class TestSupervisorPersonaEndpoints:
                 resp = await client.post("/api/supervisor/persona/open")
         assert resp.status_code == 400
         assert "not found" in resp.json()["detail"]
-
-
-class TestMaybeMigrateQueueFromToml:
-    """Tests for maybe_migrate_queue_from_toml one-time migration."""
-
-    @pytest.fixture
-    def project_dir(self, tmp_path):
-        return tmp_path
-
-    @pytest.fixture(autouse=True)
-    def _reset_flag(self):
-        sup_mod.reset_toml_migrated()
-        yield
-        sup_mod.reset_toml_migrated()
-
-    async def test_skips_when_already_migrated(self) -> None:
-        project_dir = Path("/already-done")
-        sup_mod._toml_migrated.add(str(project_dir))
-        mock_read = AsyncMock()
-        with patch("sova.dashboard.services.supervisor_service.read_queue", mock_read):
-            await sup_mod.maybe_migrate_queue_from_toml(project_dir)
-        mock_read.assert_not_called()
-
-    async def test_skips_when_toml_queue_empty(self, project_dir) -> None:
-        mock_cfg = MagicMock()
-        mock_cfg.supervisor.task_queue = []
-        mock_persist = AsyncMock()
-        with (
-            patch("sova.dashboard.services.supervisor_service.load_config", return_value=mock_cfg),
-            patch("sova.dashboard.services.supervisor_service.persist_queue", mock_persist),
-        ):
-            await sup_mod.maybe_migrate_queue_from_toml(project_dir)
-
-        mock_persist.assert_not_called()
-        assert str(project_dir) in sup_mod._toml_migrated
-
-    async def test_migrates_toml_queue_to_db(self, project_dir) -> None:
-        mock_cfg = MagicMock()
-        mock_cfg.supervisor.task_queue = [10, 20, 30]
-        with patch("sova.dashboard.services.supervisor_service.load_config", return_value=mock_cfg):
-            await maybe_migrate_queue_from_toml(project_dir)
-
-        loaded = await load_task_queue(project_dir)
-        assert loaded == [10, 20, 30]
-
-        # A queue the operator emptied is stored, so a later migration (another process) leaves it empty.
-        await save_task_queue(project_dir, [])
-        sup_mod.reset_toml_migrated()
-        with patch("sova.dashboard.services.supervisor_service.load_config", return_value=mock_cfg):
-            assert await maybe_migrate_queue_from_toml(project_dir) is True
-        assert await load_task_queue(project_dir) == []
-
-    async def test_exception_is_swallowed(self) -> None:
-        project_dir = Path("/nonexistent")
-        with (
-            patch("sova.dashboard.services.supervisor_service.load_config", side_effect=RuntimeError("boom")),
-            capture_logs() as logs,
-        ):
-            assert await sup_mod.maybe_migrate_queue_from_toml(project_dir) is False
-
-        assert [e["event"] for e in logs if e["log_level"] == "debug"] == ["supervisor.queue.toml_migration_skipped"]
-        # A failed migration is not marked done, so the next call retries it.
-        assert str(project_dir) not in sup_mod._toml_migrated

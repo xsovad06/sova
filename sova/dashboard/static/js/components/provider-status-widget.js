@@ -116,7 +116,7 @@
      never something a user can paste into a shell. The runnable command is
      derived from the provider instead, so the block under "Recovery command"
      is always literally runnable. Only claude-code has a login command; other
-     provider types are configured in sova.toml, not by a CLI login. */
+     provider types are configured in Settings, not by a CLI login. */
   function recoveryCommand(provider) {
     if (provider !== 'claude-code') return '';
     return 'claude auth login\n# headless or remote (no browser available):\nclaude setup-token';

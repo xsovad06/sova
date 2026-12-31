@@ -71,7 +71,7 @@ once the routing variable actually reaches the spawned CLI: `runtime.spawn()` sc
 unless it is also listed in `agent.env_passthrough` or set in `~/.claude/settings.json`'s `env`
 block, which scrubbing cannot reach (see
 [4. Environment Variable Scrubbing](#4-environment-variable-scrubbing) below). Pin `agent.model` to
-an explicit ID in `sova.toml` regardless, since the spawn-path gap is real whenever passthrough is
+an explicit ID regardless, since the spawn-path gap is real whenever passthrough is
 configured. `resolve_alias()` detects the backend from that same scrubbed-then-passed-through child
 environment, not the parent shell's, which is why setting the routing variable only in your own
 shell does not exercise this path either. Set `llm.resolve_tier_aliases = false` to restore
@@ -91,7 +91,7 @@ which passes through unchanged.
 This absorption is a backstop for an already-deployed bare alias surviving a backend switch, not a
 license to write a bare alias in any of these fields (`llm.model`, `llm.fallback_model`, or
 `agent.model`, which has no such backstop at all) going forward: `.claude/rules/architecture.md`'s
-"Always pin explicit model IDs in `sova.toml`, never generic aliases" rule (#619, #828) still applies
+"Always pin explicit model IDs, never bare aliases" rule (#619, #828) still applies
 to all of them, since a generic alias is resolved differently depending on which backend happens to
 be active, not pinned to a specific deployment.
 

@@ -23,13 +23,14 @@ from sova.llm.models import LLMResult
 from sova.oversight.agent import OversightAgent
 from sova.runs import lifecycle as agent_lifecycle
 from sova.runs.pool import set_server_project_dir
+from tests.conftest import seed_project_settings
 
 
 def _project(tmp_path: Path, name: str) -> Path:
-    """A directory that owns its config (a ``sova.toml``), so it resolves to itself."""
+    """A directory that owns its config, so it resolves to itself."""
     project = tmp_path / name
     project.mkdir()
-    (project / "sova.toml").write_text("", encoding="utf-8")
+    seed_project_settings(project)
     return project
 
 
@@ -245,7 +246,6 @@ class TestServerLifespanScoping:
 
     async def test_single_project_server_keeps_the_global_backends(self, tmp_path: Path) -> None:
         project = _project(tmp_path, "solo")
-        (project / ".claude").mkdir()
         client.enable_project_scoped_providers()  # a stale switch from an earlier server must be turned off
         runtime_mod.enable_project_scoped_runtimes()
 

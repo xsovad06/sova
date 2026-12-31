@@ -65,7 +65,7 @@ sova/
       data/guidelines/             # Distributable guideline templates (installed to .claude/rules/)
       data/guidelines/tech/        # One guidance file per technology; the matching one is installed to .claude/guidance/
       data/skills/                 # Distributable skill templates (installed to .claude/skills/, and rendered into .agents/skills/ for Codex)
-    config/                        # Pydantic Settings + TOML config + project registry + request context + settings metadata registry
+    config/                        # Pydantic Settings + DB-backed config + project registry + request context + settings metadata registry
     settings/                      # Validated setting reads and writes (CLI and dashboard), secrets, routing, model profile and catalog
     monitoring/                    # Resource monitoring (psutil-based CPU, memory, I/O tracking)
     db/                            # SQLAlchemy ORM models + async session

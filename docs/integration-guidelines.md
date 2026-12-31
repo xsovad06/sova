@@ -97,7 +97,7 @@ For setup instructions, JQL filter recipes, and status mapping configuration, se
 
 ### Atlassian MCP sidecar (Confluence + enhanced Jira)
 
-`[mcp.atlassian]` (`AtlassianMCPConfig` in `sova/config/models.py`) configures [mcp-atlassian](https://github.com/sooperset/mcp-atlassian) as an opt-in MCP sidecar server for the Claude Code CLI, separate from the `TaskAdapter` used for issue state transitions. It gives agents read access to Confluence pages and richer Jira queries during research/development, not a replacement for the Jira adapter's workflow-level operations.
+`mcp.atlassian.*` (`AtlassianMCPConfig` in `sova/config/models.py`) configures [mcp-atlassian](https://github.com/sooperset/mcp-atlassian) as an opt-in MCP sidecar server for the Claude Code CLI, separate from the `TaskAdapter` used for issue state transitions. It gives agents read access to Confluence pages and richer Jira queries during research/development, not a replacement for the Jira adapter's workflow-level operations.
 
 - `mcp.atlassian.enabled` (default `False`): opt-in per project
 - `auth_type`: `"pat"` (on-prem Personal Access Token, e.g. a self-hosted `jira.example.com`) or `"api_token"` (Cloud, paired with `email`)
@@ -110,7 +110,7 @@ For setup instructions, JQL filter recipes, and status mapping configuration, se
 - Credentials: with `mcp.atlassian.token` set, the literal token lands in `.mcp.json` and the file is restricted to mode 600 (a warning says so, since `.mcp.json` is conventionally committed). Leave the token empty and export `SOVA_MCP_ATLASSIAN_TOKEN` instead to emit a `${SOVA_MCP_ATLASSIAN_TOKEN}` placeholder that the CLI expands at launch, keeping the secret off disk
 - `atlassian_config_problems()` gates injection: an enabled sidecar with no URL, no credential, a non-HTTPS `jira_url`/`confluence_url` (the PAT or API token travels alongside the URL), or `auth_type = "api_token"` without an `email` is skipped with the missing/invalid keys listed, instead of writing an entry that cannot start
 - **SOVA's own agents do not read `.mcp.json`** (`--strict-mcp-config`, #1766): `agent_mcp_config()` passes the sidecar with `--mcp-config` straight from the settings, under the same `atlassian_config_problems()` gate, with the token as a placeholder on the command line and its value in the agent's environment. With `agent.inherit_mcp_servers` on they read `.mcp.json` like any session
-- Enabling the sidecar in the dashboard or `sova.toml` does not write the `.mcp.json` entry on its own: re-run `sova install` (or `sova install --update`) to propagate the change
+- Enabling the sidecar in the dashboard or with `sova config set` does not write the `.mcp.json` entry on its own: re-run `sova install` (or `sova install --update`) to propagate the change
 - Disabling the sidecar, or leaving it enabled with an invalid config, removes any previously written `.mcp.json` entry and revokes its `enabledMcpjsonServers` approval on the next `sova install`, so a stale sidecar (and any embedded token) does not linger
 - Graceful degradation is inherent to the MCP sidecar model: if the server fails to start or auth fails, the Claude CLI simply has no Confluence/Jira tools available that turn; no SOVA-side fallback code is needed
 

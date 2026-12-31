@@ -14,7 +14,7 @@ Moved from `.claude/rules/architecture.md` (issue #1338).
 
 Model routing is config-driven via three mechanisms: task-type-specific overrides (`llm.routing.{task_type}`), complexity-tier defaults (`llm.routing.{tier}`), and per-role fallbacks (`roles.{role}_model`). The system unifies LLM provider selection (Claude Code CLI, Anthropic API, LiteLLM multi-provider) behind an abstract `LLMProvider` ABC with pluggable error classification, availability checking, and fallback chaining. The sections below give the complete design, verified root causes, and migration roadmap.
 
-**Always pin explicit model IDs in `sova.toml`, never generic aliases.** A bare alias (`opus`, `sonnet`, `haiku`) is resolved by the Claude CLI, not SOVA, so a new CLI release can silently point it at a model unavailable on Vertex (issue #619, PR #702, #828). Applies to `agent.model`, `roles.researcher_model`, `roles.triage_model`, `oversight.analysis_model`, and every `agent.fallback_models` entry. The shipped defaults follow the same rule: `agent.model` defaults to `claude-opus-5-6`, and `confidence.model`, `roles.triage_model`, `roles.reviewer_model`, `roles.planner_model` and `oversight.analysis_model` to `claude-sonnet-5-6` (#1381, #1753), and so do the reviewer, planner and review-panel fallbacks. A project that never set these keys must resolve exactly as it did with the old bare defaults, so `sova/llm/backends.py:tier_for_shipped_default()` maps each shipped ID, and the 5.5 IDs shipped before it, back to the tier it replaced: an `llm.model_aliases` entry for that tier (`vertex:sonnet`, then `sonnet`) still governs the shipped ID on every backend unless an entry keyed by the ID itself exists, and on Vertex and Bedrock `resolve_alias()` expands an unmapped shipped ID to that tier's candidate (`claude-sonnet-5-6` becomes the Vertex `sonnet` candidate), and `resolve_bare_tier_for_provider()` treats it as a bare tier on every provider but `claude-code` and `anthropic` (a backend candidate, else `llm.model`). On `openai` or `ollama`, which serve no Claude model, the reviewer replaces any Claude ID with `llm.model` the same way. To run the shipped model itself on Vertex or Bedrock, map the default with a backend-scoped `llm.model_aliases` entry (key `vertex:claude-sonnet-5-6`), override the tier with `llm.tier_candidates`, or pin the backend ID in the field; `sova doctor` warns on one missing from the catalog. Verify availability on Vertex before pinning (404 = not found, 429 = quota-limited). `route_model()` auto-pins bare aliases to `agent.model` as a defense-in-depth backstop, but that is not a substitute for pinning explicitly. See section 2.3 below for the pinning mechanism.
+**Always pin explicit model IDs, never generic aliases.** A bare alias (`opus`, `sonnet`, `haiku`) is resolved by the Claude CLI, not SOVA, so a new CLI release can silently point it at a model unavailable on Vertex (issue #619, PR #702, #828). Applies to `agent.model`, `roles.researcher_model`, `roles.triage_model`, `oversight.analysis_model`, and every `agent.fallback_models` entry. The shipped defaults follow the same rule: `agent.model` defaults to `claude-opus-5-6`, and `confidence.model`, `roles.triage_model`, `roles.reviewer_model`, `roles.planner_model` and `oversight.analysis_model` to `claude-sonnet-5-6` (#1381, #1753), and so do the reviewer, planner and review-panel fallbacks. A project that never set these keys must resolve exactly as it did with the old bare defaults, so `sova/llm/backends.py:tier_for_shipped_default()` maps each shipped ID, and the 5.5 IDs shipped before it, back to the tier it replaced: an `llm.model_aliases` entry for that tier (`vertex:sonnet`, then `sonnet`) still governs the shipped ID on every backend unless an entry keyed by the ID itself exists, and on Vertex and Bedrock `resolve_alias()` expands an unmapped shipped ID to that tier's candidate (`claude-sonnet-5-6` becomes the Vertex `sonnet` candidate), and `resolve_bare_tier_for_provider()` treats it as a bare tier on every provider but `claude-code` and `anthropic` (a backend candidate, else `llm.model`). On `openai` or `ollama`, which serve no Claude model, the reviewer replaces any Claude ID with `llm.model` the same way. To run the shipped model itself on Vertex or Bedrock, map the default with a backend-scoped `llm.model_aliases` entry (key `vertex:claude-sonnet-5-6`), override the tier with `llm.tier_candidates`, or pin the backend ID in the field; `sova doctor` warns on one missing from the catalog. Verify availability on Vertex before pinning (404 = not found, 429 = quota-limited). `route_model()` auto-pins bare aliases to `agent.model` as a defense-in-depth backstop, but that is not a substitute for pinning explicitly. See section 2.3 below for the pinning mechanism.
 
 **Discovery is proactive enumeration, not an on-demand probe (#1031, A1-A5, #1039).** `GET /api/models/available?layer=llm|runtime[&refresh=1]` (`sova/settings/model_catalog.py:get_available_models()`) feeds every LLM- and runtime-layer model dropdown (settings page, launch modal), backed by `LLMProvider.list_available_models(*, allow_probe=True)` (`sova/llm/provider.py`), which three of the four concrete providers override to call their real catalog: `AnthropicAPIProvider` (SDK `models.list()`), `ClaudeCodeProvider` (auth-probe plus a probe per curated candidate, since the CLI has no listing endpoint), and `LiteLLMProvider` (fans out to Vertex, Ollama, and an OpenAI-compatible endpoint). Fail-open per the Q2 guarantee: an unauthenticated, misconfigured, or timed-out provider reports `source: "curated"` and is never cached, so the next poll always retries; `layer="runtime"` instead reports an unreachable runtime as `source: "unavailable"` (also uncached) and a reachable one with no catalog as `source: "reachable"` (cached, since `check_available()` already confirmed it). See section 2.9 below for the full design.
 
@@ -73,7 +73,7 @@ crash path. The verified root causes are:
    configured `llm.routing[task_type]` outranks the passed model, and each of the six steps
    carried a `BaseStep.TASK_TYPE` tag it passed via `ctx.routing_task_type()` (`generate_tasks`
    made seven). A third fact had to be fixed with them: every one of those steps except
-   `research` passes `cwd=ctx.working_dir`, a linked worktree that holds neither `sova.toml` nor
+   `research` passes `cwd=ctx.working_dir`, a linked worktree that does not hold
    the gitignored `.claude/sova.db`, so `_try_load_config()` returned bare defaults and no route
    could ever match. `client.py:_config_root()` now resolves such a directory back to the primary
    checkout. That also restores `agent.fallback_models` and `compression` inside the pipeline,
@@ -342,7 +342,7 @@ The dashboard's launch modal offers an "Internal LLM model (this run only)" sele
 `GET /api/models/available?layer=llm` and defaulting to "no override" (a suggested model is never
 pre-selected). It is the R13 mitigation: the choice crosses the `spawn_direct()` boundary as the
 `SOVA_LLM_MODEL_OVERRIDE` env var, set only in that run's `extra_env` (layered after the spawn
-scrub), never in the dashboard process, `sova.toml`, or the settings DB. Inside the `sova run`
+scrub), never in the dashboard process or the settings DB. Inside the `sova run`
 child, `_invoke_with_fallback()` reads it via `run_model_override()`, alias-resolves it, and
 prepends it to the candidate chain, so a fallback-eligible failure still walks the configured
 primary and `agent.fallback_models`, and `LLMResult.model` reports whichever model actually ran.
@@ -818,8 +818,8 @@ unresolved, since enumerating can take seconds. A target that is itself an alias
 compared under the settings write lock, and a key edited since is refused with a 409 rather than
 overwritten. Single-model and list settings are written in one transaction and routing rows in another;
 when the routing write fails after the first committed, the error lists the stored settings as `committed`
-and the route still reloads those. Every write here (the bulk transaction, a step's row, and a clear with its
-`sova.toml` removal) runs through `_run_to_completion()`, so a cancelled request finishes it before the
+and the route still reloads those. Every write here (the bulk transaction, a step's row, and a clear)
+runs through `_run_to_completion()`, so a cancelled request finishes it before the
 cancellation propagates.
 
 **Routes from the terminal.** `sova config set llm.routing '<JSON object>'` replaces the whole routing
@@ -831,14 +831,12 @@ set llm.routing.<step> <model>` sets one step through `set_step_model()` and an 
 through `clear_step_model()`; a value already in effect and already stored as per-step rows answers
 `unchanged` without a write (a whole-table `llm.routing` row can mask a per-step row a later write would bring
 back, so it is normalized instead), and a short model name is stored with a warning to pin an explicit ID.
-When a whole-table replace cannot remove `llm.routing` from `sova.toml` and a step it drops still applies,
-the result carries a warning naming that step. `sova config get llm.routing` prints the table
+`sova config get llm.routing` prints the table
 as JSON (`{}` when empty) and `get llm.routing.<step>` prints the model, or exits 1 for an unset or
 unknown step. `POST /settings/config/reset` accepts `llm.routing.<step>` and deletes that one row. A
 `SOVA_LLM_ROUTING` variable refuses every write, as it does in the Models view; a per-step
 `SOVA_LLM_ROUTING_<STEP>` variable is not supported (the settings models set no nested delimiter, so
-`load_config()` ignores it) and needs no check. When the routing rows are committed but the `sova.toml` mirror
-cannot be updated, the write still succeeds and carries a warning, since the new table is already in effect.
+`load_config()` ignores it) and needs no check.
 `sova config set llm.routing.<step>` checks "unchanged" under the update lock, so a concurrent write cannot
 invalidate it.
 
@@ -857,9 +855,8 @@ install` (which `sova setup` runs, so it applies the profile too) and the dashbo
 then call `sova.settings.model_profile.apply_model_profile()`, which inserts the profile's keys a project has no row for in
 one transaction through `db_loader.insert_setting_if_absent()` and never updates one (a row another install
 commits in between, a row holding the
-default, and a whole-table `llm.routing` row all keep the project's own value). A key the project's
-`sova.toml` sets is skipped too: the install's default rows keep `sova.toml` from being migrated into the
-database, and a row would override it. An unreadable `sova.toml` applies nothing and is reported. Errors
+default, and a whole-table `llm.routing` row all keep the project's own value). The values of an old
+config file are rows by then, since `sova install` imports it first. Errors
 carry fixed text; the exception goes to the server log only. `sova install --update`
 does not apply it. A missing profile applies nothing; an unreadable one, or an entry outside the allowed
 set, a stale task name or a value of the wrong shape, is logged with the file path, skipped and returned as
@@ -938,9 +935,8 @@ Guarantee framing: "a bad model is tried at most once" is **per-process**, not p
 
 ### Q3. Minimal vendor-agnostic config schema
 
-Both target sections (`llm`, `roles`) are already in `_NESTED_SECTIONS`, so no loader change is
-needed; only `models.py` fields plus `settings_meta.py` entries (field-level triple
-registration). Additions, all backward-compatible by default:
+Both target sections (`llm`, `roles`) already exist, so no loader change is needed; only
+`models.py` fields plus `settings_meta.py` entries (field-level registration). Additions, all backward-compatible by default:
 
 - `LLMConfig.model_aliases: dict[str, str] = {}`: the vendor-neutrality lever. Maps generic
   tiers (opus/sonnet/haiku/fast/smart/cheap) to provider-native IDs per deployment. Empty

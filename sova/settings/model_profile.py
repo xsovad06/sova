@@ -20,7 +20,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sova.config.db_loader import insert_setting_if_absent, read_stored_settings
-from sova.config.loader import invalidate_config_cache, toml_layer
+from sova.config.loader import invalidate_config_cache
 from sova.config.models import RolesConfig
 from sova.db.models import ProjectSetting
 from sova.db.session import get_session
@@ -197,36 +197,20 @@ async def keep_stored_model_settings(session: AsyncSession, config_dict: dict, *
     return found
 
 
-def _sets(layer: dict[str, Any], key: str) -> bool:
-    """True when the nested *layer* holds a value at the dotted *key*."""
-    node: object = layer
-    for part in key.split("."):
-        if not isinstance(node, dict) or part not in node:
-            return False
-        node = node[part]
-    return True
-
-
 async def apply_model_profile(project_dir: Path) -> dict:
     """Insert the profile's settings *project_dir* has no value for, in one transaction.
 
     Insert-only: a key with a row, even one holding the built-in default, is left alone, and so is a row another
     process inserts in between (the insert is skipped, never turned into an update). A whole-table
-    ``llm.routing`` row counts as a row for every route. A key the project's ``sova.toml`` sets is left alone
-    too: a row would override it. No profile is not an error. Returns ``{"applied": [keys]}`` plus a ``warning``
-    when the profile, or an entry of it, was skipped, or ``{"error": ...}`` when ``sova.toml`` could not be read
-    or the database could not be written; an install reports either and goes on.
+    ``llm.routing`` row counts as a row for every route. An old config file must be imported before this runs, since
+    its values are rows only then. No profile is not an error. Returns ``{"applied": [keys]}`` plus a ``warning``
+    when the profile, or an entry of it, was skipped, or ``{"error": ...}`` when the database could not be written;
+    an install reports either and goes on.
     """
     profile, warning = load_model_profile()
     noted: dict[str, str] = {"warning": warning} if warning else {}
     if not profile:
         return {"applied": [], **noted}
-    try:
-        toml = toml_layer(project_dir)
-    except (OSError, ValueError):
-        log.warning("model_profile.toml_unreadable", project_dir=str(project_dir), exc_info=True)
-        return {"error": "The model profile was not applied: sova.toml could not be read"}
-    profile = {key: value for key, value in profile.items() if not _sets(toml, key)}
     applied: list[str] = []
     failed: list[str] = []
     try:

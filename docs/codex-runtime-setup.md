@@ -7,8 +7,8 @@ LLM backend the step pipeline calls in-process (`llm.provider`): Codex is a
 coding-agent *runtime* (`sova/ipc/codex_runtime.py:CodexRuntime`), the subprocess
 SOVA spawns to execute a pipeline step's instructions with real tool use
 (file edits, shell commands), the same role `"claude-code"`
-(`ClaudeCodeRuntime`, the default) plays. `agent.runtime` and `[codex]` in
-`sova.toml` determine whether a project's agent spawns go through it;
+(`ClaudeCodeRuntime`, the default) plays. The `agent.runtime` and `codex.*`
+settings determine whether a project's agent spawns go through it;
 nothing here changes which LLM a non-tool-using step call uses. One other
 setting reaches the Codex CLI independently of `agent.runtime`:
 `review.repo_context_agent` (default off) makes the reviewer role run its
@@ -45,7 +45,7 @@ setting points, and that setting defaults to `"file"`: a plaintext
 keyring storage before logging in, in Codex's own `~/.codex/config.toml`:
 
 ```toml
-# ~/.codex/config.toml (Codex's own config, not sova.toml)
+# ~/.codex/config.toml (Codex's own config, not SOVA's)
 cli_auth_credentials_store = "keyring"   # or "auto"
 ```
 
@@ -156,11 +156,8 @@ fails, not just SOVA's.
 ## Configure SOVA
 
 Configuration is database-backed (`.claude/sova.db`), and `load_config()`
-resolves a key as env > database > `sova.toml` > default, so write these
-through `sova config set` (or the dashboard settings page) rather than
-hand-editing `sova.toml`: on a project whose TOML was already auto-migrated
-into the database, a later TOML edit is shadowed by the stored row and
-silently has no effect.
+resolves a key as env > database > default. Write these through
+`sova config set` or the dashboard settings page.
 
 ```bash
 sova config set agent.runtime codex          # default: claude-code
@@ -232,25 +229,9 @@ ChatGPT subscription, run `sova config set codex.billing_mode subscription`.
 "Verify" below) reports the resolved runtime, and the dashboard settings page
 shows every `codex.*` value.
 
-A project with no database yet (pre-`sova install`) reads the same keys from
-`sova.toml`:
-
-```toml
-# sova.toml
-[agent]
-runtime = "codex"   # default: "claude-code"
-
-[codex]
-# model = ""             # empty: use Codex CLI's own configured default
-# sandbox = "workspace-write"   # "read-only" | "workspace-write" (never "danger-full-access")
-# reader_drain_timeout = 10.0
-# allow_unenforced_budget = true   # required: Codex CLI cannot enforce a dollar cap
-# billing_mode = "subscription"    # or: "unknown" (default)
-```
-
-Either source is overridable per process by environment variable, which wins
-over both: `SOVA_AGENT_RUNTIME=codex`, and `SOVA_CODEX_` for `[codex]` fields
-(e.g. `SOVA_CODEX_SANDBOX`).
+Each key is overridable per process by environment variable, which wins over
+the stored value: `SOVA_AGENT_RUNTIME=codex`, and `SOVA_CODEX_` for the
+`codex.*` settings (e.g. `SOVA_CODEX_SANDBOX`).
 
 `sandbox` is deliberately restricted to `"read-only"` and `"workspace-write"`
 (a Pydantic `Literal`, see `CodexConfig` in `sova/config/models.py`):

@@ -40,7 +40,7 @@ sova/
       data/commands/               # Standardized commands (markdown with frontmatter)
       data/guidelines/             # Distributable guideline templates
       data/skills/                 # Distributable skill templates
-    config/                        # Pydantic Settings v2 + TOML config + project registry
+    config/                        # Pydantic Settings v2 + DB-backed config + project registry
     db/                            # SQLAlchemy 2.0 async ORM, Alembic migrations
     utils/                         # Logging, shell, formatting
   invariants/                      # Pluggable pre-push constraint checks (bash)
@@ -166,10 +166,8 @@ Routers under `/api` and backend services cover run management, cost aggregation
 
 The agent uses a pluggable adapter pattern for task sources:
 
-```toml
-# In sova.toml:
-[task_source]
-type = "github"          # github | jira (linear and manual are planned)
+```bash
+sova config set task_source.type github   # github | jira (linear and manual are planned)
 ```
 
 ### TaskAdapter ABC

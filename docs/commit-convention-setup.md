@@ -15,7 +15,7 @@ Those two lists are configuration, not a hardcoded table:
 
 ## How an unset list is resolved
 
-A key counts as configured when a row exists in the project database, `sova.toml` sets it, or its
+A key counts as configured when a row exists in the project database or its
 `SOVA_COMMIT_TYPES`/`SOVA_COMMIT_SCOPES` env override is set; an explicit empty list is configured too, and a
 configured list is never replaced. Each unset list resolves on its own, in this order:
 

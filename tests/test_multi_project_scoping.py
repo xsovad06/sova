@@ -21,11 +21,11 @@ from sova.db.models import TaskRun
 from sova.db.session import get_session
 from sova.runs import mcp_token
 from sova.runs import pool as agent_pool
-from tests.conftest import csrf_request_headers
+from tests.conftest import csrf_request_headers, seed_project_settings
 
 pytestmark = pytest.mark.usefixtures("_dispose_project_engines", "migrated_db_from_template")
 
-_TOML = '[project]\ngithub_repo = "test/repo"\ngithub_user = "testuser"\n\n[a2a]\nenabled = true\n'
+_SETTINGS = {"github_repo": "test/repo", "github_user": "testuser", "a2a.enabled": True}
 
 
 @pytest.fixture
@@ -49,8 +49,7 @@ def projects(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]
     dirs = {}
     for slug in ("alpha", "beta"):
         project = tmp_path / f"project-{slug}"
-        (project / ".claude").mkdir(parents=True)
-        (project / "sova.toml").write_text(_TOML, encoding="utf-8")
+        seed_project_settings(project, _SETTINGS)
         reg_mod.register_project(project, slug=slug)
         dirs[slug] = project.resolve()
     return dirs
@@ -112,7 +111,7 @@ async def test_a_fail_closed_hub_answers_an_unknown_slug_like_a_project_without_
     projects: dict[str, Path],
 ) -> None:
     """The per-project card is reachable on a fail-closed bind; it must not tell unknown slugs from disabled ones."""
-    (projects["beta"] / "sova.toml").write_text(_TOML.replace("enabled = true", "enabled = false"), encoding="utf-8")
+    seed_project_settings(projects["beta"], {"a2a.enabled": False})
     app = create_app(multi_project=True)
     app.state.csrf_fail_closed = True
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:

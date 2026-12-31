@@ -15,12 +15,13 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from sova.config.legacy_toml import LEGACY_CONFIG_FILE, LegacyConfigError
 from sova.dashboard.app import create_app
 from sova.dashboard.security import require_same_origin_csrf
 from sova.dashboard.services import maintenance_service
 from sova.utils import daemon_health
 from sova.utils.origin import CSRF_COOKIE_NAME, CSRF_HEADER_NAME
-from tests.conftest import agents_page_source, closing_stand_in
+from tests.conftest import agents_page_source, closing_stand_in, seed_project_settings
 from tests.conftest import csrf_request_headers as _csrf_request_headers
 
 # Long and varied enough for is_strong_csrf_secret(), which a non-loopback bind requires.
@@ -528,8 +529,7 @@ class TestMultiProject:
 
             broken = tmp_path / "project-broken"
             broken.mkdir()
-            (broken / ".claude").mkdir()
-            (broken / "sova.toml").write_text('[llm]\nprovider = "ollama"\n')
+            seed_project_settings(broken, {"llm.provider": "ollama"})
 
             registry.register_project(good, slug="good")
             registry.register_project(broken, slug="broken")
@@ -693,6 +693,16 @@ class TestMultiProject:
         assert resp.status_code == 200
         assert resp.json() == {"slug": "gamma", "path": str(project.resolve())}
         init_db.assert_awaited_once_with(project.resolve())
+
+        # A project whose old config file cannot be imported is registered, and the answer names the file.
+        failure = LegacyConfigError(project / LEGACY_CONFIG_FILE, "the file is not valid TOML")
+        with (
+            patch("sova.dashboard.app.init_db_for_project", new_callable=AsyncMock),
+            patch("sova.dashboard.app.import_legacy_config", side_effect=failure),
+        ):
+            broken = await multi_client.post("/api/projects/register", json={"path": str(project), "slug": "gamma"})
+        assert broken.status_code == 200
+        assert broken.json()["warning"] == "Could not import sova.toml into the settings database; run sova doctor"
 
     async def test_register_an_already_registered_path_keeps_its_slug(
         self, multi_client: AsyncClient, setup_root_tmp: Path
@@ -928,8 +938,7 @@ class TestHubDaemonRegistration:
         monkeypatch.setattr(reg_mod, "_REGISTRY_FILE", tmp_path / "registry" / "projects.json")
         good, bad = tmp_path / "good", tmp_path / "bad"
         for project in (bad, good):
-            (project / ".claude").mkdir(parents=True)
-            (project / "sova.toml").write_text("[supervisor]\nenabled = true\n", encoding="utf-8")
+            seed_project_settings(project, {"supervisor.enabled": True})
             reg_mod.register_project(project, slug=project.name)
         real_start = SupervisorDaemon.start
 
@@ -1150,19 +1159,18 @@ class TestDashboardCsrfGuard:
         assert app.state.is_loopback_bind is False
         assert app.state.csrf_fail_closed is fail_closed
 
-    async def test_port_env_beats_toml_port(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        (tmp_path / "sova.toml").write_text("[dashboard]\nport = 8111\n")
+    async def test_port_env_beats_the_stored_port(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        seed_project_settings(tmp_path, {"dashboard.port": 8111})
         monkeypatch.setenv("SOVA_DASHBOARD_PORT", "9123")
         app = create_app(project_dir=tmp_path, host="127.0.0.1")
         assert "http://127.0.0.1:9123" in app.state.allowed_origins
 
     async def test_invalid_port_env_is_a_config_error(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """A non-numeric SOVA_DASHBOARD_PORT fails like any invalid setting, TOML port or not.
+        """A non-numeric SOVA_DASHBOARD_PORT fails like any invalid setting, stored port or not.
 
-        It used to be silently ignored whenever sova.toml set [dashboard] port, because the
-        TOML value outranked the env var.
+        It used to be silently ignored whenever a stored dashboard.port outranked the env var.
         """
-        (tmp_path / "sova.toml").write_text("[dashboard]\nport = 8111\n")
+        seed_project_settings(tmp_path, {"dashboard.port": 8111})
         monkeypatch.setenv("SOVA_DASHBOARD_PORT", "not-a-port")
         with pytest.raises(SystemExit):
             create_app(project_dir=tmp_path, host="127.0.0.1")

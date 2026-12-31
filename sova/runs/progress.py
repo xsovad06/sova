@@ -31,9 +31,9 @@ _BUILTIN_PIPELINES: dict[str, list[str]] = {
     "researcher": RESEARCHER_PIPELINE,
 }
 
-# Projects may override step pipelines via [pipelines] in sova.toml, so the
-# progress bar cannot assume the built-in lists. load_config() reads TOML plus
-# the settings DB, which is too expensive for a per-agent polling path, hence
+# Projects may override step pipelines via the pipelines.* settings, so the
+# progress bar cannot assume the built-in lists. load_config() reads the
+# settings DB on a cache miss, which is too expensive for a per-agent polling path, hence
 # the short TTL cache (config edits show up on the next expiry).
 _PIPELINE_CACHE_TTL_SECONDS = 60.0
 _pipeline_cache: dict[str, tuple[float, dict[str, list[str]]]] = {}

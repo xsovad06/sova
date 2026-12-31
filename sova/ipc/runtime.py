@@ -1334,7 +1334,7 @@ def runtime_for(project_dir: Path | None, cfg: ProjectConfig | None = None) -> A
     *cfg* is the project's config when the caller already holds it; otherwise it is loaded here, and only
     when scoping is on. Rebuilt when the project's runtime settings change, so switching ``agent.runtime``
     needs no restart. That check reads the project's config on every call: ``load_config()``'s cache makes a
-    hit a file-stamp check, but a miss (first use, or after a settings save) reads the TOML and the database,
+    hit a file-stamp check, but a miss (first use, or after a settings save) reads the database,
     so an event-loop caller goes through ``runtime_for_async()`` instead.
     """
     if not _project_scoped_runtimes or project_dir is None:

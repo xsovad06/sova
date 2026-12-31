@@ -10,6 +10,7 @@ import pytest
 
 from sova.settings.store import _cast_value, _is_masked_secret, _validate_value_type
 from tests.conftest import csrf_request_headers as _csrf_request_headers
+from tests.conftest import seed_project_settings
 
 pytestmark = pytest.mark.usefixtures("migrated_db_from_template")
 
@@ -60,25 +61,20 @@ class TestValidateValueType:
 
 
 class TestUpdateConfigIntegration:
-    async def test_db_failure_falls_back_to_toml_only(self, tmp_path) -> None:
-        toml_file = tmp_path / "sova.toml"
-        toml_file.write_text("[agent]\nmax_budget = 10\n")
-
+    @pytest.mark.parametrize(
+        ("key", "value", "saver"),
+        [
+            ("agent.max_budget", "25", "_save_setting_to_db"),
+            ("task_source.jira_priority_mapping", '{"P1": "critical"}', "_replace_object_setting_in_db"),
+        ],
+        ids=["one-row", "object"],
+    )
+    async def test_a_failed_database_write_is_an_error(self, tmp_path, key: str, value: str, saver: str) -> None:
         from sova.settings.store import update_config
 
-        with patch("sova.settings.store._save_setting_to_db", return_value=False):
-            result = await update_config(tmp_path, key="agent.max_budget", value="25")
-        assert result.get("status") == "ok"
-        assert "database write failed" in result["warning"]
-        assert "25" in toml_file.read_text()
-
-    async def test_both_persistence_fail_returns_error(self, tmp_path) -> None:
-        from sova.settings.store import update_config
-
-        with patch("sova.settings.store._save_setting_to_db", return_value=False):
-            result = await update_config(tmp_path, key="agent.max_budget", value="25")
-        assert "error" in result
-        assert "Failed to persist" in result["error"]
+        with patch(f"sova.settings.store.{saver}", return_value=False):
+            result = await update_config(tmp_path, key=key, value=value)
+        assert result == {"error": "Failed to save the setting (DB unavailable)", "unavailable": True}
 
     async def test_db_exception_returns_false(self, tmp_path) -> None:
         from sova.settings.store import _save_setting_to_db
@@ -103,36 +99,6 @@ class TestObjectSettingRoundTrip:
         assert await _stored_keys(tmp_path) >= {"task_source.jira_priority_mapping"}
         assert "task_source.jira_priority_mapping.Old" not in await _stored_keys(tmp_path)
         assert load_config(tmp_path).task_source.jira_priority_mapping == {"P1 - Urgent": "critical"}
-
-    async def test_a_failed_toml_mirror_that_still_sets_the_key_warns(self, tmp_path) -> None:
-        from sova.settings.store import update_config
-
-        (tmp_path / "sova.toml").write_text('[task_source.jira_priority_mapping]\nOld = "low"\n', encoding="utf-8")
-        key = "task_source.jira_priority_mapping"
-        with patch("sova.settings.store._save_setting_to_toml", return_value=False):
-            result = await update_config(tmp_path, key=key, value='{"P1 - Urgent": "critical"}')
-
-        assert result.get("status") == "ok"
-        assert "sova.toml" in result["warning"]
-
-    @pytest.mark.parametrize(
-        ("content", "expected"),
-        [
-            (None, False),
-            ('[task_source.jira_priority_mapping]\nOld = "low"\n', True),
-            ('[task_source]\ntype = "jira"\n', False),
-            ('task_source = "flat"\n', False),
-            ("[task_source\n", True),
-        ],
-        ids=["no-file", "sets-key", "other-key", "not-a-table", "unparseable"],
-    )
-    def test_toml_sets_key(self, tmp_path, content: str | None, expected: bool) -> None:
-        from sova.settings.store import _toml_sets_key
-
-        if content is not None:
-            (tmp_path / "sova.toml").write_text(content, encoding="utf-8")
-
-        assert _toml_sets_key(tmp_path, "task_source.jira_priority_mapping") is expected
 
     async def test_replace_object_setting_reports_a_database_failure(self, tmp_path) -> None:
         from sova.settings.store import _replace_object_setting_in_db
@@ -232,8 +198,7 @@ class TestCrossFieldValidation:
         """
         import asyncio
 
-        toml_file = tmp_path / "sova.toml"
-        toml_file.write_text('[llm]\nprovider = "claude-code"\nmodel = "ollama/llama3.1"\n')
+        seed_project_settings(tmp_path, {"llm.provider": "claude-code", "llm.model": "ollama/llama3.1"})
 
         from sova.settings.store import update_config
 
@@ -257,13 +222,10 @@ class TestUpdateConfigMany:
         from sova.config.loader import load_config
         from sova.settings.store import update_config_many
 
-        toml_file = tmp_path / "sova.toml"
-        toml_file.write_text('[llm]\nprovider = "claude-code"\n')
-        original = toml_file.read_text()
+        seed_project_settings(tmp_path, {"llm.provider": "claude-code"})
 
         result = await update_config_many(tmp_path, {"llm.provider": "ollama", "llm.model": ""})
         assert "error" in result
-        assert toml_file.read_text() == original
         assert load_config(tmp_path).llm.provider == "claude-code"
 
     async def test_db_failure_rolls_back_every_key_not_just_the_failing_one(self, tmp_path) -> None:
@@ -273,8 +235,7 @@ class TestUpdateConfigMany:
         from sova.db.session import get_session
         from sova.settings.store import update_config_many
 
-        toml_file = tmp_path / "sova.toml"
-        toml_file.write_text('[llm]\nprovider = "claude-code"\nmodel = "claude-opus-5"\n')
+        seed_project_settings(tmp_path, {"llm.provider": "claude-code", "llm.model": "claude-opus-5"})
 
         async def _boom(session, key, value):
             if key == "llm.api_base":
@@ -287,11 +248,11 @@ class TestUpdateConfigMany:
 
         assert "error" in result
         async with await get_session(project_dir=tmp_path) as session:
-            # Neither llm.provider nor llm.model (written before the key that
-            # raised) made it into the database: the transaction rolled back
-            # as a whole rather than committing the earlier keys.
-            assert await get_setting(session, "llm.provider") is None
-            assert await get_setting(session, "llm.model") is None
+            # Both rows still hold their seeded values: the new values written
+            # before the key that raised were rolled back with the whole
+            # transaction.
+            assert await get_setting(session, "llm.provider") == "claude-code"
+            assert await get_setting(session, "llm.model") == "claude-opus-5"
 
     async def test_unknown_key_is_rejected(self, tmp_path) -> None:
         from sova.settings.store import update_config_many
@@ -331,18 +292,6 @@ class TestSecretMaskRoundTrip:
         async with await get_session(project_dir=tmp_path) as session:
             db_value = await get_setting(session, "llm.api_key")
         assert db_value == "sk-ant-real-key"
-
-    async def test_secret_never_written_to_toml(self, tmp_path) -> None:
-        from sova.settings.store import update_config
-
-        toml_file = tmp_path / "sova.toml"
-        toml_file.write_text('[llm]\nprovider = "claude-code"\n')
-
-        result = await update_config(tmp_path, key="llm.api_key", value="sk-ant-secret")
-        assert result.get("status") == "ok"
-        toml_content = toml_file.read_text()
-        assert "sk-ant-secret" not in toml_content
-        assert "api_key" not in toml_content
 
 
 class TestSecretKeyringRouting:
@@ -448,8 +397,7 @@ class TestSecretKeyringRouting:
         from sova.llm import keyring_store
         from sova.settings.store import update_config
 
-        toml_file = tmp_path / "sova.toml"
-        toml_file.write_text('[llm]\nprovider = "openai"\nmodel = "gpt-5"\n')
+        seed_project_settings(tmp_path, {"llm.provider": "openai", "llm.model": "gpt-5"})
 
         with (
             patch.object(keyring_store, "is_keyring_available", return_value=True),
@@ -550,33 +498,6 @@ class TestMigrateSecretToKeyring:
         assert "error" in result
 
 
-class TestSaveSettingToToml:
-    """Tests for _save_setting_to_toml error paths."""
-
-    def test_tomlkit_import_error(self, tmp_path) -> None:
-        toml_file = tmp_path / "sova.toml"
-        toml_file.write_text("[agent]\nmax_budget = 10\n")
-
-        from sova.settings.store import _save_setting_to_toml
-
-        with patch.dict("sys.modules", {"tomlkit": None}):
-            result = _save_setting_to_toml(tmp_path, "agent.max_budget", 25)
-        assert result is False
-
-    def test_toml_write_exception(self, tmp_path) -> None:
-        toml_file = tmp_path / "sova.toml"
-        toml_file.write_text("[agent]\nmax_budget = 10\n")
-
-        from sova.settings.store import _save_setting_to_toml
-
-        with (
-            patch("sova.settings.store.get_config_file_path", return_value=tmp_path / "sova.toml"),
-            patch("tomlkit.parse", side_effect=RuntimeError("corrupt")),
-        ):
-            result = _save_setting_to_toml(tmp_path, "agent.max_budget", 25)
-        assert result is False
-
-
 class TestValidationDetail:
     """``config_errors.validation_detail()``: the readable message for a config that fails validation."""
 
@@ -603,7 +524,7 @@ class TestSettingsRouterErrors:
         """The service answers a config it cannot load with its own payload, so neither route errors."""
 
         def raise_missing(*_a, **_kw):
-            raise FileNotFoundError("sova.toml")
+            raise FileNotFoundError("missing")
 
         monkeypatch.setattr("sova.settings.store.load_config", raise_missing)
         flat = await client.get("/api/settings/config")
@@ -1091,40 +1012,6 @@ class TestGroupedSettingFlags:
 @pytest.mark.usefixtures("_dispose_project_engines")
 class TestResetConfig:
     """Reset to default deletes the stored value, so the default applies again (#1463)."""
-
-    async def test_a_top_level_value_in_the_project_table_is_removed_too(self, tmp_path: Path) -> None:
-        """The loader maps sova.toml's [project] table onto top-level fields, so Reset must look there."""
-        from sova.config.loader import load_config
-        from sova.settings.store import reset_config
-
-        (tmp_path / "sova.toml").write_text("[project]\nmax_parallel_agents = 3\n", encoding="utf-8")
-        await _store_rows(tmp_path, {"max_parallel_agents": 3})
-
-        result = await reset_config(tmp_path, key="max_parallel_agents")
-
-        assert "max_parallel_agents" not in (tmp_path / "sova.toml").read_text(encoding="utf-8")
-        assert "warning" not in result
-        assert load_config(tmp_path).max_parallel_agents == result["value"] != 3
-
-    async def test_a_toml_key_that_could_not_be_removed_is_reported_as_such(self, tmp_path: Path) -> None:
-        from sova.settings.store import reset_config
-
-        await _store_rows(tmp_path, {"max_parallel_agents": 3})
-        (tmp_path / "sova.toml").write_text("max_parallel_agents = 5\n", encoding="utf-8")
-        with patch("sova.settings.store._remove_setting_from_toml", return_value=False):
-            result = await reset_config(tmp_path, key="max_parallel_agents")
-
-        assert result["value"] == 5
-        assert "could not be removed from sova.toml" in result["warning"]
-
-    def test_removing_a_key_from_toml_reports_whether_it_worked(self, tmp_path: Path) -> None:
-        from sova.settings.store import _remove_setting_from_toml
-
-        (tmp_path / "sova.toml").write_text("max_parallel_agents = 5\n", encoding="utf-8")
-        assert _remove_setting_from_toml(tmp_path, "max_parallel_agents") is True
-        assert _remove_setting_from_toml(tmp_path, "max_parallel_agents") is True, "an absent key is not a failure"
-        (tmp_path / "sova.toml").write_text("max_parallel_agents = = 5\n", encoding="utf-8")
-        assert _remove_setting_from_toml(tmp_path, "max_parallel_agents") is False
 
     async def test_a_keyring_backed_secret_loses_its_row_and_its_keychain_entry(self, tmp_path: Path) -> None:
         from sova.settings.store import reset_config

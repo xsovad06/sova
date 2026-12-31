@@ -1344,7 +1344,7 @@ class TestServerCLICommands:
     def test_restart_command_probes_its_own_bind_address_not_config(self, tmp_path: Path) -> None:
         """The orphan-detection fallback must probe the address restart is about to bind to.
 
-        `config.server.host/port` reflects whatever sova.toml persisted, which can differ
+        `config.server.host/port` reflects whatever the settings persisted, which can differ
         from the `--host`/`--port` CLI options passed to this restart invocation (those are
         an in-memory override, never written back). Probing the config's address instead of
         the CLI-supplied one can miss a still-live orphan on the real address and let a

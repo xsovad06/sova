@@ -14,6 +14,7 @@ from typing import Annotated
 
 import typer
 
+from sova.config.root import is_project_dir
 from sova.utils.logging import get_logger
 from sova.utils.shell import ShellResult, run
 
@@ -38,17 +39,14 @@ async def _exec(program: str, *args: str, cwd: Path) -> ShellResult:
         return ShellResult(returncode=127, stdout="", stderr=f"could not run {program}: {exc}")
 
 
-_PROJECT_MARKERS = (".claude/sova.db", "sova.toml")
-
-
 async def project_root(cwd: Path) -> Path:
     """The SOVA project directory containing `cwd`, else the git work tree root, else `cwd` itself.
 
     A SOVA project installed in a subdirectory of a larger repo keeps its database and config there, not at the
-    git root, so the nearest ancestor holding a project marker wins over git's answer.
+    git root, so the nearest ancestor that is a SOVA project wins over git's answer.
     """
     for candidate in (cwd, *cwd.parents):
-        if any((candidate / marker).exists() for marker in _PROJECT_MARKERS):
+        if is_project_dir(candidate):
             return candidate
     result = await _exec("git", "rev-parse", "--show-toplevel", cwd=cwd)
     top = result.stdout.strip() if result.success else ""

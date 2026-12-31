@@ -818,7 +818,7 @@ async def _run_agent_process(
         fallback_model=fallback_model,
         max_budget_usd=max_budget_usd,
         read_only=start.read_only,
-        # Not the dispatch's own read, which follows cwd: a sova.toml the agent can write in its worktree, or a read
+        # Not the dispatch's own read, which follows cwd: a config file the agent can write in its worktree, or a read
         # without the database, must not decide what the next agent loads and may do.
         config=ctx.config if ctx is not None else start.config,
         pipeline_step=start.pipeline_step,

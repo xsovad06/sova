@@ -26,6 +26,7 @@ from sova.awareness.providers.pr_status import (
     _summarize_ci,
 )
 from sova.config.models import AwarenessConfig
+from tests.conftest import seed_project_settings
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -141,7 +142,7 @@ async def test_fetch_items_empty_when_no_projects(monkeypatch: pytest.MonkeyPatc
 async def test_fetch_items_skips_non_github_projects(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     project_dir = tmp_path / "proj"
     project_dir.mkdir()
-    (project_dir / "sova.toml").write_text("[project]\n")
+    seed_project_settings(project_dir)
 
     monkeypatch.setattr(
         "sova.awareness.providers.pr_status.list_projects",
@@ -360,7 +361,7 @@ async def test_fetch_items_integration(monkeypatch: pytest.MonkeyPatch, tmp_path
     """End-to-end test with mocked shell and config."""
     project_dir = tmp_path / "myproject"
     project_dir.mkdir()
-    (project_dir / "sova.toml").write_text('[project]\ngithub_repo = "org/repo"\ngithub_user = "botuser"\n')
+    seed_project_settings(project_dir, {"github_repo": "org/repo", "github_user": "botuser"})
 
     monkeypatch.setattr(
         "sova.awareness.providers.pr_status.list_projects",
@@ -422,7 +423,7 @@ async def test_fetch_items_multiple_projects(monkeypatch: pytest.MonkeyPatch, tm
     for name in ("alpha", "beta"):
         d = tmp_path / name
         d.mkdir()
-        (d / "sova.toml").write_text(f'[project]\ngithub_repo = "org/{name}"\ngithub_user = "bot"\n')
+        seed_project_settings(d, {"github_repo": f"org/{name}", "github_user": "bot"})
 
     monkeypatch.setattr(
         "sova.awareness.providers.pr_status.list_projects",
@@ -509,7 +510,7 @@ class TestResolveTargets:
     def test_valid_project(self, tmp_path) -> None:
         d = tmp_path / "proj"
         d.mkdir()
-        (d / "sova.toml").write_text('[project]\ngithub_repo = "org/repo"\ngithub_user = "bot"\n')
+        seed_project_settings(d, {"github_repo": "org/repo", "github_user": "bot"})
         targets = _resolve_targets({"proj": str(d)})
         assert len(targets) == 1
         assert targets[0] == ("proj", "org/repo", "bot")
@@ -519,13 +520,19 @@ class TestResolveTargets:
         assert targets == []
 
     @pytest.mark.parametrize(
-        "toml_text",
-        [pytest.param("[project]\n", id="no-github-repo"), pytest.param("{{invalid", id="broken-config")],
+        "settings",
+        [
+            pytest.param({}, id="no-github-repo"),
+            # A usable repo, so only the config that does not load explains the empty result.
+            pytest.param(
+                {"github_repo": "org/repo", "github_user": "bot", "task_source.type": "nope"}, id="broken-config"
+            ),
+        ],
     )
-    def test_unusable_config_yields_no_target(self, tmp_path, toml_text: str) -> None:
+    def test_unusable_config_yields_no_target(self, tmp_path, settings: dict[str, str]) -> None:
         d = tmp_path / "proj"
         d.mkdir()
-        (d / "sova.toml").write_text(toml_text)
+        seed_project_settings(d, settings)
         targets = _resolve_targets({"proj": str(d)})
         assert targets == []
 

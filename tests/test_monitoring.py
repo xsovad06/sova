@@ -18,7 +18,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog.testing import capture_logs
 
-from sova.config.loader import _NESTED_SECTIONS
+from sova.config.legacy_toml import _NESTED_SECTIONS
 from sova.config.models import MonitoringConfig
 from sova.dashboard.services.resource_service import get_resource_summary
 from sova.db.models import _CASCADE_ALL_DELETE_ORPHAN, ResourceSampleRecord, ResourceSummaryRecord, TaskRun

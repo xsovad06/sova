@@ -328,7 +328,7 @@ class TestConflictResolutionConfig:
 
 class TestConflictResolutionLoaderIntegration:
     def test_in_nested_sections(self) -> None:
-        from sova.config.loader import _NESTED_SECTIONS
+        from sova.config.legacy_toml import _NESTED_SECTIONS
 
         assert "conflict_resolution" in _NESTED_SECTIONS
 

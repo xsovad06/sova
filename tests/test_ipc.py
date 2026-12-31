@@ -858,7 +858,7 @@ class TestAgentRuntimeABC:
         """Config Literal, runtime registry, and settings-meta options must agree.
 
         A runtime added to one but not the others silently diverges: e.g. a
-        runtime selectable in sova.toml but absent from the dashboard select,
+        runtime selectable in the settings but absent from the dashboard select,
         or vice versa.
         """
         literal_values = set(get_args(AgentConfig.model_fields["runtime"].annotation))

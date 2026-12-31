@@ -316,7 +316,7 @@ _SUBSTITUTIONS: list[tuple[re.Pattern[str], _Replacement]] = [
     ),
     # A standalone plugin user has neither the `sova` CLI nor the importable
     # sova package, so the SOVA-specific config lookups must become generic
-    # instructions. Dropped the four `sova.toml` patterns these replace: #1096
+    # instructions. Four older patterns were dropped: #1096
     # rewrote that prose, so they matched nothing and silently did nothing.
     (
         re.compile(

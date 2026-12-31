@@ -13,7 +13,7 @@ import typer
 from rich.console import Console
 from sqlalchemy.exc import SQLAlchemyError
 
-from sova.cli._project import resolve_cli_project
+from sova.cli._project import init_project_db, resolve_cli_project
 from sova.config.loader import load_config
 from sova.core.planning import normalize_goal
 from sova.db.session import get_session
@@ -111,7 +111,6 @@ async def _run_workflow(
         ExecutionContext,
     )
     from sova.core.pre_push_review import PRE_PUSH_REVIEW_KEY
-    from sova.db.session import init_db
     from sova.git.worktree import get_primary_worktree_root
     from sova.roles.dispatcher import dispatch
     from sova.utils.agent_leases import acquire_lease, release_lease
@@ -132,7 +131,7 @@ async def _run_workflow(
         rotate=False,
         **rotation_kwargs(config.server.log_max_bytes, config.server.log_backup_count),
     )
-    await init_db(resolved_dir)
+    await init_project_db(resolved_dir)
 
     adapter = create_adapter(config)
 
@@ -588,14 +587,13 @@ def watch(
 
 async def _watch(*, project_dir: Path | None) -> None:
     from sova.adapters import create_adapter
-    from sova.db.session import init_db
     from sova.runs.pool import set_project_dir
     from sova.scheduler.watch import WatchLoop
 
     resolved_dir = resolve_cli_project(project_dir)
     config = load_config(resolved_dir)
 
-    await init_db(resolved_dir)
+    await init_project_db(resolved_dir)
     # start_agent() runs each issue in the default agent pool, so point that pool at this project.
     set_project_dir(resolved_dir)
 
@@ -620,14 +618,13 @@ def parallel(
 async def _parallel(*, issues: list[str], project_dir: Path | None, force: bool) -> None:
     from sova.adapters import create_adapter
     from sova.core.context import ExecutionContext
-    from sova.db.session import init_db
     from sova.roles.dispatcher import dispatch
     from sova.utils.agent_leases import pipeline_lease
 
     resolved_dir = resolve_cli_project(project_dir)
     config = load_config(resolved_dir)
 
-    await init_db(resolved_dir)
+    await init_project_db(resolved_dir)
 
     adapter = create_adapter(config)
     max_concurrent = config.max_parallel_agents

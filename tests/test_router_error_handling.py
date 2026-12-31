@@ -11,6 +11,7 @@ import pytest
 from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
 
+from sova.config.legacy_toml import LegacyConfigError
 from tests.conftest import csrf_request_headers as _csrf_request_headers
 
 # Uses the shared per-worker in-memory DB, emptied before each test
@@ -222,7 +223,7 @@ class TestSpecRouterErrors:
             patch.object(
                 agent_approval, "complete_awaiting_approval_by_issue", new_callable=AsyncMock, return_value=None
             ),
-            patch("sova.dashboard.routers.spec.load_config", side_effect=FileNotFoundError("sova.toml")),
+            patch("sova.dashboard.routers.spec.load_config", side_effect=FileNotFoundError("missing")),
         ):
             resp = await client.post("/api/spec/42/approve")
 
@@ -251,13 +252,18 @@ class TestSpecRouterErrors:
         assert resp.json() == {"detail": "Internal error"}
 
 
+_NOT_IMPORTED = "Could not import old.conf into the settings database; run sova doctor"
+
+
 class TestPrBackfillConfigErrors:
     """``POST /prs/metrics/backfill`` loads the config through ``load_config_or_http()``, not a route mapping."""
 
     @pytest.mark.parametrize(
         ("exc", "status", "detail"),
         [
-            (FileNotFoundError("sova.toml"), 400, "Failed to load project config"),
+            (FileNotFoundError("missing"), 400, "Failed to load project config"),
+            (LegacyConfigError(Path("/secret/old.conf"), "why"), 400, _NOT_IMPORTED),
+            (LegacyConfigError(Path("/secret/old.conf"), "why", unavailable=True), 503, _NOT_IMPORTED),
             (OSError("disk"), 503, "Failed to load configuration"),
             (AttributeError("bug in the loader"), 500, "Internal error"),
         ],

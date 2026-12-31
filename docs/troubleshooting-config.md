@@ -110,7 +110,7 @@ sqlite3 .claude/sova.db "UPDATE project_settings SET value = '\"claude-code\"' W
 **Related symptom**: `Configuration error: Invalid configuration: llm: Value error,
 llm.provider='ollama' requires an explicit llm.model`. The `openai`, `ollama`, and `vertex`
 provider types have no default model, so `llm.model` must be set in the same edit. The dashboard
-settings page rejects this combination before saving; only a hand-edited `sova.toml` or a direct
+settings page rejects this combination before saving; only a direct
 `sqlite3` write can reach it.
 
 `sova doctor` keeps working while the config is unloadable (it prints the configuration error and
@@ -144,9 +144,8 @@ sova setup /path/to/project
 ## Configuration Tiers (Priority Order)
 
 1. **Environment variables** (highest priority): `SOVA_GITHUB_REPO=owner/repo`
-2. **Database** (`.claude/sova.db`): set via `sqlite3` or dashboard Settings
-3. **TOML file** (legacy): `sova.toml` (still supported but deprecated)
-4. **Defaults**: built into `sova/config/models.py`
+2. **Database** (`.claude/sova.db`): set via `sova config set` or dashboard Settings
+3. **Defaults**: built into `sova/config/models.py`
 
 To override a setting, use the environment variable (case-insensitive, replace dots with underscores):
 ```bash
@@ -156,20 +155,34 @@ sova run 42
 
 ---
 
-## Config Migration (TOML → Database)
+## Importing an Old `sova.toml`
 
-When you run `sova install /path/to/project`:
-1. If `sova.toml` exists and the database is empty, it auto-migrates
-2. All TOML values are converted to JSON and stored in the database
-3. The `sova.toml` file is left unchanged (for reference)
+Older SOVA versions kept settings in a `sova.toml` file. SOVA imports one once, the first time a command or the server
+uses the project, and never reads it again:
 
-To force a fresh install:
+1. Each value the database has no row for is inserted. A value the database has wins, and no stored row changes.
+2. The file moves to `.claude/sova.toml.old`. Nothing reads that copy; delete it when you no longer want it. It can hold a
+   plaintext token, so SOVA keeps it out of its commits and stashes, lists it in `.git/info/exclude`, and
+   `sova uninstall` removes it.
+
+`sova doctor` reports every case that needs you:
+
+| Doctor says | What happened | What to do |
+|---|---|---|
+| `old sova.toml`: no longer read, can be deleted | The settings are imported, but the file stayed. The reason follows in parentheses: git tracks it, `.claude/sova.toml.old` already exists, or the move failed (with the error). No reason means the file was created after the import, or the import was interrupted before the move | Delete the file (`git rm` when tracked) |
+| `config`: Could not import ... | Nothing was imported and the config does not load. The message says why: the file is not valid TOML or UTF-8, the merged configuration is invalid (it names the keys), the database is locked or unreachable, or `SOVA_DATABASE_URL` names a database another project was imported into | Fix the file or the named key, free the database, or give the project its own, then run the command again |
+| `config`: the settings database could not be read | The database is locked, unreachable or damaged. The stored settings are still there | Free or repair the database (`sova db status`), do not configure the project again |
+| `config`: `sova.toml`, imported once the project has a database | The project has no database yet, so the config is read from the file | Run `sova install` |
+
+A value that is out of range but loads as its default is imported as it is, and `sova doctor` keeps naming it.
+
+To force a fresh install (delete a `sova.toml` still in place first, or the new database imports it):
 ```bash
 rm .claude/sova.db
 sova install /path/to/project
 ```
 
-To view merged config (TOML + DB + env):
+To view the merged config (database and environment):
 ```bash
 python3 -c "from sova.config import load_config; import json; print(json.dumps(load_config().model_dump(), indent=2))"
 ```

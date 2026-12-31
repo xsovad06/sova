@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from structlog.testing import capture_logs
 
-from sova.config.loader import _NESTED_SECTIONS
+from sova.config.legacy_toml import _NESTED_SECTIONS
 from sova.config.models import MemoryGuardConfig, WatchdogConfig
 from sova.config.settings_meta import GROUP_ORDER, GROUPS, META_BY_KEY
 from sova.db.models import OutputLine, TaskRun
@@ -491,7 +491,7 @@ class TestLifecycle:
 
 
 # ---------------------------------------------------------------------------
-# Config triple-registration test
+# Config registration test
 # ---------------------------------------------------------------------------
 
 

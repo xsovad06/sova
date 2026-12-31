@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 from sqlalchemy import func, or_, select
 
 from sova.adapters.base import Task, TaskState
-from sova.config.db_loader import load_stored_task_queue
+from sova.config.db_loader import load_task_queue
 from sova.config.models import ProjectConfig
 from sova.core.planning import IssueFacts, PlannerFacts, PullRequestFacts
 from sova.core.state import TASK_RUN_TERMINAL, TaskStatus
@@ -63,9 +63,8 @@ async def gather_planner_facts(
     started_at = datetime.now(timezone.utc).isoformat()
     graph = await _read("open issues and their dependencies", build_dependency_graph(adapter))
     raw_prs = await _read("open pull requests", _open_prs(config, github_user))
-    stored_queue = await _read("supervisor queue", load_stored_task_queue(project_dir))
-    # A queue still only in sova.toml is the one the queue write compares with.
-    queue = config.supervisor.task_queue if stored_queue is None else stored_queue
+    # The stored queue, as the queue routes read it: the plan names it as the one its order may replace.
+    queue = await _read("supervisor queue", load_task_queue(project_dir))
     agents, waiting_approval = await _read("running agents", _running_agents(project_dir, run_id))
 
     is_jira = config.task_source.type == "jira"

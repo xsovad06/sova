@@ -278,7 +278,6 @@ const focusedText = () => doc.activeElement.textContent.trim();
     options: boxes.map((b) => b.parentNode.textContent),
   };
   boxes[0].checked = true;
-  boxes[3].checked = true;
   dialog.querySelector('[data-uninstall-confirm]').click();
   out.uninstall.chosen = await p;
   out.uninstall.focusReturned = doc.activeElement === trigger;
@@ -583,7 +582,6 @@ class TestUninstallDialog:
             "Remove managed commands",
             "Remove guidelines/rules",
             "Remove agent memory",
-            "Remove config (sova.toml)",
         ]
 
     def test_uninstall_resolves_the_chosen_options_and_escape_resolves_null(self, modal_run: dict) -> None:
@@ -592,7 +590,6 @@ class TestUninstallDialog:
             "remove_commands": True,
             "remove_rules": False,
             "remove_memory": False,
-            "remove_config": True,
         }
         assert uninstall["focusReturned"]
         assert uninstall["escaped"] is None

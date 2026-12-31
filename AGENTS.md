@@ -161,7 +161,7 @@ Examples:
 - Add, remove, or upgrade dependencies
 - Delete files or branches
 - Modify CI/CD pipeline configuration
-- Change project configuration files (`sova.toml`, `.claude/settings.json`)
+- Change project configuration (stored settings, `.claude/settings.json`)
 - Run commands that affect external services (GitHub API writes, notifications)
 
 **Never do**:

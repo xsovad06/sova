@@ -217,13 +217,10 @@ def set_setting(
 
 def _shared_key_project(project: Path | None) -> Path | None:
     """The SOVA project to switch to the shared key: *project* or the working directory, or None outside a project."""
-    from sova.config.registry import find_slug_for_path
-    from sova.config.root import owning_config_dir
+    from sova.config.root import is_project_dir, owning_config_dir
 
     root = owning_config_dir(resolve_cli_project(project))
-    if (root / "sova.toml").exists() or (root / ".claude" / "sova.db").exists() or find_slug_for_path(root):
-        return root
-    return None
+    return root if is_project_dir(root) else None
 
 
 def _report_shared_key_result(result: dict, project_dir: Path | None) -> None:

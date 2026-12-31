@@ -1,7 +1,7 @@
 """Setup service: project scanning, detection, and configuration.
 
 Provides the business logic for the setup wizard: directory browsing,
-tech stack detection, and sova.toml generation.
+tech stack detection, and the configuration a new project starts with.
 """
 
 from __future__ import annotations
@@ -23,7 +23,9 @@ from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
 import httpx
 
+from sova.config.legacy_toml import import_legacy_config
 from sova.config.loader import load_config
+from sova.config.root import is_project_dir, owning_config_dir
 from sova.dashboard.services.health_service import invalidate_health_checks_cache
 from sova.knowledge.personas import detect_persona, is_django_project, requirements_mention
 from sova.settings.store import shared_key_usage
@@ -114,7 +116,6 @@ class ConnectionCatalogResponse(TypedDict):
 _PACKAGE_JSON = "package.json"
 _PYPROJECT_TOML = "pyproject.toml"
 _REQUIREMENTS_TXT = "requirements.txt"
-_SOVA_TOML = "sova.toml"
 
 # TTL matches the provider-status-widget.js poll interval so a poll never
 # re-probes the CLI more than once per interval.
@@ -189,7 +190,7 @@ def browse_directory(path: str) -> dict:
                 continue
 
             is_project = any((child / marker).exists() for marker in _PROJECT_MARKERS)
-            has_sova = (child / _SOVA_TOML).exists() or (child / ".claude" / "sova.db").exists()
+            has_sova = is_project_dir(child)
 
             entries.append(
                 {
@@ -205,8 +206,41 @@ def browse_directory(path: str) -> dict:
     return {"current": str(resolved), "entries": entries}
 
 
+class SettingsUnreadableError(RuntimeError):
+    """The stored settings could not be read, so nothing says whether SOVA is installed.
+
+    ``user_message`` is author-written and names no URL or path, so a route may answer with it.
+    """
+
+    def __init__(self, user_message: str) -> None:
+        super().__init__(user_message)
+        self.user_message = user_message
+
+
+def _installed_config(project: Path) -> tuple[bool, dict[str, Any]]:
+    """Whether SOVA is installed in *project* itself, and the settings it has, by dotted key.
+
+    Raises ``LegacyConfigError`` or ``SettingsUnreadableError`` instead of answering for a project it cannot read.
+    """
+    from sova.config.db_loader import _flatten_config_dict, config_db_unreadable_reason, read_stored_settings
+
+    installed = is_project_dir(project)
+    file_values: dict[str, Any] = {}
+    # A directory of a linked worktree uses another checkout's config, which is not what is installed here.
+    if owning_config_dir(project) == project:
+        # Before the direct database read below; a project with no database yet answers with the old file's values.
+        file_values = import_legacy_config(project).values
+    stored = read_stored_settings(project)
+    if stored is None:
+        raise SettingsUnreadableError(config_db_unreadable_reason(project) or "The settings database could not be read")
+    return installed or bool(stored), _flatten_config_dict(stored or file_values)
+
+
 async def scan_project(project_path: str) -> dict:
-    """Scan a project to detect tech stack, repo, and suggest config."""
+    """Scan a project to detect tech stack, repo, and suggest config.
+
+    Raises ``LegacyConfigError`` or ``SettingsUnreadableError`` for an installed project whose settings it cannot read.
+    """
     project = Path(project_path).expanduser().resolve()
     if not project.is_dir():
         return {"error": f"Directory not found: {project}"}
@@ -224,19 +258,8 @@ async def scan_project(project_path: str) -> dict:
     lint_cmd = _detect_cmd(project, "lint", "lint", "")
     format_cmd = _detect_cmd(project, "format", "format", "")
 
-    has_toml = (project / _SOVA_TOML).exists()
-    from sova.config.db_loader import _flatten_config_dict, _try_load_from_db
-
-    db_config = _try_load_from_db(project)
-    has_db = db_config is not None
-    already_installed = has_toml or has_db
-
-    existing_config: dict = {}
-    if has_toml:
-        existing_config = _read_existing_toml(project)
-    if db_config is not None:
-        db_flat = _flatten_config_dict(db_config)
-        existing_config.update({k: str(v) for k, v in db_flat.items()})
+    already_installed, config = await asyncio.to_thread(_installed_config, project)
+    existing_config = {k: str(v) for k, v in config.items()}
 
     return {
         "project_path": str(project),
@@ -254,8 +277,8 @@ async def scan_project(project_path: str) -> dict:
 
 
 @dataclass
-class TomlConfig:
-    """Configuration values for sova.toml generation."""
+class SetupConfig:
+    """The configuration values the setup wizard submits."""
 
     github_repo: str = ""
     github_user: str = ""
@@ -280,7 +303,7 @@ class TomlConfig:
     jira_track_agent_work: bool = False
 
 
-def generate_config_dict(config: TomlConfig) -> dict:
+def generate_config_dict(config: SetupConfig) -> dict:
     """Generate a config dict from wizard form data for DB storage.
 
     Maps ``[branch]`` and ``[pr]`` fields to the correct ``ProjectConfig``
@@ -556,30 +579,6 @@ async def discover_jira_statuses(
         return {"status": "error", "detail": str(e)}
     except httpx.HTTPError as e:
         return {"status": "error", "detail": str(e)}
-
-
-def _read_existing_toml(project: Path) -> dict:
-    """Read existing sova.toml as a flat dict for prefilling the form."""
-    toml_file = project / _SOVA_TOML
-    if not toml_file.exists():
-        return {}
-    try:
-        import tomllib
-
-        with open(toml_file, "rb") as f:
-            data = tomllib.load(f)
-        # Flatten nested sections for the form
-        flat: dict[str, str] = {}
-        for key, val in data.items():
-            if isinstance(val, dict):
-                for k, v in val.items():
-                    flat[f"{key}.{k}"] = str(v)
-            else:
-                flat[key] = str(val)
-        return flat
-    except (OSError, ValueError):
-        log.warning("setup.toml_read_failed", toml_file=str(toml_file), exc_info=True)
-        return {}
 
 
 def get_github_user(project_dir: Path | None) -> str | None:

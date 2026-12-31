@@ -181,23 +181,6 @@ class TestConfigCache:
         assert load_config(project).lacks_stored_settings is True
         assert load_config(project).lacks_stored_settings is True  # served from the degraded cache entry
 
-    def test_remote_database_with_toml_costs_one_engine_per_miss(self, tmp_path, monkeypatch) -> None:
-        """The SQLite-only auto-migration must not open extra connections on PostgreSQL."""
-        monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
-        monkeypatch.setenv("SOVA_DATABASE_URL", "postgresql+asyncpg://u:pw@127.0.0.1:1/db")
-        monkeypatch.setattr(db_loader, "_warned_once", set())
-        invalidate_config_cache()
-        (tmp_path / "sova.toml").write_text('[project]\ngithub_repo = "a/b"\n', encoding="utf-8")
-        engines: list[int] = []
-
-        def counting(*args, **kwargs):
-            engines.append(1)
-            raise RuntimeError("unreachable")
-
-        monkeypatch.setattr("sqlalchemy.create_engine", counting)
-        assert load_config(tmp_path).github_repo == "a/b"
-        assert len(engines) == 1
-
     def test_backoff_ends_and_database_is_read_again(self, tmp_path, monkeypatch) -> None:
         project = self._project(tmp_path, monkeypatch)
         real_create_engine = create_engine
@@ -227,17 +210,6 @@ class TestConfigCache:
         monkeypatch.setenv("SOVA_DATABASE_URL", "postgresql+asyncpg://u:pw@127.0.0.1:1/db")
         _, ttl = config_fingerprint(tmp_path.resolve())
         assert ttl == db_loader.PG_CONFIG_CACHE_TTL_S
-
-    def test_auto_migration_on_postgres_warns_instead_of_silently_returning(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
-        monkeypatch.setenv("SOVA_DATABASE_URL", "postgresql+asyncpg://u:pw@127.0.0.1:1/db")
-        monkeypatch.setattr(db_loader, "_warned_once", set())
-        errors: list[str] = []
-        monkeypatch.setattr(db_loader.log, "error", lambda message, **kw: errors.append(message))
-        db_loader._save_config_to_db_sync(tmp_path, {"github_repo": "a/b"}, only_if_empty=True)
-        assert len(errors) == 1
-        assert "SQLite" in errors[0]
-        assert SECRET not in errors[0]
 
 
 def _engine_builders_in_async_defs(tree: ast.AST) -> list[tuple[int, str]]:

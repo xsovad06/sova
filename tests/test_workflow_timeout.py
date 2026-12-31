@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from sova.config.loader import load_config
+from sova.config.models import ProjectConfig
 from sova.core.context import ExecutionContext
 from sova.core.state import TaskStatus
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
@@ -40,8 +40,7 @@ class TestComplexityTierTimeouts:
 
     @pytest.fixture
     def ctx(self, tmp_path: Path, mock_adapter: MagicMock) -> ExecutionContext:
-        (tmp_path / "sova.toml").write_text("github_repo = 'test/repo'\n")
-        cfg = load_config(tmp_path)
+        cfg = ProjectConfig(github_repo="test/repo")
         return ExecutionContext(
             project_dir=tmp_path,
             config=cfg,
@@ -83,13 +82,9 @@ class TestPartialWorkPreservation:
         # A signing key on the machine running the tests must not decide whether the fixture commits.
         asyncio.run(run("git", "config", "commit.gpgsign", "false", cwd=tmp_path))
 
-        (tmp_path / "sova.toml").write_text("github_repo = 'test/repo'\n")
-        # Commit it so it isn't mistaken for untracked partial work by the
-        # `git add -A` tests below.
-        asyncio.run(run("git", "add", "sova.toml", cwd=tmp_path))
-        initial = asyncio.run(run("git", "commit", "-m", "initial", cwd=tmp_path))
+        initial = asyncio.run(run("git", "commit", "--allow-empty", "-m", "initial", cwd=tmp_path))
         assert initial.success, initial.stderr
-        cfg = load_config(tmp_path)
+        cfg = ProjectConfig(github_repo="test/repo")
         ctx = ExecutionContext(
             project_dir=tmp_path,
             config=cfg,
@@ -137,8 +132,7 @@ class TestPartialWorkPreservation:
 
     async def test_preserve_partial_work_no_worktree_skips_commit(self, tmp_path: Path) -> None:
         """Before a worktree exists, no-ops rather than committing in the primary checkout."""
-        (tmp_path / "sova.toml").write_text("github_repo = 'test/repo'\n")
-        cfg = load_config(tmp_path)
+        cfg = ProjectConfig(github_repo="test/repo")
         adapter = MagicMock()
         adapter.repo = "test/repo"
         ctx = ExecutionContext(
@@ -222,14 +216,10 @@ class TestStepDeadlineRunawayInteraction:
 
     async def test_runaway_capped_deadline_pauses_not_fails(self, tmp_path: Path, mock_adapter: MagicMock) -> None:
         (tmp_path / "Makefile").write_text("check:\n\tfalse\n")
-        (tmp_path / "sova.toml").write_text(
-            "github_repo = 'test/repo'\n\n"
-            "[runaway]\n"
-            "max_run_wall_clock_seconds = 5\n"
-            "max_run_steps = 0\n"
-            "max_llm_calls = 0\n"
+        cfg = ProjectConfig(
+            github_repo="test/repo",
+            runaway={"max_run_wall_clock_seconds": 5, "max_run_steps": 0, "max_llm_calls": 0},
         )
-        cfg = load_config(tmp_path)
         ctx = ExecutionContext(
             project_dir=tmp_path,
             config=cfg,
@@ -288,16 +278,10 @@ class TestValidateStepConfig:
         # ValidateStep resolves HEAD to build the hook's stdin, so the repo needs a commit.
         asyncio.run(run("git", "commit", "--allow-empty", "-m", "init", cwd=tmp_path))
 
-        # Create sova.toml with custom validate config
-        (tmp_path / "sova.toml").write_text("""
-github_repo = 'test/repo'
-
-[validation]
-fix_timeout = 240
-max_fix_attempts = 3
-hook_timeout = 150
-""")
-        cfg = load_config(tmp_path)
+        cfg = ProjectConfig(
+            github_repo="test/repo",
+            validation={"fix_timeout": 240, "max_fix_attempts": 3, "hook_timeout": 150},
+        )
         return ExecutionContext(
             project_dir=tmp_path,
             config=cfg,
@@ -339,8 +323,7 @@ class TestWorktreeDeletion:
 
     @pytest.fixture
     def ctx(self, tmp_path: Path, mock_adapter: MagicMock) -> ExecutionContext:
-        (tmp_path / "sova.toml").write_text("github_repo = 'test/repo'\n")
-        cfg = load_config(tmp_path)
+        cfg = ProjectConfig(github_repo="test/repo")
         return ExecutionContext(
             project_dir=tmp_path,
             config=cfg,
@@ -396,8 +379,7 @@ class TestGateCheckTimeout:
 
     @pytest.fixture
     def ctx(self, tmp_path: Path, mock_adapter: MagicMock) -> ExecutionContext:
-        (tmp_path / "sova.toml").write_text("github_repo = 'test/repo'\n")
-        cfg = load_config(tmp_path)
+        cfg = ProjectConfig(github_repo="test/repo")
         return ExecutionContext(
             project_dir=tmp_path,
             config=cfg,
@@ -445,8 +427,7 @@ class TestVerifyOutput:
 
     @pytest.fixture
     def ctx(self, tmp_path: Path, mock_adapter: MagicMock) -> ExecutionContext:
-        (tmp_path / "sova.toml").write_text("github_repo = 'test/repo'\n")
-        cfg = load_config(tmp_path)
+        cfg = ProjectConfig(github_repo="test/repo")
         return ExecutionContext(
             project_dir=tmp_path,
             config=cfg,
@@ -523,8 +504,7 @@ class TestValidateStepVerifyOutput:
 
     @pytest.fixture
     def ctx(self, tmp_path: Path, mock_adapter: MagicMock) -> ExecutionContext:
-        (tmp_path / "sova.toml").write_text("github_repo = 'test/repo'\n")
-        cfg = load_config(tmp_path)
+        cfg = ProjectConfig(github_repo="test/repo")
         return ExecutionContext(
             project_dir=tmp_path,
             config=cfg,

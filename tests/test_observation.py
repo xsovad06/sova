@@ -380,9 +380,6 @@ class TestBuildSnapshot:
         await _insert_task_run(db_path, "r1", "1", "done")
         await _insert_task_run(db_path, "r2", "2", "done")
 
-        # Write a minimal sova.toml so load_config works
-        (project_dir / "sova.toml").write_text("")
-
         with (
             patch("sova.oversight.observation.list_projects", return_value={"myproject": str(project_dir)}),
             patch("sova.oversight.observation._collect_fleet_slots", return_value=AgentSlotSummary()),
@@ -426,7 +423,7 @@ class TestBuildSnapshot:
     async def test_missing_github_repo_skips_github(self, tmp_path: Path) -> None:
         project_dir = tmp_path / "norepo"
         project_dir.mkdir()
-        # No sova.toml: load_config returns defaults (github_repo="")
+        # Nothing stored: load_config returns defaults (github_repo="")
         db_path = project_dir / ".claude" / "sova.db"
         await _create_project_db(db_path)
 

@@ -13,7 +13,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sova.config.db_loader import (
     TaskQueueConflictError,
     _save_config_to_db_sync,
-    _save_with_immediate_lock,
     _save_within_transaction,
     _sqlite_file,
     _sync_url_for,
@@ -27,7 +26,8 @@ from sova.config.db_loader import (
     save_task_queue,
     set_issue_hidden,
 )
-from sova.config.loader import _apply_env_overrides, _deep_merge, _flatten_toml, _migrate_deprecated_keys, load_config
+from sova.config.legacy_toml import _deep_merge, _flatten_toml, _migrate_deprecated_keys
+from sova.config.loader import _apply_env_overrides, load_config
 from sova.config.models import ProjectConfig
 from sova.db.models import Base, ProjectSetting
 from sova.db.session import get_session
@@ -198,7 +198,7 @@ class TestFlattenTomlRootLevelKeys:
 
 
 class TestApplyEnvOverrides:
-    """A set ``SOVA_<SECTION>_<FIELD>`` beats a merged TOML/DB value for every section."""
+    """A set ``SOVA_<SECTION>_<FIELD>`` beats a stored value for every section."""
 
     @staticmethod
     def _resolve(merged: dict[str, Any]) -> Any:
@@ -237,17 +237,6 @@ class TestMigrateDeprecatedKeys:
         flat: dict[str, Any] = {"pipeline": {"max_retries": 3, "retry_delay_seconds": 10, "auto_handoff": False}}
         _migrate_deprecated_keys(flat)
         assert flat == {"pipeline": {"auto_handoff": False}}
-
-    def test_hub_telemetry_settings_in_toml_are_dropped(self, tmp_path: Path) -> None:
-        """Otherwise the first load would store them in a new database, after migration 053 has already run there."""
-        from sova.config.loader import toml_layer
-
-        (tmp_path / "sova.toml").write_text(
-            '[telemetry]\nhub_url = "https://hub.example.com"\n\n'
-            "[fleet]\ntelemetry_window_days = 30\ncache_ttl_seconds = 60\n",
-            encoding="utf-8",
-        )
-        assert toml_layer(tmp_path) == {"fleet": {"cache_ttl_seconds": 60}}
 
 
 class TestSaveTaskQueueInvalidation:
@@ -303,9 +292,6 @@ class TestSyncSaveWithoutSettingsTable:
         engine = create_engine(f"sqlite:///{tmp_path / 'bare.db'}")
         yield engine
         engine.dispose()
-
-    def test_immediate_lock_save_returns_when_table_missing(self, bare_engine: Any) -> None:
-        assert _save_with_immediate_lock(bare_engine, {}, {"github_repo": "a/b"}) is None
 
     def test_transaction_save_returns_when_table_missing(self, bare_engine: Any) -> None:
         assert _save_within_transaction(bare_engine, {}, {"github_repo": "a/b"}) is None
@@ -463,7 +449,9 @@ class TestHiddenIssues:
 
         assert await set_issue_hidden(tmp_path, 4, hidden=True) == [4]
 
-    async def test_a_list_set_in_toml_is_read_when_the_database_has_none(self, tmp_path: Path) -> None:
-        (tmp_path / "sova.toml").write_text("[dashboard]\nhidden_issues = [12, 13]\n", encoding="utf-8")
+    async def test_a_list_set_by_the_environment_is_read_when_the_database_has_none(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SOVA_DASHBOARD_HIDDEN_ISSUES", "[12, 13]")
 
         assert await load_hidden_issues(tmp_path) == [12, 13]

@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from sqlalchemy import select
 
-from sova.config.loader import load_config
+from sova.config.models import ProjectConfig
 from sova.core.context import ExecutionContext, TokenUsage
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
 from sova.core.steps.commit import CommitStep
@@ -43,8 +43,7 @@ def mock_adapter() -> MagicMock:
 
 @pytest.fixture
 def ctx(tmp_path: Path, mock_adapter: MagicMock) -> ExecutionContext:
-    (tmp_path / "sova.toml").write_text("github_repo = 'test/repo'\n")
-    cfg = load_config(tmp_path)
+    cfg = ProjectConfig(github_repo="test/repo")
     return ExecutionContext(
         project_dir=tmp_path,
         config=cfg,

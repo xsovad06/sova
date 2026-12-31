@@ -24,7 +24,7 @@ log = get_logger(component="cli.board")
 
 app = typer.Typer(name="board", help="Project board operations.", no_args_is_help=True)
 
-# Everything load_config can raise from a malformed or unreadable sova.toml or a locked or broken database.
+# Everything load_config can raise: an old config file it cannot import, an invalid value, a broken database.
 _CONFIG_ERRORS = (RuntimeError, ValueError, OSError, sqlite3.Error, SQLAlchemyError)
 
 _URL_ARGUMENT = typer.Argument(help="Issue URLs to add to the configured project board.")

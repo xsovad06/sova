@@ -759,8 +759,8 @@ class CodexRuntime(AgentRuntime):
     ends up on argv on the fallback path, and a command recipe may name
     ``sova run`` itself. Never reap SOVA processes by matching prompt text.
 
-    Model and sandbox policy come from ``CodexConfig`` (``[codex]`` in
-    ``sova.toml``), passed in at construction via ``create_runtime(codex=...)``.
+    Model and sandbox policy come from ``CodexConfig`` (the ``codex.*``
+    settings), passed in at construction via ``create_runtime(codex=...)``.
     The caller-supplied ``model`` argument to ``spawn()`` is a Claude model id
     resolved from ``agent.model`` and is never forwarded to ``codex exec``.
     ``spawn(read_only=True)`` overrides ``codex.sandbox`` to ``"read-only"``

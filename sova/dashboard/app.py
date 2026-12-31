@@ -38,6 +38,7 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 
 from sova.adapters.priority import Priority
+from sova.config.legacy_toml import LegacyConfigError, import_legacy_config
 from sova.config.loader import load_config
 from sova.config.registry import (
     SHARED_DATABASE_MESSAGE,
@@ -51,6 +52,7 @@ from sova.config.registry import (
 from sova.config.settings_meta import GROUPS as SETTING_GROUPS
 from sova.config.settings_meta import SECTION_LABELS, SECTIONS, SUPERVISOR_SWITCH_GROUPS, sections_page_data
 from sova.config.settings_meta import get_meta as get_setting_meta
+from sova.dashboard.config_errors import legacy_import_detail
 from sova.dashboard.display import display_json
 from sova.dashboard.navigation import NavLink, nav_links
 from sova.dashboard.project import NO_PROJECT_DETAIL
@@ -153,7 +155,6 @@ class UninstallRequest(BaseModel):
     remove_commands: bool = False
     remove_rules: bool = False
     remove_memory: bool = False
-    remove_config: bool = False
 
 
 BASE = Path(__file__).parent
@@ -322,6 +323,29 @@ def _load_config_or_fail(project_path: Path) -> ProjectConfig:
         log.error("dashboard.config_load_failed", project=str(project_path), error=str(exc), exc_info=True)
         print(f"Configuration error: {exc}", file=sys.stderr)
         raise SystemExit(1) from exc
+
+
+def _import_legacy_config_or_fail(project_path: Path) -> None:
+    """Import an old config file into the database that now exists, exiting with a readable message on failure.
+
+    The config loaded before the database existed already has the file's values, so it stays valid.
+    """
+    try:
+        import_legacy_config(project_path)
+    except LegacyConfigError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
+
+
+def _try_import_legacy_config(project_path: Path) -> LegacyConfigError | None:
+    """``_import_legacy_config_or_fail()`` for one project of a hub: the failure, logged, or None."""
+    try:
+        import_legacy_config(project_path)
+    except LegacyConfigError as exc:
+        # No traceback: its frames could hold the file's values.
+        log.warning("hub.legacy_config_not_imported", project=str(project_path), reason=exc.reason)
+        return exc
+    return None
 
 
 def _check_database_isolation_or_fail() -> None:
@@ -969,6 +993,8 @@ def create_app(
                     if pcfg is None:
                         continue
                     await init_db_for_project(p)
+                    if await asyncio.to_thread(_try_import_legacy_config, p) is not None:
+                        continue
                     await recover_stale_runs(p)
                     await mark_interrupted_turns(p)
                     await _kill_terminal_zombies(p)
@@ -976,6 +1002,7 @@ def create_app(
                     step_retention_targets.append((p, pcfg.output.step_retention_days))
         else:
             await init_db(resolved)
+            await asyncio.to_thread(_import_legacy_config_or_fail, resolved)
             await recover_stale_runs(resolved)
             await mark_interrupted_turns(resolved)
             await _kill_terminal_zombies(resolved)
@@ -1152,7 +1179,7 @@ def create_app(
         host = os.environ.get("SOVA_DASHBOARD_HOST", "127.0.0.1")
     if port is None:
         # cfg.dashboard.port already carries SOVA_DASHBOARD_PORT: load_config() lets it
-        # beat sova.toml, and rejects a non-numeric value as a config error.
+        # beat the stored port, and rejects a non-numeric value as a config error.
         port = cfg.dashboard.port
     app.state.is_loopback_bind = is_loopback_host(host)
     # A reverse proxy (Tailscale Serve) in front of the loopback bind: its origins join the
@@ -1494,7 +1521,11 @@ async def _register_project(req: RegisterRequest) -> dict:
         raise HTTPException(status_code=400, detail=_REGISTER_PATH_REJECTED_DETAIL)
     p, result_slug = registered
     await init_db_for_project(p)
-    return {"slug": result_slug, "path": str(p)}
+    result = {"slug": result_slug, "path": str(p)}
+    failure = await asyncio.to_thread(_try_import_legacy_config, p)
+    if failure is not None:
+        result["warning"] = legacy_import_detail(failure)
+    return result
 
 
 def _uninstall_project(req: UninstallRequest) -> dict[str, bool]:
@@ -1514,7 +1545,6 @@ def _uninstall_project(req: UninstallRequest) -> dict[str, bool]:
             remove_commands=req.remove_commands,
             remove_rules=req.remove_rules,
             remove_memory=req.remove_memory,
-            remove_config=req.remove_config,
         )
     except SystemExit:
         return {"removed": unregister_project(slug), "files_cleaned": False}

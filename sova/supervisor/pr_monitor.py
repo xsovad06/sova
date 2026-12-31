@@ -105,7 +105,7 @@ class PRMonitor:
         monitor_config: PRMonitorConfig,
         notification_config: "NotificationConfig",
     ) -> None:
-        """Hot-reload config (called by settings router after TOML update)."""
+        """Hot-reload config (called by settings router after a save)."""
         self.monitor_config = monitor_config
         self.notification_config = notification_config
         self._wake_event.set()

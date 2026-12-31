@@ -1,9 +1,7 @@
 """Configuration loading for SOVA.
 
-Supports:
-- sova.toml (primary, TOML format)
-- Database overrides (DB wins over TOML)
-- Environment variable overrides (SOVA_ prefix, highest priority)
+Environment variables (``SOVA_`` prefix) win over the project's settings database, which wins over the defaults.
+A project's old config file is imported into the database first (``sova.config.legacy_toml``).
 
 """
 
@@ -14,7 +12,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from pydantic import ValidationError
 from pydantic_settings import BaseSettings
@@ -28,14 +26,17 @@ from sova.config.commit_lists import (
     resolve_commit_lists,
     resolve_commit_lists_cached,
 )
+from sova.config.legacy_toml import (
+    LEGACY_CONFIG_FILE,
+    ImportStatus,
+    LegacyConfigError,
+    has_legacy_config,
+    import_legacy_config,
+    left_in_place_reason,
+)
 from sova.config.models import DEFAULT_COMMIT_SCOPES, ProjectConfig
 from sova.config.root import owning_config_dir, resolve_config_root
 from sova.utils.logging import get_logger
-
-try:
-    import tomllib
-except ImportError:
-    import tomli as tomllib  # type: ignore[no-redef]
 
 log = get_logger(component="config.loader")
 
@@ -58,9 +59,9 @@ class _CacheEntry:
     def is_fresh(self, fingerprint: tuple[Any, ...], ttl: float | None) -> bool:
         age = time.monotonic() - self.built_at
         if self.backoff_ttl is not None:
-            # Ignore the DB part of the stamp (it is what is failing), but an env or TOML change
-            # made during the window, including a corrected SOVA_DATABASE_URL, ends it.
-            return age < self.backoff_ttl and self.fingerprint[:2] == fingerprint[:2]
+            # Ignore the DB part of the stamp (it is what is failing), but an env change made
+            # during the window, including a corrected SOVA_DATABASE_URL, ends it.
+            return age < self.backoff_ttl and self.fingerprint[0] == fingerprint[0]
         return self.fingerprint == fingerprint and (ttl is None or age < ttl)
 
 
@@ -108,7 +109,7 @@ def invalidate_config_cache(project_dir: Path | None = None) -> None:
 # How long a config whose keychain marker did not resolve is served before the next lookup. The keychain cannot tell
 # a locked store from a missing entry, so an empty result may be temporary: a long-lived entry would keep the empty
 # password after the keychain unlocks. A short window, not none, because an entry that is gone for good (a database
-# copied to another machine) would otherwise cost a TOML parse, a database read and a keychain read on every call.
+# copied to another machine) would otherwise cost a database read and a keychain read on every call.
 _UNRESOLVED_SECRET_RETRY_SECONDS = 10.0
 
 # Per thread, like the database read failure flag: set by the build that just ran, read by load_config().
@@ -121,12 +122,12 @@ def _keychain_marker_unresolved() -> bool:
 
 
 def load_config(project_dir: Path | None = None) -> ProjectConfig:
-    """Load project configuration with priority: env > DB > TOML > defaults.
+    """Load project configuration with priority: env > DB > defaults.
 
     Cached per project and validated against a cheap staleness fingerprint, so a
-    request path pays for the TOML parse and the sync DB read only after a write.
-    Every call returns its own copy: mutating it never changes what the next
-    caller sees.
+    request path pays for the sync DB read only after a write. Every call returns
+    its own copy: mutating it never changes what the next caller sees. Raises
+    ``LegacyConfigError`` when the project's old config file could not be imported.
     """
     if project_dir is None:
         project_dir = Path.cwd()
@@ -144,7 +145,7 @@ def load_config(project_dir: Path | None = None) -> ProjectConfig:
 
     fingerprint, ttl = config_fingerprint(project_dir)
     # AGENTS.md and CLAUDE.md can fill an unset commit list, so an edit to either must miss the cache. Appended
-    # (never inserted) so `fingerprint[:2]` stays (env, toml) for the degraded-entry comparison.
+    # (never inserted) so `fingerprint[0]` stays the environment for the degraded-entry comparison.
     fingerprint = (*fingerprint, docs_stamp(project_dir))
     with _cache_lock:
         entry = _cache.get(project_dir)
@@ -156,16 +157,13 @@ def load_config(project_dir: Path | None = None) -> ProjectConfig:
     _keychain_state.unresolved = False
     config = _build_config(project_dir)
     if db_read_failed():
-        # Back off: keep serving the last good config (or, with none, the non-DB layers) for one
-        # window before the next read attempt, so an outage does not block every caller on a
-        # connect timeout and log a warning per call.
-        # The fingerprint leads with (env, toml). When either moved, the last good config
-        # predates that change, so serve the fresh build (it lacks the DB layer) instead:
-        # a TOML edit or SOVA_* override must not be frozen out for the backoff window.
-        # A previous degraded entry with no DB layer is not a last good config: serving it would
-        # log that stored settings are applied when they are not.
+        # Back off: serve the last good config, or with none the environment and defaults, for one window before the
+        # next read attempt, so an outage does not block every caller on a connect timeout and log per call. A config
+        # from before the environment (first in the fingerprint) moved is not one: a SOVA_* override must not wait
+        # out the window. Neither is a degraded entry with no DB layer: serving it would log that stored settings
+        # are applied when they are not.
         has_db_layer = False
-        if entry is not None and entry.has_db_layer and entry.fingerprint[:2] == fingerprint[:2]:
+        if entry is not None and entry.has_db_layer and entry.fingerprint[0] == fingerprint[0]:
             log.warning("loader.db_unreachable_serving_last_good_config", project_dir=str(project_dir))
             served = entry.config
             has_db_layer = True
@@ -213,40 +211,15 @@ def _store(project_dir: Path, generation: tuple[int, int], entry: _CacheEntry) -
             _cache[project_dir] = entry
 
 
-def toml_layer(project_dir: Path) -> dict[str, Any]:
-    """The settings *project_dir*'s ``sova.toml`` sets, nested as the loader merges them (``{}`` without a file).
-
-    Raises ``OSError`` for an unreadable file and ``ValueError`` (``TOMLDecodeError``) for a malformed one.
-    """
-    toml_path = project_dir / "sova.toml"
-    if not toml_path.exists():
-        return {}
-    with open(toml_path, "rb") as f:
-        data = tomllib.load(f)
-    toml_flat = _flatten_toml(data)
-    _migrate_deprecated_keys(toml_flat)
-    return toml_flat
-
-
 def _merged_layers(project_dir: Path) -> dict[str, Any]:
-    """TOML overlaid with the database, before environment overrides (the stored layers)."""
-    toml_flat = toml_layer(project_dir)
+    """The stored settings, before environment overrides: the database, or an old config file it cannot hold yet."""
+    legacy = import_legacy_config(project_dir)
+    if legacy.status is ImportStatus.NO_DATABASE:
+        return legacy.values
 
-    from sova.config.db_loader import _is_db_confirmed_empty, _try_load_from_db
+    from sova.config.db_loader import _try_load_from_db
 
-    db_overrides = _try_load_from_db(project_dir)
-
-    # Outer check for fast path (avoid transaction overhead when DB is non-empty or unreachable).
-    # Inner check inside transaction (via only_if_empty=True) provides atomicity.
-    if toml_flat and db_overrides is None and _is_db_confirmed_empty(project_dir):
-        _auto_migrate_toml_to_db(project_dir, toml_flat)
-        db_overrides = _try_load_from_db(project_dir)
-        if db_overrides is not None:
-            log.debug("loader.auto_migrated_to_db")
-
-    if db_overrides:
-        return _deep_merge(toml_flat, db_overrides)
-    return toml_flat
+    return _try_load_from_db(project_dir) or {}
 
 
 def _unset_commit_kinds(merged: dict[str, Any]) -> tuple[Kind, ...]:
@@ -290,6 +263,45 @@ def commit_convention_findings(project_dir: Path) -> list[tuple[str, str]]:
     return findings
 
 
+class ConfigFinding(NamedTuple):
+    """One `sova doctor` row about the config's source; *blocking* when no config loads until it is fixed."""
+
+    check: str
+    passed: bool
+    detail: str
+    blocking: bool = False
+
+
+def config_source_findings(project_dir: Path) -> list[ConfigFinding]:
+    """The rows for `sova doctor`: where the config comes from comes first.
+
+    The first row fails when nothing is configured, when the database could not be read, and when the old config file
+    could not be imported: its detail is then the whole error, which names the file, since the config does not load.
+    A second row names a file that is imported and still there.
+    """
+    project_dir = owning_config_dir(project_dir)
+    try:
+        legacy = import_legacy_config(project_dir)
+    except LegacyConfigError as exc:
+        return [ConfigFinding("config", False, str(exc), blocking=True)]
+    if legacy.status is ImportStatus.NO_DATABASE:
+        return [ConfigFinding("config", True, f"{LEGACY_CONFIG_FILE}, imported once the project has a database")]
+
+    from sova.config.db_loader import read_stored_settings
+
+    stored = read_stored_settings(project_dir)
+    if stored is None:
+        detail = "the settings database could not be read"
+    else:
+        detail = "database" if stored else "no settings stored in the database"
+    findings = [ConfigFinding("config", bool(stored), detail)]
+    if has_legacy_config(project_dir):
+        reason = left_in_place_reason(project_dir)
+        detail = f"no longer read, can be deleted{f' ({reason})' if reason else ''}"
+        findings.append(ConfigFinding(f"old {LEGACY_CONFIG_FILE}", False, detail))
+    return findings
+
+
 def out_of_range_findings(project_dir: Path) -> list[tuple[str, str]]:
     """``(key, detail)`` for each stored value ``load_config()`` replaces with its default as out of range.
 
@@ -303,29 +315,44 @@ def out_of_range_findings(project_dir: Path) -> list[tuple[str, str]]:
     stored = _merged_layers(owning_config_dir(project_dir))
     if db_read_failed():
         raise RuntimeError("settings database could not be read; stored values not checked")
+    _, dropped = _check_stored(stored)
+    return [
+        (".".join(path), f"stored {error['input']!r} is outside {_allowed_range(path)}; the default is used")
+        for path, error in dropped
+    ]
+
+
+def _check_stored(stored: dict[str, Any]) -> tuple[list[Any], list[tuple[tuple[str, ...], Any]]]:
+    """What a load makes of *stored* (environment applied): the errors it raises for, and the values it drops.
+
+    The second list holds ``(key path, error)`` for each out-of-range number replaced with its default. It is empty
+    when the load raises, since no default is used then.
+    """
     _apply_env_overrides(stored)
     try:
         ProjectConfig(**stored)
     except ValidationError as exc:
         errors = exc.errors()
     else:
-        return []
+        return [], []
     paths = _droppable_paths(stored, errors)
     if paths is None:
-        # The load fails rather than falling back to defaults, so no bound finding may say a default is used.
-        return []
+        return errors, []
     recovered = dict(stored)
     for path in paths:
         recovered[path[0]] = _without(recovered[path[0]], path[1:])
     try:
         ProjectConfig(**recovered)
-    except ValidationError:
-        # Dropping these values leaves the defaults failing a cross-field check, so the load raises instead.
-        return []
-    return [
-        (".".join(path), f"stored {error['input']!r} is outside {_allowed_range(path)}; the default is used")
-        for path, error in zip(paths, errors, strict=True)
-    ]
+    except ValidationError as exc:
+        # Dropping these values leaves the defaults failing a cross-field check.
+        return exc.errors(), []
+    return [], list(zip(paths, errors, strict=True))
+
+
+def blocking_config_errors(stored: dict[str, Any]) -> list[str]:
+    """``key (error type)`` for each error that makes a load of *stored* raise; no value and no validator message."""
+    errors, _ = _check_stored(dict(stored))
+    return [f"{'.'.join(str(part) for part in error['loc']) or 'configuration'} ({error['type']})" for error in errors]
 
 
 # Scopes that name a SOVA subsystem and nothing a generic project would call its own.
@@ -367,7 +394,7 @@ _NOT_PERSISTED_SOURCES = ("sova", "empty", "fallback", "unresolved")
 def persist_commit_lists(project_dir: Path) -> dict[Kind, ResolvedList]:
     """Store the resolved commit lists no layer sets, so Settings shows and edits them; return what was stored.
 
-    A key already set anywhere (database row, sova.toml, env) is never touched, even when it equals SOVA's
+    A key already set anywhere (database row, env) is never touched, even when it equals SOVA's
     default. A list that is SOVA's own, whose git history could not be read, or whose history has too little
     conventional evidence (no commits, or none or too few ``type(scope):`` subjects) stays unstored, so a later
     run tries again. The rows are written insert-only, in one transaction with the existence check, so a value
@@ -511,7 +538,7 @@ def _holds(stored: Any, path: tuple[str, ...]) -> bool:
 
 
 def _without(section: dict[str, Any], path: tuple[str, ...]) -> dict[str, Any]:
-    """A copy of *section* without the value at *path*; replaced, not edited, since the TOML layer may share it."""
+    """A copy of *section* without the value at *path*; replaced, not edited, since the caller may share it."""
     if len(path) == 1:
         return {key: value for key, value in section.items() if key != path[0]}
     return {**section, path[0]: _without(section[path[0]], path[1:])}
@@ -545,115 +572,10 @@ def _format_config_error(exc: ValidationError) -> str:
     return "Invalid configuration:\n" + "\n".join(lines)
 
 
-_NESTED_SECTIONS = (
-    "llm",
-    "task_source",
-    "agent",
-    "codex",
-    "review",
-    "develop",
-    "validation",
-    "ci",
-    "confidence",
-    "watch",
-    "worktree",
-    "commit",
-    "triage",
-    "roles",
-    "pipeline",
-    "pipelines",
-    "spec",
-    "notification",
-    "server",
-    "external_reviews",
-    "ldap",
-    "egress",
-    "security",
-    "dashboard",
-    "mcp",
-    "testing",
-    "output",
-    "feed",
-    "conversation",
-    "monitoring",
-    "knowledge",
-    "integration",
-    "rtk",
-    "compression",
-    "coderabbit_quota",
-    "pr_monitor",
-    "supervisor",
-    "runaway",
-    "memory_guard",
-    "network_guard",
-    "recovery",
-    "watchdog",
-    "fleet",
-    "awareness",
-    "oversight",
-    "a2a",
-    "conflict_resolution",
-    "dependency_health",
-)
-
-
-def _flatten_toml(data: dict[str, Any]) -> dict[str, Any]:
-    """Flatten nested TOML sections into ProjectConfig fields.
-
-    Maps TOML sections like [task_source], [agent], [review] to their
-    corresponding nested Pydantic models.
-    """
-    result: dict[str, Any] = {}
-
-    # Top-level [project] section maps to root fields
-    if "project" in data:
-        for key, value in data["project"].items():
-            result[key] = value
-
-    # Nested sections map to their config models
-    for section in _NESTED_SECTIONS:
-        if section in data:
-            result[section] = data[section]
-
-    # Migrate deprecated [resources] section into [memory_guard]
-    if "resources" in data and isinstance(data["resources"], dict):
-        guard = result.setdefault("memory_guard", {})
-        if isinstance(guard, dict):
-            key_map = {
-                "memory_block_threshold_gb": "block_threshold_gb",
-                "memory_warn_threshold_gb": "warn_threshold_gb",
-            }
-            for old_key, new_key in key_map.items():
-                if old_key in data["resources"] and new_key not in guard:
-                    guard[new_key] = data["resources"][old_key]
-
-    # Root-level keys that don't belong to a [section] map to ProjectConfig fields.
-    # Filter to known fields to avoid validation errors from typos or custom keys.
-    known_fields = ProjectConfig.model_fields
-    for key, value in data.items():
-        if key not in result and key not in _NESTED_SECTIONS and key != "project":
-            if key in known_fields:
-                result[key] = value
-
-    return result
-
-
-def _deep_merge(base: dict[str, Any], overrides: dict[str, Any]) -> dict[str, Any]:
-    """Deep-merge overrides into base. Lists are replaced wholesale, not merged."""
-    result = dict(base)
-    for key, override_val in overrides.items():
-        if key in result and isinstance(result[key], dict) and isinstance(override_val, dict):
-            result[key] = _deep_merge(result[key], override_val)
-        else:
-            result[key] = override_val
-    return result
-
-
 def _apply_env_overrides(merged: dict[str, Any]) -> None:
-    """Make env vars beat merged TOML/DB values, for top-level fields and every section.
+    """Make env vars beat stored values, for top-level fields and every section.
 
-    Must run AFTER all merges (TOML + DB) so env vars have highest priority. A
-    top-level ``SOVA_<FIELD>`` replaces the merged value. A nested
+    A top-level ``SOVA_<FIELD>`` replaces the merged value. A nested
     ``SOVA_<SECTION>_<FIELD>`` (the section model's own ``env_prefix``) instead
     drops that field from the merged section dict, so the section's Pydantic
     Settings reads it from the environment with its native parsing (JSON for list
@@ -717,49 +639,7 @@ def _drop_env_shadowed(stored: dict[str, Any], settings_model: type[BaseSettings
         if not isinstance(value, dict) or not (isinstance(model, type) and issubclass(model, BaseSettings)):
             continue
         section_prefix = str(model.model_config.get("env_prefix", "")).upper()
-        # Replaced, not edited: the section dict may be shared with the TOML layer.
+        # Replaced, not edited: the caller may share the section dict.
         value = {key: val for key, val in value.items() if f"{section_prefix}{key}".upper() not in env_keys}
         stored[name] = value
         _drop_env_shadowed(value, model, env_keys)
-
-
-def _migrate_deprecated_keys(flat: dict[str, Any]) -> None:
-    """Migrate deprecated config keys to their replacements."""
-    commit = flat.get("commit")
-    if isinstance(commit, dict) and "no_ai_coauthor" in commit:
-        old_val = commit.pop("no_ai_coauthor")
-        if "ai_coauthor" not in commit:
-            commit["ai_coauthor"] = not old_val
-
-    spec = flat.get("spec")
-    if isinstance(spec, dict) and "auto_approve_threshold" in spec:
-        old_val = spec.pop("auto_approve_threshold")
-        if "auto_approve_simple" not in spec:
-            spec["auto_approve_simple"] = old_val not in ("never", "none")
-
-    pipeline = flat.get("pipeline")
-    if isinstance(pipeline, dict):
-        # Removed: the auto-retry system these fields configured was deleted in
-        # v0.x. No replacement; a stale sova.toml value is simply dropped.
-        pipeline.pop("max_retries", None)
-        pipeline.pop("retry_delay_seconds", None)
-
-    fleet = flat.get("fleet")
-    if isinstance(fleet, dict):
-        # Removed with the hub telemetry. Its [telemetry] section never gets here: no config field has that name.
-        fleet.pop("telemetry_window_days", None)
-
-
-def _auto_migrate_toml_to_db(project_dir: Path, toml_flat: dict[str, Any]) -> None:
-    """Auto-migrate TOML config to DB on first load (one-time, silent).
-
-    The emptiness check is performed atomically inside the write transaction
-    by _save_config_to_db_sync(only_if_empty=True), preventing race conditions
-    where another process inserts a row between the check and write.
-    """
-    from sova.config.db_loader import _save_config_to_db_sync
-
-    try:
-        _save_config_to_db_sync(project_dir, toml_flat, only_if_empty=True)
-    except Exception:  # noqa: BLE001 (auto-migration is best-effort; the file config stays authoritative)
-        log.warning("loader.auto_migration_failed", exc_info=True)

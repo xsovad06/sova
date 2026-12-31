@@ -422,7 +422,7 @@ class TestAddCommand:
         "error",
         [
             RuntimeError("invalid JSON value for key"),
-            PermissionError("sova.toml"),
+            PermissionError(".claude/sova.db"),
             sqlite3.OperationalError("database is locked"),
             SQLAlchemyError("connection lost"),
         ],

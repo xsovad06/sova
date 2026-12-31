@@ -1,6 +1,6 @@
 # Configuration
 
-**Note**: SOVA uses database-backed configuration (`.claude/sova.db`). Edit it with `sova config set <key> <value>`, the dashboard Settings page, or `SOVA_*` environment variables. Read a single value (for scripts or commands) with `sova config get <key>`; lists and dicts print as JSON, and a secret key always prints `(secret)`. A legacy `sova.toml` is still read once and auto-migrated into the database if one is present. See [Configuration Troubleshooting](../CLAUDE.md#configuration) for details.
+**Note**: SOVA uses database-backed configuration (`.claude/sova.db`). Edit it with `sova config set <key> <value>`, the dashboard Settings page, or `SOVA_*` environment variables. Read a single value (for scripts or commands) with `sova config get <key>`; lists and dicts print as JSON, and a secret key always prints `(secret)`. A setting resolves in this order: environment, database, default. A `sova.toml` from an older version is imported into the database once and then no longer read ([Importing an Old `sova.toml`](troubleshooting-config.md#importing-an-old-sovatoml)).
 
 The settings are shown below in TOML form for reference (this is a rendering of the stored keys, not a file SOVA writes). Minimal example (required fields only):
 
@@ -69,4 +69,4 @@ The default `attribute_map` reads the standard inetOrgPerson attributes: `job_ti
 
 **Upgrading from an older SOVA that shipped a built-in directory:** an install with only `ldap.enabled = true` now builds no LDAP client and logs `ldap.not_configured` (`sova doctor` reports it). Set `ldap.server` and `ldap.base_dn`, plus `ldap.group_base_dn` for `ldap.team_mapping`, and map any custom attributes your directory used for title, department or location in `ldap.attribute_map`. LDAP also needs the optional package: `pip install sova[ldap]`.
 
-For the full configuration reference, see [`sova/config/models.py`](../sova/config/models.py). Environment variables override TOML values using the `SOVA_` prefix (e.g., `SOVA_BASE_BRANCH=develop`).
+For the full configuration reference, see [`sova/config/models.py`](../sova/config/models.py). Environment variables override stored values using the `SOVA_` prefix (e.g., `SOVA_BASE_BRANCH=develop`).

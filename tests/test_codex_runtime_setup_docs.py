@@ -53,8 +53,9 @@ def test_sandbox_literal_values_match_config() -> None:
 
 
 def test_default_sandbox_matches_doc() -> None:
-    assert CodexConfig().sandbox == "workspace-write"
-    assert 'sandbox = "workspace-write"' in _doc_text()
+    named = [line for line in _doc_text().splitlines() if "default" in line and "sandbox" in line]
+    assert named, "the guide names no default sandbox"
+    assert any(f'"{CodexConfig().sandbox}"' in line for line in named)
 
 
 def test_codex_config_fields_match_doc() -> None:

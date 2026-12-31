@@ -12,6 +12,7 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sova.db.models import TaskRun
+from tests.conftest import seed_project_settings
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``). A test here that leaves a
@@ -52,10 +53,10 @@ class TestStepProgress:
         assert result["total_steps"] == total_steps
 
     async def test_configured_pipeline_overrides_builtin(self, tmp_path: Path) -> None:
-        """A [pipelines] override in sova.toml drives the progress bar, not the built-in list."""
+        """A pipelines.* setting drives the progress bar, not the built-in list."""
         from sova.runs import progress as agent_progress
 
-        (tmp_path / "sova.toml").write_text('[pipelines]\ndeveloper = ["sync", "develop", "commit", "push"]\n')
+        seed_project_settings(tmp_path, {"pipelines.developer": ["sync", "develop", "commit", "push"]})
         agent_progress._pipeline_cache.clear()
         try:
             result = await agent_progress.get_step_progress("commit", role="developer", project_dir=tmp_path)
@@ -66,10 +67,10 @@ class TestStepProgress:
             agent_progress._pipeline_cache.clear()
 
     async def test_unreadable_config_falls_back_to_builtin_pipeline(self, tmp_path: Path) -> None:
-        """A broken sova.toml must not break the run listing."""
+        """A config that does not load must not break the run listing."""
         from sova.runs import progress as agent_progress
 
-        (tmp_path / "sova.toml").write_text("[pipelines\nnot valid toml")
+        seed_project_settings(tmp_path, {"task_source.type": "nope"})
         agent_progress._pipeline_cache.clear()
         try:
             result = await agent_progress.get_step_progress("develop", role="developer", project_dir=tmp_path)
