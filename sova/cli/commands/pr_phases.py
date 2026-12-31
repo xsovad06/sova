@@ -11,7 +11,8 @@ from __future__ import annotations
 import asyncio
 import os
 import re
-from collections.abc import Awaitable
+import sys
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from importlib.resources import as_file, files
 from pathlib import Path
@@ -22,6 +23,7 @@ from rich.console import Console
 
 from sova.config.loader import load_config
 from sova.config.models import ProjectConfig
+from sova.utils.version import read_code_sha
 
 if TYPE_CHECKING:
     from sova.git.pr_phases import Verdict
@@ -396,9 +398,11 @@ async def _merge(pr: int, match_head: str, issue: str, project: Path | None, *, 
 
 @app.command("post-merge")
 def post_merge_cmd(pr: Annotated[int, _PR_ARG], project: Annotated[Optional[Path], _PROJECT_OPT] = None) -> None:
-    """Clean up after a merge: one OK, KEPT, SKIPPED or FAILED line per action; any FAILED exits 1."""
+    """Clean up after a merge: one OK, KEPT, SKIPPED or FAILED line per action; any FAILED exits 90."""
+    from sova.git.pr_phases import POST_MERGE_FAILED_EXIT
+
     if not _run(_post_merge(pr, project)):
-        raise typer.Exit(code=1)
+        raise typer.Exit(code=POST_MERGE_FAILED_EXIT)
 
 
 async def _git(root: Path, *args: str) -> tuple[bool, str]:
@@ -411,12 +415,14 @@ async def _git(root: Path, *args: str) -> tuple[bool, str]:
 async def _post_merge(pr: int, project: Path | None) -> bool:
     from sova.git.pr_phases import PhaseError, pr_view
 
+    # Read before the lookups: another process can move the checkout while they wait for GitHub.
+    loaded_code = read_code_sha()
     ctx = await _context(project)
     fields = "state,baseRefName,headRefName,headRefOid,isCrossRepository,mergeCommit"
     data = await pr_view(pr, fields, repo=ctx.repo, env=ctx.env)
     if data.get("state") != "MERGED":
         raise PhaseError(f"PR #{pr} is not merged ({data.get('state')}): nothing cleaned up")
-    return await _PostMerge(pr, ctx, data).run()
+    return await _PostMerge(pr, ctx, data).run(loaded_code)
 
 
 class _PostMerge:
@@ -432,10 +438,13 @@ class _PostMerge:
         self.cross_repository = bool(data.get("isCrossRepository"))
         self.merge_sha = str((data.get("mergeCommit") or {}).get("oid", ""))
 
-    async def run(self) -> bool:
-        ok = True
+    async def run(self, loaded_code: str | None) -> bool:
+        """Run every action; *loaded_code* is the HEAD of SOVA's own checkout that this process was loaded from."""
+        synced = await self._lines("sync", self.sync)
+        if read_code_sha() != loaded_code:
+            return await self._run_in_new_process(synced)
+        ok = self._report(synced)
         for name, step in (
-            ("sync", self.sync),
             ("worktrees", self.worktrees),
             ("local branch", self.local_branch),
             ("remote branch", self.remote_branch),
@@ -443,14 +452,38 @@ class _PostMerge:
             ("stashes", self.stashes),
             ("cleanup", self.cleanup),
         ):
-            try:
-                lines = await step()
-            except Exception as exc:  # noqa: BLE001 (one failed action must not stop the others)
-                lines = [f"FAILED {name}: {exc}"]
-            for line in lines:
-                ok = ok and not line.startswith("FAILED")
-                typer.echo(line)
+            ok = self._report(await self._lines(name, step)) and ok
         return ok
+
+    async def _lines(self, name: str, step: Callable[[], Awaitable[list[str]]]) -> list[str]:
+        try:
+            return await step()
+        except Exception as exc:  # noqa: BLE001 (one failed action must not stop the others)
+            return [f"FAILED {name}: {exc}"]
+
+    def _report(self, lines: list[str]) -> bool:
+        for line in lines:
+            typer.echo(line)
+        return not any(line.startswith("FAILED") for line in lines)
+
+    async def _run_in_new_process(self, synced: list[str]) -> bool:
+        """The sync replaced SOVA's own files: one imported from here on would not match the modules already loaded."""
+        from sova.git.pr_phases import POST_MERGE_FAILED_EXIT
+        from sova.utils.shell import run
+
+        command = (sys.executable, "-P", "-m", "sova", "pr", "post-merge", str(self.pr), "--project", str(self.root))
+        # The child inherits stdout and prints every line, its own sync included; HEAD stays put there.
+        try:
+            code = (await run(*command, capture=False, timeout=None)).returncode
+        except OSError as exc:
+            ended = str(exc)
+        else:
+            if code in (0, POST_MERGE_FAILED_EXIT):
+                return code == 0
+            ended = f"exit {code}"
+        retry = f"fix the cause, then run `sova pr post-merge {self.pr}` again"
+        died = f"the new process for the merged code died ({ended}), an action with no line above did not run or finish"
+        return self._report([*synced, f"FAILED other actions: {died}; {retry}"])
 
     async def sync(self) -> list[str]:
         for args in (("checkout", self.base), ("pull", "--ff-only", "origin", self.base)):

@@ -309,6 +309,15 @@ class TestPostMergeActions:
             lines = await self.actions(tmp_path).sync()
         assert lines == ["FAILED sync main: git pull --ff-only origin main: diverged"]
 
+    async def test_a_new_process_that_cannot_launch_is_a_failure(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        with patch("sova.utils.shell.run", AsyncMock(side_effect=FileNotFoundError("no python"))):
+            assert await self.actions(tmp_path)._run_in_new_process(["OK sync: done"]) is False
+        synced, failed = capsys.readouterr().out.splitlines()
+        assert synced == "OK sync: done"
+        assert failed.startswith("FAILED other actions: the new process for the merged code died (no python)")
+
     async def test_no_worktree_on_the_branch(self, tmp_path: Path) -> None:
         with patch.object(cli, "_git", _git_answers({("worktree", "list"): (True, f"worktree {tmp_path}\n")})):
             assert await self.actions(tmp_path).worktrees() == ["OK worktrees: none on feat/x"]
@@ -433,7 +442,7 @@ class TestPostMergeActions:
         for name in ("worktrees", "local_branch", "remote_branch", "issues", "stashes", "cleanup"):
             setattr(actions, name, ok)
         actions.sync = AsyncMock(side_effect=RuntimeError("boom"))
-        assert await actions.run() is False
+        assert await actions.run(cli.read_code_sha()) is False
         assert ok.await_count == 6
 
 
