@@ -662,10 +662,15 @@ def _reason_no_agent(item: dict, stage: WorkStage) -> dict:
     return {"reason": mode, "reason_source": "suitability"}
 
 
+def _active_run(item: dict, runs: dict[str, dict]) -> dict | None:
+    """The newest active run of the item's issue, or of its PR when it has no issue."""
+    issue = _parse_issue_number(item.get("issue_number"))
+    return runs.get(f"issue:{issue}" if issue is not None else f"pr:{item.get('pr_number')}")
+
+
 def _running_details(item: dict, runs: dict[str, dict]) -> dict:
     agent = item.get("running_agent") or {}
-    issue = _parse_issue_number(item.get("issue_number"))
-    run = runs.get(f"issue:{issue}") if issue is not None else None
+    run = _active_run(item, runs)
     run = run or runs.get(f"run:{agent.get('run_id')}") or {}
     same_agent = bool(run and agent.get("run_id") == run.get("id", agent.get("run_id")))
     role = (agent.get("role") if same_agent else None) or run.get("role")
@@ -698,7 +703,7 @@ def _review_details(item: dict) -> dict:
 
 
 async def _active_runs(project_dir: Path | None) -> dict[str, dict] | None:
-    """Non-terminal runs keyed ``run:<id>`` and ``issue:<number>`` (the newest run wins); ``None`` when unavailable.
+    """Non-terminal runs as ``_index_runs()`` keys them; ``None`` when unavailable.
 
     ``{}`` means no run is active, so a failed lookup returns ``None`` instead and the board names it in
     ``unavailable`` rather than showing running issues with no details as if that were all there is.
@@ -712,12 +717,20 @@ async def _active_runs(project_dir: Path | None) -> dict[str, dict] | None:
     except Exception:  # noqa: BLE001 (the board still renders without per-run details)
         log.warning("work_board.active_runs_failed", exc_info=True)
         return None
+    return _index_runs(runs)
+
+
+def _index_runs(runs: list[dict]) -> dict[str, dict]:
+    """Runs keyed ``run:<id>``, and ``issue:<number>`` or, for a run with no issue, ``pr:<number>`` (the newest
+    of *runs*, which is newest first, wins)."""
     indexed: dict[str, dict] = {}
-    for run in reversed(runs):  # get_active_work() is newest first, so the newest is written last
+    for run in reversed(runs):
         indexed[f"run:{run['id']}"] = run
         issue = _parse_issue_number(run.get("issue_number"))
         if issue is not None:
             indexed[f"issue:{issue}"] = run
+        elif run.get("pr_number") is not None:
+            indexed[f"pr:{run['pr_number']}"] = run
     return indexed
 
 
@@ -1452,7 +1465,7 @@ def _classify_items(items: list[dict], queue_set: set[int], runs: dict[str, dict
     board = _Classified()
     for item in items:
         number = _parse_issue_number(item.get("issue_number"))
-        active = runs.get(f"issue:{number}") if number is not None else None
+        active = _active_run(item, runs)
         stage = work_stage(
             item.get("state", ""),
             _item_mode(item),

@@ -75,7 +75,7 @@ _FAILURES: dict[str, tuple[str, _Fix]] = {
         "address",
     ),
     AutoRebaseFailure.PR_LOOKUP: (
-        "GitHub could not be asked for this issue's PR. Check the GitHub sign-in on the Connections page, then retry.",
+        "GitHub could not be asked for the PR. Check the GitHub sign-in on the Connections page, then retry.",
         "retry",
     ),
     AutoRebaseFailure.SETUP: (
@@ -109,8 +109,8 @@ class RebaseOutcome:
     fix: dict | None = None
 
 
-def describe_rebase_result(result: dict, *, issue_number: int) -> RebaseOutcome:
-    """The outcome of ``attempt_auto_rebase()``'s answer *result* for the card of *issue_number*."""
+def describe_rebase_result(result: dict, *, issue_number: int | None, pr_number: int | None = None) -> RebaseOutcome:
+    """The outcome of ``attempt_auto_rebase()``'s answer *result* for the card of the issue, or of a PR with none."""
     status = str(result.get("status") or "")
     if status == "success":
         return RebaseOutcome(ok=True, message="Rebased")
@@ -124,14 +124,15 @@ def describe_rebase_result(result: dict, *, issue_number: int) -> RebaseOutcome:
         recovery_ref=result.get("recovery_ref") or "<the ref in the server log>",
         branch_ref=_quoted_branch_ref(result.get("recovery_branch")),
     )
-    pr_number = result.get("pr_number")
-    return RebaseOutcome(ok=False, message=f"Rebase failed: {message}", fix=_fix_action(fix, issue_number, pr_number))
+    # A failed lookup names no PR, so the card's own number stands in.
+    pr = result.get("pr_number") or pr_number
+    return RebaseOutcome(ok=False, message=f"Rebase failed: {message}", fix=_fix_action(fix, issue_number, pr))
 
 
-def describe_rebase_crash(issue_number: int) -> RebaseOutcome:
+def describe_rebase_crash(issue_number: int | None, *, pr_number: int | None = None) -> RebaseOutcome:
     """The outcome when the rebase could not even be run (the dashboard's own call raised)."""
     template, fix = _UNEXPECTED
-    return RebaseOutcome(ok=False, message=f"Rebase failed: {template}", fix=_fix_action(fix, issue_number, None))
+    return RebaseOutcome(ok=False, message=f"Rebase failed: {template}", fix=_fix_action(fix, issue_number, pr_number))
 
 
 def _quoted_branch_ref(branch: object) -> str:
@@ -147,9 +148,9 @@ def _named_files(files: list[str]) -> str:
     return f"{named} (and {rest} more)" if rest > 0 else named
 
 
-def _fix_action(fix: _Fix, issue_number: int, pr_number: object) -> dict | None:
+def _fix_action(fix: _Fix, issue_number: int | None, pr_number: int | None) -> dict | None:
     if fix == "none":
         return None
-    if fix == "address" and isinstance(pr_number, int) and pr_number > 0:
+    if fix == "address" and pr_number:
         return address_pr_action(issue_number, pr_number)
-    return retry_rebase_action(issue_number)
+    return retry_rebase_action(issue_number, pr_number)

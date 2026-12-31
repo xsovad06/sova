@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 from pathlib import Path as PathType
-from typing import Annotated, Literal
+from typing import Annotated, Literal, NotRequired, TypedDict
 
 from fastapi import APIRouter, HTTPException, Path, Query
 from pydantic import BaseModel, Field
@@ -225,29 +225,53 @@ async def get_detail(run_id: int, project_dir: ActiveProject) -> dict:
 _rebase_tasks: set[asyncio.Task[None]] = set()
 
 
+class RebaseStartResponse(TypedDict):
+    """``action_id`` of the rebase just started, or the ``action`` already ``running`` for the same card."""
+
+    status: Literal["started", "running"]
+    action_id: NotRequired[str]
+    action: NotRequired[dict]
+
+
 @router.post(
     "/issue/{issue_number}/rebase",
     status_code=202,
     responses={503: {"description": "No project is configured for this dashboard"}},
 )
-async def trigger_rebase(issue_number: _IssueNumber, project_dir: ActiveProject) -> dict:
+async def trigger_rebase(issue_number: _IssueNumber, project_dir: ActiveProject) -> RebaseStartResponse:
     """Start an auto-rebase of the PR linked to an issue, in the background, and answer at once.
 
     Conflict resolution can take minutes, so the request returns the action's id and the card follows the
     action through ``GET /work/actions``. A second click while one runs gets the running action back.
     """
+    return await _start_rebase(project_dir, issue=issue_number)
+
+
+@router.post(
+    "/pr/{pr_number}/rebase",
+    status_code=202,
+    responses={503: {"description": "No project is configured for this dashboard"}},
+)
+async def trigger_pr_rebase(pr_number: _IssueNumber, project_dir: ActiveProject) -> RebaseStartResponse:
+    """``trigger_rebase()`` for a PR that links no issue."""
+    return await _start_rebase(project_dir, pr=pr_number)
+
+
+async def _start_rebase(
+    project_dir: PathType, *, issue: int | None = None, pr: int | None = None
+) -> RebaseStartResponse:
     # The request's project goes to the background task: it must not fall back to the global database or the cwd.
-    running = action_registry.running_action(project_dir, "rebase", issue_number)
+    running = action_registry.running_action(project_dir, "rebase", issue, pr)
     if running is not None:
         return {"status": "running", "action": running}
-    action_id = await action_registry.begin(project_dir, kind="rebase", label="Rebasing", issue=issue_number)
-    task = asyncio.create_task(_run_rebase(issue_number, project_dir, action_id))
+    action_id = await action_registry.begin(project_dir, kind="rebase", label="Rebasing", issue=issue, pr=pr)
+    task = asyncio.create_task(_run_rebase(issue, pr, project_dir, action_id))
     _rebase_tasks.add(task)
     task.add_done_callback(_rebase_tasks.discard)
     return {"status": "started", "action_id": action_id}
 
 
-async def _run_rebase(issue_number: int, project_dir: PathType, action_id: str) -> None:
+async def _run_rebase(issue: int | None, pr: int | None, project_dir: PathType, action_id: str) -> None:
     """Run the rebase, record its outcome, and drop the caches it made stale so the card shows the new state.
 
     The card's line says why a failure happened and carries the action that fixes it (``rebase_outcome``).
@@ -258,14 +282,14 @@ async def _run_rebase(issue_number: int, project_dir: PathType, action_id: str) 
 
     try:
         session_factory = await get_session_factory(project_dir)
-        result = await attempt_auto_rebase(issue_number, project_dir, session_factory, retry_failed=True)
+        result = await attempt_auto_rebase(issue, project_dir, session_factory, pr_number=pr, retry_failed=True)
     except Exception:  # noqa: BLE001 (background task: the failure is recorded on the card, never lost)
-        log.error("work.rebase_failed", issue=issue_number, exc_info=True)
-        outcome = rebase_outcome.describe_rebase_crash(issue_number)
+        log.error("work.rebase_failed", issue=issue, pr=pr, exc_info=True)
+        outcome = rebase_outcome.describe_rebase_crash(issue, pr_number=pr)
         await action_registry.finish(project_dir, action_id, ok=False, message=outcome.message, fix=outcome.fix)
         return
-    outcome = rebase_outcome.describe_rebase_result(result, issue_number=issue_number)
-    invalidate_work_item_caches(project_dir, result.get("pr_number"))
+    outcome = rebase_outcome.describe_rebase_result(result, issue_number=issue, pr_number=pr)
+    invalidate_work_item_caches(project_dir, result.get("pr_number") or pr)
     await action_registry.finish(project_dir, action_id, ok=outcome.ok, message=outcome.message, fix=outcome.fix)
 
 

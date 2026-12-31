@@ -243,7 +243,42 @@ class TestRunPrePushHook:
         assert result["output"].split() == ["refs/heads/feat/x", head, "refs/heads/feat/x", "0" * 40]
 
 
+@patch("sova.supervisor.rebase.run", new_callable=AsyncMock)
+@patch("sova.supervisor.rebase.find_pr_for_issue_checked", new_callable=AsyncMock)
+class TestGetPrInfoByNumber:
+    """A PR that links no issue is named by its own number: nothing is looked up or searched for."""
+
+    async def test_open_pr_is_read_directly(self, mock_find, mock_run, lifecycle_pr) -> None:
+        mock_run.return_value = _view("OPEN", "feat/plan-card")
+
+        result = await _get_pr_info(None, "owner/repo", "user", MagicMock(), pr_number=1875)
+
+        assert (result["number"], result["branch"], result["base_branch"]) == (1875, "feat/plan-card", "main")
+        assert mock_run.await_args.args[:4] == ("gh", "pr", "view", "1875")
+        lifecycle_pr.assert_not_awaited()
+        mock_find.assert_not_awaited()
+
+    @pytest.mark.parametrize("state", ["CLOSED", "MERGED"])
+    async def test_pr_no_longer_open_returns_none_without_a_search(self, mock_find, mock_run, state: str) -> None:
+        mock_run.return_value = _view(state)
+
+        assert await _get_pr_info(None, "owner/repo", "user", MagicMock(), pr_number=1875) is None
+        mock_find.assert_not_awaited()
+
+    async def test_unreadable_pr_raises(self, _mock_find, mock_run) -> None:
+        mock_run.return_value = MagicMock(success=False, stdout="", stderr="HTTP 502")
+
+        with pytest.raises(PRLookupError):
+            await _get_pr_info(None, "owner/repo", "user", MagicMock(), pr_number=1875)
+
+
 class TestWriteManualHandoff:
+    @patch("sova.supervisor.rebase.write_handoff_file")
+    def test_a_pr_with_no_issue_leaves_the_shared_handoff_file_alone(self, mock_write: MagicMock, tmp_path) -> None:
+        """Every issue-less handoff shares handoff.json, which may hold another PR's pending one."""
+        _write_manual_handoff(tmp_path, None, 55, "feat/branch", "Failed")
+        mock_write.assert_not_called()
+
     @patch("sova.supervisor.rebase.write_handoff_file")
     def test_includes_validation_error(self, mock_write: MagicMock, tmp_path: Path) -> None:
         _write_manual_handoff(tmp_path, 42, 55, "feat/branch", "Failed", validation_error="lint errors")
@@ -340,6 +375,24 @@ class TestAttemptAutoRebasePrLookup:
             result = await attempt_auto_rebase(42, Path("/fake"), factory, ops=ops)
         assert result == {"status": "skipped", "reason": "No open PR found for issue #42"}
         mock_log.warning.assert_not_called()
+
+    async def test_a_pr_that_is_not_open_is_named_in_the_skip(self) -> None:
+        factory, _ = _mock_session_factory()
+        ops = _make_ops(get_pr_info=AsyncMock(return_value=None))
+        result = await attempt_auto_rebase(None, Path("/fake"), factory, pr_number=1875, ops=ops)
+        assert result == {"status": "skipped", "reason": "PR #1875 is not open"}
+
+    async def test_neither_an_issue_nor_a_pr_is_a_caller_error(self) -> None:
+        factory, ops = MagicMock(), _make_ops()
+        with pytest.raises(ValueError, match="issue or a PR"):
+            await attempt_auto_rebase(None, Path("/fake"), factory, ops=ops)
+
+    @pytest.mark.parametrize("error", [PRLookupError("boom"), RuntimeError("boom")])
+    async def test_a_failed_lookup_by_number_names_the_pr(self, error: Exception) -> None:
+        factory, _ = _mock_session_factory()
+        ops = _make_ops(get_pr_info=AsyncMock(side_effect=error))
+        result = await attempt_auto_rebase(None, Path("/fake"), factory, pr_number=55, ops=ops)
+        assert (result["status"], result["pr_number"]) == ("failed", 55)
 
     async def test_non_lookup_setup_error_returns_failed_and_logs_exception(self) -> None:
         """A non-PRLookupError raised during setup takes the generic branch, not the lookup one."""
@@ -731,6 +784,24 @@ class TestRebaseWithRealDatabase:
         manual = await attempt_auto_rebase(42, Path("/fake"), real_session_factory, retry_failed=True, ops=ops)
         assert manual["status"] == "failed"
         assert ops.rebase_with_conflict_resolution.await_count == 2
+
+    async def test_a_pr_with_no_issue_is_rebased_by_its_number(self, real_session_factory, worktree: MagicMock) -> None:
+        ok = MagicMock(success=True, conflicts_resolved=1)
+        ops = _real_ops(
+            {},
+            create_worktree=AsyncMock(return_value=worktree),
+            rebase_with_conflict_resolution=AsyncMock(return_value=(ok, Decimal("0"))),
+        )
+        ops.get_pr_info = _get_pr_info
+
+        with patch.object(rebase_module, "run", AsyncMock(return_value=_view("OPEN", "feat/plan-card"))):
+            result = await attempt_auto_rebase(None, Path("/fake"), real_session_factory, pr_number=1875, ops=ops)
+
+        assert result == {"status": "success", "pr_number": 1875, "conflicts_resolved": 1}
+        assert ops.run.await_args.args == ("git", "push", "origin", "feat/plan-card", "--force-with-lease")
+        async with real_session_factory() as session:
+            row = (await session.execute(TaskRun.__table__.select())).one()
+        assert (row.issue_number, row.pr_number, row.status) == (None, 1875, TaskStatus.DONE)
 
     async def test_jira_keyed_pr_the_search_cannot_match_is_rebased(
         self, real_session_factory, worktree: MagicMock

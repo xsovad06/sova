@@ -28,6 +28,7 @@ from httpx import ASGITransport, AsyncClient
 from sova.adapters.base import Task, TaskState
 from sova.adapters.priority import Priority
 from sova.config.models import ProjectConfig
+from sova.dashboard.routers import work as work_router
 from sova.dashboard.services import action_registry, queue_service, work_board_service
 from sova.dashboard.services.queue_service import _TaskRead
 from sova.dashboard.services.work_board_service import _pr_summary
@@ -35,7 +36,7 @@ from sova.supervisor.dependency_graph import DependencyGraph
 from sova.utils.review_markers import QUESTION_MAX_CHARS
 from sova.work.display import LANE_LABELS
 from sova.work.pr_state import ComputedPRState
-from sova.work.state import WorkItemState, WorkStage, get_actions
+from sova.work.state import WorkItemState, WorkStage, get_actions, retry_rebase_action
 from tests.conftest import DASHBOARD_DIR, csrf_request_headers
 from tests.core_js import NODE_CORE_JS_READER
 
@@ -1187,6 +1188,45 @@ if (scenario === 'start-no-slot') {
   for (const number of JSON.parse(process.env.NUMBERS)) {
     selection.select(number);
     out[number] = html;
+  }
+} else if (scenario === 'pr-only-card') {
+  // Every button of a card whose PR links no issue, clicked: the request it sends and the card it reports on.
+  const listeners = [];
+  document.body.addEventListener = (type, fn) => listeners.push(fn);
+  document.getElementById = () => null;
+  real('actionKey');
+  globalThis.sovaConfirm = async () => true;
+  // The reload after a click schedules refresh timers, which must not keep Node alive.
+  const realSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    const timer = realSetTimeout(fn, ms, ...args);
+    return ms ? timer.unref() : timer;
+  };
+  const shared = await import(pathToFileURL(path.join(staticDir, 'js', 'components', 'actions.js')).href);
+  const board = await work('board');
+  const actions = await work('actions');
+  shared.init();
+  actions.init();
+  const entry = { number: null, pr_number: 70, actions: JSON.parse(process.env.ACTIONS),
+    pr: { number: 70, mergeable: 'CONFLICTING', threads_total: 2, threads_resolved: 0 } };
+  const fix = JSON.parse(process.env.FIX);
+  globalThis.actionStateFor = (key) => (key === 'pr:70' ? { status: 'failed', message: 'Rebase failed', fix } : null);
+  let key = null;
+  let done = Promise.resolve();
+  globalThis.runTrackedAction = (k, label, fn) => { key = k; done = fn().catch(() => null); return done; };
+  out.clicks = [];
+  for (const [stage, extra] of [['review', {}], ['needs', { kind: 'merge' }]]) {
+    const html = board.cardParts(Object.assign({}, entry, extra), stage).buttons;
+    for (const m of html.matchAll(/data-action="([^"]*)" data-args="([^"]*)"[^>]*>(.*?)<\/button>/g)) {
+      const attrs = { 'data-action': m[1], 'data-args': m[2].replace(/&quot;/g, '"') };
+      key = null;
+      requests.length = 0;
+      listeners.forEach((fn) => fn({ target: { closest: () => ({ getAttribute: (k) => attrs[k] }) } }));
+      for (let i = 0; i < 5; i++) await tick();
+      await done;
+      const sent = requests.find((r) => r.key.startsWith('POST'));
+      out.clicks.push([m[3], key, sent && sent.key, sent && sent.body]);
+    }
   }
 } else if (scenario === 'decision-cards') {
   // The buttons of an interactive card in every stage a person or an agent can be in, with and without a PR, the card
@@ -2762,6 +2802,26 @@ class TestDecisionCards:
             [":", [copy]],
         ]
 
+    def test_every_button_of_a_pr_with_no_issue_names_the_pr_and_answers_on_its_card(self, tmp_path: Path) -> None:
+        """The Rebase button posted ``/work/issue/null/rebase`` and its refusal was shown on no card."""
+        primary, secondary = get_actions(WorkItemState.PR_CONFLICTED, issue_number=None, pr_number=70)
+        env = {"ACTIONS": json.dumps([primary, *secondary]), "FIX": json.dumps(retry_rebase_action(None, 70))}
+        clicks = _run_node(tmp_path, "pr-only-card", env)["clicks"]
+
+        def command(name: str) -> dict:
+            return {"command": name, "args": {"pr": 70}}
+
+        rebase = ["pr:70", "POST /api/work/pr/70/rebase", None]
+        review = {"issue": "", "role": "reviewer", "pr_number": 70}
+        assert clicks == [
+            ["Retry rebase", *rebase],
+            ["Review", "pr:70", "POST /api/agents/start", review],
+            ["Address PR", "pr:70", "POST /api/agents/command", command("address-pr")],
+            ["Rebase", *rebase],
+            ["Retry rebase", *rebase],
+            ["Integrate", "pr:70", "POST /api/agents/command", command("integrate-pr")],
+        ]
+
     def test_a_card_with_a_pr_does_not_ask_for_a_prompt(self, tmp_path: Path) -> None:
         out = _run_node(tmp_path, "decision-cards")
 
@@ -3597,8 +3657,10 @@ class TestRebaseInTheBackground:
     ) -> None:
         gate = asyncio.Event()
 
-        async def slow_rebase(issue: int, _project: object, _factory: object, *, retry_failed: bool = False) -> dict:
-            assert retry_failed is True
+        async def slow_rebase(
+            issue: int, _project: object, _factory: object, *, pr_number: int | None, retry_failed: bool = False
+        ) -> dict:
+            assert (issue, pr_number, retry_failed) == (5, None, True)
             await gate.wait()
             return {"status": "success", "pr_number": 40}
 
@@ -3627,19 +3689,66 @@ class TestRebaseInTheBackground:
         assert [(a["status"], a["message"]) for a in actions] == [("done", "Rebased")]
         invalidate.assert_called_once()
 
-    async def _finished_actions(self, client: AsyncClient, rebase: AsyncMock) -> list[dict]:
+    async def test_prs_with_no_issue_are_rebased_by_number_and_do_not_block_each_other(
+        self, client: AsyncClient
+    ) -> None:
+        gate = asyncio.Event()
+        called = []
+
+        async def slow_rebase(issue: int | None, *_args: object, pr_number: int | None, retry_failed: bool) -> dict:
+            called.append((issue, pr_number, retry_failed))
+            await gate.wait()
+            return {"status": "success", "pr_number": pr_number if pr_number == 70 else None}
+
+        invalidate = MagicMock()
+        with (
+            patch("sova.supervisor.rebase.attempt_auto_rebase", slow_rebase),
+            patch("sova.db.session.get_session_factory", AsyncMock(return_value=MagicMock())),
+            patch("sova.dashboard.services.work_refresh_service.invalidate_work_item_caches", invalidate),
+        ):
+            answers = [await client.post(f"/api/work/pr/{pr}/rebase") for pr in (70, 71, 70)]
+            running = (await client.get("/api/work/actions")).json()["actions"]
+            gate.set()
+            await asyncio.gather(*list(work_router._rebase_tasks))
+
+        assert [a.status_code for a in answers] == [202, 202, 202]
+        assert [a.json()["status"] for a in answers] == ["started", "started", "running"]
+        assert [(a["issue"], a["pr"], a["status"]) for a in running] == [(None, 70, "running"), (None, 71, "running")]
+        assert called == [(None, 70, True), (None, 71, True)]
+        # A result that names no PR still drops the cache of the PR asked for.
+        assert sorted(c.args[1] for c in invalidate.call_args_list) == [70, 71]
+
+    async def _finished_actions(
+        self, client: AsyncClient, rebase: AsyncMock, url: str = "/api/work/issue/5/rebase"
+    ) -> list[dict]:
         with (
             patch("sova.supervisor.rebase.attempt_auto_rebase", rebase),
             patch("sova.db.session.get_session_factory", AsyncMock(return_value=MagicMock())),
             patch("sova.dashboard.services.work_refresh_service.invalidate_work_item_caches", MagicMock()),
         ):
-            await client.post("/api/work/issue/5/rebase")
+            await client.post(url)
             for _ in range(50):
                 await asyncio.sleep(0.01)
                 actions = (await client.get("/api/work/actions")).json()["actions"]
                 if actions and actions[0]["status"] != "running":
                     break
         return actions
+
+    @pytest.mark.parametrize(
+        "rebase",
+        [
+            AsyncMock(side_effect=RuntimeError("boom")),
+            AsyncMock(return_value={"status": "failed", "pr_number": None, "cause": "pr_lookup"}),
+        ],
+        ids=["raises", "names_no_pr"],
+    )
+    async def test_a_failed_rebase_by_pr_number_offers_a_retry_of_that_pr(
+        self, client: AsyncClient, rebase: AsyncMock
+    ) -> None:
+        [action] = await self._finished_actions(client, rebase, "/api/work/pr/70/rebase")
+
+        assert (action["pr"], action["status"]) == (70, "failed")
+        assert action["fix"]["handler_args"] == {"pr": 70}
 
     async def test_a_rebase_that_raises_shows_no_exception_text_and_offers_a_retry(self, client: AsyncClient) -> None:
         crashed = AsyncMock(side_effect=RuntimeError("sqlite3.OperationalError: /home/op/.claude/sova.db locked"))
