@@ -1,62 +1,13 @@
 # Bash Patterns and Conventions
 
-## Script Structure
-Every bash script in this project follows this structure:
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-
-# Description comment
-
-# Constants / config
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-
-# Functions (snake_case, local variables)
-my_function() {
-  local arg="$1"
-  # ...
-}
-
-# Main logic
-main() {
-  # ...
-}
-
-main "$@"
-```
-
-## Variable Handling
-- Always double-quote: `"$var"`, `"${array[@]}"`
-- Use `${var:-default}` for optional variables
-- Use `${var:?error message}` for required variables
-- Declare `local` inside functions
-
-## Error Handling
-- `set -euo pipefail` at the top of every script
-- Use `|| true` only when failure is explicitly acceptable
-- Trap cleanup: `trap cleanup EXIT` for temp files
-- Exit codes: 0=success, 1=error, 2=usage
-
-## Logging
-- Use logging helper functions (log_info, log_error, log_warn) when available
-- stderr for diagnostics (`>&2`), stdout for data
-- Never use bare `echo` for status messages in library code
+The script basics (strict mode, quoting, `local`, exit codes, ShellCheck) are in AGENTS.md, "Code Patterns: Bash (invariants)". A script keeps its logic in functions and ends with `main "$@"`, sends diagnostics to stderr and data to stdout, and removes its temp files with `trap cleanup EXIT`. Common ShellCheck suppressions are a dynamic source (`# shellcheck source=./path`) and a variable a sourced script uses (`SC2034`); give a reason for any other.
 
 ## Common Gotchas
-- **Boolean short-circuit**: `some_command && echo "ok"` returns exit 1 if command fails and `set -e` is active. Use `if some_command; then ...` instead.
-- **Word splitting**: unquoted `$var` splits on spaces. Always quote.
 - **On macOS the interactive shell is zsh, not bash**: it does not split `$var`, stops on an unmatched glob (quote `--include='*.py'`), and reads `$SHA:t` as a modifier (write `${SHA}:path`). Run anything longer through `bash -c` or a script file.
-- **Subshell scope**: `var=x | while ...`. The while runs in a subshell, var changes are lost. Use process substitution: `while ... done < <(command)`.
-- **readlink -f**: not available on macOS by default. Use `cd "$(dirname "$0")" && pwd` pattern instead.
-- **Arrays**: `"${arr[@]+"${arr[@]}"}"` for safe expansion of potentially empty arrays.
+- **Empty arrays**: macOS ships bash 3.2, where `"${arr[@]}"` on an empty array fails under `set -u`; write `"${arr[@]+"${arr[@]}"}"`.
 - **Never change `LC_ALL`, `LANG` or another locale variable inside `$(...)` or a function called through it**: Homebrew bash sets the locale through libintl, which calls CoreFoundation, and macOS does not support CoreFoundation in a fork without exec; the subshell segfaults (exit 139) now and then under load. Set it in the script's own shell (`sova/git/scripts/revert-gate.sh` `fit_title`, #1680).
-- **Broken pipe with `pipefail`**: `sed ... | head -N` causes SIGPIPE when `head` closes early, which `set -o pipefail` treats as failure. Use `sed`'s quit command instead: `sed -n '...; Nq'` to limit output without a pipe.
-- **A failing command piped straight into a counter (`wc -l`) or `|| true` silently reports zero/partial instead of erroring**: `cmd | wc -l` takes the exit status of `wc -l` (always 0), not `cmd`, so a failed `gh api`/`curl`/etc. upstream of the pipe is invisible and counts as "no matches" instead of "unknown". The same masking happens with `output=$(cmd) || true`: a failure partway through a paginated call can still have printed a complete early page to stdout, and `|| true` preserves that partial output as if it were the full answer. Capture the command's own exit status explicitly (`if ! out=$(cmd); then handle-failure; fi`) before ever counting or trusting its output, especially in any decision that gates a retry cap or a cycle limit. Confirmed twice: `sova/commands/data/commands/address-pr.md`'s round-counter (PR #1082) and the docs-only CI detector (PR #1015, `.github/scripts/detect-code-changes.sh`).
-
-## ShellCheck
-All bash scripts must pass `shellcheck` with no warnings. Common suppressions:
-- `# shellcheck source=./path` for dynamic sources
-- `# shellcheck disable=SC2034` for variables used by sourced scripts
+- **Broken pipe with `pipefail`**: in `sed ... | head -N`, `head` closes early and the SIGPIPE counts as a failure. Let `sed` stop by itself: `sed -n '...; Nq'`.
+- **A failing command piped straight into a counter (`wc -l`) or `|| true` silently reports zero/partial instead of erroring**: `cmd | wc -l` has the exit status of `wc -l`, so a failed `gh api` counts as "no matches" instead of "unknown", and `output=$(cmd) || true` keeps the first page of a paginated call that failed later. Check the command's own status (`if ! out=$(cmd); then handle-failure; fi`) before counting or trusting its output, above all where it decides a retry cap or a cycle limit.
 
 ## Pre-Push Invariants (`invariants/`)
 

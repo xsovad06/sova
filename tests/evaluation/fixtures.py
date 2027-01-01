@@ -39,7 +39,7 @@ class EvalFixture:
     """One task to run against a candidate model.
 
     ``role``/``step`` match the pipeline's own role and step names (see
-    ``.claude/rules/architecture.md``'s pipeline step lists), so a result can
+    ``docs/architecture-deep-dive.md``'s pipeline step lists), so a result can
     be mapped straight back to the ``roles.*_model``/``agent.model`` setting
     it stands in for. ``oversight`` is the one exception: it is a background
     daemon rather than a pipeline role, and its model comes from

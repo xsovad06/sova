@@ -13,8 +13,6 @@ When the user asks to "start the next task", "what should we work on", or simila
 
 3. **Check dependencies**: read the issue body for "Dependencies" section. If a dependency is still open, skip to the next issue.
 
-4. **Before starting work**: read `.claude/rules/architecture.md` for architectural context.
-
 ## Interactive Development Location
 
 - **Do non-trivial work in a dedicated worktree, not the primary checkout.** The primary checkout should stay on `main`; every other active branch in this repo already lives under `.claude/worktrees/<issue-number>` (`git worktree list` shows the current set). An interactive session is not exempt (full entry: docs/workflow-history.md, "Interactive Development Location"). Before starting feature work: create the branch if it doesn't exist, then `git worktree add .claude/worktrees/<issue-or-topic> <branch>` and do all editing from that directory. Work started in the primary checkout relocates losslessly (steps in the full entry).
@@ -46,7 +44,7 @@ The cross-project default is to never push or open a PR without explicit user ap
 
 ## External Reviews
 
-CodeRabbit does NOT auto-review this repository. Auto-review unlocks at 10+ GitHub stars; below that the plan is manual-only at 1 review/hour. A PR therefore gets no CodeRabbit review at all unless someone posts `@coderabbitai review` on it, and the green "CodeRabbit" status check does not mean a review happened. Post the trigger comment after the code is pushed (never before: it re-reviews unfixed code), then treat the result as a real reviewer per the address-review cycle in architecture.md.
+CodeRabbit does NOT auto-review this repository. Auto-review unlocks at 10+ GitHub stars; below that the plan is manual-only at 1 review/hour. A PR therefore gets no CodeRabbit review at all unless someone posts `@coderabbitai review` on it, and the green "CodeRabbit" status check does not mean a review happened. Post the trigger comment after the code is pushed (never before: it re-reviews unfixed code), then treat the result as a real reviewer: address its findings with `/address-pr`.
 
 ## Merge Policy
 

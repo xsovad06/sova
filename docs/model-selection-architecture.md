@@ -390,7 +390,7 @@ their catalog rather than returning empty.
   `available_models` handler, `sova/settings/model_catalog.py:get_available_models()`)
   is the one HTTP surface that feeds every LLM-layer dropdown (the launch modal's per-run override
   in 2.8, and the settings UI's grouped `<select>` pattern documented in
-  `.claude/rules/architecture.md`). `layer="runtime"` is served as well (#1039) and backs the
+  `docs/architecture-deep-dive.md`, "Enumerable settings"). `layer="runtime"` is served as well (#1039) and backs the
   launch modal's separate agent/runtime "Model" select plus the `roles.developer_runtime_model`
   setting; the complexity suggestion endpoint now only supplies the default that select
   preselects for a role that hands the choice straight to `runtime.spawn()`.
