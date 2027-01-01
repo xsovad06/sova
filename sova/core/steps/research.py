@@ -49,8 +49,8 @@ nothing inside a block can end it.
 
 {body_block}
 
-1. Read whatever exists of CLAUDE.md, AGENTS.md, .claude/rules/architecture.md and
-   .claude/agent-memory/cookbook/ for project conventions and known mistakes.
+1. Read whatever exists of CLAUDE.md, AGENTS.md and .claude/rules/architecture.md, unless it is in your
+   context already, and of .claude/agent-memory/cookbook/, for project conventions and known mistakes.
 2. Explore the affected code with file reads and search; do not guess from file names. Find every
    file to modify or create, the closest existing pattern to follow, data model and API changes,
    reusable code, edge cases, and UI implications.
