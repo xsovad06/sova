@@ -55,7 +55,7 @@ Model.json_col.isnot(None)
 1. **Use `batch_alter_table`** for all SQLite DDL (set `render_as_batch=True` in `env.py`)
 2. **Idempotent checks**: verify column/table/index existence before adding
 3. **Engine disposal after migrations**: call `await engine.dispose()` after Alembic runs on file-backed SQLite to clear stale schema cache. Skip for in-memory DBs.
-4. **Self-healing fallback**: if Alembic fails, drop corrupted `alembic_version`, run `create_all` + stamp at head
+4. **A failed migration stops the start**: let the error propagate. `create_all` plus a stamp at head is safe only on a database with no tables; on any other it marks a half-applied migration as done
 
 ## Test Fixtures
 

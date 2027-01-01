@@ -97,4 +97,4 @@ record.status = new_status
 | Tracker/notification fails | Log warning with `exc_info=True`, continue |
 | LLM call fails | Fall back to structured output from available data |
 | JSON parse fails | Try substring extraction, then log and return empty |
-| DB migration fails | Fall back to `create_all`, log warning |
+| DB migration fails | Let it fail; `create_all` is safe only on an empty database |

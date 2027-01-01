@@ -253,12 +253,12 @@ LLM responses may include markdown fences around JSON. Pattern from `sova/roles/
 
 ### Database Migration Fallback
 
-`sova/db/session.py:_run_migrations()` uses a three-tier approach:
-1. Alembic upgrade/stamp (normal path)
-2. `create_all` + stamp (if Alembic fails)
-3. Tables created but untracked (if stamp also fails)
+On a database that has tables, a failed migration propagates and stops the start: stamping it at head would hide a half-applied migration. `sova/db/session.py:_run_migrations()` falls back only on a database with no tables:
+1. Alembic upgrade (normal path)
+2. `create_all` + stamp (if Alembic fails), after `DROP TABLE IF EXISTS alembic_version`
+3. Tables created but untracked, with a warning (if the stamp also fails)
 
-Always `DROP TABLE IF EXISTS alembic_version` before the fallback stamp to avoid corrupted state.
+Every case: docs/database-guidelines.md, "The five alembic_version cases".
 
 ## Summary
 
@@ -269,5 +269,5 @@ Always `DROP TABLE IF EXISTS alembic_version` before the fallback stamp to avoid
 | Tracker/notification/assignment fails | Log warning with `exc_info=True`, continue |
 | LLM call fails | Fall back to structured output from available data |
 | JSON parse fails | Try substring extraction, then log and return empty |
-| DB migration fails | Fall back to `create_all`, log warning |
+| DB migration fails | Let it propagate; fall back to `create_all` only on a database with no tables |
 | Gate check fails | Return `GateCheckResult(passed=False, reason=...)` |
