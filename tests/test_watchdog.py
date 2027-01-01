@@ -8,6 +8,7 @@ import time
 from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -16,6 +17,7 @@ from structlog.testing import capture_logs
 from sova.config.legacy_toml import _NESTED_SECTIONS
 from sova.config.models import MemoryGuardConfig, WatchdogConfig
 from sova.config.settings_meta import GROUP_ORDER, GROUPS, META_BY_KEY
+from sova.core.step_limit import STEP_LIMIT_KEY, StepLimit
 from sova.db.models import OutputLine, TaskRun
 from sova.db.session import get_session
 from sova.supervisor.watchdog import (
@@ -64,6 +66,7 @@ def _make_run(
     run.pid = pid
     run.started_at = started_at or datetime.now(timezone.utc)
     run.issue_number = issue_number
+    run.assessment_json = None
     return run
 
 
@@ -172,7 +175,7 @@ class TestDetectAnomalies:
 
         def signals(*waits: tuple[int, int]) -> list[AnomalySignal]:
             """The findings for a step first seen 100 minutes ago; each wait is (began, ended) in minutes ago."""
-            wd._step_started_at[(run.id, "develop")] = time.monotonic() - (100 * 60)
+            wd._step_started_at[(run.id, "develop", None)] = time.monotonic() - (100 * 60)
             spans = [(now - timedelta(minutes=began), now - timedelta(minutes=ended)) for began, ended in waits]
             return [f.signal for f in wd._detect_anomalies(run, now, output, {run.id: spans})]
 
@@ -243,6 +246,139 @@ class TestDetectAnomalies:
         now = datetime.now(timezone.utc)
         spans = _wait_spans([(f"Full check: {text}", now - timedelta(seconds=ago)) for ago, text in lines], now)
         assert spans == [(now - timedelta(seconds=a), now - timedelta(seconds=b)) for a, b in expected]
+
+
+# ---------------------------------------------------------------------------
+# The step's own limit
+# ---------------------------------------------------------------------------
+
+
+class _WatchedRun:
+    """One developer run on develop, looked at in chosen minutes; its output is always fresh."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, limit_minutes: int | None) -> None:
+        self._minute = 0
+        self._began = datetime.now(timezone.utc)
+        self.found: list[WatchdogFinding] = []
+        self.watchdog = _make_watchdog()
+        self.run = _make_run(started_at=self._began)
+        if limit_minutes is not None:
+            self.attempt(1, limit_minutes=limit_minutes)
+        clock = SimpleNamespace(monotonic=lambda: self._minute * 60.0)
+        monkeypatch.setattr("sova.supervisor.watchdog.time", clock)
+        monkeypatch.setattr("sova.supervisor.watchdog.is_process_alive", lambda _pid: True)
+        self.at(0)
+
+    def attempt(self, attempt: int, *, limit_minutes: int) -> None:
+        """The engine starts this attempt at the step."""
+        limit = StepLimit(step="develop", attempt=attempt, seconds=limit_minutes * 60)
+        self.run.assessment_json = {STEP_LIMIT_KEY: limit.to_dict()}
+
+    def at(self, minute: int, *, waited: tuple[int, int] | None = None) -> list[AnomalySignal]:
+        """What a look in *minute* finds; *waited* is when the run waited for the check turn, in minutes."""
+        self._minute = minute
+        now = self._began + timedelta(minutes=minute)
+        waits = {}
+        if waited is not None:
+            start, end = waited
+            waits[self.run.id] = [(self._began + timedelta(minutes=start), self._began + timedelta(minutes=end))]
+        self.found = self.watchdog._detect_anomalies(self.run, now, {self.run.id: now}, waits)
+        return [f.signal for f in self.found]
+
+
+class TestStepLimit:
+    """The watchdog waits for the step's own limit; the engine, which enforces it, should end the step first."""
+
+    def test_a_90_minute_step_lives_through_the_60_minute_setting(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        watched = _WatchedRun(monkeypatch, limit_minutes=90)
+        assert [watched.at(minute) for minute in (45, 65, 89)] == [[], [], []]
+
+    def test_past_its_limit_it_is_warned_about_and_after_the_grace_killed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        watched = _WatchedRun(monkeypatch, limit_minutes=90)
+        assert watched.at(90) == [AnomalySignal.STEP_TIMEOUT_WARN]
+        assert "(warn threshold: 90m)" in watched.found[0].detail
+        assert watched.at(99) == [AnomalySignal.STEP_TIMEOUT_WARN]
+        assert watched.at(100) == [AnomalySignal.STEP_TIMEOUT_KILL]
+        assert "(kill threshold: 100m)" in watched.found[0].detail
+
+    def test_a_look_that_comes_late_still_warns_before_it_kills(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The grace is no longer than the usual time between two looks, so a look can miss the warning's minutes."""
+        watched = _WatchedRun(monkeypatch, limit_minutes=90)
+        assert watched.at(105) == [AnomalySignal.STEP_TIMEOUT_WARN]
+        assert watched.at(115) == [AnomalySignal.STEP_TIMEOUT_KILL]
+
+    def test_a_short_limit_does_not_bring_the_settings_forward(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        watched = _WatchedRun(monkeypatch, limit_minutes=20)
+        assert watched.at(44) == []
+        assert watched.at(45) == [AnomalySignal.STEP_TIMEOUT_WARN]
+        assert watched.at(59) == [AnomalySignal.STEP_TIMEOUT_WARN]
+        assert watched.at(60) == [AnomalySignal.STEP_TIMEOUT_KILL]
+
+    def test_a_retry_starts_its_own_count(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        watched = _WatchedRun(monkeypatch, limit_minutes=90)
+        assert watched.at(95) == [AnomalySignal.STEP_TIMEOUT_WARN]
+        watched.attempt(2, limit_minutes=90)
+        assert [watched.at(minute) for minute in (100, 189)] == [[], []]
+        assert watched.at(205) == [AnomalySignal.STEP_TIMEOUT_WARN]  # the first attempt's warning is not this one's
+        assert watched.at(215) == [AnomalySignal.STEP_TIMEOUT_KILL]
+
+    @pytest.mark.parametrize(
+        "assessment",
+        [
+            pytest.param(None, id="older run"),
+            pytest.param({"confidence_score": 80}, id="no limit"),
+            pytest.param({STEP_LIMIT_KEY: {"step": "validate", "attempt": 1, "seconds": 5400}}, id="another step's"),
+            pytest.param({STEP_LIMIT_KEY: {"step": "develop", "attempt": 1}}, id="no seconds"),
+            pytest.param({STEP_LIMIT_KEY: {"step": "develop", "attempt": 1, "seconds": "long"}}, id="no number"),
+            pytest.param({STEP_LIMIT_KEY: "5400"}, id="no record"),
+            pytest.param(["5400"], id="no object"),
+        ],
+    )
+    def test_an_unknown_limit_leaves_the_settings_alone(
+        self, monkeypatch: pytest.MonkeyPatch, assessment: object
+    ) -> None:
+        watched = _WatchedRun(monkeypatch, limit_minutes=None)
+        watched.run.assessment_json = assessment
+        assert watched.at(44) == []
+        assert watched.at(45) == [AnomalySignal.STEP_TIMEOUT_WARN]
+        assert watched.at(60) == [AnomalySignal.STEP_TIMEOUT_KILL]
+
+    def test_waiting_for_the_check_turn_is_left_out_of_the_limit_too(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        watched = _WatchedRun(monkeypatch, limit_minutes=90)
+        assert watched.at(129, waited=(30, 70)) == []
+        assert watched.at(130, waited=(30, 70)) == [AnomalySignal.STEP_TIMEOUT_WARN]
+        assert watched.at(140, waited=(30, 70)) == [AnomalySignal.STEP_TIMEOUT_KILL]
+
+    def test_going_past_the_setting_is_logged_once_per_run_and_step(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        watched = _WatchedRun(monkeypatch, limit_minutes=90)
+        with capture_logs() as logs:
+            watched.at(59)
+            assert logs == []
+            watched.at(60)
+            watched.at(70)
+            watched.attempt(2, limit_minutes=90)
+            watched.at(71)
+            watched.at(135)
+        (entry,) = [e for e in logs if e["event"] == "watchdog.step_limit_applies"]
+        assert (entry["run_id"], entry["step"]) == (1, "develop")
+        assert (entry["step_kill_minutes"], entry["limit_minutes"], entry["kill_after_minutes"]) == (60, 90, 100)
+
+    def test_a_limit_the_setting_already_covers_is_not_logged(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        watched = _WatchedRun(monkeypatch, limit_minutes=50)
+        with capture_logs() as logs:
+            assert watched.at(59) == [AnomalySignal.STEP_TIMEOUT_WARN]
+            assert watched.at(60) == [AnomalySignal.STEP_TIMEOUT_KILL]
+        assert logs == []
+
+    def test_a_finished_run_leaves_nothing_behind(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        watched = _WatchedRun(monkeypatch, limit_minutes=90)
+        watched.at(95)
+        watched.watchdog._prune_cooldowns(set())
+        assert not watched.watchdog._step_started_at
+        assert not watched.watchdog._step_warned
+        assert not watched.watchdog._step_limit_told
 
 
 # ---------------------------------------------------------------------------

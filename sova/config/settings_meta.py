@@ -2393,14 +2393,16 @@ REGISTRY: list[SettingMeta] = [
     SettingMeta(
         "watchdog.step_warn_minutes",
         "Step warn (min)",
-        "Minutes on a single pipeline step before emitting a warning feed event",
+        "Minutes on one attempt at a pipeline step before emitting a warning feed event, but never before the "
+        "step's own time limit has passed",
         "agent_health",
         "number",
     ),
     SettingMeta(
         "watchdog.step_kill_minutes",
         "Step kill (min)",
-        "Minutes on a single pipeline step before killing the agent process",
+        "Minutes on one attempt at a pipeline step before killing the agent process, but never sooner than 10 "
+        "minutes after the step's own time limit (such as develop.step_timeout_complex), which should end it first",
         "agent_health",
         "number",
     ),
