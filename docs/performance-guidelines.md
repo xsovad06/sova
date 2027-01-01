@@ -24,6 +24,7 @@ All configurable timeouts cascade from SOVA config or env vars (`SOVA_` prefix).
 | Develop task fetch (spec-freshness fallback) | 15s | `develop.task_fetch_timeout` | `sova/config/models.py` |
 | Validate and CI-fix hook execution | 120s | `validation.hook_timeout` | `sova/config/models.py` |
 | Validate LLM fix | 600s | `validation.fix_timeout` | `sova/config/models.py` |
+| Watchdog warning and kill for time on one step | 45 and 60 min, or later (below) | `watchdog.step_warn_minutes`, `watchdog.step_kill_minutes` | `sova/config/models.py` |
 | CI polling max wait | 1500s | `ci.max_wait` | `sova/config/models.py` |
 | CI poll interval | 60s | `ci.poll_interval` | `sova/config/models.py` |
 | CI no-checks grace | 120s | `ci.no_checks_grace_period` | `sova/config/models.py` |
@@ -52,6 +53,15 @@ The develop step's `/develop` invocation is capped by the flat legacy `develop.s
 The legacy `develop.step_timeout` / `agent.step_timeout` fields still exist with unchanged defaults, and are independent config values from the per-tier fields: no value is inherited between them. `agent.step_timeout` is still read directly by steps that invoke the LLM outside `_step_timeout()` (`research.py`, `spec.py`, `rearrange_commits.py`, `confidence_score.py`, `address_review.py`, `sova/mcp/tools.py`); `develop.step_timeout` is read directly by `DevelopStep` for its own `/develop` invocation. A project that wants to raise the develop step's outer hard timeout must set `develop.step_timeout_normal` / `develop.step_timeout_complex` explicitly (or `SOVA_DEVELOP_STEP_TIMEOUT_NORMAL` / `SOVA_DEVELOP_STEP_TIMEOUT_COMPLEX`); the legacy field's value is not carried over automatically. The `agent.step_timeout_normal` / `agent.step_timeout_complex` pair is likewise settable via `SOVA_AGENT_STEP_TIMEOUT_NORMAL` / `SOVA_AGENT_STEP_TIMEOUT_COMPLEX`; like every `SOVA_<SECTION>_<FIELD>` env var, each one beats a TOML or database value for the same field (`sova/config/loader.py:_apply_env_overrides()`). Only `gt=0` is enforced on the per-tier fields; there is no upper bound and no cross-field ordering check between `_normal` and `_complex`, and `develop.step_timeout_complex`'s default (3600s) intentionally exceeds `agent.step_timeout_complex`'s default (2700s) unclamped, per the "specific setting wins" rule documented on `WorkflowEngine._step_timeout`.
 
 The complexity *multiplier* (`sova.llm.complexity.complexity_multiplier`: 1.5x for COMPLEX, 2.0x for EPIC, capped at 3.0x) still exists and is still used, but only by the wall-clock runaway guard (`_check_runaway_guard`, `_effective_step_timeout`) to scale `runaway.max_run_wall_clock_seconds`. It is no longer read by `_step_timeout()` itself.
+
+### The watchdog waits for the step's own limit
+
+The agent watchdog (`watchdog.enabled`) is the backstop for a step the engine failed to end. It warns at the later of `watchdog.step_warn_minutes` (45) and the attempt's own limit, and kills at the later of `watchdog.step_kill_minutes` (60) and that limit plus 10 minutes. The settings can therefore delay a kill, never bring it before the step's own limit.
+
+- **The limit comes from the engine**: `WorkflowEngine._attempt_limit()` adds up what one attempt may take (`_effective_step_timeout()`, the gate check, and the verification of a step that has one, so `validate` gets about twice its step timeout). `_create_step_execution()` stores it in `TaskRun.assessment_json` (`sova/core/step_limit.py`) with the attempt's row. Never work the limit out again in the watchdog.
+- **Each attempt has its own count**, from when a scan first saw it. The stored start is not used: the engine's clock stands still while the machine sleeps, and wall-clock time does not. Waits for the full-check turn are left out (docs/testing-guidelines.md, "Running Tests").
+- **An attempt with a stored limit is killed only after a warning**, even when the two settings are the later thresholds: scans are `watchdog.check_interval_seconds` (600) apart, so one can miss the minutes between the warning and the kill. The first scan past the kill threshold then warns and the next one kills.
+- **No stored limit** (a run started by an older SOVA, an unreadable record): the two settings alone decide, and a scan that missed the minutes between them kills without a warning.
 
 ### Partial work preservation
 

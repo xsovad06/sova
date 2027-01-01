@@ -27,6 +27,7 @@ from sova.config.models import MemoryGuardConfig, WatchdogConfig
 from sova.core.full_check import parse_wait_line
 from sova.core.output import FULL_CHECK_LINE_PREFIX
 from sova.core.state import TASK_RUN_TERMINAL
+from sova.core.step_limit import StepLimit
 from sova.db.models import OutputLine, TaskRun
 from sova.db.session import get_session
 from sova.roles.dispatcher import runs_pipeline
@@ -42,6 +43,14 @@ log = get_logger(component="supervisor.watchdog")
 # A run reports an open wait about once a minute. With no report for this long the wait ended without its closing
 # line (the run was killed and resumed), so it counts only up to its last report.
 _WAIT_REPORT_GRACE = timedelta(minutes=3)
+
+# Minutes past a step's own limit before the watchdog kills it: the engine should have ended the step by then. They
+# cover what comes after the limit (committing partial work) and the regenerating of files (sova.core.render), which
+# the step's own clock leaves out and no output line reports.
+_STEP_LIMIT_GRACE_MINUTES = 10
+
+# An attempt at a step: the run, the step, and the attempt's id when the engine stored a limit for it.
+type StepKey = tuple[int, str, int | None]
 
 # When a wait for the machine-wide check turn began and ended.
 type WaitSpan = tuple[datetime, datetime]
@@ -121,8 +130,12 @@ class AgentWatchdog:
         self._slug = slug
         self._memory_guard = memory_guard if memory_guard is not None else MemoryGuardConfig()
         self._cooldowns: dict[tuple[int, str], float] = {}
-        # (run_id, step_name) -> monotonic time when that step was first seen
-        self._step_started_at: dict[tuple[int, str], float] = {}
+        # Monotonic time when an attempt was first seen. Not the start the engine recorded: like the engine's own
+        # timeout, this clock stands still while the machine sleeps.
+        self._step_started_at: dict[StepKey, float] = {}
+        self._step_warned: set[StepKey] = set()
+        # (run_id, step_name) already logged as running past step_kill_minutes
+        self._step_limit_told: set[tuple[int, str]] = set()
         self._task: asyncio.Task | None = None
         self._wake_event = asyncio.Event()
 
@@ -306,9 +319,7 @@ class AgentWatchdog:
             if no_output_finding:
                 findings.append(no_output_finding)
 
-        # 4. Step timeout: track when each step was first seen, warn when too long
-        if run.current_step and run.current_step != "agent":
-            self._step_started_at.setdefault((run.id, run.current_step), time.monotonic())
+        # 4. Step timeout: too long on one attempt at a step
         step_finding = self._check_step_timeout(run, now, (waits or {}).get(run.id, []))
         if step_finding:
             findings.append(step_finding)
@@ -370,23 +381,26 @@ class AgentWatchdog:
         return None
 
     def _check_step_timeout(self, run: TaskRun, now: datetime, waits: list[WaitSpan]) -> WatchdogFinding | None:
-        """Kill if stuck on the same step beyond kill threshold, warn at warn threshold.
+        """Warn, then kill, when one attempt at a step takes longer than the settings and its own limit allow.
 
-        Uses per-step first-seen timestamps so long-running healthy runs (with
-        many sequential steps) are not false-positively flagged. The part of *waits*
-        that falls after the step was first seen does not count.
+        Counts from when the attempt was first seen, so neither a long healthy run of many steps nor a retry is
+        flagged. The part of *waits* that falls after that does not count.
         """
         if not run.current_step or run.current_step == "agent":
             return None
-        step_key = (run.id, run.current_step)
-        step_first_seen = self._step_started_at.get(step_key)
-        if step_first_seen is None:
-            return None
-        seconds_on_step = time.monotonic() - step_first_seen
+        limit = StepLimit.from_assessment(run.assessment_json, run.current_step)
+        step_key = (run.id, run.current_step, limit.attempt if limit else None)
+        clock = time.monotonic()
+        seconds_on_step = clock - self._step_started_at.setdefault(step_key, clock)
         first_seen = now - timedelta(seconds=seconds_on_step)
         seconds_waited = sum(max(0.0, (end - max(start, first_seen)).total_seconds()) for start, end in waits)
         minutes_on_step = (seconds_on_step - seconds_waited) / 60.0
-        if minutes_on_step >= self._config.step_kill_minutes:
+        warn_after, kill_after = self._step_thresholds(limit)
+        if limit and minutes_on_step >= self._config.step_kill_minutes:
+            self._tell_step_limit(run, limit, kill_after)
+        # Two scans can be further apart than the two thresholds. An attempt with a stored limit is killed only once
+        # warned about, whichever threshold is the later; one with no stored limit may be killed unwarned.
+        if minutes_on_step >= kill_after and (limit is None or step_key in self._step_warned):
             return WatchdogFinding(
                 run_id=run.id,
                 issue_number=run.issue_number,
@@ -394,14 +408,15 @@ class AgentWatchdog:
                 action=WatchdogAction.KILL,
                 detail=(
                     f"Run {run.id} has been on step '{run.current_step}' for "
-                    f"{minutes_on_step:.0f}m (kill threshold: {self._config.step_kill_minutes}m)"
+                    f"{minutes_on_step:.0f}m (kill threshold: {kill_after:.0f}m)"
                 ),
                 metadata={
                     "current_step": run.current_step,
                     "minutes_on_step": round(minutes_on_step, 1),
                 },
             )
-        if minutes_on_step >= self._config.step_warn_minutes:
+        if minutes_on_step >= warn_after:
+            self._step_warned.add(step_key)
             return WatchdogFinding(
                 run_id=run.id,
                 issue_number=run.issue_number,
@@ -409,7 +424,7 @@ class AgentWatchdog:
                 action=WatchdogAction.WARN,
                 detail=(
                     f"Run {run.id} has been on step '{run.current_step}' for "
-                    f"{minutes_on_step:.0f}m (warn threshold: {self._config.step_warn_minutes}m)"
+                    f"{minutes_on_step:.0f}m (warn threshold: {warn_after:.0f}m)"
                 ),
                 metadata={
                     "current_step": run.current_step,
@@ -417,6 +432,28 @@ class AgentWatchdog:
                 },
             )
         return None
+
+    def _step_thresholds(self, limit: StepLimit | None) -> tuple[float, float]:
+        """Minutes on a step before the warning and before the kill: the settings, or the step's own limit if later."""
+        warn, kill = self._config.step_warn_minutes, self._config.step_kill_minutes
+        if limit is None:
+            return warn, kill
+        own = limit.seconds / 60.0
+        return max(warn, own), max(kill, own + _STEP_LIMIT_GRACE_MINUTES)
+
+    def _tell_step_limit(self, run: TaskRun, limit: StepLimit, kill_after: float) -> None:
+        """Log, once per run and step, that the step's own limit keeps it running past ``step_kill_minutes``."""
+        if kill_after <= self._config.step_kill_minutes or (run.id, limit.step) in self._step_limit_told:
+            return
+        self._step_limit_told.add((run.id, limit.step))
+        log.info(
+            "watchdog.step_limit_applies",
+            run_id=run.id,
+            step=limit.step,
+            step_kill_minutes=self._config.step_kill_minutes,
+            limit_minutes=round(limit.seconds / 60.0),
+            kill_after_minutes=round(kill_after),
+        )
 
     def _check_memory_pressure(self, active_runs: list[TaskRun]) -> WatchdogFinding | None:
         """Check the shared memory verdict against ``[memory_guard]`` while agents run.
@@ -503,6 +540,8 @@ class AgentWatchdog:
         stale_step_keys = [k for k in self._step_started_at if k[0] not in active_run_ids]
         for k in stale_step_keys:
             del self._step_started_at[k]
+        self._step_warned = {k for k in self._step_warned if k[0] in active_run_ids}
+        self._step_limit_told = {k for k in self._step_limit_told if k[0] in active_run_ids}
 
     async def _execute_finding(self, finding: WatchdogFinding) -> None:
         """Take action on a finding: emit feed event, optionally kill."""

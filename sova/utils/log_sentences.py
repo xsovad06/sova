@@ -422,6 +422,10 @@ SENTENCES: dict[str, Speaker] = {
     "task_run.downgraded": ToldBy(_RUN_ENDED),
     "recovery.stale_run": _run_lost,
     "watchdog.killing_agent": Template("The watchdog stops a stuck run. {detail}"),
+    "watchdog.step_limit_applies": Template(
+        "Run {run_id} may spend {limit_minutes} min on {step}, so the watchdog stops it after {kill_after_minutes} min"
+        " instead of {step_kill_minutes}"
+    ),
     "auto_handoff.held_restart_required": _next_step_held,
     "auto_handoff.start_refused": _next_step_refused,
     "auto_handoff.ownership_refused": ToldBy("auto_handoff.start_refused"),
