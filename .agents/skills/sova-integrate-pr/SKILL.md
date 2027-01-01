@@ -318,4 +318,4 @@ When the pipeline stops at any phase, run Phase 8 first (`--not-merged`, the sto
 - Handle merge queue when detected or configured
 - Use `--force-with-lease` for pushes, never `--force`
 - Never swallow a failed branch or worktree deletion with `|| true`: report what was kept and why
-- NEVER use emojis in any output
+- No emojis in any output

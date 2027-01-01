@@ -7,9 +7,9 @@ description: "Address PR review comments (human and bot): score, fix or acknowle
 
 Score each review comment, address all of them (fix or acknowledge with justification), and reply on GitHub. Handles both human reviewers and automated review bots (Sourcery, CodeRabbit, etc.).
 
-## CRITICAL: Complete ALL Steps
+## Complete Every Step
 
-This command runs as a headless agent. You MUST execute every step below through to completion. In headless mode, producing a text-only summary without a tool call causes the process to exit immediately, so NEVER output a final summary without having completed steps 9-19 first (capture knowledge, squash, rebase, push, reply, resolve, dismiss). If you discover that all findings are already addressed, you MUST still complete steps 9-12 (capture knowledge, squash, rebase and push) to fold in pending documentation and resolve any merge conflicts, then skip to step 13 to handle thread resolution before the summary.
+This command runs as a headless agent, and a headless run ends with the first turn that has no tool call. So write the final summary (step 19) only after steps 9 to 18 are done: documentation, squash, rebase, push, replies and resolutions, CI, dismissals, closing summary. When all findings turn out to be addressed already, still run steps 9 to 12 (documentation, squash, rebase and push) to fold in pending documentation and resolve merge conflicts, then go to step 13 for the threads.
 
 **Every exit records a closing summary first**: once the PR number is known, any end of the run (the normal finish, a closed or merged PR, nothing to address, a guard STOP in step 3, a failed push, `NEEDS_HUMAN_INPUT`) runs step 18 before it ends, with what happened or why it stopped as the one-line summary. A stop still ends as a failure where this command says so; step 18 only makes the run history say why.
 
@@ -156,9 +156,9 @@ This command runs as a headless agent. You MUST execute every step below through
    - If it carries an `operator_answer`, the person who owns this PR already decided it: carry it out (`fixed`), or give `declined` with their reason when they keep the code. Never ask again.
    - If a finding is a false positive or not applicable in context (a request for a test that an existing test already answers is one, once you opened and ran that test: begin the justification with its function name and file): acknowledge it with a one-line justification instead of fixing. Do not skip findings based on score alone.
 
-8. **Scout check**: while fixing findings, scan each touched file for pre-existing issues (failing tests, lint warnings, dead imports, obvious bugs adjacent to your changes). Fix them alongside the review findings. Keep scout fixes small and low-risk.
+8. **Stay in scope**: change nothing outside the task, which here is the findings. An existing problem that makes the task's own checks fail is part of the task; name any other one in the step 18 and 19 summaries and leave its code alone.
 
-9. **Apply documentation updates NOW, before the squash** (MANDATORY):
+9. **Apply documentation updates before the squash**:
 
    This is the only place in the PR lifecycle where documentation can be
    written for free. The branch is about to be squashed and pushed
@@ -198,7 +198,7 @@ This command runs as a headless agent. You MUST execute every step below through
    These edits are part of the change, not a separate concern: fold them into
    the relevant commit in the next step. Never create a standalone docs commit.
 
-10. **Squash fixes into original commits** (MANDATORY, no fix-on-fix commits):
+10. **Squash fixes into original commits** (no fix-on-fix commits):
 
    ```bash
    echo "::sova-phase::squash-rebase"
@@ -265,7 +265,7 @@ This command runs as a headless agent. You MUST execute every step below through
       git status --porcelain
       git diff "$BACKUP"
       ```
-      Both commands MUST print nothing. If either does, something was lost or left uncommitted: restore the pre-squash state (this keeps the review fixes, which are in the backup's WIP commit), then start again from step d. Restore through the block below, never a bare `git reset --hard`: an edit made during step e (a lint fix, a reworded line) exists only in the working tree, not in `$BACKUP`, so the block first commits anything uncommitted to a rescue branch, which you inspect and carry forward:
+      Both commands must print nothing. If either does, something was lost or left uncommitted: restore the pre-squash state (this keeps the review fixes, which are in the backup's WIP commit), then start again from step d. Restore through the block below, never a bare `git reset --hard`: an edit made during step e (a lint fix, a reworded line) exists only in the working tree, not in `$BACKUP`, so the block first commits anything uncommitted to a rescue branch, which you inspect and carry forward:
       ```bash
       BACKUP=<backup branch printed in step c>
       if [ -n "$(git status --porcelain)" ]; then
@@ -317,7 +317,7 @@ This command runs as a headless agent. You MUST execute every step below through
 
     After a rebase that moved the branch, confirm it did not silently revert the base: `git diff "origin/$BASE"...HEAD --stat` must list only this PR's files, and `bash invariants/silent-revert-guard.sh . "$BASE"` must pass when the project has it. On a failure, restore from the step 10c backup (`git reset --hard "$BACKUP"`) and redo the rebase.
 
-12. **Push the fixes** (MANDATORY when steps 7 to 11 changed the branch; when nothing changed, skip the push but still delete the step 10c backup with `git branch -D`):
+12. **Push the fixes** (whenever steps 7 to 11 changed the branch; when nothing changed, skip the push but still delete the step 10c backup with `git branch -D`):
    ```bash
    echo "::sova-phase::push"
    BACKUP=<backup branch printed in step 10c>
@@ -341,7 +341,7 @@ This command runs as a headless agent. You MUST execute every step below through
     ```
     `status` is `fixed` (this round's push fixed it; cite a file it changed), `already_fixed` (the head already had the fix), `declined` (acknowledged in step 7) or `needs_input`. `evidence` names the file, test or commit (required for `fixed` and `already_fixed`), or your private reason for declining or asking (never posted). A claim edited or a thread answered after `--list` stays open: rerun `--list` and re-assess it. `reply` is a short public note, required for `declined` (the reason, posted on the thread and in its row) and for `needs_input`, where it is the whole question for the person who decides, up to 2000 characters: what to decide, each option and its cost, and your recommendation. A duplicate takes the disposition of the finding it repeats. Outside step 5's exception, give no disposition to an untrusted author's comment.
 
-14. **Phase 1: replies, resolutions and the summary** (MANDATORY, whatever the CI state, once the head is verified):
+14. **Phase 1: replies, resolutions and the summary** (always, whatever the CI state, once the head is verified):
     ```bash
     DISPOSITIONS="$(git rev-parse --absolute-git-dir)/sova-dispositions-<PR_NUMBER>.json"
     sova finish-address <PR_NUMBER> --dispositions "$DISPOSITIONS"
@@ -477,5 +477,5 @@ This command runs as a headless agent. You MUST execute every step below through
 
 - **Don't blindly accept bot suggestions**: evaluate each one against project conventions
 - **Change the PR body only with `sova pr set-body <PR_NUMBER> --file <file>`**, the complete new body in the file; never `gh api -X PATCH`, `gh pr edit --body` or `--body-file`. It refuses an empty file and a dropped closing link, and reads the body back: on any verdict but `BODY_SET` the body is unchanged or unverified, so report it
-- NEVER use emojis in any output
+- No emojis in any output
 - Never post a reply or summary comment containing a space-dash-dash-space separator: rewrite it first

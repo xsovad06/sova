@@ -47,26 +47,28 @@ Ask the user if they want to generate or update guideline files. If they decline
 
 Start from this curated list: security, performance, error-handling, api-contracts, database, testing, integration.
 
-Merge with any domains already in AGENTS.md. Use an Explore agent (Sonnet) to scan the repo and determine relevance. Present filtered list to user for confirmation.
+Merge with any domains already in AGENTS.md, and scan the repo to decide which are relevant. Present the filtered list to the user for confirmation.
 
 ### 2b. Explore and generate guidance
 
-For each confirmed domain, launch a background agent (Opus). Each agent must:
-1. Thoroughly explore the repo from its domain perspective
+For each confirmed domain:
+1. Explore the repo from that domain's perspective
 2. Identify conventions, patterns, libraries, and practices
-3. If `.claude/rules/<domain>.md` (or a legacy `docs/<domain>-guidelines.md`) exists, read and incorporate it
-4. Return complete guideline content (do NOT write files)
+3. If `.claude/rules/<domain>.md` (or a legacy `docs/<domain>-guidelines.md`) exists, incorporate it; read it first unless it is in your context already
+4. Draft the complete guideline content, without writing the file yet
+
+Draft the domains yourself. Hand them to helper agents only when several remain and each needs its own wide reading: one agent per domain, which follows the steps above and returns its draft. Tell the user how many agents that starts before you start them.
 
 Each guideline must not exceed 200 lines. Focus on repo-specific conventions, not general knowledge.
 
 ### 2c. Verify guideline accuracy
 
-For each domain, launch a verification agent (Sonnet) that:
+Have a helper agent that wrote none of the drafts check them against the repo, when the runtime has one: one agent for all the drafts, named to the user before it starts. Otherwise check them yourself, and open every file a draft cites again instead of relying on what you remember:
 1. **Reference accuracy**: Check every file path, class name, function name against the codebase
-2. **Factual claims**: Verify library/framework behavior claims via WebSearch
+2. **Factual claims**: Verify library/framework behavior claims against the official documentation, with a web search when one is available
 3. **Absolute rules vs code**: Grep for counter-examples to "Never"/"Always" rules
 4. **Cross-document consistency**: Detect contradictions between guideline files
-5. Return corrected version (do NOT write files)
+5. Correct the draft
 
 Present each verified guideline to the user and write the approved ones to `.claude/rules/<domain>.md`.
 
@@ -76,7 +78,7 @@ Present each verified guideline to the user and write the approved ones to `.cla
 
 Ask user if they want to generate/update. If they decline, skip.
 
-Launch a background agent (Opus) to explore the repo and propose AGENTS.md content including:
+Explore the repo and propose AGENTS.md content including:
 - Docs index pointing to the guideline files from Step 2
 - Cross-cutting conventions spanning multiple domains
 - Architectural context not obvious from single files
@@ -92,7 +94,7 @@ Present to user for review. Write when approved.
 
 **Does NOT belong**: coding conventions, architecture, domain rules (those go in AGENTS.md, `.claude/rules/`, or `docs/`).
 
-Launch a background agent (Sonnet) to propose content. Present to user. Write when approved.
+Propose the content. Present to user. Write when approved.
 
 ## Step 5. Configure CodeRabbit
 
@@ -109,7 +111,7 @@ If file exists, merge without overwriting existing settings.
 
 ## Step 6. Generate or update README.md
 
-Launch a background agent (Opus) to propose README content covering:
+Propose README content covering:
 - Project purpose and description
 - Tech stack and key dependencies
 - Project structure overview

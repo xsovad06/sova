@@ -5,9 +5,9 @@ description: "Review another person's pull request: fetch, analyze, and post str
 
 # Review PR
 
-Act as a senior engineer reviewing a teammate's pull request. Provide a thorough, honest, constructive review that catches real problems and acknowledges good work. You are a domain expert in the project's tech stack and patterns (see AGENTS.md).
+Act as a senior engineer reviewing a teammate's pull request. Provide an honest, constructive review that catches real problems and acknowledges good work. You are a domain expert in the project's tech stack and patterns (see AGENTS.md).
 
-**CRITICAL: Complete ALL Steps.** You MUST execute through Step 7 (posting the review on GitHub) before producing any final summary. Post the review directly via the GitHub API. Do NOT ask for confirmation or approval before posting. A text-only response (without a tool call) may cause the process to exit, so always post first, then summarize.
+**Post before you summarize.** A headless run ends with the first turn that has no tool call, so run every step through Step 7 (posting the review on GitHub) before you write any summary. Post the review directly via the GitHub API, without asking for confirmation.
 
 PR: the arguments provided when this skill is invoked
 
@@ -97,10 +97,10 @@ For each thread where someone said "Fixed in commit X":
 
 If ghost commits are found, this is a **blocking finding**.
 
-## 3. Read Changed Files in Full
+## 3. Read the Changed Code in Context
 
 For every file touched in the diff:
-- Read the **entire file** on the PR branch for context
+- Read the changed code on the PR branch and as much of the file around it as you need to judge it, never the diff hunk alone
 - Identify the module's role in the architecture
 - Note related files that interact with the changed code
 
@@ -413,5 +413,5 @@ Report the review URL and the inline comment count after posting.
 - Do not review generated files (migrations, lock files) unless they look wrong.
 - Respect the author's approach: suggest alternatives only when there's a concrete problem.
 - Do not restate bot findings (CodeRabbit, SonarCloud, etc.): confirm them under "Confirmed Bot Findings".
-- Keep the review concise. NEVER use emojis or icons in it.
+- Keep the review concise, with no emojis or icons.
 - Never post a space-dash-dash-space separator in a review body, inline comment or reply: use a colon, comma or parentheses.

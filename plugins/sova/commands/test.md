@@ -54,11 +54,9 @@ If tests fail:
 - Re-run the failed tests until they pass, then the whole command once
 - Before naming the commit that broke a test, run the test alone, in the full suite and on an older commit: a result that differs depends on state, not on a commit
 
-### Step 4: Scout Check
+### Step 4: Stay in Scope
 
-While fixing test or lint failures, scan each touched file for pre-existing
-issues: flaky test patterns, stale imports, dead code. Fix them alongside the
-failures. Keep scout fixes small and low-risk.
+Change nothing outside the task, which here is the failures above. An existing problem that makes these checks fail is part of the task; name any other one in the final status and leave its code alone.
 
 ### Step 5: Iterate
 
@@ -76,7 +74,7 @@ Repeat Steps 2-4 until both linter and tests pass completely.
 - Continue iterating until both pass
 - Report final status when everything is green
 - Never commit in a worktree while its test suite is running: a HEAD that moves mid-run can fail tests that have no defect
-- NEVER use emojis in any output
+- No emojis in any output
 
 ## Arguments
 

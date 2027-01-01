@@ -1,11 +1,11 @@
 {
   "version": "0.2.0",
   "source_hashes": {
-    "sova/commands/data/commands/develop.md": "f7760560185f051b94fcee68b75b45394b6869046062dba2704fe52443e82f53",
-    "sova/commands/data/commands/spec.md": "16997e76f7c659046e1f5a6d790506c74e1dc0a98dc9f7a6373331e69b758c23",
-    "sova/commands/data/commands/review.md": "c0c71b995b440a5748a69dd20e4d7da4d1b746829774b7ecaf138c8a729a7cc5",
-    "sova/commands/data/commands/pr.md": "83c90439a547d5a44c05e8188a4a5497559284e80aa8e41b2640898f712e0701",
-    "sova/commands/data/commands/debug.md": "9d49f724b555f98bba3920bd442de00f1b1fde76fb066b0936e92be88e3e9e14",
-    "sova/commands/data/commands/test.md": "54eeb8a3dcbceeb3143d2c8defac1ad70f58022dd935bc0fa6c187f20a8db89d"
+    "sova/commands/data/commands/develop.md": "f7070c7e96e2717ca303ee7313f86a54629a7ee995d4027a3131ddd00963e5da",
+    "sova/commands/data/commands/spec.md": "e954f3c811d8749cfc74a83291a051e3637016099b225e9b38726d8d0668865e",
+    "sova/commands/data/commands/review.md": "bbc8f12fec746dca225a79cf21028b3f70f0aa33a2e316efd154fd68ffbf901c",
+    "sova/commands/data/commands/pr.md": "f43a69fd5221a626bfdfb6f6a00fdf12404c07502a1c65aeda0b857e07f1fd03",
+    "sova/commands/data/commands/debug.md": "8b828a61c75d0510b5a82e043a7889e3cc08a3367d2a95975f91fd185d64fbb0",
+    "sova/commands/data/commands/test.md": "4204e91450c7b134110779ec8c1b451b946eee88b2f58dfb3ad05d2c6613f42c"
   }
 }

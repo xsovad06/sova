@@ -101,10 +101,6 @@ _CODEX_SUBSTITUTIONS: list[tuple[re.Pattern[str], _Replacement]] = [
     # legitimate meta-discussion (commands/agent-readiness.md describing
     # CLAUDE.md itself) that must survive untouched.
     (
-        re.compile(r"a TodoWrite list"),
-        "a task checklist",
-    ),
-    (
         re.compile(r'Use `subagent_type="general-purpose"` for all three\.'),
         "Run each as a parallel helper agent.",
     ),

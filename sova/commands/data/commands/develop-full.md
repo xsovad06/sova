@@ -39,7 +39,7 @@ Develop a feature or fix end-to-end with TDD, testing, self-review, and clean co
    gh issue edit <ISSUE_NUMBER> --add-assignee @me
    ```
    If the project uses a GitHub Projects board, move the issue to "In Progress".
-5. Read the project's CLAUDE.md and AGENTS.md for conventions and patterns.
+5. Read the project's CLAUDE.md and AGENTS.md for conventions and patterns, unless they are in your context already.
 6. Read agent memory files if they exist:
    - `.claude/agent-memory/MEMORY.md` and `.claude/agent-memory/common-mistakes.md`
    - The cookbook: when `.claude/agent-memory/cookbook/` exists, read its `README.md` index and then only the domain files for the modules this work touches (the whole cookbook is too large to load); otherwise read `.claude/agent-memory/cookbook.md`
@@ -58,7 +58,7 @@ Follow the `/develop` command workflow:
 
 1. **Write tests first**: define expected behavior before implementation.
 2. **Implement the solution**: follow existing codebase conventions.
-3. **Scout check**: for every file touched, fix pre-existing issues you notice (failing tests, lint warnings, dead code, obvious bugs). Keep fixes small and low-risk.
+3. **Stay in scope**: change nothing outside the task. An existing problem that makes the task's own checks fail is part of the task; name any other one in the summary and leave its code alone.
 4. **Run the project-specific build steps** from the `develop` workflow's Step 5 (CSS rebuilds, static cache version bumps, translation catalogs) when your change calls for them.
 5. **Run the fast check**: `{{ fast_check_cmd }}`. The full CI-equivalent check runs once, in `/pr`.
 6. If any check fails, fix and re-run (up to 3 attempts).
@@ -86,7 +86,7 @@ Follow the `/rearrange-commits` command approach:
 3. **Commit message format**: `type(scope): description`
    - Types and scopes: only those the project's commit format invariant or AGENTS.md lists (commonly feat, fix, refactor, test, docs, chore, ci); never invent another one, since the pre-push hook rejects a type the project does not list
    - Example: `feat(auth): add token refresh endpoint`
-4. **NEVER create a single monolithic commit** with all changes.
+4. **Never create a single monolithic commit** with all changes.
 5. Commit messages should explain the 'why', not just the 'what'.
 
 ### Phase 4: Summary
@@ -110,4 +110,4 @@ After this command completes, run `/pr` to create the pull request.
 ## Rules
 
 - Follow patterns from the project's existing code and CLAUDE.md/AGENTS.md
-- NEVER use emojis in any output
+- No emojis in any output

@@ -64,4 +64,4 @@ Next up:      <suggested focus>
 
 ## Rules
 
-- NEVER use emojis in any output
+- No emojis in any output

@@ -28,10 +28,10 @@ Determine the review scope:
 - **An `## Issue Acceptance Criteria` block**: review as with no arguments, and check the diff meets each criterion; an unmet one scores at least 7/10
 - **An `## Autonomous Run Limits` block** (autonomous runs only): review as with no arguments, and keep every test run within it
 
-## 2. Read Changed Files in Full
+## 2. Read the Changed Code in Context
 
 For every file touched in the diff:
-- Read the **entire file** (not just the diff hunk) for surrounding context
+- Read the changed code and as much of the file around it as you need to judge it, never the diff hunk alone
 - Identify the module's role in the architecture
 - Note any related files that interact with the changed code
 
@@ -107,10 +107,9 @@ git diff --stat --diff-filter=RD HEAD
 - If so, verify these docs are updated: README.md, CLAUDE.md, AGENTS.md, .claude/rules/*.md
 - Score stale docs as 4/10 minimum and auto-fix
 
-### Scout Rule (Medium)
-- Are there pre-existing issues in the touched files? Failing tests, lint warnings, dead imports, obvious bugs adjacent to the changed lines?
-- Fix them as part of this review: leave every file better than you found it
-- Keep scout fixes small and low-risk. Add a non-trivial one to the open issue that already covers its file for the same concern (search the tracker first; one that only mentions the file does not count); file a new issue only when none does. Headless runs make no tracker writes: search read-only, note the match in the PR body.
+### Existing Problems
+- Change nothing outside the task. An existing problem that makes the task's own checks fail is part of the task; name any other one in the summary, outside the scored findings, and leave its code alone
+- When one is worth fixing later, add it to the open issue that already covers its file for the same concern (search the tracker first; an issue that only mentions the file does not count); file a new issue only when none does. Headless runs make no tracker writes: search read-only, and name it and any match in the summary. A possible security vulnerability never goes into a PR body or public issue.
 
 ## 4. Score Each Finding
 
@@ -191,6 +190,9 @@ Fix every `FAIL` the same way as a test failure. Never plan to bypass one with `
 **Flagged for human review**: N findings
 **Assessment**: ready to push / needs human review / needs fixes
 
+### Existing problems left alone (if any)
+- [FILE:LINE] Problem
+
 ### Acknowledged findings (if any)
 - [FILE:LINE] Finding description. Justification: [false positive / not applicable / requires human decision]
 
@@ -216,4 +218,4 @@ This step writes nothing to the knowledge system. If the session taught somethin
 - Do NOT add comments, docstrings, or type annotations unless they fix a real issue.
 - **Comments and docstrings**: say what the code cannot (a reason, a constraint, a non-obvious contract); never restate the code, narrate its history or repeat a project document. A docstring is one line unless the contract needs more.
 - Do NOT reformat code that wasn't changed in this branch.
-- NEVER use emojis in any output.
+- No emojis in any output.

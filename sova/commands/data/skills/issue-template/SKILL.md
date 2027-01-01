@@ -28,8 +28,8 @@ On a Jira-backed tracker, search with JQL instead:
 - **An open issue already covers that file for the same concern**: add the new
   scope there (a comment, or new criteria and files in its body) instead of
   filing, and name the issue that absorbed it.
-- **The work is small and in a file the current branch already changes**: fix it
-  on this branch. It needs no issue.
+- **The work is small and in a file the current branch already changes**: offer to
+  fix it on this branch instead; file it only when that offer is declined.
 - **Neither**: file it, and name the closest open issue under `## References`
   (or a code reference when no open issue is close).
 

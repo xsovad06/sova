@@ -30,7 +30,7 @@ Follow the `/simplify` workflow. Review all changed code for opportunities to re
    git diff --stat
    ```
 
-2. For each changed file, read the **entire file** and check:
+2. For each changed file, read the changed code and as much of the file around it as you need to judge it, and check:
    - **Code reuse**: does new code duplicate existing utilities or helpers? Search the codebase.
    - **Over-engineering**: unnecessary abstractions, premature generalization, excessive configurability
    - **Dead code**: unused imports, unreachable branches, commented-out code
@@ -46,7 +46,7 @@ Follow the `/simplify` workflow. Review all changed code for opportunities to re
 
 Follow the `/review` command workflow:
 
-1. Review all changed files for bugs, security, performance, test coverage, consistency, doc freshness, and scout rule (fix pre-existing issues in touched files).
+1. Review all changed files for bugs, security, performance, test coverage, consistency and doc freshness. Change nothing outside the task: an existing problem that makes the task's own checks fail is part of the task; name any other one in the summary and leave its code alone.
 2. Score each finding (1-10 priority). Address all findings (fix or acknowledge with justification).
 3. Run the fast check: `{{ fast_check_cmd }}`. Fix any failures before proceeding. The full CI-equivalent check runs once, in `/pr`.
 4. Report findings in the standard review format.
@@ -91,8 +91,8 @@ After this command completes, run `/pr` to create the pull request.
 ## Rules
 
 - All findings are addressed by default: fix or acknowledge with justification (false positive, not applicable, requires human decision).
-- Be thorough but not pedantic. Don't flag things that are correct and clear.
+- Don't flag things that are correct and clear.
 - Do NOT reformat code that wasn't changed in this branch.
 - If a simplification or fix is risky, flag it for human review instead of applying.
 - Each phase builds on the previous: Phase 2 reviews the state after Phase 1's changes.
-- NEVER use emojis in any output.
+- No emojis in any output.

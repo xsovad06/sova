@@ -39,7 +39,7 @@ Debug an issue in the project.
 - Apply the minimal fix that addresses the root cause
 - Do not introduce workarounds: fix the actual problem
 - If the fix touches multiple files, explain the connection
-- **Scout rule**: while in each file, fix any pre-existing issues you notice (lint warnings, dead imports, obvious bugs adjacent to your fix). Keep scout fixes small and low-risk.
+- **Stay in scope**: change nothing outside the task. An existing problem that makes the task's own checks fail is part of the task; name any other one in your answer and leave its code alone.
 
 ### 5. Verify
 - Reproduce the original issue in a test that fails without the fix and passes with it: put the case into an existing test of that code and keep what it already asserts; write a new test function only when no existing test has the set-up
@@ -58,5 +58,5 @@ Debug an issue in the project.
 
 ## Rules
 
-- NEVER use emojis in any output
+- No emojis in any output
 - Focus on root cause, not symptoms

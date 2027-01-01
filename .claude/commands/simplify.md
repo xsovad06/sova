@@ -28,7 +28,7 @@ git diff --stat
 
 ### Step 2: Review Each Changed File
 
-For each changed file, read the **entire file** and check:
+For each changed file, read the changed code and as much of the file around it as you need to judge it, and check:
 
 - **Code reuse**: does new code duplicate existing utilities or helpers? Search the codebase for similar patterns.
 - **Over-engineering**: unnecessary abstractions, premature generalization, excessive configurability for one-time operations.
@@ -81,4 +81,4 @@ Write `passing` only when the check in Step 3 passed or was skipped as already p
 - Do NOT create abstractions for fewer than 3 occurrences.
 - Do NOT add error handling for scenarios that cannot happen.
 - Three similar lines of code is better than a premature abstraction.
-- NEVER use emojis in any output.
+- No emojis in any output.

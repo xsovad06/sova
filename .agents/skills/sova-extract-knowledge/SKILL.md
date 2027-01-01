@@ -106,4 +106,4 @@ List what was extracted and where it was saved. Flag any patterns promoted from 
 - Keep entries actionable: someone reading them should know exactly what to do
 - No session-specific context (task details, in-progress work)
 - **Promote mature patterns** from agent-memory to `.claude/rules/*.md`
-- NEVER use emojis in any output
+- No emojis in any output

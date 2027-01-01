@@ -39,7 +39,7 @@ _COMMAND_CAPS: dict[str, int] = {
     # `sova pr set-body` (#1724: a raw PATCH dropped a closing link), the CI wait's exit 1 that also means
     # unreadable or a moved head (#1777), the guarded fast check (#1862) and, as the latest raise, the per-call
     # token line that replaced switching the machine's GitHub account (#1867).
-    "address-pr.md": 43_050,
+    "address-pr.md": 42_850,
     "find-task.md": 15_500,
     # Raised from the #1363 target of 24,000 by 2,500 for folding open issues before filing: the fold search,
     # the fold comment posted only after confirmation, and the separate `folded=` and `deferred=` tracker
@@ -56,7 +56,7 @@ _COMMAND_CAPS: dict[str, int] = {
     # subcommands, lowering this from 37,800.
     # Issue #1703 raised this by 150 for `--push-checks`, which keeps `/pr` from starting the full suite.
     # Issue #1867 raised this by 300 for the per-call token that replaced switching the machine's GitHub account.
-    "pr.md": 23_450,
+    "pr.md": 23_400,
     # Issue #1383 took this over the default with the Test Coverage check that flags a diff adding far more
     # test lines than production lines, the main source of test-suite growth.
     # Issue #1361 added the most-repeated-rules pass, paid for by cutting the "Read related files as needed"
@@ -67,7 +67,7 @@ _COMMAND_CAPS: dict[str, int] = {
     # Issue Acceptance Criteria block, which the self-review step now sends so it grades like the reviewer.
     # Issue #1716 raised this by 150 for the scope bullet on the Autonomous Run Limits block the self-review
     # step sends, which keeps a timed review from running a full browser suite.
-    "review.md": 13_300,  # #1742 raised this by 200 (comment standard), #1816 by 300 (two-sided rule on tests)
+    "review.md": 13_400,  # raised: #1742 +200 (comments), #1816 +300 (tests), #1787 +100 (no public vulnerability)
     # Issue #1361 raised this by 500 for the review-summary clause on the most-repeated-rules pass and the
     # double-dash check that runs before the review is posted.
     # Issue #1418 raised this by 1,200 for the per-criterion acceptance check that replaced the PR body's
@@ -75,14 +75,15 @@ _COMMAND_CAPS: dict[str, int] = {
     # Issue #1439 raised this by 1,200 for reading the diff, findings and body with errors="replace", for the
     # guards that post nothing when build_payload fails, the inline strip fails or the helper is importable,
     # and for the double-dash check on the helper-unavailable fallback's body.
-    "review-pr.md": 25_350,  # #1816 raised this by 450 for the two-sided rule on tests (missing and redundant)
+    "review-pr.md": 25_300,  # #1816 raised this by 450 for the two-sided rule on tests (missing and redundant)
 }
 # Skill directory name -> cap for its SKILL.md. Only skills over _DEFAULT_SKILL_CAP belong here.
 _SKILL_CAPS: dict[str, int] = {
     # Raised by 1,000 for "Before Filing a New Issue": search the open issues for the files a new
     # issue would touch and fold into a match instead of filing, the main source of issue inflow.
     # Issue #1361 raised this by 100 for the rule that triage, not the filer, adds `agent:*` labels.
-    "issue-template": 9_100,
+    # Issue #1787 raised this by 50 for what happens when the offer to fix on the branch is declined.
+    "issue-template": 9_150,
 }
 
 

@@ -19,7 +19,7 @@ Focus: $ARGUMENTS
 
 ### Phase 1: Discover and Read
 
-Auto-discover all knowledge layers. Read every file found.
+Auto-discover all knowledge layers.
 
 **Layer 1: User-level rules** (Claude Code, loaded in every project; skip if absent):
 ```bash
@@ -55,7 +55,7 @@ ls ~/.claude/commands/*.md 2>/dev/null
 ls CLAUDE.md .claude/CLAUDE.md 2>/dev/null
 ```
 
-Read ALL discovered files. Skip binary files and files over 500 lines (summarize those instead).
+Read every discovered file that is not in your context yet. Skip binary files and files over 500 lines (summarize those instead).
 
 ### Phase 2: Cross-Reference Analysis
 
@@ -137,4 +137,4 @@ If `$ARGUMENTS` specifies a focus area (e.g., "skills only", "cleanup only", "sp
 - Present findings before making changes: never auto-implement
 - Change a command or skill that `.sova-manifest.json` marks as managed at its source, never the rendered copy: the next sync reverts an edit there
 - Write `.claude/agent-memory/` only in the primary checkout: a worktree's copy is deleted with the worktree
-- NEVER use emojis in any output
+- No emojis in any output

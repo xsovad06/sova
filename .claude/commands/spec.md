@@ -59,8 +59,7 @@ No changes needed. The research step confirmed this issue is already fully imple
 ### Step 2: Read Project Context
 
 Read whatever exists; skip files that are missing:
-- `CLAUDE.md` and `AGENTS.md` for project conventions
-- `.claude/rules/architecture.md` for component overview and design decisions
+- `CLAUDE.md`, `AGENTS.md` and `.claude/rules/architecture.md` for conventions and design decisions, unless they are in your context already
 - The cookbook for known patterns and past mistakes: the `README.md` index of `.claude/agent-memory/cookbook/` plus the domain files relevant to this task when that directory exists, otherwise `.claude/agent-memory/cookbook.md`; also `.claude/agent-memory/common-mistakes.md` if present
 
 ### Step 3: Explore the Codebase
@@ -72,20 +71,7 @@ Based on the issue, identify the affected areas:
 4. Check for related prior work (similar features, relevant tests)
 5. Find the closest precedent: which prior task or file implements something similar? Note specific file paths and line numbers as the pattern reference.
 
-Be thorough here. The spec's value comes from grounding decisions in the actual code, not from generic planning.
-
-**Verification requirement**: For every function, model field, class, or constant referenced in the spec, open the source file and confirm it exists with the stated signature and return type. Do not state "X has field Y" without having read the model. Do not state "function F returns Z" without having read the function body.
-
-### Pre-Write Checklist
-
-Before writing the spec, verify each of the following:
-
-- Every function referenced has been read; signature and return type confirmed
-- Every model field referenced has been verified in the model file
-- Every external dependency (library function, service call) has been checked for actual behavior
-- No item in the planned Open Questions section can be answered by reading code
-
-If any item fails this checklist, go back to Step 3 and read the relevant file before continuing.
+The spec's value comes from grounding decisions in the actual code, not from generic planning. Before you write it, open the source of every function, model field, class and constant it names and confirm the signature, the return type and the field; for an external dependency (a library function, a service call), confirm how it actually behaves.
 
 ### Step 4: Write the Spec
 
@@ -194,7 +180,7 @@ Reference specific functions/classes with file paths.
 
 ## Open Questions
 
-Items that require user input before development can start: business rules, scope boundaries, UX preferences, or external system behavior that cannot be determined from the codebase. Never put code facts here. If uncertain about a code fact, read the relevant file; if it cannot be found, document the assumption in Design Decisions instead.
+Items that require user input before development can start: business rules, scope boundaries, UX preferences, or external system behavior that cannot be determined from the codebase. Never put code facts here: read the file, and when the fact cannot be found, document the assumption in Design Decisions instead.
 
 (Omit this section if all uncertainties can be resolved by reading code.)
 ```
@@ -271,9 +257,7 @@ If the user declines, skip this step; the spec file in `.claude/specs/` is the p
 ## Rules
 
 - This command plans only. Do NOT write any implementation code
-- Spec files are committed to git as provenance records (they accumulate design decisions across the pipeline)
-- NEVER use emojis in any output
+- Spec files are provenance records of the design decisions: they are committed with the feature branch's work, unless the project ignores `.claude/specs/` in git. This command does not commit them itself
+- No emojis in any output
 - Omit spec sections that don't apply (e.g., no "Data Model" for a pure UI change)
-- Ground every recommendation in actual code found during Step 3
 - If the issue lacks enough detail to spec, list concrete open questions instead of guessing
-- Never populate Open Questions with implementation details findable by reading the codebase. If all uncertainties can be resolved by reading code, the Open Questions section should be omitted entirely.
