@@ -226,9 +226,11 @@ class TestPackageHealthBuilders:
         assert pkg.urgency == 0
 
     def test_pypi_health_major_behind(self) -> None:
+        # Relative, so the release never ages into the staleness penalty.
+        published = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
         data = {
             "info": {"version": "2.0.0", "classifiers": [], "license": "Apache-2.0"},
-            "releases": {"2.0.0": [{"upload_time_iso_8601": "2026-01-01T00:00:00Z"}]},
+            "releases": {"2.0.0": [{"upload_time_iso_8601": published}]},
         }
         pkg = svc._pypi_package_health("foo", "1.0.0", data)
         assert pkg.lag_category == "major"
