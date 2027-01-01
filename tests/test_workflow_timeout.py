@@ -10,16 +10,21 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from sqlalchemy import select
 
-from sova.config.models import ProjectConfig
+from sova.config.models import AgentConfig, ProjectConfig, RunawayConfig
 from sova.core.context import ExecutionContext
 from sova.core.state import TaskStatus
+from sova.core.step_limit import STEP_LIMIT_KEY, StepLimit
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
 from sova.core.steps.develop import DevelopStep
 from sova.core.steps.validate import ValidateStep
 from sova.core.workflow import StepRecord, WorkflowEngine, WorkflowResult
+from sova.db.models import StepExecution, TaskRun
+from sova.db.session import get_session
 from sova.llm.models import LLMResult
 from sova.utils.shell import run
+from tests.core_helpers import DummyStep, _make_ctx
 
 
 class TestComplexityTierTimeouts:
@@ -548,3 +553,83 @@ class TestValidateStepVerifyOutput:
 
         assert result.passed is False
         assert "Staged but uncommitted" in result.reason
+
+
+class _LimitReadingStep(DummyStep):
+    """Fails its first attempt, and reads in each one what a watchdog in another process would."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(name=name)
+        self.before: StepLimit | None = None
+        self.seen: list[StepLimit | None] = []
+
+    async def _stored(self, ctx: ExecutionContext) -> StepLimit | None:
+        async with await get_session(project_dir=ctx.project_dir) as session:
+            run = await session.get(TaskRun, ctx.task_run_id)
+            assert run is not None
+            return StepLimit.from_assessment(run.assessment_json, self.name)
+
+    async def can_skip(self, ctx: ExecutionContext) -> bool:
+        self.before = await self._stored(ctx)
+        return False
+
+    async def execute(self, ctx: ExecutionContext) -> StepResult:
+        self.seen.append(await self._stored(ctx))
+        return StepResult(success=len(self.seen) > 1, summary="x", error="first attempt")
+
+
+class _VerifyingStep(_LimitReadingStep):
+    async def verify_output(self, ctx: ExecutionContext) -> GateCheckResult:
+        return GateCheckResult(passed=True)
+
+
+@pytest.mark.usefixtures("reset_db_rows")
+class TestEngineStoresTheLimit:
+    @staticmethod
+    async def _run(
+        tmp_path: Path, step: _LimitReadingStep, *, validation: dict[str, int] | None = None, **config: object
+    ) -> list[float]:
+        """Run *step* through the engine; the seconds stored for each of its attempts."""
+        agent = AgentConfig(step_timeout_normal=5400)
+        checks = {"gate_timeout": 60, **(validation or {})}
+        ctx = _make_ctx(tmp_path, config=ProjectConfig(agent=agent, validation=checks, **config))
+        result = await WorkflowEngine(steps=[step], ctx=ctx).run()
+        assert result.success
+        async with await get_session(project_dir=tmp_path) as session:
+            attempts = await session.scalars(select(StepExecution.id).order_by(StepExecution.id))
+            assert [limit.attempt for limit in step.seen if limit] == list(attempts)
+        return [limit.seconds for limit in step.seen if limit]
+
+    async def test_each_attempt_stores_its_own_limit(self, tmp_path: Path) -> None:
+        """The attempt also covers the gate check, which runs on the same step after the step's own time."""
+        assert await self._run(tmp_path, _LimitReadingStep("some_step")) == [5460, 5460]
+
+    @pytest.mark.parametrize(("verify_timeout", "seconds"), [(0, 10860), (120, 5580)])
+    async def test_a_step_that_verifies_its_output_gets_that_time_too(
+        self, tmp_path: Path, verify_timeout: int, seconds: int
+    ) -> None:
+        """With no verify_timeout, the verification may take as long as the step."""
+        stored = await self._run(tmp_path, _VerifyingStep("some_step"), validation={"verify_timeout": verify_timeout})
+        assert stored == [seconds, seconds]
+
+    async def test_the_run_wide_limit_shortens_it(self, tmp_path: Path) -> None:
+        runaway = RunawayConfig(max_run_wall_clock_seconds=1000)
+        seconds = await self._run(tmp_path, _LimitReadingStep("some_step"), runaway=runaway)
+        assert all(1000 < s <= 1060 for s in seconds)
+
+    async def test_a_resumed_run_drops_the_old_limit_and_keeps_the_rest(self, tmp_path: Path) -> None:
+        """Until the resumed step's attempt starts, the one that ended must not stand in for it."""
+        ended = StepLimit(step="some_step", attempt=99, seconds=60)
+        stored = {"kept": 1, STEP_LIMIT_KEY: ended.to_dict()}
+        async with await get_session(project_dir=tmp_path) as session, session.begin():
+            run = TaskRun(issue_number="42", role="developer", status="failed", assessment_json=stored)
+            session.add(run)
+            await session.flush()
+            run_id = run.id
+        step = _LimitReadingStep("some_step")
+        await WorkflowEngine(steps=[step], ctx=_make_ctx(tmp_path, task_run_id=run_id)).run()
+        async with await get_session(project_dir=tmp_path) as session:
+            stored = (await session.get(TaskRun, run_id)).assessment_json
+        assert step.before is None
+        assert stored["kept"] == 1
+        assert StepLimit.from_assessment(stored, "some_step") == step.seen[-1]

@@ -38,6 +38,7 @@ from sova.core.context import (
 from sova.core.output import PRUNED_COMPLETED_STEPS_KEY, OutputWriter
 from sova.core.pre_push_review import PRE_PUSH_REVIEW_KEY
 from sova.core.state import TASK_RUN_TERMINAL, TaskStatus
+from sova.core.step_limit import STEP_LIMIT_KEY, StepLimit
 from sova.core.steps import resumed_steps
 from sova.core.steps.base import (
     BaseStep,
@@ -760,7 +761,9 @@ class WorkflowEngine:
     async def _prepare_step_execution(self, step: BaseStep, record: StepRecord, attempt: int) -> int | None:
         """Create StepExecution record. Returns None on failure (caller should continue retry loop)."""
         try:
-            step_exec_id = await self._create_step_execution(step.name, retry_count=attempt)
+            step_exec_id = await self._create_step_execution(
+                step.name, retry_count=attempt, limit_seconds=self._attempt_limit(step)
+            )
             record.step_exec_id = step_exec_id
             return step_exec_id
         except Exception as exc:  # noqa: BLE001 (non-fatal: DB bookkeeping failure must not abort the step)
@@ -916,8 +919,7 @@ class WorkflowEngine:
         Wraps validate_output in a configurable timeout (gate_timeout) and
         verify_output in a separate timeout (verify_timeout or step timeout).
         """
-        gate_cap = self._ctx.config.validation.gate_timeout
-        timeout_seconds = min(self._step_timeout(step.name), gate_cap)
+        timeout_seconds = self._gate_timeout(step.name)
         try:
             async with asyncio.timeout(timeout_seconds):
                 gate = await step.validate_output(self._ctx)
@@ -945,13 +947,7 @@ class WorkflowEngine:
         Uses verify_timeout (0 means full step timeout) clamped to the step
         timeout. Failure is persisted through the same gate path.
         """
-        step_timeout = self._step_timeout(step.name)
-        verify_timeout = self._ctx.config.validation.verify_timeout
-        if verify_timeout > 0:
-            timeout_seconds = min(step_timeout, verify_timeout)
-        else:
-            timeout_seconds = step_timeout
-
+        timeout_seconds = self._verify_timeout(step.name)
         try:
             async with self._step_timeout_scope(timeout_seconds):
                 gate = await step.verify_output(self._ctx)
@@ -1114,6 +1110,21 @@ class WorkflowEngine:
             return remaining, True
         return step_timeout, False
 
+    def _gate_timeout(self, step_name: str) -> int:
+        return min(self._step_timeout(step_name), self._ctx.config.validation.gate_timeout)
+
+    def _verify_timeout(self, step_name: str) -> int:
+        step_timeout = self._step_timeout(step_name)
+        verify_timeout = self._ctx.config.validation.verify_timeout
+        return min(step_timeout, verify_timeout) if verify_timeout > 0 else step_timeout
+
+    def _attempt_limit(self, step: BaseStep) -> int:
+        """The longest one attempt at *step* may take: its own time, the gate check, then its verification if any."""
+        limit = self._effective_step_timeout(step.name)[0] + self._gate_timeout(step.name)
+        if type(step).verify_output is not BaseStep.verify_output:
+            limit += self._verify_timeout(step.name)
+        return limit
+
     # Output helpers
 
     async def _write_output(self, text: str) -> None:
@@ -1228,6 +1239,9 @@ class WorkflowEngine:
             task_run.status = TaskStatus.RUNNING.value
             task_run.current_step = None
             task_run.resumed_from_id = self._ctx.resume_run_id
+            # The limit of an attempt that ended must not be taken for the one about to start at the same step.
+            if STEP_LIMIT_KEY in (task_run.assessment_json or {}):
+                task_run.assessment_json = {k: v for k, v in task_run.assessment_json.items() if k != STEP_LIMIT_KEY}
             # The run is moving away from its prior terminal state: a failure announced then must not make the
             # dashboard treat a later, unannounced failure of this same run as already pushed.
             records = await session.scalars(select(FailureRecord).where(FailureRecord.task_run_id == task_run.id))
@@ -1367,8 +1381,13 @@ class WorkflowEngine:
         duration_ms: int | None = None,
         started_at: datetime | None = None,
         ended_at: datetime | None = None,
+        limit_seconds: float | None = None,
     ) -> int:
-        """Create a StepExecution record and return its ID."""
+        """Create a StepExecution record and return its ID.
+
+        *limit_seconds* is stored on the run for the watchdog, in the same transaction: a new attempt is never
+        held to the limit of the one before it.
+        """
         async with await get_session(self._ctx.project_dir) as session, session.begin():
             step_exec = StepExecution(
                 task_run_id=self._task_run_id,
@@ -1384,6 +1403,10 @@ class WorkflowEngine:
                 step_exec.ended_at = ended_at
             session.add(step_exec)
             await session.flush()
+            task_run = await session.get(TaskRun, self._task_run_id) if limit_seconds is not None else None
+            if task_run is not None:
+                limit = StepLimit(step=step_name, attempt=step_exec.id, seconds=limit_seconds)
+                task_run.assessment_json = {**(task_run.assessment_json or {}), STEP_LIMIT_KEY: limit.to_dict()}
             return step_exec.id
 
     @staticmethod

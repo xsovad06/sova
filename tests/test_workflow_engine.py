@@ -258,12 +258,12 @@ class TestWorkflowEngine:
         call_count = 0
         original_create = engine._create_step_execution
 
-        async def failing_create(step_name: str, retry_count: int = 0) -> int:
+        async def failing_create(step_name: str, **kwargs: object) -> int:
             nonlocal call_count
             call_count += 1
             if call_count == 1:
                 raise RuntimeError("DB connection lost")
-            return await original_create(step_name, retry_count=retry_count)
+            return await original_create(step_name, **kwargs)
 
         engine._create_step_execution = failing_create
         result = await engine.run()
@@ -279,7 +279,7 @@ class TestWorkflowEngine:
         step.max_retries = 0
         engine = WorkflowEngine(steps=[step], ctx=ctx)
 
-        async def always_failing_create(step_name: str, retry_count: int = 0) -> int:
+        async def always_failing_create(step_name: str, **kwargs: object) -> int:
             raise RuntimeError("DB permanently down")
 
         engine._create_step_execution = always_failing_create
