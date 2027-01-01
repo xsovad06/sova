@@ -1,8 +1,8 @@
 # AI Agent Guidance for SOVA
 
-This file provides cross-cutting guidance for any AI agent (Claude Code, Cursor, CodeRabbit, etc.) working in this repository.
+This file provides cross-cutting guidance for any AI agent working in this repository.
 
-SOVA (Software Orchestration Via Agents) is a standalone application that any software project can install to gain autonomous AI-assisted development capabilities. It takes issues from your tracker, develops solutions using TDD, self-reviews, creates PRs, monitors CI, addresses review feedback, and learns from mistakes. The system is written in Python (CLI, roles, scheduler, dashboard).
+SOVA (Software Orchestration Via Agents) is a standalone application that any software project can install to gain autonomous AI-assisted development capabilities. It takes issues from your tracker, develops solutions using TDD, self-reviews, creates PRs, monitors CI, addresses review feedback, and learns from mistakes.
 
 ## Context Index
 
@@ -90,6 +90,7 @@ This project uses **GitHub Issues** with a project board.
 - **Reading text files: always specify `encoding="utf-8"` and catch `(OSError, UnicodeDecodeError)`**: bare `path.read_text()` uses the platform default encoding, and `UnicodeDecodeError` is not a subclass of `OSError`, so an `except OSError` guard alone still crashes on a non-UTF-8 file. Use the shared `read_text_or_none()` (`sova/utils/files.py`) (full entry: docs/error-handling-guidelines.md, "Reading Text Files").
 
 ### Change Discipline
+- **Stay in scope**: change nothing outside the task. An existing problem that makes the task's own checks fail is part of the task; name any other one in your report and leave its code alone.
 - **Comments and docstrings**: say what the code cannot (a reason, a constraint, a non-obvious contract); never restate the code, narrate its history or repeat a project document. A docstring is one line unless the contract needs more.
 - **Fan-out audit**: when adding a status value, schema field, signal, or helper, or changing a function's return contract, grep every producer, consumer, sibling closure, and mirrored function and update them in the same PR. A translation function's fallback bucket is where a new value is silently absorbed into the wrong category.
 - **LLM-written prose is a claim, not a fact**: before acting on an LLM-written description of code (a PR body, a bot or self-review finding, a doc or cookbook paragraph), grep the cited symbols and check the cited behavior. A finding that contradicts a convention a test enforces is the thing to distrust.
@@ -121,7 +122,6 @@ This project uses **GitHub Issues** with a project board.
 - `docs/architecture-deep-dive.md`: update when components, config, or design decisions change; `.claude/rules/architecture.md` gets a line only for a rule an agent would otherwise break
 - `docs/VISION.md`: update when roadmap phases change
 - Keep docs concise: document what exists, not plans
-- The `/review` command checks doc freshness automatically: stale docs score 4/10+
 
 ### Commit Messages
 Conventional commits format: `type(scope): short description`.
@@ -181,7 +181,7 @@ Agents chain autonomously (Developer -> Reviewer -> Developer -> Reviewer); `pip
 ## Development Workflow
 - **Before any push**: ask the user for explicit approval
 - **After a merge made outside `/integrate-pr`**: run `/after-merge` (pull main, delete branches, clean worktrees)
-- **Before creating PR**: run `/review` (lint, test, review changes)
+- **Before creating PR**: run `/review`
 - **Commits**: tidy them with `/rearrange-commits` before pushing
 
 ## Agentic Workflow Commands
