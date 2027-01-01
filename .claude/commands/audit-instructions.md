@@ -14,7 +14,7 @@ Audit this project's AI instruction system for completeness, contradictions, imp
 
 ## Phase 1: Collect All Instruction Sources
 
-Read every instruction file. Do not skip any.
+Collect every instruction file. Leave out the `cat` of a file that is in your context already.
 
 ```bash
 cat CLAUDE.md 2>/dev/null || echo "MISSING: CLAUDE.md"
@@ -63,7 +63,7 @@ For each category, assess completeness (0-10) and list specific gaps:
 | Category | What to check |
 |----------|---------------|
 | Build commands | Are test_cmd, lint_cmd, format_cmd documented and correct? Do they match actual tooling? |
-| Architecture | Does CLAUDE.md explain the module structure? Can an agent navigate the codebase without guessing? |
+| Architecture | Does CLAUDE.md explain the module structure, or point to the document that does? Can an agent navigate the codebase without guessing? Are the rules the code cannot show stated (a layer that must not import another, a module that owns a decision)? |
 | Conventions | Are naming conventions, file organization, and code style rules stated explicitly? |
 | Error handling | Are error handling patterns documented? |
 | Testing | Are test patterns, fixtures, mocks, and conventions documented? |
@@ -116,4 +116,4 @@ Present the improvements and ask the user if they want them applied.
 - Preserve the existing voice and style of instructions
 - Where unsure about a convention, ask the user rather than guessing
 - Focus on what an autonomous agent needs to succeed without human guidance
-- Use `make test` and `make lint` for project-specific commands in any templates
+- In any template, name the project's own commands (here `make test` and `make lint`)

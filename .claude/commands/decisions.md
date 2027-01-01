@@ -158,5 +158,5 @@ Write "none" for an empty item.
 
 ## Rules
 
-- NEVER use emojis in any output
+- No emojis in any output
 - Write only in the decisions folder

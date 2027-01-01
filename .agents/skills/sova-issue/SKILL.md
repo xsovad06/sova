@@ -40,4 +40,4 @@ Fetch and analyze a task from the project tracker.
 
 ## Rules
 
-- NEVER use emojis in any output
+- No emojis in any output

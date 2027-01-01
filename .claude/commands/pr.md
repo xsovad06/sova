@@ -39,7 +39,7 @@ Create a pull request for the current branch using the project's standard PR tem
    ```
 
 3. **Handle existing PR, then rebase only when it is safe**:
-   If a PR already exists, **ASK THE USER** which workflow they want (when running headless, with no user to ask, use Option B: it never rewrites history the remote already has):
+   If a PR already exists, **ask the user** which workflow they want (when running headless, with no user to ask, use Option B: it never rewrites history the remote already has):
    - **Option A: AI feedback workflow**: recreate all commits (step 5). Rebasing is safe: step 10 force-pushes this option.
    - **Option B: Incremental workflow**: add commits on top of the remote history. Do NOT rebase: step 10's plain `git push` fails as non-fast-forward if commit IDs the remote has were rewritten.
 
@@ -82,7 +82,7 @@ Create a pull request for the current branch using the project's standard PR tem
 
    **Commit message format**:
    ```
-   type(scope): short description (max 50 chars)
+   type(scope): short description (max 72 chars for the whole line)
 
    Detailed explanation of what this commit does and why.
    Include before/after behavior if applicable.
@@ -159,7 +159,7 @@ Create a pull request for the current branch using the project's standard PR tem
    - Do NOT use `Closes #N`, `Fixes #N`, or `Resolves #N` (those are GitHub Issue syntax)
    - Add a `## JIRA` section at the bottom of the body with a link to the ticket:
      `[PROJECT_KEY-NUMBER](https://your-jira-instance/browse/PROJECT_KEY-NUMBER)`
-   - The PR title MUST start with `[PROJECT_KEY-NUMBER]` followed by a human-readable description (NOT the branch name)
+   - The PR title starts with `[PROJECT_KEY-NUMBER]`, then a human-readable description, not the branch name
 
    **GitHub** (default):
    - If `$ARGUMENTS` contains a GitHub Issue number (e.g., #42), add a `## Issue` section containing `Closes #42`. Whether the issue's acceptance criteria are all met is checked in review, not here.
@@ -307,10 +307,10 @@ These phases run after the PR is created/updated. They enable autonomous operati
 
 - If the branch has no commits ahead of the base branch and no uncommitted changes, inform the user
 - All commits on the branch will be analyzed to generate the PR description
-- NEVER merge the PR yourself unless the user explicitly asks
+- Never merge the PR yourself unless the user explicitly asks
 - Use `--force-with-lease` for force pushes, never `--force`
-- NEVER skip CI checks or use `--no-verify`
+- Never skip CI checks or use `--no-verify`
 - If CI fails 3 times, stop and ask the user for guidance
 - Do NOT ask for or request reviewers: the user handles reviews themselves
-- NEVER include AI references in commits or PRs
-- NEVER use emojis in any output
+- No AI references in commits or PRs
+- No emojis in any output

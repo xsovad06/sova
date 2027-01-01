@@ -10,123 +10,123 @@
       "managed": true
     },
     "issue-template/SKILL.md": {
-      "hash": "e620923692027b17",
+      "hash": "2e5067fe0e0beb51",
       "managed": true
     },
     "sova-address-pr/SKILL.md": {
-      "hash": "3b79291b8774c9a7",
+      "hash": "ed49b03d1759de2d",
       "managed": true
     },
     "sova-after-merge/SKILL.md": {
-      "hash": "773cbf0ca0f0ea01",
+      "hash": "a7d50f4fad8408b3",
       "managed": true
     },
     "sova-agent-readiness/SKILL.md": {
-      "hash": "94984949de3f39a9",
+      "hash": "8966c4e7787578fd",
       "managed": true
     },
     "sova-audit-instructions/SKILL.md": {
-      "hash": "250a9cd7a9c05752",
+      "hash": "c6087805cccc466c",
       "managed": true
     },
     "sova-debug/SKILL.md": {
-      "hash": "212d0d953840909d",
+      "hash": "14e3399d71952381",
       "managed": true
     },
     "sova-decisions/SKILL.md": {
-      "hash": "2a20a03ecaed7a4e",
+      "hash": "2462c4dd7deeb484",
       "managed": true
     },
     "sova-develop/SKILL.md": {
-      "hash": "29f4f90602a678de",
+      "hash": "71e4a52c03336bde",
       "managed": true
     },
     "sova-develop-explain/SKILL.md": {
-      "hash": "d21332d90bcc67c1",
+      "hash": "3290c63e92aded77",
       "managed": true
     },
     "sova-develop-full/SKILL.md": {
-      "hash": "7442861d24121e2a",
+      "hash": "d5a73535a8fdd293",
       "managed": true
     },
     "sova-extract-knowledge/SKILL.md": {
-      "hash": "6ef5c165702c5e1d",
+      "hash": "c27f4638904aee8a",
       "managed": true
     },
     "sova-find-task/SKILL.md": {
-      "hash": "3c85f4f40356a681",
+      "hash": "13bc48b1e682386a",
       "managed": true
     },
     "sova-health-audit/SKILL.md": {
-      "hash": "e99b10f387cc28f6",
+      "hash": "00103afaf9976a61",
       "managed": true
     },
     "sova-ingest-review/SKILL.md": {
-      "hash": "e5196d6a949a7994",
+      "hash": "1a56aef08fa9ed17",
       "managed": true
     },
     "sova-integrate-pr/SKILL.md": {
-      "hash": "6759437850f57c99",
+      "hash": "bfbd1959edbd642b",
       "managed": true
     },
     "sova-issue/SKILL.md": {
-      "hash": "525f6aeb761e3beb",
+      "hash": "b499f281da9c2642",
       "managed": true
     },
     "sova-new-feature/SKILL.md": {
-      "hash": "44aa606d5ce4dad1",
+      "hash": "d18ce1e316870212",
       "managed": true
     },
     "sova-optimize-knowledge/SKILL.md": {
-      "hash": "3d7d472b9fbfdd77",
+      "hash": "4df5cb6cc4ac0fe9",
       "managed": true
     },
     "sova-pr/SKILL.md": {
-      "hash": "3afeeecbef797d66",
+      "hash": "5897b9fc9fc621b5",
       "managed": true
     },
     "sova-rearrange-commits/SKILL.md": {
-      "hash": "5bad2dc22c089148",
+      "hash": "8fbbc795e9d37f19",
       "managed": true
     },
     "sova-research/SKILL.md": {
-      "hash": "f2eceed77642864b",
+      "hash": "37802b95ae462933",
       "managed": true
     },
     "sova-review/SKILL.md": {
-      "hash": "cf56a3c7127f0b8f",
+      "hash": "d2515e9d1081e594",
       "managed": true
     },
     "sova-review-full/SKILL.md": {
-      "hash": "e7329819695b200c",
+      "hash": "afe9bd1175d680e9",
       "managed": true
     },
     "sova-review-pr/SKILL.md": {
-      "hash": "29bdad019bbbb347",
+      "hash": "d34eb7199d8268ef",
       "managed": true
     },
     "sova-simplify/SKILL.md": {
-      "hash": "ef08a2b7c39843d8",
+      "hash": "17f3b67e79e30b38",
       "managed": true
     },
     "sova-spec/SKILL.md": {
-      "hash": "8519b6e423f3671a",
+      "hash": "c86d204cd2367250",
       "managed": true
     },
     "sova-standup/SKILL.md": {
-      "hash": "56e26c6f1164df4b",
+      "hash": "3d795f71f0c7c83b",
       "managed": true
     },
     "sova-status/SKILL.md": {
-      "hash": "bec80a8f048591d0",
+      "hash": "ce3d1cce6eca4e61",
       "managed": true
     },
     "sova-test/SKILL.md": {
-      "hash": "5e1f7545c41b9350",
+      "hash": "985f2fcd03a63eae",
       "managed": true
     },
     "sova-update-docs/SKILL.md": {
-      "hash": "1aecd0c8fb86d90d",
+      "hash": "454bf28987fe516e",
       "managed": true
     }
   }

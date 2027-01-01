@@ -116,4 +116,4 @@ Parse structured review findings from TaskRun records and update agent memory.
 
 - Only record actionable, specific lessons, not generic advice
 - Parse structured data from DB records; do NOT use LLM summarization
-- NEVER use emojis in any output
+- No emojis in any output

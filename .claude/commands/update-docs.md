@@ -27,7 +27,7 @@ CHANGED=$(git diff --name-only $(git merge-base HEAD origin/$BASE)..HEAD)
 echo "$CHANGED"
 ```
 
-Read the project's CLAUDE.md or AGENTS.md to understand documentation conventions and which files track counts.
+Read the project's CLAUDE.md or AGENTS.md, unless it is in your context already, to understand documentation conventions and which files track counts.
 
 ## Phase 2: Verify Structural Counts
 
@@ -69,8 +69,8 @@ Only check docs related to the changed code paths. Skip unchanged areas.
 ## Phase 4: Apply Updates
 
 For each stale doc:
-1. Read the full current file
-2. Identify the specific section(s) that need updating
+1. Find the specific section(s) that need updating
+2. Read those sections and what they refer to
 3. Update only the factual content; never rewrite prose
 4. Preserve the existing format and structure
 
@@ -107,4 +107,4 @@ Report what was updated:
 - **Minimal changes**: don't reorganize or reformat docs that aren't stale
 - **Preserve structure**: match existing format and section headers
 - **Scope-driven**: only check docs related to changed code paths, not the entire project
-- NEVER use emojis in any output
+- No emojis in any output

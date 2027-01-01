@@ -2,119 +2,119 @@
   "version": 1,
   "commands": {
     "address-pr.md": {
-      "hash": "dcfd2930a09fcea6",
+      "hash": "1decd196ddb335ea",
       "managed": true
     },
     "after-merge.md": {
-      "hash": "5dfbef7b1fe07a3a",
+      "hash": "d1edb0b19e73bb39",
       "managed": true
     },
     "agent-readiness.md": {
-      "hash": "f8459204c033d420",
+      "hash": "09c8f5553539f60f",
       "managed": true
     },
     "audit-instructions.md": {
-      "hash": "4eb0023dcd1de6e0",
+      "hash": "2291054e515db717",
       "managed": true
     },
     "debug.md": {
-      "hash": "9d49f724b555f98b",
+      "hash": "8b828a61c75d0510",
       "managed": true
     },
     "decisions.md": {
-      "hash": "ade0f3fedefac247",
+      "hash": "f94c0363968049b0",
       "managed": true
     },
     "develop-explain.md": {
-      "hash": "22f73e385094b293",
+      "hash": "0a5cc173a95bbb8b",
       "managed": true
     },
     "develop-full.md": {
-      "hash": "6f1fccebcbb03864",
+      "hash": "20cc5e2f73a679cb",
       "managed": true
     },
     "develop.md": {
-      "hash": "6b30b2946055de4b",
+      "hash": "17e01ed69fd80afd",
       "managed": true
     },
     "extract-knowledge.md": {
-      "hash": "4b3f54ef82f9e6a8",
+      "hash": "b02b65b78306723f",
       "managed": true
     },
     "find-task.md": {
-      "hash": "2ddfe243b4a0e389",
+      "hash": "5c8129c394acc7d1",
       "managed": true
     },
     "health-audit.md": {
-      "hash": "e5ec86e0cc5f3766",
+      "hash": "c1a96f1e28565481",
       "managed": true
     },
     "ingest-review.md": {
-      "hash": "a6d748f2f242e0f1",
+      "hash": "4acd4562490ac47c",
       "managed": true
     },
     "integrate-pr.md": {
-      "hash": "1d215c2065138e10",
+      "hash": "7df8292be81eadff",
       "managed": true
     },
     "issue.md": {
-      "hash": "dd10cc0dcea4536b",
+      "hash": "216682536018452f",
       "managed": true
     },
     "new-feature.md": {
-      "hash": "1bbfcf2d7ae3e3b6",
+      "hash": "780538244653297b",
       "managed": true
     },
     "optimize-knowledge.md": {
-      "hash": "f430e3dc921dd332",
+      "hash": "e29ee623320f7ce7",
       "managed": true
     },
     "pr.md": {
-      "hash": "2330d2ae32367d89",
+      "hash": "92077d1b6f70c467",
       "managed": true
     },
     "rearrange-commits.md": {
-      "hash": "310421fd241f2c6f",
+      "hash": "c09e1e5c31231062",
       "managed": true
     },
     "research.md": {
-      "hash": "7665c93f7a4beffb",
+      "hash": "7f8344fe5cd288fe",
       "managed": true
     },
     "review-full.md": {
-      "hash": "5b0bda54a9b83688",
+      "hash": "d6baa96df4181153",
       "managed": true
     },
     "review-pr.md": {
-      "hash": "bd05ad70f13cbd33",
+      "hash": "aa5db2dec62a4442",
       "managed": true
     },
     "review.md": {
-      "hash": "4fdff637ce40efd4",
+      "hash": "c798e6962ac1cc20",
       "managed": true
     },
     "simplify.md": {
-      "hash": "d7bd42af73bf7e90",
+      "hash": "754f715c0d437a03",
       "managed": true
     },
     "spec.md": {
-      "hash": "44b14593b0a6cad7",
+      "hash": "de030e0f9e04f7d7",
       "managed": true
     },
     "standup.md": {
-      "hash": "5d5f5ea6784370d5",
+      "hash": "740a09c851cf93e5",
       "managed": true
     },
     "status.md": {
-      "hash": "a311267c5e31c55f",
+      "hash": "27a28d592ecc9ac6",
       "managed": true
     },
     "test.md": {
-      "hash": "57cf3f268a4b2ee0",
+      "hash": "f22c47379b42e999",
       "managed": true
     },
     "update-docs.md": {
-      "hash": "8c91068d366f220e",
+      "hash": "8f403a3ce217493e",
       "managed": true
     }
   }

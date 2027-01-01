@@ -111,4 +111,4 @@ End with questions the user should be able to answer:
 - **Cover trade-offs**: Every approach has pros and cons
 - **Be practical**: Theory should connect to real code
 - **Encourage questions**: Learning is interactive
-- NEVER use emojis in any output
+- No emojis in any output

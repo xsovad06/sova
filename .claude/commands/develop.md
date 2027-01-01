@@ -29,16 +29,16 @@ You are an expert in the project's tech stack (see CLAUDE.md and AGENTS.md for c
 2. **Readability over cleverness**: Code should be instantly understandable
 3. **Match existing patterns**: Use the project's conventions, not generic patterns
 4. **Consistency**: Match existing codebase style exactly
-5. **Testability**: Code MUST be testable; non-negotiable
+5. **Testability**: Code must be testable
 6. **Proper logging**: Add meaningful logs for debugging and monitoring
-7. **Scout rule**: Leave every file you touch better than you found it
+7. **Scope**: Change nothing outside the task (Step 4)
 
 ## Workflow
 
 ### Step 1: Understand the Context
 
 1. Check for an approved spec: look for `.claude/specs/{issue-number}-*.md` (where issue-number matches `$ARGUMENTS` if it's a number). If a spec exists with `Status: approved`, read it and use it as primary task context. The spec's steps, file references, and edge cases take precedence over ad-hoc exploration. When spec context is provided inline (below `$ARGUMENTS`), use it directly. Do NOT re-fetch the raw issue body from the tracker, as the spec already encodes the same intent in distilled form.
-2. Read the project's CLAUDE.md and AGENTS.md for conventions
+2. Read the project's CLAUDE.md and AGENTS.md for conventions, unless they are in your context already
 3. Read agent memory files if they exist:
    - `.claude/agent-memory/MEMORY.md` and `.claude/agent-memory/common-mistakes.md`
    - The cookbook: when `.claude/agent-memory/cookbook/` exists, read its `README.md` index and then only the domain files for the modules this work touches (the whole cookbook is too large to load); otherwise read `.claude/agent-memory/cookbook.md`
@@ -64,20 +64,11 @@ Follow existing codebase conventions:
 - Keep business logic in the appropriate layer (services, not controllers/views)
 - Use existing utilities and helpers: check before creating new ones
 
-### Step 4: Scout Check
+### Step 4: Existing Problems
 
-For every file you touched, scan for pre-existing issues and fix them:
-- Failing or flaky tests in the same test file
-- Lint warnings or type errors in the same module
-- Obvious bugs adjacent to your changes (off-by-one, missing None checks)
-- Stale imports, dead code, or leftover debug prints in the same file
+Change nothing outside the task. An existing problem that makes the task's own checks fail is part of the task: fix it, and say so in the report. Name any other one you notice in the report, with its file and line, and leave its code alone.
 
-Keep scout fixes small and low-risk. Do not refactor entire files; just clean
-up what you see while you are already there. If a scout fix is non-trivial,
-add it to the open issue that already covers its file for the same concern (search
-the tracker first) instead of doing it inline; an issue that only mentions the file does
-not count; file a new issue only when none does.
-Headless runs make no tracker writes: search read-only, note the match in the PR body.
+When one is worth fixing later, add it to the open issue that already covers its file for the same concern (search the tracker first; an issue that only mentions the file does not count); file a new issue only when none does. Headless runs make no tracker writes: search read-only, and also list each problem, with the matching issue if there is one, under `Existing problems:` in the `## Test Failure Evidence` section (Step 7), the one part of the report that an automated pipeline run copies to the PR body. A possible security vulnerability never goes into a PR body or public issue: say there only that one was found, and give the details in the report.
 
 ### Step 5: Project-Specific Build Steps
 
@@ -108,10 +99,10 @@ If any check fails, fix and re-run the whole block above (up to 3 attempts). The
 Before declaring done:
 - [ ] No test you added differs from another only in its values (fold those into one parametrized test), and no test of behavior the change removed is left
 - [ ] All tests pass (or the full check is reported as NOT RUN)
-- [ ] For each test added or changed (a rename, move or reformat does not count), name under a `## Test Failure Evidence` heading in the final report (an automated pipeline run copies that section to the PR body; in a manual run, put it in the PR body yourself) the change to the covered code or content that made it fail on the expected assertion (not a syntax, import or collection error), and confirm that change is reverted and the test passes. A bug-fix test that failed before the fix names the unfixed code; one change may cover several cases if each failed. When you deleted tests, start the section with a `Deleted tests:` list of each one and the behavior the change removed with it. Leave the section out when no test changed and none was deleted
+- [ ] For each test added or changed (a rename, move or reformat does not count), name under a `## Test Failure Evidence` heading in the final report (an automated pipeline run copies that section to the PR body; in a manual run, put it in the PR body yourself) the change to the covered code or content that made it fail on the expected assertion (not a syntax, import or collection error), and confirm that change is reverted and the test passes. A bug-fix test that failed before the fix names the unfixed code; one change may cover several cases if each failed. When you deleted tests, start the section with a `Deleted tests:` list of each one and the behavior the change removed with it. Leave the section out when no test changed, none was deleted and it lists no existing problem (Step 4)
 - [ ] Linter is clean
 - [ ] No debug code or print statements left
-- [ ] No unnecessary changes outside the task scope
+- [ ] No change outside the task (Step 4), and every existing problem you noticed is named in the report
 - [ ] Docs searched (`git grep -n -o -F -e '<name>' -- '*.md'`, then read around each hit) for every name, setting and command the change altered or removed, and stale text updated
 - [ ] New code follows existing patterns exactly
 
@@ -124,7 +115,6 @@ Before declaring done:
 ## Rules
 
 - Follow patterns from the project's existing code and CLAUDE.md/AGENTS.md
-- NEVER use emojis in any output
+- No emojis in any output
 - Do NOT add docstrings, comments, or type annotations to code you didn't change
 - **Comments and docstrings**: say what the code cannot (a reason, a constraint, a non-obvious contract); never restate the code, narrate its history or repeat a project document. A docstring is one line unless the contract needs more.
-- Do NOT refactor or "improve" code outside the scope of the task

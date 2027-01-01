@@ -84,7 +84,7 @@ git log "$FORK_POINT"..HEAD --oneline
 git diff "$FORK_POINT"...HEAD --stat
 ```
 
-`git status --porcelain` and `git diff "$BACKUP"` MUST both print nothing: the rearranged branch must have exactly the tree it had before. If either prints anything, restore the original history and start again from Step 2.3. Restore through the block below, never a bare `git reset --hard`: an edit made while recreating commits in Step 3 exists only in the working tree, not in `$BACKUP`, so the block first commits anything uncommitted to a rescue branch, which you inspect and carry forward:
+`git status --porcelain` and `git diff "$BACKUP"` must both print nothing: the rearranged branch must have exactly the tree it had before. If either prints anything, restore the original history and start again from Step 2.3. Restore through the block below, never a bare `git reset --hard`: an edit made while recreating commits in Step 3 exists only in the working tree, not in `$BACKUP`, so the block first commits anything uncommitted to a rescue branch, which you inspect and carry forward:
 
 ```bash
 BACKUP=<backup branch printed in Step 2>
@@ -153,4 +153,4 @@ git branch -D "$BACKUP"
 - Keep commits small: easier to review and revert
 - Never create standalone doc-count commits (e.g., "docs: update counts"): fold doc/count updates into the commit that introduced the change (the one that added the service, step, test, etc.)
 - Never run tests through `git rebase --exec` or a git hook: git exports `GIT_DIR` there, so a test that runs git can change this repository. Test a commit in a temporary worktree instead
-- NEVER use emojis in any output
+- No emojis in any output

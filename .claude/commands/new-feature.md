@@ -46,13 +46,13 @@ Set up a new feature branch and prepare for development.
 - **Otherwise**, from a checkout on the base branch: `git pull origin "$BASE"`, then `git checkout -b <branch-name>`
 
 ### 3. Review Context
-- Read CLAUDE.md and AGENTS.md for project conventions
+- Read CLAUDE.md and AGENTS.md for project conventions, unless they are in your context already
 - Read agent memory files if they exist (`.claude/agent-memory/`; for a split cookbook in `.claude/agent-memory/cookbook/`, read its `README.md` index and only the relevant domain files)
 - Identify which existing modules/files will be affected
 
 ### 4. Plan
 - Break the feature into concrete implementation tasks
-- Create a TodoWrite list with the tasks
+- Write the tasks down as a checklist
 - Identify any dependencies or prerequisites
 
 ### 5. Report
@@ -70,4 +70,4 @@ Tell the user:
 
 ## Rules
 
-- NEVER use emojis in any output
+- No emojis in any output

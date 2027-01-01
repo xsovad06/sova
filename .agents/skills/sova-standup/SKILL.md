@@ -29,9 +29,9 @@ Generate a quick daily context dump.
    gh issue list --assignee @me --state open --json number,title,labels,milestone
    ```
    Group by status labels (e.g., in-progress, backlog, blocked).
-   If the project uses GitHub Projects:
+   When `sova config get task_source.github_project_number` prints a number other than 0, fetch the board state too, and say so when the call fails:
    ```bash
-   gh project item-list --owner <OWNER> --format json 2>/dev/null || true
+   gh project item-list <NUMBER> --owner <OWNER> --limit 1000 --query 'is:issue is:open' --format json
    ```
 
 4. **Present summary**:
@@ -47,4 +47,4 @@ Generate a quick daily context dump.
 
 ## Rules
 
-- NEVER use emojis in any output
+- No emojis in any output

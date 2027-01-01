@@ -36,8 +36,7 @@ If the issue body already contains a `## Research` section, report "Issue alread
 ### Step 2: Read Project Context
 
 Read whatever exists; skip files that are missing:
-- `CLAUDE.md` and `AGENTS.md` for project conventions
-- `.claude/rules/architecture.md` for component overview and design decisions
+- `CLAUDE.md`, `AGENTS.md` and `.claude/rules/architecture.md` for conventions and design decisions, unless they are in your context already
 - The cookbook for known patterns and past mistakes: the `README.md` index of `.claude/agent-memory/cookbook/` plus the domain files relevant to this task when that directory exists, otherwise `.claude/agent-memory/cookbook.md`; also `.claude/agent-memory/common-mistakes.md` if present
 
 ### Step 3: Explore the Codebase
@@ -53,7 +52,7 @@ Based on the issue, investigate the affected areas. Use file reads, grep, and se
 7. **Check for UI implications**: templates, components, user-facing behavior changes.
 8. **Design implementation approach**: produce a concrete 3-6 step plan referencing specific files.
 
-Be thorough and concrete. Reference actual file paths, function names, and line numbers from your exploration.
+Be concrete: reference actual file paths, function names, and line numbers from your exploration.
 
 ### Step 4: Estimate Complexity
 
@@ -126,7 +125,7 @@ If no such questions exist, omit this section.
 - Question 1: context for why this cannot be determined from code
 ```
 
-Write the updated body back to the tracker. You MUST append the research to the issue description/body, NOT as a comment. The body you write replaces the whole description, so it must be the live original followed by your section, and nothing else:
+Write the updated body back to the tracker. Append the research to the issue description/body, not as a comment. The body you write replaces the whole description, so it must be the live original followed by your section, and nothing else:
 
 - Use a temp file that you create in this step, named for this issue (`mktemp` with the issue number in the template, so a concurrent run never shares a path), and remove it with a `trap` on EXIT. Never reuse, read or edit a temp file this run did not create: a leftover file may hold another issue's body.
 - Run the tracker CLI from the project root (`cd "$(git rev-parse --show-toplevel)"`), so it resolves the right repository.
@@ -190,4 +189,4 @@ Ready for development.
 - Always write research back to the tracker: this is autonomous, not interactive
 - Ground every recommendation in actual code found during Step 3
 - If the issue lacks enough detail, report "needs specification" and stop rather than guessing
-- NEVER use emojis in any output
+- No emojis in any output

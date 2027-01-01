@@ -160,4 +160,4 @@ Print item 4 of the output contract, `Labeled: N  Recorded: M`: `N` counts only 
 
 ## Rules
 
-- NEVER use emojis in any output
+- No emojis in any output

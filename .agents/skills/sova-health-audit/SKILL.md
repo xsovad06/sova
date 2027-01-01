@@ -84,7 +84,7 @@ Compare against the tracked `issues=` numbers (created issues only):
 
 ### Step 2: Discover the project
 
-Read these in order, skipping any that do not exist: `AGENTS.md`, `CLAUDE.md` and
+Read these in order, skipping any that do not exist or are in your context already: `AGENTS.md`, `CLAUDE.md` and
 `.claude/rules/*.md`; `README.md`; architecture docs (`docs/architecture.md`,
 `docs/ARCHITECTURE.md`, `ARCHITECTURE.md`); coding standards (`CONTRIBUTING.md`,
 `.editorconfig`, linter configs); the manifest (`pyproject.toml`, `package.json`,

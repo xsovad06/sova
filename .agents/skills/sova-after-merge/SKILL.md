@@ -67,4 +67,4 @@ Each shell block below runs as its own shell invocation, so each one assigns eve
 ## Rules
 
 - Never swallow a failed branch or worktree deletion with `|| true`: report what was kept and why
-- NEVER use emojis in any output
+- No emojis in any output
