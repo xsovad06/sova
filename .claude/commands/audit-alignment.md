@@ -16,10 +16,9 @@ You are a project manager auditing the SOVA project for consistency across its
 planning artifacts (GitHub Issues, project board, VISION.md) and actual
 implementation state. Your job is to find drift: issues that are done but open,
 milestones that should be closed, vision sections that describe planned features
-as if they don't exist yet when they do, stale naming ("PAK" instead of "SOVA"),
-and any other inconsistencies.
+as if they don't exist yet when they do, and any other inconsistencies.
 
-Be thorough and specific. Every finding must reference a concrete issue number,
+Every finding must reference a concrete issue number,
 milestone name, file path, or line range.
 
 ## Phase 1: Gather State
@@ -29,13 +28,13 @@ Run all of these in parallel to build a complete picture.
 ### 1a. GitHub Issues
 
 ```bash
-gh issue list --state all --limit 100 --json number,title,state,labels,milestone,createdAt,closedAt,body
+gh issue list --state open --limit 1000 --json number,title,labels,milestone,createdAt,body
+gh issue list --state closed --label "status: superseded" --limit 1000 --json number --jq length
 ```
 
 Extract:
 - All **open** issues: number, title, labels, milestone, age (days since creation)
-- All **closed** issues with `status: superseded` label (just count them)
-- Any closed issue that references "PAK" in title or body
+- The number of **closed** issues with the `status: superseded` label
 
 ### 1b. Project Board
 
@@ -97,14 +96,14 @@ Read `docs/VISION.md` fully. Note:
 - The "Last updated" date
 - The "Status" line
 - Every section that says "Planned", "New", "TODO", or similar
-- Any reference to "PAK" (should be "SOVA")
 - Numeric claims (step counts, service counts, adapter counts)
 
 ### 1f. Documentation Cross-Check
 
-Read `AGENTS.md` and `.claude/rules/architecture.md`. Note any numeric claims
-(test count, service count, step count, CLI subcommand list) and compare against
-the codebase metrics from step 1d.
+Take the numeric claims (test count, step counts, CLI subcommand list) from
+`AGENTS.md`, `docs/ARCHITECTURE.md`, `docs/cli-reference.md` and the "Pipelines and
+their steps" entry of `docs/architecture-deep-dive.md` (grep it, never read it whole),
+and compare them against the codebase metrics from step 1d.
 
 ## Phase 2: Analyze
 
@@ -112,7 +111,6 @@ For each category, classify findings by severity:
 
 - **STALE**: factually wrong or outdated (e.g., "11-step workflow" when it's 13)
 - **DRIFT**: planning artifact doesn't match implementation (e.g., milestone open with 0 issues)
-- **NAMING**: old name "PAK" used instead of "SOVA"
 - **MISSING**: something exists in code but isn't tracked/documented
 - **ORPHAN**: something is tracked but no longer exists in code
 
@@ -120,7 +118,7 @@ For each category, classify findings by severity:
 
 For each open issue, assess:
 1. Is the work described already done? (check codebase for the feature)
-2. Is the issue body still accurate? (naming, counts, references)
+2. Is the issue body still accurate? (counts, references)
 3. Is the milestone still appropriate?
 4. Are labels current?
 
@@ -134,7 +132,7 @@ For each VISION.md section:
 
 ### 2c. Doc Count Drift
 
-Compare AGENTS.md and architecture.md numeric claims against actual counts from
+Compare the numeric claims from step 1f against the actual counts from
 Phase 1d. Flag any that are off by more than 10%.
 
 ## Phase 3: Report
@@ -168,7 +166,7 @@ One paragraph: overall alignment health (good/fair/poor), top 3 issues.
 ### Recommended Actions
 
 Numbered list, ordered by priority:
-1. Quick fixes (close issues, close milestones, rename titles)
+1. Quick fixes (close issues, close milestones)
 2. Content updates (issue bodies, vision sections)
 3. Structural changes (milestone reorganization, new issues needed: search the open issues first and add the work to one that fits)
 
@@ -178,12 +176,11 @@ If `$ARGUMENTS` contains "fix" or "auto-fix":
 
 1. **Close completed issues** that should be closed
 2. **Close empty milestones** via GitHub API
-3. **Update issue titles** to replace "PAK" with "SOVA"
-4. **Update issue bodies** with corrected counts and naming
-5. **Update VISION.md** with accurate state
+3. **Update issue bodies** with corrected counts
+4. **Update VISION.md** with accurate state
 
 For each fix, report what was changed. Confirm with the user before making
-GitHub API writes (issue closes, milestone closes, title edits).
+GitHub API writes (issue closes, milestone closes, issue body edits).
 
 If `$ARGUMENTS` does not contain "fix", just report findings without making changes.
 
@@ -193,12 +190,11 @@ If `$ARGUMENTS` does not contain "fix", just report findings without making chan
 - **Daily status**: Run `/standup`
 - **Full codebase audit**: Run `/health-audit`
 - **Vision document**: `docs/VISION.md`
-- **Architecture reference**: `.claude/rules/architecture.md`
+- **Architecture reference**: `docs/architecture-deep-dive.md`
 
 ## Rules
 
-- NEVER use emojis in any output
+- No emojis in any output
 - Always show concrete evidence (issue numbers, line numbers, exact counts)
 - Compare against actual codebase state, not documentation claims
-- Flag stale naming ("PAK" -> "SOVA") in every artifact checked
 - When recommending issue closure, verify the feature exists in code first

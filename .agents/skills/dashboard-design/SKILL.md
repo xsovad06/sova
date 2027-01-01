@@ -209,7 +209,7 @@ Common patterns that reveal AI-generated code:
 | Ghost-card `border-dashed` as "add new" placeholder | Use a proper `.sova-btn` |
 | Identical triplet cards in a row | Vary sizes, use stat cards, or merge into a list |
 | Rainbow tags (4+ hues in one row) | Use Catppuccin semantic colors only |
-| Over-rounded `rounded-3xl` on cards | `rounded-xl` is the SOVA standard |
+| Over-rounded `rounded-3xl` on cards | `rounded-lg` is the SOVA standard (`.sova-card`) |
 | Gratuitous `<hr>` dividers everywhere | Use spacing (margin/padding) for separation |
 | Generic `transition: all` on everything | Specify: `transition-colors`, `transition-opacity` |
 

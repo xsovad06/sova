@@ -34,13 +34,7 @@ SQLAlchemy `JSON` defaults to `none_as_null=False`. Python `None` becomes JSON `
 
 ## Terminal Status Sets
 
-```python
-_TERMINAL = frozenset({TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.REJECTED})  # state machine
-TASK_RUN_TERMINAL = frozenset(
-    {"done", "failed", "rejected", "interrupted", "paused", "awaiting_approval", "stopped"}
-)  # DB queries, sova/core/state.py
-```
-Use `TASK_RUN_TERMINAL` for DB queries. Always guard finalization:
+`TASK_RUN_TERMINAL` (`sova/core/state.py`) is the one set of terminal `TaskRun` statuses: done, failed, rejected, interrupted, paused, awaiting_approval, stopped. Use it in DB queries, and always guard finalization:
 ```python
 if task_run.status in TASK_RUN_TERMINAL:
     return  # don't overwrite, but still update cost

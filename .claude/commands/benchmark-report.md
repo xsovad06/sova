@@ -67,7 +67,7 @@ Compute human idle as the sum of all `human_idle_start` to `human_idle_end` inte
 
 **CI wait time**: sum of intervals from `ci_check_start` to `ci_passed` or `ci_failed`.
 
-**Review rounds**: no longer tracked from JSONL (the `review_start` event was removed from the review commands to avoid duplicating SOVA's own DB-tracked run data; see "Data source note" below). Mark as "N/A" for interactive issues.
+**Review rounds**: "N/A" for interactive issues, unless the file holds `review_start` events (see "Data source note" below).
 
 **Cost**: look for cost data in this priority order:
 1. `session_end` events with `cost_usd` field (from session_end_hook.sh)
@@ -75,13 +75,13 @@ Compute human idle as the sum of all `human_idle_start` to `human_idle_end` inte
 3. `cost_recorded` or `cost` events
 Sum all cost values found. If none exist, mark as "N/A".
 
-**Model**: extract from `model_set` events or `session_end` events with a `model` field. If multiple models were used, list them (e.g., "Opus 4.6 / Sonnet 4.6").
+**Model**: extract from `model_set` events or `session_end` events with a `model` field. If multiple models were used, list them (e.g., "<model A> / <model B>").
 
-**PR number**: no longer tracked from JSONL (the `pr_created` event was removed from `pr.md` for the same reason). Mark as "N/A" for interactive issues; LOC and Files columns (which depend on the PR number) follow the existing "unknown PR number -> N/A" handling in Step 4.
+**PR number**: "N/A" for interactive issues, unless the file holds a `pr_created` event; LOC and Files columns (which depend on the PR number) follow the existing "unknown PR number -> N/A" handling in Step 4.
 
 Collect all extracted metrics into a structured list of interactive issues.
 
-**Data source note**: `pr_created` and `review_start` events may still be present in JSONL files logged before this change. Use them opportunistically when they exist in a given `issue-{N}.jsonl` file, but do not treat their absence as an error.
+**Data source note**: the commands write no `pr_created` or `review_start` event, since SOVA's database records its own runs. Older `issue-{N}.jsonl` files can hold them: use them when they are there, and never treat their absence as an error.
 
 ### Step 3: Collect SOVA Autonomous Data (DB)
 
@@ -301,7 +301,7 @@ If `--update-docs` was used, add: `Written to docs/benchmark-results.md`.
 
 ## Rules
 
-- NEVER use emojis in any output
+- No emojis in any output
 - Use "N/A" for any missing data point, never leave cells empty or show errors
 - All times in minutes, rounded to nearest integer
 - All costs in USD with 2 decimal places (or 6 for small values under $0.01)
