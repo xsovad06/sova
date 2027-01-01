@@ -21,7 +21,7 @@ Invoke this skill when:
 
 Determine which templates to audit:
 - **Full audit**: All templates in `sova/dashboard/templates/` and `sova/dashboard/static/`
-- **Targeted audit**: Specific templates (e.g., `agents.html`, `queue.html`)
+- **Targeted audit**: Specific templates (e.g., `work.html`, `queue.html`)
 - **Diff audit**: Only templates changed in the current branch (`git diff --name-only main -- sova/dashboard/templates/ sova/dashboard/static/`)
 
 ### Step 2: Read References
@@ -83,7 +83,7 @@ grep -rn --include='*.html' -E "'&#x2[0-9a-fA-F]{3};|&rarr;|&larr;|&check;|\\\\u
 
 Static grep checks and code reading cannot catch browser-only bugs (layout timing, focus handling, JS runtime errors): a change can look correct on review and still be completely broken in the browser. Before signing off on a frontend/dashboard PR:
 
-- Start the dashboard and load the affected page(s). Do not start or stop the user's own `make dev` instance: if it's already running, use it; otherwise start an isolated instance on an alternate port (e.g. `uvicorn sova.dashboard.app:create_app --factory --port 8112`).
+- Start the dashboard and load the affected page(s). Do not start or stop the user's own `make dev` instance: if it's already running, use it; otherwise start one from this checkout for a throwaway project on a spare port (`PROJ=$(mktemp -d) && echo "$PROJ" && git -C "$PROJ" init -q && env -u SOVA_DATABASE_URL python3 -m sova dashboard --project "$PROJ" --port 8112`), and when you are done stop it and delete the directory it printed. Never start one on this project's own directory or database (`SOVA_DATABASE_URL` wins over `--project`, so the command clears it): a second server on the same database can take over, and on exit stop, the agents of the running one.
 - Exercise the actual golden path the PR touches (click through it, don't just look at it).
 - If the PR claims "manually verified," verify independently anyway.
 
@@ -126,7 +126,7 @@ For each template in scope, check:
 |-------|-----------------|----------|
 | **Icon system** | Using `{{ icon("name") }}` not inline SVG or ASCII? | High |
 | **Button variants** | Only `.sova-btn-primary|success|danger|warning|purple|secondary|ghost` used? | High |
-| **Badge shapes** | `rounded-full` for indicators, `rounded` for buttons? | Medium |
+| **Badge shapes** | `.sova-badge` (the tag form) for state indicators, `rounded-full` for other read-only pills, `rounded` for buttons? | Medium |
 | **Phone widths** | No sideways scroll and no label outside its card at 375 and 425 px? | High |
 | **Tooltip system** | `data-tooltip` not native `title` attribute? | Medium |
 
@@ -170,23 +170,23 @@ Report findings as a structured list, grouped by severity:
 **Date**: [date]
 
 ### Critical (must fix before merge)
-1. **[file:line]** [issue description] -- [fix suggestion]
+1. **[file:line]** [issue description]: [fix suggestion]
 
 ### High (fix in this PR if touched, otherwise create issue)
-1. **[file:line]** [issue description] -- [fix suggestion]
+1. **[file:line]** [issue description]: [fix suggestion]
 
 ### Medium (fix when next touching this template)
-1. **[file:line]** [issue description] -- [fix suggestion]
+1. **[file:line]** [issue description]: [fix suggestion]
 
 ### Low (nice to have)
-1. **[file:line]** [issue description] -- [fix suggestion]
+1. **[file:line]** [issue description]: [fix suggestion]
 
 ### Summary
 - Total findings: N
 - Critical: N | High: N | Medium: N | Low: N
 - Templates audited: N
 - Templates clean: N
-- Live-verified in browser: yes/no (see Step 3.5) -- if no, say why and flag the audit as incomplete
+- Live-verified in browser: yes/no (see Step 3.5); if no, say why and flag the audit as incomplete
 ```
 
 Do NOT auto-fix findings. Report them for human review. The user decides which to address.

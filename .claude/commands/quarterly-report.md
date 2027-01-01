@@ -114,4 +114,4 @@ In-progress work continuing into the next quarter.
 - No emojis or icons. Professional plain text only.
 - Use concrete numbers, not vague qualifiers.
 - Connect work to business outcomes, not just activity.
-- Keep the executive summary under 5 sentences.
+- Keep the executive summary to 3-5 sentences.
