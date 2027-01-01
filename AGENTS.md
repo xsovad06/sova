@@ -12,8 +12,8 @@ SOVA (Software Orchestration Via Agents) is a standalone application that any so
 | `AGENTS.md` | Cross-cutting conventions for all AI tools (this file) |
 | `README.md` | Project overview, installation, usage |
 | `docs/VISION.md` | Product vision and roadmap |
-| `.claude/rules/architecture.md` | Project structure, key paths, design decisions |
-| `docs/architecture-deep-dive.md` | On-demand: full component, module and decision entries (with the decision index); architecture.md keeps one line each |
+| `.claude/rules/architecture.md` | Code rules per component, with pointers to their full entries |
+| `docs/architecture-deep-dive.md` | On-demand: how each component and module works, and why (with the decision index) |
 | `.claude/rules/bash-patterns.md` | Shell scripting conventions and gotchas |
 | `.claude/rules/workflow.md` | Development workflow and task finding |
 | `docs/model-selection-architecture.md` | LLM model routing, provider abstraction, model discovery/enumeration, design details |
@@ -40,7 +40,7 @@ SOVA (Software Orchestration Via Agents) is a standalone application that any so
 
 ## Project Structure
 
-Top level only (full tree, full entry: docs/ARCHITECTURE.md, "Project Structure"; components: `.claude/rules/architecture.md`).
+Top level only (full tree, full entry: docs/ARCHITECTURE.md, "Project Structure"; components: `docs/architecture-deep-dive.md`).
 
 ```
 sova/                  # Python package under an import-linter contract (docs/architecture-deep-dive.md, "Target layout")
@@ -49,7 +49,7 @@ sova/commands/data/    # canonical commands, skills, guidelines, personas: edit 
 .agents/skills/        # rendered copy Codex loads (make skills-render)
 plugins/sova/          # generated Claude Code plugin (make marketplace)
 invariants/            # pre-push and CI constraint checks (bash)
-tests/                 # pytest suite (16200+ tests)
+tests/                 # pytest suite (16300+ tests)
 .githooks/  .github/scripts/  knowledge/  templates/  deploy/  docs/  assets/
 ```
 
@@ -65,7 +65,6 @@ This project uses **GitHub Issues** with a project board.
 1. Pick an open issue
 2. Create feature branch: `feat/<name>`, `fix/<name>`, or `refactor/<name>`
 3. Develop using TDD approach (`/develop`, `/test`)
-4. After merge: run `/after-merge`
 
 ## Key Conventions
 
@@ -119,7 +118,7 @@ This project uses **GitHub Issues** with a project board.
 - `README.md`: update when project structure, features, usage, or commands change
 - `CLAUDE.md`: update when run commands, knowledge tiers, or workflow change
 - `AGENTS.md`: update when conventions, testing, or tooling change
-- `.claude/rules/architecture.md`: update when components, config, or design decisions change
+- `docs/architecture-deep-dive.md`: update when components, config, or design decisions change; `.claude/rules/architecture.md` gets a line only for a rule an agent would otherwise break
 - `docs/VISION.md`: update when roadmap phases change
 - Keep docs concise: document what exists, not plans
 - The `/review` command checks doc freshness automatically: stale docs score 4/10+
@@ -181,7 +180,7 @@ Agents chain autonomously (Developer -> Reviewer -> Developer -> Reviewer); `pip
 
 ## Development Workflow
 - **Before any push**: ask the user for explicit approval
-- **After any merge**: run `/after-merge` (pull main, delete branches, clean worktrees)
+- **After a merge made outside `/integrate-pr`**: run `/after-merge` (pull main, delete branches, clean worktrees)
 - **Before creating PR**: run `/review` (lint, test, review changes)
 - **Commits**: tidy them with `/rearrange-commits` before pushing
 

@@ -6,12 +6,13 @@
 | **Server** | `sova server start\|stop\|restart\|status\|digest\|install-service` |
 | **Setup** | `sova install <path>`, `sova setup <path>`, `sova uninstall <path>`, `sova init-db`, `sova doctor` |
 | **PR Ops** | `sova address-pr <pr>`, `sova maintain-pr <pr>`, `sova review-pr <pr>`, `sova linked-issues <pr> [--apply \| --mark-in-review]`, `sova pr-verdict <pr>`, `sova handoff-summary --source command:<name> --pr <pr>` (closing run summary, from stdin), `sova merge-subject <pr>`, `sova finish-address <pr> [--list \| --dispositions <file> [--amend-round] \| --wait-ci] [--allow-dismiss <review id>]` (the /address-pr writer of replies, resolutions, the summary and bot-review dismissals), `sova pr wait-ci [<pr>] [--failure-logs \| --push-checks] \| mergeability <pr> \| revert-gate <pr> \| revert-audit <pr> \| dropped-files <pr> <base> \| change-requests <pr> --head <sha> \| merge <pr> --match-head <sha> \| post-merge <pr> \| base \| check-text --body-file <file> \| title-scope <title> \| set-body <pr> --file <file>` (the mechanical `/pr` and `/integrate-pr` phases, one verdict line and exit code each; `title-scope` prints the title with a scope that covers the branch's deletions; `set-body` is the only way `/address-pr` changes a PR body: it refuses an empty file or a body that drops a closing link, then reads the body back) |
-| **Monitor** | `sova status`, `sova costs`, `sova briefing` ([setup](awareness-setup.md)), `sova config`, `sova dashboard` |
+| **Monitor** | `sova status`, `sova costs`, `sova briefing` ([setup](awareness-setup.md)), `sova config` (`get`, `set`), `sova supervisor status\|poll`, `sova dashboard` |
 | **Knowledge** | `sova assess set\|get\|clear <issue>` |
 | **Commands** | `sova commands list\|diff\|update\|sync` |
 | **Review retro** | `sova retro record <pr> [--force]`, `sova retro backfill [--dry-run]`, `sova retro report [--since YYYY-MM]`, `sova retro top-rules [--limit N] [--since YYYY-MM]` (the most repeated rules as JSON, read by `/review` and `/review-pr`): which recorded rules (bold-labelled bullets in AGENTS.md, CLAUDE.md, `.claude/rules/`, common-mistakes.md) each merged PR's review findings repeat, per month |
 | **MCP** | `sova mcp serve` (blocking command tools, plus operator tools that drive a running `sova server`: status, pending handoffs and plan, start, stop, resume, handoff dismiss and action, plan approve and skip) |
-| **Maintenance** | `sova cleanup` |
+| **Maintenance** | `sova cleanup`, `sova db status\|backup\|restore` |
+| **For the commands** | `sova checks should-skip\|record\|prose\|turn` (check reuse, comment length, one full check at a time), `sova board add <issue-url>`, `sova audit report-path\|disclosure` (the `/health-audit` safety checks) |
 
 Run `sova --help` for the full list.
 

@@ -2,9 +2,9 @@
 
 Per issue #1131, the surface is defined as CLAUDE.md + AGENTS.md + every
 `.claude/rules/**/*.md` file (none of them path-scoped today, so every file in
-that directory tree counts, subfolders included). Issue #1338 lowered the combined budget from 100,000
-to 60,000 characters and added a cap per file, so one file cannot absorb the
-whole allowance. On-demand reference material (`docs/*.md`,
+that directory tree counts, subfolders included). Each file also has a cap of its
+own, so one file cannot absorb the whole allowance. Issues #1338 and #1787 lowered
+both to just above the sizes they left behind. On-demand reference material (`docs/*.md`,
 `.claude/agent-memory/`) is excluded by construction: relocating narrative and
 incident history there is the intended mechanism for staying under budget,
 not a loophole for this test to flag. What stays behind is a short rule line
@@ -25,7 +25,7 @@ from pathlib import Path
 from sova.utils.files import read_text_or_none
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-_BUDGET_CHARS = 60_000
+_BUDGET_CHARS = 43_000
 _ARCHITECTURE_RULES = _REPO_ROOT / ".claude" / "rules" / "architecture.md"
 _DEEP_DIVE = _REPO_ROOT / "docs" / "architecture-deep-dive.md"
 _GUIDELINES_DIR = _REPO_ROOT / "sova" / "commands" / "data" / "guidelines"
@@ -35,9 +35,9 @@ _GUIDELINES_DIR = _REPO_ROOT / "sova" / "commands" / "data" / "guidelines"
 _FILE_CAPS = {
     "CLAUDE.md": 8_000,
     "AGENTS.md": 15_000,
-    ".claude/rules/architecture.md": 20_000,
-    ".claude/rules/bash-patterns.md": 8_000,
-    ".claude/rules/workflow.md": 8_000,
+    ".claude/rules/architecture.md": 7_000,
+    ".claude/rules/bash-patterns.md": 5_500,
+    ".claude/rules/workflow.md": 7_700,
 }
 _DEFAULT_RULES_CAP = 8_000
 _GUIDELINE_FILE_CAP = 3_500

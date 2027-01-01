@@ -26,9 +26,6 @@ sova server status                  # Is the server running?
 sova server digest --hours 24       # Show activity summary
 sova server install-service --type systemd  # Install as system service
 
-# Dashboard (shortcut)
-make serve                          # Start web UI at http://localhost:8111
-
 # Development
 make check                          # Run all linters + tests (same pytest invocation as CI via make test-ci; see docs/testing-guidelines.md)
 make check-fast                     # Linters + the tests the change selects; the whole suite stays in make check, the develop gate, /pr and CI (full-ci label on a PR; push to main)
@@ -95,7 +92,7 @@ RTK compresses bash output and Headroom compresses broader context; both are opt
 - `CLAUDE.md`: This file (Claude Code-specific)
 - `AGENTS.md`: Cross-cutting conventions for all AI tools
 - `.claude/rules/*.md`: Modular knowledge files:
-  - `architecture.md`: Project structure, key paths, design decisions
+  - `architecture.md`: Code rules per component, with pointers to their full entries
   - `bash-patterns.md`: Shell scripting conventions and gotchas
   - `workflow.md`: Development workflow, command maintenance, issue state
 - `.claude/commands/*.md`: Workflow commands (on-demand, loaded via `/command`)
@@ -119,4 +116,4 @@ RTK compresses bash output and Headroom compresses broader context; both are opt
 
 - Do NOT include "Generated with Claude Code" in PR descriptions
 - Always run `shellcheck` on changed bash scripts before creating commits
-- NEVER use emojis in any output
+- No emojis in any output

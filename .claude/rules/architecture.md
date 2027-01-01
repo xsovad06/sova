@@ -1,82 +1,49 @@
 # Architecture
 
-## Component Overview
+The rules an agent would otherwise break, one line each. How the parts work is in `docs/architecture-deep-dive.md` (one entry per topic: grep it, never read it whole) and the directory tree in `docs/ARCHITECTURE.md`.
 
-SOVA has four main components:
-
-### 1. CLI (`sova/cli/`)
-- Typer CLI, entry point `sova` (via pyproject.toml)
-- Subcommands: `run`, `watch`, `parallel`, `triage`, `harden`, `install`, `setup`, `uninstall`, `dashboard`, `server`, `commands`, `status`, `costs`, `cleanup`, `doctor`, `address-pr`, `maintain-pr`, `review-pr`, `linked-issues`, `pr-verdict`, `merge-subject`, `finish-address`, `handoff-summary`, `init-db`, `config` (show, `get`, `set`), `mcp`, `supervisor`, `briefing`, `assess` (`set`, `get`, `clear`), `db` (`status`, `backup`, `restore`), `checks` (`should-skip`, `record`, `prose`, `turn`), `board` (`add`), `audit` (`report-path`, `disclosure`), `retro` (`record`, `backfill`, `report`, `top-rules`), `pr` (the `/pr` and `/integrate-pr` phases, one verdict each)
-- Registered in `sova/cli/app.py`, implementations in `sova/cli/commands/`
-
-### 2. Agent Core (`sova/core/`, `sova/roles/`)
-- `core/workflow.py` (WorkflowEngine): executes step pipelines with DB persistence (TaskRun, StepExecution, FailureRecord)
-- `core/state.py`: 20-state TaskStatus StrEnum, source of `TASK_RUN_TERMINAL` (no transition validation)
-- `core/context.py`: ExecutionContext dataclass threading state through steps
-- `core/output.py`: OutputWriter for per-run DB-backed output (timed flush), read_lines, retention cleanup
-- `core/steps/`: 31 BaseStep implementations with execute/validate_output/verify_output/can_skip. Three pipeline variants:
-  - **Developer pipeline** (21 steps): sync -> assess -> create_worktree -> capture_baseline -> develop -> check_new_code -> check_new_code_rules -> commit -> validate -> review -> address_review -> revalidate -> push -> create_pr -> post_review_summary -> wait_for_external_reviews -> address_external_findings -> monitor_ci -> address_sonarcloud_findings -> confidence_score -> handoff_to_reviewer. (full entry: docs/architecture-deep-dive.md, "The first review runs before the first push")
-  - **Address-review pipeline** (12 steps): ensure_worktree -> rebase -> address_review -> rearrange_commits -> validate -> push -> resolve_review_threads -> refresh_pr_body -> monitor_ci -> address_sonarcloud_findings -> resolve_external_reviews -> handoff_to_reviewer. With Codex, dashboard `/address-pr` runs it and SOVA owns Git and validation (`docs/codex-runtime-setup.md`).
-  - **Researcher pipeline** (3 steps): fetch_task -> research -> spec
-- `core/agent_dispatch.py`: dispatch boundary between the text-only LLMProvider path and AgentRuntime. A step declaring `requires_tools = True` dispatches through `get_runtime()` and fails fast when that runtime is unusable, never degrading to a provider that cannot edit files. Every step that edits the worktree sets the flag; `ResearchStep` does not, and on a text-only provider runs a read-only agent through `dispatch_runtime_prompt()` and writes the section itself (full entry: docs/architecture-deep-dive.md, "Agent dispatch boundary").
-- `roles/`: AgentRole ABC with 5 implementations: triage, researcher, developer, reviewer, planner
-- **The planner is one checked model call**: it orders every open issue for a Work page card that never starts an agent (full entry: docs/architecture-deep-dive.md).
-- `roles/dispatcher.py`: routes tasks to appropriate roles based on state; roles are the built-in ones only, resolved without the database
-- **Role chaining**: Developer -> Reviewer -> Developer runs autonomously by default (budget below, toggles under Handoff system). Issue stays `IN_REVIEW` until a human merges via `/integrate-pr` (full entry: docs/architecture-deep-dive.md).
-- **Address-review budget is a resolver state, not a separate gate**: `resolve_next_action()`'s `review_budget_exhausted` rule counts completed `sova-addressed` cycles against `pipeline.max_address_review_cycles` ahead of the verdict and thread rules (conflict, draft and CI win; findings a cycle left for the operator, `PR_NEEDS_DECISION`, too) and gives `PR_REVIEW_EXHAUSTED` with Integrate; an unreadable history or a pending bot re-review holds (full entry: docs/architecture-deep-dive.md).
-- **A re-review judges only what changed**; a claimed fix must name a changed file, and `review.final_fix_pass` fixes an approval's advisory findings once (full entry: docs/architecture-deep-dive.md).
-- **Step gate checks (two-phase)**: a fast structural `validate_output()` (`validation.gate_timeout`), then an optional heavyweight `verify_output()` (only `ValidateStep` overrides it). `validate_output()` checks every form of change (unstaged, staged, commits ahead of base, untracked); a step with no artefact sets `BaseStep.no_artifact`, else the base gate fails (full entry: docs/architecture-deep-dive.md).
-- **Context persistence at step boundaries**: `_sync_task_run_context()` persists `worktree_path`, `branch_name` and `pr_number` to the TaskRun after every step, so resume can restore them (full entry: docs/architecture-deep-dive.md).
-
-### 3. Dashboard (`sova/dashboard/`)
-- Python/FastAPI web UI, app factory `create_app(project_dir=None)`
-- Jinja2 templates + Tailwind CSS (prebuilt via `make css`), Catppuccin dark theme
-- 22 templates: phone, work, run_detail, lifecycle, costs, pr_metrics, queue, reliability, specs, settings, connections, setup, home, style_guide, commands, spec, base, supervisor, fleet, oversight, briefing, dependency_health
-- **Design system**: CSS variables (Catppuccin Mocha) in `static/style.css`, Tailwind config in `tailwind.config.js` (repo root), SVG icon macro in `_icons.html`, component macros in `_components.html`. Run `make css` after adding or removing Tailwind classes in templates/JS (the prebuilt `static/tailwind.min.css` is checked in, not built by CI)
-- 32 router modules under `/api` (a hub: `/p/{slug}/api` only, except the global `fleet_manager` and `setup.router`; A2A at `/a2a`, a hub's at `/p/{slug}/a2a`). Module list and mounting: docs/api-contracts-guidelines.md, "Router Organization"
-- Flat modules in `services/` (list the directory); routers only translate HTTP, and a service never imports `app.py` or a router (full entry: docs/architecture-deep-dive.md, "Dashboard services"). Session rule: docs/database-guidelines.md, "Session Ownership"
-- Old pages (agents, dashboard, overview, control, runs, tasks, logs, memory) redirect to the current equivalent (work); the Memory API and CLI are gone (docs/database-guidelines.md, migration 044)
-- **Navigation**: `navigation.py` feeds the sidebar (five pages, a "More" group open on a child page or by `sova.sidebar.moreOpen`) and, under 768 px, the phone shell (full entry: docs/design-system.md, "Phone Shell")
-- **Settings page**: a section list (`settings_meta.SECTIONS`, every group in exactly one section) with search, Changed only and Reset to default (`POST /settings/config/reset`); a save re-renders only that key's rows, never a widget (full entry: docs/architecture-deep-dive.md).
-- **Script layout**: shared classic scripts in `static/js/core/`, ES modules elsewhere (full entry: docs/design-system.md, "Script Layout").
-- **Page modules**: every page's script is ES modules under `static/js/pages/<page>/`, started by its `index.js` (the Work page's also loads `agents/`; phone Home reuses `work/header.js`, `work/search.js`), each exporting `init()`; `actions.js` dispatches clicks (`data-action`, no inline `onclick`), and server values come in one page-data block. Cross-module state goes through functions or getters, never a mutated or exported `var`. `tests/test_dashboard_agents_modules.py` guards the wiring (full entry: docs/architecture-deep-dive.md, "Phone page").
-- **One socket per tab**: the sidebar, the Work, Supervisor and run page modules all subscribe to the single `/ws/agents/status` socket through `subscribeSovaSocket()` (`core/socket.js`, which `createSovaStatusChannel()` wraps), never a `new WebSocket()` of their own. The socket closes while the tab is hidden and the last unsubscribe closes it; each subscriber's `onFallbackPoll` (30 s unless it passes `pollIntervalMs`) runs only while it is down and `onOpen` is its catch-up fetch. `_ConnectionManager` (`routers/agents.py`) runs one producer per project that also pushes `activity` and `handoff` when changed and forwards `feed` events (process-wide; project context: docs/performance-guidelines.md). `GET /agents/work-items`, `GET /work/board` and the project-wide `GET /handoff` answer from a last-result snapshot (`services/snapshot_service.py`), so a lapsed TTL never blocks a request on GitHub (rebuilds and message types: docs/api-contracts-guidelines.md, "Status Socket Messages"; polling policy: docs/performance-guidelines.md, "Dashboard Polling Intervals").
-- **Labels and colours have one source**: `sova.work.display` labels and colours the values pages show; states resolve per row (`state_label()`, `state_color()`), the rest is emitted once as `window.SOVA_DISPLAY` (`displayEntry()`); the client keeps no copy of its tables (full entry: docs/architecture-deep-dive.md).
-- **The Work board puts every issue in one stage, and pruning the queue needs no supervisor**: `work_stage()` owns precedence (done, running, review, needs, the lanes, blocked, queued, next); an active rebase enters Running. A lane (`issue_lane()`) ignores dependencies. `build_board()` ranks Up next after Mine filtering, prunes closed queue entries (never adds one) and limits hiding to Up next. Jira PRs require a full project key. The page draws the payload's `columns` (full entry: docs/architecture-deep-dive.md).
-- **An open decision is a prompt file, and an interactive card starts a conversation, never an agent, until it has a PR**: `/decisions` writes them, `decision_files.py` puts them on cards (full entry: docs/architecture-deep-dive.md).
-- **Conversation tabs: read-only agent turns in the feed panel** (full entry: docs/architecture-deep-dive.md).
-- **The feed narrates, the run history records**: `GET /feed/activity`, worded in `feed_narration.py` (no model call), links each line to the Work history (full entry: docs/architecture-deep-dive.md, "Chat-style activity cockpit").
-- **Every board action shows its running state and result on its card**: `runTrackedAction()` plus `action_registry` (full entry: docs/architecture-deep-dive.md).
-- **Each kind of run has one name and colour**: `sova.work.display.RUN_ACTIONS` (via `run_action(role, variant)`) names every kind of run, and `base.html` emits it in `window.SOVA_DISPLAY` for `formatRole()`/`roleColor()`; `GET /work/history`'s SQL action filter must agree with it (full entry: docs/architecture-deep-dive.md).
-- **Shared client helpers have one definition each**: `escapeHtml`, `esc`, `timeAgo`, `setText`, `renderSectionError` and `statusBadge` live in `js/core/` only, and nothing calls them before load (`tests/test_dashboard_agents_modules.py` checks both; full entry: docs/architecture-deep-dive.md).
-- **Route failures have one handler**: `create_app()`'s catch-all returns a fixed 500, and no error rides in a 200 body (full entry: docs/error-handling-guidelines.md, "Dashboard Route Failures").
+## Agent Core (`sova/core/`, `sova/roles/`)
+- **A step that edits the worktree sets `requires_tools = True`** and dispatches through `get_runtime()`; it fails fast when that runtime is unusable and never degrades to a text-only provider (full entry: docs/architecture-deep-dive.md, "Agent dispatch boundary").
+- **Step gate checks (two-phase)**: `validate_output()` is fast and checks every form of change (unstaged, staged, commits ahead of base, untracked); heavy checks go in `verify_output()`. A step with no artefact sets `BaseStep.no_artifact`, else the base gate fails (full entry: docs/architecture-deep-dive.md).
+- **Context persistence at step boundaries**: what a later step or a resume needs goes through `_sync_task_run_context()` (full entry: docs/architecture-deep-dive.md).
+- **Address-review budget is a resolver state, not a separate gate**: change `resolve_next_action()`, never add a second check (full entry: docs/architecture-deep-dive.md).
 - **Automatic work leaves another login's PR or issue alone, through one ownership check**: `core/ownership.py:check_ownership()` gates the supervisor and `autonomous=True` starts (default); a person's start goes ahead; unknown owner fails open (full entry: docs/architecture-deep-dive.md).
-- **Multi-agent control**: concurrent agents per project with slot limits; `start_agent()` and `start_command()` both call `_check_issue_conflict()`, which rejects a same-issue duplicate found in memory or in the DB (alive PID) and is skipped under `force=True` (full entry: docs/architecture-deep-dive.md).
-- **Batch operations**: triage/harden many issues concurrently (`asyncio.Semaphore`, `DEFAULT_CONCURRENCY`) with one progress bar (full entry: docs/architecture-deep-dive.md).
-- **Conversations propose, users confirm**: `sova_propose_action` stores a proposal; confirm claims it once and runs it only on an unchanged preview fingerprint (full entry: docs/architecture-deep-dive.md, "Conversation actions").
-- **Handoff system**: agents write `.claude/agent-control/handoff.json`; `_process_auto_handoff()` (`sova/runs/handoff.py`) auto-triggers `auto_execute=True` actions after agent exit, per `pipeline.auto_handoff` / `pipeline.auto_address_review` (full entry: docs/architecture-deep-dive.md).
-- **Claude command execution**: `sova.runs.lifecycle.start_command()` runs Claude Code commands from handoff actions
-- Tests: `tests/test_*_api.py`, `tests/test_agent_*.py`, `tests/test_dashboard_app.py` (pytest + httpx ASGITransport, in-memory SQLite), via `make test-py`
 
-### 4. Scheduler (`sova/scheduler/`)
-- `watch.py` (WatchLoop): automatic pickup, off unless `server.scheduler_enabled`; holds untrusted origins and unapproved specs, starts only via `start_agent()` (full entry: docs/architecture-deep-dive.md, "WatchLoop (`watch.py`)").
-- `server.py` (SOVAServer): combined dashboard + scheduler in one process; the scheduler endpoints and `/api/health` (which reports `degraded` when the watch loop or a hub daemon stalls, and `restart_required`, a moved checkout HEAD, which holds automatic starts) live here, not in dashboard routers (full entry: docs/architecture-deep-dive.md, "SOVAServer (`server.py`)").
-- Deploy: systemd unit, launchd plist and a newsyslog reference under `deploy/`; `ReadWritePaths` must list the whole project dir, the unit is `Type=notify` with `KillMode=process` so a restart leaves agents for the next server to adopt (`recovery.kill_orphans` opts into killing), and its terminal says what happened in plain sentences (`log_sentences.py`) (full entry: docs/architecture-deep-dive.md, "Deploy").
-- CLI: `sova server start/stop/status/restart/digest/install-service`
+## Dashboard (`sova/dashboard/`)
+- **Design system**: colours, spacing and components come from `static/style.css` variables and the macros in `_components.html`; run `make css` after adding or removing a Tailwind class, since CI does not build the checked-in `static/tailwind.min.css` (full entry: docs/design-system.md, "SOVA Design System").
+- **Dashboard services**: routers only translate HTTP, and a service never imports `app.py` or a router (full entry: docs/architecture-deep-dive.md). Routers mount under `/api`, in a hub under `/p/{slug}/api` only (exceptions: docs/api-contracts-guidelines.md, "Router Organization"); the scheduler's endpoints live in `sova/scheduler/server.py`.
+- **Route failures have one handler**: `create_app()`'s catch-all returns a fixed 500, and no error rides in a 200 body (full entry: docs/error-handling-guidelines.md, "Dashboard Route Failures").
+- **Page modules**: a page's script is ES modules under `static/js/pages/<page>/`, started by its `index.js`; `actions.js` dispatches clicks (`data-action`, no inline `onclick`), server values come in one page-data block, and cross-module state goes through functions, never an exported `var` (full entry: docs/architecture-deep-dive.md).
+- **One socket per tab**: subscribe with `subscribeSovaSocket()` (`core/socket.js`), never a `new WebSocket()`; `onFallbackPoll` runs only while the socket is down (full entry: docs/architecture-deep-dive.md).
+- **Labels and colours have one source**: `sova.work.display` (client: `displayEntry()` on `window.SOVA_DISPLAY`); states resolve through `state_label()` and `state_color()`, and no page keeps its own table (full entry: docs/architecture-deep-dive.md).
+- **Each kind of run has one name and colour**: `sova.work.display.RUN_ACTIONS` via `run_action(role, variant)`; `GET /work/history`'s SQL filter must agree with it (full entry: docs/architecture-deep-dive.md).
+- **Shared client helpers have one definition each**, in `js/core/` only (`escapeHtml`, `timeAgo`, `setText`, `renderSectionError`, `statusBadge`), and nothing calls them before load (full entry: docs/architecture-deep-dive.md, "Shared client helpers have one definition each").
+- **Every board action shows its running state and result on its card**: use `runTrackedAction()` (full entry: docs/architecture-deep-dive.md).
+- **Navigation**: a new page goes in `NAV_PAGES` (`navigation.py`), which feeds the sidebar and the phone shell (full entry: docs/design-system.md, "Phone Shell").
+
+## Config System (`sova/config/`)
+- **Settings metadata registry**: every config field in `models.py` also has a `SettingMeta` in `settings_meta.py` (`requires_restart=True` when only a server start reads it); a new group also goes in `GROUPS`, `GROUP_ORDER` and one of `SECTIONS` (full entry: docs/architecture-deep-dive.md, "New config sections need two registrations").
+- **Enumerable settings** (`SettingMeta.options_source`): a setting whose values are only known at runtime, such as a model, sets `options_source` (`"llm"` or `"runtime"`), not a static `options` tuple (full entry: docs/architecture-deep-dive.md).
+- **`load_config()` is cached**: call `invalidate_config_cache()` after a committed settings write (full entry: docs/database-guidelines.md, "Config Cache").
+- **DB URL**: one database per project, never shared (full entry: docs/architecture-deep-dive.md).
+- **Check worker cap**: a check SOVA spawns gets its environment from `scrub_check_env()` (git only: `scrub_orchestrator_env()`), which sets the pytest worker count for this agent (full entry: docs/testing-guidelines.md, "Running Tests").
 
 ## Model Selection System
+- **Always pin explicit model IDs, never bare aliases** (`opus`, `sonnet`, `haiku`) in `agent.model`, `roles.*_model`, `oversight.analysis_model` and `agent.fallback_models`: an alias can move to a model that is unavailable on Vertex (full entry: docs/model-selection-architecture.md, "Routing and Discovery Summary").
 
-Routing is config-driven (`llm.routing.{task_type}`, `llm.routing.{tier}`, `roles.{role}_model`) behind the `LLMProvider` ABC. **Always pin explicit model IDs, never bare aliases** (`opus`, `sonnet`, `haiku`) in `agent.model`, `roles.*_model`, `oversight.analysis_model` and each `agent.fallback_models` entry, like the shipped defaults: the Claude CLI resolves an alias, and a new release can point it at a model unavailable on Vertex (`sova doctor` warns). A role's own `roles.<role>_fallback_models` replaces `agent.fallback_models` for that role's calls (`ProjectConfig.fallback_models_for()`, scoped by `running_role()`); the Settings page's `#models` view shows each step's model and source and pins short names. Discovery, layer-1 enumeration and backend-aware alias resolution are summarized in the design doc (full entry: docs/model-selection-architecture.md, "Routing and Discovery Summary").
+## Rules Reviews Cite Most
+- **Non-fatal side effects**: a tracker update, notification or telemetry write logs a warning with `exc_info=True` and never stops the main work (`docs/error-handling-guidelines.md`).
+- **Test isolation patterns**: patch at the import site, clear module-level caches, never touch the real database (`docs/testing-guidelines.md`).
+- **Subprocess safety**: argument lists, no shell; `shlex.quote` for any value shown in a command (`docs/security-guidelines.md`).
 
 ## Supporting Modules
 
-Deep-dive per-module notes (what each `sova/` subpackage does, and the non-obvious decisions behind it) live in `docs/architecture-deep-dive.md` rather than always-loaded here. Grep that file for a topic below to read its full entry:
+What each `sova/` subpackage does, and why, is in `docs/architecture-deep-dive.md`. Grep that file for a topic below to read its full entry:
 
 - `sova/adapters/`
 - `sova/llm/`
 - `sova/git/`
 - `sova/ipc/`
-- Codex gets the neutral half of the headless guardrail preamble; dashboard commands get network inside workspace-write, while pipeline roles stay offline (docs/codex-runtime-setup.md).
 - `sova/agents/`
 - `sova/knowledge/`
 - `sova/utils/`
@@ -90,42 +57,6 @@ Deep-dive per-module notes (what each `sova/` subpackage does, and the non-obvio
 - `.claude/benchmark/`
 - Benchmark logs are for interactive sessions only; must not double-count SOVA's own autonomous runs
 
-## Config System
-- **SOVA config**: environment (`SOVA_`), then database, then defaults; an old `sova.toml` is imported once
-- **DB URL**: `SOVA_DATABASE_URL` for PostgreSQL, default `.claude/sova.db`; one database per project, never shared (full entry: docs/architecture-deep-dive.md).
-- **`load_config()` is cached**: process-wide per project, validated by a file-stamp fingerprint (SQLite) or a short TTL (PostgreSQL), and reads the same database as `get_session()`; call `invalidate_config_cache()` after a committed settings write (full entry: docs/database-guidelines.md, "Config Cache").
-- **Budget limits**: per-run and per-issue caps prevent runaway costs. See `docs/performance-guidelines.md` for defaults and config keys.
-- **Check worker cap**: `scrub_check_env(config=...)` (or `project_dir=`; `scrub_orchestrator_env()` for a git-only call), `agent_dispatch` and the dashboard's runtime spawns (`with_check_worker_cap()`) set `PYTEST_XDIST_AUTO_NUM_WORKERS` to `testing.check_workers`, or when it is 0 to a share of the cores and memory split between the SOVA pipelines active machine-wide (one lease file each, `sova/utils/agent_leases.py`), unless the operator set it. Full checks take turns (`core/full_check.py`) (full entry: docs/testing-guidelines.md, "Running Tests").
-- **Settings metadata registry**: every field in a config model (`models.py`) must also have a `SettingMeta` entry in `sova/config/settings_meta.py` with key, label, description, group, and value_type, plus `requires_restart=True` when only a server start reads it. When adding a new config group (e.g., `external_reviews`), also add it to `GROUPS` dict and `GROUP_ORDER` list.
-- **Enumerable settings** (`SettingMeta.options_source`): a model setting whose values are discovered at runtime sets `options_source="llm"` or `"runtime"` instead of a static `options` tuple, and renders as a grouped dropdown with a "Custom..." free-text escape that fails open to the plain text editor; `codex.model` stays free text (full entry: docs/architecture-deep-dive.md).
-
-## Naming Convention
-
-The project's full name is **SOVA** (Software Orchestration Via Agents).
-
-- **CLI command**: `sova`
-- **PyPI package**: `sova`
-- **Config database**: `sova.db`
-
-## Development Workflow
-- `make check`: lint + test; `make format`: Ruff
-- `make test`: bash (shellcheck + invariant --help) + python (pytest)
-- `make lint`: shellcheck + ruff + `lint-js` (static JS and inline template scripts) + `lint-tree` (whole-tree `no-double-dash`, `file-encoding`, `logger-name` and warning-only `function-complexity` scans, also CI's Static Checks job, not in pytest) + `lint-imports` (layers contract; full entry: docs/architecture-deep-dive.md, "Target layout")
-
 ## Key Design Decisions
 
-Full narrative entries (the reasoning, the incident that motivated a fix, and the exact files touched) live in `docs/architecture-deep-dive.md`, and its index lists every topic title (full entry: docs/architecture-deep-dive.md, "Key Design Decisions Index"). Grep that doc for a topic before changing the behavior it describes.
-
-## Cross-References (domain-specific details)
-
-Detailed implementation guidance lives in dedicated guideline docs (patterns, code examples, gotchas).
-
-- **Migration system** (create_all vs Alembic, alembic_version cases, engine disposal, self-healing fallback): see `docs/database-guidelines.md`
-- **Session management** (context manager pattern, expire_on_commit, JSON column NULL): see `docs/database-guidelines.md`
-- **Exception hierarchy** (SonarCloud S5713, parent/child catch tuples): see `docs/error-handling-guidelines.md`
-- **Non-fatal side effects** (try/except pattern, exc_info=True): see `docs/error-handling-guidelines.md`
-- **Timeout hierarchy** (step timeout, CI polling, shell commands, budget limits): see `docs/performance-guidelines.md`
-- **GitHub CLI integration** (GH_TOKEN override, gh auth switch, gh pr create URL, PR reviews vs comments): see `docs/integration-guidelines.md` and `docs/api-contracts-guidelines.md`
-- **Subprocess safety** (suspicious file guard, shlex.quote): see `docs/security-guidelines.md`
-- **Test isolation patterns** (file-backed services, patch.object facades, mock patterns): see `docs/testing-guidelines.md`
-- **Codex runtime setup** (browser login with keyring storage, device-auth and stdin API-key fallbacks, trusted-automation-only `CODEX_API_KEY`, sandbox config, rollback): see `docs/codex-runtime-setup.md`
+The reasoning and the incident behind each decision, with an index of titles (full entry: docs/architecture-deep-dive.md, "Key Design Decisions Index"). Grep it for a topic before changing the behavior it describes.
