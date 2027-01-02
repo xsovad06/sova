@@ -112,10 +112,8 @@ def extract_jira_key(raw: dict) -> str:
 
 _PR_CACHE_TTL = 120  # seconds (shared across supervisor, PR monitor, dashboard)
 _pr_cache: dict[tuple[str, str], tuple[float, list[dict]]] = {}
-# Per-key generation counter, bumped on every invalidation and never reset.
-# A fetch in flight when invalidation fires can still land afterward; it
-# compares its captured generation before caching so it can't resurrect the
-# pre-invalidation result and undo the invalidation for the rest of the TTL.
+# Per-key generation counter, bumped on every invalidation and never reset. A fetch in flight at that moment compares
+# its captured generation before caching, so it cannot bring the old result back for the rest of the TTL.
 _pr_cache_generation: dict[tuple[str, str], int] = {}
 # A failed fetch is not cached as a result, but it is remembered briefly so an outage costs one
 # `gh pr list` per window instead of one per poll per open tab. Value: monotonic time the pause ends.
@@ -147,10 +145,8 @@ _COMPUTED_TO_EVENT: dict[str, str] = {
 def invalidate_pr_cache(repo: str) -> None:
     """Drop every cached open-PR list for a repo so the next call refetches it.
 
-    Called when an agent finishes, since developer, reviewer, and command runs
-    open, push to, review, or merge PRs. Matches on repo alone: the github_user
-    half of the key only selects which token fetched the list. Also lifts the
-    pause after a failed fetch, so the next call asks GitHub at once.
+    Called when an agent finishes, since its run may open, push to, review or merge PRs. Matches on repo alone: the
+    github_user half of the key only selects the token.
     """
     # The failure pause goes too: a change reported during it (a GitHub probe, a finished run) must reach the
     # next fetch, and the probe does not report the same change twice once it has committed the new ETag.
@@ -185,13 +181,11 @@ class ComputedPRState(StrEnum):
 def parse_linked_issue(body: str | None, branch: str = "", *, jira_keys: bool) -> int | None:
     """Extract the issue number a PR body links to.
 
-    GitHub syntax (Closes/Fixes/Resolves/Part of #N) is resolved by
-    :func:`sova.utils.gh.choose_pr_issue` with the PR's *branch*, the same rules the run's
-    recorded issue uses, so code spans and fenced blocks never name an issue and the
-    ``## Issue`` section is read before the rest of the body. JIRA syntax
-    ([PROJ-42](https://...) or JIRA: https://.../browse/PROJ-42) ranks below a GitHub closing
-    keyword and above a body whose only GitHub link is "Part of #N", which can name an epic.
-    With *jira_keys* False (a GitHub task source) JIRA syntax is ignored: its number is no GitHub issue.
+    GitHub syntax (Closes/Fixes/Resolves/Part of #N) goes through :func:`sova.utils.gh.choose_pr_issue` with the PR's
+    *branch*, the rules the run's recorded issue uses. JIRA syntax ([PROJ-42](https://...) or JIRA:
+    https://.../browse/PROJ-42) ranks below a GitHub closing keyword and above a body whose only GitHub link is "Part of
+    #N", which can name an epic. With *jira_keys* False (a GitHub task source) it is ignored: its number is no GitHub
+    issue.
     """
     if not body:
         return None
@@ -206,12 +200,9 @@ def parse_linked_issue(body: str | None, branch: str = "", *, jira_keys: bool) -
 def _title_or_branch_linked_issue(raw: dict, *, jira_keys: bool) -> int | None:
     """Fall back to the PR's own title or branch name for a linked issue number.
 
-    Used only once closingIssuesReferences and body-keyword parsing have both
-    come up empty, by both :func:`_extract_linked_issue` and
-    :func:`extract_all_linked_issues` so they can't disagree on a PR with no
-    closing reference and no body keyword (e.g. a ``Part of #N`` PR whose
-    body phrasing a future change misses). With *jira_keys* False the ``PROJ-N`` markers are skipped,
-    so a GitHub-tracked PR on a ``feat/PROJ-77-...`` branch is not linked to GitHub issue 77.
+    Used by :func:`_extract_linked_issue` and :func:`extract_all_linked_issues`, so they cannot disagree on a PR with no
+    closing reference and no body keyword. With *jira_keys* False the ``PROJ-N`` markers are skipped, so a
+    ``feat/PROJ-77-...`` branch is not linked to GitHub issue 77.
     """
     title = raw.get("title") or ""
     m = _TITLE_ISSUE_RE.search(title)
@@ -236,19 +227,16 @@ def closing_references(raw: dict) -> list[int]:
 def _primary_closing_reference(refs: list[int], raw: dict) -> list[int]:
     """Pick the PR's own issue out of the closingIssuesReferences entries.
 
-    Returns the chosen issue first, then the other candidates :func:`sova.utils.gh.choose_pr_issue`
-    keeps (none when the choice overrode every listed reference).
+    Returns the chosen issue first, then the other candidates :func:`sova.utils.gh.choose_pr_issue` keeps (none when the
+    choice overrode every listed reference). GitHub lists every issue a body closes in the order it chooses, so
+    ``refs[0]``, or even the only entry, can be one the body only mentions in passing. The ``## Issue`` section and the
+    branch's ``issue-N`` therefore outrank GitHub's order, and a branch issue GitHub does not list can win. With neither
+    signal the first entry stays.
 
-    GitHub lists every issue a body closes in the order it chooses, so ``refs[0]`` can be an
-    issue the body only mentions in passing (a quoted ``Closes #12`` in a review note closed #12
-    once), and even a single entry can be that stray one. :func:`sova.utils.gh.choose_pr_issue`
-    picks: the ``## Issue`` section and the branch's ``issue-N`` outrank GitHub's order, and a
-    branch issue GitHub does not list can win over the listed ones. With neither signal the first
-    entry stays primary. A multi-reference resolution is recorded once per PR, head SHA and
-    reference set as ``multiple_closing_references`` (warning when the choice overrides ``refs[0]``).
-    A single reference is recorded as ``closing_reference_overridden`` (warning) when overridden, or
-    as ``closing_reference_branch_mismatch`` (info) when the section kept it against a different
-    branch issue (a stacked PR); any other single reference logs nothing.
+    A choice among several references is logged once per PR, head and reference set (``multiple_closing_references``),
+    as a warning when it overrides ``refs[0]``. A single reference is logged only when overridden
+    (``closing_reference_overridden``) or kept against a different branch issue (``closing_reference_branch_mismatch``,
+    a stacked PR).
     """
     choice = choose_pr_issue(raw.get("body") or "", raw.get("headRefName") or "", refs)
     chosen = int(choice.candidates[0])
@@ -286,29 +274,22 @@ def _primary_closing_reference(refs: list[int], raw: dict) -> list[int]:
 def _extract_linked_issue(raw: dict, *, jira_keys: bool) -> int | None:
     """Extract linked issue from closingIssuesReferences, PR body, title, or branch.
 
-    Priority: closingIssuesReferences (accurate, excludes PR-to-PR refs; the ``## Issue``
-    section and the branch name decide which entry is primary, and a branch issue can
-    outrank a lone foreign entry, see :func:`_primary_closing_reference`)
-    > body keywords (Closes/Fixes/Resolves/Part of #N, JIRA links)
-    > title (#N or [PROJ-N]) > branch (issue-N or PROJ-N). The Jira forms count only with *jira_keys*.
+    In that order: closingIssuesReferences (:func:`_primary_closing_reference` picks the entry), body keywords, title
+    (#N or [PROJ-N]), branch (issue-N or PROJ-N). The Jira forms count only with *jira_keys*.
     """
     issues = extract_all_linked_issues(raw, jira_keys=jira_keys)
     return issues[0] if issues else None
 
 
 def extract_all_linked_issues(raw: dict, *, jira_keys: bool) -> list[int]:
-    """Return all issue numbers linked to a PR from closingIssuesReferences, body,
-    or (with the same fallback chain as :func:`_extract_linked_issue`) title/branch.
+    """All issue numbers linked to a PR, the one :func:`_extract_linked_issue` returns first.
 
-    The primary issue, the one :func:`_extract_linked_issue` returns, comes first; the other
-    closingIssuesReferences entries follow as secondary entries. The exception is a primary that
-    is not among those entries (the branch or the ``## Issue`` section overrode every stray closing
-    phrase GitHub listed): it is returned alone, because work items and open-PR issue collection
-    read this list and would otherwise give each stray issue a duplicate row.
+    The other closingIssuesReferences entries follow, unless the primary is not among them (the branch or the
+    ``## Issue`` section overrode every stray closing phrase): it is then returned alone, because work items and open-PR
+    issue collection read this list and would give each stray issue a duplicate row.
 
-    *jira_keys* False (the project's task source is GitHub) drops the Jira-key fallbacks, which would
-    otherwise turn a ``PROJ-N`` from another tracker into GitHub issue N. It has no default, so a new
-    caller must decide from the task source rather than inherit Jira behavior.
+    *jira_keys* False (a GitHub task source) drops the Jira-key fallbacks, which would turn a ``PROJ-N`` into GitHub
+    issue N. It has no default, so a new caller must decide from the task source.
     """
     refs = closing_references(raw)
     if refs:
@@ -390,11 +371,9 @@ def _stale_bot_review_state(
 ) -> str | None:
     """Check whether bot CHANGES_REQUESTED reviews are stale and only await the bot's re-review.
 
-    Returns AWAITING_BOT_REREVIEW when every change request is a bot's, all threads are resolved and
-    a newer commit supersedes the review. GitHub keeps such a review standing (a new commit does not
-    dismiss it) and /integrate-pr refuses to merge over it, so the PR is not approved: it waits for the
-    bot to re-review. Returns None if any condition fails (no CR reviews, threads unresolved or unknown,
-    a human CR present, or the review is on the current head), leaving the PR in changes_requested.
+    AWAITING_BOT_REREVIEW when every change request is a bot's, all threads are resolved and a newer commit supersedes
+    the review; else None, leaving the PR in changes_requested. GitHub keeps such a review standing and /integrate-pr
+    refuses to merge over it, so the PR is not approved.
     """
     if not cr_reviews:
         return None
@@ -407,11 +386,9 @@ def _stale_bot_review_state(
     return ComputedPRState.AWAITING_BOT_REREVIEW
 
 
-# Mirrors sova.work.state's _MERGE_STATES_BLOCKED_BY_GITHUB/_MERGE_STATES_UNMERGEABLE: a
-# GitHub mergeStateStatus of BLOCKED (e.g. branch protection awaiting a required review)
-# or DIRTY (a real conflict) must never be masked by an otherwise-green ci_status/mergeable
-# reading, since this is the signal sova/supervisor/pr_monitor.py's notify_on_ready_to_merge
-# trusts directly (CodeRabbit, PR #1114).
+# Mirrors sova.work.state's _MERGE_STATES_BLOCKED_BY_GITHUB/_MERGE_STATES_UNMERGEABLE: an otherwise green ci_status and
+# mergeable must never mask BLOCKED or DIRTY, since notify_on_ready_to_merge (sova/supervisor/pr_monitor.py) trusts this
+# signal directly.
 _MERGE_STATES_BLOCKED_BY_GITHUB = frozenset({"BLOCKED"})
 _MERGE_STATES_UNMERGEABLE = _MERGE_STATES_BLOCKED_BY_GITHUB | {"DIRTY"}
 
@@ -496,11 +473,11 @@ def compute_pr_state(
 ) -> str:
     """Derive a single computed state from PR signals.
 
-    ``sova_verdict`` is resolve_head_verdict()'s answer: a revise or block for the current head keeps
-    the PR out of every approved state. ``full_suite_owed`` is :func:`owes_full_suite`'s answer: GitHub blocks
-    such a PR until Integrate has started its full run, so BLOCKED does not hold it back.
-    ``standing_cr_reviews`` (``PRReviewData``) replaces the change requests of ``latest_reviews``, where a bot's
-    later thread reply hides the one that still blocks the merge; None (unknown) falls back to them.
+    ``sova_verdict`` is resolve_head_verdict()'s answer: a revise or block for the current head keeps the PR out of
+    every approved state. ``full_suite_owed`` (:func:`owes_full_suite`): GitHub blocks such a PR until Integrate has
+    started its full run, so BLOCKED does not hold it back. ``standing_cr_reviews`` replaces the change requests of
+    ``latest_reviews``, where a bot's later thread reply hides the one that still blocks the merge; None (unknown) falls
+    back to them.
     """
     if is_draft:
         return ComputedPRState.DRAFT
@@ -689,14 +666,10 @@ def _enrich_pr(raw: dict, now: float) -> dict:
 
 
 def get_unresolved_thread_count(pr_data: dict) -> int | None:
-    """Return the number of unresolved review threads from enriched PR data.
+    """Return the number of unresolved review threads from enriched PR data, without an API call.
 
-    Extracts from the cached PR data (thread_total, thread_resolved) without
-    making additional API calls. Returns 0 when no threads exist or the keys
-    are simply absent (e.g. a synthetic test dict or an older cache shape),
-    and None only when a key is explicitly present with value None (fetch
-    succeeded but the count is genuinely unknown), so unknown is never
-    conflated with zero and vice versa.
+    0 when the keys are absent (no threads, or an older cache shape), None only when a key is present with value None:
+    the fetch worked but the count is unknown, which must never read as zero.
     """
     if "thread_total" not in pr_data or "thread_resolved" not in pr_data:
         return 0
@@ -715,11 +688,9 @@ async def list_open_prs_with_state(
 ) -> list[dict]:
     """List all open PRs with computed state. Cached per-repo for 120s.
 
-    When raise_on_error=True, config/retrieval failures propagate instead of
-    returning [] (so callers can distinguish "no PRs" from "retrieval failed").
-    *default_project_dir* is the last fallback before the cwd when neither
-    *project_dir* nor the request contextvar names a project; a dashboard caller
-    passes its startup default, and every other caller passes *project_dir*.
+    With raise_on_error=True, config and retrieval failures propagate instead of returning [], so a caller can tell "no
+    PRs" from "retrieval failed". *default_project_dir* is the last fallback before the cwd: a dashboard caller passes
+    its startup default, every other caller passes *project_dir*.
     """
     from sova.config.context import resolve_project_dir
     from sova.git.pr import PRLookupError
@@ -867,11 +838,10 @@ async def confirm_open_pr_numbers(
 ) -> set[int] | None:
     """Add candidate PRs the open list lacks but a direct lookup does not confirm as closed.
 
-    The open list is cached, so a PR a still-running developer run just created can be missing from it.
-    A PR numbered below the highest listed one existed when the list was fetched, so its absence is
-    conclusive and costs no call; only a higher number can be newer than the list. Lookups run a few at a
-    time, and after an ``UNKNOWN`` (an outage or rate limit) the repo is not asked again for a while.
-    Only ``NOT_OPEN`` leaves a candidate out; ``OPEN`` and ``UNKNOWN`` add it.
+    The open list is cached, so a PR a running developer just created can be missing from it. One numbered below the
+    highest listed PR existed when the list was fetched, so its absence is conclusive and costs no call. After an
+    ``UNKNOWN`` (an outage or rate limit) the repo is not asked again for a while. Only ``NOT_OPEN`` leaves a candidate
+    out.
     """
     if open_numbers is None or cfg is None:
         return open_numbers

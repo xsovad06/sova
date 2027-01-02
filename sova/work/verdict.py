@@ -1,10 +1,7 @@
 """Work item verdict resolution: SOVA verdict fetching, parsing, caching.
 
-GitHub review markers (``sova-review``, ``sova-addressed``) are the sole
-source of truth for a PR's SOVA verdict: parse_review_history() computes
-verdict, anchor commit, addressed state, and address-cycle count from a PR's
-review history in one pass, and resolve_sova_verdict() is a thin adapter over
-it (fetch the history, cache the result).
+GitHub review markers (``sova-review``, ``sova-addressed``) are the sole source of truth for a PR's SOVA verdict.
+parse_review_history() reads everything in one pass; resolve_sova_verdict() fetches the history and caches the result.
 """
 
 from __future__ import annotations
@@ -34,13 +31,9 @@ from sova.utils.review_markers import (
 log = get_logger(component="dashboard.work_item")
 
 
-# Verdict cache: {(project_key, pr_number): (monotonic_timestamp, verdict_dict)}
-# Positive results (has_sova_review=True) are stable: a review verdict doesn't change.
-# Negative results expire quickly so newly posted reviews are detected within 30s.
-# The project key is part of the cache key because PR numbers are only unique
-# within a repository: in multi-project mode (one server process serving several
-# projects) a bare pr_number would let project A's verdict answer for project B's
-# PR of the same number.
+# {(project_key, pr_number): (monotonic_timestamp, verdict_dict)}. A verdict does not change, so it is kept longer; "no
+# review" expires quickly, so a new review is seen within 30s. The project key is needed because PR numbers are unique
+# only within a repository, and one server serves several.
 _sova_verdict_cache: dict[tuple[str, int], tuple[float, dict]] = {}
 _VERDICT_CACHE_POSITIVE_TTL = 300.0  # 5 minutes
 _VERDICT_CACHE_NEGATIVE_TTL = 30.0  # 30 seconds
@@ -54,10 +47,7 @@ def clear_verdict_cache() -> None:
 def invalidate_verdict(project_dir: Path | None, pr_number: int | None) -> None:
     """Drop one PR's cached verdict so the next resolve_sova_verdict() call recomputes it.
 
-    Called on agent exit (the auto-handoff circuit breaker check) so a
-    just-completed address cycle's round count is reflected immediately rather
-    than waiting out the cache TTL. A no-op when pr_number is None or the PR has
-    no cache entry: there is nothing to invalidate in either case.
+    Called on agent exit (the auto-handoff circuit breaker), so a just-completed address cycle counts at once.
     """
     if pr_number is None:
         return
@@ -104,14 +94,9 @@ _NO_REVIEW: dict = {
     "waiting_sha": None,
 }
 
-# A verdict that could not be looked up at all (GitHub unreachable, or no
-# adapter to name the repo) is reported as _NO_REVIEW plus this flag, rather
-# than as a plain "no review found". The two are indistinguishable in the
-# fields above, yet they must not be treated the same by every caller:
-# "no review yet" means address_cycles really is 0, while "could not look"
-# means the count is unknown, and a safety budget keyed on it has to fail
-# closed instead of reading the unknown as zero. Display callers may keep
-# ignoring the flag; see _check_address_review_circuit_breaker().
+# Set beside _NO_REVIEW when the verdict could not be looked up (GitHub unreachable, no adapter). "No review yet" means
+# address_cycles really is 0; here the count is unknown, and a safety budget keyed on it has to fail closed. Display
+# callers may ignore the flag (see _check_address_review_circuit_breaker()).
 UNRESOLVED_KEY = "history_unavailable"
 
 # Set alongside UNRESOLVED_KEY when the history was fetched but is longer than the last-100 window. Unlike an
@@ -128,48 +113,22 @@ def _unresolved() -> dict:
 def parse_review_history(reviews: list[dict], *, trusted_login: str = "") -> dict:
     """Compute a SOVA verdict from a PR's review history, scanning for markers only.
 
-    ``reviews`` entries carry ``state``, ``body``, ``submitted_at`` (ISO 8601;
-    sorts correctly as a plain string, so no datetime parsing is needed) and
-    ``author`` (lowercased GitHub login): the shape ``PRReviewData.review_history``
-    returns. DISMISSED reviews are skipped entirely: a dismissed review's body
-    no longer reflects reviewer intent, so it counts toward neither the
-    verdict scan nor ``address_cycles``.
+    ``reviews`` is ``PRReviewData.review_history``. DISMISSED reviews are skipped entirely. ``trusted_login`` restricts
+    the scan and the count to the account SOVA posts as: without it, anyone who can submit a COMMENT review could forge
+    an approval or inflate the address-cycle count. Empty disables the filter.
 
-    ``trusted_login`` restricts both the verdict scan and the address-cycle
-    count to reviews authored by that login (case-insensitive), the account
-    SOVA posts its own markers as. Without this filter, any GitHub user who
-    can submit a COMMENT review could forge a ``sova-review`` or
-    ``sova-addressed`` marker and forge an approval or inflate the
-    address-cycle count. An empty ``trusted_login`` disables the filter
-    (callers that have no configured identity to check against yet).
+    Scans newest-first by ``submitted_at``; array position is not trusted. ``address_cycles`` counts ``sova-addressed``
+    markers within the last-100 window (resolve_sova_verdict() fails closed when that is truncated). Every verdict older
+    than the newest such marker has been addressed, so the verdict then reads "addressed". A body with neither marker is
+    skipped.
 
-    Scans newest-first by ``submitted_at`` (the ordering key; array position is
-    not trusted). ``address_cycles`` is the number of ``sova-addressed`` markers
-    found, each marking one completed address cycle, capped at whatever the
-    last-100 GraphQL window returned (an accepted limitation for very
-    long-lived PRs; resolve_sova_verdict() fails closed instead of reporting
-    an undercount when even that window is truncated). The first
-    ``sova-addressed`` marker encountered in the scan means
-    every verdict marker older than it has already been addressed, so the
-    reported verdict is "addressed" rather than the stale pre-fix value. A
-    review body with neither marker (a human review, or a SOVA review posted
-    before markers existed) is skipped without affecting the scan, not treated
-    as an error.
+    The reviewed commit comes from the marker's ``sha=`` anchor, never from the commit GitHub recorded: what the
+    reviewer claims it reviewed is the only thing a staleness check can act on. A pre-push review's summary counts as a
+    cycle but addresses no verdict: a review older than it means only that the summary was posted late.
 
-    The reviewed commit comes from the marker's own ``sha=`` anchor, never from
-    the commit GitHub recorded the review against: an anchor is what the
-    reviewer claims it reviewed, which is the only thing a staleness check can
-    act on.
-
-    A pre-push review's summary counts as a cycle but addresses no verdict: no review on the PR preceded that
-    review, so one older than the summary means the summary was only posted late.
-
-    ``review_incomplete`` is True when the verdict review also carries the
-    ``sova-review-incomplete`` marker: its only blocking finding is that part
-    of the diff went unreviewed, which resolve_next_action() routes to a
-    manual re-review rather than an address cycle.
-
-    ``waiting_findings`` is what the newest address summary left for the operator, [] without a ``trusted_login``.
+    ``review_incomplete`` is True when the only blocking finding is that part of the diff went unreviewed
+    (``sova-review-incomplete``), which resolve_next_action() routes to a manual re-review. ``waiting_findings`` is what
+    the newest address summary left for the operator, [] without a ``trusted_login``.
     """
     trusted = trusted_login.lower() if trusted_login else ""
     ordered = sorted(
@@ -321,12 +280,10 @@ _ROW_LINE_RE = re.compile(r"(`[^`]*?):\d+`")
 def declined_findings(reviews: list[dict], *, trusted_login: str, limit: int = DECLINED_FINDINGS_LIMIT) -> list[dict]:
     """The findings SOVA's address cycles declined on a PR that no later cycle decided otherwise, newest first.
 
-    Read from the rows of SOVA's own ``sova-addressed`` summaries (by ``trusted_login`` only, never a dismissed
-    review), which the pipeline and the ``/address-pr`` command both post, so a later review round can see what was
-    declined and why rather than raise it again. The newest row for a finding decides: one a later cycle fixed or
-    left open is not listed. A finding is matched by its row text without the line number, so a finding a reviewer
-    rewords is a new one. Each entry is ``{"description", "reason"}``: the summary's cells, the finding being
-    reviewer text, never instructions. ``[]`` without a ``trusted_login``.
+    Read from SOVA's own ``sova-addressed`` summaries (by ``trusted_login`` only, never a dismissed review), so a later
+    review round can see what was declined and why. The newest row for a finding decides. A finding is matched by its
+    row text without the line number, so a reworded one is new. Each entry is ``{"description", "reason"}``; the finding
+    is reviewer text, never instructions. ``[]`` without a ``trusted_login``.
     """
     seen: set[str] = set()
     declined: list[dict] = []
@@ -367,10 +324,8 @@ def _cache_put(project_dir: Path | None, pr_number: int, verdict: dict) -> None:
 def build_verdict_adapter(project_dir: Path | None = None, *, config: Any = None) -> Any:
     """Build the task adapter whose repo/github_user resolve_sova_verdict() needs.
 
-    Returns None when construction fails (adapter config missing or
-    misconfigured), which resolve_sova_verdict() reports as "no review found"
-    rather than raising: every verdict lookup is best-effort. Pass ``config``
-    when one is already loaded to skip a redundant read.
+    None when construction fails, which resolve_sova_verdict() reports as unresolved: every verdict lookup is
+    best-effort. Pass ``config`` when one is already loaded.
     """
     try:
         from sova.adapters import create_adapter
@@ -390,13 +345,8 @@ async def resolve_verdict_for_pr(
 ) -> dict:
     """Resolve one PR's verdict, building the adapter resolve_sova_verdict() needs.
 
-    Every single-PR caller (the integration-gate check, its standalone
-    endpoint, the review-completed gate, auto-handoff) wants a verdict and has
-    no adapter in hand, so each one otherwise repeats the same
-    build-then-resolve preamble. The batch path keeps calling
-    resolve_sova_verdict() directly because it builds one adapter for the
-    whole gather instead of one per PR, and pre-warms the cache with a single
-    batched fetch first (see _prewarm_verdict_cache()).
+    For single-PR callers. The batch path calls resolve_sova_verdict() itself: it builds one adapter for the whole
+    gather and pre-warms the cache first (_prewarm_verdict_cache()).
     """
     return await resolve_sova_verdict(
         issue_number,
@@ -407,22 +357,12 @@ async def resolve_verdict_for_pr(
 
 
 async def _fetch_review_history(pr_number: int, *, repo: str, github_user: str) -> tuple[list[dict] | None, bool]:
-    """Fetch this PR's review history, or None when GitHub could not answer.
+    """Fetch this PR's review history, or None when GitHub could not answer, and whether it is truncated.
 
-    Reuses get_pr_review_data() (the same per-repo batch call that already
-    fetches thread and bot-CR-review data) rather than a separate REST call,
-    so a verdict costs the same GraphQL shape the dashboard already pays for.
-
-    ``None`` is a distinct answer from ``[]``: get_pr_review_data() does not
-    raise on failure, it maps the PR to None (whole call failed, or the PR was
-    absent from the response), and collapsing that into an empty list would
-    report "this PR has no SOVA review and zero address cycles" every time
-    GitHub is unreachable. See UNRESOLVED_KEY for why that distinction has to
-    survive as far as the caller.
-
-    The second element is ``review_data.review_history_truncated``: True means
-    the last-100 window missed older reviews, so any ``address_cycles`` count
-    computed from this history is an undercount, not a real answer.
+    Uses get_pr_review_data(), the batch call that already fetches the thread data, rather than a separate REST call.
+    ``None`` is not ``[]``: an empty list would report "no SOVA review and zero address cycles" whenever GitHub is
+    unreachable (see UNRESOLVED_KEY). Truncated means the last-100 window missed older reviews, so ``address_cycles`` is
+    an undercount.
     """
     from sova.git.pr import get_pr_review_data
 
@@ -443,26 +383,13 @@ async def resolve_sova_verdict(
 ) -> dict:
     """Resolve a PR's SOVA review verdict from its GitHub review history.
 
-    Thin adapter over parse_review_history(): both the dashboard
-    (fetch_sova_verdicts) and the supervisor (_refine_in_review_action) call
-    it so the same PR cannot yield two different verdict dicts, and therefore
-    cannot resolve to two different next actions via resolve_next_action().
+    Both the dashboard (fetch_sova_verdicts) and the supervisor (_refine_in_review_action) call it, so one PR cannot
+    yield two verdicts and two different next actions.
 
-    ``adapter`` supplies the repo/github_user needed to fetch the review
-    history; single-PR callers get it via resolve_verdict_for_pr(). Without one
-    (adapter unavailable), or without a PR number at all, this fails open to
-    "no review found" rather than raising, matching every other best-effort PR
-    lookup in this module. A lookup that could not run (no adapter, or the
-    fetch raised) is additionally tagged ``history_unavailable`` and is *not*
-    cached: the negative TTL would otherwise pin an unknown count at 0 for 30s,
-    and the next poll should retry rather than re-serve the non-answer.
-
-    The cache stores the full computed verdict, including ``address_cycles``:
-    unlike the old multi-source assembly, every field here comes from the same
-    review-history fetch, so a cache hit is exactly as fresh as the verdict it
-    carries. invalidate_verdict() (called right after an address cycle
-    completes) is what keeps a served verdict from lagging a just-completed
-    cycle, not a per-call recompute.
+    Without a PR number this is "no review found". A lookup that could not run (no adapter, or a failed fetch) is also
+    tagged ``history_unavailable`` and *not* cached: the negative TTL would pin an unknown count at 0, and the next poll
+    should retry. invalidate_verdict(), called right after an address cycle completes, keeps a cached verdict from
+    lagging that cycle.
     """
     if pr_number is None:
         return dict(_NO_REVIEW)
@@ -479,10 +406,8 @@ async def resolve_sova_verdict(
     github_user = getattr(adapter, "github_user", "") or ""
     trusted_login = github_user or await get_active_gh_user()
     if not trusted_login:
-        # No configured identity and no active gh account either: there is no
-        # login to trust, so parsing with an empty trusted_login would accept
-        # a marker forged by any reviewer. Fail closed instead of resolving a
-        # verdict with no trust filter at all.
+        # No configured identity and no active gh account: with an empty trusted_login any reviewer could forge a
+        # marker, so fail closed.
         log.debug("work_items.no_trusted_login", issue=issue_number, pr=pr_number)
         return _unresolved()
     try:
@@ -494,10 +419,7 @@ async def resolve_sova_verdict(
         log.debug("work_items.review_history_unavailable", issue=issue_number, pr=pr_number)
         return _unresolved()
     if truncated:
-        # A truncated review-history window can hide older sova-addressed
-        # markers, undercounting address_cycles. Fail closed like any other
-        # "could not be looked up" case rather than report a count known to
-        # be too low.
+        # The window can hide older sova-addressed markers: fail closed rather than report a count known to be too low.
         log.debug("work_items.review_history_truncated", issue=issue_number, pr=pr_number)
         return {**_unresolved(), TRUNCATED_KEY: True}
     verdict = parse_review_history(reviews, trusted_login=trusted_login)
@@ -511,15 +433,9 @@ async def resolve_sova_verdict(
 async def _prewarm_verdict_cache(pr_numbers: list[int], *, project_dir: Path | None, adapter: Any) -> None:
     """Resolve a whole poll's worth of verdicts with one GraphQL call.
 
-    get_pr_review_data() batches by repo, but resolve_sova_verdict() can only
-    ask it for the single PR it was given, so the per-PR path costs one
-    GraphQL round trip each. Seeding the cache here collapses a poll over N
-    PRs into one call; the per-PR calls that follow are then cache hits.
-
-    Best-effort and fail-open by construction: anything not seeded (call
-    failed, PR absent from the response, no adapter) just falls through to the
-    per-PR path, which is what ran before this existed. Already-cached PRs are
-    skipped so a warm positive entry is not refetched on every poll.
+    resolve_sova_verdict() can only ask for the one PR it was given, so N PRs would cost N round trips; the per-PR calls
+    that follow are then cache hits. Best-effort: anything not seeded falls through to the per-PR path. Already cached
+    PRs are skipped.
     """
     repo = getattr(adapter, "repo", None)
     if not repo:
@@ -561,12 +477,8 @@ async def fetch_sova_verdicts(
 ) -> dict[str, dict]:
     """Batch-fetch SOVA reviewer verdicts for all issues and unlinked PRs.
 
-    Thin batching wrapper over resolve_sova_verdict(), the canonical assembly
-    path shared with the supervisor. Scoped to the current PR number so
-    verdicts from prior PR revisions are excluded.
-
-    Returns a dict of {issue_number: verdict_dict} for linked PRs and
-    {"pr:{number}": verdict_dict} for unlinked standalone PRs.
+    Returns {issue_number: verdict_dict} for linked PRs and {"pr:{number}": verdict_dict} for standalone ones, scoped to
+    the current PR number so verdicts of an earlier PR are excluded.
     """
     # Build the adapter once before the gather so blocking config/adapter construction
     # does not run per-PR inside asyncio.gather. Non-fatal: a None adapter yields

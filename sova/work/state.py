@@ -83,10 +83,9 @@ class WorkItemState(StrEnum):
     HUMAN_ONLY = "human_only"
 
 
-# Labels and colour tokens come from the display registry (sova.work.display); this module only decides which entry
-# a state string reads. ComputedPRState values (pr_state.compute_pr_state) and the dependency graph's collapsed
-# pr_state strings, which are a subset of them, each read the WorkItemState that names the same condition, so a PR
-# row and the task card showing that PR cannot disagree on either. A PR state naming no WorkItemState is in
+# Labels and colours come from sova.work.display; this module only decides which entry a state string reads. A
+# ComputedPRState value, or the dependency graph's pr_state string, reads the WorkItemState that names the same
+# condition, so a PR row and the task card showing that PR cannot disagree. A PR state naming no WorkItemState is in
 # PR_ONLY_STATES.
 _PR_STATE_WORK_ITEM: dict[str, WorkItemState] = {
     "draft": WorkItemState.PR_DRAFT,
@@ -203,27 +202,15 @@ def work_stage(
 ) -> WorkStage:
     """The one board stage for an issue, from its state, suitability modes and latest run status.
 
-    The single source of the board's columns, so the client keeps no stage table. An issue fitting more than
-    one stage takes the first that applies:
+    The single source of the board's columns. The first rule that applies wins; docs/architecture/work-board-stages.md
+    lists all eight. Two that are easy to break:
 
-    1. ``done``: the state is merged, done or on_qa.
-    2. ``running``: an agent or tracked run is running, or the issue is in progress. An in-progress issue
-       whose latest run failed has no agent, so it falls through to ``needs`` and its card offers the resume.
-    3. ``review``: a PR is open and not yet merge-ready (draft, conflicts, CI, awaiting or changes requested),
-       or the tracker issue is labeled in review.
-    4. ``needs``: a merge-ready PR, an exhausted review budget, findings left for the operator to decide, a spec
-       awaiting approval, an in-review label whose PR is no longer open or that has no PR and no run, or a latest
-       run that failed (a later successful run replaces the latest run, so it clears this).
-    5. not cleared for an agent: ``unsorted`` for an epic, ``human`` for the human_only state or the human mode,
-       ``interactive`` for the interactive mode, ``unsorted`` for the unclassified mode. ``label_mode``, the mode
-       with dependencies left out, counts here too: an open dependency hides neither an interactive nor an
-       unlabeled issue.
-    6. ``blocked``: the mode is blocked (a hold, or an autonomous issue with an open dependency).
-    7. ``queued``: the issue is in the supervisor queue.
-    8. ``next``: everything else.
+    - An in-progress issue whose latest run failed has no agent, so it is ``needs`` and its card offers the resume.
+    - ``label_mode``, the mode with dependencies left out, counts for ``interactive`` and ``unsorted``: an open
+      dependency hides neither.
 
-    An unknown state or mode falls through to the later rules rather than raising. ``suitability_mode`` is
-    ``None`` for an item with no issue to classify (a standalone PR).
+    An unknown state or mode falls through rather than raising. ``suitability_mode`` is ``None`` for an item with no
+    issue to classify (a standalone PR).
     """
     if state in _DONE_STAGE_STATES:
         return WorkStage.DONE
@@ -474,12 +461,10 @@ def start_action(state: str, issue_number: int | str | None) -> dict | None:
 
 @dataclass(frozen=True, kw_only=True)
 class PRFacts:
-    """Pure snapshot of everything resolve_next_action() needs to decide a PR's next action.
+    """Pure snapshot of everything resolve_next_action() needs; that function itself performs no I/O.
 
-    Built by the caller (dashboard or supervisor) from already-fetched data;
-    resolve_next_action() itself performs no I/O. kw_only=True so inserting a new field
-    anywhere in this list (as merge_state was, #1109) can never silently shift a value
-    into the wrong same-typed field at a positional call site.
+    kw_only=True, so a field inserted anywhere in this list can never shift a value into the wrong same-typed field at a
+    positional call site.
     """
 
     running_agent: bool
@@ -500,10 +485,8 @@ class PRFacts:
     max_address_cycles: int  # pipeline.max_address_review_cycles; 0 means unlimited
     # Those of address_cycles that are the pre-push review's own while no review is on the PR yet (else 0).
     pre_push_cycles: int = 0
-    # True when resolve_sova_verdict() could not fetch the review history at all (GitHub
-    # unreachable), distinct from "no review yet": address_cycles is meaningless (defaults
-    # to 0) in this case, so review_budget_exhausted must fail closed on this flag the same
-    # way agent_handoff.py's circuit breaker already does, rather than reading "0 cycles".
+    # True when the review history could not be fetched (GitHub unreachable), unlike "no review yet": address_cycles is
+    # then meaningless (0), so the address budget must fail closed on this flag.
     review_history_unresolved: bool = False
     # True when the history was fetched but is longer than the last-100 window (implies review_history_unresolved).
     # Permanent, unlike an outage: a retry cannot clear it, so the resolver treats the budget as exhausted.
@@ -559,10 +542,8 @@ def _budget_exhausted(facts: PRFacts) -> bool:
 def _verdict_is_stale(facts: PRFacts) -> bool:
     """True when the verdict is anchored to an older commit than the current head.
 
-    A verdict anchored to an older commit has been superseded by new pushes and
-    not yet re-reviewed: resolve_next_action() treats it as "no current review"
-    rather than acting on stale findings. An unanchored verdict (either sha
-    unknown) is reported as fresh, not stale, since there is nothing to compare.
+    Newer pushes superseded it, so resolve_next_action() treats it as "no current review". A verdict with either sha
+    unknown counts as fresh: there is nothing to compare.
     """
     return (
         facts.sova_verdict is not None
@@ -573,12 +554,12 @@ def _verdict_is_stale(facts: PRFacts) -> bool:
 
 
 def final_pass_accepted(verdict: dict, *, head_sha: str | None, max_lines: int | None) -> bool:
-    """True when the PR head is a final fix pass small enough to merge without a re-review (#1736).
+    """True when the PR head is a final fix pass small enough to merge without a re-review.
 
-    *verdict* is ``parse_review_history()``'s answer and *max_lines* :func:`final_fix_pass_limit`. The pass must be
-    the PR's first address cycle after an approval with advisory findings (one after an approval with none, an
-    external review's fix, is no final pass), anchored to the current head (a later push is re-reviewed), with a
-    size within the limit. An unknown size (a marker without one, a comparison that failed) is never small.
+    *verdict* is ``parse_review_history()``'s answer, *max_lines* :func:`final_fix_pass_limit`. The pass must be the
+    PR's first address cycle after an approval with advisory findings, anchored to the current head (a later push is
+    re-reviewed), with a size within the limit. An unknown size (a marker without one, a comparison that failed) is
+    never small.
     """
     if max_lines is None or verdict.get("verdict") != "addressed" or verdict.get("final_pass_repeat"):
         return False
@@ -601,11 +582,11 @@ def names_commit(anchor: str | None, head_sha: str | None) -> bool:
 def waiting_on_operator(verdict: dict, pr_data: dict) -> list[dict] | None:
     """The findings the PR's last address cycle left for the operator that still wait, or [] when other work is open.
 
-    *verdict* is ``parse_review_history()``'s answer and *pr_data* the enriched PR row. They wait only on the head
-    their summary names, and only while every open thread is one of theirs: a thread raised since is work for an
-    agent. The thread ids decide, never the counts, which one resolved and one new thread leave unchanged. None
-    means findings were left on this head but the threads could not be read, so what waits is unknown. A finding
-    with review threads is settled once all are resolved; one with none waits for a new head or a later decision.
+    *verdict* is ``parse_review_history()``'s answer, *pr_data* the enriched PR row. They wait only on the head their
+    summary names, and only while every open thread is one of theirs: one raised since is work for an agent. Thread ids
+    decide, never counts, which one resolved and one new thread leave unchanged. None means the threads could not be
+    read, so what waits is unknown. A finding with threads is settled once all are resolved; one with none waits for a
+    new head or a later decision.
     """
     waiting = verdict.get("waiting_findings") or []
     listed = pr_data.get("unresolved_thread_ids")
@@ -658,20 +639,9 @@ def _has_standing_sova_changes(facts: PRFacts) -> bool:
     )
 
 
-# GitHub mergeStateStatus values grouped by whether the merge button works.
-# BEHIND merges successfully (the base branch just moved on; /integrate-pr
-# Phase 2 already rebases before merging). UNSTABLE also merges successfully:
-# per GitHub's documented mergeStateStatus semantics it means only
-# *non-required* status checks haven't passed, so the merge button still
-# works and it belongs with the mergeable states, not the blocked ones. BLOCKED
-# is the one state the ladder surfaces as "GitHub blocks merging" (a required
-# check or review is missing); DIRTY/DRAFT are handled by their own earlier
-# rules but never merge either. DRAFT is included here defensively: a draft PR
-# is normally caught by the earlier `draft` rule (via `facts.is_draft`), but if
-# some future caller reaches `_github_will_merge()` through a path that
-# bypasses that rule, `merge_state == "DRAFT"` still forces this to return
-# False rather than falling through to a possibly-stale `mergeable` value
-# (spec edge case 3).
+# GitHub mergeStateStatus values grouped by whether the merge button works. BEHIND and UNSTABLE (only non-required
+# checks have not passed) merge; BLOCKED means a required check or review is missing. DIRTY and DRAFT have earlier rules
+# of their own; DRAFT is listed so a caller that bypasses its rule never falls through to a stale `mergeable`.
 _MERGE_STATES_MERGEABLE = frozenset({"CLEAN", "BEHIND", "HAS_HOOKS", "UNSTABLE"})
 _MERGE_STATES_BLOCKED_BY_GITHUB = frozenset({"BLOCKED"})
 _MERGE_STATES_UNMERGEABLE = _MERGE_STATES_BLOCKED_BY_GITHUB | {"DIRTY", "DRAFT"}
@@ -691,12 +661,8 @@ def _deciding_merge_state(facts: PRFacts) -> str:
 def _github_will_merge(facts: PRFacts) -> bool:
     """True when GitHub's own merge button would work for this PR, or will once Integrate ran its full suite.
 
-    An unknown or unfetched merge_state ("UNKNOWN" or "") falls back to the
-    older `mergeable` field: GitHub returns UNKNOWN while it is still
-    recomputing mergeStateStatus (observed as three consecutive UNKNOWN reads on
-    a genuinely CLEAN PR right after a push), so falling back rather than
-    blocking avoids flapping between ready/not-ready across polls during that
-    recompute window.
+    An unknown or unfetched merge_state falls back to `mergeable`: GitHub returns UNKNOWN while it recomputes the value
+    after a push, and blocking on it would flap between ready and not ready across polls.
     """
     merge_state = _deciding_merge_state(facts)
     if merge_state in _MERGE_STATES_MERGEABLE:
@@ -760,18 +726,12 @@ def _waiting_blockers(facts: PRFacts) -> list[str]:
 
 
 def _unmet_merge_conditions(facts: PRFacts) -> list[str]:
-    """Every merge precondition the PR currently fails, one sentence each.
+    """Every merge precondition the PR currently fails, one sentence each; empty when it satisfies all.
 
-    Empty means the PR satisfies all of them. Shared by three consumers that must
-    never diverge: the ladder's "ready_to_merge" rule, its renderer
-    (_fact_ready_to_merge), and Resolution.merge_blockers -> _attach_merge_blockers()
-    -> the dashboard's confirm dialog, which lists them under "This PR is not fully
-    ready to merge." Because of that third consumer, every string here is a
-    standalone, user-facing sentence ending in a period, not resolver jargon. The
-    GitHub-merge-state message mirrors _github_will_merge()'s own branching
-    exactly (merge_state when it is one of the recognised unmergeable states,
-    mergeable otherwise) rather than an `or` chain over both fields, so the
-    reported field is always the one that actually decided the outcome.
+    Shared by the ladder's "ready_to_merge" rule, its renderer and the dashboard's confirm dialog, which must never
+    diverge. The dialog shows the strings, so each is a standalone, user-facing sentence ending in a period. The
+    merge-state message follows _github_will_merge()'s own branching, not an `or` over both fields, so it names the
+    field that decided.
     """
     unmet: list[str] = []
     # A missing fact can arrive as None or as "", so each lookup normalizes both to the one key its table holds.
@@ -844,16 +804,11 @@ def resolve_next_action(facts: PRFacts) -> Resolution:
     if facts.ci_status in ("pending", "running"):
         return resolved(WorkItemState.PR_CI_RUNNING, None)
 
-    # The address-review budget is a hard cap: once exhausted, nothing short
-    # of a conflict, a draft, or red/pending CI (all evaluated above) keeps
-    # the PR cycling through address_review/address_pr. This outranks every
-    # verdict- and thread-based rule below, including a standing revise/block
-    # verdict, so the loop actually stops rather than spawning one more cycle.
-    # A pending bot re-review is the one exception: it holds the PR in
-    # PR_AWAITING_BOT_REREVIEW instead of routing it to Integrate.
-    # An unreadable review history makes the cycle count unknown, not exhausted: hold the PR for the user
-    # (action_id None parks the supervisor at CHECKPOINT_NEEDED, and the dashboard offers a manual re-review)
-    # rather than route to Integrate, which would auto-merge on a verdict nobody could read.
+    # The address-review budget is a hard cap: once exhausted, only a conflict, a draft or red or pending CI (all above)
+    # and a pending bot re-review keep the PR from Integrate. It outranks every verdict- and thread-based rule below, or
+    # the loop would never stop.
+    # An unreadable review history makes the count unknown, not exhausted: hold the PR for the user (action_id None
+    # parks the supervisor at CHECKPOINT_NEEDED) rather than auto-merge on a verdict nobody could read.
     chain.append("review_history_unresolved")
     # A truncated history (more than 100 reviews) is the exception: it never clears on a retry and is far past any
     # budget, so it falls through to the exhausted route below instead of holding the PR forever.
@@ -893,12 +848,9 @@ def resolve_next_action(facts: PRFacts) -> Resolution:
     chain.append("sova_verdict_stale")
     # No direct match: a stale verdict falls through to "no current review" (below).
 
-    # External change requests and unresolved threads are concrete work that a
-    # re-review or first review would only re-discover, so they are evaluated
-    # before the "addressed" and "no review" routes to review_pr. A fresh bot
-    # CHANGES_REQUESTED posted after an address cycle used to be hidden behind
-    # PR_REVIEW_ADDRESSED and the PR sat with a Review button while two
-    # unresolved threads gated integration.
+    # Ahead of the two review_pr routes below: an external change request or an open thread is concrete work that a
+    # re-review would only find again. Behind them, a fresh bot CHANGES_REQUESTED hid behind PR_REVIEW_ADDRESSED while
+    # its threads blocked integration.
     chain.append("external_changes_or_unresolved_threads")
     if facts.external_changes_requested or facts.thread_signal in ("pending", "unknown"):
         return resolved(WorkItemState.PR_EXTERNAL_CHANGES, "address_pr")
@@ -913,10 +865,9 @@ def resolve_next_action(facts: PRFacts) -> Resolution:
         state = WorkItemState.PR_SOVA_PENDING if facts.external_reviews_enabled else WorkItemState.PR_AWAITING_REVIEW
         return resolved(state, "review_pr")
 
-    # GitHub keeps a bot's CHANGES_REQUESTED standing after a new commit, and /integrate-pr refuses to merge over
-    # it, so routing to Integrate would spawn a merge that always fails. action_id is None: a SOVA review posts
-    # COMMENT and cannot clear it, so only the bot's re-review (AddressExternalFindingsStep posts the trigger) or
-    # a human dismissal moves the PR on. Ahead of merge_blocked_by_github so the reason chain names the bot review.
+    # GitHub keeps a bot's CHANGES_REQUESTED standing after a new commit and /integrate-pr refuses to merge over it, so
+    # Integrate would always fail. action_id is None: a SOVA review posts COMMENT and cannot clear it, only the bot's
+    # re-review or a human dismissal can. Ahead of merge_blocked_by_github so the reason chain names the bot review.
     chain.append("bot_rereview_pending")
     if facts.bot_rereview_pending:
         return resolved(WorkItemState.PR_AWAITING_BOT_REREVIEW, None)
@@ -929,14 +880,9 @@ def resolve_next_action(facts: PRFacts) -> Resolution:
 
     chain.append("merge_blocked_by_github")
     if _deciding_merge_state(facts) in _MERGE_STATES_BLOCKED_BY_GITHUB:
-        # action_id is None on purpose: a SOVA review is always posted with
-        # event="COMMENT" (see ReviewerRole._post_review), so re-reviewing can
-        # never satisfy a branch-protection approval requirement nor turn a
-        # failing non-required check green. Emitting "review_pr" here would let
-        # the supervisor spawn a reviewer on every poll cycle for a PR no
-        # review can unblock; None routes it to CHECKPOINT_NEEDED for a human
-        # instead. The dashboard is unaffected: its buttons come from
-        # get_actions(state), not from action_id.
+        # action_id None on purpose: a SOVA review is always a COMMENT, so it can never satisfy a required approval, and
+        # "review_pr" would make the supervisor spawn a reviewer on every poll. None routes to CHECKPOINT_NEEDED; the
+        # dashboard's buttons come from get_actions(state) and are unaffected.
         return resolved(WorkItemState.PR_AWAITING_REVIEW, None)
 
     chain.append("ready_to_merge")
@@ -1150,12 +1096,8 @@ _RULE_RENDERERS: dict[str, Callable[[PRFacts], str]] = {
 def describe_reason_chain(reason_chain: tuple[str, ...], facts: PRFacts) -> list[str]:
     """Render each rule identifier in reason_chain to one fact-phrased sentence.
 
-    Every renderer states the PRFacts value the rule inspects, not the rule's
-    pass/fail outcome, so the same renderer serves both a matching (final) entry
-    and a non-matching (earlier) entry: the chain reads as an audit trail, not a
-    list of negations. A rule identifier with no renderer (a future ladder rule
-    added without updating this map) renders as the identifier itself, so the
-    payload and template never crash on an unrecognised entry.
+    Every renderer states the value the rule inspects, not whether it passed, so the chain reads as an audit trail
+    rather than a list of negations. An identifier with no renderer is shown as it is.
     """
     sentences: list[str] = []
     for rule_id in reason_chain:
@@ -1224,10 +1166,7 @@ def build_pr_facts(
         bot_rereview_pending=pr_data.get("computed_state") == "awaiting_bot_rereview",
         thread_signal=_thread_signal(pr_data),
         external_reviews_enabled=external_reviews_enabled,
-        # verdict.get() rather than indexing: a pre-existing cache entry written
-        # before address_cycles existed has no such key, and a caller that built
-        # its own verdict dict by hand (tests, the synthetic no-review default)
-        # is not obliged to carry one.
+        # get(): an older cache entry, or a verdict dict built by hand, has no such key.
         address_cycles=verdict.get("address_cycles", 0),
         max_address_cycles=max_address_cycles,
         pre_push_cycles=verdict.get("pre_push_cycles", 0),
@@ -1268,34 +1207,23 @@ def compute_work_item_resolution(
     label_unbacked: bool = False,
     final_fix_pass_max_lines: int | None = None,
 ) -> tuple[Resolution, PRFacts | None]:
-    """Compute the full Resolution plus the PRFacts it was built from (#992).
+    """Compute the full Resolution plus the PRFacts it was built from.
 
-    Same priority cascade and inputs as compute_work_item_state(), but returns
-    the intermediate Resolution (state, action_id, reason_chain) and PRFacts
-    instead of discarding everything but the state, so callers can render the
-    reason chain. Returns (Resolution(state, None, ()), None) when the ladder
-    never ran (label-only item, no PR): there is no PR-routing decision to explain.
+    Same cascade and inputs as compute_work_item_state(), but a caller can render the reason chain. Returns
+    (Resolution(state, None, ()), None) for a label-only item: no PR, no routing decision to explain. A running agent
+    only sets running_agent=True on the facts, so the "agent_running" entry comes from the ladder itself.
 
-    The running-agent path builds PRFacts from pr_data (or {} when no PR is
-    linked yet) and flips running_agent=True via dataclasses.replace, then calls
-    resolve_next_action() normally, so the "agent_running" entry comes from the
-    ladder itself rather than a second, potentially-divergent code path.
+    ``max_address_cycles`` 0 is unlimited: a caller that failed to load config passes it, to fail open rather than
+    invent an exhausted state.
 
-    ``max_address_cycles`` defaults to 0 (unlimited, disabling the
-    review_budget_exhausted rule): a caller that failed to load config passes
-    0 explicitly to fail open to the pre-budget-cap routing rather than
-    inventing an exhausted state from a missing value.
+    ``closed_pr_number`` is the last run's PR when it is known to be no longer open. It reclassifies only the label
+    fallback that would have said PR_AWAITING_REVIEW, so a stale in-review label offers no review actions on a PR that
+    is gone. ``label_unbacked=True`` (neither the open-PR list nor the run history, both read, shows a PR or run for the
+    issue) turns the same fallback into IN_REVIEW_NO_PR when no closed PR is known either. A PR a person opened and
+    closed without a SOVA run still reads as unbacked, so that state never claims that no PR existed.
 
-    ``closed_pr_number`` is the last run's PR when it is known to be no longer open. It reclassifies
-    only the label fallback that would have said PR_AWAITING_REVIEW, so a stale in-review label
-    does not offer review actions on a PR that is gone. ``label_unbacked=True`` (the open-PR list and the run
-    history were both read, and neither shows a PR or a run for the issue) reclassifies the same fallback to
-    IN_REVIEW_NO_PR when no closed PR is known either. That proves only that no open PR links the issue and
-    this project's run history holds no run or handoff for it: a PR a person opened and later closed or merged
-    without a SOVA run still reads as unbacked, so the state never claims that no PR ever existed.
-
-    ``github_user`` is the login the project acts as, or ``""`` while ``supervisor.respect_ownership`` is off:
-    with it, a PR whose author is another login resolves to PR_OWNED_BY_OTHER (read-only).
+    ``github_user`` is the login the project acts as, or ``""`` while ``supervisor.respect_ownership`` is off: with it,
+    another login's PR resolves to PR_OWNED_BY_OTHER (read-only).
     """
     if running_agent is not None or pr_data is not None:
         facts = build_pr_facts(
