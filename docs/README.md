@@ -29,7 +29,7 @@ Every document in this folder, grouped by what you are trying to do. New here? R
 | Doc | What it covers |
 |-----|----------------|
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Architecture overview and the project structure |
-| [architecture-deep-dive.md](architecture-deep-dive.md) | Full component, module and design-decision entries |
+| [architecture/](architecture/README.md) | Full component, module and design-decision entries, one file each |
 | [VISION.md](VISION.md) | Product vision and roadmap |
 | [model-selection-architecture.md](model-selection-architecture.md) | LLM model routing, provider abstraction and model discovery |
 | [model-selection-migration-guide.md](model-selection-migration-guide.md) | Config shape for the openai, ollama and vertex provider types |

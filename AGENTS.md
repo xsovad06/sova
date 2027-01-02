@@ -13,7 +13,7 @@ SOVA (Software Orchestration Via Agents) is a standalone application that any so
 | `README.md` | Project overview, installation, usage |
 | `docs/VISION.md` | Product vision and roadmap |
 | `.claude/rules/architecture.md` | Code rules per component, with pointers to their full entries |
-| `docs/architecture-deep-dive.md` | On-demand: how each component and module works, and why (with the decision index) |
+| `docs/architecture/` | On-demand: how each component and module works, and why, one file per entry |
 | `.claude/rules/bash-patterns.md` | Shell scripting conventions and gotchas |
 | `.claude/rules/workflow.md` | Development workflow and task finding |
 | `docs/model-selection-architecture.md` | LLM model routing, provider abstraction, model discovery/enumeration, design details |
@@ -40,10 +40,10 @@ SOVA (Software Orchestration Via Agents) is a standalone application that any so
 
 ## Project Structure
 
-Top level only (full tree, full entry: docs/ARCHITECTURE.md, "Project Structure"; components: `docs/architecture-deep-dive.md`).
+Top level only (full tree, full entry: docs/ARCHITECTURE.md, "Project Structure"; components: `docs/architecture/`).
 
 ```
-sova/                  # Python package under an import-linter contract (docs/architecture-deep-dive.md, "Target layout")
+sova/                  # Python package under an import-linter contract (docs/architecture/target-layout.md)
 sova/commands/data/    # canonical commands, skills, guidelines, personas: edit here, then re-render
 .claude/commands/      # rendered copy Claude Code loads (make commands-render)
 .agents/skills/        # rendered copy Codex loads (make skills-render)
@@ -119,7 +119,7 @@ This project uses **GitHub Issues** with a project board.
 - `README.md`: update when project structure, features, usage, or commands change
 - `CLAUDE.md`: update when run commands, knowledge tiers, or workflow change
 - `AGENTS.md`: update when conventions, testing, or tooling change
-- `docs/architecture-deep-dive.md`: update when components, config, or design decisions change; `.claude/rules/architecture.md` gets a line only for a rule an agent would otherwise break
+- `docs/architecture/`: update the entry, or add a file, when components, config, or design decisions change; `.claude/rules/architecture.md` gets a line only for a rule an agent would otherwise break
 - `docs/VISION.md`: update when roadmap phases change
 - Keep docs concise: document what exists, not plans
 
@@ -176,7 +176,7 @@ Examples:
 
 ### Role Chaining and the Address-Review Budget
 
-Agents chain autonomously (Developer -> Reviewer -> Developer -> Reviewer); `pipeline.max_address_review_cycles` (default 3, 0=unlimited) caps address cycles per PR, then the PR resolves to `PR_REVIEW_EXHAUSTED` with Integrate (full entry: docs/architecture-deep-dive.md, "Role Chaining and the Address-Review Budget").
+Agents chain autonomously (Developer -> Reviewer -> Developer -> Reviewer); `pipeline.max_address_review_cycles` (default 3, 0=unlimited) caps address cycles per PR, then the PR resolves to `PR_REVIEW_EXHAUSTED` with Integrate (full entry: docs/architecture/role-chaining-address-budget.md).
 
 ## Development Workflow
 - **Before any push**: ask the user for explicit approval

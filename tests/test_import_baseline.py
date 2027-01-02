@@ -55,7 +55,7 @@ EXPECTED_BASELINE = frozenset(
 )
 
 
-# The target order (docs/architecture-deep-dive.md, "Target layout"), highest first. ``:`` joins siblings that may
+# The target order (docs/architecture/target-layout.md), highest first. ``:`` joins siblings that may
 # import each other. Pinned with the baseline: reordering, merging or dropping a layer would legalise upward imports
 # without a baseline entry, so it needs an explicit, reviewable edit here too.
 EXPECTED_LAYERS = [

@@ -101,9 +101,8 @@ Read `docs/VISION.md` fully. Note:
 ### 1f. Documentation Cross-Check
 
 Take the numeric claims (test count, step counts, CLI subcommand list) from
-`AGENTS.md`, `docs/ARCHITECTURE.md`, `docs/cli-reference.md` and the "Pipelines and
-their steps" entry of `docs/architecture-deep-dive.md` (grep it, never read it whole),
-and compare them against the codebase metrics from step 1d.
+`AGENTS.md`, `docs/ARCHITECTURE.md`, `docs/cli-reference.md` and
+`docs/architecture/pipelines-and-steps.md`, and compare them against the codebase metrics from step 1d.
 
 ## Phase 2: Analyze
 
@@ -190,7 +189,7 @@ If `$ARGUMENTS` does not contain "fix", just report findings without making chan
 - **Daily status**: Run `/standup`
 - **Full codebase audit**: Run `/health-audit`
 - **Vision document**: `docs/VISION.md`
-- **Architecture reference**: `docs/architecture-deep-dive.md`
+- **Architecture reference**: `docs/architecture/`, one file per entry
 
 ## Rules
 

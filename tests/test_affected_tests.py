@@ -192,6 +192,9 @@ class TestOwnTestFile:
     ("doc", "expected"),
     [
         pytest.param("docs/guide.md", {"tests/test_instruction_surface_budget.py"}, id="a-doc-under-docs"),
+        pytest.param(
+            "docs/architecture/sova-commands.md", {"tests/test_instruction_surface_budget.py"}, id="architecture-entry"
+        ),
         pytest.param("README.md", set(), id="a-doc-no-pointer-targets"),
     ],
 )

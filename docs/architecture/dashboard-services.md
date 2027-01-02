@@ -1,0 +1,1 @@
+- **Dashboard services**: flat modules in `services/`; routers only translate HTTP. #1212 moved route logic into `daemon_registry` (registries, locks, review request loop start, oversight agent), `editor_service`, `llm_suggestion_service`, `planner_issue_service`, `github_labels_service`, `settings_service`, `supervisor_service`; a service never imports `app.py` or a router.

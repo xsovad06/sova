@@ -178,7 +178,7 @@ sova config set task_source.type github   # github | jira (linear and manual are
 
 ## Stack Detection
 
-`detect_persona()` detects the project's tech stack from marker files (`manage.py`, at the top or one directory down, plus Django in a dependency file, `fastapi` in one, an Odoo `__manifest__.py`, `package.json` (an `@patternfly/*` dependency takes priority over plain Node), `go.mod`, `Cargo.toml`, `pyproject.toml`, `Pipfile`, `Gemfile`). The setup wizard and the Settings page show the result, and, unless the `project_type` setting names a type or `none`, it selects the technology guidance file SOVA installs (issue #1740; see [Architecture Deep Dive](architecture-deep-dive.md), "Technology guidance is one file").
+`detect_persona()` detects the project's tech stack from marker files (`manage.py`, at the top or one directory down, plus Django in a dependency file, `fastapi` in one, an Odoo `__manifest__.py`, `package.json` (an `@patternfly/*` dependency takes priority over plain Node), `go.mod`, `Cargo.toml`, `pyproject.toml`, `Pipfile`, `Gemfile`). The setup wizard and the Settings page show the result, and, unless the `project_type` setting names a type or `none`, it selects the technology guidance file SOVA installs (issue #1740; see [the technology guidance entry](architecture/guidance-technology-file.md)).
 
 ## Command System
 

@@ -15,7 +15,7 @@ The first slice landed process liveness, the shared fence stripper, closing-keyw
 helpers, `resolve_project_dir()`, explicit UTF-8 text I/O with the `file-encoding` invariant, unreadable
 handoff reporting, the structlog migration, timezone-aware awareness timestamps and the event-loop fixes.
 The second slice landed the import-layering contract (`import-linter`, `[tool.importlinter]` in
-`pyproject.toml`, run by `make lint` and CI; layout in `docs/architecture-deep-dive.md`, "Target layout"),
+`pyproject.toml`, run by `make lint` and CI; layout in `docs/architecture/target-layout.md`),
 the hoist of the lazy `load_config` and `get_session` imports that guard no cycle, the move of the Codex
 runtime to `sova/ipc/codex_runtime.py`, and an `Allowed imports:` line in every `sova/` `__init__.py`.
 The issue stays open for the items below. A pull request for a slice references the issue as

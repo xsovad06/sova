@@ -1,0 +1,1 @@
+- **Role-based agents**: triage, researcher, developer, reviewer with dispatcher routing

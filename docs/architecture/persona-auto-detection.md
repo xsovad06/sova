@@ -1,0 +1,1 @@
+- **Persona auto-detection**: detects project tech stack and loads relevant guidance

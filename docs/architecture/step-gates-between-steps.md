@@ -1,0 +1,1 @@
+- **Gate checks between steps**: every step validates output before the next starts

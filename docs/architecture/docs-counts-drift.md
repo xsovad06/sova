@@ -1,0 +1,1 @@
+- **Doc counts drift after refactors**: step count, service count, adapter method count, and CLI subcommand list go stale after module splits, service extractions, or ABC changes. After any structural refactor, run actual counts (`find`, `grep -c`, `wc -l`) and update AGENTS.md, architecture.md, and CLAUDE.md. The `/review` command checks doc freshness automatically.

@@ -1,0 +1,1 @@
+- **Markdown commands**: Claude Code loads them as slash commands, 30 commands with category frontmatter

@@ -80,8 +80,8 @@ log = get_logger(component="dashboard.feed_activity")
 # Groups read for today: more than a day of work produces, so the cap is not a silent cut in practice.
 _TODAY_GROUP_LIMIT = 200
 # How far back attention reaches: a failure, a spec wait or a watchdog kill older than this is not offered again (the
-# one explicit expiry; documented in docs/architecture-deep-dive.md). The read is capped at the history's page
-# maximum, newest group first.
+# one explicit expiry; documented in docs/architecture/conversation-activity-cockpit.md). The read is capped at the
+# history's page maximum, newest group first.
 _ATTENTION_DAYS = 14
 _ATTENTION_GROUP_LIMIT = 200
 # A run row still non-terminal after this long is a leftover of a crash, not a run in progress (a whole pipeline is

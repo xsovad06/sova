@@ -435,6 +435,7 @@ class TestDetectorScript:
             (["README.md", "docs/VISION.md"], "false"),
             ([".claude/agent-memory/cookbook.md", ".claude/rules/architecture.md"], "false"),
             (["docs/nested/deep/guide.md"], "false"),
+            (["docs/architecture/sova-commands.md"], "false"),
             # Code: anything that is not markdown, including non-md files
             # living under docs/ and .claude/.
             (["sova/core/steps/develop.py"], "true"),

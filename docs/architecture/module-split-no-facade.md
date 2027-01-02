@@ -1,0 +1,1 @@
+- **Module splits leave no re-export facade**: when a large module is split, every import and patch target moves to the owning module in the same change. The last such facade, `control_service.py` (left from the split into the `agent_*` modules), was deleted in #1273 once its importers had moved.

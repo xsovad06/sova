@@ -1,0 +1,1 @@
+- **Worktree isolation**: each task gets its own git worktree (parallel-safe)
