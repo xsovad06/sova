@@ -34,25 +34,15 @@ _BUDGET_UNVERIFIABLE_PREFIX = "Address-review budget unverifiable"
 async def _check_address_review_circuit_breaker(
     issue: str, pr_number: int | None, role: str | None, project_dir: Path
 ) -> str | None:
-    """Check if the address-review circuit breaker should block auto-execution.
+    """Check if the address-review circuit breaker should block auto-execution: a reason string, or None if clear.
 
-    Returns a reason string if blocked, None if clear. A blocked PR no longer
-    needs a manual-only handoff written: resolve_next_action()'s
-    review_budget_exhausted rule already resolves an over-budget PR to
-    PR_REVIEW_EXHAUSTED with an Integrate action the dashboard renders
-    directly (an unreadable history resolves to a user hold instead, never
-    Integrate), so the caller only has to stop auto-spawning the next cycle.
-    The verdict cache is invalidated before resolving, not after, so this
-    call's own ``address_cycles`` reflects this run's just-completed cycle
-    (already posted as a ``sova-addressed`` marker on GitHub by this point)
-    rather than a pre-cycle cached count.
+    The caller only has to stop the next cycle: resolve_next_action() already resolves an over-budget PR to
+    PR_REVIEW_EXHAUSTED with Integrate. The verdict cache is invalidated first, so the count includes the cycle this run
+    just completed.
 
-    Fails closed when the count could not be read at all: the cycle count now
-    lives entirely in GitHub's review history, so an unreachable GitHub makes
-    it unknown rather than zero, and authorizing one more cycle on an unknown
-    count is how a capped loop silently runs uncapped. ``/address-pr`` step 17
-    takes the same position for the same decision, and the blocked state is
-    recoverable by a human click rather than a dead end.
+    Fails closed when the count could not be read: it lives entirely in GitHub's review history, so an unreachable
+    GitHub makes it unknown, not zero, and one more cycle on an unknown count is how a capped loop runs uncapped. A
+    person's click recovers it.
     """
     if role != "developer" or pr_number is None:
         return None
@@ -102,11 +92,8 @@ def _issue_label(issue: str) -> str:
 def _notify_budget_exhausted(agent: AgentState, issue: str, reason: str, *, headline: str) -> None:
     """Announce an exhausted (or unverifiable) address-review budget on every configured channel.
 
-    Routed through notify() rather than send_desktop_notification() so the
-    operator's notification config (desktop toggle, Slack, email, webhook) is
-    honoured and delivery stays fire-and-forget: this runs on the agent-exit
-    path, which must not block on a notifier subprocess or be derailed by one
-    failing before clear_handoff() runs.
+    notify() honours the operator's notification config and is fire-and-forget: this runs on the agent-exit path, which
+    must not wait for a notifier or fail before clear_handoff() runs.
     """
     try:
         from sova.ipc.notifications import NotificationKind, notify
@@ -128,17 +115,10 @@ def _notify_budget_exhausted(agent: AgentState, issue: str, reason: str, *, head
 
 
 async def _persist_completing_agent_handoff(run_id: int, handoff: "DashboardHandoff", project_dir: "Path") -> None:
-    """Persist handoff details to the completing agent's TaskRun.handoff_json.
+    """Persist handoff details to the completing agent's TaskRun.handoff_json, before the file is cleared.
 
-    Called from _process_auto_handoff before the file is cleared. This backstops
-    write_handoff() in the subprocess, which may write to the wrong DB when the
-    subprocess CWD is a linked worktree rather than the project root. Persisting
-    here (dashboard context with the correct project_dir) ensures every other
-    consumer of TaskRun.handoff_json (address-review, rebase, the watchdog) can
-    always find it.
-
-    Only writes if handoff_json is not already set (subprocess may have written it
-    correctly when the CWD worktree fix is in place).
+    Backs up write_handoff() in the subprocess, which may write to the wrong DB when its CWD is a linked worktree. Only
+    writes when nothing is stored yet.
     """
     try:
         from sova.db.models import TaskRun
@@ -193,12 +173,10 @@ async def _record_ownership_refusal(agent: AgentState, action_id: str, result: d
 def _slug_for_project(project_dir: Path | None, pool: ProjectAgents | None = None) -> str | None:
     """The slug of the agent pool the finished agent ran in, so its follow-up lands in that same pool.
 
-    Resolved from the finished agent rather than the ambient contextvar: a finalize running for an adopted run has
-    no request context, and two projects can share an issue number. The owning *pool* (``_wait_and_finalize()``
-    holds it) wins, since two pools can share a directory (``__default__`` and the primary project's registered
-    slug on a hub) and the follow-up must keep the finished run's slot limit and UI scope. Without it, a live pool
-    for the directory, then ``find_slug_for_path()``. ``None`` (no ``project_dir``, or an unregistered directory
-    with no pool) keeps ``start_agent()``'s default resolution.
+    Never the ambient contextvar: an adopted run has no request context, and two projects can share an issue number. The
+    owning *pool* wins, since two pools can share a directory and the follow-up must keep the finished run's slot limit
+    and UI scope; then a live pool for the directory, then ``find_slug_for_path()``. ``None`` keeps ``start_agent()``'s
+    default resolution.
     """
     from sova.config.registry import find_slug_for_path
     from sova.runs.pool import list_all_pools
@@ -310,10 +288,8 @@ def _agent_action_target(
 async def _review_already_done(action: HandoffAction, agent: AgentState, target_issue: str, pr_num: int | None) -> bool:
     """Return True when a review *action* is stale because a reviewer already ran for this PR.
 
-    The developer may have written a "please review" handoff after the reviewer
-    already completed (timing race). An "addressed" verdict is the one exception:
-    it means an address cycle completed after that review, so the handoff is a
-    re-review request for the new head, not a stale duplicate.
+    The developer's "please review" handoff can lose that race. An "addressed" verdict is the exception: an address
+    cycle completed after that review, so this asks for a re-review of the new head.
     """
     if action.id not in {"review", "review_pr"} or pr_num is None:
         return False
@@ -337,10 +313,8 @@ async def _address_review_budget_blocked(
 ) -> bool:
     """Return True (after alerting) when the address-review circuit breaker blocks this spawn.
 
-    No manual-only handoff is needed: resolve_next_action() already resolves an
-    over-budget PR to PR_REVIEW_EXHAUSTED with Integrate, and an unreadable
-    history to a user hold, so clearing the stale handoff is enough for the
-    dashboard to pick up the right next action on its next poll.
+    Clearing the stale handoff is enough: resolve_next_action() gives the dashboard the right next action on its next
+    poll.
     """
     reason = await _check_address_review_circuit_breaker(target_issue, pr_num, target_role, agent.project_dir)
     if not reason:
@@ -468,10 +442,9 @@ def _restore_refused_follow_up(
 ) -> None:
     """Put a follow-up its own start refused back as a manual action, unless a newer handoff took its place.
 
-    A restart hold or memory pressure can begin between the check made here and the start's own, after the handoff
-    was cleared: without this the chain would be lost. A handoff written since then for the issue the handoff was
-    read under (a legacy file naming it included) is newer and is kept; the copy is created only while its file is
-    still absent, in one step, so a handoff written between the check and the write is kept too.
+    A restart hold or memory pressure can begin after the handoff was cleared, and the chain would be lost. A handoff
+    written since then is newer and is kept; the copy is created only while its file is absent, in one step, so one
+    written between the check and the write is kept too.
     """
     from sova.ipc.handoff import read_owned_handoff
     from sova.runs.handoff_store import write_handoff_if_absent
@@ -515,11 +488,8 @@ async def _run_auto_handoff(agent: AgentState, pool: ProjectAgents | None) -> No
         return
     handoff, data = actionable
 
-    # Persist handoff details to the completing agent's TaskRun before clearing
-    # the file. Done after the mismatch guard to avoid writing a mismatched
-    # issue's verdict into the completing run's handoff_json. This backstops
-    # write_handoff() in the subprocess, which may write to the wrong DB when
-    # the subprocess CWD is a linked worktree rather than the project root.
+    # Before the file is cleared, and after the mismatch guard, so another issue's verdict never lands in this run (see
+    # _persist_completing_agent_handoff).
     if agent.run_id is not None and handoff.details:
         await _persist_completing_agent_handoff(agent.run_id, handoff, agent.project_dir)
 
@@ -565,11 +535,11 @@ async def _run_auto_handoff(agent: AgentState, pool: ProjectAgents | None) -> No
 async def _process_auto_handoff(agent: AgentState, pool: ProjectAgents | None = None) -> None:
     """Start the first ``auto_execute`` action of the handoff a completed agent left (role chaining).
 
-    The handoff is cleared before the start: the follow-up must not read it, and a pending auto action would show
-    as a button a user can click into a second start. A refused start therefore leaves nothing pending (accepted),
-    except one refused for a restart hold or memory pressure, which comes back as a manual action. An issue-less
-    (PR-only) agent reads only its own PR's handoff (``read_owned_handoff()``). The follow-up starts in *pool*,
-    the one the agent ran in (``_slug_for_project()``).
+    The handoff is cleared before the start: the follow-up must not read it, and a pending auto action would show as a
+    button for a second start. A refused start therefore leaves nothing pending (accepted), except one refused for a
+    restart hold or memory pressure, which comes back as a manual action. An issue-less (PR-only) agent reads only its
+    own PR's handoff. The follow-up starts in *pool*, the one the agent ran in
+    (docs/architecture/handoff-auto-clears-first.md).
     """
     try:
         await _run_auto_handoff(agent, pool)

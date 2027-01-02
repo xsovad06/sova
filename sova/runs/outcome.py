@@ -1,15 +1,13 @@
 """Run outcome validation: whether a finished agent run did what its role or command promised.
 
-``finalize`` calls the entry points when an agent process exits 0: ``_validate_triage_outcome()`` for a triage
-run, and for any other run ``_validate_command_outcome()`` (a command run: address-pr, review-pr, integrate-pr,
-rearrange-commits or pr) then ``_validate_pipeline_outcome()`` (a developer, researcher or planner run); each
-passes a run whose role it does not cover. They read the run's persisted output and steps through ``sova.runs.db``
-and the PR through ``gh`` (``sova.runs.gh_reads``), and report a failure reason or an ``OutcomeValidation``.
+``finalize`` calls these when an agent process exits 0: the triage validator, or the command validator and then the
+pipeline one; each passes a run whose role it does not cover. They read the run's output and steps from the database and
+the PR through ``gh``.
 
-The ``gh_reads`` helpers are called through the module (``gh_reads._fetch_pr_fields``), never bound here by name, so
-a test patches ``sova.runs.gh_reads.<name>`` once and both run start and outcome validation see the patch. Only
-``gh_reads`` follows that rule: ``_fetch_output_lines``, ``get_session`` and ``load_config`` are bound by name, so a
-test patches them on ``sova.runs.outcome``.
+Call the ``gh_reads`` helpers through the module (``gh_reads._fetch_pr_fields``), never bound by name, so a test patches
+``sova.runs.gh_reads.<name>`` once for both run start and validation. Any other name this module imports at its top
+(``get_session``, ``load_config``) is patched on ``sova.runs.outcome``, and one imported inside a function on its source
+module.
 """
 
 from __future__ import annotations
@@ -50,12 +48,9 @@ _HEX_SHA_RE = re.compile(r"[0-9a-fA-F]{7,64}")
 
 
 async def _check_pr_pushed_via_sha(agent: AgentState) -> tuple[bool | None, bool]:
-    """Compare the PR's current headRefOid against the pre-run snapshot.
+    """Compare the PR's current headRefOid against the pre-run snapshot, as ``(answer, network_blocked)``.
 
-    Returns ``(answer, network_blocked)`` where answer is:
-        True: SHA changed (agent pushed) or PR is merged
-        False: the PR head is unchanged
-        None: inconclusive (no pre_run_sha or API error)
+    True: the SHA changed or the PR is merged. False: the head is unchanged. None: no pre_run_sha, or an API error.
     """
     if agent.pre_run_sha is None or not agent.pr_number:
         return None, False
@@ -146,16 +141,9 @@ _VALID = OutcomeValidation(None)
 def _is_pin_downgrade_exempted(downgrade: PinDowngrade, exemption_text: str) -> bool:
     """Check if a pin downgrade was explicitly named in the operator's own intent.
 
-    Requires both the file and the package name as a case-insensitive
-    substring match against ``exemption_text``: the file name alone is too
-    common in dependency-adjacent prose (``pyproject.toml`` or
-    ``requirements.txt`` appears in almost any Python dependency spec, even
-    one that only adds a package) to mean "this specific package's downgrade
-    was intended". No structured exemptions config is introduced, keeping
-    the check dependency-free; the nameless lockfile fallback
-    (``<lockfile entry>``, used only when no enclosing package key could be
-    resolved from the diff) is exempted on the file name alone, since there
-    is no real package name to match.
+    Both the file and the package must appear in ``exemption_text``: nearly any Python dependency spec names
+    ``pyproject.toml``, even one that only adds a package. A lockfile entry without a name is exempted on the file
+    alone, since there is nothing else to match.
     """
     if not exemption_text:
         return False
@@ -170,14 +158,8 @@ def _is_pin_downgrade_exempted(downgrade: PinDowngrade, exemption_text: str) -> 
 async def _resolve_pin_downgrade_exemption_text(agent: AgentState) -> str:
     """Build the text an operator-approved pin downgrade is expected to be named in.
 
-    For a project with the command installed under ``.claude/commands/``,
-    ``agent.prompt`` is just e.g. ``"/address-pr pr=123"`` (see
-    `sova/runs/context.py::_resolve_command_prompt`), which can never name a
-    dependency file, so the prompt alone cannot express intent. The issue's
-    spec document and tracker body carry the operator's actual request, so
-    both are checked too; each lookup is independently best-effort (a missing
-    spec, an unassigned issue, or an adapter failure must not block the
-    outcome check), and the prompt is always included as a fallback.
+    The prompt is usually just ``"/address-pr pr=123"``, which can name no file, so the issue's spec and tracker body,
+    which carry the actual request, are added. Each lookup is best effort and never blocks the outcome check.
     """
     parts: list[str] = []
     if agent.prompt:
@@ -247,12 +229,9 @@ async def _introduced_pin_downgrades(
 ) -> list[PinDowngrade] | OutcomeValidation:
     """The pin downgrades the ``post_run`` span adds over those the ``pre_run`` span already had.
 
-    Each span is a ``(fork_point, tip)`` pair. Both sides diff from their own fork point, never from the
-    pre-run SHA on the post-run side: a rebase pulls in whatever the base advanced by, and attributing that
-    span to the agent would flag a pin the base itself moved. The pre-run side establishes which downgrades
-    already existed (and were presumably already reviewed) before this run started, so only a downgrade
-    absent from that set is "introduced" by this run. An inconclusive diff on either side is returned as an
-    unverified outcome.
+    Each span is a ``(fork_point, tip)`` pair, and both diff from their own fork point: a rebase pulls in whatever the
+    base advanced by, and diffing from the pre-run SHA would blame the agent for a pin the base moved. An inconclusive
+    diff on either side is an unverified outcome.
     """
     from sova.core.pr_diff_guard import check_pin_downgrades
 
@@ -270,30 +249,13 @@ async def _introduced_pin_downgrades(
 async def _check_pr_diff_guard(agent: AgentState) -> OutcomeValidation:
     """Run the pure git-diff silent-revert and pin-downgrade guards against a pushed squash-capable command.
 
-    A squash-capable command rewrites history, which can silently discard a
-    sibling PR's change that landed on the base since the fork point, or
-    quietly downgrade a dependency pin while resolving a rebase conflict (see
-    `sova/core/pr_diff_guard.py`). Skips (returns valid) when there is no
-    recorded pre-run baseline: a missing baseline means "cannot verify", not
-    "verified bad", and this check is additive on top of the push tiers above.
-    Shared by ``address-pr``, ``rearrange-commits`` and ``pr``, so messages
-    use the agent's own command name rather than hardcoding one.
+    Such a command rewrites history, which can discard a sibling PR's change or downgrade a pin (see
+    `sova/core/pr_diff_guard.py`). Shared by ``address-pr``, ``rearrange-commits`` and ``pr``.
 
-    Runs against ``agent.worktree_path``, preferring it over
-    ``agent.project_dir``: a PR-based command run always has a worktree set
-    (both `start_agent()` and `start_command()` populate it from the resolved
-    ``cwd``, and a PR-based run aborts if that equals ``project_dir``), so
-    resolving ``HEAD`` against ``project_dir`` instead would check out a
-    different checkout entirely (typically parked on the base branch); the
-    fallback exists only for a run that has no worktree at all.
-
-    Falls back to ``agent.pre_run_head_sha`` (the worktree's local HEAD at
-    spawn time, captured whenever ``pre_run_sha`` could not be) when
-    ``agent.pre_run_sha`` is unset: a non-PR command run (e.g. an operator
-    hand-posting ``rearrange-commits`` without a PR number) never gets a
-    ``pre_run_sha``, since that field is only ever captured from a PR's
-    ``headRefOid``, and a PR run whose head could not be read at spawn gets
-    the local HEAD instead. The guard skips only when both are unset.
+    Runs in ``agent.worktree_path``: ``HEAD`` of ``agent.project_dir`` is another checkout, typically on the base
+    branch, and is used only for a run without a worktree. The baseline is ``agent.pre_run_sha``, else the worktree's
+    local HEAD at spawn time (a run without a PR, or one whose head could not be read). Without either the guard passes:
+    that is "cannot verify", not "verified bad" (docs/architecture/git-diff-guard-scope.md).
     """
     baseline_sha = agent.pre_run_sha if agent.pre_run_sha is not None else agent.pre_run_head_sha
     if baseline_sha is None:
@@ -316,12 +278,8 @@ async def _check_pr_diff_guard(agent: AgentState) -> OutcomeValidation:
             return OutcomeValidation(f"{cmd_name} {revert_result.reason}", network_blocked=revert_result.inconclusive)
 
         if revert_result.pre_merge_base is None or revert_result.post_merge_base is None:
-            # check_silent_revert() itself could not resolve a usable fork
-            # point (e.g. baseline_sha is not present locally) and already
-            # skipped with ok=True for exactly that "cannot verify" reason.
-            # Diffing pin downgrades against that same unresolvable SHA would
-            # just rediscover the same failure as a false network_blocked
-            # outcome, cancelling the skip this branch exists to provide.
+            # check_silent_revert() had no usable fork point and passed for that reason. A pin diff against the same SHA
+            # would turn that skip into a false network_blocked outcome.
             return _VALID
 
         downgrades = await _introduced_pin_downgrades(
@@ -466,14 +424,10 @@ async def _with_decisions_left(validation: OutcomeValidation, agent: AgentState)
 async def _validate_address_pr(run_id: int, agent: AgentState) -> OutcomeValidation:
     """Check that address-pr actually committed and pushed changes, or stopped on findings only the operator decides.
 
-    A branch being synchronized with its remote is not proof that this run
-    pushed anything: it is also true before a failed run. Output prose is not
-    evidence either. Require a captured pre-run PR head and a changed remote
-    head before accepting completion, or, on an unchanged head, this run's own
-    summary leaving findings for the operator (_validate_unpushed_address_pr()).
-
-    A confirmed push also runs the silent-revert diff guard
-    (`_check_pr_diff_guard`) before the outcome is accepted as valid.
+    Neither a branch in sync with its remote nor output prose proves anything: both can hold before a failed run. So a
+    changed remote head against a captured pre-run head is required or, on an unchanged one, this run's own summary
+    leaving findings for the operator (_validate_unpushed_address_pr()). A confirmed push also runs the silent-revert
+    guard.
     """
     if agent.pr_number is None:
         return OutcomeValidation("address-pr run has no associated PR number")
@@ -538,17 +492,13 @@ async def _fetch_address_pr_payload(agent: AgentState) -> dict | None:
 async def _validate_address_pr_without_baseline(agent: AgentState) -> OutcomeValidation:
     """Verify an address-pr run that has no pre-run PR head from its own address summary and the PR's head commit.
 
-    The summary's marker names the commit the run addressed. A summary submitted during this run whose sha is
-    the PR's current head, on a head commit committed during this run, shows both the push and the summary; a
-    summary naming an unchanged head committed before the run would not prove a push. With several summaries in
-    the run, the newest one decides. No summary posted during
-    the run is a fact read from the PR, as on the baseline path, so that run fails. Anything that cannot be tied
-    to the head (a marker naming another commit after a later force-push, a head older than the run or of an
-    unreadable date, an unreadable PR) is unverified and keeps its reason, never promoted to done on a guess.
+    A summary submitted during this run whose marker names the PR's current head, committed during this run too, shows
+    both the push and the summary; one that names a head from before the run would prove no push. The newest summary of
+    the run decides. No summary at all is a fact read from the PR, so that run fails. What cannot be tied to the head
+    stays unverified with its reason, never promoted to done on a guess.
 
-    A verified run still goes through ``_check_pr_diff_guard()``, but with no pre-run commit to diff from that
-    guard skips: neither the summary's commit nor the PR base is the head before the run (the run may have
-    rewritten every commit), so the skip is logged rather than run against a substitute baseline.
+    A verified run still goes through ``_check_pr_diff_guard()``, which without a pre-run commit skips and logs: no
+    substitute baseline is the head before the run (docs/architecture/network-interrupted-outcome.md).
     """
     prefix = "address-pr outcome unverified: PR head baseline was unavailable"
     payload = await _fetch_address_pr_payload(agent)
@@ -684,13 +634,10 @@ _VERDICT_TO_NEXT_ACTION = {
 
 
 def _extract_review_verdict_marker(lines: list[str]) -> tuple[str, str | None] | None:
-    """Extract verdict and SHA from <!-- sova-review: X sha=Y --> marker in output lines.
+    """Extract verdict and SHA from <!-- sova-review: X sha=Y --> marker in output lines; the last one wins.
 
-    Scans lines in reverse, and each line's own matches last-first, so the last
-    marker in the output wins (per spec). Returns (verdict, sha) where sha is
-    None if the marker predates SHA-anchoring. Shares the marker pattern with
-    the GitHub-review scan but not its parse_verdict_marker() helper, which
-    reports a body's *first* match: the opposite tiebreak.
+    The SHA is None for a marker from before SHA-anchoring. Not parse_verdict_marker(), which reports a body's *first*
+    match.
     """
     for line in reversed(lines):
         matches = SOVA_VERDICT_MARKER_RE.findall(line)
@@ -749,10 +696,8 @@ async def _validate_review_pr(run_id: int, agent: AgentState) -> OutcomeValidati
     if marker:
         verdict, sha = marker
     else:
-        # No sova-review marker in the output: the GitHub review body posted
-        # (confirmed above by has_post_evidence) is the verdict's sole source
-        # of truth, so there is nothing left to guess from output text. Default
-        # to the conservative "revise" so a missing marker never reads as approved.
+        # No marker in the run's output, so only the posted GitHub review holds the verdict. "revise", so a missing
+        # marker never reads as approved.
         verdict, sha = "revise", None
     await _persist_review_verdict(run_id, verdict, agent.project_dir, sha=sha)
 
@@ -762,10 +707,8 @@ async def _validate_review_pr(run_id: int, agent: AgentState) -> OutcomeValidati
 async def _has_active_merge_queue_entry(pr_number: int, project_dir: Path) -> bool:
     """Check for an unresolved MergeQueueEntry for this PR.
 
-    A merge-role agent that enqueues a PR and exits is not a validation
-    failure: MergeQueueMonitor tracks the PR to completion independently
-    (see `_check_merge_queue_marker_file`, which converts the marker file
-    into this DB row before outcome validation runs).
+    A merge-role agent that enqueues a PR and exits has not failed: MergeQueueMonitor tracks the PR to completion.
+    `_check_merge_queue_marker_file` turns the marker file into this row before validation runs.
     """
     from sqlalchemy import select
 
@@ -787,15 +730,9 @@ async def _has_active_merge_queue_entry(pr_number: int, project_dir: Path) -> bo
 async def _validate_merge_command(run_id: int, agent: AgentState) -> OutcomeValidation:
     """Check that integrate-pr actually reached a terminal PR state.
 
-    A headless `claude -p` process can exit cleanly (exit 0, is_error=False)
-    after the model spawns a long-running wait (e.g. the CI-polling phase) as
-    a background task, then ends its turn believing something will resume it
-    later. Headless mode has no such resumption mechanism: the process
-    exits on that text-only turn, so the run dies mid-pipeline with the PR
-    still open while looking like a clean success. Fail-closed: require the
-    PR to be MERGED, legitimately CLOSED (the command's own documented
-    early-stop), or actively tracked by the merge queue monitor before
-    accepting "done".
+    A headless `claude -p` can exit cleanly after the model put a long wait into the background and ended its turn,
+    expecting to be resumed, which never happens: the PR stays open while the run looks like a success. So fail closed:
+    the PR must be MERGED, CLOSED (the command's own early stop), or tracked by the merge queue monitor.
     """
     if agent.pr_number is None:
         return _VALID
@@ -809,10 +746,7 @@ async def _validate_merge_command(run_id: int, agent: AgentState) -> OutcomeVali
             return _VALID
         pr_status = await get_pr_status(agent.pr_number, repo=repo, github_user=cfg.github_user)
     except Exception:  # noqa: BLE001 (config load or PR status lookup failure aborts validation gracefully)
-        # Unlike _validate_address_pr, this path needs no network-blocked
-        # branch: get_pr_status() raises on a transport failure and this
-        # already degrades to "no accusation", so an outage leaves the run as
-        # it was rather than reporting a merge that did not happen.
+        # No network-blocked branch is needed here: an outage leaves the run as it was, with no accusation.
         log.debug("validate_merge_command.pr_status_failed", pr_number=agent.pr_number, exc_info=True)
         return _VALID
 
@@ -829,12 +763,8 @@ async def _validate_merge_command(run_id: int, agent: AgentState) -> OutcomeVali
 async def _validate_squash_command(run_id: int, agent: AgentState) -> OutcomeValidation:  # noqa: ARG001 (run_id kept for _COMMAND_VALIDATORS' shared signature)
     """Check that rearrange-commits or pr did not silently revert a sibling PR's change.
 
-    Unlike address-pr, neither has a "confirm the push happened" tier to gate
-    on first: rearrange-commits never pushes on its own, and pr may be
-    creating the PR rather than updating one. The squash-capable rewrite both
-    can perform (soft-reset to the fork point, then recommit) is exactly the
-    risk `_check_pr_diff_guard` exists to catch, so it runs directly against
-    the branch.
+    Neither has a confirmed push to gate on first (one never pushes, the other may be creating the PR), so the guard
+    runs directly against the branch.
     """
     return await _check_pr_diff_guard(agent)
 
@@ -851,12 +781,9 @@ _PIPELINE_ROLES = frozenset({"developer", "researcher"})
 
 
 async def _validate_command_outcome(run_id: int, agent: AgentState) -> OutcomeValidation:
-    """Validate that a command run actually produced its expected outcome.
+    """Validate that a command run actually produced its expected outcome, for the types in ``_COMMAND_VALIDATORS``.
 
-    For known command types (those in ``_COMMAND_VALIDATORS``), checks evidence of
-    the expected side effects (commits pushed, review posted, etc.).
-    Returns a failure reason if validation fails, and whether the verification
-    itself was blocked by the network being unreachable.
+    Returns a failure reason, and whether the verification itself was blocked by the network.
     """
     if not agent.role or not agent.role.startswith(COMMAND_PREFIX):
         return _VALID
@@ -925,10 +852,7 @@ def _build_bypass_message(
 async def _check_incomplete_pr(run_id: int, session: object) -> str | None:
     """Check if a developer run committed code but never produced a PR.
 
-    Two cases:
-    1. push/create_pr step completed but pr_number is still None (existing).
-    2. commit step completed but push/create_pr never ran: pipeline stopped
-       mid-flight after committing code.
+    Either push or create_pr completed and pr_number is still None, or the pipeline stopped between commit and push.
     """
     from sqlalchemy import select
 
@@ -951,10 +875,8 @@ async def _check_incomplete_pr(run_id: int, session: object) -> str | None:
 async def _check_interrupted_step(run_id: int, session: object) -> str | None:
     """Check if a pipeline step was interrupted (died mid-execution).
 
-    After _finalize_orphaned_steps runs, steps that were still 'running' when
-    the process exited are marked 'interrupted'. If the last step in the
-    pipeline is interrupted and no subsequent steps ran, the pipeline crashed
-    silently during that step.
+    _finalize_orphaned_steps marks steps that were still running 'interrupted'. When that is the last step, the pipeline
+    crashed silently during it.
     """
     from sqlalchemy import select
 

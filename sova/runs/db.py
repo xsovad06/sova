@@ -43,14 +43,10 @@ _OUTPUT_LINE_MAX_CHARS = 2000
 def _classify_exit_status(exit_code: int, agent: AgentState) -> tuple[str, str | None]:
     """Classify a nonzero process exit into (status, termination_reason).
 
-    A ``TerminationRecord`` on the process wrapper means an in-process caller
-    (dashboard stop button, watchdog) sent the signal itself: the cause wins
-    regardless of the exact exit code, even if ``stop()`` escalated from
-    SIGTERM to SIGKILL along the way (the record still names the original
-    deliberate cause). With no record, a signal-shaped exit (either form,
-    see ``normalize_signal_exit()``) means something external killed the
-    process (OOM, `pkill`, a supervisor sending SIGTERM); an ordinary nonzero
-    exit with no signal shape is a plain application failure.
+    A ``TerminationRecord`` means an in-process caller (the stop button, the watchdog) sent the signal: its cause wins
+    whatever the exit code, also when ``stop()`` escalated to SIGKILL. Without one, a signal-shaped exit (see
+    ``normalize_signal_exit()``) means something external killed the process, and any other is a plain application
+    failure (docs/architecture/run-termination-provenance.md).
     """
     record = agent.process.termination_record if agent.process is not None else None
     if record is not None:
@@ -63,12 +59,9 @@ def _classify_exit_status(exit_code: int, agent: AgentState) -> tuple[str, str |
 
 
 def _memory_snapshot_text() -> str | None:
-    """Best-effort system memory snapshot for an external-signal exit.
+    """Best-effort system memory snapshot for an external-signal exit, which helps to recognize an OOM kill.
 
-    Fails open (returns None) when psutil is unavailable or raises, so a
-    missing snapshot never blocks or fails finalization: it only means the
-    resulting error message carries less context for distinguishing an OOM
-    kill from an external stop while the machine was idle.
+    None when psutil is unavailable or raises, so it never fails the finalization.
     """
     if not _PSUTIL_AVAILABLE:
         return None
@@ -85,16 +78,9 @@ def _memory_snapshot_text() -> str | None:
 def _build_exit_failure_message(exit_code: int, output_lines: Sequence[str], current_step: str | None) -> str:
     """Build an enriched failure message for a process that exited nonzero with no structured LLM error.
 
-    Includes a bounded tail of captured output and the last recorded step name instead of
-    just the bare exit code. The fully assembled message is a single line (readable in table
-    cells and log lines) and length-bounded, so concatenating an already-truncated output tail
-    with the step name can never bloat the row. The output tail is raw agent stdout/stderr, so
-    it is redacted before truncation (a secret could otherwise straddle the truncation boundary
-    and survive redaction as a mangled fragment): this field is displayed across the dashboard and
-    returned by the MCP tools (see mcp_service.py), not only in the log viewer. Each raw line is
-    bounded before joining so a single oversized line (e.g. a large stream-json text block) cannot
-    make the redaction scan arbitrarily expensive while this function runs inside
-    _finalize_task_run()'s DB transaction.
+    A single, length-bounded line with the last step and a tail of the output. The tail is raw agent output and is
+    displayed across the dashboard and the MCP tools, so it is redacted before it is truncated: a secret cut at the
+    boundary would survive as a fragment. Each raw line is bounded first, because the scan runs inside a DB transaction.
     """
     import itertools
 
@@ -307,11 +293,8 @@ def _emit_finalize_event(
 async def _handle_terminal_status(task_run: object, file_handoff: dict | None, session: object, run_id: int) -> None:
     """Handle already-terminal TaskRun status (apply handoff and finalize steps)."""
     log.info("task_run.already_terminal", run_id=run_id, status=task_run.status)
-    # Apply file handoff even for already-terminal runs. WorkflowEngine
-    # finalizes status in the subprocess before exiting, but write_handoff()
-    # there may target the wrong DB when CWD is a linked worktree. Persisting
-    # here (dashboard context, correct project_dir) ensures every other
-    # consumer of TaskRun.handoff_json can always find it.
+    # Also for a run the engine finalized itself: write_handoff() in the subprocess may have written to the wrong DB
+    # when its CWD is a linked worktree, and every other reader of TaskRun.handoff_json needs it here.
     if not task_run.handoff_json:
         _apply_file_handoff(task_run, file_handoff, run_id)
     await _finalize_orphaned_steps(session, run_id)
@@ -320,13 +303,8 @@ async def _handle_terminal_status(task_run: object, file_handoff: dict | None, s
 def _record_cost(task_run: object, run_id: int, cost: Decimal, agent: AgentState, session: object) -> None:
     """Record cost for a completed task run.
 
-    Gated on ``last_result_cost is not None`` (a terminal result actually
-    arrived), not on it being truthy: a Codex subscription run's terminal
-    result reports a confirmed, verified ``$0``, and the earlier
-    ``agent.last_result_cost and agent.last_result_cost > 0`` check treated
-    that falsy-but-legitimate zero the same as "no terminal event arrived",
-    silently dropping the record (and the model/token data with it) for
-    every zero-cost runtime.
+    Gated on ``last_result_cost is not None``, never on its truth: a Codex subscription run reports a confirmed ``$0``,
+    and dropping that would lose the record with its model and tokens.
     """
     from sova.db.models import CostRecord
 
@@ -336,18 +314,9 @@ def _record_cost(task_run: object, run_id: int, cost: Decimal, agent: AgentState
         task_run_id=run_id,
         phase="agent",
         issue=task_run.issue_number or "",
-        # runtime_name (the spawning AgentRuntime's own name, e.g. "codex")
-        # before the hardcoded Claude Code default: a runtime whose stream
-        # reported no model of its own must never be mislabeled as Claude.
-        # Excludes "claude-code" from that fallback: _parse_stream_line's
-        # inline branch now sets runtime_model to the real model id from
-        # every Claude Code "result" event (build_claude_cli_result), so
-        # runtime_name="claude-code" reaching here means no result event
-        # arrived at all, not that the runtime ignored the model override.
-        # Falling through to the runtime name there would relabel every such
-        # run from the historical "claude" literal to "claude-code" (a
-        # runtime name, not a model id), splitting cost_service's
-        # by-model aggregation across two labels for the same thing.
+        # The runtime's own name before the Claude Code default, or a stream that reported no model would be labeled
+        # Claude. "claude-code" is excluded: its result events always carry a model id, so reaching this means none
+        # arrived, and the runtime name would split cost_service's by-model figures across two labels.
         model=agent.runtime_model or (agent.runtime_name if agent.runtime_name != "claude-code" else None) or "claude",
         cost_usd=cost,
         cost_source=agent.last_result_cost_source.value if agent.last_result_cost_source else None,
@@ -365,13 +334,10 @@ def _record_cost(task_run: object, run_id: int, cost: Decimal, agent: AgentState
 async def _finalize_task_run(
     run_id: int, *, exit_code: int, agent: AgentState, outcome_error: str | None = None
 ) -> bool:
-    """Update the TaskRun with final status and cost.
+    """Update the TaskRun with final status and cost; True when this call transitioned the status.
 
-    Status is only updated if not already terminal (the WorkflowEngine may
-    have set it first). Cost is always updated from the stream output since
-    it includes Claude Code's own overhead.
-
-    Returns True if the status was actually transitioned (not already terminal).
+    An already terminal status (the WorkflowEngine may have set it first) is kept. Cost always comes from the stream
+    output, which includes Claude Code's own overhead.
     """
     try:
         from sova.db.models import TaskRun
@@ -393,15 +359,10 @@ async def _finalize_task_run(
                     task_run.total_cost_usd = cost
 
                 if isinstance(agent.runtime_session_id, str) and agent.runtime_session_id:
-                    # Diagnostics only: merged under a dedicated key rather than
-                    # overwriting assessment_json, which confidence scoring may
-                    # already have populated. Reassigned wholesale (not mutated
-                    # in place) so SQLAlchemy's JSON change tracking sees it.
-                    # Written before the terminal-status early return below:
-                    # for a run the inner `sova run` already finalized (the
-                    # common path for a spawned pipeline role, see the
-                    # --run-id passthrough in architecture.md), that return
-                    # fires first, so anything after it never records the id.
+                    # Diagnostics only, under a key of its own, since confidence scoring may have filled
+                    # assessment_json. Reassigned, not mutated, so SQLAlchemy sees the change. Before the
+                    # terminal-status return below, which fires first for every run the inner `sova run` already
+                    # finalized.
                     task_run.assessment_json = {
                         **(task_run.assessment_json or {}),
                         "runtime": {"session_id": agent.runtime_session_id},
@@ -462,12 +423,8 @@ async def _finalize_task_run(
 async def _get_task_run_status(run_id: int, project_dir: Path) -> str | None:
     """Read the TaskRun's current status, the authoritative outcome for a terminal-state broadcast.
 
-    ``_finalize_task_run``'s exit-code-derived status only matches the row it
-    wrote when this call actually transitioned it: on the already-terminal
-    early return, or after a later downgrade (``_downgrade_to_failed``), the
-    locally computed status diverges from what the DB holds. Returns None
-    (rather than raising) so a caller can fall back to its own best-effort
-    value instead of losing the notification entirely.
+    The status derived from the exit code differs from it when the row was already terminal or was downgraded later.
+    None, rather than raising, so a caller can fall back to its own value instead of losing the notification.
     """
     try:
         from sova.db.models import TaskRun
@@ -539,14 +496,11 @@ async def _engine_announced_failure(run_id: int, project_dir: Path) -> bool:
 
 
 async def _engine_announced_finish(run_id: int, project_dir: Path) -> bool:
-    """True when this run's ``done`` was already announced: the engine sent the FINISHED notice itself, or a person
-    approved the paused run straight to ``done`` (its pause notice was the announcement).
+    """True when this run's ``done`` was already announced, by the engine or by a person's approval of the paused run.
 
-    Read from the marker the engine's ``_finalize`` (``FINISH_ANNOUNCED_KEY``) or the approval's claim
-    (``APPROVAL_CLAIMED_KEY``) stores on the run, not from its role: any run that goes through the engine carries
-    the first, and a ``done`` with neither was announced by nobody else.
-
-    Fails toward False: an unreadable DB costs a possible duplicate notice, never a silent finish.
+    Read from the marker the engine (``FINISH_ANNOUNCED_KEY``) or the approval's claim (``APPROVAL_CLAIMED_KEY``) stores
+    on the run, not from its role. Fails toward False: an unreadable DB costs a possible duplicate notice, never a
+    silent finish.
     """
     try:
         from sova.db.models import APPROVAL_CLAIMED_KEY, FINISH_ANNOUNCED_KEY, TaskRun
@@ -565,10 +519,9 @@ async def _engine_announced_finish(run_id: int, project_dir: Path) -> bool:
 async def _engine_announced_pause(run_id: int, project_dir: Path) -> bool:
     """True when the engine's notice of this run's approval pause was sent (``PAUSE_ANNOUNCED_KEY`` on the run).
 
-    The marker is written only after the pause's sends completed, so a worker that died between recording
-    ``awaiting_approval`` and sending the notice leaves it unset and the dashboard's exit summary announces the pause.
-
-    Fails toward False: an unreadable DB costs a possible duplicate notice, never a pause nobody heard of.
+    Written only after the sends completed, so a worker that died in between leaves it unset and the exit summary
+    announces the pause. Fails toward False: an unreadable DB costs a possible duplicate notice, never a pause nobody
+    heard of.
     """
     try:
         from sova.db.models import PAUSE_ANNOUNCED_KEY, TaskRun
@@ -585,10 +538,7 @@ async def _engine_announced_pause(run_id: int, project_dir: Path) -> bool:
 async def _finalize_orphaned_steps(session: object, run_id: int) -> None:
     """Mark any StepExecution records still in 'running' as 'interrupted'.
 
-    Called inside the _finalize_task_run transaction so the step status
-    is consistent with the terminal TaskRun status. Without this, the
-    dashboard step progress bar shows "running" for a step in a "done"
-    or "failed" run.
+    Inside the _finalize_task_run transaction, so the progress bar never shows a running step in a finished run.
     """
     try:
         from sqlalchemy import update
@@ -628,11 +578,9 @@ async def _fetch_output_lines(run_id: int, project_dir: Path | None) -> list[str
 async def _downgrade_to_failed(run_id: int, reason: str, project_dir: Path, *, status: str = TaskStatus.FAILED) -> None:
     """Downgrade a 'done' TaskRun to a failure status with the given reason.
 
-    ``status`` is "interrupted" when the outcome could not be verified rather
-    than verified as bad (a network-blocked validation): the work may well have
-    succeeded, so recording a definite failure would be an accusation the
-    evidence does not support. "interrupted" also makes the run eligible for
-    the network self-heal pass.
+    ``status`` is "interrupted" when the outcome could not be verified (a network-blocked validation): the work may well
+    have succeeded, so "failed" would claim more than is known. It also makes the run eligible for the network self-heal
+    pass.
     """
     try:
         from sova.db.models import TaskRun
@@ -754,13 +702,12 @@ async def find_failed_step(run_id: int, *, project_dir: Path) -> FailedStep | No
 async def mark_failed_step_done(
     run_id: int, *, step_name: str, confirmed_by: str, reason: str, project_dir: Path
 ) -> str | None:
-    """Mark a failed run's failed step done, so a resume continues from the step after it.
+    """Mark a failed run's failed step done, so a resume continues from the step after it; the reason when refused.
 
-    Replaces the hand edit of ``.claude/sova.db``. Refuses (returns the reason) unless the run is still failed and
-    ``step_name`` is its latest failed step. The audit is written on the run: the step's ``output_summary`` names who
-    confirmed it and why, and that step's open failure records are resolved by that user with the same note in their
-    context. Returns None on success. The write is shielded: a cancelled confirm cannot interrupt its commit.
-    An empty ``confirmed_by`` is refused: a manual override is never recorded without who confirmed it.
+    Refuses unless the run is still failed, ``step_name`` is its latest failed step and ``confirmed_by`` is not empty: a
+    manual override is never recorded without who confirmed it. The step's ``output_summary`` names who and why, and its
+    open failure records are resolved by that user. The write is shielded, so a cancelled confirm cannot interrupt its
+    commit.
     """
     if not confirmed_by.strip():
         return "No confirming user: set github_user (sova config set github_user <login>) before marking a step done"

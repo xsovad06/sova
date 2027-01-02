@@ -27,11 +27,9 @@ async def get_output(
 ) -> tuple[list[str], list[datetime | None]]:
     """Get output lines since the given cursor for a specific agent run, with each line's write time.
 
-    For an agent in memory ``since`` counts the run's lifetime lines (``output_seq``), which equals an index into
-    the deque until the deque evicts and stays valid after, so a poller that resumes from the ``seq`` it was given
-    never misses a line or reads one twice on a long run. Out of memory it is a stored ``line_number``.
-    The two lists always have equal length. Falls back to the DB-persisted output when the agent is not
-    in memory, then to a legacy log file for pre-migration runs, whose lines have no time (``None``).
+    For an agent in memory ``since`` counts the run's lifetime lines (``output_seq``), which stays valid after the deque
+    evicts, so a poller never misses a line or reads one twice. Otherwise it is a stored ``line_number``, or a position
+    in the legacy log file of a pre-migration run, whose lines have no time. The two lists always have equal length.
     """
     from sova.core.output import read_lines, read_lines_from_file
     from sova.runs.pool import get_project_agents
@@ -84,12 +82,11 @@ def get_output_seq(slug: str | None = None, *, run_id: int) -> int | None:
 async def _buffer_line(agent: AgentState, text: str) -> None:
     """Append a line to the agent's deque, push it to SSE subscribers, and persist it to the DB.
 
-    The append, the sequence count and the publish run with no ``await`` between them, so a subscriber
-    that reads ``output_seq`` when it subscribes receives exactly the lines numbered from there on. The
-    DB flush may suspend, so it comes after. ANSI escapes and trailing newlines are stripped first, and a line
-    left empty is dropped, the same rule ``OutputWriter.write_line()`` applies. The live sequence matches the stored
-    ``line_number`` only for a run this writer alone persists (``agent.output_writer`` set); a developer or researcher
-    run is persisted by its own engine (``make_output_writer()``), so its stream and buffer are not the stored rows.
+    Append, sequence count and publish run with no ``await`` between them, so a subscriber that reads ``output_seq``
+    when it subscribes receives exactly the lines numbered from there on. The DB flush may suspend, so it comes last.
+    ANSI escapes are stripped and an empty line is dropped, as ``OutputWriter.write_line()`` does. The live sequence
+    matches the stored ``line_number`` only for a run this writer alone persists; a developer or researcher run's own
+    engine stores its rows.
     """
     text = strip_ansi(text).rstrip("\n")
     if not text:
@@ -127,38 +124,15 @@ async def _read_output(agent: AgentState) -> None:
 
 
 def _parse_runtime_stream_line(line: str, agent: AgentState, parser: StreamParser) -> str:
-    """Extract readable text from a line via a per-process runtime stream parser.
+    """Extract readable text from a line via a per-process runtime stream parser (today only Codex).
 
-    Used for runtimes (currently only Codex) that expose a stateful
-    ``create_stream_parser()`` result on ``agent.stream_parser``, so their
-    own event format never needs to be understood here. The parser is passed
-    in rather than read off *agent* so this function never has to assume the
-    caller already proved it is set. A terminal failure result sets
-    ``agent.stream_failure`` rather than raising, so ``_wait_and_finalize()``
-    can downgrade even a zero exit code.
+    A terminal failure sets ``agent.stream_failure`` rather than raising, so ``_wait_and_finalize()`` can downgrade even
+    a zero exit code. The parser itself drops a duplicate terminal event.
 
-    Terminal-event deduplication (so a duplicate ``turn.completed``/
-    ``turn.failed`` never surfaces twice) is enforced entirely inside
-    ``CodexStreamParser.parse_line()``'s own internal latch; this function
-    has no ``terminal_result`` attribute to consult and only ever reads the
-    ``stop_reason`` of the single ``StreamEvent`` returned for this line.
-
-    Also records ``result.model`` onto ``agent.runtime_model`` when the
-    runtime reported one, so a later cost record (``sova.runs.db._record_cost()``)
-    can attribute spend to the model the runtime actually ran instead of
-    hardcoding the Claude Code default. ``result.cost_usd``/token counts are
-    likewise recorded unconditionally (even when cost is exactly zero): a
-    Codex subscription spawn, or a metered one on a model with no price entry,
-    reports ``cost_usd=Decimal("0")``, and ``_record_cost()`` needs
-    ``last_result_cost`` actually set (not left at its ``None`` default) to
-    tell "confirmed zero" apart from "no terminal event ever arrived".
-
-    Accumulated across calls, not overwritten: a thread that runs several
-    turns (``CodexStreamParser._reset_for_turn`` lifts its terminal latch for
-    exactly this reason) reports each turn's own usage, not a thread-cumulative
-    total, so a later ``turn.completed`` must add to the running total rather
-    than replace it. The cost source is combined the same way, so an unpriced
-    turn keeps the summed cost marked ``unknown`` whatever turn came last.
+    The model and the figures are recorded for ``sova.runs.db._record_cost()``, a zero cost included: that is what tells
+    a confirmed zero from "no terminal event ever arrived". They are added up, never overwritten, since each turn of a
+    thread reports only its own usage; the cost source is combined the same way, so one unpriced turn keeps the sum
+    marked ``unknown``.
     """
     event = parser.parse_line(line)
     if event is None:
@@ -186,10 +160,8 @@ def _parse_runtime_stream_line(line: str, agent: AgentState, parser: StreamParse
         agent.stream_failure = result.text or "runtime reported a terminal failure"
         return f"\n--- Result [error]: {agent.stream_failure} ---"
 
-    # ``result.text`` is the last agent message, already emitted as its own
-    # content event, so echoing it would duplicate. A token summary marks the
-    # end of the turn in the log viewer the way the Claude path's cost marker
-    # does, without repeating content.
+    # ``result.text`` is the last agent message, which was already emitted. The token summary marks the end of the turn
+    # in the log viewer, as the Claude path's cost marker does.
     return f"\n--- Result [tokens: {result.input_tokens} in / {result.output_tokens} out] ---"
 
 
@@ -249,26 +221,17 @@ def _parse_claude_stream_text(data: dict[str, Any], agent: AgentState) -> str:
     if msg_type == "result":
         from sova.llm.models import build_claude_cli_result
 
-        # Shared with the runtime stream path (build_claude_cli_result) so
-        # the real model id (under "modelUsage") and cache token fields are
-        # parsed consistently, instead of a bare ``total_cost_usd`` lookup
-        # that drops the model and provenance entirely. ``is not None``, not
-        # truthy: a genuinely confirmed ``total_cost_usd: 0`` must still mark
-        # last_result_cost as "a terminal result arrived" rather than being
-        # indistinguishable from "no result event yet", the same falsy-zero
-        # bug the runtime path was fixed for.
+        # build_claude_cli_result also reads the model id and the cache fields. ``is not None``, not truthy: a confirmed
+        # ``total_cost_usd: 0`` must still mark that a terminal result arrived.
         result = build_claude_cli_result(data)
         if result.model:
             agent.runtime_model = result.model
         agent.last_result_cost_source = result.cost_source
         agent.last_result_cost = float(result.cost_usd)
-        # Summed, unlike the cost above: a session that resumes after background
-        # tasks emits one result per segment, and while total_cost_usd is
-        # cumulative across them, the token usage and num_turns cover their own
-        # segment only. Tokens are read from the raw usage dict because
-        # build_claude_cli_result() fills a missing key with 0, which would turn
-        # a field no event reported into 0 instead of NULL. The key names below
-        # are the ones build_claude_cli_result() reads: rename them in both places.
+        # Summed, unlike the cost above: a session that resumes after background tasks emits one result per segment, and
+        # only total_cost_usd is cumulative. Read from the raw usage dict, because build_claude_cli_result() fills a
+        # missing key with 0, which would turn a field nobody reported into 0 instead of NULL. It reads the same key
+        # names: rename them in both places.
         raw_usage = data.get("usage")
         usage = raw_usage if isinstance(raw_usage, dict) else {}
         agent.last_result_input_tokens = _add_reported_tokens(agent.last_result_input_tokens, usage, "input_tokens")

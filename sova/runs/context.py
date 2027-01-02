@@ -58,11 +58,9 @@ _CLAUDE_DIR = ".claude"
 # Only meaningful for an editable install; a wheel install has no `.claude/` there.
 _SOVA_ROOT = Path(__file__).resolve().parents[2]
 
-# The only command arguments start_command() accepts. Each becomes a ``key=value`` token in the
-# agent's prompt (``_resolve_command_prompt()``), so neither key nor value may be free text. Every
-# producer sends only these two: the supervisor, the ``claude-command`` handoff actions
-# (``handoff_to_user``, ``handoff_to_reviewer``, the reviewer role). A ``role`` key appears only on
-# ``mode="agent"`` actions, which go to start_agent().
+# The only command arguments start_command() accepts. Each becomes a ``key=value`` token in the agent's prompt
+# (``_resolve_command_prompt()``), so neither key nor value may be free text. A ``role`` key appears only on
+# ``mode="agent"`` handoff actions, which go to start_agent().
 COMMAND_ARG_KEYS = frozenset({"issue", "pr"})
 # ``operator`` is not an accepted argument either: ``SOVA_OPERATOR_START`` (``sova.core.ownership.OPERATOR_START_ENV``)
 # is set by the start paths themselves in the child's environment, and ``tests/test_ownership.py`` pins that no caller
@@ -110,11 +108,9 @@ async def _resolve_issue_worktree(
 ) -> Path:
     """Return the worktree path for an issue, creating one if needed; see ``_locate_issue_worktree()``.
 
-    For a PR, the worktree found must also hold the PR's branch with commits ahead of the base
-    and a pushed head it is not behind or diverged from (``verify_checkout()``, which fast-forwards a clean
-    strictly-behind one), so a base-only or stale checkout never reaches an editing agent, including a command
-    run that never passes ``EnsureWorktreeStep`` (issue #1666). Any other answer returns project_dir, which a PR
-    start refuses, and appends the cause to *reasons* for that refusal.
+    For a PR, the worktree must also hold the PR's branch with commits ahead of the base and a pushed head it is not
+    behind (``verify_checkout()``, which fast-forwards a clean one), so a stale checkout never reaches an editing agent
+    (#1666). Any other answer is project_dir, which a PR start refuses, with the cause appended to *reasons*.
     """
     found_reasons: list[str] = []
     path = await _locate_issue_worktree(
@@ -162,15 +158,12 @@ async def _locate_issue_worktree(
 ) -> Path:
     """Return the worktree path for an issue, creating one if needed.
 
-    Tries issue-based directory first, then branch-based lookup. When a branch
-    is known but no worktree exists yet (common for issue-less PRs), creates a
-    worktree so the agent never runs in the main project directory. Falls back
-    to project_dir only when no branch is known.
+    The issue-named directory first, then the branch's worktree. A known branch without one gets a worktree, so the
+    agent never runs in the main project directory; project_dir is returned only when no branch is known.
 
-    With a known branch the issue-named directory is used only while it holds
-    that branch: with two PRs on one issue it may hold the other PR's, and is
-    then left untouched for a PR-keyed worktree. A PR whose branch could not be
-    read never gets a worktree picked by directory name alone.
+    With a known branch the issue-named directory counts only while it holds that branch: with two PRs on one issue it
+    may hold the other's, and is then left untouched. A PR whose branch could not be read never gets a worktree picked
+    by directory name alone.
     """
     issue_id = issue.lstrip("#").strip()
     probe = _IssueDirProbe()
@@ -263,10 +256,8 @@ async def _find_branch_worktree(
     except (RuntimeError, FileNotFoundError, subprocess.CalledProcessError, OSError):
         log.debug("command.branch_worktree_lookup_failed", branch=branch_name, exc_info=True)
         return None, False
-    # The branch is still checked out at wt_path, which ensure_worktree_usable() could not repair. Creating a
-    # fresh worktree would compute a new identity (issue_id / pr-{N} / sanitized branch name) that generally does
-    # not match wt_path.name, so create_worktree() would try to add a second worktree for a branch already
-    # checked out elsewhere (git refuses), and degrade to project_dir anyway via a confusing git error.
+    # The branch is checked out at wt_path, which could not be repaired. A new worktree for it would get another
+    # identity, and git refuses a second checkout of one branch with a confusing error.
     log.error("command.worktree_unusable_fallback_to_project_dir", branch=branch_name)
     return project_dir, False
 
@@ -485,18 +476,10 @@ def _strip_frontmatter(content: str) -> str:
 def known_command_names(project_dir: Path) -> frozenset[str]:
     """Collect command names `_resolve_command_prompt` can actually resolve.
 
-    Covers every place it resolves from (project's own `.claude/commands/`,
-    SOVA's packaged canonical commands directory, then the SOVA root's
-    `.claude/commands/` for a command with no packaged template) and its exact
-    match criterion, file existence by filename stem (`target_cmd.is_file()`),
-    so a validator built from this set never rejects a command
-    `_resolve_command_prompt` would have found, and never accepts one it would
-    silently stringify as a bare `/command` with no backing file (the fallback
-    at the end of that function). Deliberately does not use
-    `sova.commands.catalog.discover()`: that filters to files with a valid
-    frontmatter `name:` field, which is a stricter criterion than
-    `_resolve_command_prompt`'s and would reject a real, resolvable command
-    file that happens to lack one (e.g. `request-review.md`).
+    The same places and the same criterion, a file with that stem, so a validator built from this set rejects no command
+    that would be found and accepts none that would end as a bare `/command` with no file behind it. Deliberately not
+    `sova.commands.catalog.discover()`, which also wants a frontmatter `name:` and would reject a real command file
+    without one.
     """
     dirs = (
         project_dir / _CLAUDE_DIR / "commands",
@@ -545,13 +528,10 @@ class CommandPrompt:
 def _recipe_config(command: str, project_dir: Path) -> ProjectConfig:
     """The config a recipe is rendered with: the project's own.
 
-    A safety-critical recipe rendered with defaults could name the wrong base
-    branch in a squash or merge, so for one of those, or for a command that
-    follows one (``/develop-full`` attaches ``/rearrange-commits``), an
-    unloadable config is a :class:`RecipeUnavailable`, and so is one that loaded
-    without the project's stored settings (the database was unreadable, so a
-    stored ``base_branch`` would read as its default). Any other command still
-    beats leaking the template's placeholders with ``ProjectConfig()``'s defaults.
+    Rendered with defaults, a safety-critical recipe could name the wrong base branch in a squash or merge. So for one
+    of those, or a command that follows one, a config that cannot be loaded, or was loaded without the project's stored
+    settings, is a :class:`RecipeUnavailable`. Any other command falls back to ``ProjectConfig()``, which still beats
+    leaking the template's placeholders.
     """
     unreadable = RecipeUnavailable(
         "This project's config could not be read (run `sova config` to see why), and the recipe needs "
@@ -581,19 +561,14 @@ def _resolve_command_prompt(
 ) -> CommandPrompt:
     """Build the prompt for a Claude Code command.
 
-    With an installed copy in ``project_dir`` and no ``use_current_recipe``, the
-    prompt is ``/<command>`` and the project's copy runs. Otherwise it carries
-    SOVA's current recipe rendered with this project's config
-    (:mod:`sova.commands.recipes`), never SOVA's own rendered
-    ``.claude/commands/`` copy, which was rendered with SOVA's config. Only a
-    command with no packaged template (``request-review``) is inlined from that
-    copy, and only when the caller did not ask for the current recipe.
-    ``use_current_recipe`` is set when the copy the run would read is stale;
-    ``run_dir`` is where the run reads the recipes it follows.
+    With an installed copy in ``project_dir`` the prompt is ``/<command>``. Without one, or with ``use_current_recipe``
+    (the copy is stale), it carries SOVA's current recipe rendered with this project's config, never SOVA's own
+    ``.claude/commands/`` copy, which was rendered with SOVA's. Only a command with no packaged template
+    (``request-review``) is inlined from SOVA's copy, and never with ``use_current_recipe``. ``run_dir`` is where the
+    run reads the recipes it follows.
 
-    Raises :class:`sova.commands.recipes.RecipeUnavailable` when the current
-    recipe cannot be rendered; the caller refuses the run rather than send the
-    slash command to a copy it was told not to trust.
+    Raises :class:`sova.commands.recipes.RecipeUnavailable` when the current recipe cannot be rendered: the caller
+    refuses the run rather than use a copy it was told not to trust.
     """
     arg_str = ""
     if args:
@@ -638,16 +613,13 @@ async def _resolve_command_context(safe_args: dict, command: str, project_dir: P
 
 
 async def _resolve_issue_from_pr(pr_number: int | str, project_dir: Path) -> str:
-    """Resolve the issue a PR is for via gh CLI (best-effort).
+    """Resolve the issue a PR is for via gh CLI; any failure to fetch or parse the PR resolves to ``""``.
 
-    The choice is made by :func:`sova.utils.gh.choose_pr_issue`, the same rules the dashboard
-    rows use, then by a GitHub-syntax title-or-branch fallback when the selector finds nothing, so
-    the run's recorded issue cannot disagree with them. Candidates are tried in
-    order and the first that is actually an issue (not another PR, checked against the GitHub
-    Issues API) is returned. When GitHub lists closing references only the primary is tried, and a
-    listed one is returned without the check. Any failure to fetch or parse the PR resolves to ``""``.
+    :func:`sova.utils.gh.choose_pr_issue` decides, as for the dashboard rows, so the two cannot disagree; a
+    title-or-branch fallback answers when it finds nothing. The first candidate that is an issue and not another PR is
+    returned. When GitHub lists closing references only the primary is tried.
 
-    Every ``gh`` call runs as the project's ``github_user`` (a ``--multi`` hub's own login may not see the repo).
+    Every ``gh`` call runs as the project's ``github_user``: a ``--multi`` hub's own login may not see the repo.
     """
     try:
         pr_str = str(int(pr_number))
@@ -743,12 +715,8 @@ def _resolve_mcp_env(run_id: int, project_dir: Path) -> dict[str, str]:
 def merge_mcp_env(gh_env: dict[str, str] | None, run_id: int, project_dir: Path) -> dict[str, str] | None:
     """Merge MCP env vars into the subprocess environment.
 
-    ``gh_env`` is ``None`` when ``resolve_gh_env`` could not mint a token (e.g.
-    the configured ``github_user`` does not match the active ``gh`` login). In
-    that case the subprocess must still inherit the parent process environment,
-    most importantly ``PATH``; otherwise the ``sova`` executable is not found
-    and the spawn fails with a bare FileNotFoundError. Never return a partial
-    env dict that lacks the base environment.
+    *gh_env* is ``None`` when no token could be minted. The child must then still inherit the parent's environment: a
+    partial dict without ``PATH`` makes the spawn fail with a bare FileNotFoundError.
     """
     mcp_env = _resolve_mcp_env(run_id, project_dir)
     if not mcp_env:
@@ -762,10 +730,8 @@ def merge_mcp_env(gh_env: dict[str, str] | None, run_id: int, project_dir: Path)
 def with_check_worker_cap(env: dict[str, str] | None, project_dir: Path) -> dict[str, str]:
     """Return *env* (or a copy of the parent environment when None) with the pytest worker cap applied.
 
-    For a command agent (address-pr, pr, review-full, integrate-pr) that runs the project's own
-    ``make check``: without the cap it starts one xdist worker per core on top of every other agent.
-    An operator-set PYTEST_XDIST_AUTO_NUM_WORKERS is left alone, and the cap is read from the config
-    of *project_dir*, never the server's working directory.
+    For a command agent that runs the project's own ``make check``, which would otherwise start one worker per core. The
+    cap is read from the config of *project_dir*, never the server's working directory.
     """
     from sova.utils.env import with_pytest_worker_cap
 

@@ -36,12 +36,10 @@ MEMORY_PRESSURE = "memory_pressure"
 
 
 async def _check_issue_conflict(issue: str, pa: ProjectAgents, *, force: bool = False) -> dict | None:
-    """Check if an agent is already running for this issue (in-memory + DB).
+    """Check if an agent is already running for this issue (in-memory + DB): an error dict, or None if clear.
 
-    Returns an error dict if a conflict exists, None if clear.
-    When *force* is True, stale (dead-PID) DB runs are marked interrupted
-    and live conflicts are skipped so the caller can proceed.
-    Must be called inside ``pa._lock``.
+    With *force*, dead-PID runs in the DB are marked interrupted and live conflicts are skipped. Call it inside
+    ``pa._lock``.
     """
     for existing in pa.agents.values():
         if existing.issue == issue:
@@ -143,13 +141,9 @@ async def _check_pr_merged_on_failure(pr_number: int | None, project_dir: Path |
 
 
 async def check_issue_budget(issue: str, project_dir: Path) -> dict | None:
-    """Check if the issue has exceeded its cumulative budget across all runs.
+    """Check if the issue has exceeded its cumulative budget across all runs: an error dict, or None if clear.
 
-    Returns an error dict if over budget, None if clear.
-
-    Fail-open: if the check itself fails (DB error, config error, etc.),
-    returns None (clear to proceed) so budget infrastructure issues don't
-    block all agent operations. The failure is logged as a warning.
+    Fails open with a warning, so a broken check does not block every agent.
     """
     try:
         from sova.runs.issue_lifecycle import get_lifecycle_for_issue
@@ -202,13 +196,10 @@ async def classify_issue_suitability(
 ) -> Suitability | None:
     """Classify *issue* for a manual launch, or return None when the classification could not be read.
 
-    None means unknown, never allowed: the caller decides what an unknown issue does. The local `sova assess`
-    record is read only when no tracker label already decides the outcome, as the autonomous
-    human-involvement gate does. A caller that already fetched the issue passes it as *task* (and its loaded
-    config as *cfg*) to save a second read. Dependencies are considered only when the caller passes a *graph*
-    that contains the issue (the launch modal's display; `blocked` never stops a launch, so the launch-time
-    check passes none). A graph that lacks the issue is ignored rather than failing closed to `blocked`. This
-    function sets no deadline of its own: `classify_for_launch()` bounds the whole read.
+    None means unknown, never allowed. The local `sova assess` record is read only when no tracker label decides
+    already. *task* and *cfg* save a second read. Dependencies count only with a *graph* that contains the issue, for
+    the launch modal's display; one that lacks it is ignored rather than failing closed to `blocked`. No deadline of its
+    own: `classify_for_launch()` bounds the whole read.
     """
     try:
         return await _read_issue_suitability(issue, project_dir, task, cfg, graph)
@@ -319,10 +310,9 @@ def dispatched_role(role: str | None, task: Task, cfg: ProjectConfig | None) -> 
 async def pin_override_role(issue: str, role: str | None, project_dir: Path) -> str | None:
     """The role to launch with when a suitability override has none: the default for a human-only issue.
 
-    `dispatch()` has no role for a HUMAN_ONLY issue and raises, so an override without an explicit role would
-    be reported as started and then fail. Any other state keeps routing by state (None is returned).
-    Raises `RolePinUnavailable` when the state cannot be read: that is neither "not human-only" nor a role, and
-    the caller must refuse the launch and ask for an explicit role instead of spawning one that may fail.
+    `dispatch()` has no role for a HUMAN_ONLY issue, so the run would be reported as started and then fail. Any other
+    state keeps routing by state (None). Raises `RolePinUnavailable` when the state cannot be read: the caller must
+    refuse the launch and ask for a role.
     """
     if role or not issue:
         return role
@@ -353,10 +343,9 @@ async def classify_for_launch(
 ) -> Suitability | None:
     """The suitability of *issue* for a launch as *role*, or None when it is exempt or could not be read.
 
-    A triage or reviewer run is exempt, whether *role* names it, a nickname resolves to it, or (with no *role*)
-    `dispatch()` would choose it from the tracker state; the tracker is not read for the classification then.
-    The task fetch and the classification share one *timeout_s* deadline (`_SUITABILITY_CHECK_TIMEOUT_S` when
-    not given); a timeout reads as unknown (None).
+    A triage or reviewer run is exempt, whether *role*, a nickname or (without a *role*) `dispatch()` picks it from the
+    tracker state; the tracker is then not read for the classification. The task fetch and the classification share one
+    *timeout_s* deadline; a timeout reads as unknown.
     """
     timeout_s = timeout_s if timeout_s is not None else _SUITABILITY_CHECK_TIMEOUT_S
     try:
@@ -389,15 +378,11 @@ async def _classify_for_launch(
 async def check_issue_suitability(
     issue: str, role: str | None, project_dir: Path, *, task: Task | None = None
 ) -> dict | None:
-    """Refuse a manual launch on an epic or human-only issue.
+    """Refuse a manual launch on an epic or human-only issue (``code="suitability_blocked"``); None lets it proceed.
 
-    Returns an error dict (``code="suitability_blocked"``, with ``mode`` and ``reasons``) when the issue is
-    classified `epic` or `human`, None when the launch may proceed. Triage and reviewer runs are never
-    blocked: named directly, through a configured nickname, or (with no *role*) chosen by `dispatch()` from
-    the tracker state. An issue whose classification or state cannot be read is let through: a tracker outage
-    must not make every manual launch impossible, and the failure has already been logged. The whole check
-    (task fetch included) is bounded by one `_SUITABILITY_CHECK_TIMEOUT_S` deadline. A caller that already read
-    the issue passes it as *task*, so the launch makes one tracker read, not two.
+    Triage and reviewer runs are never blocked. An issue that cannot be read is let through: a tracker outage must not
+    make every manual launch impossible. The whole check shares one `_SUITABILITY_CHECK_TIMEOUT_S` deadline. *task*
+    saves a second tracker read (docs/architecture/start-manual-suitability-check.md).
     """
     if not issue:
         return None
@@ -644,18 +629,14 @@ async def check_write_ownership(
 ) -> WriteOwnership:
     """Whether a start may write to its PR or issue, checked before any process is spawned.
 
-    An *autonomous* start (the supervisor, the auto-handoff chain, an automatic resume) on a PR or issue another
-    login owns is refused, with the same ``check_ownership()`` the supervisor gate uses, so two machines serving
-    one repository never work one PR by themselves. A start a person asked for (a dashboard button, a confirmed
-    conversation action, an operator tool) goes ahead as this install's ``github_user``, whoever opened the PR:
-    the person at the dashboard decides, from whatever device; the owner is kept as ``other_owner`` and logged
-    (``write_ownership.operator_start``), not returned to the caller of ``start_agent()``.
-    A run on *pr_number* (or with *check_pr*) reads the PR author; any other run reads the issue's assignees
-    (*task*'s when the caller read it).
+    An *autonomous* start on one another login owns is refused, by the ``check_ownership()`` the supervisor gate uses,
+    so two machines serving one repository never work one PR by themselves. A person's start goes ahead as this
+    install's ``github_user``; the owner is kept as ``other_owner`` and logged. With *pr_number* or *check_pr* the PR's
+    author decides, otherwise the issue's assignees.
 
-    A gh login that differs from ``github_user`` refuses every start, autonomous or not, and whatever
-    ``supervisor.respect_ownership`` says: the run would act as the wrong account. Every lookup fails open and is
-    logged.
+    A gh login that differs from ``github_user`` refuses every start, whatever ``supervisor.respect_ownership`` says:
+    the run would act as the wrong account. Every lookup fails open and is logged
+    (docs/architecture/ownership-check.md).
     """
     try:
         cfg = load_config(project_dir)
@@ -706,18 +687,13 @@ async def check_developer_state(
 ) -> dict | None:
     """Refuse a developer start on an issue its Gate 3 would refuse, naming the agent the issue needs instead.
 
-    A start with no *role* runs whatever `dispatch()` picks from the issue's state (triage for BACKLOG, the
-    researcher for TRIAGED, the reviewer for IN_REVIEW), so only one that resolves to the developer, or to no
-    role at all, is checked: the others are let through to run their own agent. A caller that already read the
-    issue passes it as *task*; otherwise it is read here.
+    Only for a start that resolves to the developer or to no role: without *role*, `dispatch()` may pick another agent
+    by the issue's state, and that one may run. Before the spawn, because a launched run moves the issue to in progress,
+    and its rollback would then undo a state the run never earned.
 
-    Called before the spawn, so a start that cannot pass the gate is never launched: a launched one moves the
-    issue to in progress and its failure rollback then has a state to undo that the run never earned. Returns
-    an error dict (``code=STATE_NOT_READY``, with the issue's ``state`` and the ``next_role`` its state calls
-    for, or None when no agent does) when the issue's state is not one ``DeveloperRole`` accepts, None when the
-    start may proceed. The acceptance is the role's own (``state_accepted()``), so *override_suitability* lets a
-    human-only issue through here exactly as it does at the gate. Fails open like the suitability check: an
-    unreadable tracker leaves the gate to the role.
+    Returns an error dict (``code=STATE_NOT_READY``, the ``state`` and the ``next_role`` it calls for), or None. The
+    role's own ``state_accepted()`` decides, so *override_suitability* lets a human-only issue through as at the gate.
+    Fails open: an unreadable tracker leaves it to the role.
     """
     from sova.adapters.base import TaskState
     from sova.core.context import state_accepted
@@ -761,16 +737,11 @@ def suitability_blocked_detail(result: dict) -> dict:
 
 
 def check_memory_pressure(project_dir: Path) -> tuple[dict | None, str | None]:
-    """Check system memory before spawning an agent.
+    """Check system memory before spawning an agent, as ``(block_error, warning_message)``.
 
-    Returns ``(block_error, warning_message)`` from the shared ``memory_verdict()``:
-    - ``(dict, None)`` when it is critical: available memory is below the block threshold, or the operating system
-      reports critical pressure (spawn must be rejected)
-    - ``(None, str)`` when memory is below warn threshold (spawn allowed, show warning)
-    - ``(None, None)`` when memory is sufficient or guard is disabled
-
-    Fail-open: if available memory cannot be read (and the operating system reports no critical pressure), config
-    cannot be loaded, or threshold values are invalid, returns ``(None, None)``.
+    An error when memory is below the block threshold or the operating system reports critical pressure, a warning below
+    the warn threshold. Fails open when the check itself fails (an unloadable config, an invalid threshold), and when
+    memory cannot be read and the operating system reports no critical pressure.
     """
     try:
         guard = load_config(project_dir).memory_guard
@@ -803,23 +774,16 @@ def check_memory_pressure(project_dir: Path) -> tuple[dict | None, str | None]:
 
 
 def check_network_connectivity(project_dir: Path) -> tuple[dict | None, str | None]:
-    """Check network reachability before spawning an agent.
+    """Check network reachability before spawning an agent, with ``check_memory_pressure``'s contract.
 
-    Same contract as ``check_memory_pressure``: ``(block_error, warning)``,
-    fail-open on any error. Unlike memory pressure there is no warn tier, since
-    reachability is binary.
-
-    This is the last-resort check at the spawn choke point, so it covers a
-    manual dashboard click as well as a supervisor-executed spawn (the
-    supervisor's own gate stops it deciding to spawn in the first place).
+    There is no warn tier, since reachability is binary. This is the last check before the spawn, so it covers a manual
+    click too; the supervisor's own gate decides earlier.
     """
     try:
         from sova.supervisor.network_health import get_connectivity_status
 
-        # Tracker first, config second. The tracker read is in-memory while
-        # load_config() is a blocking DB read, and if the network is up
-        # there is nothing to block whatever the config says, so the common path
-        # does no I/O at all rather than paying a config load on every spawn.
+        # Tracker first: it is in memory, while load_config() is a blocking DB read, and a network that is up blocks
+        # nothing whatever the config says.
         status = get_connectivity_status()
         if not status.is_down:
             return None, None
@@ -844,12 +808,9 @@ def check_network_connectivity(project_dir: Path) -> tuple[dict | None, str | No
 def check_stale_command(project_dir: Path, command: str, run_dir: Path | None = None) -> StaleCopy | None:
     """Whether the copy of ``command`` the run would read must be replaced by SOVA's current recipe (#1251, #1516).
 
-    ``start_command()`` calls it for the primary checkout and again for the
-    issue worktree (``run_dir``); see ``find_stale_command()`` for why the
-    branch's copy is judged separately. A verdict that cannot be reached (an
-    unreadable install or config) counts as stale: the run then uses the
-    current recipe, whose own rendering refuses the run if the config really is
-    unreadable, so an unverified copy never runs.
+    Called for the primary checkout and again for the issue worktree (``run_dir``), see ``find_stale_command()``. A
+    verdict that cannot be reached counts as stale, so an unverified copy never runs: the current recipe's own rendering
+    refuses the run if the config really is unreadable.
     """
     from sova.commands.staleness import StaleCopy, StaleReason, find_stale_command
 

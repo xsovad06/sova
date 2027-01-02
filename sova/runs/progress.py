@@ -32,10 +32,8 @@ _BUILTIN_PIPELINES: dict[str, list[str]] = {
     "researcher": RESEARCHER_PIPELINE,
 }
 
-# Projects may override step pipelines via the pipelines.* settings, so the
-# progress bar cannot assume the built-in lists. load_config() reads the
-# settings DB on a cache miss, which is too expensive for a per-agent polling path, hence
-# the short TTL cache (config edits show up on the next expiry).
+# A project may override the step pipelines. load_config() reads the settings DB on a cache miss, too expensive for a
+# path polled per agent, hence this short cache.
 _PIPELINE_CACHE_TTL_SECONDS = 60.0
 _pipeline_cache: dict[str, tuple[float, dict[str, list[str]]]] = {}
 
@@ -69,11 +67,9 @@ async def _resolve_pipelines(project_dir: Path | None) -> dict[str, list[str]]:
     return resolved
 
 
-# Steps that appear only in the address-review pipeline, used to recognise that
-# variant from a step name alone. handoff_to_user is kept because a project can
-# still configure it as the address pipeline's terminal step. A step both pipelines
-# share (address_review, validate, push, ...) names neither, so a caller that has
-# the run's step history passes it as ``executed_steps``.
+# Steps that appear only in the address-review pipeline, to recognise it from a step name alone. handoff_to_user stays
+# because a project can still configure it. A step both pipelines share names neither, so a caller with the run's step
+# history passes ``executed_steps``.
 _ADDRESS_REVIEW_ONLY = frozenset(
     {
         "ensure_worktree",
@@ -163,16 +159,9 @@ async def get_step_progress(
 ) -> dict:
     """Compute step index from current_step name.
 
-    Uses role+pr_number only when current_step is None or "agent" (the
-    dashboard outer-process TaskRun sentinel). WorkflowEngine TaskRuns
-    progress through real step names and acquire pr_number mid-pipeline
-    via _sync_task_run_context, so gating on current_step avoids false
-    positives for developer runs that created a PR.
-
-    Pass project_dir to honour a project's [pipelines] config overrides;
-    without it the built-in step lists are used. Pass executed_steps (the
-    run's step names so far) to tell the address-review pipeline from the
-    developer one on a step both share.
+    Role and pr_number decide only when current_step is None or "agent" (the outer-process sentinel): an engine run
+    acquires a pr_number mid-pipeline, so they would misread a developer run that created a PR. *project_dir* honours
+    the project's pipeline overrides, and *executed_steps* tells the two pipelines apart on a step both share.
     """
     is_command = role is not None and (role.startswith("command:") or role in _STANDALONE_ROLES)
     if is_command:

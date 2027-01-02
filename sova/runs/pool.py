@@ -74,22 +74,16 @@ class AgentState:
     last_result_cost: float | None = None
     pr_number: int | None = None
     pre_run_sha: str | None = None
-    # Local HEAD of the resolved worktree at spawn time, captured only for a
-    # non-PR command run (no pr_number, so pre_run_sha is never set from a PR
-    # headRefOid). Lets `_check_pr_diff_guard()` reach a baseline for a
-    # command like `rearrange-commits` invoked without a PR number, where
-    # pre_run_sha would otherwise be permanently None.
+    # Local HEAD of the resolved worktree at spawn time, captured when pre_run_sha could not be (no PR number, or an
+    # unreadable head), so `_check_pr_diff_guard()` still has a baseline.
     pre_run_head_sha: str | None = None
     # How many findings an address-pr run left for the operator to decide, set when its outcome was validated; None when
     # that could not be read.
     decisions_left: int | None = 0
     prompt: str | None = None
     project_dir: Path = field(default_factory=Path.cwd)
-    # The worktree/directory the process actually runs in, resolved at spawn
-    # time via `_resolve_issue_worktree()`. For a PR-based command this is
-    # never `project_dir` (PR-based spawns abort if the two resolve equal),
-    # so a git-diff guard must use this, not `project_dir`, to inspect the
-    # PR's own branch rather than the primary checkout.
+    # Where the process actually runs. For a PR-based command never `project_dir` (the spawn aborts when the two resolve
+    # equal), so a git-diff guard must use this to inspect the PR's own branch.
     worktree_path: Path | None = None
     resource_collector: ResourceCollector | None = None
     resource_writer: ResourceWriter | None = None
@@ -102,26 +96,17 @@ class AgentState:
     # when stream_parser is not None; None means the runtime declared no
     # tuning of its own and the caller should use its own default.
     stream_reader_drain_timeout: float | None = None
-    # Set when the runtime's own stream reports a terminal failure (e.g.
-    # Codex's turn.failed/error), so a nonzero exit code is never required to
-    # detect it. Consumed by _wait_and_finalize() to prevent a terminal
-    # stream failure from ever finalizing as success.
+    # Set when the runtime's own stream reports a terminal failure (Codex's turn.failed), so _wait_and_finalize() never
+    # finalizes one as success, whatever the exit code.
     stream_failure: str | None = None
     # Runtime-reported session/thread id (e.g. Codex's thread id), recorded
     # for diagnostics only. Never implies a turn was resumed.
     runtime_session_id: str | None = None
-    # Model the runtime's own terminal result reported running (e.g. Codex's
-    # LLMResult.model), set from the "result" StreamEvent in
-    # _parse_runtime_stream_line(). None until a terminal event arrives, so a
-    # cost record written before one does falls back to its own default
-    # rather than claiming a model this agent never confirmed running.
+    # The model the runtime's terminal result reported. None until one arrives, so a cost record never claims a model
+    # this agent did not confirm.
     runtime_model: str | None = None
-    # Token usage from the runtime's own terminal result (e.g. Codex's
-    # LLMResult.input_tokens/output_tokens/cache_*), set alongside
-    # runtime_model in _parse_runtime_stream_line(). None until a terminal
-    # event arrives, distinct from 0: a run that genuinely used zero tokens
-    # of a kind is a different fact than one that never reported a terminal
-    # event at all.
+    # Token usage from the runtime's terminal result. None until one arrives, which is not 0: a run that used no tokens
+    # of a kind is another fact than one that never reported.
     last_result_input_tokens: int | None = None
     last_result_output_tokens: int | None = None
     last_result_cache_read_tokens: int | None = None
@@ -134,23 +119,14 @@ class AgentState:
     # for Codex), set alongside the token fields above. None until a terminal
     # event arrives, mirroring their own "never arrived" convention.
     last_result_cost_source: CostSource | None = None
-    # The AgentRuntime this process was spawned through (e.g. "codex"), set at
-    # spawn time from AgentRuntime.name. None for a direct-spawn role
-    # (spawn_direct(), e.g. reviewer), which never goes through an
-    # AgentRuntime at all. Used only as a cost-attribution fallback
-    # (sova.runs.db._record_cost()) when the runtime's own stream reported no
-    # model of its own: honest attribution to the runtime that ran, rather
-    # than the hardcoded Claude Code default.
+    # The AgentRuntime this process was spawned through (AgentRuntime.name); None for a direct-spawn role. Only a
+    # fallback for cost attribution when the stream reported no model, rather than the Claude Code default.
     runtime_name: str | None = None
-    # The Claude Code result events' num_turns (LLMResult.num_turns), summed
-    # across a session's segments and written on the run's "agent"
-    # CostRecord. None until a result reports it, and for Codex, whose stream
-    # reports no turn count.
+    # Claude Code result events' num_turns, summed across a session's segments. None until one reports it, and for
+    # Codex, which reports no turn count.
     last_result_num_turns: int | None = None
-    # Per-phase model-call, token and time tally for a command:* run, fed by
-    # _parse_stream_line() and persisted as TaskRun.phase_usage on finalize.
-    # Built here from the role so the spawn path needs no change; None for
-    # every other role.
+    # Model calls, tokens and time per phase of a command:* run, fed by _parse_stream_line() and stored as
+    # TaskRun.phase_usage. Built here from the role, so the spawn path needs no change.
     phase_tally: PhaseTally | None = None
 
     def __post_init__(self) -> None:
@@ -197,12 +173,10 @@ _default_project_dir: Path | None = None
 def _new_pool_project_dir(slug: str, *, explicit: bool) -> Path:
     """The directory a new pool for *slug* is created with.
 
-    The ambient project directory belongs to the ambient slug only: an explicit *slug* naming another project (an
-    auto-handoff follow-up for a different project than the request being served) takes its registered path, so
-    the pool never runs one project's agents in another's directory, configuration and slot limit. With no
-    registered path, the ambient directory is still never used when the ambient slug names a different project:
-    the pool would be cached under this slug for good, so the default directory is used and a warning logged. An
-    unnamed ambient context (no slug, as in single-project mode) keeps its directory, as before.
+    The ambient directory belongs to the ambient slug only. An explicit *slug* of another project takes its registered
+    path, or the default directory with a warning: a pool is cached under its slug for good, so the ambient one would
+    run one project's agents in another's directory. Without an ambient slug (single-project mode) the ambient directory
+    is kept.
     """
     ambient = get_project_dir()
     ambient_slug = get_project_slug()

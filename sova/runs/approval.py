@@ -35,11 +35,10 @@ _RESTORE_RETRY_DELAY_SECONDS = 0.2
 async def _finish_despite_cancellation[T](coro: Coroutine[Any, Any, T]) -> T:
     """Run a rollback to its end even when this task is cancelled (again) while it runs, then let the cancel through.
 
-    A rollback awaited directly inside an ``except asyncio.CancelledError`` handler is cut short by the next
-    cancellation (a second ``task.cancel()`` at shutdown, or an anyio cancel scope that re-delivers on every await),
-    leaving the run ``done`` with nothing resuming it and no Approve button (#1663). The rollback runs as its own task,
-    which no cancellation of this one reaches; a cancellation delivered meanwhile is held until the rollback has
-    finished, then raised.
+    Awaited directly in an ``except asyncio.CancelledError`` handler, a rollback is cut short by the next cancellation
+    (a second ``task.cancel()`` at shutdown, an anyio scope that re-delivers on every await), which leaves the run
+    ``done`` with nothing resuming it and no Approve button (#1663). So it runs as its own task, and the cancellation is
+    held until it has finished.
     """
     task = asyncio.ensure_future(coro)
     cancelled = False
@@ -66,20 +65,14 @@ def _past_researched_states() -> frozenset[TaskState]:
 async def _claim_awaiting_approval(
     run_id: int, target_status: str, *, db_project_dir: Path | None = None
 ) -> tuple[dict | None, dict | None]:
-    """Validate and atomically claim an awaiting_approval TaskRun.
+    """Validate and atomically claim an awaiting_approval TaskRun, as ``(run_data, None)`` or ``(None, error_dict)``.
 
-    *db_project_dir* names the project whose database holds the run (``get_session(project_dir)``); None opens the
-    ambient one, as every helper here taking it does.
+    *db_project_dir* names the project whose database holds the run; None opens the ambient one, as in every helper
+    here.
 
-    Loads the run, checks it exists and has status ``awaiting_approval``,
-    then performs a CAS update to ``target_status``, a terminal status (``ended_at`` is stamped). Never an
-    intermediate one: the paused agent's process has exited, so a non-terminal run with its dead pid is what both
-    dead-run sweeps (``_liveness_sweep_once``, ``recover_stale_runs``) mark interrupted (#1663).
-
-    Returns ``(run_data, None)`` on success where ``run_data`` contains
-    ``issue_number``, ``role``, ``pr_number`` and ``claimed_at`` (the ``ended_at`` this claim stamped, which tells a
-    rollback its own ``done`` from one another writer set: ``_restore_awaiting_approval``).
-    Returns ``(None, error_dict)`` on validation or CAS failure.
+    *target_status* must be terminal: the paused agent's process has exited, and both dead-run sweeps mark a
+    non-terminal run with a dead pid interrupted (#1663). ``run_data["claimed_at"]`` is the ``ended_at`` this claim
+    stamped, by which a rollback tells its own ``done`` from one another writer set (``_restore_awaiting_approval``).
     """
     from datetime import timezone
 
@@ -164,26 +157,18 @@ def _approval_project_dir() -> Path | None:
 async def resume_from_approval(run_id: int, project_dir: Path | None = None) -> dict:
     """Resume a paused pipeline run after human approval.
 
-    Validates that the TaskRun exists and has status ``awaiting_approval``,
-    then spawns a new agent with ``resume_run_id`` pointing to the paused run; a
-    researcher's run instead approves its spec and starts the developer (when its spec file is gone it resumes like
-    any run, so SpecStep writes a spec to approve).
-    Clears the handoff file on success to prevent stale UI buttons.
+    Spawns an agent with ``resume_run_id``; a researcher's run instead approves its spec and starts the developer
+    (without a spec file it resumes like any run, so SpecStep writes one). Clears the handoff file on success.
 
-    The paused run is claimed straight to ``done``: its work continues in the new run (``resumed_from_id``), and a
-    run still awaiting approval or pending would be marked interrupted by a dead-run sweep while the approval works
-    (#1663). ``sova run --resume`` accepts a ``done`` source run. Any failure after the claim, an exception resolving
-    the project or the spec and a cancellation included, puts it back to ``awaiting_approval``, so the Approve button
-    comes back for a retry, unless the start spawned its agent before failing (a live run of the role newer than the
-    start's baseline), which keeps the claim like a start would. Each rollback runs to its end even when the task is
-    cancelled again meanwhile (``_finish_despite_cancellation``).
+    The paused run is claimed straight to ``done``, since a dead-run sweep would mark any non-terminal one interrupted
+    meanwhile (#1663). Any failure after the claim, a cancellation included, puts it back to ``awaiting_approval``, so
+    the Approve button comes back, unless the start spawned its agent before failing
+    (docs/architecture/spec-approve-paused-research.md).
 
-    *project_dir* is the project a caller already resolved (the approve route's): every database read and write of
-    the approval opens it explicitly, so the approval never depends on ambient state a single-project server may not
-    have. None resolves the project here (``_approval_project_dir``) and opens the ambient database.
-
-    Returns a dict with the new ``run_id``, ``resumed_from``, ``issue``, and ``role``.
-    Raises appropriate errors (via returned dict) for 404 and 409 cases.
+    *project_dir* is the project a caller already resolved: every read and write opens it explicitly, never ambient
+    state. None resolves the project here. Returns the new ``run_id``, ``resumed_from``, ``issue`` and ``role``, or a
+    dict with ``error`` for a missing run, a wrong status or a failed start. A cancellation propagates after the
+    rollback.
     """
     from sova.core.state import TaskStatus
 
@@ -242,11 +227,9 @@ async def _resume_claimed_run(
     # failing can be told apart from one that already existed. No issue, a failed lookup or a lookup cut short means
     # no run can be shown to be this start's.
     baseline: int | None = None
-    # autonomous=False is only correct because every path into here is a person's approval (the agents router's
-    # approve route, a confirmed conversation action, a person's handoff execute); an automatic approval route must
-    # pass its own flag instead.
-    # Spawn first, clear state second: _skip_handoff_clear prevents start_agent
-    # from clearing the approval handoff before spawn succeeds
+    # autonomous=False is right only because every path into here is a person's approval; an automatic one must pass its
+    # own flag. Spawn first, clear state second: _skip_handoff_clear keeps start_agent from clearing the approval
+    # handoff before the spawn succeeded.
     try:
         # Inside the protected scope: a cancellation while the lookup suspends must still bring the button back.
         baseline = await _latest_run_id(issue, role, db_project_dir=db_project_dir) if issue else None
@@ -325,12 +308,10 @@ async def _restore_awaiting_approval(
 ) -> bool:
     """Put a run an approval claimed back from ``done`` to ``awaiting_approval``, so its Approve button returns.
 
-    Only from this claim's own ``done``: the status and the ``ended_at`` the claim stamped (*claimed_at*) must both
-    still match. Any other status was written by someone else after the claim (a stop, a reject), and a ``done`` with
-    another ``ended_at`` was too (the spec page's Approve finishing the run while it starts a developer); both are
-    kept. *claimed_at* None (a caller with no stamp) matches on the status alone. A restore that does not happen is
-    logged with the status found, since the run then has no Approve button. *caller* names the flow in the log.
-    Returns True only when every attempt hit a database error, so whether the run was put back is unknown.
+    Only from this claim's own ``done``: status and the stamped ``ended_at`` (*claimed_at*; None matches on the status
+    alone) must both still match. Anything else was written by someone else since (a stop, a reject, the spec page's
+    Approve) and is kept, and logged, since the run then has no Approve button. True only when every attempt hit a
+    database error, so whether the run was put back is unknown.
     """
     from sqlalchemy import update
 
@@ -397,10 +378,9 @@ async def _live_run_id(
 ) -> int | None:
     """The id of a *role* run on *issue* newer than *after_id* whose process is alive, else None.
 
-    *after_id* is the highest run id of the role before this approval started one, so a run that already existed (an
-    orphaned ``running`` row, a developer someone else started) is never taken for the one this approval spawned.
-    A run counts only once it has a recorded pid that is alive: ``start_agent`` inserts the row ``pending`` and
-    raises before spawning when a later setup step fails, and that row is no agent.
+    *after_id* is the role's highest run id before this approval started one, so a run that already existed is never
+    taken for it. A run counts only with a recorded pid that is alive: ``start_agent`` leaves a ``pending`` row when a
+    later setup step fails, and that is no agent.
     """
     from sqlalchemy import select
 
@@ -441,10 +421,9 @@ async def _spec_exists(issue: str, project_dir: Path | None) -> bool:
 class _SpecApprovalChanges:
     """What an approval of the spec researcher run *run_id* paused on has changed so far, so it can be put back.
 
-    Each flag is set right after its change lands; ``undo()`` reverses exactly those. The run itself was claimed
-    to ``done`` (at *claimed_at*) before any of them, so ``undo()`` puts it back to awaiting approval, unless a
-    developer is already running on the issue. ``undo()`` runs once: a second call (the outer cancellation handler
-    after an inner failure path already undid) returns its error without repeating any reversal.
+    Each flag is set right after its change lands, and ``undo()`` reverses exactly those. The run was claimed to
+    ``done`` before any of them. ``undo()`` runs once: a second call (the outer cancellation handler after an inner
+    failure path) returns its error without repeating any reversal.
     """
 
     run_id: int
@@ -462,10 +441,9 @@ class _SpecApprovalChanges:
     async def undo(self, error: dict) -> dict:
         """Put back the spec, the issue's tracker state and the run, then return *error*.
 
-        A developer already running on the issue (the spec page's Approve started one while this approval failed)
-        wins instead: putting the spec back to draft and the Approve button back would offer a second developer on
-        an issue that has one, so that developer's run is returned, as ``_adopt_live_developer`` would. Runs to its
-        end even when the task is cancelled meanwhile, and only once.
+        A developer already running on the issue (started by the spec page's Approve meanwhile) wins instead and its run
+        is returned: bringing the Approve button back would offer a second developer. Runs to its end even when the task
+        is cancelled, and only once.
         """
         if self.undone:
             return error
@@ -624,15 +602,12 @@ async def _approve_spec_and_start_developer(
 ) -> dict:
     """Approve the spec researcher run *run_id* paused on and start the developer, as the spec page's Approve does.
 
-    The researcher pauses only at SpecStep, and a paused step is not a completed one, so resuming the run would
-    re-run SpecStep: a new model call that overwrites the spec the person just approved with a different one (new
-    open questions included) and pauses again. Instead the spec file is marked approved, the issue moved to
-    RESEARCHED (the developer's Gate 3) and the developer started. *run_id* is already claimed and done, as the spec
-    page's Approve leaves it, so neither the start nor a dead-run sweep sees the researcher's exited run as live. A
-    failure of any kind, an unexpected exception included, puts back what this call changed (the spec to draft, the
-    issue to its earlier tracker state, the run to awaiting approval), so the Approve button comes back for a retry,
-    unless a developer is already running on the issue. A cancellation is a failure too: it puts the same back, then
-    propagates.
+    Resuming the run would re-run SpecStep, since a paused step is not a completed one: a new model call would overwrite
+    the spec the person just approved and pause again. So the spec file is marked approved, the issue moved to
+    RESEARCHED and the developer started; *run_id* is already claimed and done.
+
+    Any failure, a cancellation included, puts back what this call changed, so the Approve button comes back, unless a
+    developer is already running on the issue (docs/architecture/spec-approve-paused-research.md).
     """
     changes = _SpecApprovalChanges(
         run_id=run_id, issue=issue, project_dir=project_dir, claimed_at=claimed_at, db_project_dir=db_project_dir
@@ -673,10 +648,8 @@ async def complete_awaiting_approval_by_issue(
 ) -> int | None:
     """Find and transition the most recent awaiting_approval TaskRun for an issue in *project_dir*'s database.
 
-    None opens the ambient database (``get_session()``); a route passes the project it resolved.
-
-    Returns the run ID that was updated, or None if no matching run was found.
-    Non-fatal: logs warnings on errors but never raises.
+    None opens the ambient database. Returns the updated run's ID, or None when there was none. Logs errors, never
+    raises.
     """
     from datetime import datetime, timezone
 
@@ -727,14 +700,9 @@ async def complete_awaiting_approval_by_issue(
 
 
 async def reject_spec(run_id: int, project_dir: Path | None = None) -> dict:
-    """Reject a spec and mark the awaiting_approval run as rejected.
+    """Reject a spec: mark its awaiting_approval run as rejected and clear the handoff.
 
-    *project_dir* names the project whose database holds the run and whose handoff is cleared (None: the ambient one).
-
-    Validates that the TaskRun exists and has status ``awaiting_approval``,
-    then transitions it to ``rejected``. Clears the handoff file on success.
-
-    Returns a dict with ``run_id``, ``issue``, and ``status``.
+    *project_dir* names the project whose database holds the run (None: the ambient one). Errors come back as a dict.
     """
     from sova.core.state import TaskStatus
 

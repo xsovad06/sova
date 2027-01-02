@@ -211,14 +211,12 @@ async def _derive_exit_code(
     role: str = "",
     pr_number: int | None = None,
 ) -> int:
-    """Exit code for an adopted process that is gone, from what it left behind.
+    """Exit code for an adopted process that is gone, from what it left behind: it was never our child.
 
-    The kernel's code is unavailable (it was never our child), so this reads, in order: the run's own
-    status when terminal (the inner ``sova run`` finalizes it), the completion handoff (by issue, or by
-    PR for an issue-less run), and the terminal result in the run's stdout, read through the runtime's
-    own stream parser when it has one (a command run is only ever finalized from the exit code, so its
-    row is still non-terminal). With none of them the outcome is unknown, which is
-    ``EXIT_OUTCOME_UNKNOWN`` and not a failure: finalize records such a run as interrupted.
+    Read in this order: the run's own terminal status (the inner ``sova run`` writes it), the completion handoff, and
+    the terminal result in the run's stdout, through the runtime's stream parser (a command run is only ever finalized
+    from the exit code). With none of them it is ``EXIT_OUTCOME_UNKNOWN``, which is not a failure: finalize records such
+    a run as interrupted (docs/architecture/run-stale-recovery.md).
     """
     from sova.runs.db import _get_task_run_status
     from sova.runs.recovery import _find_completion_handoff
@@ -295,16 +293,13 @@ def _runtime_stream_setup(
 async def _resolve_adopted_worktree(run: TaskRun, root: Path, role: str) -> Path | None:
     """Worktree of an adopted PR-based command run, looked up without touching anything, else None.
 
-    The agent is still running in that checkout, so this only reads: it never prepares, repairs, creates
-    or switches a worktree (``_resolve_issue_worktree`` does all of those before a spawn, and would rewrite
-    files under the live agent). The path comes from the run's own record (``worktree_path``), else the
-    issue's ``.claude/worktrees/<issue>`` directory, else the worktree holding the run's recorded
-    ``branch_name``. It does no network I/O, which keeps startup recovery fast.
+    The agent is still running there, so this never prepares, repairs or switches a worktree, which
+    ``_resolve_issue_worktree`` does before a spawn and which would rewrite files under the live agent. No network I/O
+    either, which keeps startup recovery fast.
 
-    The pre-run baseline (``pre_run_sha``) died with the previous server, so the silent-revert and
-    pin-downgrade guard (``_check_pr_diff_guard``) cannot run for this run whatever the worktree is;
-    ``adopt.diff_guard_baseline_unavailable`` records that the check was skipped. The worktree is still
-    resolved so the push-verification tiers run against the run's own checkout, not the primary one.
+    The pre-run baseline (``pre_run_sha``) died with the previous server, so the silent-revert guard cannot run for this
+    run; ``adopt.diff_guard_baseline_unavailable`` says so. The worktree is still resolved, so push verification checks
+    the run's own checkout, not the primary one.
     """
     from sova.git.worktree import find_worktree_by_branch
     from sova.work.state import COMMAND_PREFIX
@@ -340,12 +335,10 @@ _adoption_claims: dict[tuple[str, int], int] = {}
 def _claim_run(root: Path, run_id: int) -> bool:
     """Take the cross-process claim on adopting *run_id*. True when this process now owns the run.
 
-    Pools are per process, so two servers on one project database (a service plus an interactive dashboard)
-    would each adopt the same live agent and finalize it twice, spawning each follow-up run twice. An
-    exclusive ``flock`` on ``.claude/agent-output/<run_id>.adopt.lock``, held until the run ends, lets exactly
-    one of them win. The kernel drops it when the owner dies, so a crashed owner never blocks a successor,
-    and it needs no schema change. Where ``flock`` is unavailable or the lock cannot be taken for another
-    reason, the claim is skipped (True): adoption stays best-effort and never blocks a live run.
+    Pools are per process, so two servers on one project would each adopt the same live agent, finalize it twice and
+    spawn each follow-up twice. An exclusive ``flock`` held until the run ends lets one of them win (False: the claim is
+    taken), and the kernel drops it when the owner dies. Where ``flock`` is missing or fails for another reason the
+    claim is skipped (True): adoption is best effort and never blocks a live run.
     """
     try:
         import fcntl
@@ -389,10 +382,8 @@ def _release_claim(root: Path, run_id: int) -> None:
 def hold_spawn_claim(root: Path, run_id: int, wait_task: "asyncio.Task[object]") -> None:
     """Take the adoption claim for a run this process just spawned, released when *wait_task* ends.
 
-    Without it a live spawner is invisible to an adopter: a second server whose sweep misreads this
-    process's agents as orphans (a ``--reload`` worker's cmdline is not recognized as SOVA) would find the
-    lock free, adopt them and run every finalize, notification and auto-handoff a second time. Holding the
-    lock from spawn makes the claim cover every run a live process manages, whatever its cmdline.
+    Without it a second server whose sweep misreads this process's agents as orphans (a ``--reload`` worker's cmdline is
+    not recognized as SOVA) would adopt them and run every finalize, notification and auto-handoff a second time.
     """
     _claim_run(root, run_id)
     wait_task.add_done_callback(lambda _t: _release_claim(root, run_id))
@@ -401,13 +392,10 @@ def hold_spawn_claim(root: Path, run_id: int, wait_task: "asyncio.Task[object]")
 async def adopt_orphaned_run(run: TaskRun, project_dir: Path | None) -> bool:
     """Register a live orphaned run in the agent pool and start managing it. True when adopted.
 
-    The caller has already confirmed the PID is alive, matches the run's creation time and is an
-    orphan of this dashboard. Output capture resumes by tailing the run's ``.stdout`` file from its
-    current end, so what the agent wrote while no server was watching is not replayed (it stays in
-    ``.claude/agent-output/<run_id>.stdout``). With no such file the run is adopted without capture.
-    A run another process already adopted (``_claim_run``) or one with no recorded start time (its PID
-    cannot be told from a recycled one) is left alone and reported as not adopted. Any failure is logged and
-    leaves the run untouched and unmanaged.
+    The caller has confirmed that the PID is alive, matches the run's creation time and is an orphan. Capture resumes at
+    the current end of the run's ``.stdout`` file, so what the agent wrote meanwhile is not replayed; without that file
+    there is no capture. A run another process adopted, or one with no recorded start time (its PID cannot be told from
+    a recycled one), is left alone. Any failure leaves the run untouched and unmanaged.
     """
     from sova.runs.finalize import _wait_and_finalize
     from sova.runs.lifecycle import make_output_writer
