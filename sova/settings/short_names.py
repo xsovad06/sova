@@ -1,9 +1,8 @@
 """Short model names (``sonnet``) in effect, and the exact model ID each runs as today.
 
-``short_name_settings()`` lists every model setting whose value is a short name with the ID Pin would write;
-``sova.settings.store.pin_short_names()`` writes them, and the dashboard's Models view shows them. The resolution
-is the one the call sites use: ``pin_to_configured_model()``, then ``select_model()``, then the single model of
-that family in the available-models list.
+``sova.settings.store.pin_short_names()`` writes these IDs and the dashboard's Models view shows them. They are resolved
+as the call sites do: ``pin_to_configured_model()``, then ``select_model()``, then the single model of that family in
+the available-models list.
 """
 
 from __future__ import annotations
@@ -52,10 +51,9 @@ def _model_settings() -> tuple[list[str], list[str]]:
 def _exact_id(cfg: ProjectConfig, name: str, catalog: list[str] | None, *, pin_family: bool) -> str | None:
     """The exact model ID *name* runs as today, or None when that is ambiguous.
 
-    A routing entry is first pinned to agent.model's family, as ``route_task_type()`` does. Then
-    ``select_model()`` (``resolve_alias()``): the alias map, else the backend's ID for a tier name. When that
-    leaves the short name unresolved, the single model of that family in *catalog* (the available-models list)
-    is used; none or several is ambiguous.
+    A routing entry is first pinned to agent.model's family, as ``route_task_type()`` does. Then ``select_model()``: the
+    alias map, else the backend's ID for a tier name. When the name is still short, the single model of that family in
+    *catalog* is used; none or several is ambiguous.
     """
     if pin_family:
         pinned = pin_to_configured_model(name, cfg.agent.model)

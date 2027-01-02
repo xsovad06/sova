@@ -43,24 +43,17 @@ def resolve_project_dir_or_none(
 ) -> Path | None:
     """Resolve the active project directory, or ``None`` when no step names one.
 
-    The one fallback chain, in order:
-
-    1. an explicit *project_dir* argument wins outright;
-    2. the ambient per-request contextvar set by multi-project mode via
-       ``set_project_context()``;
-    3. if *daemon_registry* names exactly one project, that project's directory;
+    1. an explicit *project_dir*;
+    2. the per-request contextvar multi-project mode sets (``set_project_context()``);
+    3. *daemon_registry*, when it names exactly one project;
     4. *default_project_dir*, the single-project default set once at startup.
 
-    The contextvar is second, not last, on purpose: in multi-project mode it carries the
-    project a ``/p/{slug}/`` request is scoped to, and that has to beat the startup default,
-    which names some other project. The convention that long-lived code (``WorkflowEngine``'s
-    DB calls) resolves its project explicitly rather than through the ambient contextvar is
-    step 1: such code passes *project_dir* and never reaches the contextvar step.
+    The contextvar comes before the startup default on purpose: it carries the project a ``/p/{slug}/`` request is
+    scoped to, and the default names some other project. Long-lived code passes *project_dir* explicitly and never
+    reaches it.
 
-    The two optional keyword steps are opt-in so a caller with no registry or default to offer
-    can still rely on the contextvar alone. Use this variant where "no project" is a state the
-    caller handles (a 400, or a canonical fallback); use ``resolve_project_dir()`` where a
-    usable path is always required.
+    Use this where "no project" is a state the caller handles; use ``resolve_project_dir()`` where a path is always
+    required.
     """
     if project_dir is not None:
         return project_dir

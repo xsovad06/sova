@@ -1,12 +1,9 @@
 """The user's default model settings for new projects: ``~/.config/sova/model-profile.json``.
 
-"Save as default for new projects" copies the model settings a project has stored into one file beside the
-project registry. ``sova install`` (which ``sova setup`` runs) and the dashboard setup wizard then insert the ones
-a new project has no stored row for, so a second machine or project starts on the models the user already chose.
-
-The file holds model names only, as ``{dotted setting key: value}``: no credentials, provider or runtime
-selection. Only rows the project stores are saved, never a resolved built-in default, so a later change to a
-default still reaches projects that never chose a value.
+"Save as default for new projects" copies a project's stored model settings into it; ``sova install`` and the dashboard
+setup wizard insert the ones a new project has no stored row for. It holds model names only, as
+``{dotted setting key: value}``: no credentials, provider or runtime selection. A resolved built-in default is never
+saved, so a later change to it still reaches projects that never chose a value.
 """
 
 from __future__ import annotations
@@ -60,10 +57,9 @@ def _usable(key: str, value: object) -> bool:
 def load_model_profile() -> tuple[dict[str, Any], str | None]:
     """The usable settings in the profile (``{}`` when there is none) and a warning naming what was skipped.
 
-    Never raises. A missing file is the normal case and has no warning. An unreadable or malformed one, and an
-    entry a profile may not hold (a key outside the allowed set, a task name no longer in ``TASK_TYPE_KEYS``, a
-    value of the wrong shape), is logged with the file path, skipped and named in the warning, so a bad profile
-    never stops an install but never passes for an empty one either.
+    Never raises, so a bad profile never stops an install, but it never passes for an empty one either: an unreadable
+    file, and an entry a profile may not hold (an unknown key or task name, a value of the wrong shape), is logged,
+    skipped and named in the warning. A missing file is the normal case and has none.
     """
     try:
         path = profile_path()
@@ -115,12 +111,11 @@ def _is_short(value: object) -> bool:
 def save_model_profile(project_dir: Path | None) -> dict:
     """Save the model settings *project_dir* stores as the default for new projects.
 
-    Refused, with an error result and nothing written, when the project stores none of them (an empty profile
-    would only hide the built-in defaults), when the project's rows cannot be read, and when a profile file
-    exists but cannot be read (it is not replaced behind the user's back: ``unreadable_profile``). A home
-    directory that is unknown or not writable is an error too (``unavailable``). A short model name (``opus``,
-    often a default an older install seeded, never a choice) is left out, since it would spread an unpinned alias
-    to every new project: the result names it in ``skipped`` and a ``warning`` to pin it first. Returns
+    Refused with an error result and nothing written when the project stores none (an empty profile would only hide the
+    built-in defaults), when its rows cannot be read, when an existing profile cannot be read (``unreadable_profile``:
+    it is not replaced behind the user's back) or when the home directory is unknown or not writable (``unavailable``).
+    A short model name (``opus``, often seeded by an older install) is left out, since it would spread an unpinned alias
+    to every new project: ``skipped`` names it and ``warning`` says to pin it first. Returns
     ``{"status": "ok", "path", "keys"}`` plus those.
     """
     stored = read_stored_settings(project_dir)
@@ -169,15 +164,12 @@ def _is_profile_key(key: str) -> bool:
 async def keep_stored_model_settings(session: AsyncSession, config_dict: dict, *, replace_agent_model: bool) -> bool:
     """Carry the model settings the project stores into *config_dict* (from ``generate_config_dict()``).
 
-    Saving a config section deletes every stored row under it that the dict does not name, and the wizard
-    rewrites ``agent`` and ``roles``: without this a reconfigure would drop the project's own
-    ``agent.fallback_models`` and ``roles.<role>_model`` rows, and the profile would then refill them. A row in a
-    section the dict does not name is untouched by the save, so it needs no carrying. With *replace_agent_model*
-    (the wizard named a model) the dict's ``agent.model`` wins over the stored one.
+    Saving a section deletes every stored row under it that the dict does not name, and the wizard rewrites ``agent``
+    and ``roles``: without this a reconfigure would drop the project's own model rows and the profile would refill them.
+    With *replace_agent_model* (the wizard named a model) the dict's ``agent.model`` wins over the stored one.
 
-    Returns True when the project stored any profile setting before this configure. The caller then leaves the
-    profile unapplied: a project that already chose models is never filled from the user-level profile, which
-    would also bring back a route the user cleared.
+    Returns True when the project stored any profile setting before this configure. The caller then leaves the profile
+    unapplied: it would also bring back a route the user cleared.
     """
     from sova.db.models import ProjectSetting
 
@@ -200,12 +192,11 @@ async def keep_stored_model_settings(session: AsyncSession, config_dict: dict, *
 async def apply_model_profile(project_dir: Path) -> dict:
     """Insert the profile's settings *project_dir* has no value for, in one transaction.
 
-    Insert-only: a key with a row, even one holding the built-in default, is left alone, and so is a row another
-    process inserts in between (the insert is skipped, never turned into an update). A whole-table
-    ``llm.routing`` row counts as a row for every route. An old config file must be imported before this runs, since
-    its values are rows only then. No profile is not an error. Returns ``{"applied": [keys]}`` plus a ``warning``
-    when the profile, or an entry of it, was skipped, or ``{"error": ...}`` when the database could not be written;
-    an install reports either and goes on.
+    Insert-only: a key with a row, even one holding the built-in default, is left alone, and so is a row another process
+    inserts in between. A whole-table ``llm.routing`` row counts as a row for every route. An old config file must be
+    imported first: its values are rows only then. Returns ``{"applied": [keys]}`` plus a ``warning`` when the profile
+    or an entry was skipped, or ``{"error": ...}`` when the database could not be written; an install reports either and
+    goes on.
     """
     profile, warning = load_model_profile()
     noted: dict[str, str] = {"warning": warning} if warning else {}

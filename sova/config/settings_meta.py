@@ -101,10 +101,9 @@ GROUP_ORDER: list[str] = [
     "conversation",
 ]
 
-# The Settings page's section list (#1463): each section shows whole groups, and every group in GROUP_ORDER sits in
-# exactly one section (tests/test_settings_meta.py). Overview holds no group: it repeats OVERVIEW_KEYS, which also
-# stay in their own groups. A section id equal to a group id must hold that group, since `/settings#<id>` opens the
-# section first.
+# The Settings page's sections: each shows whole groups, and every group in GROUP_ORDER sits in exactly one
+# (tests/test_settings_meta.py). Overview holds no group: it repeats OVERVIEW_KEYS. A section id equal to a group id
+# must hold that group, since `/settings#<id>` opens the section first.
 SECTIONS: dict[str, tuple[str, ...]] = {
     "overview": (),
     "project-and-tracker": ("project", "task_source", "commit", "ci", "external_reviews", "security"),

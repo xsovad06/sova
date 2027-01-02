@@ -1,12 +1,11 @@
-"""The one-time import of a project's old ``sova.toml`` into its settings database.
+"""The one-time import of a project's old ``sova.toml`` into its settings database, and that file's only reader.
 
-SOVA keeps its settings in the database. This module is the only reader of the file that used to hold them: the
-first use of a project that still has it inserts the values the database lacks, stores a marker in the same
-transaction, and then moves the file to ``.claude/sova.toml.old``, which nothing reads. Once the marker is stored the
-file is never read for values again, whether or not it could be moved.
+The first use of a project that still has the file inserts the values the database lacks, stores a marker in the same
+transaction, then moves the file to ``.claude/sova.toml.old``. Once the marker is stored the file is never read for
+values again, moved or not.
 
-Errors and log lines name the file, the kind of failure and setting keys, never a value: a parser message or a
-database error can quote one.
+Errors and log lines name the file, the kind of failure and setting keys, never a value: a parser message or a database
+error can quote one.
 """
 
 from __future__ import annotations
@@ -46,10 +45,9 @@ _PARSE_POSITION_RE = re.compile(r"\(at (line \d+, column \d+|end of document)\)$
 class LegacyConfigError(RuntimeError, ValueError):
     """The file's values could not be imported, so the project has no complete config to load.
 
-    A ``RuntimeError`` as every rejected config is, and a ``ValueError`` as a malformed file has always been, so each
-    caller that handles either keeps handling it. The message is safe to log and to print: the file, the kind of
-    failure and setting keys. ``unavailable`` is True when the database is what failed, so a retry can succeed with
-    nothing edited.
+    A ``RuntimeError`` as every rejected config is, and a ``ValueError`` as a malformed file has always been, for the
+    callers that handle either. The message is safe to log: the file, the kind of failure and setting keys.
+    ``unavailable`` means the database failed, so a retry can succeed with nothing edited.
     """
 
     def __init__(self, path: Path, reason: str, *, unavailable: bool = False) -> None:
@@ -90,10 +88,9 @@ def has_legacy_config(project_dir: Path) -> bool:
 def import_legacy_config(project_dir: Path) -> ImportResult:
     """Import *project_dir*'s old config file into its settings database, once.
 
-    Call it before anything reads stored settings; without the file it costs one ``lstat``. A linked worktree uses
-    the main project root's file, never its own checkout's copy. A file that cannot be moved after the import is
-    logged, not an error. Raises ``LegacyConfigError`` when the values could not be imported: nothing is stored then,
-    and the file stays.
+    Call it before anything reads stored settings; without the file it costs one ``lstat``. A linked worktree uses the
+    main project root's file, never its own checkout's copy. A file that cannot be moved afterwards is only logged.
+    Raises ``LegacyConfigError`` when the values could not be imported: nothing is stored then and the file stays.
     """
     root = owning_config_dir(project_dir)
     if not has_legacy_config(root):

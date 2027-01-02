@@ -69,14 +69,14 @@ async def _store_or_find_key(value: str, provider: str, project_dir: Path | None
 async def save_shared_key(project_dir: Path | None, value: str, *, provider: str) -> dict:
     """Store *value* as *provider*'s shared key, switch *project_dir* to it and log the Codex CLI in with it.
 
-    A blank *value* never overwrites the entry: it only switches the project to the key already stored, without a
-    Codex login. ``project_dir=None`` stores the key and marks no project. Other projects' markers are never
-    touched. Refused, with nothing written, for a provider that cannot share a key and when the keyring is
-    unavailable: a project database cannot be shared, so there is no plaintext fallback.
+    A blank *value* only switches the project to the key already stored, without a Codex login. ``project_dir=None``
+    stores the key and marks no project; other projects' markers are never touched. Refused, with nothing written, for a
+    provider that cannot share a key and when the keyring is unavailable: a project database cannot be shared, so there
+    is no plaintext fallback.
 
-    Returns ``{"status": "ok", "key", "saved", "opted_in", "codex"}`` plus ``warning``, or ``{"error": ...}``.
-    ``codex`` is ``{"status": "updated"|"skipped"|"failed", "detail"}``, or None when no login was attempted; its
-    failure never undoes the save. An error carrying ``saved`` changed the shared entry.
+    Returns ``{"status": "ok", "key", "saved", "opted_in", "codex"}`` plus ``warning``, or ``{"error": ...}`` (with
+    ``saved`` when the shared entry did change). ``codex`` is ``{"status": "updated"|"skipped"|"failed", "detail"}``, or
+    None when no login was attempted; its failure never undoes the save.
     """
     if provider not in keyring_store.SHARED_KEY_PROVIDERS:
         supported = ", ".join(sorted(keyring_store.SHARED_KEY_PROVIDERS))

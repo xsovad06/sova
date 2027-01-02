@@ -1,11 +1,8 @@
 """Project settings: validated reads and writes, shared by ``sova config`` and the dashboard.
 
-Every write a person makes goes through here: one registered setting (``update_config()``), several in one
-transaction (``update_config_many()``), a reset to the default, the ``llm.routing`` table and its per-step rows,
-secrets (the OS keyring first, a plaintext database row only as a fallback) and Pin for short model names. Reads
-flatten ``load_config()`` into dotted keys and mask every secret. What a saved setting does to a running server
-(reloading daemons, the LLM provider and the agent runtime) stays in the dashboard's ``settings_service``, since
-only a server process has those components.
+Every write a person makes goes through here. Reads flatten ``load_config()`` into dotted keys and mask every secret.
+What a saved setting does to a running server (reloading daemons, the LLM provider and the agent runtime) stays in the
+dashboard's ``settings_service``, since only a server process has those components.
 """
 
 from __future__ import annotations
@@ -40,12 +37,9 @@ _T = TypeVar("_T")
 
 _LLM_API_KEY = "llm.api_key"
 
-# One lock per project, serializing the validate-then-persist sequence in
-# update_config() within this process. Without it, two concurrent saves (e.g.
-# llm.provider="ollama" and llm.model="") can both validate against the same
-# stale snapshot and both pass, leaving an unloadable combination persisted.
-# This closes the race for the common case of one dashboard process serving
-# concurrent requests; it does not provide cross-process serialization.
+# One lock per project around the validate-then-persist sequence in update_config(): two concurrent saves
+# (llm.provider="ollama" and llm.model="") could both validate against the same snapshot and leave an unloadable
+# combination. It covers this process only.
 _update_locks: dict[str, asyncio.Lock] = {}
 
 
@@ -60,17 +54,10 @@ def _get_update_lock(project_dir: Path | None) -> asyncio.Lock:
 
 
 def get_config(project_dir: Path | None = None, *, raw: dict | None = None) -> dict:
-    """Load project config as a flat dict for the settings page.
+    """Load project config as a flat dict for the settings page, every secret masked.
 
-    Every ``value_type="secret"`` setting (per ``settings_meta``) is replaced
-    with a fixed-length mask placeholder when set: the real value must never
-    reach the settings API response, even masked client-side, since that is
-    still exposure. Callers that need the real value (secret migration,
-    resolving a live credential) use ``_get_raw_config()`` directly instead.
-
-    *raw* lets a caller that already loaded ``_get_raw_config()`` (e.g. to
-    also call ``get_secret_locations()``) pass it in and avoid a second
-    ``load_config()`` round trip; by default it is loaded here.
+    A real secret must never reach the settings API response. A caller that needs one uses ``_get_raw_config()``. *raw*
+    is that function's result when the caller already loaded it.
     """
     from sova.config.settings_meta import SECRET_KEYS
 
@@ -120,16 +107,10 @@ def _get_raw_config(project_dir: Path | None = None) -> dict:
 
 
 def get_secret_locations(project_dir: Path | None = None, *, raw: dict | None = None) -> dict[str, str]:
-    """Return ``{key: "keyring"|"shared"|"database"|"unset"}`` for every secret setting.
+    """Return ``{key: "keyring"|"shared"|"database"|"unset"}`` for every secret setting, never a value.
 
-    "shared" is a project that opted in to the machine-level key (``keyring_store.SHARED_MARKER``).
-
-    Read-only/diagnostic: drives the settings page's "Move to keychain"
-    action. Never exposes the underlying value.
-
-    *raw* lets a caller that already loaded ``_get_raw_config()`` pass it in
-    and avoid a second ``load_config()`` round trip; by default it is loaded
-    here.
+    "shared" is a project that opted in to the machine-level key (``keyring_store.SHARED_MARKER``). *raw* is
+    ``_get_raw_config()``'s result when the caller already loaded it.
     """
     from sova.config.settings_meta import SECRET_KEYS
     from sova.llm import keyring_store
@@ -156,12 +137,11 @@ def get_secret_locations(project_dir: Path | None = None, *, raw: dict | None = 
 def _default_instance(model: type[BaseModel]) -> BaseModel:
     """A config model holding only its declared defaults, built without reading the environment.
 
-    ``model_validate()`` and the constructor of a settings section read ``SOVA_*`` variables, and pydantic-settings
-    deep-merges a dict-valued one (``SOVA_ROLES_NICKNAMES``, ``SOVA_LLM_ROUTING``) into an explicit value, so
-    either would report an environment override as the default. ``model_construct()`` reads nothing, but it would
-    still build a nested section through its default factory (the constructor), so nested sections are built here
-    first, and the model's "after" validators, which derive a default from other fields, are run by hand.
-    (The CodeRabbit quota's ``reviews_per_hour`` stays ``None`` when unset: the plan and star count derive its limit.)
+    ``model_validate()`` and a settings section's constructor read ``SOVA_*`` variables, and pydantic-settings
+    deep-merges a dict-valued one into an explicit value, so either would report an override as the default.
+    ``model_construct()`` reads nothing, but it would build a nested section through its constructor, so nested sections
+    are built here first and the "after" validators, which derive a default from other fields, run by hand. (The
+    CodeRabbit quota's ``reviews_per_hour`` stays ``None`` when unset: the plan and star count derive its limit.)
     """
     nested = {}
     for name, field_info in model.model_fields.items():
@@ -225,10 +205,8 @@ def _model_class(annotation: Any) -> type[BaseModel] | None:
 def config_reads_row(row_key: str) -> bool:
     """True when the dotted path *row_key* resolves to a field ``ProjectConfig`` reads.
 
-    The settings registry (``SettingMeta``) is a subset of the config: a stored row for a field that has no
-    registry entry is still read by ``load_config()``, so it is not a leftover and must never be offered for
-    removal. The walk descends sections via ``model_fields``; a field that is not a section (a leaf, or a dict
-    whose entries are the remaining parts) ends it.
+    The settings registry is a subset of the config: a stored row without a registry entry is still read by
+    ``load_config()``, so it is not a leftover and must never be offered for removal.
     """
     from sova.config.models import ProjectConfig
 
@@ -259,24 +237,13 @@ _SECRET_LOOKING_KEY_PARTS = ("token", "secret", "password", "api_key", "apikey")
 
 
 def get_grouped_config(flat_config: dict, secret_locations: dict[str, str] | None = None) -> list[dict]:
-    """Transform a flat config dict into grouped sections with metadata.
+    """Transform a flat config dict into grouped sections: ``[{"id", "label", "settings": [...]}, ...]``.
 
-    Returns a list of group dicts:
-      [{"id": "agent", "label": "Agent", "settings": [...]}, ...]
-
-    Each setting in a group has: key, label, description, value, value_type, raw_key,
-    options_source. A non-empty ``options_source`` tells the settings page to render
-    the field as a dropdown fetched from that source (e.g. "llm" for
-    ``GET /api/models/available?layer=llm``) instead of a plain text input, with a
-    "Custom" fallback that keeps the underlying value free text.
-    A ``value_type="secret"`` entry additionally carries ``secret_location``
-    ("keyring"/"shared"/"database"/"unset", from ``secret_locations``) and
-    ``keyring_capable`` (whether this key is actually resolved through the
-    keyring; see ``keyring_store.RESOLVED_SECRET_KEYS``), which the settings
-    page uses to decide whether to offer a "Move to keychain" action. A registered
-    ``value_type="object"`` entry carries ``json_editable``: the page edits only those
-    as JSON text and shows every other object as a read-only table.
-    Settings without a registered group go into "other".
+    A setting without a registered group goes into "other". A non-empty ``options_source`` makes the page render a
+    dropdown fetched from that source, with a "Custom" entry that keeps the value free text. A secret also carries
+    ``secret_location`` and ``keyring_capable`` (it is resolved through the keyring), which decide whether "Move to
+    keychain" is offered. A registered object carries ``json_editable``: when true it is edited as JSON text, and every
+    other object is a read-only table.
     """
     secret_locations = secret_locations or {}
     groups: dict[str, list[dict]] = {}
@@ -376,12 +343,11 @@ def _infer_type(value: object) -> str:
 def get_grouped_settings(project_dir: Path | None = None) -> dict:
     """The settings page payload: every setting grouped, with its default and where its value comes from.
 
-    Each setting carries, besides ``get_grouped_config()``'s fields, ``default`` (from a default config, never
-    the environment), ``stored`` (a value is stored for this project; for an object-valued setting, any of its
-    rows, counted in ``stored_rows``) and ``env_var`` (the ``SOVA_`` variable overriding it, or ""). ``leftover``
-    lists stored rows no setting reads any more (neither the registry nor ``ProjectConfig``), with every text,
-    list or mapping value masked. Secret values stay masked as ``get_config()`` masks them.
-    ``stored_unreadable`` is True when the stored rows could not be read, so no ``stored`` flag is trustworthy.
+    Beside ``get_grouped_config()``'s fields, each setting carries ``default`` (never from the environment), ``stored``
+    (for an object-valued setting, any of its rows, counted in ``stored_rows``) and ``env_var`` (the ``SOVA_`` variable
+    overriding it, or ""). ``leftover`` lists stored rows neither the registry nor ``ProjectConfig`` reads any more,
+    with every text, list or mapping value masked. ``stored_unreadable`` is True when the stored rows could not be read,
+    so no ``stored`` flag is trustworthy.
     """
     from sova.config.db_loader import read_stored_settings
     from sova.config.loader import env_override_var
@@ -488,13 +454,12 @@ async def _delete_stored_value(project_dir: Path | None, key: str, meta: Setting
 async def reset_config(project_dir: Path | None = None, *, key: str) -> dict:
     """Delete the value stored for *key*, so its default applies again.
 
-    Removes the database row (every row under an object-valued setting) and a keychain entry behind a
-    keyring-backed secret. A stored row no setting reads (a leftover) can be removed the same way. Refused when a
-    ``SOVA_`` variable overrides the setting (``env_var`` names it), when the default would make the project config
-    unloadable, while an old config file could still set the key again (``_pending_import_error()``), and for a key
-    that is neither a setting nor stored (``unknown``). Returns ``{"status": "ok", "key",
-    "value", "deleted"}`` with the value now in effect, plus ``warning`` when a keychain entry could not be
-    removed or the value in effect still differs from the default, or ``{"error": ...}``.
+    Removes the database row (every row under an object-valued setting, or a leftover no setting reads) and the keychain
+    entry behind a secret. Refused when a ``SOVA_`` variable overrides the setting (``env_var``), when the default would
+    make the config unloadable, while an old config file could still set the key again (``_pending_import_error()``),
+    and for a key neither registered nor stored (``unknown``). Returns ``{"status": "ok", "key", "value", "deleted"}``
+    with the value now in effect, plus ``warning`` when a keychain entry could not be removed or that value still
+    differs from the default, or ``{"error": ...}``.
     """
     from sova.config.settings_meta import META_BY_KEY
 
@@ -630,10 +595,9 @@ async def _write_routing_rows(
 async def _run_to_completion(work: Awaitable[_T]) -> _T:
     """Await *work* so that it always finishes before this returns, even when the caller is cancelled.
 
-    A bare ``asyncio.shield()`` lets the work run on after a cancellation, but the cancelled caller leaves
-    its ``async with _get_update_lock()`` block at once, so a second write could start while the first is still
-    committing. This waits for the work to end first and only then re-raises the cancellation, so the lock is
-    held for the whole write.
+    With a bare ``asyncio.shield()`` the cancelled caller leaves its ``async with _get_update_lock()`` block at once, so
+    a second write could start while the first is still committing. This re-raises the cancellation only once the work
+    has ended, so the lock is held for the whole write.
     """
     task = asyncio.ensure_future(work)
     try:
@@ -656,11 +620,10 @@ async def _write_routing_rows_to_completion(
 async def set_step_model(project_dir: Path | None, *, step: str, model: str, skip_if_unchanged: bool = False) -> dict:
     """Set the model one step runs on: writes exactly the ``llm.routing.<step>`` row (Settings, Models view).
 
-    *step* is a task type (``TASK_TYPE_KEYS``) or an issue size. An empty *model* deletes the row instead, so the
-    step uses its role's model again (``clear_step_model()``). Refused for an unknown step, a model ID with
-    whitespace, a routing table a ``SOVA_`` variable sets (``env_var``), and a value that would make the config
-    unloadable. With *skip_if_unchanged*, a step already at *model* (checked under the update lock, so a
-    concurrent write cannot invalidate the check) is not written and the result carries ``unchanged``. Returns
+    *step* is a task type (``TASK_TYPE_KEYS``) or an issue size. An empty *model* deletes the row, so the step uses its
+    role's model again. Refused for an unknown step, a model ID with whitespace, a routing table a ``SOVA_`` variable
+    sets (``env_var``), and a value that would make the config unloadable. With *skip_if_unchanged*, a step already at
+    *model* (checked under the update lock) is not written and the result carries ``unchanged``. Returns
     ``{"status": "ok", "step", "model"}`` or ``{"error": ...}``.
     """
     model = model.strip()
@@ -806,10 +769,10 @@ async def _replace_routing_rows(project_dir: Path | None, routes: dict[str, str]
 async def replace_routing(project_dir: Path | None, *, routes: dict[str, str]) -> dict:
     """Make *routes* the project's whole routing table (``sova config set llm.routing '{...}'``).
 
-    A step missing from *routes* loses its row and goes back to the model its role picks, so ``{}`` clears every
-    route. Refused for a routing table a ``SOVA_`` variable sets (``env_var``), an unreadable database, and a
-    table that would make the config unloadable. Returns ``{"status": "ok", "key", "value"}`` (``unchanged``
-    when the table in effect already is *routes*, with no write) or ``{"error": ...}``.
+    A step missing from *routes* loses its row and goes back to its role's model, so ``{}`` clears every route. Refused
+    for a routing table a ``SOVA_`` variable sets (``env_var``), an unreadable database, and a table that would make the
+    config unloadable. Returns ``{"status": "ok", "key", "value"}`` (``unchanged``, with no write, when the table in
+    effect already is *routes*) or ``{"error": ...}``.
     """
     refusal = (
         _routing_env_refusal() or await _pending_import_error(project_dir) or unreadable_database_error(project_dir)
@@ -925,10 +888,9 @@ async def pin_short_names(
 ) -> dict:
     """Replace model settings stored as a short name (``sonnet``) with the exact ID each runs as today.
 
-    *keys* limits it to those settings ("Pin"); None pins every one ("Pin all"). The exact ID comes from
-    ``sova.settings.short_names.short_name_settings()``: ``resolve_alias()`` first, else the single model of that family
-    in *catalog*. A setting whose ID is ambiguous, or that a ``SOVA_`` variable sets, is left alone and listed in
-    ``skipped``. Single-model and list settings are written in one transaction, routing rows in another.
+    *keys* limits it to those settings ("Pin"); None pins every one ("Pin all"). The ID comes from
+    ``short_name_settings()``. A setting whose ID is ambiguous, or that a ``SOVA_`` variable sets, is left alone and
+    listed in ``skipped``. Single-model and list settings are written in one transaction, routing rows in another.
     Returns ``{"status": "ok", "pinned": {key: value}, "skipped": [{key, reason}]}`` or ``{"error": ...}``.
     """
     from sova.config.db_loader import CONFIG_LOAD_ERRORS
@@ -995,12 +957,9 @@ async def pin_short_names(
 
 
 def flatten_dict(prefix: str, obj: dict, result: dict, registered: frozenset[str] | None = None) -> None:
-    """Recursively flatten a nested dict into dotted keys.
+    """Recursively flatten a nested dict into dotted keys, stopping at a registered setting.
 
-    Stops recursing when ``full_key`` is a registered setting leaf (e.g.
-    ``triage.labels``, ``roles.nicknames``) so object-valued settings stay
-    intact.  Only intermediate containers (e.g. ``external_reviews.sonarcloud``)
-    are expanded further.
+    An object-valued setting (``triage.labels``, ``roles.nicknames``) stays intact that way.
     """
     if registered is None:
         from sova.config.settings_meta import META_BY_KEY
@@ -1016,15 +975,10 @@ def flatten_dict(prefix: str, obj: dict, result: dict, registered: frozenset[str
 
 
 async def update_config(project_dir: Path | None = None, *, key: str, value: str, provider: str = "") -> dict:
-    """Update a single config key in the database; a write that fails is an error result.
+    """Update a single registered config key in the database; a write that fails is an error result.
 
-    Only registered settings (present in settings_meta) can be updated.
-
-    *provider* scopes a keyring-backed secret write to the provider the key
-    is *for* (e.g. the Connections page's per-provider card), as opposed to
-    whichever provider happens to be active right now. Ignored for
-    non-secret keys. Empty (the settings-page edit of ``llm.api_key`` with
-    no per-card context) falls back to the currently-active provider.
+    *provider* scopes a keyring-backed secret to the provider the key is *for* (the Connections page's per-provider
+    card). Empty means the currently active provider (the settings page's ``llm.api_key``).
     """
     from sova.config.settings_meta import META_BY_KEY
 
@@ -1062,12 +1016,8 @@ async def update_config(project_dir: Path | None = None, *, key: str, value: str
             db_ok, warning = await _save_secret(project_dir, key, str(cast), provider=provider)
             if not db_ok:
                 return {"error": warning or "Failed to persist setting (DB unavailable)"}
-            # The submitted secret must never be echoed back verbatim in the
-            # response body (devtools/HAR captures, reverse-proxy access
-            # logs): mask it, mirroring the unchanged-mask branch above. An
-            # empty value (a deliberate clear) stays empty rather than
-            # being masked, since masking it would misleadingly imply a key
-            # is still set.
+            # The submitted secret is never echoed back (devtools, proxy access logs). An empty value, a deliberate
+            # clear, stays empty: a mask would imply that a key is still set.
             result = {"status": "ok", "key": key, "value": _SECRET_MASK_PLACEHOLDER if value else ""}
             if warning:
                 result["warning"] = warning
@@ -1090,25 +1040,14 @@ async def update_config_many(
 ) -> dict:
     """Persist several non-secret config keys in one all-or-nothing DB transaction.
 
-    Unlike ``update_config()`` (one key validated and persisted at a time),
-    this validates the *combined* resulting config once and writes every key
-    inside a single DB transaction: a failure partway through rolls back
-    every key in *updates*, so a provider activation (``llm.provider``,
-    ``llm.model``, ``llm.api_base``) can never land as a partial mix of the
-    old provider plus a new model (issue #1148). Validating per-key, as a
-    loop of ``update_config()`` calls would, also rejects some valid combined
-    states outright: switching to a model-required provider while also
-    setting its model fails the per-key consistency check on whichever key
-    lands first, which is why ``activate_llm_candidate`` previously had to
-    pick a write order by hand.
+    The *combined* config is validated once. A loop of ``update_config()`` calls could leave the old provider with a new
+    model, and would reject a valid end state whose intermediate one is not: a provider that requires a model, set
+    before its model. Secret keys are rejected, since they need ``_save_secret``'s keyring path. Returns
+    ``{"status": "ok"}`` or ``{"error": ...}``.
 
-    Secret keys are rejected: they route through ``_save_secret``'s
-    keyring-aware path, which has no place in a bulk DB-only write.
-    Returns ``{"status": "ok"}`` or ``{"error": ...}``.
-
-    *expected* maps a key to the value the caller read before computing its update. It is compared under the
-    write lock, and a key that changed since is refused (``conflict``) rather than overwritten with a value
-    derived from the old one.
+    *expected* maps a key to the value the caller read before computing its update. It is compared under the write lock,
+    and a key that changed since is refused (``conflict``) rather than overwritten with a value derived from the old
+    one.
     """
     from sova.config.settings_meta import META_BY_KEY
 
@@ -1159,10 +1098,8 @@ async def _save_settings_in_one_transaction(project_dir: Path | None, values: di
 def _validate_config_consistency_many(project_dir: Path | None, updates: dict[str, object]) -> str | None:
     """Like ``_validate_config_consistency``, but applies every key in *updates* together.
 
-    Validating one key at a time rejects a multi-key change whose
-    intermediate states are individually invalid even though the final
-    combined state is fine. Fails open, same as the single-key version: only
-    errors whose location touches an edited section are reported.
+    One key at a time would reject a change whose intermediate states are invalid although the final one is fine. Fails
+    open too: only errors in an edited section are reported.
     """
     from pydantic import ValidationError
 
@@ -1201,18 +1138,11 @@ def _validate_config_consistency_many(project_dir: Path | None, updates: dict[st
 
 
 def _active_llm_provider(project_dir: Path | None) -> str | None:
-    """Resolve the provider id used to scope a keyring-backed secret.
+    """The provider id that scopes a keyring-backed secret, or None when the config does not load.
 
-    Read via a fresh ``load_config()`` rather than any cached config, so the
-    scope always matches whichever provider is actually active for this
-    project right now: a secret saved after switching providers must be
-    scoped to the new provider, not a stale one. Returns ``None`` on a
-    config load failure rather than falling open to a fixed bucket name:
-    nothing ever reads back from an "unknown" scope (every reader scopes by
-    the real ``cfg.provider``/``provider_id``), so writing there would
-    silently discard the credential while reporting success, the opposite
-    of this codebase's "never silently discard credential state" posture.
-    Callers must treat ``None`` as a hard failure for a write.
+    Loads the config afresh, so a secret saved after a provider switch gets the new provider's scope. Callers must treat
+    ``None`` as a hard failure for a write: no reader ever looks in an "unknown" scope, so writing there would lose the
+    credential while reporting success.
     """
     try:
         return load_config(project_dir).llm.provider
@@ -1266,39 +1196,21 @@ async def _save_secret(
 ) -> tuple[bool, str | None]:
     """Persist a secret, preferring the OS keyring over a plaintext database row.
 
-    An empty value clears the secret entirely (keyring entry deleted, database
-    row cleared) rather than falling back to plaintext storage of nothing, so
-    the user can deliberately fall back to an environment-variable credential.
-    Clearing also attempts to delete the legacy unscoped keyring entry (if
-    the resolved provider owns it; see below): a clear is an explicit user
-    action, unlike the read-only legacy fallback applied elsewhere, so
-    deleting it here is not a destructive auto-migration.
+    Only ``keyring_store.RESOLVED_SECRET_KEYS`` go through the keyring: any other secret's read site does not call
+    ``resolve_secret()`` and would get the literal sentinel string instead of the credential.
 
-    Only ``key in keyring_store.RESOLVED_SECRET_KEYS`` is actually routed
-    through the keyring: every other ``value_type="secret"`` setting keeps
-    today's plaintext-database behaviour, since moving its storage without
-    also updating its one read site to call ``resolve_secret()`` would
-    silently replace a working credential with the literal sentinel string.
+    The keyring entry is scoped to ``(project_dir, provider)``: two projects, or a provider switch within one, must
+    never read or overwrite each other's credential. *provider* is the one the key is *for*; empty means the active one.
+    The database row holds only the non-secret ``SENTINEL`` marker or a plaintext fallback, so it is meaningful only for
+    the provider active at write time.
 
-    The keyring entry is scoped to ``(project_dir, provider)`` via
-    ``keyring_store.scoped_secret_name()`` (issue #1148): two projects on the
-    same machine, or a provider switch within one project, must never read or
-    overwrite each other's credential. *provider* names the provider the key
-    is *for* (e.g. the Connections page's per-provider card); when empty, it
-    falls back to the project's currently-active provider (the settings
-    page's generic ``llm.api_key`` edit, with no per-card context). The
-    database row (``key`` itself, unscoped) still only ever holds the
-    non-secret ``SENTINEL`` marker or a plaintext fallback value, matching
-    today's shape, and is therefore only ever meaningful for whichever
-    provider was active at write time.
+    An empty value clears the secret (keyring entry and row), so the user can go back to an environment variable. A
+    clear also deletes the legacy unscoped keyring entry when the provider owns it: that is an explicit user action, not
+    a migration.
 
-    Returns ``(db_ok, warning)``; ``warning`` is set when a keyring-backed key
-    fell back to plaintext because the keyring write did not succeed (no
-    backend, or a backend that refused the write), or when a clear could not
-    confirm the keyring entry was actually removed. A provider that cannot be
-    resolved at all (config load failure, with no explicit *provider* given)
-    is a hard failure, not a fallback bucket: returns ``(False, ...)`` rather
-    than writing to an unreadable scope while reporting success.
+    Returns ``(db_ok, warning)``. ``warning`` is set when the keyring write did not succeed (no backend, or it refused)
+    and the key fell back to plaintext, or when a clear could not confirm the removal. A provider that cannot be
+    resolved is a hard failure, never a fallback scope.
     """
     from sova.llm import keyring_store
 
@@ -1310,11 +1222,8 @@ async def _save_secret(
     if not resolved_provider:
         return False, "Could not determine the active LLM provider; the key was not saved"
     scoped_name = keyring_store.scoped_secret_name(key, resolved_dir, resolved_provider)
-    # The legacy unscoped entry only ever belonged to whichever provider was
-    # active when it was written, so it is only deleted here (never for an
-    # arbitrary other provider's clear) when the resolved provider is also
-    # the currently-active one.
-    # Only llm.api_key ever had a legacy unscoped entry.
+    # The legacy unscoped entry (llm.api_key only) belonged to the provider active when it was written, so another
+    # provider's clear must not delete it.
     legacy_owned = keyring_store.fixed_scope(key) is None and resolved_provider == _active_llm_provider(project_dir)
 
     marker = keyring_store.SENTINEL
@@ -1452,13 +1361,9 @@ def shared_key_usage(project_dir: Path | None, provider: str = "openai") -> Shar
 async def migrate_secret_to_keyring(project_dir: Path | None, key: str) -> dict:
     """Move an already plaintext-stored secret into the OS keyring.
 
-    Explicit user action only (the settings page "Move to keychain" button):
-    never triggered automatically on config load, startup, or migration.
-    Fails without touching the database if the keyring write can't be
-    confirmed by reading it back, so a partial migration never leaves the
-    secret in neither place. Written under the same ``(project_dir, active
-    provider)``-scoped keyring name ``_save_secret`` uses, so a later
-    ``resolve_secret()`` scoped lookup finds it (issue #1148).
+    Only on an explicit user action ("Move to keychain"), never on config load, startup or migration. The database is
+    not touched unless the keyring write is confirmed by reading it back, so the secret is never in neither place. Uses
+    the same ``(project_dir, active provider)`` scope as ``_save_secret``.
     """
     from sova.config.settings_meta import META_BY_KEY
     from sova.llm import keyring_store
@@ -1601,17 +1506,10 @@ def _reserved_secret_error(key: str, value: str, meta: SettingMeta) -> str | Non
 
 
 def _validate_value_type(key: str, value: str) -> str | None:
-    """Validate the value against the expected type from settings metadata.
+    """Validate the value against the expected type from settings metadata; an error message, or None when valid.
 
-    Returns an error message string if invalid, None if valid.
-
-    A secret's raw value must never appear in the returned message: every
-    branch below otherwise echoes the submitted value back verbatim (e.g.
-    "'{key}' must be one of {options}, got '{value}'"), which is fine for an
-    ordinary setting but would leak a credential straight back to the client
-    in an error response for ``value_type="secret"`` (issue #1148). Secrets
-    have no ``options``/number/boolean shape to validate in practice, so this
-    returns early rather than threading a redaction through every branch.
+    A secret returns early: every branch below echoes the submitted value, which would leak a credential in an error
+    response.
     """
     from sova.config.settings_meta import META_BY_KEY
 
@@ -1660,15 +1558,11 @@ def _parse_object(value: str) -> dict | None:
 def _validate_config_consistency(project_dir: Path | None, key: str, value: object) -> str | None:
     """Reject a value that would make the whole project config unloadable.
 
-    _validate_value_type only inspects the edited field in isolation, so a
-    cross-field rule (llm.provider="ollama" requires an explicit llm.model)
-    passes it, gets persisted, and then every load_config() call for the
-    project raises: agents stop spawning and the settings page can no longer
-    render the field needed to undo it.
+    _validate_value_type only inspects the edited field, so a cross-field rule (llm.provider="ollama" requires an
+    explicit llm.model) passes it, and then every load_config() call for the project raises: agents stop spawning and
+    the settings page cannot render the field needed to undo it.
 
-    Fails open. Only errors whose location touches the edited section are
-    reported, so an unrelated pre-existing config problem can never block an
-    unrelated save.
+    Fails open: only errors in the edited section are reported, so an existing problem elsewhere never blocks a save.
     """
     from pydantic import ValidationError
 
@@ -1712,11 +1606,9 @@ def _is_positive_int_text(item: str) -> bool:
 def _cast_value(value: str, value_type: str = "string", item_type: str = "string") -> object:
     """Try to cast a string value to the appropriate type.
 
-    List-typed settings must never be stored as a bare string: the config
-    models declare them as list[str], so a string value makes load_config()
-    raise a ValidationError and every command for that project fails. A list
-    whose ``item_type`` is ``int`` (``dashboard.hidden_issues``, a list[int])
-    casts each entry, since ``_cast_list()`` yields strings.
+    A list setting must never be stored as a bare string: the models declare list[str], so load_config() would raise and
+    every command for that project fail. A list whose ``item_type`` is ``int`` casts each entry, since ``_cast_list()``
+    yields strings.
     """
     if value_type == "list":
         items = _cast_list(value)
