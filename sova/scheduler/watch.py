@@ -1,9 +1,7 @@
 """Async watch loop: automatic pickup of tracker issues, through the same checked start path as every other start.
 
-Continuously polls the task adapter for actionable issues, orders them by pipeline readiness, holds back the ones
-automatic pickup must not take, and starts the next one through ``start_agent()`` as automatic work: the
-ownership, duplicate-run, suitability, budget and developer-state checks a dashboard start gets all apply, and the
-run is an ordinary agent in the project's pool. A person's own start (dashboard, CLI) never goes through here.
+The next issue starts through ``start_agent()`` as automatic work: the ownership, duplicate-run, suitability, budget and
+developer-state checks of a dashboard start all apply. A person's own start (dashboard, CLI) never goes through here.
 """
 
 from __future__ import annotations
@@ -44,12 +42,10 @@ _RUN_POLL_SECONDS = 5.0
 class WatchLoop:
     """Async watch loop that polls for tasks and starts the next one through ``start_agent()``.
 
-    Each cycle:
     1. Scans the adapter for actionable tasks within the configured milestone and labels, most ready first
     2. Holds back a task from an untrusted origin, or one whose spec awaits approval (``hold_reason()``)
-    3. Waits the veto window (a delay for human override)
-    4. Starts the task as automatic work, and waits for that run to end before the next scan; a refused start
-       falls through to the next candidate
+    3. Waits the veto window
+    4. Starts the task and waits for that run to end; a refused start falls through to the next candidate
     """
 
     def __init__(
