@@ -1,9 +1,8 @@
 """Daily SQLite backups kept by the server, and restoring a project database from a backup file.
 
 The daily backup has its own slots (``sova.db.daily``, ``sova.db.daily.1``, ...), so it never rotates the
-pre-migration ``sova.db.bak`` pair ``_run_migrations()`` keeps. Both use the SQLite Online Backup API
-(``session._write_backup_sync``): a plain copy of the main file can miss pages still in the ``-wal`` sidecar.
-PostgreSQL has neither: a non-SQLite database is reported and skipped.
+``sova.db.bak`` pair kept before migrations. Both use the SQLite Online Backup API: a plain copy of the main file can
+miss pages still in the ``-wal`` sidecar. A non-SQLite database is reported and skipped.
 """
 
 from __future__ import annotations
@@ -97,10 +96,9 @@ def _backup_is_fresh(newest: Path) -> bool:
 async def run_daily_backup(project_dir: Path, generations: int) -> Path | None:
     """Back up *project_dir*'s SQLite database when its newest daily backup is a day old or missing.
 
-    Returns the new backup's path, or None when nothing was written: a non-SQLite database, a missing or empty
-    file, or a backup that is still fresh. The last-run time is the newest backup's mtime, not a stored date, so a
-    restart loop backs up at most once a day and a server that was down for days backs up on its first pass. A
-    failed write raises; the caller logs it and the next pass tries again, since no fresh backup exists.
+    Returns the new backup's path, or None when nothing was written (not SQLite, no data, or a fresh backup). The last
+    run is the newest backup's mtime, not a stored date, so a restart loop backs up at most once a day and a server that
+    was down for days does so on its first pass. A failed write raises; the next pass tries again.
     """
     url = _get_database_url(project_dir, create_dirs=False)
     db_path = _get_db_path_from_url(url)
@@ -185,15 +183,12 @@ def classify_revision(revision: str | None) -> str:
 def restore_backup_sync(db_path: Path, source: Path) -> Path | None:
     """Replace the live database at *db_path* with a copy of the validated backup *source*.
 
-    The caller has made sure no server runs and holds the migration lock. Steps, in this order so a crash at any
-    point leaves a usable file: copy the backup to a temporary file beside the database (through the Online Backup
-    API, opened read-only, so *source* may even be the ``.db.pre-restore`` copy written next and is never
-    changed); set an earlier ``sova.db.pre-restore`` aside under a timestamped name, so a second restore never
-    loses the database the first one kept; keep the live database as ``sova.db.pre-restore`` (a byte copy, with
-    its sidecars, when SQLite cannot read it); remove its ``-wal`` and ``-shm`` sidecars, so SQLite cannot replay a
-    stale log onto the restored file; then ``os.replace`` the temporary file into place, and forget a pending
-    migration recorded for the replaced database (``forget_migration_pending()``). Returns the pre-restore
-    copy's path, or None when there was no live database to keep.
+    The caller has made sure no server runs and holds the migration lock. The order matters, so a crash at any point
+    leaves a usable file: copy the backup beside the database, set an earlier ``sova.db.pre-restore`` aside, keep the
+    live database under that name, remove its ``-wal`` and ``-shm`` sidecars (SQLite would replay a stale log onto the
+    restored file), then ``os.replace`` (docs/database-guidelines.md). *source* is opened read-only and copied first, so
+    it may be the ``sova.db.pre-restore`` this call replaces. Returns the pre-restore copy's path, or None when there
+    was no live database.
     """
     if source.resolve() == db_path.resolve():
         raise RestoreError(f"{source} is the live database; name a backup file instead")
@@ -221,10 +216,10 @@ def restore_backup_sync(db_path: Path, source: Path) -> Path | None:
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
-    # The swap is done: housekeeping from here on must not turn a completed restore into a reported failure,
-    # which would invite a retry that overwrites the pre-restore copy with the restored database.
-    # A migration that failed on the replaced database left its pending record: the restored data must be backed
-    # up afresh before the next migration, not answered by the copy that attempt took (issue #1675).
+    # The swap is done: a failure from here on must not be reported as a failed restore, which would invite a retry that
+    # overwrites the pre-restore copy with the restored database.
+    # The pending record belongs to the replaced database: the restored data is backed up afresh before its next
+    # migration.
     forget_migration_pending(db_path)
     try:
         _secure_db_file(db_path)
@@ -238,10 +233,9 @@ def restore_backup_sync(db_path: Path, source: Path) -> Path | None:
 def _refuse_if_held(db_path: Path) -> None:
     """Raise ``RestoreError`` when another connection holds a write transaction on the live database.
 
-    ``BEGIN EXCLUSIVE`` with no wait fails when a standalone agent is mid-write, whose connection would keep the
-    replaced (unlinked) file and lose every write it makes after the swap. It cannot see an idle connection, so
-    the CLI's server check and the advice to stop agents still apply. Any other error (a damaged file) is left to
-    the pre-restore copy, which handles damaged databases.
+    A standalone agent in mid-write would keep the replaced (unlinked) file and lose every write after the swap. An idle
+    connection is not seen, so the CLI's server check and the advice to stop agents still apply. Any other error (a
+    damaged file) is left to the pre-restore copy, which handles damaged databases.
     """
     conn = sqlite3.connect(db_path, timeout=0)
     try:
@@ -327,16 +321,14 @@ def _copy_private(src: Path, dest: Path) -> None:
 def _keep_live_database(db_path: Path, pre_restore: Path) -> None:
     """Copy the live database to *pre_restore*, byte for byte when SQLite says it is not a readable database.
 
-    A damaged database is the usual reason to restore, and the Online Backup API refuses one ("file is not a
-    database", ``SQLITE_NOTADB``, or "database disk image is malformed", ``SQLITE_CORRUPT``, which a truncated file
-    reports), so only those cases fall back to a plain copy at 0600: it keeps the damaged
-    bytes for inspection rather than blocking the restore that replaces them. The ``-wal`` and ``-shm`` sidecars
-    are kept too (as ``sova.db.pre-restore-wal`` and ``-shm``, where SQLite looks for them), since the caller
-    deletes the live ones next and committed transactions may still be in the log. They are copied before SQLite
-    first opens the file, because a failed open can discard a log it cannot use, under a holding name SQLite never
-    reads, and renamed into place only for the byte copy (the Online Backup API's copy already holds the log's
-    pages). Any other SQLite error (the database is locked, a disk I/O error) is raised, so the restore aborts with
-    the live database untouched.
+    A damaged database is the usual reason to restore, and the Online Backup API refuses one (``SQLITE_NOTADB``, or
+    ``SQLITE_CORRUPT`` for a truncated file), so those two cases keep its bytes in a plain copy at 0600. Any other
+    SQLite error (a lock, a disk I/O error) is raised, and the restore aborts with the live database untouched.
+
+    The sidecars are kept too, since the caller deletes the live ones next and the log may hold committed transactions.
+    They are copied before SQLite first opens the file, because a failed open can discard the log, under a holding name
+    SQLite never reads, and renamed into place only for the byte copy: the Online Backup API's copy already holds the
+    log's pages.
     """
     held: list[tuple[Path, Path]] = []
     for sidecar, kept in zip(_sidecars(db_path), _sidecars(pre_restore), strict=True):

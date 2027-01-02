@@ -56,23 +56,18 @@ class TaskRun(Base):
     project_slug: Mapped[str] = mapped_column(String(100), default="")
     assessment_json: Mapped[dict | None] = mapped_column(JSON)
     handoff_json: Mapped[dict | None] = mapped_column(JSON)
-    # Per-phase breakdown of a command:* run, in first-seen order: a list of
-    # {"phase", "model_calls", "input_tokens", "cache_read_tokens",
-    # "cache_write_tokens", "context_tokens", "duration_ms"} dicts tallied from
-    # the stream's per-message usage and the command's ::sova-phase:: markers.
-    # NULL for every other run and for a stream with no per-message usage
-    # (Codex). Tokens and time only: no dollar figure is apportioned.
-    # none_as_null: a None write stays SQL NULL rather than the JSON text
-    # "null", so `phase_usage IS NULL` means "no breakdown" for every row.
+    # Per-phase breakdown of a command:* run, in first-seen order: {"phase", "model_calls", "input_tokens",
+    # "cache_read_tokens", "cache_write_tokens", "context_tokens", "duration_ms"} dicts. No dollar figure is
+    # apportioned.
+    # NULL for every other run and for a stream with no per-message usage (Codex). none_as_null keeps a None write SQL
+    # NULL, not the JSON text "null", so `phase_usage IS NULL` means "no breakdown" for every row.
     phase_usage: Mapped[list | None] = mapped_column(JSON(none_as_null=True), nullable=True, default=None)
     resumed_from_id: Mapped[int | None] = mapped_column(Integer)
     output_file_path: Mapped[str | None] = mapped_column(String(500))
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    # NULL means "unknown" (pre-existing row, or a process that exited normally).
-    # Set to the TerminationRecord.cause (e.g. "manual_stop", "watchdog kill
-    # signal name") for a deliberate stop, or "external_signal" for a
-    # signal-shaped exit with no local record. Never treat NULL as "external".
+    # The TerminationRecord.cause of a deliberate stop (e.g. "manual_stop"), or "external_signal" for a signal-shaped
+    # exit with no local record. NULL means unknown (an older row, or a normal exit), never "external".
     termination_reason: Mapped[str | None] = mapped_column(String(50))
 
     step_executions: Mapped[list["StepExecution"]] = relationship(back_populates="task_run")
@@ -144,10 +139,9 @@ class StepExecution(Base):
     retry_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    # One entry per Codex spawn of this step, written at thread.started:
-    # {"session_id", "recorded", "model", "cost_source"}. "recorded" flips when a CostRecord covers the spawn
-    # (the step finished, or sova.ipc.codex_recovery recovered it from the rollout file), so it is the dedupe
-    # key. NULL means the step spawned no Codex session (issue #1395).
+    # One entry per Codex spawn of this step, written at thread.started: {"session_id", "recorded", "model",
+    # "cost_source"}. "recorded" flips once a CostRecord covers the spawn (the step finished, or sova.ipc.codex_recovery
+    # recovered it), so it is the dedupe key. NULL means the step spawned no Codex session.
     codex_sessions: Mapped[list | None] = mapped_column(JSON(none_as_null=True), nullable=True, default=None)
 
     task_run: Mapped["TaskRun"] = relationship(back_populates="step_executions")
@@ -213,10 +207,8 @@ class CostRecord(Base):
     # means not reported (Codex, API providers, legacy rows), never zero.
     num_turns: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
     cost_usd: Mapped[Decimal] = mapped_column(Numeric(10, 6), default=Decimal("0"))
-    # Provenance of cost_usd (sova.llm.models.CostSource's value, e.g.
-    # "priced"/"estimated"/"subscription"/"unknown"). NULL means legacy (pre-#1128) data
-    # or a writer that never set it; distinct from "unknown", which is an
-    # explicit, current statement that no trustworthy dollar figure exists.
+    # Where cost_usd comes from (a sova.llm.models.CostSource value). NULL means an older row or a writer that never set
+    # it, unlike "unknown", which states that no trustworthy dollar figure exists.
     cost_source: Mapped[str | None] = mapped_column(String(20), nullable=True, default=None)
     duration_ms: Mapped[int] = mapped_column(Integer, default=0)
     model_selection_reason: Mapped[str | None] = mapped_column(String(200), nullable=True, default=None)
@@ -391,10 +383,8 @@ class ResourceSummaryRecord(Base):
 class ActionFeedback(Base):
     """User feedback on PR action suggestions from the dual-evaluation experiment.
 
-    Stores both the deterministic system's choice and the LLM's suggestion so
-    disagreements can be analyzed to improve the deterministic model over time.
-    user_choice is null until the user responds; null rows are valid (suggestion
-    shown but user never clicked).
+    Holds both the deterministic system's choice and the LLM's, so disagreements can improve the deterministic model. A
+    null ``user_choice`` is a valid row: the suggestion was shown and the user never clicked.
     """
 
     __tablename__ = "action_feedback"
@@ -570,12 +560,10 @@ class MergeQueueEntry(Base):
 
 
 class FeedEventRecord(Base):
-    """Persisted activity feed event for the chat-style cockpit timeline.
+    """An activity feed event, persisted for the cockpit timeline.
 
-    The in-memory ring buffer in ``FeedService`` still drives SSE fan-out;
-    these records give the feed durable history that survives page reloads
-    and server restarts, and back the backward-pagination (infinite scroll)
-    of the chat timeline.
+    ``FeedService``'s in-memory ring buffer still drives the SSE fan-out; these rows survive a restart and back the
+    timeline's backward pagination.
     """
 
     __tablename__ = "feed_events"
@@ -615,12 +603,11 @@ class BudgetOverride(Base):
 
 
 class PrRetro(Base):
-    """Per merged PR: which recorded rules its review findings repeat (``sova retro``, issue #744).
+    """Per merged PR: which recorded rules its review findings repeat (``sova retro``).
 
-    ``findings`` holds every classified finding, matched or not, so a row can be audited; a finding whose
-    ``same_as`` names an earlier round's finding is a re-raise and counts once, as that first occurrence.
-    ``kinds_digest`` identifies the rule list the findings were matched against, so a report can tell rows
-    classified against different rules apart.
+    ``findings`` holds every classified finding, matched or not, so a row can be audited. One whose ``same_as`` names an
+    earlier round's finding is a re-raise and counts once, as that first occurrence. ``kinds_digest`` identifies the
+    rule list used, so a report can tell rows classified against different rules apart.
     """
 
     __tablename__ = "pr_retros"
@@ -664,11 +651,10 @@ class MessageStatus(StrEnum):
 
 
 class Conversation(Base):
-    """A feed-panel conversation: read-only agent turns about one project (issue #1544).
+    """A feed-panel conversation: read-only agent turns about one project, never a ``TaskRun``.
 
-    Never a ``TaskRun``: a turn is kept out of run history and the feed. ``project_dir`` binds the conversation to
-    the project it was opened in, so a multi-project server resolves every later call from the row, never from
-    ambient state. ``session_ref`` is the runtime's own session id from the last turn, empty when the runtime
+    ``project_dir`` is the project it was opened in: a multi-project server resolves every later call from the row,
+    never from ambient state. ``session_ref`` is the runtime's own session id from the last turn, empty when the runtime
     cannot continue one (the transcript is replayed instead).
     """
 
@@ -740,12 +726,12 @@ class ProposalStatus(StrEnum):
 
 
 class ConversationProposal(Base):
-    """An action a conversation turn proposed (``sova_propose_action``) and the user's decision (issue #1545).
+    """An action a conversation turn proposed (``sova_propose_action``) and the user's decision.
 
-    ``params`` are the registry's normalized params and ``preview`` the ``Preview.to_dict()`` the card shows; a
-    confirm whose recomputed preview differs stores the new one here and stays ``pending`` with ``notice`` saying
-    so. ``outcome`` is the server's reason for a failure, ``result`` and ``warning`` what an executed action did.
-    ``message_id`` is the answer of the turn that proposed it, so the card is shown under that answer.
+    ``params`` are the registry's normalized params, ``preview`` the ``Preview.to_dict()`` the card shows; a confirm
+    whose recomputed preview differs stores the new one and stays ``pending`` with a ``notice``. ``outcome`` is the
+    server's reason for a failure, ``result`` and ``warning`` what an executed action did. ``message_id`` is the answer
+    the card is shown under.
     """
 
     __tablename__ = "conversation_proposals"
