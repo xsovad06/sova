@@ -1,14 +1,8 @@
 """Observation phase: collect a cross-project health snapshot.
 
-Reads from three sources per project:
-1. FleetService (soft import, optional)
-2. Per-project SQLite databases (aiosqlite, read-only)
-3. GitHub API via ``gh`` CLI
-
-All collection is read-only. Failures are gracefully degraded: a project
-that cannot be collected gets ``timed_out=True`` and ``failure_reason`` set
-to ``"timeout"``, ``"db_error"``, or ``"error"`` depending on the cause.
-The snapshot continues with partial data from other projects.
+Reads each project's SQLite database and the GitHub API via ``gh``, plus FleetService when available, all read-only. A
+project that cannot be collected gets ``timed_out=True`` with a ``failure_reason``, and the snapshot goes on with the
+others.
 """
 
 from __future__ import annotations
@@ -82,10 +76,9 @@ class IssueSummary:
 class ProjectSnapshot:
     """Health snapshot for a single registered project.
 
-    ``timed_out`` is True whenever collection failed for any reason.
-    ``failure_reason`` distinguishes the cause: ``"timeout"`` (per-project
-    budget exceeded), ``"db_error"`` (SQLite unreachable or locked),
-    ``"error"`` (programming or filesystem error), or ``None`` on success.
+    ``timed_out`` is True whenever collection failed for any reason; ``failure_reason`` tells which: ``"timeout"``,
+    ``"db_error"`` (SQLite unreachable or locked), ``"error"`` (a programming or filesystem error), or ``None`` on
+    success.
     """
 
     slug: str
@@ -116,14 +109,7 @@ class OversightSnapshot:
 
 
 async def build_snapshot(*, timeout: float = _DEFAULT_TIMEOUT) -> OversightSnapshot:
-    """Collect a health snapshot across all registered projects.
-
-    Args:
-        timeout: Hard outer timeout in seconds for the entire collection.
-
-    Returns:
-        An ``OversightSnapshot`` with best-effort data per project.
-    """
+    """Collect a best-effort health snapshot of every registered project, within *timeout* seconds overall."""
     registry = list_projects()
     if not registry:
         log.debug("oversight.observation.empty_registry")

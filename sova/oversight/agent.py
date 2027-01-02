@@ -1,11 +1,8 @@
 """OversightAgent: background daemon that wakes on a configurable interval.
 
-Records each wake cycle to the OversightRun DB table. The persona is loaded
-fresh each cycle and available via ``get_system_prompt()`` for LLM context
-injection. Each cycle runs the observation phase (#445) to collect a
-cross-project health snapshot, the analysis phase (#446) sends the snapshot
-to the LLM to produce structured findings, and the action phase (#447)
-creates GitHub Issues from confirmed findings.
+Each cycle writes one OversightRun row and runs three phases: observation (a cross-project health snapshot), analysis
+(the LLM turns it into findings) and action (GitHub Issues from confirmed ones). The persona is loaded fresh each cycle
+(``get_system_prompt()``).
 """
 
 from __future__ import annotations
@@ -183,12 +180,10 @@ class OversightAgent:
             raise
 
     async def run_cycle_once(self) -> bool:
-        """Execute a single wake cycle (open the run row, observe, analyze, propose, finish the row).
+        """Execute a single wake cycle; False when it ended in an error.
 
-        Extracted from the loop body so the dashboard "Run Now" button can
-        trigger an immediate cycle without waiting for the sleep interval.
-        Serialized via ``_cycle_lock`` so a "Run Now" call waits for any
-        in-progress scheduled cycle (and vice versa). False when the cycle ended in an error.
+        Also run by the dashboard's "Run Now". ``_cycle_lock`` makes that call wait for a scheduled cycle, and the
+        reverse.
         """
         self._reload_config()
         if not self._config.enabled:
