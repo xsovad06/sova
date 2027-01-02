@@ -1,9 +1,8 @@
 """Grouped run history: one row per issue (else PR), with its state judged from all of its finished runs.
 
-``get_grouped_history()`` pages over groups ordered by the newest *matching* run, and returns each group's matching
-runs. The group's state comes from an unfiltered read of the page's groups, so a date or action filter never changes
-it (a merged issue stays Merged under a narrow range). Like ``get_work_history()`` it sees finished runs only, so a
-run in flight does not change a state. The client keeps no state table: it maps the returned colour token.
+``get_grouped_history()`` pages over groups ordered by the newest *matching* run. A group's state comes from an
+unfiltered read, so a date or action filter never changes it. Only finished runs count, so a run in flight does not
+either. The client keeps no state table (docs/architecture/work-run-history-grouping.md).
 """
 
 from __future__ import annotations
@@ -100,11 +99,10 @@ class GroupedWorkHistoryResponse(TypedDict):
     failed_total: int
 
 
-# The group a run belongs to: its issue, else the issue of the newest run carrying the same PR (an Integrate or
-# Address review started from a PR number alone joins its issue; a run with no PR never joins by this rule), else its
-# PR, else itself (so it still shows as its own row). The literals are inline, not bound parameters, so every query
-# renders one expression. A query groups or partitions by the key through ``keyed()``, which names it as a column,
-# never by the expression itself.
+# The group a run belongs to: its issue, else the issue of the newest run with the same PR (an Integrate started from a
+# PR number alone joins its issue), else its PR, else itself. The literals are inline, not bound parameters, so every
+# query renders one expression. Group or partition by the key through ``keyed()``, which names it as a column, never by
+# the expression.
 _NO_ISSUE = literal_column("''")
 _HAS_ISSUE = (TaskRun.issue_number.isnot(None)) & (TaskRun.issue_number != _NO_ISSUE)
 _linked = aliased(TaskRun)
@@ -397,12 +395,10 @@ async def get_grouped_history(
 ) -> GroupedWorkHistoryResponse:
     """One page of groups (by issue, else PR, else the run alone), each with its matching runs and its state.
 
-    A group is listed when any of its runs match the filters, ordered by its newest matching run; its run count,
-    duration, cost and result cover the matching runs only. Returns ``{"groups": [...], "total": <groups>,
-    "summary": {"groups", "merged", "need_you", "failed"}, "runs_total": N, "total_cost_usd": "...",
-    "failed_total": N}``; a page past the last group has no groups and the right ``total``. Every group's ``title``
-    is None: ``attach_titles()`` fills them, and the caller runs it after the transaction closes, because a title
-    may need a tracker round trip that must not hold a database transaction open.
+    A group is listed when any of its runs match, ordered by the newest matching one; its run count, duration, cost and
+    result cover the matching runs only. A page past the last group has no groups and the right ``total``. Every
+    ``title`` is None: the caller runs ``attach_titles()`` after the transaction closes, because a title may need a
+    tracker round trip that must not hold one open.
     """
     shared, filters = history_filters(status=status, role=role, action=action, number=number, since=since, until=until)
     keys, total = await _page_of_groups(session, filters, limit, offset)

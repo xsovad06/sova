@@ -45,15 +45,12 @@ _OUTSIDE_ROOTS_DETAIL = "Path is outside the directories the setup wizard may us
 def _allowed_roots() -> list[Path]:
     """Resolve the directories the setup wizard may touch: `dashboard.setup_roots` plus the project dir.
 
-    The project directory the dashboard serves is always allowed, otherwise a project outside the
-    configured roots could never be set up from its own dashboard. A config that fails to load
-    leaves only that project directory (fail closed). Blank entries are skipped, since an empty path
-    would resolve to the current working directory.
+    The project the dashboard serves is always allowed, or one outside the roots could never be set up from its own
+    dashboard. A config that fails to load leaves only that (fail closed). Blank entries are skipped: an empty path
+    resolves to the working directory.
 
-    With no project in scope (the global multi-project hub), `load_config(None)` would read the
-    process's working directory, which under a service manager is unrelated to where the operator
-    ran `sova config set`. The roots then come from the environment alone
-    (`SOVA_DASHBOARD_SETUP_ROOTS`) or the default, never from the cwd.
+    With no project in scope (the hub), the roots come from the environment or the default alone: `load_config(None)`
+    would read the process's working directory, which under a service manager has nothing to do with the operator.
     """
     project_dir = resolve_project_dir_or_none(default_project_dir=get_default_project_dir())
     try:
@@ -90,10 +87,9 @@ def _is_within_roots(path: Path, roots: list[Path]) -> bool:
 def resolve_allowed_setup_path(raw: str, roots: list[Path] | None = None) -> Path:
     """Resolve a client-supplied project path and require it to sit inside an allowed root.
 
-    The root check runs before any existence check, so a 403 versus 404 never reveals whether a
-    path outside the roots exists. Both the candidate and the roots are resolved, so symlinks and
-    `..` cannot escape. The error text does not name the configured roots. `roots` defaults to
-    `_allowed_roots()`; a caller that already resolved them passes them in.
+    The root check runs before any existence check, so 403 versus 404 never reveals whether a path outside the roots
+    exists. Candidate and roots are both resolved, so symlinks and `..` cannot escape. The error text does not name the
+    roots.
     """
     try:
         resolved = Path(raw).expanduser().resolve()
@@ -400,12 +396,7 @@ async def _sync_command_files(
 
     claude_adapter = ClaudeCodeAdapter()
     commands_dir = claude_adapter.commands_dir(project_dir)
-    # A selective sync with an explicit empty `filenames` list is a no-op for
-    # commands (see _update_files: an empty allow-list returns immediately
-    # without touching target_dir). Skip creating the directory in that case
-    # so a pure no-op selective sync has no side effect on a project that
-    # never had a commands directory. A full sync (cmd_filenames is None) or
-    # a non-empty selection still ensures the directory exists up front.
+    # An explicit empty selection is a no-op for commands, so it must not create the directory either.
     if cmd_filenames is None or cmd_filenames:
         commands_dir.mkdir(parents=True, exist_ok=True)
 
@@ -459,10 +450,8 @@ async def sync_commands(project_dir: ActiveProject, req: SyncCommandsRequest | N
     _validate_sync_filenames(cmd_filenames, field_name="filenames")
     _validate_sync_filenames(guideline_filenames, field_name="guideline_filenames")
 
-    # A present body must name what it wants: selecting only `guideline_filenames`
-    # means "skip commands" for the same reason omitting `guideline_filenames` means
-    # "skip guidelines" (see docstring). A body with neither field set (no body, or
-    # an empty `{}`) is a "sync everything" request, not a selective one.
+    # A present body names what it wants: with only `guideline_filenames`, commands are skipped. Neither field set (no
+    # body, or `{}`) means sync everything.
     no_selection = req is None or (cmd_filenames is None and guideline_filenames is None)
     should_sync_commands = no_selection or cmd_filenames is not None
 

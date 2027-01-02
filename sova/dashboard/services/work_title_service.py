@@ -1,11 +1,9 @@
 """Titles for the grouped run history, from the work-items snapshot or a bounded, cached tracker lookup.
 
-A title is decoration: it never delays the table and never fails it. The snapshot is read without starting a
-build, then a cache, then the tracker under one deadline for the whole request. A timeout, an error and a missing
-title are the same answer (no title, so the page shows the bare number). The deadline covers everything a lookup
-does (config read, adapter build, every ``get_task``), and the adapter is closed in the background so a hung client
-cannot hold the response. A miss, and equally a failed or timed-out lookup, is remembered for a short window: while
-a tracker is down or slow the next requests answer at once from what is known, and a later request retries.
+A title is decoration: it never delays the table and never fails it. The snapshot is read without starting a build, then
+a cache, then the tracker under one deadline for the whole request, config read and adapter build included. A timeout,
+an error and a missing title all mean the bare number, and each is remembered for a short window, so a slow tracker does
+not hold up the next requests. The adapter is closed in the background, so a hung client cannot hold the response.
 """
 
 from __future__ import annotations

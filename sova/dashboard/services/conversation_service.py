@@ -1,18 +1,15 @@
-"""Feed-panel conversations: read-only agent turns that answer questions about one project (issue #1544).
+"""Feed-panel conversations: read-only agent turns that answer questions about one project (#1544).
 
-A user message starts one headless turn of the project's ``agent.runtime`` in the project's primary checkout,
-through ``AgentRuntime.spawn_conversation_turn()``: read-only is enforced by the runtime (Claude Code's tool
-allowlist, Codex's read-only sandbox), and the only tools are those of ``sova mcp serve --read-only --conversation
-<id>``: the read tools (project state and committed files) plus ``sova_propose_action``, which stores a proposal for
-the user to confirm and executes nothing (``conversation_proposals``, issue #1545).
+A message starts one headless turn of the project's ``agent.runtime`` in the primary checkout. The runtime enforces
+read-only (Claude Code's tool allowlist, Codex's sandbox), and the only tools are those of
+``sova mcp serve --read-only --conversation <id>``, whose ``sova_propose_action`` stores a proposal and executes nothing
+(docs/security-guidelines.md, "Conversation Turns Are Read-Only by Runtime Enforcement").
 
-A turn is not a task run. It takes no agent pool slot, writes no ``TaskRun`` (so it never reaches the run history)
-and emits no feed event; only ``conversation.max_concurrent`` running turns per project cap it. Its progress is
-pushed through the *publish* callable the caller passes (the router sends it as a ``conversation`` message on the
-shared status socket), and the stored messages are the source of truth a client catches up from.
+A turn is not a task run: no agent pool slot, no ``TaskRun``, no feed event; only ``conversation.max_concurrent`` caps
+it. Progress goes out through the caller's *publish*, and the stored messages are the source of truth.
 
-A runtime that continues sessions (Claude Code) gets the previous turn's session id; any other runtime, or a session
-that cannot be resumed, gets the stored transcript replayed in the prompt under a character budget.
+A runtime that continues sessions (Claude Code) gets the previous session id; any other, or a session that cannot be
+resumed, gets the stored transcript replayed under a character budget.
 """
 
 from __future__ import annotations
@@ -349,10 +346,8 @@ async def reopen_conversation(project_dir: Path, conversation_id: int) -> dict:
 async def delete_conversation(project_dir: Path, conversation_id: int) -> bool:
     """Delete a conversation, its messages and its proposals, stopping a running turn first. False when already gone.
 
-    Raises:
-        ConversationBusyError: a confirmed action of the conversation still runs (its outcome must be stored);
-            nothing is deleted. A confirm that claimed its proposal after the first check but before the second is
-            found late, so a running turn may already have been stopped by then.
+    Raises ConversationBusyError while a confirmed action of it still runs, since its outcome must be stored; nothing is
+    deleted then, though a confirm found only at the second check may already have cost the running turn.
     """
     async with await get_session(project_dir) as session:
         if await _executing_proposals(session, conversation_id):
@@ -445,11 +440,9 @@ def build_prompt(
 ) -> str:
     """The prompt of one turn: header, the issue context and replayed transcript as untrusted data, then the text.
 
-    *issue_number* (a validated key) is named on every turn of an issue-bound conversation, so a follow-up whose
-    transcript never mentions it still knows which issue it is about; *explain* is the first turn's prefetch, read
-    moments before this prompt, so with it the agent is not sent back to the tool for the current state.
-    *proposals* are the conversation's proposed actions with the operator's decisions, given on every turn (a
-    resumed session never saw a decision made after its last turn).
+    *issue_number* is named on every turn, so a follow-up whose transcript never mentions it still knows its issue;
+    *explain* is the first turn's prefetch, so the agent is not sent back to the tool for it. *proposals*, with the
+    operator's decisions, are given on every turn, since a resumed session never saw a later decision.
     """
     parts = [_HEADER]
     if github_user:
@@ -506,15 +499,12 @@ async def start_turn(
 ) -> dict:
     """Store the operator's message and start the turn answering it; returns both stored messages.
 
-    The cap check and the start happen under one lock, so two simultaneous posts cannot both pass it. A refused
-    turn stores nothing, so the client keeps the text in its input. The turn is registered right after the commit,
-    with no await between them, and a commit that fails (or is cancelled, and so may still have landed) fails the
-    stored answer: no RUNNING answer is ever left without a turn to finish it.
+    The cap check and the start happen under one lock, so two posts cannot both pass it. A refused turn stores nothing,
+    so the client keeps the text. The turn is registered right after the commit with no await between them, and a commit
+    that fails fails the stored answer: no RUNNING answer is ever left without a turn to finish it.
 
-    Raises:
-        ConversationNotFoundError: no such conversation in this project.
-        ConversationLimitError: the conversation already runs a turn or is closing, or the project runs the maximum.
-        ValueError: the text is empty or too long.
+    Raises ConversationNotFoundError, ConversationLimitError (it already runs a turn or is closing, or the project runs
+    the maximum), or ValueError for an empty or too long text.
     """
     text = text.strip()
     if not text:

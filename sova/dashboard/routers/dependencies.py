@@ -48,15 +48,10 @@ _PR_STATE_MAP: dict[str, str] = {
     ComputedPRState.DRAFT: "draft",
 }
 
-# PR-state-aware actions for IN_REVIEW nodes.  Overrides _STATE_ACTIONS when
-# a PR is linked and its state is known.  An action's "url" may contain an
-# "{issue}" placeholder, substituted with the node's issue id when the graph
-# is serialized (see DependencyGraph.to_dict in sova/supervisor/dependency_graph.py).
+# Actions for IN_REVIEW nodes, which override _STATE_ACTIONS when a linked PR's state is known. "{issue}" in a url is
+# replaced with the node's issue id (DependencyGraph.to_dict in sova/supervisor/dependency_graph.py).
 #
-# "conflicted" routes to the same rebase endpoint used by the agents-page
-# Rebase action (POST /work/issue/{issue}/rebase -> attempt_auto_rebase()),
-# not to address-pr: that command addresses review findings and CI failures,
-# it never resolves merge conflicts.
+# "conflicted" goes to the rebase endpoint, not to address-pr, which never resolves merge conflicts.
 _PR_STATE_ACTIONS: dict[str, list[dict]] = {
     "approved_ci_green": [{"id": "integrate-pr", "label": "Integrate PR", "role": "integrate-pr"}],
     "conflicted": [{"id": "trigger-rebase", "label": "Rebase", "type": "api", "url": "/work/issue/{issue}/rebase"}],
@@ -90,10 +85,8 @@ async def _fetch_pr_map(project_dir: Path) -> dict[int, dict]:
             if issue_num not in result or pr["number"] > result[issue_num]["pr_number"]:
                 computed = pr.get("computed_state", "")
                 pr_state = _PR_STATE_MAP.get(computed, "awaiting_review")
-                # Label and color both come from the raw computed state (not the collapsed pr_state above),
-                # so a node's PR text and dot can never name two different states. With no computed state at
-                # all, pr_state already fell back to awaiting_review, and the display follows that fallback
-                # instead of showing "Unknown" beside a node that says awaiting review.
+                # Label and color both come from the raw computed state, so a node's text and dot never name two states.
+                # Without one the display follows pr_state's own fallback, awaiting_review.
                 display_state = computed or pr_state
                 result[issue_num] = {
                     "pr_number": pr["number"],

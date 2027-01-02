@@ -1,22 +1,16 @@
-"""Proposed actions of a feed conversation (issue #1545): stored per conversation, decided by the user.
+"""Proposed actions of a feed conversation (#1545): stored per conversation, decided by the user.
 
-A conversation turn proposes through ``sova_propose_action``, which posts to the proposals route; this module checks
-the proposal against the registry (``conversation_actions.propose_action()``, which executes nothing) and stores it
-with the preview the card shows. Only a running turn of the conversation proposes (the caller passes its answer's
-message id), at most ``MAX_PROPOSALS_PER_TURN`` per turn, and an identical proposal still pending is refused. A new
-drafted issue supersedes the conversation's earlier pending drafts (they end dismissed), so a draft the agent revised
-after a low quality score replaces the old card instead of standing beside it.
+Only a running turn of the conversation proposes, at most ``MAX_PROPOSALS_PER_TURN`` per turn, and an identical proposal
+still pending is refused. A new drafted issue dismisses the conversation's earlier pending drafts, so a revised draft
+replaces the old card.
 
-``confirm_proposal()`` is the only executing path, called by the confirm route a user's click reaches. It moves the
-row from pending to executing with one conditional update that also records who confirmed it (so a double click, a
-second tab or a retry executes nothing more), then ``confirm_action()`` recomputes the preview and executes only
-when it equals what the card showed. The outcome is written back to the row, where the card and the agent's next
-turn read it: a changed or blocked preview puts the proposal back to pending with the new preview, a failure ends it
-failed with the server's reason. The outcome write is retried; one that still fails is logged and answered as
-unsaved rather than a 500. ``dismiss_proposal()`` records the refusal the same way. Both run inside the request
-scoped to the project, as ``confirm_action()`` requires.
+``confirm_proposal()`` is the only executing path. One conditional update moves the row from pending to executing and
+records who confirmed it, so a double click or a second tab executes nothing more; then ``confirm_action()`` runs it. A
+changed or blocked preview puts the proposal back to pending, a failure ends it as failed. The outcome write is retried,
+and one that still fails is answered as unsaved, never a 500. Runs inside the request scoped to the project, as
+``confirm_action()`` requires (docs/architecture/conversation-actions.md).
 
-This module never imports ``conversation_service``: that one reads the proposals for its payload and its prompts.
+Never import ``conversation_service`` here: that one reads the proposals.
 """
 
 from __future__ import annotations
@@ -237,12 +231,9 @@ async def create_proposal(
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Validate a proposal against the registry and store it pending; nothing is executed.
 
-    *message_id* is the running answer of the conversation's turn, or None when no turn runs (refused).
-    *still_running* returns the conversation's running answer id now: it is read again under the admission lock,
-    after the preview was built, and the proposal is refused unless it is still *message_id* (a turn that ended
-    meanwhile gets no card). Returns the
-    stored proposal and the earlier drafts it superseded (now dismissed; empty unless it is a drafted issue), so the
-    caller can announce both.
+    *message_id* is the running answer of the conversation's turn, or None when no turn runs (refused). *still_running*
+    is asked again under the admission lock, after the preview was built, so a turn that ended meanwhile gets no card.
+    Returns the stored proposal and the earlier drafts it superseded.
 
     Raises:
         ConversationGoneError: no such conversation in this project.
@@ -479,14 +470,14 @@ async def confirm_proposal(
     confirmed_by: str = "",
     comment_on: int | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    """Confirm a pending proposal: ``(how it ended, the stored proposal)``, the first ``executed``, ``changed``,
-    ``refused`` or ``failed``. Executes at most once per proposal, and only when the recomputed preview's
-    fingerprint equals *shown_fingerprint* (the one the card showed).
+    """Confirm a pending proposal: ``(how it ended, the stored proposal)``, as in ``ConfirmResult``.
 
-    *comment_on* is the card's "Add to #N as a comment instead" for a drafted issue: the draft's body is posted to
-    that issue, which must be one the card listed as overlapping, and no issue is created. *shown_fingerprint* must
-    be the stored draft's (a stale card posts nothing and gets the stored proposal back as ``changed``) and the
-    draft's recomputed preview must still match it.
+    Executes at most once per proposal, and only when the recomputed preview's fingerprint equals *shown_fingerprint*,
+    the one the card showed.
+
+    *comment_on* is the card's "Add to #N as a comment instead" for a drafted issue: the draft's body is posted to that
+    issue, which the card must have offered, and no issue is created. A stale card posts nothing and gets the stored
+    proposal back as ``changed``.
 
     Raises:
         ConversationGoneError, ProposalNotFoundError: no such conversation or proposal in this project.

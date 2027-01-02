@@ -1,11 +1,9 @@
 """Work header figures: spend, run success rate and merged PRs over rolling 7-day windows.
 
-Everything keys on ``TaskRun.started_at``, matching ``cost_service.get_summary()``. Total spend counts every
-run in the window, still-running ones included; outcome counts and the per-outcome spend cover terminal runs
-only. A success rate is success / (success + failure), the formula the Reliability page uses: halted runs
-(paused by SOVA, stopped by the user) are counted beside it, never in it. ``get_run_stats()`` is database-only.
-The merged-PR count comes from ``fetch_merged_prs()``, a cached ``gh`` call the router runs concurrently with
-the database query; ``build_header_stats()`` joins the two.
+Everything keys on ``TaskRun.started_at``. Total spend counts still-running runs too; outcomes cover terminal runs only.
+A success rate is success / (success + failure), as on the Reliability page: halted runs are counted beside it, never in
+it (docs/architecture/work-header-seven-day-facts.md). ``get_run_stats()`` is database-only, ``fetch_merged_prs()`` a
+cached ``gh`` call the router runs concurrently, and ``build_header_stats()`` joins them.
 """
 
 from __future__ import annotations

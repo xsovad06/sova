@@ -1,10 +1,8 @@
 """What a finished Work-card rebase tells the user: whether it worked, why not, and the action that fixes it.
 
-``attempt_auto_rebase()`` reports a failure's ``cause`` (``AutoRebaseFailure`` for the stages around the rebase,
-``RebaseFailure`` for the rebase itself). Each cause has one fixed explanation written here, and the card's fix
-button runs the action that remedies it: a retry for a transient failure, ``/address-pr`` (an agent that rebases,
-resolves conflicts and fixes failing checks) for one the auto-rebase cannot get past. The result's ``error`` is
-never shown: it can carry exception text or git output, which only the server log records.
+Each ``cause`` of ``attempt_auto_rebase()`` has one fixed explanation here, and the card's fix button runs its remedy: a
+retry for a transient failure, ``/address-pr`` for one the auto-rebase cannot get past. The result's ``error`` is never
+shown: it can carry exception text or git output, which only the server log records.
 """
 
 from __future__ import annotations

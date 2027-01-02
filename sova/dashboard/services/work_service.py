@@ -236,11 +236,9 @@ async def get_work_history(
 ) -> WorkHistoryResponse:
     """Finished runs, newest first by start time, with the filtered count, cost and failed count.
 
-    ``since`` is inclusive and ``until`` exclusive, both on ``started_at``, which is also the sort key, so a window
-    and its ordering agree. ``action`` is a key of the run action table (``sova.work.display.RUN_ACTIONS``, or a command
-    name), ``number`` an issue number, tracker key or PR number (a leading ``#`` is ignored). ``failed_total`` counts
-    failed runs matching every filter except ``status``, for the Failed tab. Returns ``{"tasks": [...], "total": N,
-    "total_cost_usd": "...", "failed_total": N}``.
+    ``since`` is inclusive and ``until`` exclusive, both on ``started_at``, which is also the sort key. ``action`` is a
+    key of ``sova.work.display.RUN_ACTIONS`` or a command name, ``number`` an issue number, tracker key or PR number.
+    ``failed_total`` ignores the ``status`` filter, for the Failed tab.
     """
     shared, filters = history_filters(status=status, role=role, action=action, number=number, since=since, until=until)
 
@@ -476,11 +474,7 @@ async def _count_active_issues(session: AsyncSession) -> int:
 async def get_active_work_grouped(session: AsyncSession, project_dir: Path | None = None) -> list[dict]:
     """Get non-terminal runs grouped by issue, with latest run first.
 
-    Excludes issues whose most recent run (by ID) is already terminal:
-    older "paused" runs are superseded once a later run completes the work.
-
-    Returns a list of issue groups:
-      [{"issue_number": "42", "latest_run": {...}, "previous_runs": [...], "run_count": 3}]
+    An issue whose most recent run is already terminal is left out: it superseded the older "paused" ones.
     """
     # Grouping needs every active run (a capped page could split an issue's runs), so the read opts out of the cap.
     items = await get_active_work(session, project_dir, limit=None)
@@ -561,12 +555,10 @@ async def list_runs(
     status: str | None = None,
     since_ended: datetime | None = None,
 ) -> list[RunListEntry]:
-    """List task runs, most recent first. Unified replacement for run_service.list_runs.
+    """List task runs, most recent first.
 
-    `since_ended` bounds `coalesce(ended_at, started_at)`, for callers that care about
-    when a run finished (e.g. became interrupted) rather than when it started. Ordering
-    switches to that same column in that case, so the window and the "most recent"
-    sort never disagree on which runs are newest.
+    `since_ended` bounds `coalesce(ended_at, started_at)`, when a run finished rather than started, and ordering then
+    uses that column too, so window and sort never disagree.
     """
     order_col = func.coalesce(TaskRun.ended_at, TaskRun.started_at) if since_ended is not None else TaskRun.started_at
     stmt = select(TaskRun).options(selectinload(TaskRun.resource_summary)).order_by(order_col.desc())
@@ -597,13 +589,7 @@ async def get_run_steps(
     *,
     deduplicate: bool = True,
 ) -> list[dict]:
-    """Get step executions for a run.
-
-    Args:
-        deduplicate: When True (default), returns only the latest attempt
-            per step name. Set to False to get all records including
-            failed retry attempts.
-    """
+    """Get step executions for a run; *deduplicate* False also returns the failed retry attempts of each step."""
     all_steps = await _get_all_steps(session, run_id)
     steps = _dedupe_steps(all_steps) if deduplicate else all_steps
     return [_step_to_dict(s) for s in steps]
@@ -659,10 +645,9 @@ def _run_to_dict(run: TaskRun) -> RunListEntry:
     if run.assessment_json and "confidence_score" in run.assessment_json:
         result["confidence_score"] = run.assessment_json["confidence_score"]
         result["confidence_details"] = run.assessment_json.get("confidence_details")
-    # Include resource summary only if already loaded: reading an unloaded relationship here would fire a sync
-    # lazy load, MissingGreenlet in async code, leaving the driver's cursor coroutine unawaited. Single-run
-    # callers load it first through _get_run_with_summary(). An unloaded summary is logged so the omitted
-    # metrics stay distinguishable from a run that never recorded one.
+    # Only when already loaded: an unloaded relationship would fire a sync lazy load here, which is MissingGreenlet in
+    # async code. Single-run callers load it first (_get_run_with_summary()). Logged, so omitted metrics can be told
+    # from a run that never recorded any.
     summary = None
     if "resource_summary" in sa_inspect(run).unloaded:
         log.warning("work.run_to_dict.resource_summary_not_loaded", run_id=run.id)

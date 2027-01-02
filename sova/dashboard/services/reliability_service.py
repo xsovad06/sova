@@ -1,9 +1,6 @@
 """Reliability reporting: success rate, failure taxonomy, and spend by outcome.
 
-Read-only aggregation over TaskRun, StepExecution, and CostRecord. No new tables,
-columns, or collection: this reads what the pipeline already persists (see
-sova/dashboard/services/cost_service.py for the sibling cost-reporting queries this
-mirrors).
+Read-only aggregation over TaskRun, StepExecution and CostRecord (docs/architecture/llm-classify-error-scope.md).
 """
 
 from __future__ import annotations
@@ -38,10 +35,8 @@ from sova.utils.network import looks_like_network_outage
 
 log = get_logger(component="dashboard.reliability_service")
 
-# Below this many successful plus failed runs in the window, a success rate is
-# too noisy to act on. Mirrors get_monthly_projection()'s insufficient_data
-# convention in cost_service.py rather than inventing a new one. The Work
-# header (overview_stats_service) uses the same threshold.
+# Below this many successful plus failed runs in the window, a success rate is too noisy to act on. The Work header
+# (overview_stats_service) uses it too.
 MIN_RUNS_FOR_RATE = 10
 
 _STEP_TIMEOUT_MARKER = "step_hard_timeout"
@@ -53,10 +48,8 @@ _DEVELOP_LLM_TIMEOUT_PREFIX = "develop_llm_timeout (budget"
 # convention (e.g. -9/-15 for SIGKILL/SIGTERM, including an OOM kill).
 _PROCESS_EXIT_RE = re.compile(r"^process exited with code -?\d+")
 
-# Free-text GateCheckResult.reason markers (sova/core/steps/*.py). These do not
-# share a common prefix, so they are matched as an unordered substring set
-# rather than a single regex. Not exhaustive: a gate reason with no match here
-# falls into "other", which is itself the signal to extend this list.
+# GateCheckResult.reason texts (sova/core/steps/*.py), which share no prefix. Not exhaustive: a reason with no match
+# falls into "other", which is the signal to extend this list.
 _GATE_CHECK_MARKERS: tuple[str, ...] = (
     "gate check timed out",
     "verification timed out",
@@ -90,31 +83,16 @@ _LLM_ERROR_LABELS: dict[type, str] = {
     LLMTimeoutError: "llm_timeout",
 }
 
-# classify_error() is scoped to LLM *invocation* details; sova/llm/errors.py says
-# so explicitly of its "no such file or directory" pattern. Its category patterns
-# match text that plenty of non-LLM subsystems in this codebase also produce:
-# "command not found"/"timed out" from a failed git worktree, a missing
-# shellcheck, or a CI polling timeout; "rate limit"/"429"/"quota"/"budget" from
-# GitHub API rate limiting (sova/supervisor/github_quota.py), CodeRabbit review
-# quota (coderabbit_quota.py), or CI minutes budget (ci_budget.py); "model" from
-# an unrelated "model not found" style message. None of that text is LLM-specific
-# on its own, so every label here is only accepted when the message independently
-# names the LLM layer. Derived from _LLM_ERROR_LABELS.values() rather than
-# re-listed: every current and future label added there is automatically
-# guarded, so the two collections cannot drift apart. "llm_configuration" is
-# excluded: unlike the others, that token ("sova_configuration_error") is
-# namespaced and raised only by SOVA's own code (CodexRuntime.spawn()), never
-# scraped from third-party text, so it needs no independent corroboration.
+# classify_error() is scoped to LLM *invocation* details. Its patterns match text other subsystems produce too ("timed
+# out" from a CI poll, "rate limit" from GitHub, "quota" from CodeRabbit), so each of these labels is accepted only when
+# the message also names the LLM layer. Derived from _LLM_ERROR_LABELS, so a new label is guarded automatically.
+# "llm_configuration" is excluded: only SOVA's own code raises that token
+# (docs/architecture/llm-classify-error-scope.md).
 _AMBIGUOUS_LLM_LABELS = frozenset(_LLM_ERROR_LABELS.values()) - {"llm_configuration"}
 
-# Deliberately excludes a bare "claude": SOVA's own .claude/ directory sits in the
-# path of nearly every git, worktree, and config error message, so it corroborates
-# nothing. The quoted form is the errno-2 text a missing CLI binary produces
-# (FileNotFoundError: [Errno 2] No such file or directory: 'claude'). "llm" also
-# covers "litellm". Deliberately excludes a bare "provider" too: it is generic
-# enough to appear in a non-LLM adapter/network error (e.g. a Jira/GitHub
-# TaskAdapter message naming its own "provider"), which would corroborate
-# nothing and defeat the point of this list.
+# No bare "claude": SOVA's .claude/ directory is in the path of nearly every git and config error. The quoted form is
+# what a missing CLI binary produces ("No such file or directory: 'claude'"). No bare "provider" either, which a Jira or
+# GitHub adapter error names too. "llm" also covers "litellm".
 _LLM_CONTEXT_MARKERS: tuple[str, ...] = (
     "llm",
     "anthropic",
@@ -127,31 +105,18 @@ _LLM_CONTEXT_MARKERS: tuple[str, ...] = (
 
 
 def _window_cutoff(days: int) -> datetime:
-    # Timezone-aware UTC cutoff. Verified against SQLAlchemy's default SQLite
-    # DateTime bind/result processors (sova/db/session.py: sqlite+aiosqlite is
-    # the default dialect): they format a bound datetime using only its raw
-    # year/month/day/hour/minute/second/microsecond fields, never a tzinfo
-    # suffix, so an aware cutoff compares correctly against both aware- and
-    # naive-inserted started_at rows representing the same UTC instant (the
-    # naive-row edge case get_monthly_projection() also has to account for).
-    # A naive cutoff would be actively wrong for a PostgreSQL deployment
-    # (SOVA_DATABASE_URL), where started_at is a real TIMESTAMPTZ column and
-    # asyncpg requires an aware value for it.
+    # Timezone-aware. SQLAlchemy's SQLite processors format only the raw date and time fields, so it compares correctly
+    # with both aware and naive rows of the same UTC instant, and asyncpg requires an aware value for PostgreSQL's
+    # TIMESTAMPTZ.
     return datetime.now(timezone.utc) - timedelta(days=days)
 
 
 def classify_failure_cause(error_message: str | None) -> str:
-    """Classify a TaskRun.error_message into a failure-taxonomy bucket.
+    """Classify a TaskRun.error_message into a failure-taxonomy bucket; the first matching rule wins.
 
-    First-match-wins over an ordered rule table. A NULL message (a crash
-    before any message was written) is its own "unclassified" bucket rather
-    than being silently dropped. Anything that matches none of the known
-    markers falls into "other", which is displayed rather than hidden so a
-    growing "other" bucket signals the rule table needs extending.
-
-    The trailing delegation to classify_error() is conditional for the two
-    labels in _AMBIGUOUS_LLM_LABELS: see the comment on that constant for why a
-    generic shell or filesystem message must not be reported as an LLM outage.
+    A NULL message (a crash before any was written) is "unclassified". What matches nothing is "other", which is
+    displayed, so a growing "other" says the rules need extending. Labels in _AMBIGUOUS_LLM_LABELS are conditional: see
+    there.
     """
     if not error_message:
         return "unclassified"
@@ -162,10 +127,9 @@ def classify_failure_cause(error_message: str | None) -> str:
     if lower.startswith(BASE_UPDATE_FAILED_PREFIX):
         return "base_update_failed"
 
-    # Checked before every free-text rule. A connectivity failure usually arrives in another rule's shape
-    # (_build_exit_failure_message() prefixes "Process exited with code 1", which _PROCESS_EXIT_RE would
-    # claim first), and an outage is an external cause: left in the fix_llm_* or step_timeout buckets it
-    # corrupts the measurement those exist for (how well SOVA's own fix loop converges).
+    # Before every free-text rule: a connectivity failure usually arrives in another rule's shape ("Process exited with
+    # code 1"), and an external outage in the fix_llm_* or step_timeout buckets would corrupt what those measure
+    # (docs/architecture/network-outage-condition.md).
     if looks_like_network_outage(error_message):
         return "network_unreachable"
 
@@ -196,14 +160,9 @@ def classify_failure_cause(error_message: str | None) -> str:
 async def get_success_by_role(session: AsyncSession, days: int = 30) -> list[dict]:
     """Per-role success rate over the trailing window.
 
-    Every run started in the window whose status is terminal (TASK_RUN_TERMINAL)
-    is bucketed by classify_run_outcome(); still-running rows are excluded so an
-    in-flight run never depresses the rate. The rate is success / (success +
-    failure): a run SOVA paused or the user stopped is neither, and is reported
-    in its own column. ``success_rate`` is None when no run succeeded or failed.
-    A role string present in the DB but not in any current role set still
-    appears here: grouping is by the raw column value, never filtered against a
-    hard-coded role list.
+    success / (success + failure) over terminal runs, so an in-flight one never depresses it. A run SOVA paused or the
+    user stopped is neither and has a column of its own. ``success_rate`` is None when no run succeeded or failed. Roles
+    are grouped by the raw column value, never filtered against a list.
     """
     cutoff = _window_cutoff(days)
     stmt = (
@@ -213,10 +172,8 @@ async def get_success_by_role(session: AsyncSession, days: int = 30) -> list[dic
     )
     result = await session.execute(stmt)
 
-    # A NULL TaskRun.role (a run that crashed before role assignment, or
-    # historical data corruption) is normalized to a sentinel string here so
-    # it groups and sorts predictably instead of crashing sorted() below,
-    # which raises TypeError comparing None to str.
+    # A NULL role (a run that crashed before one was assigned) becomes a sentinel, or sorted() below would raise
+    # comparing None to str.
     by_role: dict[str, Counter[RunOutcome]] = defaultdict(Counter)
     for row in result.all():
         by_role[row.role or "unknown"][classify_run_outcome(row.status, row.termination_reason)] += row.count
@@ -243,13 +200,10 @@ async def get_success_by_role(session: AsyncSession, days: int = 30) -> list[dic
 
 
 async def get_failure_taxonomy(session: AsyncSession, days: int = 30) -> list[dict]:
-    """Failure cause breakdown for failed/rejected/interrupted runs in the window.
+    """Failure cause breakdown for failed/rejected/interrupted runs in the window, highest count first.
 
-    Groups by classify_failure_cause(TaskRun.error_message). Each cause row also
-    reports the most common failing step name (from StepExecution.status="failed"
-    on the same runs), or null when no StepExecution ever reached "failed" for
-    those runs (e.g. a run marked "interrupted" by process death, not a step
-    failure). Highest count first.
+    Each row also names the most common failing step, or null when none of its runs has a step that reached "failed" (a
+    run marked "interrupted" by process death).
     """
     cutoff = _window_cutoff(days)
     window = (TaskRun.started_at >= cutoff, TaskRun.status.in_(FAILURE_STATUSES))
@@ -257,10 +211,8 @@ async def get_failure_taxonomy(session: AsyncSession, days: int = 30) -> list[di
     if not rows:
         return []
 
-    # Correlated subquery rather than a materialized id list: a busy window can
-    # hold more failed runs than SQLite's bound-parameter ceiling, and blowing
-    # that limit would 500 the whole panel. Mirrors agent_status.py's
-    # StepExecution.task_run_id.in_(select(...)) for the same reason.
+    # A subquery rather than a list of ids: a busy window can hold more failed runs than SQLite's bound-parameter
+    # ceiling, which would fail the whole panel.
     failed_run_ids = select(TaskRun.id).where(*window).scalar_subquery()
     step_stmt = (
         select(StepExecution.task_run_id, StepExecution.step_name)
@@ -293,12 +245,8 @@ async def get_failure_taxonomy(session: AsyncSession, days: int = 30) -> list[di
 async def get_spend_by_outcome(session: AsyncSession, days: int = 30) -> dict:
     """Completing versus non-completing spend for terminal runs in the window.
 
-    Cost comes from TaskRun.total_cost_usd (always written, matching
-    cost_service.get_summary()'s documented reason). Tokens come from
-    CostRecord via an explicit join on task_run_id, since CostRecord.task_run_id
-    is nullable and TaskRun has no token column of its own; orphan CostRecord
-    rows (no task_run_id) are ignored by the inner join rather than assumed to
-    belong to a run.
+    Cost comes from TaskRun.total_cost_usd, which is always written. TaskRun has no token column, so tokens come from
+    CostRecord; rows without a task_run_id are left out rather than assumed to belong to a run.
     """
     cutoff = _window_cutoff(days)
 
@@ -346,18 +294,14 @@ async def get_spend_by_outcome(session: AsyncSession, days: int = 30) -> dict:
         "window_days": days,
         "completing": _bucket({"done"}),
         "non_completing": _bucket(TASK_RUN_TERMINAL - {"done"}),
-        # Sorted for deterministic rendering. The template derives its "Non-Completing"
-        # card label from this list rather than hardcoding the status set, so a future
-        # addition to TASK_RUN_TERMINAL (already forced into an outcome bucket by
-        # TestStatusPartition) cannot leave the UI label stale.
+        # The template builds its "Non-Completing" label from this list, so an addition to TASK_RUN_TERMINAL cannot
+        # leave it stale. Sorted for deterministic rendering.
         "non_completing_statuses": sorted(TASK_RUN_TERMINAL - {"done"}),
     }
 
 
-# Step names that tell a developer run's pipeline apart (STEP_REGISTRY names in
-# sova/core/steps/): only the initial pipeline runs "develop", and an
-# address-review run is one that ran "address_review" without it. The step is
-# the only durable record of which pipeline ran; run_label and current_step are not.
+# The steps that tell a developer run's pipeline apart: only the initial one runs "develop". They are the only durable
+# record of which pipeline ran; run_label and current_step are not.
 _DEVELOP_STEP = "develop"
 _ADDRESS_REVIEW_STEP = "address_review"
 
@@ -398,13 +342,11 @@ def _month_window_start(months: int) -> datetime:
 def _display_role(role: str | None, step_names: Collection[str]) -> str:
     """Normalize a raw TaskRun.role into the label the usage tables group by.
 
-    - NULL or empty role -> "unknown".
-    - "command:/integrate-pr 123" and "command:/integrate-pr" -> "command:integrate-pr" (the
-      legacy strings carry a slash and an argument); a bare "command:" -> "unknown".
-    - "developer" -> "developer:develop" or "developer:address-review", decided by which step
-      the run executed. A run with both steps is "developer:develop": the initial pipeline
-      fixes its own review before the first push in a step of the same name. A run with neither
-      (no StepExecution rows) stays plain "developer" rather than being dropped.
+    - NULL, empty or a bare "command:" -> "unknown".
+    - "command:/integrate-pr 123" -> "command:integrate-pr" (legacy strings carry a slash and an argument).
+    - "developer" -> "developer:develop" or "developer:address-review", by the step the run executed; with both it is
+      the initial pipeline, which fixes its own review before the first push. A run with neither stays "developer"
+      rather than being dropped.
     - anything else is returned as stored.
     """
     if not role:
@@ -483,22 +425,12 @@ def _is_count(value: object) -> bool:
 async def get_usage_by_role(session: AsyncSession, months: int = 6) -> list[dict]:
     """Average turns, tokens, cost and duration of done runs, per UTC month and role.
 
-    One row per (month, role) with at least one done run, oldest month first then role. Only
-    status "done" runs count (unlike get_success_by_role(), which counts every terminal run).
-    The window starts at the first of the earliest of the last `months` UTC calendar months,
-    current month included, and months are bucketed on TaskRun.started_at in Python so SQLite
-    and PostgreSQL agree.
+    Only status "done" counts, unlike get_success_by_role(). The window is the last `months` UTC calendar months,
+    bucketed in Python so SQLite and PostgreSQL agree. Roles are normalized by _display_role().
 
-    Roles are normalized by _display_role(). Cost is TaskRun.total_cost_usd. Duration is
-    ended_at minus started_at, falling back to the sum of the run's CostRecord.duration_ms
-    when ended_at is NULL, and never negative; a run with neither is left out of the duration
-    average rather than averaged in as zero (None when no run has one). Turns and tokens come
-    from CostRecord rows:
-    avg_turns divides by the runs that reported turns, the token averages by the runs that have
-    any CostRecord, so a pre-#1336 or cost-less run still counts in done_runs, cost and
-    duration but is not averaged in as a zero. avg_turns is None when no run reported turns.
-    avg_context_tokens is input + cache_tokens (cache read + cache write, also set on rows
-    from before the granular cache columns), as phase_usage.context_tokens is.
+    What was not reported is left out of an average, never counted as zero: avg_turns divides by the runs that reported
+    turns, the token averages by the runs with any CostRecord, and a duration needs ended_at or CostRecord.duration_ms.
+    avg_context_tokens is input + cache tokens (read and write), as phase_usage.context_tokens is.
     """
     cutoff = _month_window_start(months)
     runs = await _load_done_runs(session, cutoff)
@@ -580,21 +512,13 @@ def _phase_usage_entries(phase_usage: object) -> list[tuple[str, int, int, int]]
 async def get_usage_by_step(session: AsyncSession, days: int = 30, role: str | None = None) -> list[dict]:
     """Average usage per pipeline step and per command phase over done runs in the window.
 
-    Pipeline steps ("step" rows) come from CostRecord rows keyed by CostRecord.phase (the step
-    name), summed per run then averaged over the runs that executed the step: avg_turns (CLI
-    num_turns, over the runs that reported it, None when none did), avg_context_tokens (input +
-    cache_tokens), avg_output_tokens, avg_cost_usd and avg_duration_seconds. The
-    "agent" phase of an agent-session run is not a step and is skipped.
+    "step" rows come from CostRecord, summed per run and averaged over the runs that executed the step; the "agent"
+    phase of an agent-session run is not a step. "command_phase" rows come from TaskRun.phase_usage, with
+    avg_model_calls instead of avg_turns: model calls are not the CLI's num_turns and are never derived from it
+    (sova/llm/phase_usage.py). Their cost and output are None, since neither is apportioned to a phase. A malformed
+    phase_usage is skipped.
 
-    Command phases ("command_phase" rows) come from TaskRun.phase_usage of command:* runs, per
-    (command, phase), with avg_model_calls instead of avg_turns: phase_usage tallies model
-    calls, which are not the CLI's num_turns and are never derived from it (sova/llm/phase_usage.py).
-    avg_cost_usd and avg_output_tokens are None for them, since no dollar or output figure is
-    apportioned to a phase. A malformed phase_usage is skipped, not raised on.
-
-    `role` keeps only runs whose _display_role() equals it (for example "developer:address-review"
-    or "command:integrate-pr"), so the value a caller read from get_usage_by_role() round-trips.
-    Only groups with at least one run are returned: steps first, then command phases, by name.
+    `role` is a _display_role() value ("developer:address-review"), so one read from get_usage_by_role() round-trips.
     """
     cutoff = _window_cutoff(days)
     runs = {run.id: run for run in await _load_done_runs(session, cutoff) if role is None or run.role == role}

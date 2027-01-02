@@ -73,10 +73,9 @@ async def _display_suitability(
 ) -> Suitability | None:
     """The issue's classification for the launch modal, dependencies included, or None when unknown.
 
-    Runs concurrently with the complexity resolution, sharing its task fetch (*task_future*, shielded so this
-    wait running out does not cancel the fetch the complexity step still needs). The dependency graph comes
-    from the shared work-items build; with none available the classification falls back to labels only, rather
-    than failing closed to a `blocked` that says nothing about the issue.
+    Shares the complexity step's task fetch (*task_future*), shielded so this wait running out does not cancel it.
+    Without a dependency graph the classification uses labels only, rather than fail closed to a `blocked` that says
+    nothing about the issue.
     """
     try:
         async with asyncio.timeout(_SUITABILITY_DISPLAY_TIMEOUT_S):
@@ -171,15 +170,13 @@ async def _recorded_tier(issue_number: str, project_dir: Path | None) -> str | N
 async def get_issue_complexity(issue_number: str, role: str | None = None) -> IssueComplexityResponse:
     """Return complexity tier and suggested model for an issue.
 
-    The tier is the one AssessStep will route the run by (``resolve_issue_tier()``: the spec's rating, else
-    research's, else the keyword heuristic's) whenever the issue can be read. When it cannot, the spec's rating
-    still answers, then the latest TaskAssessmentRecord (triage's), then moderate. ``suitability`` is the issue's
-    classification (``mode`` and ``reasons``, open dependencies included) when it is anything but autonomous or
-    unclassified, so the launch modal can warn before the user starts a run; null when the issue is fit or
-    could not be classified within ``_SUITABILITY_DISPLAY_TIMEOUT_S``. It is resolved concurrently with the
-    complexity, so a slow tracker costs the modal at most that timeout.
-    The optional *role* names the run being launched: a triage or reviewer run is never refused, so for those
-    (or a nickname of them, or no role on an issue the dispatcher would route to one) ``suitability`` is null.
+    The tier is the one AssessStep will route the run by (``resolve_issue_tier()``). When the issue cannot be read, the
+    spec's rating still answers, then the latest TaskAssessmentRecord (triage's), then moderate.
+
+    ``suitability`` is set only when the issue is anything but autonomous or unclassified, so the modal can warn before
+    the start. It is resolved concurrently under ``_SUITABILITY_DISPLAY_TIMEOUT_S``, so a slow tracker costs at most
+    that. A triage or reviewer run is never refused, so it is null when *role*, or without one the role the dispatcher
+    would pick, is one of those.
     """
     from sova.config.context import resolve_project_dir_or_none
     from sova.llm.complexity import ComplexityTier
@@ -208,11 +205,8 @@ async def get_issue_complexity(issue_number: str, role: str | None = None) -> Is
         tier = ComplexityTier.MODERATE
     model_alias, reason = route_model(tier, llm_config=cfg.llm)
 
-    # The runtime catalog lists concrete IDs ("claude-opus-5"), never a bare
-    # tier alias ("opus"), so the modal can only preselect the suggestion once
-    # it is resolved the way the pipeline resolves it. A resolution failure
-    # leaves the alias, which simply matches nothing and falls back to "no
-    # override" in the modal.
+    # The runtime catalog lists concrete IDs, never a bare tier alias, so the modal can preselect the suggestion only
+    # once it is resolved. An alias left unresolved matches nothing, which is "no override".
     try:
         from sova.llm.client import resolve_alias
 
@@ -223,10 +217,8 @@ async def get_issue_complexity(issue_number: str, role: str | None = None) -> Is
 
     warn = suitability is not None and suitability.mode not in AGENT_ELIGIBLE_MODES
 
-    # No per-tier option list: the launch modal's Model select is populated
-    # from runtime-layer discovery (GET /api/models/available?layer=runtime,
-    # #1039) and reads only the suggestion below, as the default it
-    # preselects when that model is in the active runtime's catalog.
+    # No option list: the modal's Model select comes from runtime-layer discovery (GET
+    # /api/models/available?layer=runtime).
     return {
         "complexity": tier.value,
         "suggested_model": model_alias,
@@ -240,18 +232,12 @@ async def get_issue_complexity(issue_number: str, role: str | None = None) -> Is
 async def validate_llm_model_override(role: str | None, model_id: str) -> None:
     """Reject an override the run could not honor, before anything is spawned.
 
-    Checked against a fresh read of the same ``layer="llm"`` discovery the
-    launch modal populated from, so an ID that stopped being valid between
-    page load and submit (e.g. the provider config changed) is caught here
-    rather than at the first model call.
+    Checked against a fresh read of the ``layer="llm"`` discovery the modal used, so an ID that stopped being valid
+    since the page load is caught here.
 
-    A ``source: "curated"`` payload is treated as no answer at all, not as a
-    catalog to validate against: it is ``sova.settings.model_catalog``'s Anthropic-only
-    static fallback, returned while the provider is unauthenticated,
-    misconfigured, or timed out. The launch modal already refuses to offer
-    any model in that state, so accepting one here would let only a stale
-    page or a scripted call through, with an ID the configured provider
-    cannot serve.
+    A ``source: "curated"`` answer is no catalog to validate against: it is the Anthropic-only static fallback for a
+    provider that is unauthenticated, misconfigured or timed out, so it would let an ID through that the configured
+    provider cannot serve.
 
     Raises ``ModelOverrideError`` (400 for a bad role or unknown ID, 503 when discovery cannot verify it).
     """
@@ -293,13 +279,8 @@ async def validate_llm_model_override(role: str | None, model_id: str) -> None:
 async def validate_runtime_model(model_id: str) -> None:
     """Reject a runtime model the run could not honor, before anything is spawned.
 
-    The ``layer="runtime"`` counterpart of ``validate_llm_model_override()``,
-    against a fresh read of the discovery the launch modal populated from. A
-    runtime that ignores a caller-supplied model (``honours_model_override``
-    false, e.g. Codex) is a 400, not a silent no-op; an ``"unavailable"``
-    catalog cannot vouch for any ID, so it is a 503 like a failed fetch.
-
-    Raises ``ModelOverrideError`` with the status the route reports.
+    ``validate_llm_model_override()`` for ``layer="runtime"``. A runtime that ignores the caller's model (Codex) is a
+    400, not a silent no-op; an ``"unavailable"`` catalog vouches for no ID, so it is a 503 like a failed fetch.
     """
     from sova.config.context import resolve_project_dir
     from sova.runs.pool import get_default_project_dir

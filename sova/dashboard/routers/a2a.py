@@ -116,18 +116,10 @@ async def _validate_a2a_cancel_auth(
     request: Request,
     authorization: Annotated[str | None, Header()] = None,
 ) -> int:
-    """Gate the one mutating A2A route with the same run-scoped HMAC token MCP uses.
+    """Gate the one mutating A2A route with the run-scoped HMAC token MCP uses; the reads are open by design.
 
-    Every other A2A route is a read, unauthenticated by design (see the module's
-    read-only task/card endpoints above). Cancellation is the exception, so it
-    reuses `sova.runs.mcp_token`'s existing generate/validate pair rather than a new
-    scheme: a caller must hold a token minted for the exact run_id `task_id`
-    encodes, the same bearer-token shape agents already present to `/mcp`.
-
-    Raises:
-        HTTPException: 404 if A2A is disabled or the task ID is malformed,
-            401 if the token is missing or invalid, 403 if it is valid but
-            scoped to a different run.
+    The caller must hold a token minted for the exact run *task_id* encodes. Raises 404 when A2A is disabled or the ID
+    is malformed, 401 for a missing or invalid token, 403 for one of another run.
     """
     _require_a2a_enabled()
 

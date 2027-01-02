@@ -24,10 +24,8 @@ class PlanSetupError(Exception):
 def _decision_result(decision: ProgressionDecision, result: dict) -> dict:
     """One decision's outcome in the shape every caller reads: ``{ok, issue_number, ...}``.
 
-    The engine reports a failure as an ``error`` key or as ``status: "failed"``, and its text is not all
-    author-written (an auto-rebase failure carries the exception text). A failed result is therefore reduced to
-    the fixed message below (the engine's own text is logged), so nothing the engine printed reaches a client.
-    A result that did not fail passes through with ``ok: True``.
+    The engine's failure text is not all author-written (an auto-rebase failure carries exception text), so it is logged
+    and replaced by a fixed message.
     """
     failed = bool(result.get("error")) or result.get("status") == "failed"
     if failed:
@@ -44,11 +42,9 @@ def _decision_result(decision: ProgressionDecision, result: dict) -> dict:
 async def execute_plan_decisions(decisions: list[ProgressionDecision], project_dir: Path) -> list[dict]:
     """Execute a list of ProgressionDecision objects via the engine.
 
-    Isolated into its own function so tests can patch it without touching the entire engine lifecycle. Every
-    result is ``{"ok": bool, "issue_number": int, ...}`` (see ``_decision_result()``): a failed decision has the
-    fixed ``error`` "Decision failed", a raised exception is logged and replaced by the same message, so a caller
-    never infers failure from a key being present and no engine text reaches a response. Raises
-    ``PlanSetupError`` before any decision runs when the engine cannot be built.
+    Every result has ``ok`` and ``issue_number`` (see ``_decision_result()``), and an exception counts as a failed
+    decision, so a caller never infers failure from a key being present. Raises ``PlanSetupError`` before any decision
+    runs when the engine cannot be built.
     """
     from sqlalchemy.exc import SQLAlchemyError
 
@@ -103,10 +99,9 @@ async def persist_queue(
 ) -> list[int]:
     """Persist task_queue via the shared DB helper and return what was saved.
 
-    ``based_on`` (the queue the edit was computed from) rebases a single-entry edit onto the stored queue, so
-    a write another process saved in between (the CLI's post-merge prune, the daemon) is kept. Raises
-    ``QueuePersistError`` on a DB-layer failure and its subclass ``QueueConflictError`` on a concurrent write, or
-    when the stored queue is not ``expected``.
+    ``based_on`` rebases a single-entry edit onto the stored queue, so a write another process saved in between is kept.
+    Raises ``QueuePersistError``, and its subclass ``QueueConflictError`` on a concurrent write or when the stored queue
+    is not ``expected``.
     """
     from sqlalchemy.exc import SQLAlchemyError
 
@@ -144,14 +139,10 @@ async def read_queue(project_dir: Path | None) -> list[int]:
 
 
 async def notify_daemon_queue_change(project_dir: Path | None) -> None:
-    """Refresh a running daemon's config snapshot after a queue edit.
+    """Refresh a running daemon's config snapshot after a queue edit; a no-op without one.
 
-    Non-fatal: no registered daemon (supervisor disabled, or the dashboard
-    running without the scheduler) is a no-op. Does not wake the daemon
-    early (``wake=False``): ``_poll_once()`` already reloads config fresh
-    every cycle, so the edit lands on the next natural cycle rather than
-    triggering a burst of premature polls on rapid successive edits (e.g.
-    drag-to-reorder).
+    ``wake=False``: every cycle reloads the config anyway, and waking would cause a burst of early polls on rapid edits
+    such as drag-to-reorder.
     """
     daemon = daemon_registry.get_daemon(project_dir)
     if daemon is None:

@@ -21,10 +21,8 @@ _reaper_tasks: set[asyncio.Task[int]] = set()
 class EditorUnavailableError(Exception):
     """No editor can be launched for the file: this OS has no known opener, or the opener is not installed.
 
-    ``reason`` names what is missing (author-written, never an OS error text) and ``path`` is the file to edit by
-    hand; ``user_message`` joins them into the message the dashboard shows as a 400 through one handler in
-    ``create_app()``. Only a missing opener is this error: any other spawn failure is a fault of the host, not of
-    the request, and propagates as an ``OSError``.
+    ``reason`` is author-written, never an OS error text, and ``path`` is the file to edit by hand; the dashboard shows
+    ``user_message`` as a 400. Any other spawn failure is a fault of the host and propagates as an ``OSError``.
     """
 
     def __init__(self, reason: str, path: Path) -> None:
@@ -41,11 +39,9 @@ class EditorUnavailableError(Exception):
 async def open_path_in_editor(path: Path) -> dict[str, str]:
     """Spawn the OS opener for ``path`` without waiting for it to exit.
 
-    Fire-and-forget: the returned dict confirms the process was spawned, not that the editor opened.
-    A missing opener (no known command for this OS, or the command is not installed) raises
-    ``EditorUnavailableError``, which names the file to edit by hand. Any other ``OSError`` from the spawn
-    (a permission problem, too many open files) is logged and re-raised, so the catch-all answers a 500: it is not
-    a fault in the request. The child is reaped in the background so it does not stay a zombie.
+    The returned dict confirms the spawn, not that the editor opened. A missing opener raises
+    ``EditorUnavailableError``; any other ``OSError`` is logged and re-raised, since it is not a fault in the request.
+    The child is reaped in the background, so it does not stay a zombie.
     """
     cmd = persona.get_open_command()
     if cmd is None:

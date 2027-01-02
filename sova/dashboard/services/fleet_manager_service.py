@@ -1,9 +1,6 @@
-"""Fleet Manager service: live cross-project aggregation for the command center.
+"""Fleet Manager service: live agent counts, queue depth and CodeRabbit quota across all registered projects.
 
-On-demand service (no daemon) that aggregates live agent counts, queue depth,
-and CodeRabbit quota across all registered projects. Reads from agent_pool
-in-memory state and per-project SQLite DBs via read_only_db() (following the
-FleetService._query_project() pattern).
+Built on demand (no daemon) from agent_pool's in-memory state and each project's database through read_only_db().
 """
 
 from __future__ import annotations
@@ -115,14 +112,10 @@ class FleetManagerService:
         )
 
     async def set_max_concurrent(self, slug: str, value: int) -> str | None:
-        """Update max_concurrent for a project (DB write-back + in-memory).
+        """Update max_concurrent for a project: the database first, in-memory only when that succeeded.
 
-        Writes to DB first; only updates in-memory state on success.
-        Serialized per-project to prevent interleaving of DB write and
-        in-memory update across concurrent requests.
-        Returns None on success, or an error string:
-        - "not_found" if the slug is unknown
-        - "db_error" if the DB write failed
+        Serialized per project, so two requests cannot interleave the two writes. Returns None, "not_found" for an
+        unknown slug, or "db_error".
         """
         projects = list_projects()
         path_str = projects.get(slug)

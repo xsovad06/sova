@@ -1,14 +1,8 @@
 """Work item service: unified state model for the agents dashboard.
 
-Merges four state sources (GitHub labels, PR status, handoff files, running agents)
-into a single computed state per issue/PR. The task browser renders from this state
-instead of computing actions independently.
-
-Priority cascade: running agent > PR state (SOVA-verdict adjusted) > GitHub label.
-
-Split into focused modules:
-- sova/work/state.py:   state enum, constants, compute_work_item_state, actions, sort
-- sova/work/verdict.py: verdict cache, verdict fetching, GitHub review parsing
+Merges GitHub labels, PR status, handoff files and running agents into one computed state per issue or PR: a running
+agent wins over the PR state (adjusted by SOVA's verdict), which wins over the label. The states and actions are in
+sova/work/state.py, the verdicts in sova/work/verdict.py.
 """
 
 from __future__ import annotations
@@ -209,10 +203,9 @@ async def load_dependency_graph(project_dir: Path | None, milestone: str = "") -
     return await build_dependency_graph(adapter, milestone=milestone)
 
 
-# A graph build lists up to 500 issues plus every older open issue and fetches each missing dependency,
-# so no caller waits on one while a recent previous graph exists: it answers from that graph and the rebuild runs
-# in the background (``_previous_graph_refreshing()``). With no previous graph, the work-items poll waits
-# only this long before classifying as blocked, while the build keeps running and warms the next poll.
+# A graph build lists hundreds of issues and fetches each missing dependency, so a caller answers from the previous
+# graph, whatever its age, while the rebuild runs in the background (``_previous_graph_refreshing()``). Without one, the
+# work-items poll waits only this long before it classifies as blocked, while the build goes on and warms the next poll.
 _GRAPH_WAIT_SECONDS = 3.0
 # Cap on the background build itself, so a hung tracker call cannot leave every later poll waiting on it.
 _GRAPH_BUILD_TIMEOUT_SECONDS = 120.0
@@ -296,13 +289,10 @@ def forget_graph(project_dir: Path | None) -> None:
 def request_graph_rebuild(project_dir: Path | None) -> None:
     """Start a fresh shared build behind the project's previous graph, which keeps answering until it lands.
 
-    For a change seen on the tracker (the GitHub probe found the issue list changed, #1534): unlike
-    ``forget_graph()`` no caller waits, but the ranking must not keep the old graph until its own refresh. A build
-    already in flight may have read the issues before the change, so it is retired (its result is not kept) and a
-    new one starts. A rebuilt graph that differs tells the status socket (``_on_graph_build_done()``), which rebuilds
-    the board snapshots. A project with no graph yet is left to its first ranking, and within the failure backoff
-    nothing starts. The caller drops the tracker-level cache first (``invalidate_graph_cache()``), or the new
-    build would answer from it.
+    For a change seen on the tracker (#1534): unlike after ``forget_graph()`` no caller waits. A build already in flight
+    may have read the issues before the change, so it is retired and a new one starts. A project with no graph is left
+    to its first ranking, and nothing starts within the failure backoff. The caller drops the tracker-level cache first
+    (``invalidate_graph_cache()``), or the new build would answer from it.
     """
     key = _graph_key(project_dir)
     if key not in _last_graphs or _recent_graph_failure(key) is not None:
@@ -376,13 +366,10 @@ def _schedule_graph_change_notice(key: str) -> None:
 def _on_graph_build_done(key: str, build: asyncio.Task[DependencyGraph]) -> None:
     """Forget a finished build, and remember its graph or how it failed.
 
-    A failure keeps the previous graph, marked as having a failed refresh: one transient tracker error must not
-    turn every card to blocked, and an older graph is still better than none (its age is reported, never hidden).
-    The status socket hears of every change a board can show: a rebuild that replaced a different graph, one
-    that landed after ``forget_graph()`` dropped the graph, and a refresh that started or stopped failing, so an
-    open board (which does not poll) reloads onto the new graph or shows how old its ranking is. Reading the
-    exception marks it retrieved, so a build whose waiters all timed out and walked away does not log "Task
-    exception was never retrieved".
+    A failure keeps the previous graph, marked as having a failed refresh: one transient tracker error must not turn
+    every card to blocked. The status socket hears of every change a board can show: another graph, one that landed
+    after ``forget_graph()``, and a refresh that started or stopped failing. Reading the exception marks it retrieved,
+    so a build nobody waited for logs no "Task exception was never retrieved".
     """
     is_current = _graph_builds.get(key) is build
     if is_current:
@@ -427,10 +414,9 @@ def _recent_graph_failure(key: str) -> BaseException | None:
 def _backoff_error(failure: BaseException) -> GraphConfigError | RuntimeError:
     """A new exception for a caller within the backoff, chained to the recorded ``failure``.
 
-    Raising the recorded object itself would append every caller's frames to its one shared
-    ``__traceback__``, so a later log line would print the stacks of unrelated requests.
-    ``GraphConfigError`` keeps its type because the routers map it to 503. The chain is set here
-    (``__cause__`` is what ``raise ... from`` assigns), so a caller just raises the result.
+    Raising the recorded object itself would append every caller's frames to its one ``__traceback__``, so a later log
+    line would print the stacks of unrelated requests. ``GraphConfigError`` keeps its type, which the routers map to
+    503.
     """
     error = (
         GraphConfigError(str(failure))
@@ -444,10 +430,8 @@ def _backoff_error(failure: BaseException) -> GraphConfigError | RuntimeError:
 def _shared_graph_build(key: str) -> asyncio.Task[DependencyGraph]:
     """The project's build in flight, started when there is none. ``key`` is ``_graph_key(project_dir)``.
 
-    The one build every caller of the unfiltered graph shares, so a work-items poll and a
-    next-tasks request on a cold cache run one full fetch between them. Callers await it
-    through ``asyncio.shield()``, so one of them leaving does not cancel it for the rest.
-    ``cancel_graph_builds()`` is the only thing that cancels it.
+    Every caller of the unfiltered graph shares it, awaiting it through ``asyncio.shield()``, so one that leaves does
+    not cancel it for the rest. Only ``cancel_graph_builds()`` does.
     """
     build = _graph_builds.get(key)
     if build is None:
@@ -468,12 +452,9 @@ def _build_hit_its_cap(build: asyncio.Task[DependencyGraph]) -> bool:
 def _previous_graph_refreshing(key: str) -> DependencyGraph | None:
     """The project's previous graph, with the shared rebuild started (or joined) behind it; None without one.
 
-    Callers answer from it at once instead of awaiting the rebuild, so the 180s graph cache expiring never
-    makes a request wait on the tracker. The rebuild's graph answers the next call, and a rebuild that changed
-    the graph tells the status socket (``_on_graph_build_done()``), so an open board reloads onto it. The
-    previous graph answers whatever its age, through failed rebuilds too, and ``graph_age_meta()`` reports how
-    old it is; it is gone only after ``forget_graph()``, so a priority change still waits for a fresh ranking.
-    Within the failure backoff no rebuild starts, but the previous graph still answers.
+    Callers answer from it at once, so an expired graph cache never makes a request wait on the tracker. It answers
+    whatever its age, through failed rebuilds and the backoff too, and ``graph_age_meta()`` reports how old it is. Only
+    ``forget_graph()`` removes it, so a priority change still waits for a fresh ranking.
     """
     known = _last_graphs.get(key)
     if known is None:
@@ -502,12 +483,10 @@ def graph_age_meta(project_dir: Path | None) -> GraphAgeMeta | None:
 async def _load_graph_or_none(project_dir: Path | None) -> DependencyGraph | None:
     """Load the dependency graph for work item classification; None when it is unavailable.
 
-    A previous graph answers at once while the rebuild runs in the background
-    (``_previous_graph_refreshing()``), even within the failure backoff. Without one, waits at most
-    ``_GRAPH_WAIT_SECONDS``. Concurrent callers share one build per project, the build outlives a caller that
-    stops waiting (it is shielded), and a failed build is not retried for ``_GRAPH_FAILURE_BACKOFF_SECONDS``.
-    A failure, a backoff, or no build finished within the wait all return None, so every queue task
-    classifies as blocked rather than the response stalling or the tracker being hit on every poll.
+    A previous graph answers at once. Without one, this waits at most ``_GRAPH_WAIT_SECONDS`` for the shared build,
+    which outlives a caller that stops waiting, and a failed build is not retried for
+    ``_GRAPH_FAILURE_BACKOFF_SECONDS``. On None every queue task classifies as blocked, rather than the response
+    stalling or every poll hitting the tracker.
     """
     key = _graph_key(project_dir)
     previous = _previous_graph_refreshing(key)
@@ -542,13 +521,9 @@ async def load_classification_graph(project_dir: Path | None) -> DependencyGraph
 async def load_ranking_graph(project_dir: Path | None, milestone: str = "") -> DependencyGraph:
     """The dependency graph the "Up next" ranking reads. A failure raises: it must not look like an empty list.
 
-    Without ``milestone``, a previous graph answers at once while the shared rebuild runs in the
-    background (``_previous_graph_refreshing()``). Without one, this awaits the same shared build as
-    the work-items poll, with no wait limit of its own (the build is capped by
-    ``_GRAPH_BUILD_TIMEOUT_SECONDS``), so concurrent cold-cache callers run one fetch. Within
-    ``_GRAPH_FAILURE_BACKOFF_SECONDS`` of a failed build it raises a new error chained to that failure
-    instead of fetching again. A milestone-filtered graph is a rare, manual build that bypasses the
-    graph cache, so it is built on its own.
+    A previous graph answers at once. Without one, this awaits the shared build with no limit of its own, and within the
+    failure backoff it raises an error chained to that failure. A milestone-filtered graph is a rare, manual build that
+    bypasses the graph cache, so it is built on its own (docs/architecture/work-up-next-ranking.md).
     """
     if milestone:
         return await load_dependency_graph(project_dir, milestone)
@@ -586,15 +561,12 @@ def _classified_task(task: dict, graph: DependencyGraph | None) -> Task:
 def _classify_queue_item(task: dict, graph: DependencyGraph | None, classified: Task | None = None) -> dict:
     """Classify a queue task from the dependency graph's own snapshot of it (``_classified_task()``).
 
-    Without a graph, or for an issue the graph lacks, the classifier fails closed to ``blocked``
-    rather than guessing ``autonomous``; label-driven modes (epic, human, on-hold) still take precedence.
+    Without a graph, or for an issue the graph lacks, the classifier fails closed to ``blocked``; label-driven modes
+    (epic, human, on-hold) still take precedence.
 
-    The classifier reports both gaps as ``{"source": "graph", "value": "unavailable"}``. This
-    function, which alone knows whether a graph exists, refines the case of a graph that was
-    built but lacks a numeric issue to ``missing``: an issue created since the graph was cached,
-    or a closed issue outside the closed-issue window. A reader can then tell a tracker outage
-    from a gap in a healthy graph. The build lists every open issue on its own, so an open
-    issue is normally a node and ``missing`` clears on the next rebuild.
+    It reports both gaps as ``{"source": "graph", "value": "unavailable"}``. This function alone knows whether a graph
+    exists, so it names an issue missing from a healthy graph ``missing`` (created since the graph was cached, or closed
+    too long ago to be listed), which a reader can tell from a tracker outage.
     """
     number = _parse_issue_number(str(task["issue"]))
     graph_lacks_issue = graph is not None and number is not None and not graph.has_task(number)
@@ -645,12 +617,10 @@ def _item_owner(
 ) -> str:
     """The other login(s) owning an item, ``""`` when it is *github_user*'s, nobody's or unknown.
 
-    A PR is owned by its author. An issue with no PR, or whose PR author is unknown, is owned by others when it
-    is assigned only to them (never on Jira, whose assignee is not a GitHub login): the same order as
-    ``check_ownership()``. The owner is a note on the card, not a lock: a person's button runs as *github_user*
-    whoever owns the item, and only autonomous work leaves it alone (``check_write_ownership()``). *github_user*
-    is empty while ``supervisor.respect_ownership`` is off, which names no owner: checked here, not left to how
-    ``pr_owned_by_other()`` and ``issue_owned_by_other()`` treat an empty login.
+    The same order as ``check_ownership()``: the PR's author, else the issue's assignees (never on Jira, whose assignee
+    is not a GitHub login). A note on the card, not a lock: a person's button runs as *github_user* whoever owns the
+    item, and only autonomous work leaves it alone. *github_user* is empty while ``supervisor.respect_ownership`` is
+    off, which names no owner.
     """
     if not github_user or state in _OWNER_EXEMPT_STATES:
         return ""
@@ -708,10 +678,9 @@ def _build_task_item(
 ) -> dict:
     """Build a work item from a queue task and its linked PR/handoff/agent.
 
-    ``open_pr_numbers`` is the fetched open-PR list, or ``None`` when that fetch failed. A PR number
-    carried over from the last run is dropped only when that list proves the PR is no longer open;
-    that PR, or the one the queue already proved closed, is passed on as ``closed_pr_number``.
-    ``linked_by_open_pr`` says an open PR links the issue even when ``pr_data`` is another issue's PR.
+    ``open_pr_numbers`` is None when that fetch failed: a PR number carried over from the last run is dropped only when
+    the list proves the PR is no longer open, and is then passed on as ``closed_pr_number``. ``linked_by_open_pr`` says
+    an open PR links the issue even when ``pr_data`` is another issue's PR.
     """
     issue_num = str(task["issue"])
     last_run = task.get("last_run")
@@ -889,10 +858,9 @@ def _append_standalone_pr_items(
 ) -> None:
     """Add work items for PRs not already covered by a queue task.
 
-    On a Jira project a linked ticket outside the queue fills the row from the tracker: the dependency
-    graph's copy, else ``jira_tickets`` (looked up by key, see ``jira_ticket_service``). Only a row neither
-    resolves keeps its PR-label priority. A row for an issue carries the issue's own assignees, or None when they
-    are not known: the PR's are in ``pr_details``.
+    A linked Jira ticket outside the queue fills the row from the dependency graph's copy, else from ``jira_tickets``;
+    only a row neither resolves keeps its PR-label priority. A row for an issue carries the issue's own assignees, or
+    None when they are not known: the PR's are in ``pr_details``.
     """
     settings = settings if settings is not None else _ItemSettings()
     for pr in prs:
@@ -974,19 +942,12 @@ def _attach_merge_blockers(
 ) -> None:
     """Attach merge_blockers to every Integrate action for the confirm-before-proceeding UX.
 
-    The "primary Integrate never prompts" guarantee is structural, not incidental to
-    which slot get_actions() happens to put "integrate" in: it is keyed off
-    resolution.action_id == "integrate", the exact condition under which
-    resolve_next_action() assigns Integrate as the state's one primary action
-    (PR_READY_TO_MERGE once merge conditions are satisfied, PR_REVIEW_EXHAUSTED once
-    the address-review budget forces a human decision either way). Both
-    primary_action and secondary_actions are still scanned when that condition is
-    false, so a future state that maps "integrate" into either slot gets the confirm
-    by default rather than losing it by default.
+    The primary Integrate never prompts, and that is keyed off resolution.action_id, the condition under which
+    resolve_next_action() makes it the primary action, not off the slot it is in. Otherwise both slots are scanned, so a
+    future state that puts "integrate" in either gets the confirm by default.
 
-    facts is None when no PR data could be resolved at all (e.g. a label-only item
-    whose last-run PR reference didn't resolve): attach an explicit blocker rather
-    than an empty list, since an empty list claims the PR is known to be mergeable.
+    facts is None when the PR could not be loaded: that is an explicit blocker, since an empty list claims the PR can be
+    merged.
     """
     if resolution.action_id == "integrate":
         return
@@ -1171,10 +1132,8 @@ async def get_pr_work_state(
 async def get_work_items(project_dir: Path | None = None) -> WorkItemsPayload:
     """Assemble unified work items from all state sources.
 
-    Returns: {items, running_count, slots_available, max_concurrent, agents_running, github_user, jira_display_name,
-    api_health}
-    api_health: {status: "ok"}, {status: "unreachable", detail, down_seconds},
-    or {status: "rate_limited", detail, cooldown_seconds, hits}
+    ``api_health`` is {status: "ok"}, {status: "unreachable", detail, down_seconds} or {status: "rate_limited", detail,
+    cooldown_seconds, hits}.
     """
     from sova.config.context import resolve_project_dir
     from sova.runs.pool import get_default_project_dir, get_project_agents
@@ -1382,10 +1341,9 @@ def ranked_task_payload(ranked: RankedTask) -> RankedTaskEntry:
 def _graph_tasks(graph: DependencyGraph) -> list[Task]:
     """The candidate pool for ranking: the issues the graph was built for.
 
-    A milestone-filtered graph also holds the out-of-milestone dependencies it fetched
-    individually (so blockers classify), and those are not part of the requested milestone.
-    The graph records what its fetch returned, so no milestone string is compared here: the
-    adapter decides what a milestone value matches (a number or a title, in any case).
+    A milestone-filtered graph also holds dependencies from outside the milestone, so blockers classify; those are no
+    candidates. The graph records what its fetch returned, so no milestone string is compared here: the adapter decides
+    what one matches.
     """
     return [task for issue in graph.requested_issues if (task := graph.get_task(issue)) is not None]
 
@@ -1455,10 +1413,8 @@ def _jira_project_prs(prs: list[dict], project_key: str) -> list[dict]:
 async def next_task_exclusions(project_dir: Path | None) -> tuple[set[int], set[int]]:
     """The issues the ranker must skip: ``(running, open_prs)``, from the explicit project.
 
-    The one source both ``GET /agents/next-tasks`` and ``GET /dependencies/ready`` read, so
-    only the shared ranker decides what they return. Both lookups fail open (any error
-    degrades to no exclusions and is logged), leaving the ``triaged``/``researched`` state
-    filter as the only exclusion.
+    ``GET /agents/next-tasks`` and ``GET /dependencies/ready`` both read it, so they cannot disagree. Both lookups fail
+    open, which leaves the state filter as the only exclusion.
     """
     running, open_prs, _by_issue = await board_exclusions(project_dir)
     return running, open_prs
@@ -1467,10 +1423,9 @@ async def next_task_exclusions(project_dir: Path | None) -> tuple[set[int], set[
 async def board_exclusions(project_dir: Path | None) -> tuple[set[int], set[int], dict[int, set[int]] | None]:
     """``next_task_exclusions()`` plus each issue's open PR numbers, from one open-PR fetch.
 
-    The third item counts every issue a PR links (a work item carries only the PR of its primary
-    ``linked_issue``), and is ``None`` when the PR source is down, so a lookup that failed never reads as
-    "no open PRs". The Work board's Done today settlement reads it; sharing the fetch keeps the exclusion
-    set and that map from disagreeing within one board build.
+    The third item counts every issue a PR links, not just its primary one, and is ``None`` when the PR source is down,
+    so a failed lookup never reads as "no open PRs". One fetch, so the set and that map cannot disagree within a board
+    build.
     """
     from sova.config.context import resolve_project_dir
     from sova.runs.pool import get_default_project_dir
@@ -1510,14 +1465,11 @@ async def _scoped_open_prs(project_dir: Path) -> list[dict] | None:
 async def get_next_tasks(project_dir: Path | None = None, *, limit: int | None = None) -> NextTasksResponse:
     """Rank the issues an agent should pick up next: ``{tasks, unclassified_count}``.
 
-    ``unclassified_count`` covers the unclassified issues in the ranker's own pool
-    (triaged or researched, no running agent, no open PR), the ones that join
-    ``tasks`` once they gain ``agent:ready``. Local assessment records are not read.
+    ``unclassified_count`` covers the issues of the ranker's own pool that join ``tasks`` once they gain
+    ``agent:ready``. Local assessment records are not read.
 
-    A graph failure raises (``GraphConfigError`` for config or adapter problems):
-    an empty list means "nothing to do", so a failure must not look like one. The
-    graph is the build the work-items poll shares (see ``load_ranking_graph()``). The
-    running-agent and open-PR sources fail open, degrading to state-only filtering.
+    A graph failure raises (``GraphConfigError`` for config or adapter problems): an empty list means "nothing to do".
+    The running-agent and open-PR sources fail open.
     """
     graph = await load_ranking_graph(project_dir)
     running, open_prs = await next_task_exclusions(project_dir)

@@ -1,53 +1,35 @@
 """Origin/CSRF guard for state-changing dashboard endpoints.
 
-The dashboard has no user accounts or sessions (see `.claude/rules/architecture.md`,
-"Dashboard Security Model": single-user loopback tool, access implies machine access).
-This module exists to stop a *different* attacker: any web page the user's browser
-visits can otherwise issue cross-origin `fetch()` calls at the dashboard's local port.
-DNS rebinding makes same-origin policy alone an incomplete defense, since a page's
-`Origin` header reflects the address it was loaded from, not where that name resolves.
+The dashboard has no accounts or sessions: access to the machine implies access to the dashboard
+(docs/security-guidelines.md, "Dashboard Security Model"). This module stops a *different* attacker: any web page the
+user's browser visits can send cross-origin `fetch()` calls to the dashboard's local port, and DNS rebinding makes the
+same-origin policy alone an incomplete defense.
 
-Two independent checks compose into `require_same_origin_csrf`, a FastAPI dependency
-every router carries; on a loopback bind it checks state-changing requests only:
+`require_same_origin_csrf`, a dependency every router carries, combines two independent checks; on a loopback bind it
+checks state-changing requests only:
 
-1. Origin/Referer must match the dashboard's own scheme+host+port
-   (`validate_origin` / `build_allowed_origins`).
-2. A double-submit CSRF token: a cookie value that a cross-origin page cannot read,
-   echoed back as a header by the dashboard's own JS (`issue_csrf_cookie`).
+1. Origin/Referer must match the dashboard's own scheme+host+port (`validate_origin` / `build_allowed_origins`).
+2. A double-submit CSRF token: a cookie a cross-origin page cannot read, echoed back as a header by the dashboard's own
+   JS (`issue_csrf_cookie`).
 
-Both are required because a misconfigured proxy can strip Origin/Referer, and because
-Origin/Referer are sometimes legitimately absent (e.g. strict referrer policies).
+Both, because a misconfigured proxy can strip Origin/Referer and both are sometimes legitimately absent.
 
-When bound to a non-loopback host, both checks alone are not enough: a direct client
-(curl) sets Origin and both halves of a double-submit pair itself. On such a bind the
-token is signed: `issue_csrf_cookie` mints `<issued_at>.<nonce>.<HMAC-SHA256(
-dashboard.csrf_secret, issued_at.nonce)>`, and the guard rejects any pair whose signature
-does not verify or that is older than `CSRF_TOKEN_MAX_AGE_SECONDS`, so a client cannot
-choose its own pair and an attacker page cannot mint one. The expiry bounds only an unused
-token: its holder's own requests renew it (`CsrfCookieRefreshMiddleware`), and any client
-that can load a page gets a fresh one, so it is no bearer-token lifetime. Reads
-(and the websocket handshake) need a valid signed cookie too. With no secret configured,
-a secret `is_strong_csrf_secret` rejects, or a wildcard bind, the guard fails closed
-instead. A loopback bind keeps the plain
-double-submit pair, which is what the MCP operator client (`sova/mcp/operator.py`) sends.
+On a non-loopback bind that is not enough, since a direct client (curl) sets Origin and both halves of the pair itself.
+There the token is signed (`<issued_at>.<nonce>.<HMAC-SHA256(dashboard.csrf_secret, issued_at.nonce)>`) and expires
+after `CSRF_TOKEN_MAX_AGE_SECONDS`, and reads and the websocket handshake need a valid one too. The expiry bounds only
+an unused token, since its holder's requests renew it. Without a secret, with one `is_strong_csrf_secret` rejects, or on
+a wildcard bind, the guard fails closed. A loopback bind keeps the plain pair, which the MCP operator client
+(`sova/mcp/operator.py`) sends.
 
-Scope limit worth stating plainly: the signed token is a forgery and CSRF defence, not
-authentication. Anyone who can load a dashboard page over the bound interface gets a
-valid cookie, which is why the cookie is issued only to a request whose Host passed
-`TrustedHostMiddleware` and whose Origin, when it sends one, is the dashboard's own.
-Tailscale Serve with proxy identity (below) remains the supported way to reach the
-dashboard from another machine.
+The signed token is a forgery and CSRF defence, not authentication: whoever can load a page over the bound interface
+gets a valid cookie. Tailscale Serve with proxy identity remains the supported way to reach the dashboard from another
+machine.
 
-Reverse proxy (`dashboard.proxy_origins`, Tailscale Serve): the bind stays loopback, and
-each configured HTTPS origin is added to the trusted Host and Origin sets. The proxy
-forwards the client's Host unchanged, whatever it says, so `ProxyIdentityMiddleware`
-treats a request as proxied when its Host names a proxy origin or it carries a header a
-proxy adds (`X-Forwarded-For`, which Serve always sets), and refuses a proxied request
-that does not carry an allowed `Tailscale-User-Login`. Serve strips a client-sent copy of that
-header and sets its own for tailnet users only, so on the proxy path it identifies the
-caller. A process on the machine can still forge it by calling loopback directly with a
-proxy Host, which is the same "access to the machine implies access to the dashboard"
-model as the plain loopback bind.
+Behind that proxy (`dashboard.proxy_origins`) the bind stays loopback and each origin joins the trusted Host and Origin
+sets. The proxy forwards the client's Host unchanged, so `ProxyIdentityMiddleware` also treats a request with a header a
+proxy adds (`X-Forwarded-For`) as proxied, and refuses it without an allowed `Tailscale-User-Login`. Serve strips a
+client-sent copy of that header. A process on the machine can still forge it over loopback, which is the same model as
+the plain loopback bind.
 """
 
 from __future__ import annotations
@@ -109,15 +91,9 @@ _PROXY_MARKER_HEADERS = frozenset(
 def is_wildcard_host(host: str) -> bool:
     """Return True when `host` binds every interface (`0.0.0.0`, `::`).
 
-    A wildcard bind does not identify the origin a remote browser will present:
-    the browser sends the server's real address (its LAN IP or hostname), never
-    the literal wildcard. `build_allowed_origins` therefore builds an allowlist
-    entry that can never match a real request for a wildcard host, so callers
-    must fail closed for one regardless of whether `dashboard.csrf_secret` is
-    configured, otherwise the guard looks "unlocked" while silently rejecting
-    every legitimate remote request. A value that is neither a wildcard address
-    nor a parseable IP is treated as not wildcard (the fail-open direction for
-    this specific check, matched by fail-closed elsewhere in the guard).
+    A browser sends the server's real address as Origin, never the wildcard, so `build_allowed_origins` has an entry no
+    real request can match. Callers must fail closed for such a host even with a `dashboard.csrf_secret`, or the guard
+    looks "unlocked" while rejecting every legitimate request. A value that is no parseable IP is not a wildcard.
     """
     bare = strip_brackets(host)
     try:
@@ -129,14 +105,9 @@ def is_wildcard_host(host: str) -> bool:
 def build_allowed_origins(host: str, port: int, proxy_origins: Iterable[str] = ()) -> frozenset[str]:
     """Build the set of `Origin` header values considered same-origin as the dashboard.
 
-    For a loopback bind, all loopback hostname spellings are accepted (a user may
-    reach the dashboard via `127.0.0.1` or `localhost` interchangeably), plus the
-    configured host itself, which need not be one of the canonical spellings
-    (`--host 127.0.0.2` is still loopback). For a non-loopback bind, only the
-    configured host is accepted.
-
-    Each `proxy_origins` entry (already normalized by `DashboardConfig`, the exact
-    string a browser sends) is added as is.
+    A loopback bind accepts every loopback spelling plus the configured host, which need not be one of them
+    (`--host 127.0.0.2`); any other bind only the configured host. Each `proxy_origins` entry, already normalized by
+    `DashboardConfig`, is added as is.
     """
     hosts = (LOOPBACK_HOSTS | {host}) if is_loopback_host(host) else {host}
     own = {f"{scheme}://{format_host(h)}:{port}" for h in hosts for scheme in _SCHEMES}
@@ -151,13 +122,8 @@ def proxy_hostnames(proxy_origins: Iterable[str]) -> frozenset[str]:
 def build_allowed_hosts(host: str, proxy_origins: Iterable[str] = ()) -> list[str]:
     """Build the bare hostnames `TrustedHostMiddleware` should accept for a bind host.
 
-    Mirrors `build_allowed_origins`'s loopback handling (all loopback spellings for a
-    loopback bind, else only the configured host) so there is one place deciding what
-    counts as this dashboard's own address, just without the scheme+port that
-    `TrustedHostMiddleware.allowed_hosts` does not take. Callers must handle a
-    wildcard bind (`is_wildcard_host`) separately: there is no bare hostname a real
-    client's Host header could match, matching this module's CSRF fail-closed path.
-    The hostname of each `proxy_origins` entry is added too.
+    The same rule as `build_allowed_origins`, without the scheme and port that middleware does not take. Callers must
+    handle a wildcard bind (`is_wildcard_host`) separately: no real client's Host header could match it.
     """
     hosts = (LOOPBACK_HOSTS | {host}) if is_loopback_host(host) else {host}
     return sorted({strip_brackets(h) for h in hosts} | proxy_hostnames(proxy_origins))
@@ -174,25 +140,18 @@ def _host_header_name(value: str) -> str:
 class ProxyIdentityMiddleware:
     """Refuse a proxied request that does not carry an allowed tailnet identity.
 
-    A pure ASGI middleware so it covers every HTTP route (pages, static files, the API,
-    SSE streams) and the websocket handshake alike; Starlette's `@app.middleware("http")`
-    never sees a websocket scope. Installed whatever `dashboard.proxy_origins` holds: with
-    no proxy origin, `create_app()` passes an empty `allowed_logins`, so every request
-    carrying a proxy marker header is refused whatever login it sends, while a plain
-    loopback request passes.
+    Pure ASGI, so it covers the websocket handshake too, which `@app.middleware("http")` never sees. Installed whatever
+    `dashboard.proxy_origins` holds: without one the allowlist is empty, so every request with a proxy marker header is
+    refused.
 
-    - A request carrying `Tailscale-Funnel-Request` is refused whatever its Host: the
-      dashboard is never meant to be public, and Funnel traffic carries no identity.
-    - A proxied request must carry `Tailscale-User-Login` equal (case-insensitively) to
-      one of `allowed_logins`; an empty `allowed_logins` refuses every proxied request.
-      A request is proxied when its Host names a proxy origin or it carries any header a
-      proxy adds (`_PROXY_MARKER_HEADERS`): Serve forwards the client's Host unchanged, so
-      the Host alone would let a tailnet client skip this check by sending a loopback Host.
-    - Any other request (a direct loopback client) passes through untouched.
+    - A request with `Tailscale-Funnel-Request` is refused whatever its Host: the dashboard is never meant to be public,
+      and Funnel traffic carries no identity.
+    - A proxied request must carry a `Tailscale-User-Login` in `allowed_logins` (case-insensitive). It is proxied when
+      its Host names a proxy origin or it carries any `_PROXY_MARKER_HEADERS`: Serve forwards the client's Host
+      unchanged, so the Host alone would let a tailnet client skip this check by sending a loopback one.
+    - Any other request (a direct loopback client) passes.
 
-    An HTTP refusal is a 403 JSON response; a websocket refusal closes the handshake
-    with 1008 before accept, which a server sends as HTTP 403, matching
-    `validate_websocket_origin`'s refusal.
+    A refusal is a 403, for a websocket a close with 1008 before accept, which a server sends as a 403 too.
     """
 
     def __init__(self, app: ASGIApp, proxy_hosts: Iterable[str], allowed_logins: Iterable[str]) -> None:
@@ -232,11 +191,9 @@ class ProxyIdentityMiddleware:
         await JSONResponse({"detail": reason}, status_code=403)(scope, receive, send)
 
 
-# Reachable on a fail-closed bind (`create_app()`'s `refuse_when_fail_closed`): status probes that
-# render no project data, the agent cards (static capability documents), and the machine-to-machine
-# endpoints that carry their own authentication and sit outside the CSRF guard by design (MCP's and
-# A2A cancel's run-scoped bearer token). The A2A task reads (`/a2a/tasks`, `/a2a/tasks/<id>`) carry
-# no authentication, so they stay refused.
+# Reachable on a fail-closed bind: status probes that render no project data, the agent cards, and the machine endpoints
+# with an authentication of their own (MCP's and A2A cancel's run-scoped bearer token). The A2A task reads carry none,
+# so they stay refused.
 _FAIL_CLOSED_EXEMPT_PATHS = frozenset(
     {
         "/healthz",
@@ -251,12 +208,9 @@ _FAIL_CLOSED_EXEMPT_PATHS = frozenset(
 def is_fail_closed_exempt(path: str) -> bool:
     """True when a fail-closed bind still serves `path` (see `_FAIL_CLOSED_EXEMPT_PATHS`).
 
-    The per-project MCP endpoint (`/p/<slug>/api/mcp`) is exempt like the top-level one, and so are
-    the A2A cancel route (`/a2a/tasks/<id>/cancel`, which needs a run-scoped bearer token) and the
-    per-role agent cards (`/a2a/<role>/agent.json`), each also under a hub's `/p/<slug>` prefix. There an
-    unregistered slug gets the same 404 as a project with A2A disabled, so the exemption reveals only the
-    projects that publish A2A, which is what publishing a card means.
-    Pages, the CSRF-guarded routers, the A2A task reads and the scheduler's activity routes stay refused.
+    Also the per-project MCP endpoint, the A2A cancel route and the per-role agent cards, each under a hub's `/p/<slug>`
+    prefix too. An unregistered slug gets the same 404 as a project with A2A disabled, so this reveals only the projects
+    that publish A2A. Everything else stays refused.
     """
     if path in _FAIL_CLOSED_EXEMPT_PATHS:
         return True
@@ -290,13 +244,11 @@ def validate_origin(request: Request, allowed_origins: frozenset[str]) -> bool:
 def validate_websocket_origin(websocket: WebSocket) -> bool:
     """Check a websocket handshake's Origin against the dashboard's allowlist.
 
-    Reads the same `app.state` the HTTP guard uses (`allowed_origins`, `csrf_fail_closed`),
-    so both accept exactly the same origins. Browsers do not apply the same-origin policy
-    to websockets, so any page the user visits could otherwise open this socket.
+    Browsers do not apply the same-origin policy to websockets, so any page the user visits could otherwise open this
+    socket. Reads the same `app.state` as the HTTP guard, so both accept the same origins.
 
-    A missing Origin is refused (browsers always send it on a handshake; a non-browser
-    client must set it explicitly), and `Referer` is deliberately not a fallback because
-    it is unreliable on handshakes. An unset `allowed_origins` fails closed.
+    A missing Origin is refused: browsers always send it on a handshake. `Referer` is deliberately no fallback, since it
+    is unreliable there. An unset `allowed_origins` fails closed.
     """
     state = websocket.app.state
     if getattr(state, "csrf_fail_closed", False):
@@ -393,11 +345,9 @@ def _sets_csrf_cookie(raw_headers: Iterable[tuple[bytes, bytes]]) -> bool:
 class CsrfCookieRefreshMiddleware:
     """Renew a signed CSRF cookie past half its lifetime, so a page left open never sees it expire.
 
-    A pure ASGI middleware that `create_app()` adds before `TrustedHostMiddleware` and
-    `ProxyIdentityMiddleware`, so it runs inside both: a request either refuses (bad Host, a proxied
-    request without an allowed login) never reaches it, and its refusal carries no renewed token.
-    A no-op on a loopback bind (the token is not signed there). Only a cookie that still verifies is
-    renewed (`csrf_cookie_needs_refresh`), and `issue_csrf_cookie` itself refuses a foreign Origin.
+    `create_app()` adds it before `TrustedHostMiddleware` and `ProxyIdentityMiddleware`, so it runs inside both and a
+    request they refuse never gets a renewed token. Only a cookie that still verifies is renewed, and
+    `issue_csrf_cookie` itself refuses a foreign Origin. A no-op on a loopback bind.
     """
 
     def __init__(self, app: ASGIApp) -> None:
@@ -428,24 +378,13 @@ class CsrfCookieRefreshMiddleware:
 def issue_csrf_cookie(response: Response, request: Request) -> str | None:
     """Set a fresh double-submit CSRF cookie on `response` and return its value.
 
-    On a non-loopback bind (`app.state.csrf_signing_secret` set) the token is signed, and
-    no cookie is issued (None is returned) to a request whose Origin names another site:
-    a page navigation sends no Origin, and a cross-site fetch must never be handed a token.
+    On a non-loopback bind the token is signed, and a request whose Origin names another site gets none (None is
+    returned): a page navigation sends no Origin, and a cross-site fetch must never be handed a token.
 
-    Two flags are deliberately not hardcoded on:
-
-    `HttpOnly` is off because the dashboard's own frontend JS must read the cookie to
-    echo it back as the `X-CSRF-Token` header. That readability *is* the double-submit
-    pattern: the defense rests on a cross-origin page being unable to read a cookie
-    scoped to another origin, not on the cookie being hidden from same-origin script.
-
-    `Secure` is derived from the scheme the request actually arrived on rather than
-    forced to True, because the default deployment is loopback HTTP. A browser never
-    returns a `Secure` cookie over plain HTTP, so forcing it would leave the cookie
-    permanently absent and every state-changing request rejected. `request.url.scheme`
-    already reflects `X-Forwarded-Proto` when uvicorn runs with `--proxy-headers`, so
-    an HTTPS deployment behind a proxy gets the flag without this function having to
-    trust a client-supplied header itself.
+    Two flags are deliberately not hardcoded on. `HttpOnly` is off because the dashboard's own JS must read the cookie
+    to echo it back; the defense rests on a cross-origin page being unable to read it. `Secure` follows the request's
+    scheme: a browser never returns a `Secure` cookie over the default loopback HTTP, so every state-changing request
+    would be rejected. `request.url.scheme` already reflects `X-Forwarded-Proto` under uvicorn's `--proxy-headers`.
     """
     secret: str = getattr(request.app.state, "csrf_signing_secret", "")
     if secret:
@@ -468,24 +407,17 @@ def issue_csrf_cookie(response: Response, request: Request) -> str | None:
 
 
 def require_same_origin_csrf(request: Request) -> None:
-    """FastAPI dependency guarding every route of a router, reads included.
+    """FastAPI dependency guarding every route of a router, reads included; raises `HTTPException(403)`.
 
-    Registered once at router level (covering every route the router carries)
-    instead of opted into per mutating route. A per-route opt-in is exactly how
-    most of this dashboard's mutating routes went unguarded: a new route is
-    covered by construction only if the dependency is unconditionally present
-    on every router and decides per method what it requires.
+    Registered once per router, never per route: a per-route opt-in is how most mutating routes once went unguarded.
 
-    - Loopback bind: safe methods (GET/HEAD/OPTIONS) pass; a mutating request
-      needs a same-origin Origin/Referer and a matching double-submit pair.
-    - Non-loopback bind with `dashboard.csrf_secret`: the pair must also carry a
-      valid signature (`verify_signed_csrf_token`). A read needs the signed cookie,
-      and a header it sends must match it; a browser's EventSource cannot set a
-      header, so the cookie it sends by itself is what a read is checked on.
-    - Non-loopback bind without a secret, with one `is_strong_csrf_secret`
-      rejects, or a wildcard bind: every request is refused (fail-closed).
-
-    Raises `HTTPException(403)` on any refusal.
+    - Loopback bind: safe methods (GET/HEAD/OPTIONS) pass; a mutating request needs a same-origin Origin/Referer and a
+      matching double-submit pair.
+    - Non-loopback bind with `dashboard.csrf_secret`: the pair must also carry a valid signature
+      (`verify_signed_csrf_token`). A read needs the signed cookie, and a header it sends must match it; a browser's
+      EventSource cannot set a header, so the cookie is what a read is checked on.
+    - Non-loopback bind without a secret, with one `is_strong_csrf_secret` rejects, or a wildcard bind: every request is
+      refused.
     """
     state = request.app.state
     if getattr(state, "csrf_fail_closed", False):

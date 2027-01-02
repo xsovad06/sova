@@ -45,13 +45,9 @@ def _note_unreadable_manifest(path: Path) -> None:
 async def get_project_snapshot(*, force_refresh: bool = False) -> DependencyHealthSnapshot:
     """Resolve the request's project, load its config and return its snapshot.
 
-    The per-request project is only set by the multi-project middleware from a `/p/{slug}/`
-    prefix; in single-project mode the single-project default (set at startup) is the fallback
-    before treating this as "no project selected".
-
-    Raises ``NoProjectSelectedError`` when no project resolves, and ``ManifestUnreadableError``
-    (after noting it once per manifest version) when a manifest is not valid UTF-8. Any other failure
-    propagates to the app's catch-all handler.
+    Raises ``NoProjectSelectedError`` when no project resolves, and ``ManifestUnreadableError`` (after noting it once
+    per manifest version) when a manifest is not valid UTF-8. Any other failure propagates to the app's catch-all
+    handler.
     """
     project_dir = resolve_project_dir_or_none(default_project_dir=get_default_project_dir())
     if project_dir is None:

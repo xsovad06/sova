@@ -144,11 +144,9 @@ async def _agent_variants(run_ids: frozenset[int], project_dir: Path | None) -> 
 async def with_agent_variants(metrics: SystemMetricsResponse, project_dir: Path | None = None) -> SystemMetricsResponse:
     """Return *metrics* with each agent row's ``pipeline_variant``, as the Work board's running card reads it.
 
-    A copy is returned: ``get_system_metrics()`` caches its dict, which must stay DB-free. The variant comes from
-    ``work_service.get_run_variants()``, which resolves it as the board's ``get_active_work()`` does, so the popup and
-    the card cannot disagree. The agent rows are the request project's own pool, so *project_dir* is their database.
-    A row without a run id, a run the lookup lacks, or a failed lookup leaves ``pipeline_variant`` as ``None``, so
-    the badge names the stored role instead of a guessed variant.
+    A copy: ``get_system_metrics()`` caches its dict, which must stay DB-free. The variant comes from
+    ``work_service.get_run_variants()``, so the popup and the card cannot disagree. One that cannot be looked up is
+    ``None``, so the badge names the stored role instead of a guess.
     """
     agents = metrics.get("agents")
     if not agents:

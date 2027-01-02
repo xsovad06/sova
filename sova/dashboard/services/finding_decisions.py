@@ -1,17 +1,15 @@
 """The operator's decision on a finding an address cycle left for them: the one function the drawer and a chat call.
 
 ``decide()`` accepts a finding as it is, or answers it and, when asked, starts one ``/address-pr`` run that acts on the
-answer. An accept that leaves only answered findings starts that run too. It reads the PR fresh from GitHub, never the
-board's snapshot, and only a finding SOVA's newest address summary on the current head left for the operator can be
-decided. What is refused writes nothing (``DecisionRefused``); a GitHub write that failed, or a run that did not start
-after its answer was posted, is ``DecisionFailed``.
+answer; an accept that leaves only answered findings starts it too. It reads the PR fresh, never the board's snapshot,
+and decides only a finding SOVA's newest address summary on the current head left open. ``DecisionRefused`` wrote
+nothing; ``DecisionFailed`` is a failed GitHub write, or a run that did not start after its answer was posted.
 
-An answer is posted by ``start_command()`` itself, once every check of the start has passed (its ``before_launch``), so
-an active run, a full pool or a machine out of memory refuses the decision before anything is public. An accept and an
-answer without a run take the pool's lock for their writes, so no address run starts in between.
+An answer is posted by ``start_command()``'s ``before_launch``, once every check of the start has passed, so an active
+run or a full pool refuses the decision before anything is public. Writes without a run take the pool's lock, so no
+address run starts in between.
 
-The start and the active-run check resolve their agent pool from the request's project context, as every start does:
-call this inside the request scoped to ``project_dir``.
+Call it inside the request scoped to ``project_dir``: the start resolves its agent pool from the request's project.
 """
 
 from __future__ import annotations

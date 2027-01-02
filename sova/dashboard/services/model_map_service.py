@@ -1,14 +1,11 @@
 """Which model each role and step runs on, and why: the Settings page's Models view (#1463).
 
-``build_model_map()`` derives every answer from the resolvers the steps themselves call (``route_model()``,
-``route_task_type()``, ``select_model()``, ``resolve_bare_tier_for_provider()`` and
-``ProjectConfig.fallback_models_for()``), with the precedence each call site applies, so the page shows what a
-run does rather than a copy of the rules. The step table below records, per step, which config the call site
-reads; tests/test_role_model_config.py pins each row against a config with a step setting, a role model and the
-default.
+Every answer comes from the resolvers the steps themselves call, with the precedence each call site applies, so the page
+shows what a run does rather than a copy of the rules. The step table below records which config each call site reads;
+tests/test_role_model_config.py pins every row.
 
-Short model names (``sonnet``) are listed with the exact ID each runs as today (``sova.settings.short_names``), and
-``sova.settings.store.pin_short_names()`` writes those IDs (Pin and Pin all).
+Short model names (``sonnet``) are listed with the exact ID each runs as today, which Pin and Pin all write
+(``sova.settings.store.pin_short_names()``).
 """
 
 from __future__ import annotations
@@ -386,12 +383,10 @@ def _runtime_overrides(cfg: ProjectConfig, runtime_honours_model: bool) -> tuple
 
 
 def build_model_map(cfg: ProjectConfig, *, runtime_honours_model: bool = True) -> dict[str, Any]:
-    """The Models view's payload: the default model and fallbacks, one block per role with its steps, the writing
-    tasks, the issue-size models and the other model settings, each step with the model it runs on and why.
+    """The Models view's payload: every model setting by role, step and size, each step with its model and the reason.
 
-    *runtime_honours_model* is False for a runtime that drops a caller's model (Codex), where the developer pin
-    has no effect, as ``resolve_runtime_model_pin()`` decides. Its tool steps report the runtime's own model
-    (``codex.model``, else the runtime's name) and no fallbacks, as ``dispatch_prompt()`` runs them.
+    *runtime_honours_model* is False for a runtime that drops a caller's model (Codex): the developer pin then has no
+    effect, and its tool steps report the runtime's own model and no fallbacks, as ``dispatch_prompt()`` runs them.
     """
     res = _Resolver(cfg)
     runtime_pin, runtime_fixed = _runtime_overrides(cfg, runtime_honours_model)

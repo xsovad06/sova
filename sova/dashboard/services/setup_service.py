@@ -132,11 +132,8 @@ _auth_status_locks: dict[str, asyncio.Lock] = {}
 _GITHUB_USER_CACHE_TTL = 60.0
 _github_user_cache: dict[str, tuple[float, str]] = {}
 
-# Allowlist, not a denylist: the account payload is whatever `claude auth
-# status --json` happens to print, so a field a future CLI version adds (a
-# token, a session id) would otherwise be served verbatim by an endpoint that
-# is explicitly forbidden from exposing secret material. Only these six fields
-# are part of the verified contract in issue #933.
+# An allowlist: the payload is whatever `claude auth status --json` prints, so a field a future CLI version adds (a
+# token, a session id) would otherwise be served by an endpoint that must never expose secrets.
 _ACCOUNT_FIELDS = ("email", "authMethod", "apiProvider", "orgId", "orgName", "subscriptionType")
 
 _PROJECT_MARKERS = (
@@ -584,10 +581,8 @@ async def discover_jira_statuses(
 def get_github_user(project_dir: Path | None) -> str | None:
     """The project's configured ``github_user`` for the sidebar footer: ``""`` when unset, ``None`` when unreadable.
 
-    A config failure returns ``None`` rather than raising, so a broken or missing config only drops the
-    footer's account segment instead of crashing every page render, and is never cached, so the next render
-    retries. A successful read is cached per project for ``_GITHUB_USER_CACHE_TTL`` seconds. Falls back to
-    the single-project default when no project is scoped.
+    A config failure only drops the footer's account segment instead of crashing every page render, and is never cached.
+    A successful read is cached per project for ``_GITHUB_USER_CACHE_TTL`` seconds.
     """
     from sova.runs.pool import get_default_project_dir
 
@@ -609,15 +604,10 @@ def get_github_user(project_dir: Path | None) -> str | None:
 
 
 async def get_auth_status(project_dir: Path) -> AuthStatusResponse:
-    """Assemble the read-only LLM provider auth status for the dashboard widget.
+    """Assemble the read-only LLM provider auth status for the dashboard widget, cached per project.
 
-    Cached per project directory for ``_AUTH_STATUS_CACHE_TTL`` seconds so the
-    CLI auth probe isn't re-run on every widget poll. A ``create_provider``
-    ``ValueError`` (unknown/misconfigured provider type) is a routine
-    misconfigured state, reported here rather than raised, mirroring
-    ``sova/utils/diagnostics.py:_check_llm_provider``. Any other exception
-    (e.g. config load failure) propagates so the router can turn it into a
-    503 (a genuine service failure, not a status to report).
+    An unknown or misconfigured provider is a state to report, not an error. Any other exception (a config that does not
+    load) propagates, so the router answers 503.
     """
     from sova.llm.provider import create_provider
     from sova.utils.env import PROVIDER_ROUTING_VARS
@@ -656,10 +646,8 @@ async def get_auth_status(project_dir: Path) -> AuthStatusResponse:
             get_auth_details = getattr(provider, "get_auth_details", None)
             account = await get_auth_details() if get_auth_details is not None else None
             if get_auth_details is not None:
-                # check_available() fails open on an unreadable/unknown auth
-                # probe so agent spawning isn't blocked; the widget must not
-                # report that same fail-open case as a confirmed login. Only
-                # a get_auth_details() payload counts as authenticated here.
+                # check_available() fails open on an unreadable auth probe, so agents still spawn. The widget must not
+                # show that as a confirmed login, so only a get_auth_details() payload counts.
                 result["authenticated"] = account is not None
             if account is not None:
                 account = {k: account[k] for k in _ACCOUNT_FIELDS if k in account}
@@ -692,14 +680,10 @@ _LLM_PROVIDER_LABELS: dict[str, str] = {
     "hybrid": "Hybrid (generic routing)",
 }
 
-# These three have no shared default model (see LLMConfig's cross-field
-# validator): an inactive candidate catalog entry can't construct a real
-# LLMConfig for them without one, so the catalog check bypasses LLMConfig
-# entirely and talks to the provider class directly (see _check_llm_candidate).
-# Must match sova/config/models.py:_VENDOR_MODEL_EXAMPLES exactly, as
-# _LLM_PROVIDER_LABELS/_RUNTIME_LABELS above must match the LLMConfig.provider
-# and AgentConfig.runtime Literals (all three pinned by
-# tests/test_connections_api.py::TestConnectionsAPI::test_catalog_tables_match_config).
+# These have no default model, so LLMConfig rejects an inactive candidate without one; the catalog check talks to the
+# provider class directly (see _check_llm_candidate). Must match sova/config/models.py:_VENDOR_MODEL_EXAMPLES, as
+# _LLM_PROVIDER_LABELS and _RUNTIME_LABELS must match the LLMConfig.provider and AgentConfig.runtime Literals (pinned by
+# tests/test_connections_api.py).
 _LLM_MODEL_REQUIRED = frozenset({"openai", "ollama", "vertex"})
 
 _RUNTIME_LABELS: dict[str, str] = {
@@ -708,10 +692,8 @@ _RUNTIME_LABELS: dict[str, str] = {
     "codex": "Codex",
 }
 
-# Placeholder passed to LiteLLMProvider for an inactive model-required
-# candidate's catalog readiness check: check_available() for openai/ollama/
-# vertex never reads self.model (it checks vendor credentials/connectivity
-# instead), so this value is never actually sent anywhere.
+# For an inactive candidate's readiness check. check_available() of openai, ollama and vertex never reads the model, so
+# this is never sent anywhere.
 _CATALOG_PLACEHOLDER_MODEL = "unconfigured"
 
 # Hard upper bound on how long a `claude auth login` subprocess may run
@@ -743,27 +725,14 @@ def _build_llm_candidate_provider(
 ) -> LLMProvider:
     """Construct the provider class for *provider_id* without going through LLMConfig.
 
-    ``create_provider(cfg.llm)`` takes the project's single, already-validated
-    ``LLMConfig``, which only ever describes the *active* provider. A catalog
-    entry for every other candidate needs the same ``check_available()``
-    contract without that validated object (openai/ollama/vertex require a
-    non-empty model at the ``LLMConfig`` level, which an inactive candidate
-    may not have), so this builds the provider class directly instead.
+    ``cfg.llm`` describes only the *active* provider, and an inactive candidate may have no model, which LLMConfig would
+    reject.
 
-    The resolved API key is scoped to ``(project_dir, provider_id)``, not the
-    project's currently-active provider: this lets an operator probe a
-    not-yet-active candidate's own previously-saved credential (issue #1148).
-
-    The legacy unscoped keyring entry and the plaintext database value are
-    both artifacts of whichever provider was active at the time they were
-    written (``cfg.llm.api_key`` is a single, unscoped database row, not
-    keyed by provider). Both are therefore only passed as fallbacks when
-    *provider_id* is the project's currently-active provider; an inactive
-    candidate (e.g. probing "openai" while "anthropic" is active) must
-    resolve purely from its own scoped keyring entry, never fall through to
-    a different vendor's leftover legacy/database credential (CodeRabbit,
-    issue #1148). The shared key is no such leftover: a project may opt in
-    to it before it activates OpenAI, so that probe reads it.
+    The API key is scoped to ``(project_dir, provider_id)``, so a candidate is probed with its own saved credential. The
+    legacy keyring entry and the plaintext database value belong to whichever provider was active when they were
+    written, so they are fallbacks for the active provider only: an inactive one must never use another vendor's
+    leftover key. The shared key is no such leftover, since a project may opt in to it before it activates OpenAI
+    (docs/architecture/provider-connections-candidate.md).
     """
     from sova.llm.keyring_store import resolve_secret, scoped_secret_name, shared_name_for
 
@@ -833,19 +802,10 @@ async def _check_runtime_candidate(runtime_id: str, cfg) -> dict:
 def _claude_cli_backend() -> Backend:
     """Return the backend a spawned Claude CLI child would actually route to.
 
-    Detected from that child's scrubbed environment, not this (parent) process's
-    raw ``os.environ``, for the same reason ``sova/llm/client.py:resolve_alias``
-    does it: ``sova.ipc.runtime``/``sova.llm.providers.claude_code`` strip
-    ``CLAUDE_CODE_USE_VERTEX``/``CLAUDE_CODE_USE_BEDROCK`` unless
-    ``agent.env_passthrough`` opts them back in, so a routing var set in the
-    server's own environment but never forwarded is not actual routing. Reading
-    the raw environment here would make the Connections page hide the
-    ``claude auth login`` button and tell the operator to refresh Google ADC on
-    a deployment whose CLI is really firstParty (CodeRabbit, PR #1106).
-
-    ``routing_env_vars_present()`` is a raw-``os.environ`` pre-check so the
-    config load behind ``configured_passthrough()`` is only paid when one of the
-    two vars is actually set.
+    Read from that child's scrubbed environment: a routing var in the server's own environment that
+    ``agent.env_passthrough`` does not forward is no routing, and would make the Connections page hide the
+    ``claude auth login`` button on a firstParty CLI. ``routing_env_vars_present()`` is a pre-check, so the config is
+    loaded only when one is set.
     """
     from sova.llm.backends import detect_backend, routing_env_vars_present
 
@@ -854,17 +814,11 @@ def _claude_cli_backend() -> Backend:
 
 
 async def get_connection_catalog(project_dir: Path, *, is_loopback_bind: bool = True) -> ConnectionCatalogResponse:
-    """List every supported LLM provider and agent runtime with its readiness state.
+    """List every supported LLM provider and agent runtime with its readiness state, for the Connections page.
 
-    Backs the Connections page. Every candidate is probed concurrently (each
-    ``check_available()`` is an independent CLI/network call), and a failing
-    candidate never prevents the others from reporting.
-
-    ``is_loopback_bind`` feeds ``reconnect_availability()`` so the page can
-    suppress/replace the `claude auth login` button when this dashboard
-    session cannot complete it. Defaults to ``True`` (today's assumed-local
-    behavior) for any caller that does not thread the dashboard's own bind
-    signal through.
+    Every candidate is probed concurrently, and a failing one never prevents the others from reporting.
+    ``is_loopback_bind`` decides whether the `claude auth login` button can work in this session
+    (``reconnect_availability()``).
     """
     from sova.llm import keyring_store
 
@@ -938,13 +892,9 @@ async def get_connection_catalog(project_dir: Path, *, is_loopback_bind: bool = 
 async def _build_llm_candidate_for_request(
     project_dir: Path, provider: str, model: str, api_base: str
 ) -> tuple[LLMProvider | None, dict | None]:
-    """Turn a (provider, model, api_base) request triple into a probe-ready provider.
+    """Turn a (provider, model, api_base) request into a probe-ready provider, as ``(provider, error)``.
 
-    Shared by validate_llm_candidate and test_llm_candidate: both reject the
-    same empty-model case for a model-required provider and report a
-    construction failure rather than raising. Returns ``(provider, None)`` on
-    success and ``(None, error)`` otherwise; *model* and *api_base* must
-    already be stripped.
+    One of the two is always None. *model* and *api_base* must already be stripped.
     """
     if provider in _LLM_MODEL_REQUIRED and not model:
         return None, {"ok": False, "reason": "missing_model", "detail": f"'{provider}' requires an explicit model"}
@@ -1001,11 +951,8 @@ async def validate_llm_candidate(project_dir: Path, provider: str, *, model: str
 def _model_id_variants(model: str) -> set[str]:
     """Spell *model* every way an enumeration source may report the same model.
 
-    The configured ``llm.model`` and the enumerated catalog do not always speak
-    the same dialect: litellm's Vertex AI IDs carry a ``vertex_ai/`` prefix the
-    Vertex publisher catalog does not (the same normalization
-    ``sova/llm/client.py:resolve_alias`` applies), and Ollama's tag list always
-    spells an untagged pull as ``<name>:latest``.
+    litellm's Vertex AI IDs carry a ``vertex_ai/`` prefix the Vertex publisher catalog does not, and Ollama lists an
+    untagged pull as ``<name>:latest``.
     """
     bare = model.removeprefix("vertex_ai/")
     return {model, bare, f"{model}:latest", f"{bare}:latest"}
@@ -1014,15 +961,9 @@ def _model_id_variants(model: str) -> set[str]:
 async def _unknown_model_hint(candidate: LLMProvider, provider: str, model: str) -> str:
     """Return a hint when *model* is absent from the vendor's enumerated catalog, else "".
 
-    Advisory, never a rejection. ``list_available_models()`` is best-effort
-    discovery that falls back to ``CURATED_MODELS`` (four Anthropic IDs) when
-    no vendor source is configured at all, which is the normal case for plain
-    OpenAI with no ``api_base``. Treating that answer as authoritative rejected
-    every documented openai/ollama/vertex config outright
-    (``llm.model="gpt-5"`` is not in the curated Anthropic list), so an
-    operator could never activate the three providers that require a model.
-    Entries sourced ``"curated"`` are therefore dropped, which turns the
-    fallback into "nothing to compare against" rather than a wrong answer.
+    Advisory, never a rejection: without a vendor source (plain OpenAI) ``list_available_models()`` falls back to the
+    curated Anthropic IDs, and trusting those would reject every documented openai, ollama and vertex config. Entries
+    sourced ``"curated"`` are therefore dropped (docs/architecture/provider-connections-candidate.md).
     """
     try:
         models = await candidate.list_available_models()
@@ -1037,22 +978,9 @@ async def _unknown_model_hint(candidate: LLMProvider, provider: str, model: str)
 async def activate_llm_candidate(project_dir: Path, provider: str, *, model: str = "", api_base: str = "") -> dict:
     """Persist *provider* as llm.provider, but only after it re-validates clean.
 
-    All three keys are written with exactly what the card submitted, including
-    an empty model or api_base: skipping an empty value would leave the old
-    vendor's pin behind, so switching from openai (``llm.model="gpt-5"``) to
-    anthropic would build an ``AnthropicAPIProvider(model="gpt-5")`` that fails
-    on every call. Both readers of ``llm.model`` fall back when it is empty
-    (``cost_service`` to ``agent.model``, ``reviewer`` to its own default), so
-    clearing it is safe.
-
-    All three keys are written in a single, all-or-nothing DB transaction via
-    ``store.update_config_many()`` instead of three sequential
-    ``update_config()`` calls: the combined resulting config is validated
-    once, so there is no write-order dependency between a model-required
-    target needing its model set first and a clear of llm.model needing the
-    provider switched first, and a failure partway through the write can
-    never leave a partial mix of the old provider plus the new model
-    persisted (issue #1148).
+    All three keys are written as submitted, empty ones included: skipping one would leave the old vendor's value
+    behind, and ``AnthropicAPIProvider(model="gpt-5")`` fails on every call. They go in one transaction, validated
+    together, so no order of writes matters and a failure leaves no mix of old provider and new model.
     """
     validation = await validate_llm_candidate(project_dir, provider, model=model, api_base=api_base)
     if not validation["ok"]:
@@ -1068,11 +996,8 @@ async def activate_llm_candidate(project_dir: Path, provider: str, *, model: str
     if "error" in result:
         return {"status": "error", "reason": "persist_failed", "detail": result["error"]}
 
-    # Unlike POST /settings/config (which dispatches to _reload_all_configs()
-    # on every write), this path writes straight through update_config_many()
-    # and must reload the in-process provider itself: otherwise the running
-    # server keeps serving LLM calls through the old provider until an
-    # unrelated settings write happens to touch the llm.* prefix.
+    # Unlike POST /settings/config, this path reloads nothing on its own, so the running server would keep calling the
+    # old provider.
     from sova.llm.client import reload_provider_async
 
     cfg = await asyncio.to_thread(load_config, project_dir)
@@ -1085,14 +1010,9 @@ async def activate_llm_candidate(project_dir: Path, provider: str, *, model: str
 async def test_llm_candidate(project_dir: Path, provider: str, *, model: str = "", api_base: str = "") -> dict:
     """Run one real, billable invoke() call against a candidate LLM provider.
 
-    Distinct from validate_llm_candidate (a free check_available() probe):
-    this is the one action in the Connections page explicitly labeled as
-    spending money, never triggered implicitly by validate or activate.
-
-    Rejects an unknown provider for the same reason validate_llm_candidate
-    does, and more urgently: without the check, an id outside the catalog falls
-    through ``_build_llm_candidate_provider``'s LiteLLM branch and reaches a
-    real, billable invoke() against the caller-supplied api_base.
+    The one action of the Connections page labeled as spending money, never triggered by validate or activate. An
+    unknown provider is rejected: an id outside the catalog would fall through to LiteLLM and reach a billable call
+    against the caller's own api_base.
     """
     if provider not in _LLM_PROVIDER_LABELS:
         return {"ok": False, "reason": "unknown_provider", "detail": f"Unknown provider: {provider!r}"}
@@ -1166,13 +1086,8 @@ async def activate_runtime_candidate(project_dir: Path, runtime: str) -> dict:
 def _is_headless_environment() -> bool:
     """Return True when this server process has no display to open a browser on.
 
-    POSIX convention only: a GUI session sets ``DISPLAY`` (X11) or
-    ``WAYLAND_DISPLAY`` (Wayland), and ``BROWSER`` is an explicit operator
-    override for either. Always False on Windows/macOS, where that
-    convention does not apply and no equivalent headless signal is checked.
-    A separate function (rather than inlined in ``reconnect_availability``)
-    so tests can patch this one signal directly, the same way
-    ``_claude_cli_backend`` is mocked for the routing-backend signal.
+    POSIX only: a GUI session sets ``DISPLAY`` or ``WAYLAND_DISPLAY``, and ``BROWSER`` is an operator's override. Always
+    False on Windows and macOS, where no equivalent signal is checked.
     """
     if sys.platform in ("win32", "darwin"):
         return False
@@ -1182,29 +1097,12 @@ def _is_headless_environment() -> bool:
 def reconnect_availability(*, is_loopback_bind: bool, flow: str = "claude") -> ReconnectAvailability:
     """Determine whether a CLI-owned reconnect flow (`claude auth login` by default) can run.
 
-    Combines three independent signals (issue #1148, design decision 4): the
-    dashboard's own loopback-only bind (the same ``app.state.is_loopback_bind``
-    signal ``sova/dashboard/security.py`` uses to distinguish local from
-    remote access), whether this server process itself has any browser to
-    open (POSIX with neither ``DISPLAY`` nor ``WAYLAND_DISPLAY`` set and no
-    ``BROWSER`` override; always assumed available on non-POSIX, where that
-    convention does not apply), and the absence of ``CLAUDE_CODE_USE_VERTEX``/
-    ``CLAUDE_CODE_USE_BEDROCK`` routing on the Claude CLI child this process
-    would actually spawn (``_claude_cli_backend()``, already environment-aware
-    rather than reading this process's raw ``os.environ``). A browser-based
-    `claude auth login` cannot complete from a non-loopback dashboard session
-    (the browser opens on the server's own machine, not the operator's) or a
-    headless server process (an SSH session or container bound to loopback
-    still has no display to open a browser on), and it is not how a Vertex-
-    or Bedrock-routed CLI authenticates at all.
+    A browser login opens on the server's own machine, so it cannot complete from a non-loopback dashboard session or on
+    a headless server, whatever the flow. A Claude CLI routed through Vertex or Bedrock does not sign in that way at
+    all; that check is for the ``claude`` flow only.
 
-    The loopback and headless checks apply to every flow; the Vertex and Bedrock restriction is
-    specific to the ``claude`` flow, so ``gh`` and ``google`` skip it.
-
-    Returns ``{"can_reconnect": bool, "reason": "" | "non_loopback" |
-    "headless" | "vertex_routed" | "bedrock_routed", "detail": str}`` so the
-    frontend can suppress the login button and show accurate guidance
-    instead of a button that can never succeed.
+    Returns ``{"can_reconnect", "reason": "" | "non_loopback" | "headless" | "vertex_routed" | "bedrock_routed",
+    "detail"}``, so the page shows guidance instead of a button that can never succeed.
     """
     from sova.llm.backends import Backend
 
@@ -1419,24 +1317,17 @@ class _ReconnectSession:
     detail: str = ""
     # The gh one-time code, held in memory only while running: never logged, cleared on every terminal state.
     code: str = ""
-    # Strong reference to the _watch_reconnect task. asyncio only holds a weak
-    # one, so without this the watcher can be garbage-collected mid-wait,
-    # leaving status pinned at "running" forever: get_reconnect_status() would
-    # never report an outcome and start_reconnect()'s single-flight check would
-    # reject every later reconnect for this project.
+    # A strong reference: asyncio holds only a weak one, and a watcher collected mid-wait would leave status at
+    # "running" forever and block every later reconnect.
     watcher: asyncio.Task | None = None
     reader: asyncio.Task | None = None
 
 
-# Keyed by (flow, resolved project dir string). A session is present for as long as a
-# reconnect has ever been started for that flow and project (including after it
-# finished), so get_reconnect_status() can report the terminal outcome once
-# instead of going back to "idle" the instant the subprocess exits.
+# Keyed by (flow, resolved project dir). A finished session stays, so get_reconnect_status() can report its outcome
+# instead of going back to "idle".
 _reconnect_sessions: dict[tuple[str, str], _ReconnectSession] = {}
-# One lock per flow guards the check-then-insert in start_reconnect() so two concurrent calls
-# for the same flow and project can never both pass the "no session running" check and
-# each spawn a subprocess. Held only for that brief check-and-insert, not for the
-# subprocess's lifetime. Different flows are independent credentials and may run together.
+# One lock per flow for the check-then-insert in start_reconnect(), so two calls cannot both spawn. Held only for that,
+# not while the subprocess runs. Different flows may run together.
 _flow_start_locks: dict[str, asyncio.Lock] = {name: asyncio.Lock() for name in _FLOWS}
 
 
@@ -1520,18 +1411,9 @@ async def _await_reconnect_outcome(session: _ReconnectSession, project_dir: Path
 async def start_reconnect(project_dir: Path, *, is_loopback_bind: bool = True, flow: str = "claude") -> dict:
     """Start a CLI-owned login subprocess (claude, gh or google) for local reconnect.
 
-    Single-flight per project and flow: a second call while one is already running is
-    rejected rather than spawning a duplicate subprocess. No login token is
-    ever read by SOVA; only the subprocess's exit code is observed (plus the gh
-    one-time code, which GitHub intends to be shown to the user), and the
-    real post-login state is re-derived afterward by the flow's own probe.
-
-    Rejected up front, before ever spawning a subprocess, when the flow's check
-    reports this session cannot complete it (a non-loopback dashboard bind, a
-    headless server, a missing CLI, or flow-specific gating such as a Vertex or
-    Bedrock-routed Claude CLI or a missing google_credentials.json): see
-    ``reconnect_availability()`` for why a browser-based login cannot succeed
-    in those cases (issue #1148).
+    Single-flight per project and flow. SOVA never reads a login token, only the exit code (and gh's one-time code,
+    which is meant to be shown); the real state is then read by the flow's own probe. A session that cannot complete the
+    flow is rejected before anything is spawned (``reconnect_availability()``).
     """
     spec = _FLOWS[flow]
     availability = await spec.check(project_dir, is_loopback_bind)

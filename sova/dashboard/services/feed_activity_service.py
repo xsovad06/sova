@@ -1,33 +1,17 @@
 """The activity feed's narration: what happened today, what needs the user, and how past periods went.
 
-A read model over ``task_runs`` and today's ``feed_events``, built per request for one project and time zone. It adds
-no state of its own: a group's state and rounds come from the run history (``work_history_service``), and every
-sentence from ``feed_narration``. No model is called.
+A read model over ``task_runs`` and today's ``feed_events``, built per request for one project and time zone. It adds no
+state, calls no model, and words everything itself (``feed_narration``), headings included, so the client words nothing
+(docs/architecture/conversation-activity-cockpit.md). The rules an edit could break:
 
-``build_activity()`` returns ``{"generated_at", "tz", "today", "attention", "background", "background_summary",
-"periods", "empty_today_text", "labels"}``:
-
-- ``today``: one entry per issue (else PR, else lone run) with activity today, newest first, with today's cost. A
-  run still going reads as in progress; otherwise the line follows the group's state. A group that needs the user is
-  in ``attention``; it keeps a ``today`` line only for a finished run of another kind earlier today, and that line
-  never mentions what needs the user.
-- ``attention``: what waits on the user (a failed run, a spec to approve, a review budget that ran out, a run the
-  watchdog killed), one per issue, each with the handoff action that answers it when one is known. It is not limited
-  to today: a failure, an approval wait or a watchdog kill stays until a newer run settles it (looking back
-  ``_ATTENTION_DAYS``, the one explicit expiry: an unsettled need older than that is no longer offered), so it does
-  not vanish at midnight. A group in it keeps a ``today`` line only for a finished run of another kind, worded as
-  what that run did, never as where the group stands. An identity names the kind, the group and the run (or PR) it is
-  about, so a new failure is a new line. A run row left "running" by a crash for longer than ``_STALE_RUN_AFTER`` is
-  not in progress, so it neither reads as working nor hides what needs the user.
-- ``today`` also holds one line per action a user confirmed from a feed conversation today (feed category
-  ``conversation``, keyed ``event:<id>``), worded by the event itself, shown failed when the action failed, and
-  linked to its issue when it names one.
-- ``background``: today's events that are not about one issue, counted by kind.
-- ``labels``, ``background_summary`` and ``empty_today_text``: the section headings, the fold heading and the quiet-day
-  line, so the client words nothing itself. A period's label and sentence come from ``feed_narration`` too.
-- ``periods``: yesterday, earlier this week, the last weeks and the months before, from ``task_runs`` (so months
-  older than the feed events' retention still have lines). Day and week edges are local midnights, so a daylight
-  saving change never shifts a count by an hour.
+- A group that needs the user is in ``attention``, whatever the day: the need stays until a newer run settles it or
+  ``_ATTENTION_DAYS`` passed, so it does not vanish at midnight. It keeps a ``today`` line only for a finished run of
+  another kind, worded as what that run did, never as what needs the user.
+- An attention identity names the kind, the group and the run (or PR), so a new failure is a new line.
+- A row left "running" by a crash for longer than ``_STALE_RUN_AFTER`` is not in progress, so it neither reads as
+  working nor hides what needs the user.
+- ``periods`` come from ``task_runs``, so months older than the feed events' retention still have lines. Day and week
+  edges are local midnights, so a daylight saving change never shifts a count.
 """
 
 from __future__ import annotations
@@ -120,11 +104,9 @@ _NO_RUN_WINS = sys.maxsize
 _ORPHAN_KILL_AFTER = timedelta(days=2)
 
 _periods_cache: dict[tuple[str, str, date], tuple[float, list[dict]]] = {}
-# The work items held for the user (_HELD_STATES), as last read from the snapshot, per project. The snapshot is
-# dropped by any write that changes it and absent before its first build; a need that is still true must not vanish
-# then.
-# Process state: with more than one worker process each keeps its own copy, so a need whose snapshot was dropped in
-# one worker only can flip between requests. The dashboard server is one process per project.
+# The work items held for the user (_HELD_STATES), as last read from the snapshot, per project. Any write that changes
+# the snapshot drops it, and a need that is still true must not vanish then. Process state: with more than one worker
+# process a need could flip between requests, but the dashboard server is one process.
 _last_held: dict[str, list[dict]] = {}
 # The work item states no agent moves on, and the kind of need each one is.
 _HELD_STATES = {

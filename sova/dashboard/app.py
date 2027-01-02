@@ -1,10 +1,4 @@
-"""SOVA Dashboard: FastAPI app factory.
-
-Supports two modes:
-- Single-project: `create_app(project_dir=Path(...))` (current behavior)
-- Multi-project: `create_app(multi_project=True)` (uses project registry)
-- Auto-detect: `create_app()`, multi if registry has projects, else single (CWD)
-"""
+"""SOVA Dashboard: FastAPI app factory, for one project or for every registered one (the hub)."""
 
 from __future__ import annotations
 
@@ -178,10 +172,8 @@ _SWEEP_WRITE_RETRY_DELAY = 3.0
 _APP_THEME_COLOR = "#1e1e2e"
 _APP_BACKGROUND_COLOR = "#181825"
 
-# CDN hosts pinned (exact version + integrity hash) by invariants/cdn-integrity.sh.
-# 'unsafe-inline' is required because templates use inline <script> blocks (Jinja-
-# interpolated data) and inline onclick handlers extensively; tightening this to a
-# nonce/hash scheme is a template-by-template rewrite out of scope for this change.
+# The CDN hosts invariants/cdn-integrity.sh pins. 'unsafe-inline' is required: the templates use inline <script> blocks
+# and onclick handlers (docs/security-guidelines.md, "Dashboard Security Model").
 _CSP_CDN_HOSTS = "https://cdn.jsdelivr.net https://cdnjs.cloudflare.com"
 _CONTENT_SECURITY_POLICY = (
     "default-src 'self'; "
@@ -312,11 +304,8 @@ def _start_review_request_loops(resolved: Path, cfg: ProjectConfig, *, is_multi:
 def _load_config_or_fail(project_path: Path) -> ProjectConfig:
     """Load the primary dashboard config, exiting with a readable message on failure.
 
-    Mirrors the CLI's `main()` callback (sova/cli/app.py): RuntimeError
-    (load_config() rejected the merged config), ValueError (unknown provider
-    or runtime type), and ImportError (the provider's optional extra is not
-    installed) are all configuration problems, not bugs, so none of them
-    should surface as an unhandled ASGI startup traceback.
+    As in the CLI's `main()` callback: a rejected config, an unknown provider or runtime, and a provider whose optional
+    extra is not installed are configuration problems, not bugs, so none of them may end in a startup traceback.
     """
     try:
         return load_config(project_path)
@@ -575,10 +564,8 @@ _last_connectivity_probe_at: float = 0.0
 async def _maybe_probe_connectivity() -> None:
     """Probe network reachability, rate-limited to _CONNECTIVITY_PROBE_INTERVAL.
 
-    Rides the existing liveness sweep rather than taking a lifespan task of its
-    own, so it needs no entry in the _shutdown_tasks() cancellation contract.
-    The probe is a DNS lookup, so running it on the 5s sweep's back is cheap;
-    the interval gate exists to keep it off the resolver every five seconds.
+    Rides the liveness sweep, so it needs no lifespan task and no entry in _shutdown_tasks(). The probe is a DNS lookup;
+    the gate keeps it off the resolver every five seconds.
     """
     global _last_connectivity_probe_at
 
@@ -616,11 +603,9 @@ async def _liveness_sweep_loop(project_dir: Path | None, is_multi: bool) -> None
 async def _periodic_recovery_loop(project_dir: Path | None, is_multi: bool) -> None:
     """Run recover_stale_runs periodically (every 5 minutes) to catch zombie runs.
 
-    Complements the fast liveness sweep (5s) which only handles the simple dead-PID
-    case. recover_stale_runs additionally checks handoff files and PR merge status
-    to decide between "done" and "interrupted" outcomes. Each pass also gives every
-    project its once-a-day upkeep (``maintenance_service.run_daily_upkeep``: the daily
-    database backup and the retention cleanups), each project with its own config.
+    The 5s liveness sweep only sees a dead PID; recover_stale_runs also reads handoff files and the PR's merge status to
+    decide between "done" and "interrupted". Each pass also gives every project its once-a-day upkeep
+    (``maintenance_service.run_daily_upkeep``) with its own config.
     """
     daemon_health.loop_started(None, daemon_health.RECOVERY, interval_s=_RECOVERY_INTERVAL)
     while True:
@@ -654,12 +639,8 @@ async def _periodic_recovery_pass(d: Path) -> bool:
     recovered = kept_up = False
     try:
         interrupted = await recover_stale_runs(d)
-        # Strictly after recover_stale_runs: that is what moves a
-        # zombie row into a terminal status, and self-heal eligibility
-        # is evaluated on terminal status. Riding this loop rather than
-        # taking a lifespan task of its own also gets multi-project
-        # iteration and shutdown cancellation for free, and works for
-        # dashboard-only users who run no supervisor daemon.
+        # Strictly after recover_stale_runs, which moves a zombie row into the terminal status self-heal eligibility is
+        # judged on (docs/architecture/network-self-heal.md).
         resumed = await attempt_network_self_heal(d)
         recovered = interrupted is not None and resumed is not None
     except asyncio.CancelledError:
@@ -818,10 +799,8 @@ def _check_scheduler_health(project_dir: Path) -> str | None:
     pid_path = project_dir / ".claude" / "sova-server.pid"
     if not pid_path.exists():
         return None
-    # Read and check liveness inline rather than via read_pid_file(): that helper
-    # unlinks the PID file when the process is dead, which would make this probe
-    # non-idempotent (a persistently-dead scheduler would report "fail" once and
-    # then flip to 200, check skipped, forever after the file is gone).
+    # Not read_pid_file(): that unlinks the file of a dead process, so a scheduler that stays dead would be reported as
+    # "fail" once and then read as never installed.
     try:
         pid = int(pid_path.read_text(encoding="utf-8").strip())
         if pid <= 0:
@@ -870,10 +849,9 @@ def _shared_database_handler(request: Request, exc: Exception) -> Response:
 def _import_error_handler(request: Request, exc: Exception) -> Response:
     """Turn an ImportError that escapes a route into a 503 that says to restart.
 
-    Python imports modules lazily, so a server started before a ``git pull`` fails here once a request
-    first touches a module the new checkout changed. Any ImportError gets the same wording, since it
-    cannot be told apart from a genuine missing dependency; the SHA pair is logged, never returned,
-    so the logs still distinguish the two.
+    Python imports lazily, so a server started before a ``git pull`` fails here once a request first touches a changed
+    module. That cannot be told apart from a missing dependency, so both get the same wording; the SHA pair is logged,
+    never returned.
     """
     staleness = get_code_staleness()
     log.error(
@@ -894,15 +872,12 @@ def _import_error_handler(request: Request, exc: Exception) -> Response:
 def _project_not_resolved_handler(request: Request, exc: Exception) -> Response:
     """An unresolved project answers with a fixed 404 or 503 only when that is what happened, else a 500.
 
-    A hub request for a ``/p/{slug}/`` no registered project answers is a 404 (the client named it). A single-project
-    server started without a project has none to act on: a configuration state, answered 503
-    ``No project is configured for this dashboard`` and logged at warning, so a client can tell it from a server
-    fault. Anywhere else (a server with a startup project whose code forgot to pass ``project_dir`` to
-    ``get_session()``, or a hub route outside ``/p/``) it is a server bug: logged with its traceback and answered
-    with the catch-all's fixed 500.
+    A hub request for an unregistered ``/p/{slug}/`` is a 404, since the client named it. A single-project server
+    started without a project has none to act on: a configuration state, so a 503 logged at warning. Anywhere else it is
+    a server bug (code that forgot to pass ``project_dir``), logged with its traceback and answered like the catch-all.
 
-    ``app.state.multi_project`` is read directly, as ``sova.dashboard.project`` does, so an app without it fails
-    loudly rather than being taken for a single-project server.
+    ``app.state.multi_project`` is read directly, so an app without it fails loudly instead of passing for a
+    single-project server.
     """
     multi_project = request.app.state.multi_project
     if multi_project and request.url.path.startswith("/p/"):
@@ -921,16 +896,13 @@ def _editor_unavailable_handler(_request: Request, exc: EditorUnavailableError) 
 
 
 async def _unhandled_exception_handler(request: Request, exc: Exception) -> Response:
-    """Log any exception no route handled and answer with a fixed 500 body.
+    """Log any exception no route handled and answer with a fixed 500 body, which never carries exception text.
 
-    Routes let unexpected failures propagate instead of each catching, logging and re-raising an
-    ``HTTPException``. More specific handlers (``HTTPException``, request validation, rate limiting,
-    the registry and import errors) are dispatched first, so this only sees genuinely unexpected
-    failures. The body never carries exception text; the traceback goes to the log only.
+    More specific handlers run first, so this only sees genuinely unexpected failures
+    (docs/error-handling-guidelines.md, "Dashboard Route Failures").
 
-    ``async`` on purpose: ``ServerErrorMiddleware`` awaits an async handler inside its ``except`` block, where
-    ``sys.exc_info()`` is set, so ``exc_info=True`` logs the traceback (a sync handler would run in a threadpool
-    where it is empty).
+    ``async`` on purpose: a sync handler would run in a threadpool, where ``sys.exc_info()`` is empty and
+    ``exc_info=True`` logs no traceback.
     """
     log.error(
         "dashboard.unhandled_exception",
@@ -952,16 +924,11 @@ def create_app(
 ) -> FastAPI:
     """Create and configure the SOVA dashboard FastAPI app.
 
-    Args:
-        project_dir: Explicit project directory (forces single-project mode).
-        multi_project: Force multi-project mode. None = auto-detect.
-        host: Bind host, used to scope the CSRF/origin guard (see `sova.dashboard.security`).
-            Falls back to `SOVA_DASHBOARD_HOST` (set by the `--reload` uvicorn factory-string
-            path, which cannot receive direct kwargs), then "127.0.0.1".
-        port: Bind port, used the same way. Falls back to `SOVA_DASHBOARD_PORT`, then
-            `dashboard.port` from config.
-        verbose_log: Show every log event on the terminal, not only what matters. Falls back to
-            `SOVA_DASHBOARD_VERBOSE` (the `--reload` path), then False.
+    *multi_project* None detects the mode: one project when *project_dir* (or ``SOVA_DASHBOARD_PROJECT``) is given, else
+    the hub when the registry has projects, else one project in the working directory. *host* and *port* scope the
+    CSRF/origin guard (see `sova.dashboard.security`). They and *verbose_log* fall back to ``SOVA_DASHBOARD_*``
+    variables, because uvicorn's ``--reload`` path cannot pass arguments, then to 127.0.0.1, ``dashboard.port`` and
+    False.
     """
     register_dashboard_run_hooks()
     if verbose_log is None:
@@ -1220,11 +1187,9 @@ def create_app(
     # login. Empty (the default) leaves every set exactly as a plain loopback bind builds it.
     proxy_origins = tuple(cfg.dashboard.proxy_origins)
     app.state.allowed_origins = build_allowed_origins(host, port, proxy_origins)
-    # A wildcard bind (0.0.0.0, ::) has no computable allowed-origin entry a real
-    # browser could ever send, so it fails closed even with a secret configured
-    # (see is_wildcard_host docstring in sova/dashboard/security.py).
-    # A secret too weak to key the signed token's HMAC (an opt-in value such as "1" from before issue
-    # #1568, when only its presence was checked) fails closed like a missing one.
+    # A browser never sends a wildcard bind's own address as Origin, so such a bind fails closed even with a secret (see
+    # is_wildcard_host). A secret too weak to key the HMAC (an opt-in value such as "1" from before #1568) fails closed
+    # like a missing one.
     weak_secret = bool(cfg.dashboard.csrf_secret) and not is_strong_csrf_secret(cfg.dashboard.csrf_secret)
     app.state.csrf_fail_closed = not app.state.is_loopback_bind and (
         is_wildcard_host(host) or not cfg.dashboard.csrf_secret or weak_secret
@@ -1247,16 +1212,12 @@ def create_app(
         cfg.dashboard.csrf_secret if not app.state.is_loopback_bind and not app.state.csrf_fail_closed else ""
     )
 
-    # Host header validation (Starlette's TrustedHostMiddleware). A wildcard bind has
-    # no single derivable host (the browser sends the server's real LAN IP/hostname,
-    # never the literal wildcard), so there is nothing meaningful to allowlist here.
-    # A wildcard bind is fail-closed, and the `refuse_when_fail_closed` middleware below refuses
-    # every request there but the status probes and the independently authenticated machine endpoints
-    # (`is_fail_closed_exempt`), pages included, so a spoofed Host (e.g. DNS rebinding) reaches nothing
-    # that renders project data.
+    # Host header validation. A wildcard bind has no single host to allowlist; it is fail-closed, and
+    # `refuse_when_fail_closed` below refuses every request there but the exempt ones, so a spoofed Host (DNS rebinding)
+    # reaches nothing that renders project data.
     #
-    # The test harness's transport hosts ("test" for httpx's base_url="http://test", "testserver" for
-    # Starlette's TestClient) are trusted only when tests/conftest.py sets HARNESS_TRUSTED_HOSTS.
+    # The test harness's hosts ("test", "testserver") are trusted only when tests/conftest.py sets
+    # HARNESS_TRUSTED_HOSTS.
     trusted_hosts = (
         ["*"] if is_wildcard_host(host) else [*build_allowed_hosts(host, proxy_origins), *HARNESS_TRUSTED_HOSTS]
     )
@@ -1265,11 +1226,10 @@ def create_app(
     app.add_middleware(CsrfCookieRefreshMiddleware)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=trusted_hosts)
 
-    # Installed whatever proxy_origins holds, and added after TrustedHostMiddleware so it runs before
-    # it: the later @app.middleware layers still add the security headers to its 403. With no proxy
-    # origin the login allowlist is empty, so a request carrying a proxy marker header is refused
-    # whatever login it sends (an operator who clears proxy_origins while Serve still forwards turns
-    # remote access off). The allowlist is read once here, from the start directory's config.
+    # Always installed, and added after TrustedHostMiddleware so it runs before it. Without a proxy origin the login
+    # allowlist is empty, so a request with a proxy marker header is refused whatever login it sends: clearing
+    # proxy_origins while Serve still forwards turns remote access off. Read once here, from the start directory's
+    # config.
     app.add_middleware(
         ProxyIdentityMiddleware,
         proxy_hosts=proxy_hostnames(proxy_origins),
@@ -1370,13 +1330,10 @@ def create_app(
     async def refuse_when_fail_closed(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
     ) -> Response:
-        """Refuse every request on a fail-closed bind, pages included, but the exempt ones.
+        """Refuse every request on a fail-closed bind, pages included, but the exempt ones (`is_fail_closed_exempt`).
 
-        The CSRF guard already refuses the API routers there, but a page renders server-side data
-        (the hub lists every registered project path), so a page must not render either. The status
-        probes, the agent cards and the machine endpoints that carry their own authentication (MCP, the A2A
-        cancel route) stay reachable (`is_fail_closed_exempt`). Read per request, not at startup, so the
-        decision always follows `app.state.csrf_fail_closed`.
+        The CSRF guard covers only the API routers there, and a page renders project data too (the hub lists every
+        registered path). Read per request, so the decision always follows `app.state.csrf_fail_closed`.
         """
         if getattr(request.app.state, "csrf_fail_closed", False) and not is_fail_closed_exempt(request.url.path):
             return JSONResponse({"detail": FAIL_CLOSED_DETAIL}, status_code=403)
@@ -1386,11 +1343,8 @@ def create_app(
     async def static_cache_headers(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
         """Make the browser revalidate every static asset instead of reusing it blind.
 
-        `no-cache` still caches, but checks the ETag first (a bodiless 304 when unchanged).
-        A `max-age` window let a page served after a restart run the JS cached from
-        before it: the page carried a fresh CSRF cookie while the stale script lacked
-        the code that echoes it, so every mutating call was rejected. On a loopback
-        dashboard one conditional request per asset is cheaper than that failure.
+        Never a `max-age`: after a restart a page with a fresh CSRF cookie ran cached JS that lacked the code to echo
+        it, so every mutating call was rejected. `no-cache` still caches, and costs one conditional request per asset.
         """
         response = await call_next(request)
         if request.url.path.startswith("/static/") and response.status_code < 400:
@@ -1401,10 +1355,8 @@ def create_app(
     async def security_headers(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
         """Browser-enforced defense in depth, independent of the CSRF/origin guard.
 
-        None of these authenticate a caller; they narrow what a successfully
-        injected or framed page can do. Content-Type-Options and Frame-Options
-        apply to every response (including errors), unlike Cache-Control above
-        which is static-asset-specific.
+        None of these authenticate a caller; they narrow what an injected or framed page can do. They go on every
+        response, errors included.
         """
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
@@ -1416,12 +1368,9 @@ def create_app(
     templates = Jinja2Templates(directory=BASE / "templates")
 
     def _awareness_nav_enabled() -> bool:
-        """Jinja global: gate the Briefing nav item on `awareness.enabled`.
+        """Jinja global: show the Briefing nav item only for a project that has `awareness.enabled`.
 
-        Reads the request-scoped project (set by ProjectContextMiddleware in
-        multi-project mode, or the single-project default otherwise) so the
-        nav link only appears for a project that actually has awareness
-        configured, rather than always showing a page that renders empty.
+        Reads the request-scoped project, so the hub decides it per project.
         """
         from sova.config.context import get_project_dir as _get_ctx_project_dir
 
@@ -1496,11 +1445,8 @@ def _setup_single_project(
     # Page routes
     @app.get("/")
     async def home(request: Request) -> RedirectResponse:
-        # Non-permanent: unlike /dashboard and /overview below, "/" is a real
-        # route in multi-project mode too (the Fleet Manager home page), and
-        # the mode is re-detected on every launch. A cached 301 here would
-        # keep sending a browser to "/work" after a restart into
-        # multi-project mode, where bare "/work" is never registered.
+        # Not permanent: in multi-project mode "/" is a real page, and the mode is detected on every launch. A cached
+        # 301 would keep sending the browser to "/work", which the hub never registers.
         return RedirectResponse(url=_WORK_URL, status_code=307)
 
     _register_page_routes(app, templates)
@@ -1636,10 +1582,7 @@ def _setup_multi_project(app: FastAPI, templates: Jinja2Templates) -> None:
     # Project-scoped page routes (new)
     @app.get("/p/{slug}")
     async def project_redirect(slug: str) -> RedirectResponse:
-        # Non-permanent like "/" above: this is the live project entry point
-        # (home.html and base.html's sidebar logo both link here), not a
-        # retired URL, so a cached 301 would survive any later change to
-        # what this route redirects to.
+        # Not permanent: this is the live entry point of a project, and a cached 301 would survive any later change.
         return RedirectResponse(url=f"/p/{slug}/work", status_code=307)
 
     @app.get("/p/{slug}/briefing", responses=_UNKNOWN_PROJECT_RESPONSE)
@@ -2010,16 +1953,12 @@ def _register_page_routes(app: FastAPI, templates: Jinja2Templates) -> None:
 def _register_api_routers(app: FastAPI, *, prefix: str) -> None:
     """Register API routers under the given prefix.
 
-    Every router gets ``require_same_origin_csrf`` applied here rather than opted
-    into per mutating route: the guard self-exempts safe methods (GET/HEAD/OPTIONS),
-    so this covers every mutating route a router carries by construction, including
-    one added later with no per-route annotation. The sole exception is ``mcp.router``
-    (its own bearer-token scheme already authenticates every call, and `/mcp` is a
-    single JSON-RPC POST endpoint a browser page is not meant to call with a cookie).
+    Every router gets ``require_same_origin_csrf`` here instead of per route, so a mutating route added later is covered
+    by construction; the guard exempts safe methods itself. The sole exception is ``mcp.router``: its bearer token
+    authenticates every call, and no browser page calls it with a cookie.
 
-    ``dashboard.rate_limit_per_minute`` is applied the same way, ahead of the CSRF guard so
-    a rejected request still counts, and on ``mcp.router`` too (every local agent shares the
-    loopback key there); only the websocket router goes without it (sova/dashboard/rate_limit.py).
+    The rate limit is applied the same way, ahead of the CSRF guard so that a rejected request still counts, and on
+    ``mcp.router`` too. Only the websocket router goes without it (sova/dashboard/rate_limit.py).
     """
     rate_limit_dep = Depends(rate_limit_dependency(prefix))
     guard_deps = [rate_limit_dep, Depends(require_same_origin_csrf)]
@@ -2038,10 +1977,8 @@ def _register_api_routers(app: FastAPI, *, prefix: str) -> None:
     app.include_router(setup.router, prefix=prefix, dependencies=guard_deps)
     app.include_router(setup.project_router, prefix=prefix, dependencies=guard_deps)
     app.include_router(agents.router, prefix=prefix, dependencies=guard_deps)
-    # agents.ws_router carries only the /ws/agents/status websocket route: the CSRF
-    # dependency expects an HTTP Request, which FastAPI cannot supply to a websocket
-    # handler, so that one route is split onto its own router and checks the handshake
-    # Origin itself (validate_websocket_origin in sova/dashboard/security.py).
+    # FastAPI cannot give a websocket handler the HTTP Request the CSRF dependency needs, so this one route has a router
+    # of its own and checks the handshake Origin itself (validate_websocket_origin).
     app.include_router(agents.ws_router, prefix=prefix)
     app.include_router(work.router, prefix=prefix, dependencies=guard_deps)
     app.include_router(issues.router, prefix=prefix, dependencies=guard_deps)
@@ -2066,11 +2003,9 @@ def _register_api_routers(app: FastAPI, *, prefix: str) -> None:
 def _register_a2a_routes(app: FastAPI, *, prefix: str) -> None:
     """Register A2A protocol endpoints: Agent Card discovery + task management.
 
-    The /.well-known/agent.json endpoint is at the root (A2A spec).
-    Task management endpoints are under ``{prefix}/a2a``: ``/a2a`` on a single-project
-    server, ``/p/{slug}/a2a`` on a multi-project one, so every task read or
-    cancel resolves the project from the URL like the rest of the scoped API.
-    Both are gated behind the a2a.enabled config flag.
+    The card of ``/.well-known/agent.json`` is at the root, as the A2A spec requires; the tasks are under
+    ``{prefix}/a2a``, so the hub resolves the project from the URL like the rest of the scoped API. Both need
+    a2a.enabled.
     """
     from sova.dashboard.routers import a2a as a2a_router
 

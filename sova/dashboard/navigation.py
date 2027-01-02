@@ -1,9 +1,8 @@
 """The dashboard's one navigation definition.
 
-The desktop sidebar, the phone tab bar and the phone More sheet (`templates/base.html`) all render from
-`NAV_PAGES`, so a page added here shows in every one of them and none can drift from the others. The sidebar shows a
-page where its `sidebar` field says (the always-visible list, the collapsed More group or the bottom), the tab bar
-shows the `tab` pages in order with the owl in the middle, and the More sheet shows every other page.
+The desktop sidebar, the phone tab bar and the phone More sheet (`templates/base.html`) all render from `NAV_PAGES`, so
+none can drift from the others. `sidebar` says where the sidebar shows a page, `tab` puts it in the tab bar, and the
+More sheet shows every other page (docs/design-system.md, "Phone Shell").
 """
 
 from __future__ import annotations

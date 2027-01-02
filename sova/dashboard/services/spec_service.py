@@ -96,15 +96,13 @@ def _spec_written_at(issue_number: str, project_dir: Path) -> datetime | None:
 async def _development_started(issue_number: str, project_dir: Path) -> bool | None:
     """True when a developer run for *issue_number* has opened a PR or is still active; None when unknown.
 
-    The spec has no "implemented" status and ``## Implementation Notes`` is optional (skipped without a task,
-    non-fatal on a failed write, absent from specs written before it existed), so neither can say that the
-    spec's own change has landed. A developer ``TaskRun`` can: once it has a PR, the files the spec names are
-    changed by that PR on the base branch, and a drift warning would always fire and mean nothing. An active
-    developer run is also past the point where a re-research makes sense (``/revise`` refuses it anyway).
-    Only a PR run started after the spec file was last written counts: a run that predates a re-research (for
-    example a PR closed unmerged) consumed an older spec, so it must not hide the new spec's drift. An unreadable
-    spec timestamp applies no such cut-off. An active run counts whatever its age (``/revise`` refuses it).
-    A failed lookup is ``None``, never ``False``, so the caller does not read it as "no development yet".
+    The spec itself cannot say that its change has landed (no such status, and ``## Implementation Notes`` is optional),
+    and once it has, a drift warning would always fire. An active run is also past the point where a re-research makes
+    sense, whatever its age.
+
+    A PR counts only when its run started after the spec was last written (any PR does when that time cannot be read):
+    an earlier one consumed an older spec and must not hide the new one's drift. A failed lookup is ``None``, never
+    ``False``.
     """
     from sqlalchemy import and_, or_, select
     from sqlalchemy.exc import SQLAlchemyError
@@ -156,10 +154,8 @@ async def spec_drift(
 ) -> dict:
     """Report whether files *raw_content* names changed on the base branch after the spec was written.
 
-    Only a spec that can still guide work (see ``_spec_still_guides_work``) is checked; a rejected or already
-    implemented spec is ``unverifiable`` with no files. Runs against the project's primary checkout in a worker
-    thread, with local refs only (never a fetch), so it cannot stall the event loop or the request. Any failure
-    is ``unverifiable``, never ``current``.
+    Only for a spec that can still guide work (``_spec_still_guides_work``). Reads local refs only, never a fetch, in a
+    worker thread, so it cannot stall the request. Any failure is ``unverifiable``, never ``current``.
     """
     result = SpecDriftResult(SpecDrift.UNVERIFIABLE)
     try:
@@ -262,12 +258,10 @@ def write_answers(
 ) -> AnswerWrite:
     """Write user-provided answers into the spec's Open Questions section.
 
-    *answers* maps a question's position (its ``id``) to the answer; a blank answer clears that question's answer,
-    and a question whose position is absent is left as it is. *question_count* is how many questions the caller
-    saw: when it, or an answer's position, no longer fits the spec, the spec changed since the page loaded and
-    nothing is written. Only the Open Questions section is rewritten, in the canonical format of
-    ``render_open_questions()`` and with the file's own line endings; every other byte of the file is kept, and
-    answers that change nothing leave the file untouched.
+    *answers* maps a question's position (its ``id``) to the answer; a blank one clears it, and a position that is
+    absent is left as it is. When *question_count*, how many questions the caller saw, or a position no longer fits, the
+    spec changed since the page loaded and nothing is written. Every byte outside the section is kept, and answers that
+    change nothing leave the file untouched.
     """
     path = find_spec_file(issue_number, project_dir)
     if path is None:
