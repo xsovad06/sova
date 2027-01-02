@@ -1,10 +1,7 @@
 """Codex agent runtime: the Codex CLI backend for the AgentRuntime ABC.
 
-Holds everything specific to ``codex exec``: auth and stdin-prompt probes,
-argument and environment construction, and ``CodexRuntime``. The ABC, the
-shared spawn helpers and the runtime registry stay in ``sova.ipc.runtime``,
-which resolves ``CodexRuntime`` lazily inside ``create_runtime()``: importing
-this module from ``runtime.py`` at module level would be a cycle.
+``sova.ipc.runtime`` resolves ``CodexRuntime`` lazily inside ``create_runtime()``: importing this module from there at
+module level would be a cycle.
 """
 
 from __future__ import annotations
@@ -64,16 +61,9 @@ _AUTH_UNKNOWN_DETAIL = "auth state unknown"
 
 
 def _resolve_codex_api_key(env: Mapping[str, str] | None = None) -> str | None:
-    """Read ``CODEX_API_KEY`` from ``env``, falling back to the process environment.
+    """Read ``CODEX_API_KEY`` from ``env``, the caller's curated child environment, else from the process environment.
 
-    ``env`` is the caller-supplied child environment (``spawn(env=...)``), so a
-    caller that curated its own environment gets its own key rather than the
-    server's: a per-project key must not be silently replaced by whatever
-    happens to be in ``os.environ``. ``None`` means "no curated env", which is
-    the probe path and the default spawn path.
-
-    A blank or whitespace-only value is treated as absent: SOVA must not inject
-    or report an empty credential as present.
+    A per-project key in ``env`` must not be silently replaced by the server's own. A blank value counts as absent.
     """
     source = os.environ if env is None else env
     value = source.get("CODEX_API_KEY", "").strip()
@@ -115,52 +105,16 @@ def _api_key_login_lock() -> AbstractAsyncContextManager[None]:
 def _resolve_codex_cost_source(billing_mode: str = "unknown") -> CostSource:
     """Whether a Codex spawn is subscription-backed or metered per token.
 
-    A set ``CODEX_API_KEY`` is positive evidence the CLI bills per-token
-    against that key, so that case is always ``CostSource.ESTIMATED``
-    regardless of *billing_mode*: ``CodexStreamParser`` prices each terminal
-    result from its token counts and LiteLLM's price table, downgrading a
-    result to ``CostSource.UNKNOWN`` only when its model has no price entry
-    (this function knows no model). Issue #1394.
+    Metered (``ESTIMATED``) unless *billing_mode* says "subscription": a missing ``CODEX_API_KEY`` is no evidence of
+    one, since ``codex login --api-key`` stores a metered key this check cannot see, and its spend would read as free. A
+    set ``CODEX_API_KEY`` or an API-key login SOVA made overrides the declaration.
 
-    Absence of that env var is NOT positive evidence of a subscription:
-    ``codex login --api-key`` stores a metered API key in Codex's own
-    keyring, invisible to this check, and ``codex login status`` (see
-    ``_interpret_codex_auth_probe()``) reports only logged-in/logged-out,
-    never billing mode. Treating "no env var" as "subscription" would invert
-    the issue's own constraint against inferring API billing from a ChatGPT
-    subscription login, and silently misclassify a keyring-stored API key as
-    free. So the only way to reach ``CostSource.SUBSCRIPTION`` is an explicit
-    operator declaration via ``codex.billing_mode = "subscription"``
-    (``CodexConfig.billing_mode``); the only other value, the default
-    ``"unknown"``, is treated as metered (``CostSource.ESTIMATED``), so an
-    undeclared spawn's spend counts against the budget rather than reading
-    as free. Issues #1128, #1394.
+    Reads the environment on every call instead of caching on ``self``: ``CodexRuntime`` is a singleton, and one spawn's
+    auth mode must not leak into another's.
 
-    Deliberately stateless (takes *billing_mode* as a parameter and reads
-    ``os.environ`` fresh on every call, rather than caching on ``self``):
-    ``CodexRuntime`` is a module-level singleton shared by every concurrent
-    Codex spawn, so a cached answer would leak one spawn's auth mode into
-    another's. This only benefits callers that re-resolve per use:
-    ``create_stream_parser()`` calls this fresh for every spawn, so an
-    operator who switches auth mode between runs is not stuck on a stale
-    answer there. ``CodexRuntime.__init__``'s own convenience parser
-    (``self._parser``, used only by the diagnostics-only ``parse_output()``)
-    calls this once at construction time and keeps that answer for the
-    runtime's lifetime; a ``CODEX_API_KEY`` exported after construction, or a
-    ``codex.billing_mode`` edit applied via ``reload_runtime()``, is invisible
-    to that one shared parser even though this function itself stayed
-    stateless.
-
-    Known limitation: the ``CODEX_API_KEY`` check reads the server's own
-    environment, not the curated child environment a caller may have passed
-    to ``spawn(env=...)``, which is what ``_codex_extra_env()`` actually
-    forwards to the Codex child. ``AgentRuntime.create_stream_parser()``
-    takes no arguments and is called independently of ``spawn()``, so the
-    per-spawn env is not reachable here. The two agree for every caller today
-    (both dashboard spawn sites build their env from ``os.environ``), but a
-    caller that supplied a per-project ``CODEX_API_KEY`` absent from
-    ``os.environ`` would miss this check. Fixing it properly means threading
-    a per-spawn context into the ABC, deferred rather than guessed at here.
+    Known limitation: it reads the server's own environment, not the child environment a caller passed to
+    ``spawn(env=...)``, which ``create_stream_parser()`` cannot see. The two agree for every caller today; one with a
+    per-project ``CODEX_API_KEY`` would need a per-spawn context in the ABC.
     """
     if _resolve_codex_api_key() is not None or billing_mode != "subscription":
         return CostSource.ESTIMATED
@@ -242,28 +196,12 @@ async def warm_codex_pricing(config: CodexConfig) -> None:
 def _codex_exec_args(prompt: str | None, *, model: str | None, sandbox: str, network_access: bool = False) -> list[str]:
     """Build the ``codex exec --json --sandbox ... [--model M] [-- PROMPT]`` argv.
 
-    A networked command gets a Codex config override while retaining the
-    workspace-write filesystem sandbox. A read-only sandbox cannot opt in.
+    Shared by ``CodexRuntime.spawn()`` and ``ReviewerRole._gather_repo_context()``, so the two cannot diverge.
+    ``prompt`` goes on argv as given, without ``transform_prompt()``: the reviewer's sub-call deliberately skips the
+    headless preamble. ``None`` omits it, for a caller that delivers it on stdin.
 
-    Shared by ``CodexRuntime.spawn()`` and ``ReviewerRole._gather_repo_context()``
-    (the reviewer's optional read-only repo-context sub-call) so the two
-    ``codex exec`` invocation paths cannot silently diverge from each other,
-    the same reasoning that already applies to the Claude CLI's two
-    invocation paths (see ``build_claude_cli_args()``). ``prompt`` must
-    already be whatever text the caller wants on argv: this function does
-    not call ``transform_prompt()``, since the repo-context sub-call
-    deliberately skips the headless guardrail preamble (it is not a pipeline
-    agent).
-
-    ``prompt=None`` omits the PROMPT positional entirely, for
-    ``CodexRuntime.spawn()``'s stdin delivery path (see
-    ``_resolve_stdin_capable()``): the caller is responsible for delivering
-    the prompt via ``stdin_payload`` instead in that case.
-
-    ``"--"`` is passed unconditionally when ``prompt`` is given: ``codex
-    exec`` takes PROMPT as a positional argument (clap-based parser), so an
-    argv value starting with ``"-"`` would otherwise be misread as an
-    unrecognized option.
+    ``"--"`` always precedes the prompt, or one starting with ``"-"`` would be read as an option. ``network_access``
+    keeps the workspace-write sandbox and is refused for any other.
     """
     args: list[str] = ["codex", "exec", "--json", "--sandbox", sandbox]
     if network_access:
@@ -278,40 +216,20 @@ def _codex_exec_args(prompt: str | None, *, model: str | None, sandbox: str, net
 
 
 def _codex_extra_env(env: Mapping[str, str] | None = None) -> dict[str, str] | None:
-    """Build the ``extra_env`` override that re-admits ``CODEX_API_KEY``.
+    """Build the ``extra_env`` override that re-admits ``CODEX_API_KEY``, which ``SCRUBBED_VARS`` strips by default.
 
-    ``CODEX_API_KEY`` is in ``SCRUBBED_VARS`` by default (see
-    ``sova.utils.env``), so it is absent from the ``env`` a ``CodexRuntime``
-    spawn would otherwise receive. This re-injects it after scrubbing, scoped
-    to two callers: ``CodexRuntime.spawn()``/``_probe_codex_auth()`` scope it
-    to a single ``codex exec`` child, while ``sova/runs/lifecycle.py`` passes it
-    to the reviewer's own ``spawn_direct()`` process (gated on
-    ``review.repo_context_agent``), not a Codex child at all. The key still
-    never reaches a Claude Code or Aider child: any such child spawned from
-    that reviewer process re-scrubs its own environment via
-    ``scrub_agent_env()`` at its own spawn boundary.
+    For a ``codex exec`` child and for the reviewer's own ``sova run`` process (``review.repo_context_agent``). It never
+    reaches a Claude Code or Aider child: that reviewer process scrubs again at its own spawn boundary.
     """
     api_key = _resolve_codex_api_key(env)
     return {"CODEX_API_KEY": api_key} if api_key else None
 
 
 async def _probe_codex_auth() -> str | None:
-    """Run ``codex login status`` once and return its combined output.
+    """Run ``codex login status`` once and return its combined output, or ``None`` when it could not run.
 
-    A local credential-store read only (never a model request or any other
-    billable API call). Uses the same environment a real Codex spawn would see
-    (shared scrub, cross-provider credentials removed, ``CODEX_API_KEY``
-    re-injected if set) so the probe's answer matches what agents actually
-    experience.
-
-    Returns ``None`` on subprocess spawn failure or timeout, mirroring
-    ``_probe_auth()`` in the Claude Code provider (which runs the equivalent
-    ``claude auth status`` probe through the same ``shell.run()`` helper).
-    ``codex login status`` has no documented machine-readable output contract,
-    so stdout and stderr are returned as one blob for the caller to interpret
-    defensively rather than assumed to be JSON. The exit code is deliberately
-    not returned: its meaning is undocumented too, so only the text is worth
-    reading.
+    A local credential read, never a billable call, in the environment a real Codex spawn would see. Neither the output
+    nor the exit code has a documented contract, so the raw text goes to the caller.
     """
     probe_env = _inject_agent_marker(None, extra_scrub=ANTHROPIC_CREDENTIAL_VARS, extra_env=_codex_extra_env())
     try:
@@ -455,11 +373,8 @@ def codex_system_mcp_files(files: Iterable[Path] = CODEX_SYSTEM_CONFIG_FILES) ->
     return found
 
 
-# A clause mentioning "stdin" alongside one of these is describing the absence
-# of stdin support, not its presence (e.g. "PROMPT is not read from stdin").
-# Scanning per clause within a PROMPT block, rather than the whole blob, keeps an
-# unrelated flag elsewhere in --help that happens to mention "stdin" from forcing
-# this same negation check onto text that has nothing to do with it.
+# Next to "stdin" in one clause, these mean it is not supported ("PROMPT is not read from stdin"). Checked per clause,
+# so an unrelated "not" elsewhere in --help does not count.
 _STDIN_NEGATION_MARKERS = (
     "not ",
     "cannot",
@@ -472,70 +387,32 @@ _STDIN_NEGATION_MARKERS = (
     "never",
 )
 
-# clap (Codex CLI's arg parser) names the PROMPT positional inside <> when
-# required or [] when optional on its own definition line. Requiring one of
-# these markers, not just the word "stdin", keeps an unrelated option's
-# incidental stdin mention (e.g. "--input reads additional config from
-# stdin") from being misread as PROMPT's own stdin support.
+# How clap names the PROMPT positional on its definition line. Required, not just the word "stdin", so another option's
+# mention of stdin is not read as PROMPT's.
 _PROMPT_ARG_MARKERS = ("<prompt>", "[prompt]")
 
 
 class CodexStdinProbeAmbiguousError(RuntimeError):
-    """Raised when ``codex exec --help`` succeeded but its PROMPT argument
-    line could not be located at all.
+    """``codex exec --help`` succeeded, but no PROMPT argument line was found in it.
 
-    This is distinct from a probe that could not run (CLI missing, timed
-    out, non-zero exit): those are infrastructure failures and keep the
-    pre-#1148 fallback to argv delivery, since a broken or absent CLI can't
-    attempt a spawn either way. This error is the one case the probe spec
-    calls out explicitly: real output came back but didn't match the
-    documented shape at all (e.g. a future CLI's ``--help`` restructures its
-    positional-argument section), so neither "stdin supported" nor "stdin
-    unsupported" can be asserted. Silently defaulting to argv here would mean
-    a CLI format change permanently and invisibly reverts every spawn to the
-    argv-visibility hazard this probe exists to close, with nothing in the
-    logs to say why. Raising instead surfaces that drift at spawn time as an
-    explicit, actionable error (issue #1148).
+    A probe that could not run falls back to argv. Here the CLI changed its ``--help``, so neither answer is known, and
+    falling back would silently reopen the argv-visibility hazard for every later spawn: fail loudly instead.
     """
 
 
 def _prompt_argument_blocks(lines: list[str]) -> Iterator[str]:
     """Yield every PROMPT argument block: its definition line plus wrapped continuation lines.
 
-    clap (and many other CLI arg parsers) wraps a long argument description
-    onto further lines indented deeper than the argument's own definition
-    line, with no blank line separating them. Scanning only the single line
-    carrying the ``<prompt>``/``[prompt]`` marker misses a stdin mention that
-    landed on one of those continuation lines, which silently failed this
-    probe closed on the installed CLI's actual (multiline) ``--help`` output
-    even when stdin delivery really was documented: every build gets argv
-    delivery instead of stdin, defeating the hazard this probe exists to
-    close (issue #1148). This groups each wrapped block before any "stdin"
-    mention is checked, so a description that happens to wrap still counts.
-
-    The CLI's synopsis/usage line (e.g. ``usage: codex exec [options]
-    [prompt]``) also carries a ``[prompt]`` marker but never describes stdin
-    support; it is skipped so it cannot shadow the real Arguments section
-    entry that follows it. Every remaining marker line yields its own block,
-    since the installed CLI's actual PROMPT documentation might not be the
-    first marker line found.
-
-    A continuation line is identified by strictly deeper indentation than
-    the marker line itself, and the block ends at the first blank line or a
-    line indented no deeper than the marker line (the start of the next
-    argument/option's own definition). Yields nothing when no line carries
-    a PROMPT marker at all.
+    clap wraps a long description onto more deeply indented lines, so the "stdin" mention is often not on the marker
+    line itself. The usage line carries a ``[prompt]`` marker too but describes nothing, so it is skipped. Yields
+    nothing when no line carries a marker.
     """
     for idx, line in enumerate(lines):
         stripped = line.lstrip()
         if stripped.startswith("usage:"):
             continue
-        # The marker must lead the stripped line (clap's own positional
-        # argument definition, e.g. "[PROMPT]  Description..."), not appear
-        # embedded inside another option's own definition (e.g.
-        # "--template <PROMPT>  ..."), which would otherwise match this
-        # substring check and let that unrelated option's description
-        # stand in for PROMPT's own stdin support.
+        # At the start of the line only: in another option's definition ("--template <PROMPT>") the marker would let
+        # that option's description stand in for PROMPT's own.
         if not any(stripped.startswith(marker) for marker in _PROMPT_ARG_MARKERS):
             continue
         indent = len(line) - len(line.lstrip())
@@ -551,39 +428,12 @@ def _prompt_argument_blocks(lines: list[str]) -> Iterator[str]:
 
 
 async def _probe_codex_stdin_prompt_support() -> bool:
-    """Check whether the installed Codex CLI documents a stdin-delivered prompt.
+    """Check whether the installed Codex CLI documents a stdin-delivered prompt, from ``codex exec --help``.
 
-    Reads ``codex exec --help`` (a local, non-billing, non-model-invoking
-    read, like the ``--version`` check in ``_check_cli_available()``) and
-    looks for the CLI's own PROMPT argument documentation mentioning stdin.
-    Never guesses from a hardcoded version string: Codex CLI versioning is
-    external, so a hardcoded cutoff would silently become wrong on the next
-    release.
-
-    Uses the shared ``run()`` helper, like ``_probe_codex_auth()`` above,
-    including the same scrubbed environment (``--help`` needs no credential
-    at all, so no ``extra_env`` re-injection is needed here). A probe that
-    could not run at all (CLI missing, timed out, non-zero exit) fails
-    closed to ``False`` (argv delivery, today's behavior): wrongly assuming
-    stdin support risks the child blocking on an interactive terminal read
-    instead of the prompt it was supposed to receive, a hang strictly worse
-    than the argv-visibility hazard this probe exists to close. Confirmation
-    requires the line to be PROMPT's own argument-definition line (see
-    ``_PROMPT_ARG_MARKERS``); an unrelated option that happens to mention
-    "stdin" must not match, and a line mentioning "stdin" in a negated sense
-    (e.g. "not read from stdin") is a confirmed negative, not an ambiguous
-    one. The PROMPT line is grouped with its wrapped continuation lines
-    (``_prompt_argument_blocks()``) before any of this is checked, since a
-    real CLI's description commonly wraps onto further, more-indented lines
-    rather than staying on PROMPT's own line.
-
-    If real ``--help`` output came back but no PROMPT argument line can be
-    found at all, that is neither a confirmed yes nor a confirmed no: it
-    means this probe no longer understands the installed CLI's ``--help``
-    shape. That case raises ``CodexStdinProbeAmbiguousError`` instead of
-    silently defaulting to argv, so a future CLI format change is a loud
-    spawn-time error rather than a silent, permanent reversion to the
-    argv-visibility hazard (issue #1148).
+    Never guesses from a version number, which would go wrong on a later release. A probe that could not run answers
+    False: without stdin support the child would hang on a terminal read, which is worse than a prompt visible on argv.
+    Only PROMPT's own description counts, and a negated mention of stdin is a confirmed no. Real output without any
+    PROMPT line raises ``CodexStdinProbeAmbiguousError`` (docs/architecture/openai-key-scrubbing.md).
     """
     probe_env = _inject_agent_marker(None, extra_scrub=ANTHROPIC_CREDENTIAL_VARS)
     try:
@@ -599,15 +449,8 @@ async def _probe_codex_stdin_prompt_support() -> bool:
     found_any = False
     for block in _prompt_argument_blocks(lines):
         found_any = True
-        # Negation is checked per clause, not per line: a line like "if not
-        # provided as an argument, read from stdin" negates "provided as an
-        # argument", not "read from stdin". Checking the whole line would
-        # misread that unrelated "not" as negating stdin support. The
-        # block's lines are joined with a space (not kept as separate
-        # lines) before splitting into clauses, so a sentence that wraps
-        # exactly at a continuation line's boundary (e.g. "...is not
-        # read\nfrom stdin...") still reads as one clause rather than
-        # splitting the negation away from the "stdin" mention it governs.
+        # Per clause: in "if not provided as an argument, read from stdin" the "not" has nothing to do with stdin. The
+        # block's lines are joined first, so a sentence wrapped between "not read" and "from stdin" stays one clause.
         joined = " ".join(block.splitlines())
         for clause in re.split(r"[.,]", joined):
             if "stdin" in clause and not any(marker in clause for marker in _STDIN_NEGATION_MARKERS):
@@ -627,23 +470,11 @@ _CODEX_NO_API_KEY_RE = re.compile(r"^\s*(?:no api key(?: configured)?|api key no
 
 
 def _interpret_codex_auth_probe(text: str | None) -> tuple[bool | None, str]:
-    """Interpret ``codex login status`` output.
+    """Interpret ``codex login status`` output as ``(authenticated, detail)``.
 
-    Returns ``(authenticated, detail)``:
-
-    - ``True``: the CLI reports an authenticated session.
-    - ``False``: the CLI reports it is logged out.
-    - ``None``: the output could not be confidently interpreted (unknown CLI
-      build, unexpected format, probe never ran). Callers fail open on this
-      case, matching ``_interpret_auth_probe()`` in the Claude Code provider:
-      a CLI build variation must never block agent spawning.
-
-    ``codex login status`` has no documented machine-readable contract, so
-    text is scanned defensively rather than assumed to be JSON. A JSON
-    payload is still attempted first in case a future CLI version emits one;
-    a bare scalar (valid JSON, but not an object) carries no fields to read and falls through to
-    the plain-text scan below, matching ``_extract_auth_detail()`` in
-    ``doctor.py`` for ``gh auth status``.
+    ``None`` when it cannot be read with confidence (another CLI build, a probe that never ran). Callers fail open then:
+    a CLI variation must never block agent spawning. The output has no documented format, so JSON is tried first, then
+    the text is scanned.
     """
     if not text:
         return None, _AUTH_UNKNOWN_DETAIL
@@ -700,107 +531,36 @@ def _toml_string(value: str) -> str:
 
 
 class CodexRuntime(AgentRuntime):
-    """Runtime that spawns Codex CLI processes.
+    """Runtime that spawns Codex CLI (https://developers.openai.com/codex/) processes through ``codex exec``.
 
-    Codex (https://developers.openai.com/codex/) is OpenAI's coding agent
-    CLI. Invoked non-interactively via ``codex exec`` with JSON Lines output
-    and an explicit ``--sandbox`` policy, resolved per spawn (see
-    ``spawn()``'s ``read_only`` handling below) rather than hardcoded.
+    Credentials: Codex keeps its own login (``codex login``), which SOVA never reads or copies. A ``CODEX_API_KEY`` in
+    SOVA's environment goes only to the Codex child that needs it (``_codex_extra_env()``).
 
-    Credential handling: local setup should rely on Codex's own keyring
-    storage (``codex login`` / ``cli_auth_credentials_store = "keyring"``);
-    SOVA never reads, copies, or persists that credential. An optional
-    ``CODEX_API_KEY`` in SOVA's own process environment is forwarded only to
-    the Codex child that needs it (see ``_codex_extra_env()``), and is
-    scrubbed from every other spawned runtime by default (``SCRUBBED_VARS``
-    in ``sova.utils.env``). ``check_available()`` uses ``codex login status``
-    to distinguish missing CLI, logged-out CLI, and authenticated CLI without
-    ever making a model request.
+    Prompt: on stdin when the installed CLI documents that (``_resolve_stdin_capable()``), else on argv, where ``ps``
+    and ``pkill -f`` see it. So the preamble never spells out a ``sova run N`` example, and SOVA processes must never be
+    reaped by matching prompt text.
 
-    ``parse_output()`` delegates to a ``CodexStreamParser`` held on this
-    runtime object. That parser is stateful and this runtime is a
-    module-level singleton (``get_runtime()``), so ``parse_output()`` is a
-    single-stream convenience only, unsafe to use for two concurrent Codex
-    agents. ``create_stream_parser()`` is what the dashboard's stream tailer
-    actually calls; ``sova/ipc/codex.py`` documents both the parser's own
-    semantics and why a fresh instance per spawned process is required.
+    Model and sandbox come from ``CodexConfig``: the ``model`` passed to ``spawn()`` is a Claude id and is never
+    forwarded. ``read_only=True`` overrides ``codex.sandbox`` for that one call.
 
-    ``transform_prompt()`` prepends ``_HEADLESS_PREAMBLE_CODEX``, the
-    provider-neutral subset of Claude Code's ``_HEADLESS_PREAMBLE`` (pipeline
-    boundary, literal command execution, worktree conflict recovery,
-    no-background-waiting, pytest workers; the CONTEXT MANAGEMENT section is
-    Claude Code-specific and is deliberately omitted). This closes
-    the pipeline-boundary guardrail gap that used to be tracked here against
-    epic #940 (issue #946).
-
-    Prompt delivery is stdin when the installed Codex CLI documents support
-    for it, argv otherwise: ``_probe_codex_stdin_prompt_support()`` reads
-    ``codex exec --help`` once per runtime instance (cached on
-    ``self._stdin_capable``) and ``spawn()`` only omits the PROMPT positional
-    (delivering the prompt via ``stdin_payload`` instead, the same mechanism
-    ``ClaudeCodeRuntime.spawn()`` uses) when that probe answered yes. There
-    are two distinct failure modes, handled differently: a probe that could
-    not run at all (CLI missing, timed out, non-zero exit) keeps the prompt
-    on argv exactly as before (issue #1127), which still widens the known
-    ``ps``/``pkill -f`` argv-visibility hazard (see ``sova/llm/cli_args.py``)
-    on that fallback path, since the guardrail preamble makes the argv
-    string longer. A probe that *did* run but whose output no longer
-    matches the documented PROMPT-argument shape (a future CLI restructuring
-    its ``--help``) is a different, louder failure: it raises
-    ``CodexStdinProbeAmbiguousError`` out of ``spawn()`` instead of silently
-    defaulting to argv (issue #1148), since silent fallback there would mean
-    a CLI format change permanently and invisibly reopens the
-    argv-visibility hazard with nothing in the logs to say why. The preamble's COMMAND
-    INTERPRETATION clause deliberately avoids embedding a literal
-    ``sova run N``-shaped example for exactly this reason (a fixed example
-    substring would put every Codex agent's argv inside reach of a
-    ``pkill -f`` matching it, including a ``command:*`` run whose own
-    prompt never mentions sova at all). The caller's own prompt text still
-    ends up on argv on the fallback path, and a command recipe may name
-    ``sova run`` itself. Never reap SOVA processes by matching prompt text.
-
-    Model and sandbox policy come from ``CodexConfig`` (the ``codex.*``
-    settings), passed in at construction via ``create_runtime(codex=...)``.
-    The caller-supplied ``model`` argument to ``spawn()`` is a Claude model id
-    resolved from ``agent.model`` and is never forwarded to ``codex exec``.
-    ``spawn(read_only=True)`` overrides ``codex.sandbox`` to ``"read-only"``
-    for that one call, regardless of the configured default; it never appends
-    a second ``--sandbox`` pair.
+    ``parse_output()`` uses one stateful parser held on this singleton, so it serves a single stream only;
+    ``create_stream_parser()`` gives each spawned process its own (see ``sova/ipc/codex.py``).
     """
 
     def __init__(self, config: CodexConfig | None = None) -> None:
         super().__init__()
         self._config = config if config is not None else CodexConfig()
-        # Threaded through here too, not just create_stream_parser(), so this
-        # convenience parser's provenance (used by parse_output(), a
-        # diagnostics-only single-stream path) agrees with the construction-time
-        # codex.billing_mode rather than always reporting UNKNOWN. Resolved once
-        # here and kept for this runtime instance's lifetime: unlike
-        # create_stream_parser(), which every real spawn calls fresh, this one
-        # shared parser does NOT see a CODEX_API_KEY exported or a
-        # codex.billing_mode edit (applied via reload_runtime()) after
-        # construction. parse_output() is unused on both live Codex paths today
-        # (create_stream_parser() is always preferred), so this staleness has no
-        # production consequence yet.
+        # For parse_output() only. Its cost source is resolved once, so a later CODEX_API_KEY or codex.billing_mode
+        # change is not seen here; every real spawn gets a fresh create_stream_parser().
         self._parser = CodexStreamParser(
             model=self._config.model,
             cost_source=_resolve_codex_cost_source(self._config.billing_mode),
         )
-        # Cached on first spawn: None means "not probed yet", so the real
-        # probe only ever runs once per runtime instance rather than once per
-        # spawn. An ambiguous outcome is cached too (as the raised
-        # exception instance), not just a definite True/False, so a CLI
-        # build whose --help the probe cannot read still only pays the
-        # subprocess cost once per instance instead of re-probing (and
-        # re-raising) on every spawn. See _resolve_stdin_capable().
+        # None until the first spawn probes. An ambiguous outcome is cached too, as the exception instance: an
+        # unreadable --help costs one subprocess per instance, not one per spawn.
         self._stdin_capable: bool | CodexStdinProbeAmbiguousError | None = None
-        # Guards the first-probe race: concurrent spawns on the same runtime
-        # instance both seeing _stdin_capable is None would otherwise both
-        # enter the uncached branch, and whichever call's result lands last
-        # (True/False/exc) wins, silently overwriting an ambiguous outcome
-        # with a plain False. The lock serializes resolution so only one
-        # subprocess probe ever runs, and every concurrent caller waits for
-        # and shares that single outcome.
+        # Without it, concurrent first spawns would each probe and the last result would win, possibly replacing an
+        # ambiguous outcome with a plain False.
         self._stdin_capable_lock = asyncio.Lock()
 
     @property
@@ -825,23 +585,9 @@ class CodexRuntime(AgentRuntime):
         return _HEADLESS_PREAMBLE_CODEX + prompt
 
     async def _resolve_stdin_capable(self) -> bool:
-        """Resolve, and cache on this instance, whether the installed Codex
-        CLI supports a stdin-delivered prompt (see
-        ``_probe_codex_stdin_prompt_support()``).
+        """Whether the installed Codex CLI supports a stdin-delivered prompt, probed once per instance.
 
-        An ambiguous outcome (``CodexStdinProbeAmbiguousError``) is cached
-        too, and re-raised on every subsequent call, so the probe subprocess
-        runs at most once per instance even when the installed CLI's
-        ``--help`` is unrecognizable: without this, every ``spawn()`` would
-        re-probe and re-raise instead of failing once and staying failed.
-
-        The first resolution is serialized by ``self._stdin_capable_lock``:
-        without it, two concurrent spawns racing past the ``is None`` check
-        both probe, and whichever result is assigned last wins, able to
-        silently overwrite a cached ``CodexStdinProbeAmbiguousError`` with a
-        plain ``False``. Only the probe itself needs the lock; once
-        ``self._stdin_capable`` is set, every caller returns (or re-raises)
-        from cache without reacquiring it.
+        A cached ``CodexStdinProbeAmbiguousError`` is raised again on every call.
         """
         if self._stdin_capable is None:
             async with self._stdin_capable_lock:
@@ -880,28 +626,19 @@ class CodexRuntime(AgentRuntime):
 
         if max_budget_usd is not None:
             if not self._config.allow_unenforced_budget:
-                # This is a static configuration fault, not a billing or
-                # rate-limit condition: no retry or fallback-model hop changes
-                # whether Codex can enforce a budget cap, so it must not be
-                # classified as billing (workflow.py's is_billing_failure
-                # would otherwise walk the entire fallback chain re-raising
-                # this identical error once per candidate, and
-                # reliability_service would log an operator misconfiguration
-                # as a billing incident). "sova_configuration_error" is one of
-                # sova.llm.errors._CONFIGURATION_PATTERNS, scanned before the
-                # billing patterns; keep that token in this message if it is
-                # ever reworded.
+                # A configuration fault, not a billing one: no fallback model changes it, and workflow.py's
+                # is_billing_failure would walk the whole chain. "sova_configuration_error" is one of
+                # sova.llm.errors._CONFIGURATION_PATTERNS, scanned before the billing patterns; keep that token if this
+                # message is reworded.
                 raise ConfigurationError(
                     f"sova_configuration_error: Codex CLI cannot enforce a budget cap "
                     f"(requested ${max_budget_usd}); set codex.allow_unenforced_budget = true "
                     "to spawn anyway with cost unbounded"
                 )
             if max_budget_usd <= 0:
-                # The opt-in lets one spawn overrun what is left, never spawn once nothing is left: every step
-                # passes agent.max_budget - ctx.cost_usd, which now includes earlier spawns' estimated cost, so a
-                # retrying step would otherwise keep launching metered spawns past the budget (issue #1394).
-                # agent_dispatch._raise_if_budget_cap_unsupported() refuses this before the spawn on the step
-                # path; this covers a direct caller too.
+                # The opt-in lets one spawn overrun what is left, never spawn once nothing is left: a retrying step
+                # would keep launching metered spawns past the budget. agent_dispatch._raise_if_budget_cap_unsupported()
+                # refuses this on the step path; this covers a direct caller too.
                 raise BillingError(
                     f"Remaining budget ${max_budget_usd} is exhausted and the Codex CLI cannot enforce a budget cap; "
                     f"{exhausted_budget_hint()}"
@@ -966,20 +703,16 @@ class CodexRuntime(AgentRuntime):
     ) -> AgentProcess | FileAgentProcess:
         """A conversation turn in Codex's read-only sandbox, with the read-only SOVA MCP server as its tool source.
 
-        ``codex exec resume`` takes no ``--sandbox`` flag, so a resumed turn could not be pinned to the read-only
-        sandbox on the command line; Codex turns therefore never resume (``continues_sessions`` is False) and the
-        caller replays the transcript. Codex cannot enforce a budget cap, so *max_budget_usd* is not forwarded,
-        and its model comes from ``codex.model`` as for every Codex spawn.
+        Never resumes: ``codex exec resume`` takes no ``--sandbox`` flag, so the caller replays the transcript. Codex
+        cannot enforce a budget cap, so *max_budget_usd* is not forwarded; the model comes from ``codex.model``.
 
-        An MCP server runs outside the sandbox, so none from the operator's own Codex config may load:
+        An MCP server runs outside the sandbox, so none from the operator's own config may load.
         ``--ignore-user-config`` skips ``$CODEX_HOME/config.toml`` (a ``--config mcp_servers=...`` override alone is
-        merged into that table, not a replacement for it, so the operator's servers would survive it), and
-        ``--ignore-rules`` skips the execpolicy rules. Auth still comes from ``CODEX_HOME``. The system layers
-        (``/etc/codex``) and the project layers (``.codex/config.toml`` from the checkout up) merge in regardless, so a
-        turn is refused while any of them defines an MCP server.
+        merged into that table, so the operator's servers would survive it), and ``--ignore-rules`` skips the execpolicy
+        rules. The system (``/etc/codex``) and project (``.codex/config.toml``) layers merge in regardless, so a turn is
+        refused while one of them defines an MCP server.
 
-        The prompt (prior messages, tracker text) is never put on argv: a CLI whose stdin prompt delivery is not
-        confirmed fails the turn instead of falling back the way a pipeline spawn does.
+        The prompt (prior messages, tracker text) is never put on argv: without confirmed stdin delivery the turn fails.
         """
         # The system layers and the project layers (.codex/config.toml in the checkout and its parents) merge in
         # whatever --ignore-user-config says, so a turn is refused while any of them defines an MCP server.
@@ -1041,16 +774,10 @@ class CodexRuntime(AgentRuntime):
         return True, f"{version_detail} ({auth_detail})"
 
     async def _probe_models(self) -> list[str] | None:
-        """Report the one configured Codex model, if there is one.
+        """The one configured Codex model, or ``[]`` when ``codex.model`` is empty.
 
-        The Codex CLI exposes no model-listing endpoint, and
-        ``honours_model_override`` is False, so an authenticated Codex
-        runtime drives exactly one model: ``codex.model``. Reporting it is
-        strictly more informative than the base ``[]`` for a capability view
-        whose question is "what can this layer actually run". An empty
-        ``codex.model`` means "whatever the Codex CLI's own config defaults
-        to", a value SOVA cannot name, so that case keeps the base answer:
-        reachable, with no model ID to report.
+        The CLI lists no models, and this runtime ignores a caller's override (``honours_model_override``), so it runs
+        exactly this one. Empty means the CLI's own default, which SOVA cannot name.
         """
         model = self._config.model.strip()
         return [model] if model else []

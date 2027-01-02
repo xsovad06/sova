@@ -1,36 +1,22 @@
-"""Record the spend of Codex spawns a run never finished, from their rollout files (issue #1395).
+"""Record the spend of Codex spawns a run never finished, from their rollout files.
 
-A Codex spawn reports its token usage only in ``turn.completed``. A run killed before that (a dashboard restart,
-``sova server restart``, a SIGTERM) used to lose the spawn's spend entirely. Two halves close the gap:
+A Codex spawn reports its token usage only in ``turn.completed``, so a run killed before that would lose it. Two halves
+close the gap:
 
-- ``record_codex_session()`` appends ``{"session_id", "recorded": false, ...}`` to the running
-  ``StepExecution.codex_sessions`` as soon as ``thread.started`` names the session (``sova.core.agent_dispatch``).
-- ``reconcile_codex_spawns()`` writes one ``CostRecord`` per entry still unrecorded, from the last cumulative
-  ``total_token_usage`` in that session's rollout file (``sova.ipc.codex_rollout``), and flips the entry's
-  ``recorded`` flag in the same transaction. That transaction also adds the recovered dollars to
-  ``TaskRun.total_cost_usd`` and ``IssueLifecycle.total_cost_usd``, which the budget gates read, and hands them
-  to a caller holding the run's context (``on_recovered``) before it commits, so ``ctx.cost_usd`` holds them by
-  the time any other writer can take the lock. It runs when a step attempt ends with a spawn it started but never
-  billed (a step timeout, a cancelled retry), when recovery finalizes a dead run, when ``sova run --resume`` picks
-  a run up, and when a SIGTERM-cancelled run unwinds (``reconcile_codex_spawns_safely()``).
+- ``record_codex_session()`` notes each session on the running step as soon as ``thread.started`` names it.
+- ``reconcile_codex_spawns()`` writes one ``CostRecord`` per entry still unrecorded, from the session's rollout file
+  (``sova.ipc.codex_rollout``), and adds the dollars to the run's and the lifecycle's totals in the same transaction.
 
-The engine assigns ``TaskRun.total_cost_usd`` from its context, so that assignment and a reconcile's increment
-must never interleave. Both take ``lock_run_cost()`` first, and the engine reads the context only once it holds
-the lock (``write_run_cost()``): a reconcile that committed has already added its dollars to the context, and one
-that runs later increments the value the engine wrote. A spawn whose stream the engine already billed into its
-context, but whose record and flag a rolled-back step transaction took with it, is "counted": its record comes
-back, but its dollars join neither the totals nor the context a second time. The engine passes the sessions it
-billed (run-cumulative, ``ExecutionContext.codex_sessions_counted``), and ``write_run_cost()`` flags each such
-entry ``counted`` in the transaction that writes a run total holding its dollars, so a reconcile in another
-process (``--resume``, a dead-run sweep) skips the dollars too.
+Three rules keep a dollar from being lost or counted twice (full entry: docs/architecture/codex-recovered-spend.md):
 
-A step attempt, once over, waits (bounded) for its spawns' session writes (``settle_session_writes()``), then
-flips the entry of every spawn that delivered a terminal result in ``WorkflowEngine._update_step_execution()``
-(``mark_recorded()``), in the transaction that writes its own records and under the same step lock the session
-writes take, so a reconcile never double-counts it and a late session write never undoes the flag. A rollout with
-no usable data writes nothing and leaves the entry unrecorded; no zero-token record is ever written for it.
+- The engine's assignment of ``TaskRun.total_cost_usd`` and a reconcile's increment never interleave: both take
+  ``lock_run_cost()`` first, and the engine reads its context only once it holds the lock (``write_run_cost()``).
+- A spawn the engine already billed, whose record a rolled-back step transaction took with it, is flagged ``counted``:
+  its record comes back, but its dollars join no total a second time.
+- A finished step flips the entry of every spawn that delivered a result (``mark_recorded()``) in the transaction that
+  writes its own records, under the step lock the session writes take.
 
-Claude Code sessions are out of scope (their usage summing is #1375).
+A rollout with no usable data leaves the entry unrecorded; no zero-token record is ever written for it.
 """
 
 from __future__ import annotations
@@ -99,10 +85,9 @@ class Reconciled:
 def mark_recorded(entries: list[dict[str, Any]] | None, session_ids: set[str]) -> list[dict[str, Any]] | None:
     """A copy of *entries* with each spawn in *session_ids* flagged recorded (a new list, so the JSON column sees it).
 
-    A spawn not in *session_ids* never delivered a terminal result, so no record of the step covers it: it stays
-    unrecorded for ``reconcile_codex_spawns()``. A billed spawn whose own ``record_codex_session()`` write has not
-    landed yet gets a recorded entry here, so that write, landing later, finds it and adds nothing a reconcile
-    would bill a second time.
+    Any other spawn never delivered a terminal result, so it stays unrecorded for ``reconcile_codex_spawns()``. A billed
+    spawn whose ``record_codex_session()`` write has not landed yet gets a recorded entry here: the late write then
+    finds it and adds nothing a reconcile would bill a second time.
     """
     if entries is None and not session_ids:
         return None
@@ -152,11 +137,9 @@ async def write_run_cost(
 ) -> TaskRun | None:
     """Assign the run's total from ``own_cost()``, read under ``lock_run_cost()``; return the run for more writes.
 
-    Must open the transaction. ``own_cost`` is called only once the lock is held, so a reconcile that committed
-    before has already added its dollars to the context it reads, and one committing after increments the value
-    written here: the two never overwrite each other. Each unrecorded spawn in *counted* (its stream dollars are in
-    that context, and so in this total) is flagged ``counted`` on its step in the same commit, so a reconcile in
-    any process records it without adding its dollars again.
+    Must open the transaction. ``own_cost`` is called only once the lock is held, so this and a reconcile never
+    overwrite each other. Each unrecorded spawn in *counted* is flagged ``counted`` on its step in the same commit: its
+    dollars are in this total, so a reconcile in any process records it without adding them again.
     """
     await lock_run_cost(session, task_run_id)
     task_run = await session.get(TaskRun, task_run_id)
@@ -261,10 +244,9 @@ async def record_codex_session(
 async def settle_session_writes(writes: list[asyncio.Task[bool]]) -> None:
     """Wait, at most ``SESSION_WRITE_TIMEOUT_SECONDS``, for the ``record_codex_session()`` writes in *writes*.
 
-    Called before a step attempt records its spend, so the entries it flags, and the unbilled ones the
-    step-completion reconcile reads, are on the step. A write still pending after the bound is left to finish,
-    never cancelled: both writers lock the step, so it cannot overwrite the step's flags, and ``mark_recorded()``
-    has already left a recorded entry for a billed spawn.
+    Called before a step attempt records its spend, so the entries it flags are on the step. A write still pending after
+    that is left to finish, never cancelled: both writers lock the step, and ``mark_recorded()`` has already left a
+    recorded entry for a billed spawn.
     """
     pending = [task for task in writes if not task.done()]
     if not pending:
@@ -413,13 +395,11 @@ async def _add_to_run_totals(
 ) -> None:
     """Add recovered *cost* to the run's and its issue lifecycle's totals, the figures the budget gates read.
 
-    *run_only* is added to the run row alone: the stream dollars of a session counted only in the caller's
-    context. Its lifecycle share arrives through the dashboard's finalize as for any stream spend, and the
-    engine's next run-total write assigns the context's figure, which already holds them, over this increment; the
-    increment only keeps them durable if the process dies before that write.
+    *run_only* goes on the run row alone, to survive a crash before the engine's next total write replaces it with a
+    figure that already includes it; its lifecycle share arrives through the dashboard's finalize.
 
-    Atomic increments, not a read-modify-write: on PostgreSQL the run lock does not cover the lifecycle row.
-    ``COALESCE``, so a NULL total (a legacy row) takes the recovered dollars instead of swallowing them as NULL.
+    Atomic increments: on PostgreSQL the run lock does not cover the lifecycle row. ``COALESCE``, or a NULL total (a
+    legacy row) would swallow the recovered dollars.
     """
     if task_run is None or cost + run_only <= 0:
         return
@@ -446,22 +426,17 @@ async def reconcile_codex_spawns(
 ) -> Reconciled:
     """Write a recovered ``CostRecord`` for every unrecorded Codex spawn of *task_run_id*; return what it wrote.
 
-    The rollout files are read, and LiteLLM's price table loaded, in worker threads before the write transaction
-    opens, so neither a slow disk nor LiteLLM's first import holds the lock or the event loop. The transaction then
-    takes ``lock_run_cost()``, re-reads the entries, and writes a record only for an entry still unrecorded,
-    flipping its flag in the same commit: a second, concurrent sweep re-reads ``recorded: true`` and writes
-    nothing. The recovered dollars are added to the run and lifecycle totals in that commit too, so a rollback
-    leaves neither the records nor the totals, and the flag keeps them from being added twice.
+    Rollout files are read and LiteLLM's price table is loaded in worker threads before the transaction opens, so
+    neither holds the lock or the event loop. Under ``lock_run_cost()`` the entries are re-read, and records, flags and
+    total increments land in one commit: a concurrent sweep finds ``recorded: true`` and writes nothing.
 
-    *on_recovered* (the run's ``ExecutionContext.add_recovered_cost``) gets the recovered dollars before the
-    commit, while the lock is held, so no writer assigning the run total from that context can read it without
-    them once they are committed. A failed commit hands it the negated amount back.
+    *on_recovered* (the run's ``ExecutionContext.add_recovered_cost``) gets the dollars before the commit, while the
+    lock is held, so no writer assigns the run total from a context that misses them. A failed commit hands it the
+    negated amount.
 
-    A session flagged ``counted`` on its step (``write_run_cost()``) already has its stream dollars in the run
-    total, and one in *counted* only has them in the caller's context: its record is still written, since a
-    rolled-back step transaction took the step's own record with it, but its dollars never reach the context or
-    the lifecycle again, nor the return. The second kind is added to the run row alone, so a crash before the
-    engine's next run-total write does not lose them (the flagged ``recorded`` entry stops any later reconcile).
+    The dollars of a session flagged ``counted`` on its step, or named in *counted*, reach neither the context nor the
+    lifecycle again, nor the return; only its record is written. One that is only in *counted* is added to the run row
+    too, so a crash before the engine's next total write does not lose it.
     """
     pending = await _unrecorded_sessions(project_dir, task_run_id)
     if not pending:

@@ -1,49 +1,14 @@
-"""Codex CLI stream event parser.
+"""Codex CLI stream event parser: maps ``codex exec --json`` events onto ``StreamEvent`` / ``LLMResult``.
 
-Maps documented ``codex exec --json`` lifecycle events onto SOVA's existing
-``StreamEvent`` / ``LLMResult`` models (see ``sova/llm/models.py``), the same
-models ``ClaudeCodeRuntime.parse_output()`` targets. User-visible agent
-messages and concise command/file-change progress become ``content`` events;
-``turn.completed`` becomes exactly one terminal ``result`` event carrying the
-thread ID and token usage; an ``error`` that is only the CLI's own stream
-reconnect note (``Reconnecting... 2/5``) is progress, not an outcome, and
-becomes a ``content`` event; ``turn.failed`` / any other ``error`` become one terminal
-``result`` with ``stop_reason="error"``, carrying whatever usage that event
-itself happened to report (a turn that failed or was cancelled part-way still
-spent whatever tokens it had already consumed before failing). Reasoning
-items produce no output at all, and unknown event or item types are ignored
-(logged at debug) so a future Codex schema addition cannot terminate stream
-processing.
+docs/architecture/sova-ipc.md lists the mapping. Reasoning items produce no output, and an unknown event or item type is
+ignored, so a future Codex schema addition cannot terminate stream processing.
 
-A stream that ends (process exit, kill, cancellation) before any terminal
-event (``turn.completed``, ``turn.failed``, ``error``) ever arrives produces
-no terminal ``result`` at all: there is simply no further line to call
-``parse_line()`` on. This is a deliberate contract, not an oversight: the
-parser has no "stream closed" signal to react to, so the caller (today
-``sova.core.agent_dispatch._run_agent_process()``) is the one that must treat
-a drained stream with no result as a failure, never synthesize a free or
-zero-cost success for it.
+A stream that ends before any terminal event produces no ``result`` at all, since nothing tells the parser that the
+stream closed. The caller must treat that as a failure, never as a free success.
 
-``CodexStreamParser`` is stateful: it remembers the thread ID reported by
-``thread.started`` for a later ``turn.completed``, and latches after the
-first terminal event so a duplicate ``turn.completed`` / ``turn.failed`` /
-``error`` cannot emit a second result for the same turn. ``turn.started``
-and ``thread.started`` lift that latch, so a thread running several turns
-reports each one rather than only the first. One instance therefore
-belongs to exactly one Codex process's output stream.
-
-``CodexRuntime.parse_output()`` does **not** satisfy that on its own,
-because it delegates to a single parser held on the runtime object, and the
-runtime itself is a module-level singleton (``get_runtime()``): that
-convenience parser is shared by every concurrent Codex agent, so their
-thread IDs and terminal latches would interleave. ``AgentRuntime`` instead
-exposes ``create_stream_parser()``, which ``CodexRuntime`` overrides to
-return a brand-new ``CodexStreamParser`` on every call. The dashboard's
-stream tailer (``sova/runs/output.py``) calls it once
-per spawned process and keeps the result on that process's own
-``AgentState``, so each agent's thread id, model, cost-source provenance,
-last message, and terminal latch all stay isolated from every other
-concurrent agent.
+``CodexStreamParser`` is stateful, so one instance belongs to exactly one Codex process: shared, concurrent agents'
+thread ids and terminal latches would interleave. ``CodexRuntime.create_stream_parser()`` returns a new one per call;
+``CodexRuntime.parse_output()`` uses one held on the singleton runtime, for a single stream only.
 """
 
 from __future__ import annotations
@@ -89,33 +54,12 @@ def metered_cost(model: str, input_tokens: int, cached_tokens: int, output_token
     return cost, CostSource.ESTIMATED
 
 
-# Margin applied to the scan window beyond the caller's own cap, so an
-# unbounded aggregated command output string (can approach the 10 MB
-# subprocess line limit) never turns the regex scan into an expensive
-# full-buffer walk, while still leaving room to move the cut off a secret
-# and onto a whitespace boundary.
-#
-# Sizing, and what it does and does not bound. Strategy 2 in
-# ``_redact_and_truncate`` drops this many characters from the tail of the
-# redacted window, so it bounds a sliced secret only when the pattern's
-# *value* sits at the end of its match and has a fixed minimum width. Every
-# such pattern in ``_SENSITIVE_PATTERNS`` is covered: the widest requirement
-# is ``github_pat_\w{82,}``, whose value can fall at most 81 characters short
-# of matching, so 256 is comfortable headroom.
-#
-# It does not bound a pattern whose match needs trailing context after an
-# unbounded value, because the sliced fragment is then as long as the value:
-# a JWT (third segment ``{10,}``) and a connection string (password up to
-# ``@``). For those, strategy 2 can leave the front of the match visible,
-# which for a JWT is its header and payload segments (the signature is always
-# inside the dropped tail, so the token stays unusable) and for a connection
-# string longer than the margin is the leading characters of the password.
-# That residual is accepted rather than fixed: only a whitespace cut
-# (strategies 1 and 3) is provably safe, and strategy 2 exists precisely to
-# avoid collapsing an unbroken blob back to a whitespace cut. Weigh it before
-# adding a pattern with an unbounded value plus trailing context.
-# ``TestBoundaryMarginResidual`` in ``tests/test_codex_parser.py`` pins the
-# behaviour so it cannot regress silently in either direction.
+# Extra scan window beyond the caller's cap: it bounds the regex scan of an output that can approach 10 MB. Strategy 2
+# in ``_redact_and_truncate`` drops this many characters, so it must exceed the widest fixed-width value in
+# ``_SENSITIVE_PATTERNS`` (``github_pat_\w{82,}``).
+# It does not bound an unbounded value with trailing context: the head of a JWT or of a long connection-string password
+# can stay visible. Accepted, explained in docs/architecture/sova-ipc.md and pinned by ``TestBoundaryMarginResidual``:
+# weigh it before adding such a pattern.
 _BOUNDARY_MARGIN_CHARS = 256
 # Cap applied to the final, already-redacted content text.
 _MAX_CONTENT_CHARS = 2000
@@ -144,43 +88,19 @@ def _last_whitespace_in(text: str, start: int, stop: int) -> int | None:
 def _redact_and_truncate(text: str, max_chars: int = _MAX_CONTENT_CHARS) -> str:
     """Redact secrets, then truncate.
 
-    Order matters: truncating first could slice a secret in half below the
-    redaction regex's match width, leaving a mangled fragment that no longer
-    matches. Bounding the scan window is itself a truncation and carries the
-    same hazard, so the window cut is moved back onto a whitespace boundary
-    before anything is scanned: no value matched by ``_SENSITIVE_PATTERNS``
-    holds whitespace, so a secret straddling the cut is either scanned whole
-    (and redacted) or dropped whole. Once that holds, the final cut to
-    ``max_chars`` only ever slices already-redacted text.
+    In that order, because a cut can slice a secret below its pattern's match width and leave a fragment no pattern
+    finds. Bounding the scan window is such a cut too, so three safe ones are tried in order; they differ in how much
+    text survives.
 
-    Three cut strategies are tried in order, all of them safe; they differ
-    only in how much text survives.
+    1. The last whitespace inside the margin region (``[max_chars, window)``): no sensitive value holds whitespace, and
+       the full ``max_chars`` are kept.
+    2. Without whitespace there, redact the window and drop the margin region, the only part that can hold a sliced
+       fragment (``_BOUNDARY_MARGIN_CHARS`` names the exceptions). Backing the cut up to an earlier whitespace would
+       throw away most of an unbroken blob.
+    3. The last whitespace before ``max_chars``, when redaction shrank the text so far that strategy 2 leaves nothing (a
+       ``curl`` carrying a bearer token).
 
-    1. The last whitespace inside the margin region (``[max_chars, window)``).
-       This is the only strategy that both cuts on whitespace and keeps the
-       full ``max_chars`` the caller asked for.
-    2. Redact the whole window and drop the margin region afterwards. Only
-       the window's tail can hold a boundary-sliced fragment, because
-       redaction never reorders text, and the margin covers every pattern
-       whose secret value ends its match at a fixed minimum width. It does
-       not cover a pattern needing trailing context after an unbounded value
-       (JWT, connection string); see ``_BOUNDARY_MARGIN_CHARS`` for what can
-       still surface there and why that is accepted. Used when the margin region
-       holds no whitespace at all (an unbroken token spanning the cut), where
-       strategy 1 would otherwise have to back the cut up far below
-       ``max_chars`` and throw away most of the caller's budget: a command
-       printing a 3 KB compact-JSON blob after a short header collapsed to
-       just the header.
-    3. The last whitespace anywhere before ``max_chars``. Strategy 2 drops a
-       fixed character count from text that redaction may have shrunk, so on
-       a secret-dense window it can consume the whole string: a ``curl``
-       carrying a bearer token redacts down to 32 characters and vanishes
-       from the stream entirely. Falling back to an early whitespace cut
-       keeps such a line visible, truncated, rather than dropping it.
-
-    A window with no whitespace anywhere that also redacts away to nothing
-    has no cut point left and yields an empty string; the caller then emits
-    no event for it.
+    Empty when the window holds no whitespace and redacts away to nothing.
     """
     if not text:
         return text
@@ -204,16 +124,9 @@ def _redact_and_truncate(text: str, max_chars: int = _MAX_CONTENT_CHARS) -> str:
 
 
 def _coerce_usage_int(usage: Any, key: str) -> int:
-    """Defensively coerce a usage field to a non-negative int, else 0.
+    """A usage field as a non-negative int, else 0: a bad usage payload must never suppress the terminal result.
 
-    Missing, null, non-dict ``usage``, non-integer, negative, or
-    string-encoded values all coerce to 0 rather than being parsed:
-    a bad usage payload must never suppress the terminal result.
-
-    A key that is present but unusable is logged at debug. Without that,
-    an upstream schema change (ints becoming strings, counts moving into
-    a nested object) degrades to silent zeros in every token column with
-    nothing in the run log to point at the cause.
+    A present but unusable value is logged at debug, or an upstream schema change would show only as silent zeros.
     """
     if not isinstance(usage, dict):
         return 0
@@ -242,32 +155,18 @@ def _usage_reported(usage: Any) -> bool:
 
 
 def _coerce_reasoning_tokens(usage: Any) -> int | None:
-    """Read the reasoning-token count from either shape Codex may report.
+    """The reasoning-token count from either shape Codex may report, or ``None`` when neither is present.
 
-    ``codex exec --json`` reports usage flat, but the OpenAI Responses API
-    that backs it nests the same breakdown under
-    ``output_tokens_details.reasoning_tokens``. Accepting both mirrors the
-    ``item_type`` / ``type`` tolerance elsewhere in this parser: whichever
-    shape arrives, the count is captured.
-
-    Returns ``None``, not 0, when neither shape's field is present at all:
-    matches the ``cache_creation_tokens`` convention this codebase uses
-    elsewhere, where ``None`` means "unreported" and 0 means "confirmed
-    zero". A turn that reported no reasoning breakdown at all must stay
-    unreported so ``ExecutionContext.add_usage()`` does not count it as a
-    confirmed-zero reading (issue #1128 review, round 4). 0 is still
-    returned when the field is present but carries an unusable value, per
-    ``_coerce_usage_int``'s own fail-safe.
+    ``codex exec --json`` reports usage flat, the OpenAI Responses API nests it under ``output_tokens_details``.
+    ``None`` means "unreported", so ``ExecutionContext.add_usage()`` does not count it as a confirmed zero; a present
+    but unusable value is 0, as in ``_coerce_usage_int``.
     """
     if not isinstance(usage, dict):
         return None
     if "reasoning_output_tokens" in usage:
         return _coerce_usage_int(usage, "reasoning_output_tokens")
     if "output_tokens_details" in usage:
-        # Key present, even if its value is not a usable dict: _coerce_usage_int
-        # already coerces that case to 0, matching its own fail-safe for a bad
-        # value on a present field, rather than this function's "field absent"
-        # None.
+        # Present, if maybe not a dict: _coerce_usage_int() makes that 0, not this function's "field absent" None.
         return _coerce_usage_int(usage.get("output_tokens_details"), "reasoning_tokens")
     return None
 
@@ -275,10 +174,7 @@ def _coerce_reasoning_tokens(usage: Any) -> int | None:
 def _str_field(obj: Any, key: str) -> str:
     """Read a string field, mapping missing, ``None``, and non-string values to ``""``.
 
-    ``str(obj.get(key, ""))`` only falls back on a missing key: an explicit
-    JSON ``null`` still reaches ``str()`` and renders as the literal text
-    ``"None"``, which then gets stored and displayed as if it were real
-    content.
+    ``str(obj.get(key, ""))`` would render an explicit JSON ``null`` as the text ``"None"``.
     """
     if not isinstance(obj, dict):
         return ""
@@ -325,14 +221,8 @@ class CodexStreamParser:
         # (sova.ipc.codex_recovery), where _thread_id's str() of a non-string value would name no real session.
         self._session_id = ""
         self._model = ""
-        # Lowest-precedence model fallback, supplied by the caller from the
-        # spawn's own configuration (CodexConfig.model, i.e. the value SOVA
-        # passed to `codex exec --model`), used only when the stream reports
-        # no model of its own. Today's Codex JSONL may carry no model field
-        # at all, and without this a run whose model SOVA itself selected
-        # would still be recorded as the empty string. Empty means
-        # CodexConfig.model was unset too, so the CLI picked its own default
-        # and SOVA genuinely does not know which model ran.
+        # Used only when the stream reports no model: what SOVA passed to `codex exec --model` (CodexConfig.model).
+        # Empty means the CLI picked its own default, which SOVA does not know.
         self._configured_model = model
         self._last_message_text = ""
         self._last_message_truncated = False
@@ -345,14 +235,8 @@ class CodexStreamParser:
         # terminal stream, but a non-display consumer (e.g. the reviewer's
         # repo-context sub-call) can budget for a larger last-message copy.
         self._max_content_chars = max_content_chars
-        # Resolved once by the caller from the spawn's own auth mode (see
-        # CodexRuntime.create_stream_parser()), never inferred here from the
-        # stream itself: the terminal event carries no cost figure to read
-        # one way or the other, only token counts. Defaults to UNKNOWN so a
-        # caller that does not know or care about auth mode (tests) keeps
-        # an unpriced $0. ESTIMATED (a metered spawn) prices each terminal
-        # result from its own usage and model (_cost_of()), falling back to
-        # UNKNOWN per result when the model has no price entry.
+        # From the spawn's auth mode (CodexRuntime.create_stream_parser()), since the stream carries no cost figure.
+        # UNKNOWN keeps an unpriced $0; ESTIMATED prices each terminal result (_cost_of()).
         self._cost_source = cost_source
 
     @property
@@ -368,14 +252,12 @@ class CodexStreamParser:
     def _cost_of(self, model: str, usage: Any, *, failure: bool = False) -> tuple[Decimal, CostSource]:
         """The dollar cost and provenance of one terminal result's token *usage* on *model*.
 
-        Only a metered spawn (``ESTIMATED``) is priced; a subscription or unknown spawn stays at $0. A metered
-        spawn whose model has no price entry is ``UNKNOWN`` at $0. Missing or malformed usage on a priced model
-        depends on the event. A ``turn.failed`` or ``error`` (*failure*) usually carries none, and the spec's edge
-        case applies: a $0 ``ESTIMATED``, so one failed turn does not turn the step's summed estimate into a lower
-        bound; a session whose failure reported no usage is not billed, so recovery still prices it from its
-        rollout (``sova.core.agent_dispatch``). A ``turn.completed`` without usage is an anomaly and stays
-        ``UNKNOWN`` (stricter than the spec on purpose): a $0 estimate would read as a complete figure for a turn
-        that did run. The model is priced first, so an unpriced model's gap is logged whatever shape the usage has.
+        Only a metered spawn (``ESTIMATED``) is priced; any other stays at $0, and a model with no price entry is
+        ``UNKNOWN`` at $0. Missing usage on a priced model depends on the event. A failure (*failure*) usually carries
+        none and is a $0 ``ESTIMATED``, so one failed turn does not turn the step's estimate into a lower bound; that
+        session is not billed, so recovery still prices it from its rollout. A ``turn.completed`` without usage is an
+        anomaly and stays ``UNKNOWN``: a $0 estimate would read as complete for a turn that did run. The model is priced
+        first, so an unpriced model is logged whatever shape the usage has.
         """
         if self._cost_source is not CostSource.ESTIMATED:
             return Decimal("0"), self._cost_source
@@ -408,10 +290,8 @@ class CodexStreamParser:
             data = json.loads(stripped)
         except ValueError:
             data = None
-        # Not JSON at all, or valid JSON that is not an object (a bare scalar
-        # or list): surface the line rather than dropping it. Uses the stripped
-        # form so a stray line renders like every other runtime's content event
-        # instead of carrying its trailing newline and indentation through.
+        # Not a JSON object: surface the line rather than dropping it, stripped like every other runtime's content
+        # event.
         if not isinstance(data, dict):
             return StreamEvent(type="content", text=_redact_and_truncate(stripped))
 
@@ -446,20 +326,13 @@ class CodexStreamParser:
         raw_thread_id = data.get("thread_id")
         self._thread_id = "" if raw_thread_id is None else str(raw_thread_id)
         self._session_id = raw_thread_id if isinstance(raw_thread_id, str) else ""
-        # Thread-level model, carried across every turn of this thread unless
-        # a later turn.completed reports its own (see _on_turn_completed).
-        # Unconditional, like thread_id above: a second thread.started with no
-        # model field must clear a stale value from the prior thread, not
-        # leave it attributed to a thread that may use a different model.
+        # Cleared when this thread names no model: the prior thread's value may be wrong for it.
         self._model = _str_field(data, "model")
         self._reset_for_turn()
 
     def _reset_for_turn(self) -> None:
-        # The terminal latch suppresses a duplicate terminal event for the
-        # turn that emitted it, so it has to lift when the next turn opens.
-        # A thread that runs several turns would otherwise report only the
-        # first one's usage and drop every later result. The thread id is
-        # deliberately kept: it spans the whole thread, not one turn.
+        # A new turn lifts the terminal latch, or a thread of several turns would report only the first one's usage. The
+        # thread id stays: it spans the whole thread.
         self._terminal_emitted = False
         self._last_message_text = ""
         self._last_message_truncated = False
@@ -508,18 +381,10 @@ class CodexStreamParser:
         if not raw_text.strip():
             return None
         rendered = _redact_and_truncate(raw_text, self._max_content_chars)
-        # Recorded even when the preview comes out empty (an unbroken blob that
-        # redacts away under the boundary margin): the message still happened,
-        # so its full text must not be lost, nor the turn report an earlier
-        # message's preview and full text as its last answer.
+        # Recorded even when the preview redacts away to nothing, or an earlier message would pass for the last answer.
         self._last_message_text = rendered
-        # Necessary (not sufficient) condition for truncation: redaction only
-        # ever shrinks text (secrets are replaced by a shorter "[REDACTED:...]"
-        # tag), so a raw message that was already within the cap can never be
-        # cut by the cap step. This can still over-report on a raw message
-        # just over the cap that redaction happens to shrink back under it,
-        # but that false positive is far cheaper than the false negative a
-        # length check on the already-capped `rendered` text produces.
+        # May over-report: redaction only shrinks text, so a message just over the cap can fit after all. That is far
+        # cheaper than the false negative a length check on the capped text would give.
         self._last_message_truncated = len(raw_text) > self._max_content_chars
         # Redacted as one whole string, so a secret straddling the preview cut
         # is still caught; only the display cap is skipped.
@@ -557,23 +422,16 @@ class CodexStreamParser:
         return _tool_event(_redact_and_truncate(summary))
 
     def _on_turn_completed(self, data: dict[str, Any]) -> StreamEvent | None:
-        # ``text`` is the last agent message as rendered for the stream, so it
-        # is redacted and capped at ``_MAX_CONTENT_CHARS``. That diverges from
-        # ``ClaudeCodeRuntime.parse_output()``, which passes its result text
-        # through verbatim, so a consumer that treats the result as the turn's
-        # full answer reads ``full_text``, the same message redacted but not
-        # capped.
+        # ``text`` is the last message as shown in the stream, redacted and capped, unlike ``ClaudeCodeRuntime``'s
+        # verbatim result. A consumer that needs the full answer reads ``full_text``, redacted but not capped.
         if self._terminal_emitted:
             log.debug("codex.duplicate_terminal_event", event_type="turn.completed")
             return None
         self._terminal_emitted = True
 
         usage = data.get("usage")
-        # Most specific wins: the turn's own model (covering a currently
-        # undocumented per-turn override), then the thread-level model
-        # captured at thread.started, then the configured model this spawn
-        # asked for. Observed beats configured, since a CLI that silently
-        # substituted a different model should be reported as what it ran.
+        # Most specific first: the turn's own model, the thread's, then the configured one. Observed beats configured: a
+        # CLI that silently substituted a model should be reported as what it ran.
         model = _str_field(data, "model") or self._model or self._configured_model
         input_tokens = _coerce_usage_int(usage, "input_tokens")
         output_tokens = _coerce_usage_int(usage, "output_tokens")
@@ -596,21 +454,16 @@ class CodexStreamParser:
         return StreamEvent(type="result", text=result.text, result=result)
 
     def _on_reconnect_diagnostic(self, data: dict[str, Any]) -> StreamEvent:
-        # The CLI retries the model stream itself and reports each attempt as an ``error`` event. It ends nothing:
-        # the turn's own ``turn.completed`` (or ``turn.failed``) still decides it, and a stream that ends without
-        # one fails in the caller. Surfaced as a progress line, so the run log shows the retries while a
-        # conversation keeps the note out of the turn's answer text.
+        # The CLI retries the stream itself and reports each attempt as an ``error`` event. It ends nothing: the turn's
+        # own terminal event still decides. As a progress line it stays out of a conversation's answer text.
         message = _redact_and_truncate(_error_message(data))
         log.info("codex.stream_reconnecting", message=message, after_terminal=self._terminal_emitted)
         return StreamEvent(type="content", text=message, lines=[message], kinds=[KIND_PROGRESS])
 
     def _on_terminal_failure(self, data: dict[str, Any], event_type: str) -> StreamEvent | None:
-        # Every ``error`` but the reconnect diagnostic (_is_reconnect_diagnostic()) is terminal for the turn, so an
-        # unrecognised one can never be swallowed. If Codex emits another non-fatal ``error``, the latch set here
-        # swallows the real ``turn.completed``, so the turn reports failure carrying only whatever usage the error
-        # event itself happened to include. Deliberate: reporting a failure that succeeded is recoverable, while
-        # reporting success on a failed turn is not, and lifting the latch for a later ``turn.completed`` would
-        # emit two terminal results for one turn.
+        # Every ``error`` but the reconnect diagnostic ends the turn, so an unrecognised one is never swallowed. Should
+        # Codex emit another non-fatal one, the latch hides the real ``turn.completed`` and the turn reads as failed.
+        # Deliberate: reporting success on a failed turn is the worse mistake.
         if self._terminal_emitted:
             log.debug("codex.duplicate_terminal_event", event_type=event_type)
             return None
@@ -629,15 +482,8 @@ class CodexStreamParser:
             model=model,
             cost_usd=cost_usd,
             cost_source=cost_source,
-            # Read on this path too, not only on turn.completed: a turn that
-            # failed or was cancelled part-way still consumed whatever tokens
-            # it had already spent, and reporting zero for all of them is the
-            # same "unpriced run looks free" blind spot the cost_source split
-            # above exists to close. Every coercion helper tolerates a missing
-            # or malformed payload, so an error event carrying no usage at all
-            # still reports 0 tokens; on a metered spawn of a priced model its
-            # cost is a $0 estimate (_cost_of()), and recovery prices the
-            # session from its rollout, since a usage-less result is unbilled.
+            # Read here too: a failed turn still consumed tokens, and reporting zero would make it look free. An error
+            # event without usage reports 0 and stays unbilled, so recovery prices the session from its rollout.
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             cache_read_tokens=cache_read_tokens,

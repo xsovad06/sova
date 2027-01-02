@@ -1,11 +1,6 @@
-"""Mock runtime for deterministic agent testing.
+"""Mock runtime for deterministic agent testing, without spawning real subprocesses.
 
-Provides ``MockRuntime`` (an ``AgentRuntime`` implementation) and
-``MockAgentProcess`` (duck-types ``AgentProcess``) so tests can exercise
-agent lifecycle management without spawning real subprocesses.
-
-This module is intentionally dependency-free (no pytest, no DB imports)
-so it can be imported from any test without side effects.
+Imports no pytest and no DB code, so any test can import it without side effects.
 """
 
 from __future__ import annotations

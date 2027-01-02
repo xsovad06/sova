@@ -1,20 +1,15 @@
-"""Read a Codex session's cumulative token usage from its rollout file (issue #1395).
+"""Read a Codex session's cumulative token usage from its rollout file.
 
-Codex writes every session to ``$CODEX_HOME/sessions/YYYY/MM/DD/rollout-<timestamp>-<session id>.jsonl`` as it
-runs. Each ``event_msg`` line of payload type ``token_count`` carries ``info.total_token_usage``, a running total for
-the whole session, so the last such event is what the session spent up to the moment it stopped writing. That is
-the only usage record a spawn killed before ``turn.completed`` leaves behind.
+Codex writes each session to ``$CODEX_HOME/sessions/YYYY/MM/DD/rollout-<timestamp>-<session id>.jsonl``. The last
+``token_count`` event's ``info.total_token_usage`` is what the session spent until it stopped writing: the only usage
+record a spawn killed before ``turn.completed`` leaves behind.
 
-The path is built only from the Codex home (``CODEX_HOME``, default ``~/.codex``) and a session id SOVA parsed from
-the spawn's own ``thread.started`` event, validated here, never from run output or a handoff; the resolved file must
-also stay inside the Codex home, or inside its ``sessions`` directory when that is a symlink to another disk.
+The path is built only from the Codex home and a validated session id from the spawn's own ``thread.started`` event,
+never from run output or a handoff. The resolved file must stay inside the Codex home, or inside its ``sessions``
+directory when that is a symlink to another disk.
 
-``read_rollout_usage()`` returns ``None`` for "no usable data" (an unsafe id, a missing or unreadable file, or no
-usable ``token_count`` event), never a zero-token reading, so a caller cannot mistake a lost session for a free
-one. A line that is not valid JSON or UTF-8 (a final line cut off mid-write, even inside a multi-byte character,
-by a killed process) is skipped and the last complete total is used: it is an exact
-reading of the spend up to that event, while the cut line can never become readable. The file is read backward
-from its end, at most ``MAX_SCAN_BYTES`` of it.
+``read_rollout_usage()`` returns ``None`` for "no usable data", never a zero reading that would make a lost session look
+free. A final line cut off mid-write is skipped: the last complete total is exact up to that event.
 """
 
 from __future__ import annotations
@@ -202,12 +197,9 @@ def _lines_from_end(fh: BinaryIO, limit: int) -> Iterator[bytes]:
 
 
 def read_rollout_usage(session_id: str, *, home: Path | None = None) -> RolloutUsage | None:
-    """The last cumulative token usage *session_id*'s rollout file records, or ``None`` when it has none.
+    """The last cumulative token usage in *session_id*'s rollout file, or ``None`` (with a warning) when it has none.
 
-    The file is scanned backward from its end and only up to ``MAX_SCAN_BYTES``, so a long session's large
-    rollout cannot keep the reading thread (``asyncio.to_thread()``, which a timeout cannot stop) busy for long.
-    Every "no data" case (unsafe id, no file, unreadable, no ``token_count`` event with integer input and output
-    totals in the scanned range) logs a warning and returns ``None``.
+    Scanned backward and only up to ``MAX_SCAN_BYTES``: a timeout cannot stop the thread that reads a long session.
     """
     if valid_session_id(session_id) is None:
         log.warning("codex_rollout.invalid_session_id")
