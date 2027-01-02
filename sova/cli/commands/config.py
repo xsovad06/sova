@@ -1,13 +1,9 @@
 """Show and edit DB-backed project configuration.
 
-`sova config` prints a summary; `sova config get KEY` prints one value;
-`sova config set KEY VALUE` writes one registered setting. All three are
-config-tolerant (`config` is registered in `_CONFIG_TOLERANT_COMMANDS`, which
-covers its subcommands): `set` is the documented way to repair a config that no
-longer loads, so an unloadable config must not abort it.
-
-Writes go through `sova.settings.store.update_config()`, the same validated path
-the dashboard uses, so the CLI cannot persist a value the UI would reject.
+`sova config`, `config get` and `config set` are all config-tolerant (`config` in `_CONFIG_TOLERANT_COMMANDS` covers its
+subcommands): `set` is the documented way to repair a config that no longer loads. Writes go through
+`sova.settings.store.update_config()`, the path the dashboard uses, so the CLI cannot persist a value the UI would
+reject.
 """
 
 from __future__ import annotations
@@ -36,10 +32,8 @@ _PROJECT_OPTION = typer.Option("--project", "-p", help="Project directory.")
 def _echo_config_error(exc: Exception) -> None:
     """Report an unloadable config, and the two ways to repair it, on stderr.
 
-    Reaching here means the config is unloadable, which `sova config set`
-    exists to fix for a database-backed value. `load_config()` applies
-    environment overrides after the database, so an invalid `SOVA_*`-prefixed
-    env var needs correcting or removing instead.
+    `sova config set` fixes a stored value; an invalid `SOVA_*` variable has to be corrected or removed, since
+    environment overrides are applied after the database.
     """
     typer.echo(f"Configuration error: {exc}", err=True)
     typer.echo("Repair a database-backed key with: sova config set <key> <value>", err=True)
@@ -101,10 +95,8 @@ def get_setting(
     from sova.config.settings_meta import META_BY_KEY
     from sova.settings.store import flatten_dict, get_config, routing_task
 
-    # Both checks that depend only on the key run before the config is loaded,
-    # so an unknown key reports itself as such even when the config is
-    # unloadable (this command is config-tolerant), and a secret never needs a
-    # load at all.
+    # Both checks that need only the key run before the config is loaded, so an unknown key says so even when the config
+    # is unloadable, and a secret never needs a load.
     step = routing_task(key)
     meta = META_BY_KEY.get(key)
     if meta is None and step is None:
@@ -288,13 +280,9 @@ def _set_shared_key(key: str, value: str, project: Path | None) -> None:
 def _warn_if_reload_required(key: str, meta: SettingMeta | None) -> None:
     """Warn when a running `sova server`/dashboard will not pick up this change.
 
-    Unlike the dashboard's `POST /settings/config`, this command runs in its own
-    process and has no way to dispatch a reload into an already-running server:
-    the daemons, the LLM provider singleton, and the agent runtime all live in
-    that other process's memory. Reuses the reload classification in
-    `sova.config.settings_meta` that the dashboard dispatches on (never a
-    second copy of it), so this warning cannot drift from what the dashboard
-    actually treats as live-reloadable.
+    This command cannot dispatch a reload into the server's process, where the daemons, the LLM provider and the agent
+    runtime live. It reads the reload classification the dashboard dispatches on (`sova.config.settings_meta`), so the
+    warning cannot drift from what is really reloaded live.
     """
     from sova.config.settings_meta import RESTART_REQUIRED_PREFIXES, match_reload_target
 

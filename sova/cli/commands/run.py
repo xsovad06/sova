@@ -81,10 +81,8 @@ def run_issue(
             )
         )
     except asyncio.CancelledError:
-        # Terminated by SIGTERM (see _install_sigterm_handler). Exit with the
-        # conventional 128+signal code so a parent process observes a
-        # signal-shaped exit even though the handler intercepted the signal
-        # itself (see normalize_signal_exit() in sova.ipc.control).
+        # SIGTERM (see _install_sigterm_handler): exit with 128+signal, so a parent still sees a signal-shaped exit
+        # (normalize_signal_exit() in sova.ipc.control).
         console.print("[yellow]Workflow terminated (SIGTERM)[/yellow]")
         raise typer.Exit(code=128 + signal.SIGTERM) from None
 
@@ -116,10 +114,8 @@ async def _run_workflow(
     from sova.utils.agent_leases import acquire_lease, release_lease
     from sova.utils.logging import bind_log_scope, project_scope, rotation_kwargs, setup_logging
 
-    # When called from inside a linked git worktree (e.g. a dashboard-spawned
-    # agent running in .claude/worktrees/<id>), Path.cwd() is the worktree
-    # directory, not the project root.  Resolve to the primary worktree root so
-    # that config, DB, and pipeline operations all use the correct base path.
+    # Not Path.cwd(): a dashboard-spawned agent runs in .claude/worktrees/<id>, while config, DB and pipeline need the
+    # primary worktree root.
     resolved_dir = project_dir or await get_primary_worktree_root()
     config = load_config(resolved_dir)
 
@@ -223,10 +219,9 @@ async def _run_workflow(
         if is_planner:
             await _gather_planner_facts(ctx)
         role, result = await dispatch(ctx, role_name=dispatch_role, config=roles)
-        # Inside the try: a SIGTERM landing during this write takes the shielded shutdown path below,
-        # which records the cost itself, instead of cancelling the write with nothing to replace it.
-        # ctx.task_run_id, not task_run_id: dispatch() opens a TaskRun for a role outside WorkflowEngine
-        # when none was passed (issue #1403), and its cost belongs there too.
+        # Inside the try: a SIGTERM during this write takes the shutdown path below, which records the cost itself.
+        # ctx.task_run_id, not task_run_id: dispatch() opens a TaskRun for a role outside WorkflowEngine when none was
+        # passed, and its cost belongs there.
         await _persist_run_cost(ctx, ctx.task_run_id)
     except asyncio.CancelledError:
         await asyncio.shield(_handle_sigterm_shutdown(ctx, ctx.task_run_id))
@@ -349,18 +344,13 @@ async def _refuse_unsuitable_issue(issue: str, role: str | None, project_dir: Pa
 async def _persist_run_cost(ctx: ExecutionContext, task_run_id: int | None) -> None:
     """Record this run's own spend on the TaskRun after ``dispatch()`` returns or raises.
 
-    WorkflowEngine writes ``total_cost_usd`` itself, but only for the roles it runs (developer,
-    researcher). Reviewer, triage and planner add to ``ctx.cost_usd`` and bypass the engine, so
-    nothing else persists their spend (issue #1368). The write is an assignment guarded by "only
-    raise the recorded value": a role the engine already finalized holds the same figure and is left
-    untouched (no double count), and a context with no spend never zeroes a cost the dashboard
-    finalizer stored from the runtime stream.
+    WorkflowEngine writes ``total_cost_usd`` only for the roles it runs; reviewer, triage and planner bypass it, so
+    nothing else persists their spend. The write only ever raises the recorded value: no double count for a role the
+    engine finalized, and a context with no spend never zeroes a cost the dashboard stored from the runtime stream.
 
-    The recorded figure is ``ctx.own_cost_usd``: on ``--resume`` the context starts from the
-    resumed chain's spend, which those runs' own rows already hold, so storing the cumulative total
-    here would count it twice in the per-issue budget sum.
-
-    A failed write is logged, not raised: it must not replace the role's own outcome.
+    The figure is ``ctx.own_cost_usd``: on ``--resume`` the context starts from the resumed chain's spend, which those
+    runs' own rows hold, so the cumulative total would count twice in the per-issue budget sum. A failed write is
+    logged, not raised: it must not replace the role's own outcome.
     """
     run_cost = ctx.own_cost_usd
     if task_run_id is None or run_cost <= 0:
@@ -391,22 +381,12 @@ async def _persist_run_cost(ctx: ExecutionContext, task_run_id: int | None) -> N
 async def _handle_sigterm_shutdown(ctx: ExecutionContext, task_run_id: int | None) -> None:
     """Best-effort cleanup during the SIGTERM->SIGKILL grace period.
 
-    Commits any partial work (tracked and new files) so a terminated process
-    does not lose in-progress edits, and (when this run is DB-tracked via
-    --run-id) records elapsed cost so a delayed or absent external finalizer
-    still sees accurate numbers. Only this run's own spend is stored
-    (``ctx.own_cost_usd``): a resume starts from the resumed chain's
-    spend, which those runs' rows already hold. Status is deliberately left untouched here:
-    whichever process classifies the final exit (the dashboard's
-    _finalize_task_run, or the liveness sweep for a standalone run with no
-    dashboard) decides "stopped" vs "interrupted" vs "failed" from the exit
-    code and any TerminationRecord, not this handler.
+    Commits any partial work (tracked and new files) and records the run's own spend (``ctx.own_cost_usd``), so a late
+    or absent finalizer still sees it. The status is left alone: whichever process classifies the exit (the dashboard,
+    or the liveness sweep) decides between "stopped", "interrupted" and "failed".
 
-    Only stages when ctx.worktree_dir is already set. Before create_worktree
-    runs (e.g. during sync/assess, or for roles that never create a
-    worktree), ctx.working_dir falls back to project_dir, the primary
-    checkout; staging there could capture the operator's own uncommitted
-    edits on whatever branch they have checked out.
+    Commits only when ctx.worktree_dir is set: before create_worktree runs, ctx.working_dir is the primary checkout,
+    where staging could capture the operator's own uncommitted edits.
     """
     from sova.core.steps.commit_convention import resolve_default_scope, resolve_default_type
     from sova.git.worktree import preserve_partial_work
@@ -438,12 +418,11 @@ async def _handle_sigterm_shutdown(ctx: ExecutionContext, task_run_id: int | Non
     except Exception:  # noqa: BLE001 (best-effort cleanup during shutdown must not raise)
         log.warning("run.sigterm_db_update_failed", run_id=task_run_id, exc_info=True)
 
-    # The Codex spawn the cancellation just stopped never reported its usage; its rollout file did (issue #1395).
-    # Its session write may still be in flight, so it is waited for first. The cancelled step never wrote its own
-    # CostRecords, so a spawn billed in ctx.runtime_usage is still unrecorded on the step and is recovered from its
-    # rollout too, once; its dollars are already in ctx (and in the total written above, which flagged it
-    # counted), so only its record is written. The recovered dollars of the rest join ctx before the reconcile
-    # commits. Both waits are bounded and logged, so neither can hold up the exit.
+    # The Codex spawn the cancellation stopped never reported its usage, but its rollout file did. Its session write may
+    # still be in flight, so that is waited for first. A spawn billed in ctx.runtime_usage is recovered too, since the
+    # cancelled step never wrote its CostRecords: its dollars are already in ctx and in the total above, so only its
+    # record is written. The others' dollars join ctx before the reconcile commits. Both waits are bounded and logged,
+    # so neither can hold up the exit.
     await settle_session_writes(ctx.codex_session_writes)
     await reconcile_codex_spawns_safely(
         ctx.project_dir,
@@ -456,11 +435,8 @@ async def _handle_sigterm_shutdown(ctx: ExecutionContext, task_run_id: int | Non
 def _install_sigterm_handler(task_run_id: int | None) -> None:
     """Cancel the running workflow task when SIGTERM arrives.
 
-    Lets the caller catch asyncio.CancelledError around dispatch() and run
-    _handle_sigterm_shutdown() within the grace period before the parent
-    (or OS) escalates to SIGKILL. add_signal_handler is POSIX-only; on a
-    platform where it is unavailable, the signal falls back to the default
-    disposition (immediate termination), same as before this feature existed.
+    The caller then catches asyncio.CancelledError around dispatch() and runs _handle_sigterm_shutdown() before SIGKILL.
+    add_signal_handler is POSIX-only; where it is missing, the signal terminates the process at once.
     """
     try:
         loop = asyncio.get_running_loop()
@@ -540,12 +516,12 @@ async def _load_checkpoint(run_id: int, issue: str) -> dict:
 
 
 async def _resume_chain_cost(session: AsyncSession, task_run: TaskRun) -> Decimal:
-    """The spend of *task_run* and every run it resumed, following ``resumed_from_id`` (issue #1373).
+    """The spend of *task_run* and every run it resumed, following ``resumed_from_id``.
 
-    Each run stores only its own spend, so the resumed run's row alone would hide what the runs before it spent
-    from the per-run runaway guard the sum seeds. A missing ancestor, or one recorded for another issue, ends the
-    walk with a warning (the seed then undercounts rather than failing the resume or charging another issue's
-    spend), and a cycle ends it at the first repeated run.
+    Each run stores only its own spend, so the resumed run's row alone would hide what the runs before it spent from the
+    runaway guard this sum seeds. A missing ancestor, or one recorded for another issue, ends the walk with a warning:
+    the seed then undercounts rather than failing the resume or charging another issue's spend. A cycle ends it at the
+    first repeated run.
     """
     from sova.db.models import TaskRun
 

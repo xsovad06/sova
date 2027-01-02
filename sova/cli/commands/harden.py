@@ -159,10 +159,9 @@ async def _retriage_task(
         triage_cfg = config.triage
         assessment = role.heuristic_assess(enriched_task, triage_cfg)
         verdict = assessment.suitability
-        # `task` was snapshotted before the 300s LLM enrichment call above, so one fresh read is taken
-        # here, BEFORE the verdict label is written: a `needs_spec` or `human_only` label outranks
-        # RESEARCHED and IN_PROGRESS in the adapter's state derivation, so a read after the write would
-        # report the verdict's own state and defeat the transition guard.
+        # `task` was read before the LLM enrichment (up to 300 s), so it is read again here, before the verdict label is
+        # written: a `needs_spec` or `human_only` label outranks RESEARCHED and IN_PROGRESS in the adapter's state
+        # derivation, so a later read would report the verdict's own state and defeat the transition guard.
         fresh = await adapter.get_task(task.id)
         if triage_cfg.auto_label:
             await role.apply_suitability_label(

@@ -202,14 +202,9 @@ async def _install(*, path: Path | None, no_dashboard: bool, update: bool) -> No
         console.print(f"[red]Command installation failed: {exc}[/red]")
         failed_stages.append("commands")
 
-    # Stage 4.5: Runtime skills mirror (additive, non-fatal). Mirrors skills
-    # into whatever non-Claude runtime adapter agent.runtime names (e.g.
-    # Codex's .agents/skills/). Claude's .claude/skills/ above is installed
-    # unconditionally since it's also read by the interactive session, not
-    # only by agent.runtime. Kept in its own try/except, separate from Stage
-    # 4: a failure here is not a command-installation failure (commands,
-    # guidelines, and Claude's own skills may have all installed fine), so it
-    # must not be folded into "commands" failed_stages reporting.
+    # Stage 4.5 (non-fatal): skills for the runtime agent.runtime names (Codex's .agents/skills/); Claude's
+    # .claude/skills/ above is always installed, since the interactive session reads it too. Its own try/except: a
+    # failure here is not a command-installation failure and must not be reported as "commands".
     try:
         from sova.agents.sync import report_runtime_skills_sync, sync_runtime_skills, warn_orphaned_runtime_artifacts
         from sova.commands.catalog import get_skills_dir
@@ -326,11 +321,10 @@ def _sync_tech_guidance(project_dir: Path, cfg: ProjectConfig) -> None:
 async def _exclude_runtime_files(project_dir: Path) -> None:
     """Append SOVA's runtime paths to the repository's ``.git/info/exclude``, skipping entries already there.
 
-    The exclude file is local and untracked, so it never dirties the working tree or touches the project's
-    ``.gitignore``. ``--git-path`` resolves to the common git dir, so a worktree writes the shared file.
-    Its patterns are relative to the repository root, so a project nested below that root gets entries
-    carrying its own path (``/sub/.claude/sova.db*``). An exclude file that exists but cannot be read is
-    left alone with a warning rather than treated as empty, which would append the entries on every install.
+    That file is local and untracked, so the working tree and the project's ``.gitignore`` stay as they are.
+    ``--git-path`` resolves to the common git dir, so a worktree writes the shared file. Patterns are relative to the
+    repository root, so a project nested below it gets entries with its own path. An exclude file that cannot be read is
+    left alone with a warning: treated as empty, it would get the entries again on every install.
     """
     result = await run("git", "rev-parse", "--git-path", "info/exclude", "--show-prefix", cwd=str(project_dir))
     lines = result.stdout.splitlines() if result.success else []

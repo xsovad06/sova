@@ -49,10 +49,9 @@ async def _address_pr(*, pr: int, project_dir: Path | None) -> None:
 
     console.print(f"[bold]Addressing review comments on PR #{pr}...[/bold]")
 
-    # The /address-pr workflow, so this route reads the PR's findings through the same shared collector
-    # (`sova finish-address --list`) as the command, its skill and the dashboard. No task_type: this is a
-    # dynamic user-invoked CLI command, not a pipeline step, so it inherits config.agent.model and
-    # client-level fallback only.
+    # Through the command, so this route reads the PR's findings with the same shared collector as the skill and the
+    # dashboard. No task_type: this is a user-invoked command, not a pipeline step, so it uses config.agent.model and
+    # the client-level fallback only.
     result = await invoke_command(
         "/address-pr",
         with_guidance_line(str(pr), resolved_dir, resolved_dir, config),
@@ -325,12 +324,9 @@ def merge_subject(
 async def _merge_subject(*, pr: int, project_dir: Path | None, validate_only: bool = False, method: str = "") -> str:
     """The validated squash subject for *pr*, or "" when the merge method takes no subject.
 
-    An invalid title exits 4; any other failure to reach a verdict exits 3. The title is checked only when a
-    squash lands it. With *validate_only* (merge queue, method unknown) the method resolution is skipped, the
-    title is always checked and "" is returned once it is valid.
-
-    *method* is the caller's already resolved merge method (`sova pr merge` resolves ``auto`` once and passes it
-    on); empty means the configured one, with ``auto`` looked up here. A non-empty *method* skips that lookup.
+    An invalid title exits 4; any other failure to reach a verdict exits 3. With *validate_only* (merge queue, method
+    unknown) the title is always checked and "" returned. *method* is the caller's already resolved merge method
+    (`sova pr merge` resolves ``auto`` once); empty means the configured one.
     """
     from sova.git.worktree import get_primary_worktree_root
 

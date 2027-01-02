@@ -1,9 +1,8 @@
-"""CLI commands: sova pr wait-ci, mergeability, revert-gate, revert-audit, dropped-files, change-requests, merge,
-post-merge, base, check-text, title-scope, set-body.
+"""CLI commands for the mechanical phases of `/pr` and `/integrate-pr`, all under `sova pr`.
 
-The mechanical phases of `/pr` and `/integrate-pr` (issue #1337). Each prints its evidence, then one verdict line
-from ``sova.git.pr_phases.VERDICTS`` and exits with that token's code; a failed lookup prints an ``ERROR:`` line
-and exits 1, never a pass. The judgment (conflicts, CI diagnosis, PR text) stays in the prompts.
+Each prints its evidence, then one verdict line from ``sova.git.pr_phases.VERDICTS`` and exits with that token's code; a
+failed lookup prints an ``ERROR:`` line and exits 1, never a pass. The judgment (conflicts, CI diagnosis, PR text) stays
+in the prompts.
 """
 
 from __future__ import annotations
@@ -241,14 +240,12 @@ async def _gated_script(command: str, script: str, pr: int, project: Path | None
 
 
 async def _gate_merge_method(ctx: _Context, pr: int) -> tuple[str, str]:
-    """The method Phase 5 will merge with, decided in the order `sova pr merge` decides it, so the gate judges what
-    lands.
+    """The method Phase 5 will merge with, decided as `sova pr merge` decides it, so the gate judges what lands.
 
-    A PR the merge would enqueue is ``queue`` whatever the configured method (the queue's own method decides), so it
-    is judged as one merged result; otherwise ``auto`` is resolved to the repository's one allowed method. Returns
-    ``(method, "")``, or ``("", refusal)`` where the merge would refuse or could not be judged (the base branch or
-    queue cannot be read, ``auto`` on a repository allowing several methods, or allowed methods that cannot be read):
-    the gate then ends GATE_ERROR once it knows the guard applies, rather than pick a replay of its own.
+    A PR the merge would enqueue is ``queue`` whatever the configured method, so it is judged as one merged result;
+    otherwise ``auto`` is resolved to the repository's one allowed method. Returns ``(method, "")``, or
+    ``("", refusal)`` where the merge would refuse or could not be judged: the gate then ends GATE_ERROR once it knows
+    the guard applies, rather than pick a replay of its own.
     """
     from sova.git.merge import resolve_merge_method, should_use_merge_queue
     from sova.git.pr_phases import PhaseError, pr_view
@@ -356,9 +353,8 @@ async def _merge(pr: int, match_head: str, issue: str, project: Path | None, *, 
     unresolved = False
     if not use_queue:
         # Resolve auto before the title check, so unreadable allowed methods end as a lookup error and several as
-        # MERGE_FAILED naming them, never as a title verdict; the subject check and the merge share the answer.
-        # An unresolved method skips the title check and goes on to `merge()`, which holds a PR into a red main
-        # (MAIN_RED, #1704) before it resolves the method again and reports the same refusal.
+        # MERGE_FAILED naming them, never as a title verdict. An unresolved method skips the title check and goes on to
+        # `merge()`, which holds a PR into a red main (MAIN_RED) before it reports the same refusal.
         try:
             resolved = await direct_merge_config(pr, cfg, repo=ctx.repo, env=ctx.env)
         except PhaseError:

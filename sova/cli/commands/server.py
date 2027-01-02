@@ -20,21 +20,14 @@ app = typer.Typer(
 
 console = Console(stderr=True)
 
-# PrivateTmp=true in the generated systemd unit gives it its own /tmp, isolated
-# from these host roots (see install_service()). A module-level tuple, not an
-# inline literal, so tests can patch it: pytest's own tmp_path fixture lives
-# under the host's real /tmp on Linux, which would otherwise make this check
-# fire on unrelated test fixtures that have nothing to do with it.
-# S5443 flags any literal /tmp or /var/tmp reference as an unsafe write to a
-# publicly writable directory; these two are read-only comparison roots this
-# module never writes through, so nothing here is subject to that risk.
+# PrivateTmp=true in the generated systemd unit gives it its own /tmp, isolated from these host roots (see
+# install_service()). A module-level tuple so tests can patch it: pytest's tmp_path is under the real /tmp on Linux.
+# Only read for comparison, never written through, so S5443 does not apply.
 _PRIVATE_TMP_ROOTS = (Path("/tmp").resolve(), Path("/var/tmp").resolve())  # NOSONAR
 
-# launchd starts a LaunchAgent with PATH=/usr/bin:/bin:/usr/sbin:/sbin (measured on macOS 26.7), which misses
-# ~/.local/bin and /opt/homebrew/bin, where sova, claude and gh usually live. The server finds these by name
-# (shutil.which, and a bare `sova run` for pipeline agents), so the generated plist sets PATH to the directory
-# of each one found at install time, ahead of that default. Each tool's directory comes before the sova binary's
-# so a same-named copy beside sova never shadows the one the installer chose. `node` is listed because an
+# launchd starts a LaunchAgent with PATH=/usr/bin:/bin:/usr/sbin:/sbin, which misses ~/.local/bin and /opt/homebrew/bin.
+# The server finds these tools by name, so the generated plist puts the directory of each one found at install time
+# ahead of that default, and before the sova binary's, so a same-named copy beside sova never shadows it. `node`: an
 # npm-installed claude has a `#!/usr/bin/env node` shebang. Directories are not symlink-resolved: a Homebrew
 # binary resolves into a versioned Cellar directory that the next upgrade removes.
 _LAUNCHD_DEFAULT_PATH = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
@@ -288,27 +281,16 @@ def digest(
 def _generate_newsyslog_config(log_dir: Path, project_dir: Path, *, multi: bool = False) -> None:
     """Write a path-substituted newsyslog.d config for the launchd service's log files.
 
-    launchd does not rotate StandardOutPath/StandardErrorPath on its own, and
-    holds those descriptors open across a newsyslog rotation: the service
-    keeps writing into the rotated-away inode until launchd actually restarts
-    the job and reopens the paths fresh. Generate the real config (see
-    deploy/com.sova.server.newsyslog.conf for the reference template) but
-    never write into /etc/newsyslog.d/ ourselves: that is a system-wide change
-    the operator must opt into.
+    launchd does not rotate StandardOutPath/StandardErrorPath itself. The config is only generated, never installed into
+    /etc/newsyslog.d/: that is a system-wide change the operator must opt into.
 
-    Each entry's [/pid_file sig_num] fields point newsyslog at the server's own
-    PID file and SIGHUP, which the server handles by reopening the files named by
-    SOVA_SERVER_LOG and SOVA_SERVER_ERR_LOG (set in the plist), so a rotation no
-    longer restarts the server or takes the agents it launched with it. The
-    signal number is read from Python's signal module rather than hardcoded.
+    Each entry points newsyslog at the server's PID file and SIGHUP, on which the server reopens the files named by
+    SOVA_SERVER_LOG and SOVA_SERVER_ERR_LOG (set in the plist), so a rotation does not restart it or the agents it
+    launched. newsyslog.conf cannot quote or escape a space, so a path holding one is reported instead of written into
+    an entry newsyslog would silently ignore.
 
-    newsyslog.conf is whitespace-delimited with no quoting or escaping mechanism
-    at all, so a home directory containing a space (/Users/Jane Doe) can only
-    produce an entry newsyslog silently ignores. Say so instead of writing one,
-    the same way the systemd branch of install_service() refuses.
-
-    For the hub (``multi``), ``project_dir`` is its working directory, whose config may name a PID file, and
-    the PID file is otherwise the global one the hub writes.
+    For the hub (``multi``), ``project_dir`` is its working directory, whose config may name a PID file; otherwise the
+    PID file is the global one the hub writes.
     """
     import signal
 
@@ -408,19 +390,10 @@ def install_service(
         raise typer.Exit(code=1)
 
     if service_type == "systemd":
-        # Environment=, ExecStart= and ReadWritePaths= are all whitespace-split by
-        # systemd, so a path with a space in it renders a unit that silently fails
-        # at start (ReadWritePaths would name two nonexistent paths). Refuse here
-        # rather than write one: the launchd plist is unaffected, since every path
-        # there is its own XML <string>.
-        # sova_bin is interpolated into the same whitespace-split ExecStart=/ExecStop=
-        # lines, so it has to clear the same bar as the project path.
-        # Whitespace is not the only character systemd reads as syntax in these
-        # lines: a trailing backslash continues the value onto the next line
-        # (and any backslash starts an escape sequence), and a percent sign
-        # introduces a specifier such as the %h this unit already relies on. A
-        # path carrying either renders a unit that fails at start, or one that
-        # quietly points somewhere other than the directory asked for.
+        # systemd splits Environment=, ExecStart= and ReadWritePaths= on whitespace, reads a backslash as a continuation
+        # or escape and a percent sign as a specifier, so a path with one of them renders a unit that fails at start or
+        # points somewhere else. Refused here, the sova binary's path included; the launchd plist is unaffected, since
+        # every path there is its own XML <string>.
         unsafe_chars = (
             ("\\", "a backslash (systemd line continuation or escape sequence)"),
             ("%", "a percent sign (systemd specifier expansion)"),
@@ -447,10 +420,8 @@ def install_service(
             console.print("[yellow]Adapt deploy/sova-server.service by hand with quoted paths instead.[/yellow]")
             raise typer.Exit(code=1)
 
-        # PrivateTmp=true below gives this unit its own /tmp mount namespace, detached
-        # from the host's. ReadWritePaths= does not restore visibility into the host's
-        # /tmp from inside that namespace, so a project or sova binary living there
-        # would install successfully but be unreachable once the service starts.
+        # PrivateTmp=true gives this unit its own /tmp, and ReadWritePaths= does not bring the host's back, so a project
+        # or sova binary living there would install fine and be unreachable once the service starts.
         for label, candidate in (*path_checks, ("sova binary path", Path(sova_bin).resolve())):
             if any(candidate.is_relative_to(root) for root in _PRIVATE_TMP_ROOTS):
                 console.print(f"[red]Error: {label} is under /tmp: {candidate}[/red]")
@@ -467,15 +438,11 @@ def install_service(
         target_dir = Path.home() / ".config" / "systemd" / "user"
         target_file = target_dir / "sova-server.service"
 
-        # The whole project directory must be writable, not just its .claude/:
-        # agents commit from linked worktrees, so git writes {project}/.git as
-        # well as {project}/.claude. %h/.claude stays listed too, since the
-        # spawned coding-agent CLI keeps its own state there. The "-" prefix on %h/.claude.json and
-        # %h/.codex lets a host without one still start the unit. KillMode=process, Type=notify,
-        # WatchdogSec and WatchdogSignal are explained in deploy/sova-server.service.
-        # The hub has no --project: it starts from WorkingDirectory= and must write every registered project
-        # (a project registered later needs a re-install with --force). Its working directory is listed too,
-        # unless it is the home directory, whose .claude/ is already writable and which must stay read-only.
+        # The whole project directory must be writable, not just its .claude/: agents commit from linked worktrees, so
+        # git writes {project}/.git too. The "-" prefix on %h/.claude.json and %h/.codex lets a host without one start
+        # the unit. The rest is explained in deploy/sova-server.service.
+        # The hub starts from WorkingDirectory= and must write every registered project (one registered later needs a
+        # re-install with --force). A home directory as working directory stays read-only, apart from its .claude/.
         if multi:
             description = "SOVA Server (Multi-Project Hub)"
             location_line = f"WorkingDirectory={resolved_dir}"
