@@ -1,13 +1,8 @@
 """SOVA's current recipe for a command, rendered for one project, for a run that must not read the project's copy.
 
-``start_command()`` normally sends ``/<command>`` and Claude Code reads the
-project's copy under ``.claude/commands/``. When that copy is missing or stale
-(:mod:`sova.commands.staleness`), the run instead receives the recipe text
-itself: the canonical template rendered with the target project's config,
-exactly as a sync would install it. A recipe that tells the agent to follow
-another recipe ("Follow the `/rearrange-commits` workflow") would send it back
-to the files under ``.claude/commands/``, so every such recipe whose copy in the
-run directory cannot be trusted is attached to the prompt as well.
+Used when the copy under ``.claude/commands/`` is missing or stale (:mod:`sova.commands.staleness`). A recipe that says
+"Follow the `/rearrange-commits` workflow" would send the agent back to those files, so each followed recipe whose copy
+cannot be trusted is attached too (docs/architecture/command-stale-copy-replaced.md).
 """
 
 from __future__ import annotations
@@ -25,10 +20,8 @@ from sova.utils.logging import get_logger
 
 log = get_logger(component="commands.recipes")
 
-# The wording a recipe uses to make another recipe one of its steps. A plain
-# mention ("then run `/pr`", "the remedy is `/address-pr`") names a next step
-# for a person, not text the agent must read, and attaching those would put
-# whole unrelated recipes into the prompt.
+# The wording that makes another recipe a step. A plain mention ("then run `/pr`") names a next step for a person, and
+# attaching those would put whole unrelated recipes into the prompt.
 _FOLLOW_RE = re.compile(r"[Ff]ollow the `/([a-z0-9][a-z0-9-]*)`")
 
 
@@ -85,12 +78,9 @@ def followed_recipes(body: str, catalog: set[str]) -> list[str]:
 def _check_referenced_recipes_load(body: str, catalog: set[str], cfg: ProjectConfig) -> None:
     """Refuse a recipe that follows a packaged command the catalog skipped because its template cannot be loaded.
 
-    ``catalog_names()`` drops an unreadable or frontmatter-less template, so
-    ``followed_recipes()`` would silently omit it and the run would follow the
-    stale copy under ``.claude/commands/`` for that step. A template that is
-    present but loads is a command this runtime does not install, which stays
-    out of the prompt. A safety-critical reference is always rendered, so one whose
-    template is missing is refused too. Raises :class:`RecipeUnavailable` for the unloadable one.
+    ``followed_recipes()`` would silently omit it, and the run would follow the stale copy for that step. A loadable
+    command absent from the catalog is one this runtime does not install, and stays out of the prompt. A safety-critical
+    reference is always rendered, so one whose template is missing is refused too. Raises :class:`RecipeUnavailable`.
     """
     for name in _FOLLOW_RE.findall(body):
         packaged = name in SAFETY_CRITICAL_COMMANDS or (get_canonical_dir() / f"{name}.md").exists()
@@ -123,11 +113,8 @@ def follows_safety_critical_recipe(command: str) -> bool:
 def build_inline_recipe(command: str, project_dir: Path, run_dir: Path, cfg: ProjectConfig) -> InlineRecipe:
     """``command``'s current recipe with every followed recipe whose copy in ``run_dir`` is missing or stale.
 
-    References are followed through attached recipes as well (a visited set
-    stops a cycle), and a recipe whose copy is current is left to the file, as
-    a slash command would be. Raises :class:`RecipeUnavailable` when any recipe
-    that must be attached cannot be rendered: a run that would follow an older
-    copy for one of its steps is exactly what the inline path exists to prevent.
+    References are followed through attached recipes too. Raises :class:`RecipeUnavailable` when a recipe that must be
+    attached cannot be rendered, since the run would follow an older copy for that step.
     """
     catalog = catalog_names()
     body = render_current_recipe(command, cfg)

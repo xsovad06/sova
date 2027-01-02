@@ -103,11 +103,7 @@ def file_hash(content: str) -> str:
 def write_manifest(target_dir: Path, manifest: Manifest) -> None:
     """Write a full ``Manifest`` object to disk in one shot, without hashes when it does not record them.
 
-    Public so a caller updating several entries in a loop (e.g.
-    ``_update_files`` in ``sova.commands.distribution``) can mutate a single
-    in-memory ``Manifest`` and write it once, rather than calling
-    ``update_manifest()`` per entry, which re-reads and rewrites the whole
-    file on every call.
+    Public so a caller updating many entries writes once, where ``update_manifest()`` rewrites the file per entry.
     """
     data = {
         "version": manifest.version,

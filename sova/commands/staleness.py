@@ -1,12 +1,8 @@
 """Detect a safety-critical command whose copy predates its canonical source.
 
-A project runs the copy of a command installed under ``.claude/commands/``,
-not the canonical template, so a fix to a squash or merge recipe reaches a
-project only once someone syncs it there. The #1251 incident ran an unfixed
-squash recipe that silently reverted changes the base had gained.
-:func:`find_stale_command` is the single primitive that says whether the copy a
-run would read can be trusted; ``start_command()`` runs SOVA's current recipe
-in place of a copy it reports, so an outdated one never executes.
+A project runs the copy under ``.claude/commands/``, so a fix to a squash or merge recipe reaches it only with the next
+sync. ``start_command()`` runs SOVA's current recipe in place of a copy that :func:`find_stale_command` reports
+(docs/architecture/command-stale-copy-replaced.md).
 """
 
 from __future__ import annotations
@@ -57,11 +53,8 @@ class StaleReason(StrEnum):
 class StaleCopy:
     """A copy of a command that must not run, and whether it also carries a local edit.
 
-    ``customized`` is True when the file differs from the content its manifest
-    records, so the project edited it after the sync; running SOVA's current
-    recipe in its place then also sets that edit aside, which the caller says.
-    A copy with no manifest entry, or whose entry records no hash, has nothing
-    to compare against and is never reported as customized.
+    ``customized`` is True when the file differs from the content its manifest records: running the current recipe then
+    also sets that edit aside, which the caller says. Without a recorded hash it is never True.
     """
 
     reason: StaleReason
@@ -107,11 +100,8 @@ def find_stale_command(
 def find_unverified_copies(project_dir: Path, run_dir: Path, commands: Iterable[str], cfg: ProjectConfig) -> set[str]:
     """The names among ``commands`` whose copy in ``run_dir`` is missing or stale, for any catalog command.
 
-    A recipe inlined in place of a stale copy tells the agent to follow other
-    recipes, which it would read from ``run_dir``; this says which of those
-    copies cannot be trusted, by the same verdict :func:`find_stale_command`
-    gives, without its safety-critical filter. A missing copy counts: the agent
-    would find nothing to follow.
+    The verdict is :func:`find_stale_command`'s, without its safety-critical filter: an inlined recipe can send the
+    agent to any of these copies. A missing copy counts, since there would be nothing to follow.
     """
     adapter = ClaudeCodeAdapter()
     commands_dir = adapter.commands_dir(run_dir)
@@ -184,14 +174,9 @@ def _matches_branch_template(
 ) -> bool:
     """Whether the branch's copy of ``filename`` renders from a template the branch carries and the base left alone.
 
-    Both must hold: the copy matches the render of the branch's tracked
-    template (the same comparison as with the primary's canonical), and the base
-    has not changed that template since the fork point, which
-    :func:`_base_left_template_alone` proves against both ``origin/<base_branch>``
-    and ``canonical_template``. A base change means the copy is behind and a
-    rebase is the fix. Every doubt answers False so the caller keeps its stale
-    verdict: a missing or untracked template, a template the comparison skips
-    (unparseable, unreadable, or not for this runtime), or a git failure.
+    A base change (:func:`_base_left_template_alone`) means the copy is behind and a rebase is the fix. Every doubt
+    answers False, so the caller keeps its stale verdict: a missing or untracked template, one the comparison skips, or
+    a git failure.
     """
     templates_dir = branch_dir / BRANCH_TEMPLATE_DIR
     if not (templates_dir / filename).is_file() or _is_tracked(branch_dir, templates_dir / filename) is not True:
@@ -224,17 +209,9 @@ def _matches_branch_template(
 def _base_left_template_alone(branch_dir: Path, base_branch: str, template: str, canonical_template: Path) -> bool:
     """Whether the base has not changed ``template`` since the branch forked from it.
 
-    Reads the local remote-tracking ref and never fetches: this runs on a
-    worker thread before every ``start_command()`` spawn into a worktree, where
-    a network call would add latency and an outage failure mode. That ref can
-    lag the base, and a lagging ref would show the fork point and itself as
-    identical while a base fix to the template has already reached
-    ``canonical_template``, the file the stale verdict was computed against. So
-    ``origin/<base_branch>`` must agree with the fork point and
-    ``canonical_template`` must be byte-identical to the template at the fork
-    point; either disagreeing means the base moved. A missing ref, unrelated
-    histories, a template absent at the fork point, an unreadable canonical
-    file, or any git failure answers False.
+    Never fetches: this runs before every ``start_command()`` spawn into a worktree. The local ``origin/<base_branch>``
+    can therefore lag and hide a base fix, so ``canonical_template`` must also equal the template at the fork point. A
+    missing ref or file, or any git failure, answers False.
     """
     base_ref = f"origin/{base_branch}"
     fork_sha = _git_output(branch_dir, "merge-base", "HEAD", base_ref)

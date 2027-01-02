@@ -69,10 +69,10 @@ def sync_tech_guidance(
 ) -> UpdateResult | None:
     """Install or update the matching guidance file and remove one of another type.
 
-    Used by a first install too: ``_install_files()`` would overwrite a file the project wrote itself and forget
-    the one an earlier type left. *force* and *filenames* are ``update_guidelines()``'s, except that a selection
-    naming the current file or a leftover one syncs the whole directory, which holds at most one file. A file
-    edited by hand is kept and reported in ``conflicts``. None, with nothing changed: the type is undetectable.
+    Used by a first install too: ``_install_files()`` would overwrite a file the project wrote itself and forget one of
+    an earlier type. *force* and *filenames* are ``update_guidelines()``'s, except that naming the current or a leftover
+    file syncs the whole directory, which holds at most one. A file edited by hand is kept and reported in
+    ``conflicts``. None, with nothing changed: the type is undetectable.
     """
     target_dir = project_dir / GUIDANCE_SUBDIR
     result = UpdateResult()

@@ -19,18 +19,8 @@ _CODE_SPAN_OR_DASH_RE = re.compile(r"(?P<code>(?<!`)(?P<tick>`+)(?!`).+?(?<!`)(?
 def split_fenced_lines(text: str) -> list[tuple[bool, str]]:
     """Pair each line of ``text`` with whether it is inside (or delimiting) a fenced code block.
 
-    The one place fence state is tracked, shared by every renderer that must treat code
-    differently from prose: a shell flag, path, or placeholder inside a fence needs a
-    code-shaped rewrite (or none at all), while the same token in prose needs an
-    explanatory one. Fence delimiter lines themselves report ``True`` so no prose rule
-    is ever applied to them.
-
-    Follows CommonMark's own fence-matching rule rather than toggling on any
-    fence-looking line: a closing fence must use the same marker character
-    (backtick vs. tilde) and be at least as long as the opening one. Without
-    that, a ``~~~`` block containing a literal ```` ``` ```` line (or a
-    4-backtick fence wrapping a nested 3-backtick example) would close early,
-    leaving the rest of the block misclassified as prose.
+    Follows CommonMark: a closing fence uses the opening fence's character and is at least as long. A plain toggle would
+    close a ``~~~`` block at a ```` ``` ```` line inside it and read the rest as prose.
     """
     in_fence = False
     fence_char = ""
@@ -55,11 +45,8 @@ def split_fenced_lines(text: str) -> list[tuple[bool, str]]:
 def dedash_prose(text: str) -> str:
     """Replace space-dash-dash-space prose separators (AGENTS.md forbids them, see invariants/no-double-dash.sh).
 
-    Fenced code blocks and inline code spans are left untouched, mirroring the invariant's own exemption for them: a
-    real shell ``--`` flag or example inside a fence must not be rewritten. Shared by every
-    renderer that derives distributable text from canonical ``sova/commands/data/commands/*.md`` bodies (today:
-    ``sova.commands.marketplace_export``, ``sova.commands.skill_render``), since those bodies
-    predate the invariant and still use `` -- `` themselves.
+    Code fences and inline code spans stay untouched, where ``--`` is a real shell flag. The canonical command bodies
+    predate the invariant, so every renderer of distributable text needs this.
     """
     return "\n".join(
         line if fenced else _CODE_SPAN_OR_DASH_RE.sub(lambda m: m["code"] or ": ", line)
@@ -68,14 +55,10 @@ def dedash_prose(text: str) -> str:
 
 
 def workflow_reference_re(name: str) -> re.Pattern[str]:
-    """Match the provider-neutral ``name`` workflow cross-reference syntax.
+    """Match the provider-neutral ``name`` workflow cross-reference syntax (e.g. "the `test` workflow").
 
-    Canonical commands reference each other as a backticked bare command name
-    immediately followed by the literal word "workflow" (e.g. "the `test`
-    workflow"), rather than Claude's `/test` slash syntax. Each render target
-    maps a match to its own invocation form: ``sova.commands.distribution``
-    renders it back to Claude's `/test` slash syntax, while
-    ``sova.commands.skill_render`` renders it to a Codex skill reference.
+    ``sova.commands.distribution`` renders a match back to Claude's `/test`, ``sova.commands.skill_render`` to a Codex
+    skill reference.
     """
     return re.compile(rf"`{re.escape(name)}`\s+workflow\b")
 
@@ -99,28 +82,17 @@ def render_command(content: str, variables: dict[str, str]) -> str:
 
 
 def reverse_render(content: str, variables: dict[str, str]) -> str:
-    """Reverse template rendering by replacing known values with placeholders.
+    """Replace known variable values in ``content`` with their ``{{ var_name }}`` placeholders.
 
-    Replaces exact variable values in content with their ``{{ var_name }}``
-    placeholders. Processes longer values first to avoid partial replacements.
-
-    Uses a two-pass approach with sentinel markers to prevent placeholder
-    corruption when a shorter variable value is a substring of a previously
-    inserted placeholder name (e.g., ``project_name="repo"`` corrupting
-    ``{{ github_repo }}``).
-
-    A ``_q`` variable is restored only as a ``sova checks`` argument, where it
+    Longer values go first, and sentinels protect a placeholder already inserted: ``project_name="repo"`` would
+    otherwise corrupt ``{{ github_repo }}``. A ``_q`` variable is restored only as a ``sova checks`` argument, where it
     goes first: for a single-word command its value equals the unquoted one.
     """
     if not variables:
         return content
 
-    # Two-pass approach to prevent placeholder corruption when a shorter
-    # variable value is a substring of a longer variable's placeholder name
-    # (e.g., project_name="repo" corrupting "{{ github_repo }}").
-    #
-    # Pass 1: split content on already-inserted sentinels so subsequent
-    # replacements only touch unprotected segments.
+    # Pass 1: split on the sentinels of placeholders already inserted, so later replacements touch only unprotected
+    # segments.
     _SENTINEL_L = "\x00\x01"
     _SENTINEL_R = "\x00\x02"
 
@@ -175,11 +147,8 @@ def build_variables(cfg: ProjectConfig) -> dict[str, str]:
         "github_repo": cfg.github_repo,
         "github_user": cfg.github_user,
         "project_name": _derive_project_name(cfg),
-        # Claude Code substitutes this literal token with the user's actual
-        # invocation arguments at runtime; Codex has no equivalent mechanism
-        # and renders {{ arguments }} to descriptive prose instead (see
-        # sova.commands.skill_render's own substitution, applied before this
-        # value ever gets a chance to fill it in).
+        # Claude Code replaces this token with the caller's arguments at runtime. Codex never sees it:
+        # sova.commands.skill_render turns {{ arguments }} into prose first.
         "arguments": "$ARGUMENTS",
     }
 
@@ -192,10 +161,7 @@ def build_variables(cfg: ProjectConfig) -> dict[str, str]:
 def _derive_project_name(cfg: ProjectConfig) -> str:
     """Derive a human-readable project name from config.
 
-    ``cfg.project_name``, when set, wins outright: it exists precisely for a
-    case like this repo's own, where the real repo slug ("sova") and the
-    brand name used in prose ("SOVA") differ, so neither has to be faked to
-    produce the other.
+    ``cfg.project_name`` wins when set: this repo's slug ("sova") and its brand name in prose ("SOVA") differ.
     """
     if cfg.project_name:
         return cfg.project_name
