@@ -1,10 +1,4 @@
-"""Keep docs/codex-runtime-setup.md in sync with the implementation it documents.
-
-The guide names runtime identifiers, sandbox literal values, install/auth
-commands, and config keys that live in code. A rename or value change on
-either side (CLI flag, config field, env var) should fail this test rather
-than silently leaving the guide stale.
-"""
+"""Keep docs/codex-runtime-setup.md in sync with the identifiers, values, commands and config keys it names."""
 
 from __future__ import annotations
 
@@ -59,10 +53,8 @@ def test_default_sandbox_matches_doc() -> None:
 
 
 def test_codex_config_fields_match_doc() -> None:
-    # Match the fully-qualified config key, not the bare field name: a bare
-    # "model" is a substring of unrelated prose ("agent.model",
-    # "model-selection"), so the assertion would pass even with the Codex
-    # field undocumented.
+    # The fully-qualified key: a bare "model" is part of unrelated prose ("agent.model", "model-selection"), so the test
+    # would pass with the Codex field undocumented.
     text = _doc_text()
     for field_name in CodexConfig.model_fields:
         key = f"codex.{field_name}"

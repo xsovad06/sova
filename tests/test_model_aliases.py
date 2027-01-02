@@ -1,15 +1,9 @@
 """Tests for the client-side model alias map (``llm.model_aliases``).
 
-Alias resolution is deliberately client-side: ``normalize_model_name`` is
-provider-owned and a no-op on the default claude-code path, so it cannot serve
-as the alias layer (docs/model-selection-architecture.md, Q3). These tests cover
-``select_model`` itself, its wiring into every client entry point and into the
-fallback chain, and the parity guarantee that an empty map changes nothing.
-
-``create_provider(LLMConfig)`` is covered here too: taking the whole config
-section is what keeps a newly added field like ``model_aliases`` from silently
-no-opping at a call site that forwards a hand-picked kwarg subset
-(docs/model-selection-risk-assessment.md, R12).
+Client-side on purpose: ``normalize_model_name`` is provider-owned and a no-op on the default claude-code path
+(docs/model-selection-architecture.md, Q3). Covers ``select_model``, its wiring into every client entry point and the
+fallback chain, and that an empty map changes nothing. ``create_provider(LLMConfig)`` takes the whole section, so a new
+field cannot silently no-op at a call site that forwards a subset (docs/model-selection-risk-assessment.md, R12).
 """
 
 from __future__ import annotations
@@ -33,13 +27,8 @@ _ALIASES = {"smart": "ollama/llama3.1:70b"}
 def _routed_via(var_name: str, value: str = "1"):
     """Simulate a deployment with env-based Vertex/Bedrock routing for the Claude CLI.
 
-    ``resolve_alias()`` detects the backend from the environment a spawned
-    Claude CLI child would actually see, not this (test) process's own raw
-    ``os.environ``: ``CLAUDE_CODE_USE_VERTEX``/``CLAUDE_CODE_USE_BEDROCK`` are
-    stripped from a spawned child unless ``agent.env_passthrough`` opts them
-    back in (``sova/utils/env.py``). A deployment that genuinely routes
-    through Vertex/Bedrock via these vars must configure that passthrough, so
-    tests simulate that configuration rather than only setting the raw var.
+    ``resolve_alias()`` reads the environment a spawned child would see, and the routing variables are stripped from it
+    unless ``agent.env_passthrough`` opts them in, so setting the raw variable alone is not such a deployment.
     """
     with (
         patch.dict("os.environ", {var_name: value}, clear=True),
@@ -105,15 +94,10 @@ class TestResolveAliasBackendAware:
 
 
 class TestResolveAliasScrubbedEnvironment:
-    """CodeRabbit (PR #1106): detection must match the spawned CLI child's env.
+    """Detection must match the spawned CLI child's env.
 
-    ``CLAUDE_CODE_USE_VERTEX``/``CLAUDE_CODE_USE_BEDROCK`` are stripped from a
-    spawned Claude CLI child's environment unless ``agent.env_passthrough``
-    opts them back in (``sova/utils/env.py:scrub_agent_env``). A raw var set
-    in the resolving process's own environment but never passed through must
-    not be treated as routing: the child will run firstParty regardless, and
-    resolving to an ``@``-pinned Vertex ID would hand that child a model it
-    cannot serve.
+    A routing variable set in this process but never passed through is no routing: the child runs firstParty, and an
+    ``@``-pinned Vertex ID would be a model it cannot serve.
     """
 
     def test_configured_passthrough_is_not_consulted_when_no_routing_var_is_set(self) -> None:

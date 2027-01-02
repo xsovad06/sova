@@ -1,9 +1,7 @@
 """Tests for `sova checks should-skip/record/prose/turn` (sova.cli.commands.checks).
 
-CliRunner invokes these commands synchronously, and each command's own
-implementation calls asyncio.run() internally, so these tests stay sync
-(an async test here would already be inside a running loop, which
-asyncio.run() rejects) and set up the fixture repo via subprocess directly.
+They stay sync and set up the repository through subprocess: each command calls asyncio.run() itself, which refuses to
+run inside a running loop.
 """
 
 from __future__ import annotations

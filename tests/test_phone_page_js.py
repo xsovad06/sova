@@ -1,9 +1,9 @@
-"""Behavior of the phone Home page's modules (static/js/pages/phone/, #1454, #1565), run under node.
+"""Behavior of the phone Home page's modules (static/js/pages/phone/), run under node.
 
-The tests run the shipped core scripts (static/js/core/) and the shipped page modules against a small fake DOM and a
-routed fake fetch (tests/fixtures/phone_page_harness.mjs). A scenario drives the page the way a tap does: through
-the real click dispatcher (agents/actions.js), with the buttons found in the markup each section renders. Home
-reuses the Work page's header (work/header.js) and issue search (work/search.js), which run here too.
+The shipped core scripts and page modules run against a small fake DOM and a routed fake fetch
+(tests/fixtures/phone_page_harness.mjs). A scenario drives the page the way a tap does, through the real click
+dispatcher with the buttons each section renders. Home reuses the Work page's header and issue search, which run here
+too.
 """
 
 from __future__ import annotations

@@ -1,13 +1,10 @@
-"""Mocked disposable-project scenario for the OpenAI-only pipeline (#1130).
+"""Mocked disposable-project scenario for the OpenAI-only pipeline: no network, no process launch, no real model.
 
-No network, no process launch, no real model: ``llm.provider = "openai"`` with ``agent.runtime = "codex"``
-drives the researcher, developer, PR-handoff and reviewer paths, with a tripwire on every Claude class.
-Tool-using steps run on a scripted ``CodexRuntime``; SOVA's own text calls (PR body, review) run through
-the real OpenAI provider with only ``litellm`` faked underneath, so routing and cost provenance are real.
-The forge and tracker are mocks: nothing is pushed, opened or labelled. The unsupported-capability case
-(a budget cap Codex cannot enforce) fails visibly, and three recovery cases are covered: a review change
-request that becomes an address-review cycle, a CI failure fixed on Codex, and a cancelled agent turn.
-The live counterpart is ``tests/test_live_pilot.py``, which stays opt-in.
+``llm.provider = "openai"`` with ``agent.runtime = "codex"`` drives the researcher, developer, PR-handoff and reviewer
+paths, with a tripwire on every Claude class. Tool-using steps run on a scripted ``CodexRuntime``; SOVA's own text calls
+go through the real OpenAI provider with only ``litellm`` faked, so routing and cost provenance are real. The forge and
+tracker are mocks. Also covered: a budget cap Codex cannot enforce, which must fail visibly, and the recovery from a
+review change request, a CI failure and a cancelled turn. ``tests/test_live_pilot.py`` is the live counterpart.
 """
 
 from __future__ import annotations

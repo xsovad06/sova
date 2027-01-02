@@ -1,9 +1,7 @@
 """Tests for pre-push hook stdin handling in the validate step.
 
-Regression cover for the hang where ValidateStep ran a pre-push hook without
-feeding it the ref lines git supplies on stdin. Hooks that loop over those
-lines blocked on read until the step timeout killed them, producing no output
-and an empty auto-fix prompt.
+ValidateStep once ran the hook without the ref lines git supplies on stdin, so a hook that loops over them blocked until
+the step timeout killed it, with no output and an empty auto-fix prompt.
 """
 
 from __future__ import annotations

@@ -134,10 +134,8 @@ def _invoke_install_service(
 ) -> Result:
     """Run ``install-service`` with ``$HOME`` and the resolved sova binary stubbed out.
 
-    ``private_tmp_roots`` defaults to empty (the PrivateTmp=true /tmp guard never
-    fires): pytest's own ``tmp_path`` fixture lives under the host's real /tmp on
-    Linux, which would otherwise make every systemd test here collide with that
-    guard. Only the tests exercising the guard itself pass the real roots.
+    ``private_tmp_roots`` is empty by default: pytest's ``tmp_path`` is under the real /tmp on Linux, so every systemd
+    test would hit the PrivateTmp guard. Only its own tests pass the real roots.
     """
 
     from sova.cli.commands.server import app
@@ -145,11 +143,8 @@ def _invoke_install_service(
     with (
         patch("pathlib.Path.home", return_value=home_dir),
         patch("shutil.which", return_value=sova_bin),
-        # _DEFAULT_PID_DIR is a module-level constant bound at import time from the
-        # real Path.home(), so the patch above alone does not redirect it: the
-        # newsyslog config generator falls back to it whenever project_dir has no
-        # .claude/, and without this it would create a directory under the real
-        # developer/CI home instead of the test's sandbox.
+        # Bound at import time from the real Path.home(), so the patch above does not redirect it, and the newsyslog
+        # config generator would create a directory in the real home.
         patch("sova.scheduler.server._DEFAULT_PID_DIR", home_dir / ".config" / "sova"),
         patch("sova.cli.commands.server._PRIVATE_TMP_ROOTS", private_tmp_roots),
     ):
@@ -1344,11 +1339,8 @@ class TestServerCLICommands:
     def test_restart_command_probes_its_own_bind_address_not_config(self, tmp_path: Path) -> None:
         """The orphan-detection fallback must probe the address restart is about to bind to.
 
-        `config.server.host/port` reflects whatever the settings persisted, which can differ
-        from the `--host`/`--port` CLI options passed to this restart invocation (those are
-        an in-memory override, never written back). Probing the config's address instead of
-        the CLI-supplied one can miss a still-live orphan on the real address and let a
-        second server bind on top of it. Issue #996.
+        The config's host and port can differ from the `--host`/`--port` of this invocation, so probing them can miss a
+        live orphan and let a second server bind on top of it.
         """
 
         from sova.cli.commands.server import app

@@ -85,11 +85,8 @@ async def feed_service():
     svc = FeedService()
     mod._feed_service = svc
     yield svc
-    # Drain any background persistence tasks a test scheduled via emit()
-    # but never awaited (e.g. tests that only assert on the in-memory
-    # buffer/SSE path) before ``mod._feed_service`` is reset below, so
-    # ``reset_db_rows``'s own teardown drain (which looks the service up
-    # again) does not miss them.
+    # Persistence tasks a test scheduled and never awaited: drained before ``mod._feed_service`` is reset below, since
+    # ``reset_db_rows``'s own drain looks the service up again and would miss them.
     await svc.drain_persist()
     mod._feed_service = None
 

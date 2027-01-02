@@ -1,9 +1,7 @@
-"""Tests for ``invariants/logger-name.sh``.
+"""Tests for ``invariants/logger-name.sh``: every module logger under ``sova/`` is named ``log``.
 
-Every module logger under ``sova/`` is named ``log``. The default mode checks only
-lines a branch adds; ``--all`` checks every tracked file. ``--all`` over this
-repository itself runs in ``make lint`` and CI's invariants job (``make lint-tree``),
-not here.
+The default mode checks only lines a branch adds, ``--all`` every tracked file. ``--all`` over this repository itself
+runs in ``make lint`` and CI's invariants job, not here.
 """
 
 from __future__ import annotations

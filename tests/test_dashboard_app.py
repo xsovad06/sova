@@ -27,11 +27,8 @@ from tests.conftest import csrf_request_headers as _csrf_request_headers
 # Long and varied enough for is_strong_csrf_secret(), which a non-loopback bind requires.
 _STRONG_SECRET = "Kq7vN2xR9mPz4LwT8bYc1HdF6sJg3AeU"
 
-# Uses the shared per-worker in-memory DB, emptied before each test
-# (see ``tests/conftest.py:reset_db_rows``). A test here that leaves a
-# background task touching the DB when its event loop closes (the real
-# ``start_agent()`` calls in ``TestDuplicateAgentPrevention``) can invalidate the
-# shared connection; the next test's sweep recreates the schema.
+# The shared in-memory DB, emptied before each test (tests/conftest.py:reset_db_rows). A background task that still
+# touches it when the test's event loop closes can lose the connection; the next sweep recreates the schema.
 pytestmark = pytest.mark.usefixtures("reset_db_rows")
 
 
@@ -301,10 +298,7 @@ class TestHomeScreen:
 # ---------------------------------------------------------------------------
 
 
-# ---------------------------------------------------------------------------
-# Router-level CSRF coverage (#1204): every mutating route is guarded by
-# construction, not by a per-route opt-in that a new route can miss.
-# ---------------------------------------------------------------------------
+# Router-level CSRF coverage: every mutating route is guarded by construction, not by an opt-in a new route can miss.
 
 
 class TestRouterLevelCsrfCoverage:
@@ -321,10 +315,8 @@ class TestRouterLevelCsrfCoverage:
     def _effective_routes(app) -> list:
         """Every endpoint route the app serves, with its include-time dependencies.
 
-        FastAPI 0.156 stopped copying an included router's routes onto
-        ``app.routes``: they sit behind one wrapper per ``include_router`` call,
-        reachable through ``fastapi.routing.iter_route_contexts()``. Older
-        releases flattened them into ``APIRoute`` objects directly.
+        Since FastAPI 0.156 an included router's routes sit behind a wrapper, reachable through
+        ``iter_route_contexts()``; older releases copied them onto ``app.routes``.
         """
         from fastapi import routing
 
@@ -493,20 +485,9 @@ class TestMultiProject:
     async def test_startup_skips_project_with_unloadable_config(self, tmp_path) -> None:
         """One registered project with a broken config must not abort startup for the rest.
 
-        load_config() raises for llm.provider="ollama" without an explicit
-        llm.model. The multi-project startup loop must skip that project
-        (via _try_load_config) rather than letting the exception propagate
-        out of the lifespan context manager and fail ASGI startup entirely.
-
-        httpx's ASGITransport never drives the ASGI lifespan protocol, so a
-        regular client-fixture test would pass even with the bug (the buggy
-        loop would simply never run). Enter the FastAPI lifespan context
-        manager directly to actually exercise the startup loop.
-
-        setup_logging() is patched out: it calls structlog.configure()
-        globally, and leaving that in place after this test would corrupt
-        caplog-based assertions in every test module that runs afterward in
-        the same session.
+        Enters the FastAPI lifespan directly: httpx's ASGITransport never drives it, so a client-fixture test would pass
+        even with the bug. setup_logging() is patched out: its global structlog.configure() would corrupt log assertions
+        in later test modules.
         """
         from unittest.mock import patch
 
@@ -1034,13 +1015,11 @@ class TestWebSocketAgentStatus:
             assert ws.receive_json()["type"] == "status_update"
 
     async def test_agent_finished_reaches_subscriber_despite_unresolved_project_dir(self, tmp_path: Path) -> None:
-        """ws_agent_status() registers under get_project_dir() or get_default_project_dir()
-        (resolved), but a broadcaster can reach the same project through a different,
-        unresolved-but-equivalent form (e.g. AgentState.project_dir's default_factory=Path.cwd,
-        or any caller that never called .resolve()). Before _normalize_project_key(), the two
-        sides landed in different _ConnectionManager groups and broadcast_event() silently
-        dropped agent_finished (and graph_invalidated) for every subscriber (#1051 review,
-        verified empirically against a real single-project deployment).
+        """A broadcaster may name the project by an unresolved but equivalent path and must still reach subscribers.
+
+        ws_agent_status() registers under the resolved directory, while AgentState.project_dir may never have been
+        resolved. Before _normalize_project_key() the two landed in different groups and broadcast_event() silently
+        dropped the event.
         """
         from unittest.mock import AsyncMock, MagicMock, patch
 

@@ -880,13 +880,10 @@ class TestConfigHttpError:
 class TestNoExceptionTextInErrorBodies:
     """Exception text reaches a client through no route, service or handler under ``sova/dashboard/``.
 
-    An AST walk, not a text grep, so every spelling is caught: ``detail=str(exc)``, ``detail=repr(exc)``, any
-    f-string or ``%``/``+`` expression that holds a ``str()``/``repr()`` call or an exception-named variable,
-    a name assigned from ``str()``/``repr()`` in the same function, and the same in a ``{"detail": ...}`` dict
-    given to a response call.
-    There is no exemption marker: a domain error that is safe to show exposes ``user_message`` and the route uses
-    that, so the guarantee rests on the type. A ``{"status": "error", "detail": ...}`` payload a service returns
-    in a 200 body is not an HTTP error answer and is outside this scan.
+    An AST walk, so every spelling is caught: ``str(exc)``, ``repr(exc)``, an f-string, ``%`` or ``+`` expression
+    holding one or an exception-named variable, a name assigned from one in the same function, and the same in a
+    ``{"detail": ...}`` dict given to a response call. There is no exemption marker: a domain error that is safe to show
+    exposes ``user_message``. A ``{"status": "error", "detail": ...}`` payload in a 200 body is outside this scan.
     """
 
     _EXCEPTION_NAMES = frozenset({"exc", "e", "err", "error", "ex", "exception"})

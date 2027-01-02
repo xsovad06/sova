@@ -1,9 +1,8 @@
-"""A command sync also refreshes the rendered commands and skills in every idle worktree (issue #1516).
+"""A command sync also refreshes the rendered commands and skills in every idle worktree.
 
-The sync writes only the primary checkout, so an interactive session in a
-worktree kept following the recipes it was created with. The refresh never
-overwrites a file the branch tracks (a rebase changes those), never touches a
-worktree a live agent runs in, and reports each case by branch.
+Otherwise an interactive session there keeps following the recipes it was created with. The refresh never overwrites a
+file the branch tracks (a rebase changes those), never touches a worktree a live agent runs in, and reports each case by
+branch.
 """
 
 from __future__ import annotations

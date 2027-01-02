@@ -1,9 +1,7 @@
 """Tests for model alias pinning and availability-based fallback.
 
-Covers the fix for #826: generic aliases (opus, sonnet, haiku) resolved by
-the CLI to unavailable versions on Vertex AI deployments. The fix pins
-aliases to the configured agent.model when they share the same family, and
-treats "model not available" errors as fallback-eligible.
+Generic aliases (opus, sonnet, haiku) are pinned to the configured agent.model of the same family, since the CLI may
+resolve them to a version Vertex does not serve. "model not available" errors are fallback-eligible.
 """
 
 from __future__ import annotations

@@ -1,9 +1,8 @@
-"""The phone shell under 768 px (#1564): top bar, tab bar, More sheet and full-screen sheets.
+"""The phone shell under 768 px: top bar, tab bar, More sheet and full-screen sheets.
 
-There is no browser here, so the markup is asserted on the rendered pages, the layout contract on the shipped
-stylesheet, and `static/js/components/phone-shell.js` runs under node against `tests/fixtures/fake_dom.cjs`. The
-measured layout at 390 and 1440 px (no sideways scroll, 44 px controls, desktop unchanged) is checked by driving a
-real browser before merge; docs/design-system.md, "Phone Shell", describes it.
+Markup is asserted on the rendered pages, the layout contract on the stylesheet, and
+`static/js/components/phone-shell.js` runs under node against a fake DOM. The measured layout at 390 and 1440 px is
+checked in a real browser before merge (docs/design-system.md, "Phone Shell").
 """
 
 from __future__ import annotations

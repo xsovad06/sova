@@ -1,18 +1,10 @@
-"""Tests for the PR spam quality gate (issue #818).
+"""Tests for the PR spam quality gate.
 
-Two layers are covered:
-
-1. Behaviour of `.github/scripts/detect-pr-spam.sh`, the standalone detector
-   that decides whether a pull request matches a high-confidence spam signal.
-   The script is invoked as a subprocess with a PR body and a changed-file
-   list so every rule (and every documented false-positive guard) is exercised
-   locally instead of only in CI.
-2. Structural contracts of the workflows that call it. `PR Quality Gate` is
-   intended to become a required status check, so the job must never carry a
-   job-level `if:` (a skipped job never reports its check), must never check
-   out pull request head code under `pull_request_target`, and must pass the
-   PR body through the environment rather than interpolating it into a shell
-   script.
+1. `.github/scripts/detect-pr-spam.sh`, run as a subprocess with a PR body and a changed-file list, so every rule and
+   every false-positive guard is exercised locally.
+2. The workflows that call it. `PR Quality Gate` is meant to become a required check, so its job must never carry a
+   job-level `if:` (a skipped job never reports), never check out PR head code under `pull_request_target`, and pass the
+   PR body through the environment, not interpolated into a shell script.
 """
 
 from __future__ import annotations

@@ -1,13 +1,10 @@
 """Behavioural tests for `sova run`, `sova watch` and `sova parallel` (`sova.cli.commands.run`), via `CliRunner`.
 
-Each test runs the real command against a real temporary git project and its own SQLite file (`run_project` points
-`SOVA_DATABASE_URL` at it: the command's `init_db()` builds a fresh engine, which for the shared in-memory test
-database would be a fresh empty database, so rows seeded before the command ran would be gone). Only the
-process boundary is faked: a scripted `gh` on PATH (`fake_gh`), which is how the GitHub adapter reads an issue.
-The role that runs is `triage` in `dry_run` mode, which reads the issue and writes nothing, so a run completes
-in about a second and still goes through the real dispatcher, role, `TaskRun` persistence and exit-code mapping.
-Nothing inside `sova/cli/commands/` is patched. The Rich console writes to stderr, so a command's messages are
-asserted on `result.stderr`.
+Each runs the real command against a real temporary git project; only a scripted `gh` on PATH (`fake_gh`) is faked.
+`run_project` gives each its own SQLite file: the command's `init_db()` builds a fresh engine, which for the shared
+in-memory database would be an empty one. The role is `triage` in `dry_run` mode, which writes nothing, so a run takes
+about a second and still goes through the real dispatcher, `TaskRun` persistence and exit codes. The Rich console writes
+to stderr.
 """
 
 from __future__ import annotations

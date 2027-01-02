@@ -1,27 +1,16 @@
 """Tests for ``invariants/silent-revert-guard.sh``.
 
-A silent revert is a commit that drops code another PR already landed, usually
-because a rebase, squash, or conflict resolution was done from a stale tree.
-PR #1153 (issue #1148) did exactly that to PRs #1151 and #1152: both of its
-commits were ``feat(core)``, nothing conflicted, and CI stayed green because the
-reverted PRs' own tests disappeared with their code.
+A silent revert drops code another PR already landed, usually through a rebase, squash or conflict resolution from a
+stale tree. PR #1153 did that to #1151 and #1152: both its commits were ``feat(core)``, nothing conflicted, and CI
+stayed green because the reverted PRs' own tests disappeared with their code. Replayed over 300 commits of main the
+guard flagged about 4% of them: check any change to ``SILENT_REVERT_THRESHOLD`` or the 72 hour window against that.
 
-Replayed over 300 commits of main history the guard flagged about 4% of them:
-this incident, its own repair (a deliberate undo that needs the trailer), and
-several apparent earlier reverts. That is the guard's recorded false-positive
-calibration, so check any proposed change to ``SILENT_REVERT_THRESHOLD`` or the
-72 hour window against it.
+Both checks run against real throwaway repositories (a bare ``origin`` plus a clone), so the ``origin/main..HEAD`` range
+logic is under test:
 
-The guard runs two independent checks, and both are exercised here against real
-throwaway git repositories (a bare ``origin`` plus a clone), so the exact
-``origin/main..HEAD`` range logic is what is under test:
-
-1. Out-of-scope deletion, ported from the Gwym guard: a commit with a narrow
-   conventional-commit scope must not delete many lines outside that scope.
-2. Undone recent work, new for this repo: a commit that removes most of what a
-   recent base-branch commit added to a file is reverting that commit, whatever
-   scope it declares. ``feat(core)`` is exempt from check 1 because SOVA uses it
-   for almost everything, so this is the check that catches the real incident.
+1. Out-of-scope deletion: a commit with a narrow scope must not delete many lines outside it.
+2. Undone recent work: a commit that removes most of what a recent base-branch commit added to a file is reverting it,
+   whatever scope it declares. This is what catches #1153: ``feat(core)``, used for almost everything, skips check 1.
 """
 
 from __future__ import annotations

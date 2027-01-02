@@ -1,10 +1,9 @@
 """Every ``sova/`` package documents its responsibility and the packages it may import.
 
-The import-linter layers contract in ``pyproject.toml`` enforces the real imports of the layered packages. This
-guard checks that each ``__init__.py`` states a responsibility and an ``Allowed imports:`` line, that the line names
-only packages that exist and, for a layered package, sit at the same or a lower layer (never an independent sibling),
-and that every import import-linter cannot see is recorded: a package outside the contract names every ``sova``
-package it imports, and a layered one every package outside the contract it imports.
+import-linter enforces the real imports of the layered packages. This guard checks that each ``__init__.py`` has an
+``Allowed imports:`` line that names only packages that exist and, for a layered package, sit at the same or a lower
+layer (never an independent sibling), and that it records every import import-linter cannot see: those of a package
+outside the contract, and those a layered one makes into such a package.
 """
 
 from __future__ import annotations

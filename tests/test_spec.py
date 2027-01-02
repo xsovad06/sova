@@ -862,13 +862,9 @@ class TestSpecService:
         assert questions[0]["answer"] == "Option 1 (sounddevice + POST to /transcribe)"
 
     def test_extract_open_questions_qa_no_question_text(self) -> None:
-        """Pinning: a degenerate 'Q: A: answer' line with no question text is kept unsplit.
+        """Pinning: a degenerate 'Q: A: answer' line with no question text is kept unsplit, with no answer extracted.
 
-        The original ``^Q:\\s*(.+?)\\s+A:\\s*(.+)$`` regex requires a
-        non-empty question-text group before the whitespace-A: separator;
-        with only one space between 'Q:' and 'A:' there is no room for
-        both, so the regex never matched and the whole line was kept as
-        the question text with no answer extracted.
+        Splitting needs a question before the whitespace and 'A:', and a single space cannot supply both.
         """
         text = "## Open Questions\n\n- Q: A: some answer\n"
         questions = extract_open_questions(text)

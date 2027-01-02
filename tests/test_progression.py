@@ -89,11 +89,8 @@ def _make_engine(
 ) -> TaskProgressionEngine:
     """Create a TaskProgressionEngine with mock dependencies.
 
-    The engine now takes a full ``ProjectConfig`` snapshot (see #935): the
-    ``config`` param still builds the nested ``SupervisorConfig`` exactly as
-    before, and ``project_overrides`` sets sibling top-level ProjectConfig
-    fields (e.g. ``max_parallel_agents``, ``memory_guard``) that used to be
-    supplied via a mocked ``sova.supervisor.progression.load_config``.
+    ``config`` is the nested ``SupervisorConfig``; ``project_overrides`` sets sibling ProjectConfig fields (e.g.
+    ``max_parallel_agents``, ``memory_guard``).
     """
     supervisor_cfg = config or SupervisorConfig(**kwargs)
     cfg = ProjectConfig(supervisor=supervisor_cfg, **(project_overrides or {}))
@@ -1109,12 +1106,9 @@ class TestSpawnRebaseAction:
 
 
 class TestAutoRebase:
-    """Auto-rebase is reached only through resolve_next_action()'s "conflicting"
-    rule now that the dedicated merge-conflict gate is gone (#1111): no gate emits
-    a ``gate="conflict"`` BlockReason any more, so _evaluate_single() has no
-    conflict-specific branch and SPAWN_REBASE arrives as a normal refined candidate.
-    Both auto_rebase directions of the resolver mapping itself are covered by
-    TestRefineInReviewAction.
+    """Auto-rebase is reached only through resolve_next_action()'s "conflicting" rule; no gate reports a conflict.
+
+    So SPAWN_REBASE arrives as a normal refined candidate. TestRefineInReviewAction covers both auto_rebase directions.
     """
 
     async def test_refined_rebase_candidate_returns_spawn_rebase(self) -> None:
@@ -1138,13 +1132,9 @@ class TestAutoRebase:
         assert decision.pr_number == 55
 
     async def test_stale_already_running_wait_self_heals_to_spawn_rebase(self) -> None:
-        """A stale already_running false-positive on one poll must not prevent a
-        later poll for the same issue (once the gate correctly reports the agent
-        gone) from reaching SPAWN_REBASE (#984).
+        """A stale already_running on one poll must not keep a later poll from reaching SPAWN_REBASE.
 
-        Each _evaluate_single() call is independent and stateless: nothing carries
-        a prior poll's stale WAIT forward, so the very next poll for the same
-        issue re-checks the gate from scratch and proceeds once it clears.
+        Each _evaluate_single() call is stateless, so the next poll checks the gate again.
         """
         engine = _make_engine(SupervisorConfig(auto_integrate=True, auto_rebase=True))
 
@@ -1429,13 +1419,10 @@ class TestRefineInReviewAction:
         assert pr.number == 55
 
     async def test_exhausted_address_budget_never_spawns_another_address_cycle(self) -> None:
-        """The cap must bound the supervisor, not just the dashboard (#1110).
+        """The cap must bound the supervisor, not just the dashboard.
 
-        The dedicated circuit-breaker gate was deleted when the budget moved
-        into resolve_next_action(), so _refine_in_review_action() has to thread
-        pipeline.max_address_review_cycles into the facts it builds. Left at
-        the parameter's 0 default the rule reads as "unlimited" and a standing
-        revise verdict re-spawns address cycles forever.
+        _refine_in_review_action() has to pass pipeline.max_address_review_cycles into the facts: at the parameter's 0
+        default the rule reads as "unlimited", and a standing revise verdict re-spawns address cycles forever.
         """
         engine = _make_engine(
             SupervisorConfig(auto_address_review=True, auto_integrate=False),
@@ -1779,12 +1766,10 @@ class TestHumanInvolvementGate:
         assert result is None
 
     async def test_epic_label_blocks_post_development_candidate_too(self) -> None:
-        """Unlike the local-record fallback, the `type: epic` label block is
-        deliberately unscoped by `candidate` (mirroring `agent:human-only`):
-        an issue that acquires the label after a PR exists stays blocked for
-        every pipeline stage, including address-review/integrate, until the
-        label is removed. Pinned so a future change narrowing this must be
-        a deliberate, visible decision rather than an accidental regression.
+        """The `type: epic` label block is deliberately unscoped by `candidate`, like `agent:human-only`.
+
+        An issue that gets the label after a PR exists stays blocked for every stage, address-review and integrate
+        included, until the label is removed.
         """
         result = await check_human_involvement_gate(1, ["type: epic"], candidate="spawn_integrate")
         assert result is not None
@@ -1794,11 +1779,9 @@ class TestHumanInvolvementGate:
     async def test_gate_takes_no_dependency_graph(self) -> None:
         """The gate must classify on labels alone, never against a real graph.
 
-        The classifier ranks `blocked` above `interactive`, and this gate does not
-        act on `blocked` (that is `check_dependency_gate`'s job, config-gated by
-        `respect_dependencies`). Handing it a graph would therefore silently
-        downgrade an interactive-recommended issue that also has an open
-        dependency to `blocked` and stop the gate blocking it at all.
+        The classifier ranks `blocked` above `interactive`, and this gate does not act on `blocked`
+        (check_dependency_gate does). With a graph, an interactive-recommended issue with an open dependency would no
+        longer be stopped here.
         """
         assert "graph" not in inspect.signature(check_human_involvement_gate).parameters
 
@@ -2051,10 +2034,7 @@ class TestStaleInProgressReset:
     def test_repair_to_in_review_survives_llm_plan_approval(self) -> None:
         """A REPAIR_TO_IN_REVIEW decision approved by the LLM plan must not be filtered to WAIT.
 
-        Regression guard for the planner not knowing about this action type
-        (see TestValidActions.test_valid_actions_set in test_supervisor_planner.py):
-        apply_plan() treats REPAIR_TO_IN_REVIEW as actionable, so it can only
-        survive plan filtering if the planner is able to name it as approved.
+        apply_plan() treats it as actionable, so the planner has to know this action type to approve it.
         """
         engine = _make_engine()
         decision = ProgressionDecision(

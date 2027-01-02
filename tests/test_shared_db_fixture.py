@@ -1,23 +1,12 @@
 """Guards for ``tests/conftest.py``'s shared per-worker in-memory DB fixture.
 
-Issue #1189 replaced the per-test ``init_db()``/``close_db()`` pattern with one
-session-scoped engine plus a per-test row-delete sweep (``reset_db_rows``). The
-whole point of that trade is that a test still sees empty tables, so the
-isolation guarantee needs its own test: a bug in the sweep would otherwise
-surface only as a confusing, order-dependent failure in some unrelated module.
+One session-scoped engine plus a row-delete sweep per test replaced a fresh database per test, so the isolation
+guarantee needs its own test: a bug in the sweep would surface only as an order-dependent failure in some unrelated
+module.
 
-``TestRowIsolationBetweenTests`` below drives a real, separate two-test pytest
-run via the ``pytester`` fixture, in a subprocess, rather than splitting
-"seed" and "assert" across two test items in *this* file: two items in this
-file are not guaranteed to land on the same pytest-xdist worker under the
-``load`` distribution CI runs with (``-n auto``, no ``--dist`` flag), and a
-previous version of this guard that called the sweep inline inside one test
-body passed even with the delete sweep stubbed into a no-op (confirmed by
-patching it out and running `pytest tests/test_shared_db_fixture.py -q`: still
-4 passed), because it never actually observed the sweep running *between*
-two tests. The subprocess run sidesteps worker assignment by construction
-(the generated two-test module always runs as a single, unparallelized
-pytest invocation) while still asserting the real cross-test behavior.
+``TestRowIsolationBetweenTests`` runs a generated two-test module in a subprocess (``pytester``). Two items of this file
+need not land on the same xdist worker, and calling the sweep inline inside one test passed even with the sweep stubbed
+into a no-op, because nothing ran *between* two tests.
 """
 
 from __future__ import annotations
@@ -51,22 +40,9 @@ class TestRowIsolationBetweenTests:
     ) -> None:
         """Drive a real two-test module through pytest, in a subprocess, to prove the sweep runs.
 
-        ``test_a`` inserts a row and leaves it uncommitted to the next test item;
-        ``test_b`` asserts the table is empty again. Both import ``tests.conftest``
-        as a plugin (via ``pytest_plugins``) so they get the real
-        ``_shared_test_db_engine``/``reset_db_rows`` fixtures, not a reimplementation
-        of them. If ``reset_db_rows``'s delete sweep were a no-op, ``test_b`` would
-        see ``test_a``'s row and fail.
-
-        ``pytester`` points ``HOME`` at its own throwaway directory for isolation,
-        which breaks discovery of anything installed into user site-packages
-        (this project's own dev install included) for the subprocess it spawns:
-        confirmed by probing ``sys.path`` inside that subprocess, which was
-        missing the user site-packages directory present in this process's own
-        ``sys.path``. Explicitly forwarding this process's own ``sys.path`` (which
-        already has it, since this test module itself imports project code) as
-        the subprocess's ``PYTHONPATH`` sidesteps that rather than depending on
-        ``HOME``.
+        ``test_a`` inserts a row, ``test_b`` asserts the table is empty. Both load ``tests.conftest`` as a plugin, so
+        they use the real fixtures. ``pytester`` points ``HOME`` at a throwaway directory, which hides the user
+        site-packages from the subprocess, so this process's own ``sys.path`` is passed on as ``PYTHONPATH``.
         """
         repo_root = Path(__file__).resolve().parent.parent
         pytester.syspathinsert(repo_root)

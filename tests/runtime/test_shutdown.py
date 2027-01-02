@@ -1,12 +1,7 @@
-"""Shutdown resilience tests for the SOVA dashboard.
+"""Shutdown resilience tests for the SOVA dashboard: with running agents, open WebSockets and batch operations.
 
-These tests verify that the dashboard shuts down cleanly under all agent
-states, including running agents, active WebSocket connections, and batch
-operations. They target the exact failure modes that caused repeated
-dashboard freezes during WatchFiles-triggered reloads.
-
-All tests are marked @pytest.mark.runtime and excluded from the standard
-CI pipeline. Run with: make test-runtime
+They target the failure modes that froze the dashboard on WatchFiles reloads. Marked @pytest.mark.runtime, which
+`make test-py` deselects; run them with `make test-runtime`.
 """
 
 from __future__ import annotations

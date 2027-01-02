@@ -393,10 +393,8 @@ class TestInferScope:
         """A project's own commit.scopes, not SOVA's own DEFAULT_COMMIT_SCOPES,
         decides which top-level sova/<dir> paths carry a real scope."""
         assert _infer_scope(["sova/widgets/app.py"], scopes=["widgets"]) == "widgets"
-        # "dashboard" is a real SOVA scope but not in this project's list, so
-        # the mixed/unmatched fallback must be a scope the project actually
-        # accepts ("widgets", its only configured one), never the literal
-        # "core": that scope might not be in the project's own list either.
+        # "dashboard" is not in this project's scopes, so the fallback must be one the project accepts ("widgets"),
+        # never the literal "core".
         assert _infer_scope(["sova/dashboard/app.py"], scopes=["widgets"]) == "widgets"
 
     def test_empty_configured_scopes_infers_no_scope(self) -> None:

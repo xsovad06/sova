@@ -1,9 +1,7 @@
-"""The shared dashboard component vocabulary (#1053): the Jinja macros in `_components.html`, their JS twins in
-`js/core/components.js`, the CSS they rely on, and the Catppuccin color table.
+"""The shared dashboard component vocabulary: Jinja macros, their JS twins, their CSS and the Catppuccin colors.
 
-A variant added on one side but not the other, or a color table that drifts from `style.css`, fails here.
-The JS half runs under `node` (a missing `node` skips locally and fails under CI, as in the other dashboard
-script tests).
+A variant added on one side but not the other, or a color table that drifts from `style.css`, fails here. The JS half
+runs under `node` (a missing one skips locally and fails under CI).
 """
 
 from __future__ import annotations

@@ -216,13 +216,9 @@ class TestMaintainQueueDependencyData:
     def _adapter_with_closed_dependency() -> AsyncMock:
         """An adapter whose default (open-only) listing hides the DONE dependency.
 
-        ``get_task`` has to be configured explicitly: ``build_dependency_graph``
-        drops a DONE issue that is in no active milestone and lists no
-        dependencies of its own, so #10 is re-fetched individually. Left as a
-        bare ``AsyncMock``, that call returns a mock whose ``body`` is not a
-        string, ``build_dependency_graph`` raises ``TypeError``, and the test
-        would pass through the graph-unavailable fail-open branch instead of
-        the closed-dependency resolution it is meant to cover.
+        ``build_dependency_graph`` drops a DONE issue that is in no active milestone and has no dependencies of its own,
+        then fetches #10 individually, so ``get_task`` has to be configured: a bare ``AsyncMock`` makes it raise
+        ``TypeError``, and the test would pass through the graph-unavailable branch instead of the resolution it covers.
         """
         blocked = Task(
             id="20",

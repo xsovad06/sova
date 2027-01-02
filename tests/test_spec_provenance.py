@@ -92,12 +92,9 @@ async def test_develop_llm_failure_nonfatal(tmp_path: Path) -> None:
 
 
 async def test_develop_notes_stale_spec_leaves_a_stub(tmp_path: Path) -> None:
-    """A spec whose **Issue revision** hash no longer matches the live issue gets a stub note.
+    """A spec whose **Issue revision** hash no longer matches the live issue gets a stub note, without an LLM call.
 
-    Develop already ran against whatever the spec said before it went stale, so
-    writing nothing at all would leave no record that an implementation
-    happened against it. No LLM call is made for a stale spec, but a short stub
-    is appended instead of leaving the spec untouched.
+    Develop already ran against the stale spec, so writing nothing would leave no record of it.
     """
     specs_dir = tmp_path / ".claude" / "specs"
     specs_dir.mkdir(parents=True)
@@ -123,10 +120,8 @@ async def test_develop_notes_stale_spec_leaves_a_stub(tmp_path: Path) -> None:
 async def test_develop_notes_stale_spec_preserves_existing_real_notes(tmp_path: Path) -> None:
     """A stale re-run must never overwrite real notes an earlier run already wrote.
 
-    DevelopStep can run more than once per issue (retry, ``--force``, a second
-    developer run in the handoff chain). ``append_spec_section`` replaces an
-    existing section rather than appending to it, so without this guard the
-    stub from a later stale run would erase the first run's real provenance.
+    DevelopStep can run more than once per issue, and ``append_spec_section`` replaces an existing section, so the stub
+    of a later stale run would erase the first run's real provenance.
     """
     specs_dir = tmp_path / ".claude" / "specs"
     specs_dir.mkdir(parents=True)
@@ -180,10 +175,8 @@ async def test_develop_notes_unmatched_legacy_spec_leaves_a_distinct_stub(tmp_pa
 async def test_develop_notes_skipped_when_task_unavailable(tmp_path: Path) -> None:
     """With no ``ctx.task`` there is nothing to prove the spec current against, so it is not used.
 
-    ``SyncStep`` fetches the task fail-open and a configured pipeline can omit
-    it entirely, so ``ctx.task`` can still be ``None`` here. Failing closed
-    keeps a possibly-stale spec out of the implementation notes instead of
-    skipping the freshness check.
+    ``SyncStep`` fetches the task fail-open and a configured pipeline can omit it. Failing closed keeps a possibly stale
+    spec out of the implementation notes.
     """
     specs_dir = tmp_path / ".claude" / "specs"
     specs_dir.mkdir(parents=True)

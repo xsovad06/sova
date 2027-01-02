@@ -58,11 +58,8 @@ async def _status_for(run_id: int, **kwargs: object) -> object | None:
     return next((s for s in await get_all_agent_statuses(**kwargs) if s.run_id == run_id), None)
 
 
-# Single run status tests -------------------------------------------------
-#
-# Each test reads one run's entry from get_all_agent_statuses(), the list the
-# WebSocket producer broadcasts. Terminal runs are never listed, so they have
-# no status of their own to check.
+# Single run status. Each test reads one run's entry from get_all_agent_statuses(), the list the WebSocket producer
+# broadcasts, which never holds a terminal run.
 
 
 async def test_running_run(session: AsyncSession):
@@ -387,10 +384,7 @@ async def test_last_output_age_is_from_the_newest_stored_line(session: AsyncSess
     assert silent_status.last_output_age_seconds is None
 
 
-# REST-parity fields (issue #1051) --------------------------------------
-#
-# AgentStatus must be a strict superset of a single agent dict from
-# get_unified_agents() (the /agents/active REST shape) so the WebSocket
+# REST parity: AgentStatus must be a strict superset of a get_unified_agents() dict (/agents/active), so the WebSocket
 # broadcast and the REST poll never disagree on what a field means.
 
 
@@ -590,25 +584,18 @@ async def test_get_unified_agents_is_strict_subset_of_agent_status(session: Asyn
 async def test_get_unified_agents_dashboard_pool_branch_is_strict_subset_of_agent_status(
     session: AsyncSession, monkeypatch, tmp_path: Path
 ):
-    """Same mechanical parity check as test_get_unified_agents_is_strict_subset_of_agent_status,
-    but for the dashboard-pool branch (get_all_agents), which the other test cannot reach: patching
-    list_all_pools to {} there forces get_unified_agents() down its external/CLI branch, which reads
-    the same TaskRun columns AgentStatus does. The dashboard-pool branch is the common case and the
-    only one with genuinely independent sources for the same field names: elapsed_seconds is
-    time.monotonic()-based (AgentState.started_at) here vs AgentStatus's wall-clock TaskRun.started_at
-    delta, pid is agent.process.pid vs TaskRun.pid, output_lines is len(agent.output_lines) vs
-    _compute_live_fields's own read of that deque, and status/current_step come from
-    _fetch_run_states's DB row vs AgentStatus's own independent read of the same row. Drift between
-    either pair of sources can land here with the other parity test still green.
+    """The parity check of test_get_unified_agents_is_strict_subset_of_agent_status for the dashboard-pool branch.
+
+    The other test patches list_all_pools to {}, which forces the external/CLI branch. This one is the common case and
+    the only one where the same field comes from independent sources: monotonic against wall-clock elapsed_seconds,
+    agent.process.pid against TaskRun.pid, and separate reads of output_lines, status and current_step.
     """
     project_dir = tmp_path / "sova-test-project-1051-pool"
     fake_pid = 54322
     elapsed_s = 240
 
-    # Both sides' elapsed clocks must be seeded from the same instant, taken fresh here rather
-    # than from the module-level NOW (captured at import time, which can be well behind "now" by
-    # the time this test actually runs in a large suite): one side is wall-clock
-    # (TaskRun.started_at), the other time.monotonic() (AgentState.started_at).
+    # Both clocks start from the same fresh instant, not the module-level NOW, which can be well behind by now: one side
+    # is wall-clock (TaskRun.started_at), the other time.monotonic() (AgentState.started_at).
     wall_now = datetime.now(timezone.utc)
 
     run = TaskRun(

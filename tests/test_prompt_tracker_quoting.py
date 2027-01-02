@@ -1,12 +1,10 @@
 """Tracker text reaches a model prompt only inside a ``quote_untrusted()`` block.
 
-An issue title or body is attacker-authorable on a public repository. Each prompt builder below is run
-with marker text as the title, body and open-issue list, and the marker must appear only inside a
-nonce-delimited block. ``TestEveryBuilderIsCovered`` then scans ``sova/`` for a module that both calls a
-model and reads a ``.title`` or ``.body``: each must name the builder cases that cover it here, or the
-reason it needs none, so a new prompt builder cannot skip the check by never being listed. The scan
-cannot follow text that one module gathers and another sends: ``INDIRECT``
-lists those by hand.
+An issue title or body is attacker-authorable on a public repository. Each prompt builder runs with marker text as
+title, body and open-issue list, and the marker may appear only inside a nonce-delimited block.
+``TestEveryBuilderIsCovered`` scans ``sova/`` for a module that calls a model and reads a ``.title`` or ``.body``: each
+names the cases that cover it, or why it needs none. The scan cannot follow text one module gathers and another sends:
+``INDIRECT`` lists those by hand.
 """
 
 from __future__ import annotations

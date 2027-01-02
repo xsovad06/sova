@@ -1,24 +1,15 @@
 """Fail a test whose own setup, call and teardown time exceeds ``SOVA_TEST_DURATION_BUDGET`` seconds.
 
-Off unless the variable is set: CI sets it (``.github/workflows/ci.yml``), a local
-run does not, since a laptop's timings swing with whatever else it runs. A few
-hundred process-heavy tests took most of the suite's CPU time (issue #1191), and
-the budget keeps a new one from joining them unnoticed. A test that is slow by
-nature says so with ``@pytest.mark.slow(reason="...")``, which exempts it from the
-budget. A ``slow`` marker without a reason fails the test everywhere, budget or not.
+Off unless the variable is set, which only CI does, since a laptop's timings swing with whatever else it runs.
+``@pytest.mark.slow(reason="...")`` exempts a test that is slow by nature; a marker without a reason fails the test
+everywhere.
 
-What counts is the test's own cost, so a failure does not depend on which test xdist
-happened to schedule first:
+Only the test's own cost counts, so a failure does not depend on which test xdist scheduled first: setup excludes
+fixtures wider than ``function`` scope, and teardown counts only when the next test shares this test's parent, because
+otherwise the report also holds the wider fixtures' teardown. The last test of a module therefore escapes that half.
 
-- Setup excludes fixtures wider than ``function`` scope (a per-module app, a session DB
-  template): the first test on a worker would otherwise pay for all of them.
-- Teardown is counted only when the next test shares this test's parent (module or class),
-  because otherwise the report also holds the wider fixtures' teardown. The last test of a
-  module therefore escapes the teardown half of the budget.
-
-Loaded from ``tests/conftest.py``'s ``pytest_plugins``. The budget is read once
-at configure time, not per test: the autouse ``_isolate_sova_env`` fixture strips
-every ``SOVA_*`` variable while a test runs.
+The budget is read once at configure time: the autouse ``_isolate_sova_env`` fixture strips every ``SOVA_*`` variable
+while a test runs.
 """
 
 from __future__ import annotations

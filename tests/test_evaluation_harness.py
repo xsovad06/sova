@@ -430,10 +430,8 @@ class TestRunMatrix:
             await run_matrix([FIXTURE], client, "model-a", repeats=2)
 
     async def test_escalation_failure_does_not_count_as_a_fixture_failure(self) -> None:
-        # Only the *primary* call failing should count toward "every fixture
-        # failed": an escalation failure is already captured as its own
-        # attempt by run_fixture_with_escalation and must not also trip the
-        # matrix-wide re-raise.
+        # Only a *primary* failure counts toward "every fixture failed": an escalation failure is already its own
+        # attempt.
         async def client(prompt: str, model_id: str) -> LLMResult:
             if model_id == "model-a":
                 return _result("no heading", "0.05")
@@ -449,36 +447,24 @@ class TestRunMatrix:
 class TestLiveRunProviderConfig:
     """Guards the live run's own LLMConfig shape without making a billable call.
 
-    ``tests/evaluation/test_role_step_matrix.py`` only ever runs with
-    ``SOVA_EVAL_LIVE=1`` and real credentials, so a config-validation mistake
-    there is invisible to CI and surfaces only when an operator spends money.
-    These rebuild the same config the live test builds and assert it validates.
+    ``test_role_step_matrix.py`` runs only with real credentials, so a config mistake there would surface only when an
+    operator spends money.
     """
 
     def test_default_eval_provider_is_one_that_requires_a_model(self) -> None:
-        # Pins the coupling: if SOVA_EVAL_PROVIDER's default ever changes to a
-        # provider with no model requirement, the parametrized guards above
-        # stop covering the path the live test actually takes. Asserts on the
-        # exported constant (data), not source text, so a reformat or rename
-        # elsewhere in the module can't break this for the wrong reason.
+        # If SOVA_EVAL_PROVIDER's default changes to a provider with no model requirement, the guards above stop
+        # covering the path the live test takes.
         from tests.evaluation.test_role_step_matrix import DEFAULT_EVAL_PROVIDER
 
         assert DEFAULT_EVAL_PROVIDER in _VENDOR_MODEL_EXAMPLES
 
 
 class TestLiveTestEnvConstantsSurviveIsolation:
-    """Regression guard for tests/conftest.py's autouse env-stripping fixture.
+    """The live test's env values must be read at import time, not in the test body.
 
-    ``test_role_step_matrix.py`` used to read ``os.environ["SOVA_EVAL_MODEL_ID"]``
-    (and friends) directly inside the test body, which always raised
-    ``KeyError``: the autouse ``_isolate_sova_env`` fixture deletes every
-    ``SOVA_*`` env var before any test body runs. The fix reads each value once
-    into a module constant at import time, during collection, before that
-    fixture's per-test setup phase. Reloading the module after setting these
-    env vars simulates a fresh import and proves the constants actually come
-    from the environment, so a regression back to an in-body ``os.environ``
-    read would be caught here rather than only when an operator with real
-    credentials runs ``make test-evaluation``.
+    The autouse ``_isolate_sova_env`` fixture deletes every ``SOVA_*`` variable before a body runs, so an in-body read
+    raised ``KeyError``, which only an operator with real credentials would see. Reloading the module with the variables
+    set simulates a fresh import.
     """
 
     _EVAL_ENV_KEYS = (
@@ -506,16 +492,9 @@ class TestLiveTestEnvConstantsSurviveIsolation:
             assert mod._OUTPUT_PATH is not None
             assert mod._OUTPUT_PATH.name == "attempts.jsonl"
         finally:
-            # Module objects are cached process-wide; leaving the reloaded
-            # (env-present) constants in place would leak into whichever test
-            # imports this module next, so restore the normal (env-absent)
-            # state before returning. monkeypatch is a single function-scoped
-            # fixture instance shared with the autouse _isolate_sova_env,
-            # _isolate_cwd, and _isolate_home_config fixtures, so a bare
-            # monkeypatch.undo() here would also tear down their patches
-            # (real cwd, real HOME) for the rest of this test's body. Instead,
-            # clear only the five keys this test itself set, leaving the
-            # isolation fixtures' own patches intact.
+            # The module stays cached, so the env-present constants would leak into its next importer: restore the
+            # env-absent state. Not with monkeypatch.undo(): the autouse isolation fixtures share this instance, so
+            # their patches (cwd, HOME) would go too.
             for key in self._EVAL_ENV_KEYS:
                 monkeypatch.delenv(key, raising=False)
             importlib.reload(mod)
@@ -534,10 +513,7 @@ class TestLiveTestEnvConstantsSurviveIsolation:
             assert mod._API_KEY == ""
             assert mod._OUTPUT_PATH is None
         finally:
-            # Same reasoning as above: monkeypatch.undo() here would also
-            # restore whatever the autouse _isolate_sova_env fixture's own
-            # delenv calls are tracking for teardown, re-exposing the
-            # operator's real environment to this reload.
+            # Not monkeypatch.undo(), as above: it would re-expose the operator's real environment to this reload.
             for key in self._EVAL_ENV_KEYS:
                 monkeypatch.delenv(key, raising=False)
             importlib.reload(mod)

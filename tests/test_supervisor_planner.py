@@ -63,13 +63,7 @@ def config() -> ProjectConfig:
 def _mock_session_factory() -> MagicMock:
     """A session_factory whose ``async with factory() as session`` round-trip works.
 
-    Several prompt-assembly methods (``_get_resource_snapshot``,
-    ``_get_recent_failures``, ``_get_issue_health``) open a real
-    session/transaction, so a bare ``MagicMock()`` here leaves an unawaited
-    coroutine behind on every test that exercises those paths. ``_record_outcome()``
-    itself is in-memory only (``supervisor_decisions.record_planner_outcome``) and
-    does not touch the session factory. Matches the pattern already used in
-    ``TestGetResourceSnapshot``.
+    Several prompt-assembly methods open a real session, so a bare ``MagicMock()`` leaves an unawaited coroutine behind.
     """
     mock_session = AsyncMock()
     mock_session.__aenter__ = AsyncMock(return_value=mock_session)
@@ -469,10 +463,8 @@ class TestSanitizeError:
         assert result.endswith("...")
 
 
-# ---------------------------------------------------------------------------
-# Context-gathering method tests (coverage for _get_resource_snapshot,
-# _get_open_prs, _get_issue_counts, _get_recent_failures, _load_persona)
-# ---------------------------------------------------------------------------
+# Context-gathering methods: _get_resource_snapshot, _get_open_prs, _get_issue_counts, _get_recent_failures,
+# _load_persona.
 
 
 class TestLoadPersona:
@@ -569,10 +561,8 @@ class TestGetResourceSnapshot:
     async def test_reports_slot_occupancy_not_just_the_ceiling(self, planner: SupervisorPlanner) -> None:
         """The snapshot must say how many slots are in use.
 
-        Given only "max=N" the model infers occupancy from the in_progress
-        issue-label count, which goes stale when an agent dies without rolling
-        its issue back. It then defers every candidate on "capacity" while the
-        fleet is completely idle.
+        Given only "max=N" the model infers occupancy from the in_progress label count, which goes stale when an agent
+        dies, and then defers every candidate on "capacity" while the fleet is idle.
         """
         with patch(
             "sova.supervisor.gates.slots.get_alive_count",

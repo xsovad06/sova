@@ -420,17 +420,9 @@ class TestDistribution:
         assert one_log_event(mock_info, "commands.updated")["manifest_written"] is False
 
     def test_diff_unreadable_canonical_file_skipped_not_raised(self, canonical_dir: Path, target_dir: Path) -> None:
-        """A canonical command file with invalid UTF-8 bytes is skipped, not raised.
+        """A canonical command file with invalid UTF-8 bytes is skipped, not raised: it must not fail the whole diff.
 
-        Regression test: diff_commands() must not let UnicodeDecodeError propagate
-        from a single corrupted canonical file (bad checkout, non-UTF-8 edit), since
-        that would fail the whole diff (and the dashboard's installation-review
-        endpoint). Commands are discovered via discover(), which parses frontmatter
-        from every canonical file up front and already skips unreadable ones (see
-        catalog._parse_command_file), so a corrupted canonical command file is
-        indistinguishable from one deleted upstream and surfaces as "removed"
-        (the pre-existing, non-crashing classification for "not present in the
-        current discover() scan"), rather than raising.
+        discover() already skips an unreadable file, so it looks like one deleted upstream and surfaces as "removed".
         """
         cfg = ProjectConfig()
         install_commands(canonical_dir, target_dir, cfg)
@@ -448,12 +440,8 @@ class TestDistribution:
     ) -> None:
         """A canonical guideline file with invalid UTF-8 bytes is skipped, not raised.
 
-        Regression test: unlike commands (pre-filtered by discover()'s own
-        frontmatter parse, see the sibling command test above), guidelines are
-        collected by a plain glob with no read (_collect_guidelines()), so this
-        exercises _diff_files()'s own unreadable-canonical-file guard directly: the
-        filename stays out of new/changed/removed entirely, since it's still added
-        to canonical_names before the failed read.
+        Guidelines are collected by a plain glob with no read, so this exercises _diff_files()'s own guard: the name is
+        in canonical_names before the failed read and stays out of new, changed and removed.
         """
         cfg = ProjectConfig(github_repo="owner/myapp", test_cmd="pytest", lint_cmd="ruff check .")
         install_guidelines(guidelines_dir, rules_dir, cfg)
@@ -565,15 +553,10 @@ class TestUpdateFilenamesAllowList:
         assert result.conflicts == []
 
     def test_deleted_manifest_adopts_matching_file_without_force(self, canonical_dir: Path, target_dir: Path) -> None:
-        """A deleted/corrupted manifest with content that still matches canonical
-        must self-repair on a plain non-force sync, not require --force.
+        """A deleted manifest with content that still matches canonical repairs itself without --force.
 
-        Without this, every file silently becomes a reported conflict the
-        moment the manifest goes missing, even though nothing local actually
-        diverged from canonical, and --force would be the wrong fix anyway,
-        since it would also blindly overwrite genuinely unmanaged, divergent
-        content sitting at the same path (see test_filenames_with_force_
-        overwrites_preexisting_unmanaged_content_without_manifest below).
+        Otherwise every file becomes a conflict although nothing diverged, and --force would also overwrite unmanaged,
+        divergent content at the same path.
         """
         cfg = ProjectConfig()
         install_commands(canonical_dir, target_dir, cfg)
@@ -1009,12 +992,9 @@ class TestSyncRuntimeSkillsAndReport:
     ) -> None:
         """A locally-modified file already at the Codex mirror target must be reported, not clobbered.
 
-        Uses a command-derived skill's prefixed name: that name is reserved for
-        SOVA's own output, so pre-existing content there always goes through
-        the ordinary manifest-conflict path. A standalone skill's bare name
-        instead goes through materialize_combined_skill_sources()'s
-        existing-content check and is silently preserved, never reported (see
-        test_codex_runtime_preserves_preexisting_unmanaged_standalone_skill).
+        A command-derived skill's prefixed name is reserved for SOVA's output, so it takes the manifest-conflict path. A
+        standalone skill's bare name is preserved silently
+        (test_codex_runtime_preserves_preexisting_unmanaged_standalone_skill).
         """
         monkeypatch.setattr("sova.cli.commands.commands.get_skills_dir", lambda: skills_dir)
         commands_dir = tmp_path / "real-canonical-commands"
@@ -1095,13 +1075,7 @@ class TestSyncRuntimeSkillsAndReport:
 
 class TestReverseDiff:
     def test_unreadable_local_file_skipped_not_raised(self, canonical_dir: Path, target_dir: Path) -> None:
-        """A managed local file with invalid UTF-8 bytes is skipped, not raised.
-
-        Regression test: reverse_diff_commands() must not let UnicodeDecodeError
-        propagate from a single corrupted managed file, since that would fail the
-        whole diff (and the dashboard's installation-review endpoint) instead of
-        just omitting the one unreadable entry.
-        """
+        """A managed local file with invalid UTF-8 bytes is skipped, not raised: it must not fail the whole diff."""
         cfg = ProjectConfig()
         install_commands(canonical_dir, target_dir, cfg)
 
@@ -1113,11 +1087,7 @@ class TestReverseDiff:
     def test_unreadable_canonical_file_treated_as_removed(self, canonical_dir: Path, target_dir: Path) -> None:
         """A canonical source file with invalid UTF-8 bytes degrades like canonical_removed=True.
 
-        Regression test: reverse_diff_commands() must not let UnicodeDecodeError
-        propagate from a corrupted canonical file, since that would fail the whole
-        diff (and the dashboard's installation-review endpoint). There's nothing to
-        diff the local drift against, so it's treated the same as an upstream
-        removal rather than aborting.
+        There is nothing to diff the local drift against, and raising would fail the whole diff.
         """
         cfg = ProjectConfig()
         install_commands(canonical_dir, target_dir, cfg)
@@ -1134,13 +1104,8 @@ class TestReverseDiff:
     def test_unreadable_canonical_guideline_treated_as_removed(self, guidelines_dir: Path, rules_dir: Path) -> None:
         """A canonical guideline file with invalid UTF-8 bytes degrades like canonical_removed=True.
 
-        Regression test: unlike commands (whose corrupted canonical file is already
-        filtered out by discover() before _reverse_diff_files() ever sees it, so
-        canonical_removed=True is reached via the pre-existing "not in
-        canonical_lookup" branch, see the sibling command test above), guidelines
-        are collected by a plain glob with no pre-read, so this exercises
-        _reverse_diff_files()'s own read-guard branch directly: the try/except
-        around raw_canonical = canonical_path.read_text(...).
+        Guidelines are collected by a plain glob with no pre-read, so this exercises _reverse_diff_files()'s own read
+        guard; a corrupted command file never gets that far.
         """
         cfg = ProjectConfig(github_repo="owner/myapp", test_cmd="pytest", lint_cmd="ruff check .")
         install_guidelines(guidelines_dir, rules_dir, cfg)
@@ -1230,11 +1195,8 @@ class TestDriftCLI:
 class TestSymlinkedEntriesAreNeverWrittenThrough:
     """A symlinked installed entry must not send the render to the link's target.
 
-    Path.write_text follows symlinks, so a project that shares a command via a
-    symlink into ~/.claude/commands (the pattern _copy2_skip_identical in
-    sova/git/worktree.py documents) had that shared file silently overwritten by
-    any install or sync, with the symlink left pointing at corrupted content and
-    the manifest recording the write as successful. Issue #1094.
+    Path.write_text follows symlinks, so a project that shares a command through a symlink into ~/.claude/commands had
+    that shared file silently overwritten by any install or sync.
     """
 
     def test_install_leaves_the_link_target_untouched(self, canonical_dir: Path, target_dir: Path) -> None:
@@ -1247,13 +1209,10 @@ class TestSymlinkedEntriesAreNeverWrittenThrough:
         assert shared.read_text(encoding="utf-8") == "SHARED GLOBAL COMMAND\n"
 
     def test_write_outside_the_target_directory_is_refused(self, target_dir: Path) -> None:
-        """The containment guarantee is enforced, not merely assumed of callers.
+        """The containment guarantee is enforced, not merely assumed of callers (pythonsecurity:S2083).
 
-        A filename is always a single component from a directory listing, so this
-        cannot trigger through normal flow; it fails loudly rather than skipping
-        the file, which would leave the manifest recording a hash for something
-        never written. SonarCloud flagged the unguarded helper as a path-traversal
-        sink (pythonsecurity:S2083).
+        Normal flow cannot trigger this. It fails loudly rather than skipping the file, which would leave the manifest
+        recording something never written.
         """
         escaped = target_dir / ".." / "escaped.md"
         with pytest.raises(ValueError, match="refusing to write outside"):
@@ -1267,14 +1226,9 @@ class TestCommandShellSnippets:
 
     @staticmethod
     def _jq_arg_offender_lines(text: str) -> list[int]:
-        """1-indexed lines where `--jq` is followed later by `--arg`.
+        """1-indexed lines where `--jq` is followed later by `--arg`, adjacent or not: an invalid `gh` invocation.
 
-        Shell continuation lines (trailing `\\`) are joined before matching,
-        so a `--jq \\` / `--arg ...` split across two physical lines is still
-        caught; the offending line number reported is where the snippet starts.
-        `--arg` need not be adjacent to `--jq`: a jq expression (or other
-        flags) between them, e.g. `--jq '.[].databaseId' --arg sha ...`,
-        is still an invalid `gh` invocation and must still be caught.
+        Shell continuation lines are joined first; the number reported is where the snippet starts.
         """
         lines = text.splitlines()
         offenders = []
@@ -1291,12 +1245,9 @@ class TestCommandShellSnippets:
         return offenders
 
     def test_no_command_passes_arguments_to_gh_jq(self) -> None:
-        """`gh`'s `--jq` takes one expression and has no `--arg`.
+        """`gh`'s `--jq` takes one expression and has no `--arg`: the call fails before it lists anything.
 
-        `gh run list ... --jq --arg sha "$HEAD_SHA" '<expr>'` fails with
-        `unknown command "sha"` before listing anything, which left `/pr`'s
-        CI wait unable to find the run it was waiting for. Filter with the
-        command's own flag (`gh run list --commit`) or pipe to a real `jq`.
+        Filter with the command's own flag (`gh run list --commit`) or pipe to a real `jq`.
         """
         offenders = [
             f"{path.name}:{lineno}"

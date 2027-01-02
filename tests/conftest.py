@@ -1,10 +1,7 @@
 """Shared pytest fixtures for the SOVA test suite.
 
-The key fixture here is ``seed_config``, which seeds DB-backed project settings
-for a test project directory. Production SOVA stores configuration in
-``.claude/sova.db`` (the ``project_settings`` table), so a test that needs
-configured values seeds the DB; ``seed_project_settings()`` is the same for code
-that is not a fixture consumer.
+SOVA keeps configuration in ``.claude/sova.db``, so a test that needs configured values seeds it: ``seed_config``, or
+``seed_project_settings()`` outside a fixture.
 """
 
 from __future__ import annotations
@@ -107,25 +104,13 @@ def private_home_env(base: dict[str, str], home: Path) -> dict[str, str]:
     }
 
 
-# ``SOVA_DATABASE_URL`` is set deliberately by several test modules (at import
-# time) to route ORM access to an in-memory SQLite DB, so it must survive the
-# env-isolation fixture below. ``SOVA_TEST_POSTGRES_URL`` is no config key: it opts the
-# PostgreSQL migration tests in, and stripping it made them fail instead of running.
+# Several test modules set ``SOVA_DATABASE_URL`` at import time to use an in-memory SQLite DB, so it must survive the
+# env isolation below. ``SOVA_TEST_POSTGRES_URL`` opts the PostgreSQL migration tests in.
 _PRESERVED_ENV = frozenset({"SOVA_DATABASE_URL", "SOVA_TEST_POSTGRES_URL"})
 
-# Paths a handful of tests still default to instead of ``tmp_path`` (see
-# docs/testing-guidelines.md). Nothing should ever write through one of these
-# literals: every exercised code path reaching a default is mocked. This
-# records each path's mtime (or its absence) at session start and fails the
-# run at session end if one changed or newly appeared, so a future test that
-# stops mocking its collaborator and starts touching the shared path for real
-# is caught immediately instead of silently corrupting another test's run.
-#
-# The snapshot covers each root *and every descendant*, because a write inside
-# an already-existing directory (``/tmp/test/existing.txt`` when ``/tmp/test``
-# is a pre-existing directory) leaves the root's own mtime untouched: comparing
-# only the root would let exactly the write this guard exists to catch pass
-# unnoticed.
+# Paths a handful of tests still name instead of ``tmp_path`` (docs/testing-guidelines.md). Nothing may ever write
+# through one, so each path's mtime, or absence, is recorded at session start and a change fails the run at its end. The
+# snapshot covers every descendant too: a write inside an existing directory leaves the root's own mtime untouched.
 _SHARED_TEST_PATHS = (Path("/tmp/test"), Path("/tmp/test-project"), Path("/tmp/worktree"))
 _shared_path_snapshots: dict[Path, dict[str, float | str]] = {}
 
@@ -257,57 +242,20 @@ def pytest_testnodedown(node: Any, error: object) -> None:
 def configure_test_logging() -> None:
     """Render exceptions as plain tracebacks instead of rich-with-locals.
 
-    ``tests/conftest.py`` never called ``structlog.configure()`` before this
-    helper, so every ``log.debug(..., exc_info=True)`` call rendered through
-    structlog's default chain, which leaves ``exc_info`` live for
-    ``ConsoleRenderer`` to format with a ``RichTracebackFormatter`` (locals
-    included) whenever ``rich`` is importable. That render costs about 0.43s
-    per call on an M4 and more under coverage, and the suite hits it hundreds
-    of times (see ``drain_feed_persist`` below for the most common trigger),
-    accounting for roughly a third of CI test time.
+    structlog's default chain formats every ``exc_info`` through rich with locals, about 0.43 s per call and roughly a
+    third of CI test time. This is production ``setup_logging()``'s chain with colors off: ``format_exc_info`` flattens
+    the exception before the renderer sees it. Filtering stays at DEBUG, so ``capture_logs()`` still sees debug events.
 
-    The chain below is production ``setup_logging()``'s own (see
-    ``sova/utils/logging.py``) with colors forced off: ``format_exc_info``
-    flattens the exception into a plain string before the renderer sees it,
-    which is what makes the render cheap, so passing ``ConsoleRenderer`` an
-    ``exception_formatter`` here would be dead config. Filtering stays at
-    DEBUG (the unconfigured default lets every level through), so
-    ``structlog.testing.capture_logs()`` still captures debug events: it swaps
-    the configured processor list in place for its own ``LogCapture``,
-    independent of whatever renderer sits ahead of it.
+    ``cache_logger_on_first_use`` stays off, unlike in production: a cached logger keeps the processor list it first
+    saw, so ``capture_logs()`` and a later call of this helper would silently not reach it.
 
-    ``cache_logger_on_first_use`` stays off, unlike production, which sets it:
-    production configures once, whereas this helper is re-applied whenever a
-    test perturbs the process-global config. Caching turns a lazy proxy into a
-    bound logger on first use, freezing the wrapper class and the *identity* of
-    the processor list it holds, and a later ``structlog.configure()`` installs
-    a new list. Both the "swaps the list in place" guarantee above and the
-    re-application below then silently stop applying to every logger already
-    used: measured with structlog 26.1.0, ``capture_logs()`` sees 0 of 1 event
-    from such a logger with caching on and 1 of 1 with it off. Caching buys
-    nothing here either way (9 us per call measured with it both on and off).
+    ``logger_factory`` is bound to the ``sys.stdout`` live at call time. stdout, since
+    ``test_unmapped_status_logs_warning`` asserts on ``capsys``'s ``.out``; bound anew, since pytest closes each test's
+    stream and production binds the ``sys.stderr`` of its own moment, so the next write would raise "I/O operation on
+    closed file".
 
-    Exposed as a plain function, not only as the fixture below, because
-    structlog's configuration is process-global and a session fixture cannot
-    reinstate it: a test that calls production ``setup_logging()`` unpatched
-    has to call this again afterwards (see ``tests/test_logging_rotation.py``).
-
-    ``logger_factory`` is set explicitly, to a ``PrintLoggerFactory`` bound to
-    whatever ``sys.stdout`` is live at call time, rather than left unset.
-    ``sys.stdout`` (not ``stderr``, unlike production ``setup_logging()``)
-    because ``tests/test_jira_adapter.py::test_unmapped_status_logs_warning``
-    already asserts a structlog warning lands on ``capsys``'s ``.out``, which
-    only holds with structlog's own unconfigured default
-    (``PrintLoggerFactory()`` with no ``file``, which resolves to ``stdout``);
-    switching the test suite's default to ``stderr`` to mirror production
-    would silently break that assertion. Binding fresh at call time is what
-    matters here: production binds its own ``PrintLoggerFactory`` to the
-    ``sys.stderr`` object live when *it* runs, and pytest's output capture
-    swaps in a fresh stream per test and closes the old one, so a test that
-    calls production ``setup_logging()`` and then re-applies this helper
-    (per the docstring above) would otherwise inherit that now-closed stream
-    rather than falling back to a working default, and the next structlog
-    write raises ``ValueError: I/O operation on closed file``.
+    A plain function, not only a fixture: structlog's configuration is process-global, so a test that calls production
+    ``setup_logging()`` unpatched has to call this again afterwards (``tests/test_logging_rotation.py``).
     """
     structlog.configure(
         processors=[
@@ -506,10 +454,10 @@ def _command_start(words: list[str]) -> int | None:
 class _ShellWords:
     """Splits a shell script into its simple commands, each a list of words with quoting removed.
 
-    Enough of the POSIX shell grammar for the scripts tests hand to ``sh -c`` or ``shell=True``: single and
-    double quotes and backslashes decide what is literal text, ``;``, ``&``, ``|`` and newlines end a command,
-    ``#`` starts a comment, and ``$( )``, backticks and ``( )`` hold a nested command, the first two even inside
-    double quotes. A nested command is a command of its own, and its text is left out of the word around it.
+    Enough POSIX grammar for the scripts tests hand to ``sh -c`` or ``shell=True``: quotes and backslashes, the
+    separators ``;``, ``&``, ``|`` and newline, ``#`` comments, and nested commands in ``$( )``, backticks and ``( )``,
+    the first two even inside double quotes. A nested command is a command of its own, its text left out of the word
+    around it.
     """
 
     def __init__(self) -> None:
@@ -886,9 +834,8 @@ def _remote_push_destinations(
 ) -> list[str]:
     """Where a ``git <options> push [<repository>]`` run in *cwd* would go off this machine; empty when it stays local.
 
-    With no repository, git's own choice: ``branch.<name>.pushRemote``, ``remote.pushDefault``,
-    ``branch.<name>.remote``, then ``origin``. A name that is neither a configured remote, a URL nor an existing
-    path (a shell that ran ``cd`` first, which this lookup cannot follow) fails closed: it counts as leaving the
+    With no repository, git's own order: ``branch.<name>.pushRemote``, ``remote.pushDefault``, ``branch.<name>.remote``,
+    then ``origin``. A name that is no configured remote, URL or existing path fails closed: it counts as leaving the
     machine.
     """
 
@@ -1007,12 +954,11 @@ def _guarded_connect(original: Callable[..., Any]) -> Callable[..., Any]:
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    """Refuse a real ``gh`` process for the whole session, not only inside each test's window (#1425).
+    """Refuse a real ``gh`` process for the whole session, not only inside each test's window.
 
-    Every subprocess helper (subprocess.run, asyncio.create_subprocess_exec, ...) ends in ``Popen``, so the
-    guard sits there; ``os.system`` and ``os.posix_spawn``/``os.posix_spawnp`` never reach ``Popen`` and are
-    guarded too. A test that patches its ``gh`` helper or ``subprocess`` never reaches any of them. Not covered:
-    ``os.exec*`` (it would replace the pytest process itself) and a name imported from ``os`` before this hook.
+    Every subprocess helper ends in ``Popen``, so the guard sits there; ``os.system`` and
+    ``os.posix_spawn``/``os.posix_spawnp`` never reach it and are guarded too. Not covered: ``os.exec*`` (it would
+    replace the pytest process itself) and a name imported from ``os`` before this hook.
     """
     subprocess.Popen.__init__ = _guarded_popen_init  # type: ignore[method-assign]
     os.system = _guarded_os_system
@@ -1039,12 +985,11 @@ def pytest_unconfigure(config: pytest.Config) -> None:
 
 @pytest.fixture(autouse=True)
 def _no_real_gh() -> Iterator[list[str]]:
-    """Fail any test whose code starts a real ``gh`` process, naming the command (#1425).
+    """Fail any test whose code starts a real ``gh`` process, naming the command.
 
-    :func:`_guarded_popen_init` refuses the call with :class:`RealGhCallError` and records it here; the test
-    fails at teardown even when its code swallowed that error, and also on any start refused outside a test
-    since the previous one finished. Mock the ``gh`` helper the code under test calls instead. Yields the
-    command lines refused during this test.
+    :func:`_guarded_popen_init` refuses the call and records it here; the test fails at teardown even when its code
+    swallowed the error, and also on a start refused outside a test since the previous one finished. Mock the ``gh``
+    helper the code calls instead. Yields the command lines refused during this test.
     """
     global _gh_attempts
     attempts: list[str] = []
@@ -1067,13 +1012,12 @@ def _no_real_gh() -> Iterator[list[str]]:
 
 @pytest.fixture(autouse=True)
 def _no_real_side_effects(request: pytest.FixtureRequest) -> Iterator[list[str]]:
-    """Refuse a real ``claude``/``codex`` start, a remote ``git push`` and a non-loopback connection (#1680).
+    """Refuse a real ``claude``/``codex`` start, a remote ``git push`` and a non-loopback connection.
 
-    A test opts in with ``@pytest.mark.real_agent_spawn``, ``real_git_push`` or ``real_network``. A push to a
-    local path (the bare ``origin`` most git tests use), loopback, unspecified and ``localhost`` addresses, AF_UNIX
-    sockets and the in-process ASGI transport are always allowed. A refusal raises :class:`RealAgentSpawnError`,
-    :class:`RealGitPushError` or :class:`RealNetworkError`, and fails the test at teardown even when its code
-    swallowed the error, as :func:`_no_real_gh` does for ``gh``. Yields the refusals of this test.
+    Opt in with ``@pytest.mark.real_agent_spawn``, ``real_git_push`` or ``real_network``. A push to a local path,
+    loopback, unspecified and ``localhost`` addresses, AF_UNIX sockets and the in-process ASGI transport are always
+    allowed. A refusal fails the test at teardown even when its code swallowed the error, as :func:`_no_real_gh` does.
+    Yields the refusals of this test.
     """
     global _refusals, _agent_spawn_allowed, _git_push_allowed, _network_allowed
     refusals: list[str] = []
@@ -1240,10 +1184,8 @@ def _no_review_post_retry_delay(monkeypatch: pytest.MonkeyPatch) -> None:
 def _no_rereview_history_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep every reviewer run from asking GitHub whether a fix cycle already ran on its PR.
 
-    ``ReviewerRole._is_rereview()`` reads the PR's review history through ``gh`` on every review, which a
-    test that exercises a whole review would otherwise run for real. The stand-in answers from the fix
-    step's addressed findings alone, the method's own fallback; tests/test_review_convergence.py tests the
-    real method.
+    The stand-in answers from the fix step's addressed findings alone, ``ReviewerRole._is_rereview()``'s own fallback;
+    tests/test_review_convergence.py tests the real method.
     """
 
     async def _from_addressed(self: object, ctx: object, addressed: list[dict]) -> bool:
@@ -1276,14 +1218,10 @@ def _no_real_ownership_lookups(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 async def drain_feed_persist() -> None:
-    """Await any in-flight feed-persistence tasks.
+    """Await any in-flight feed-persistence tasks, which ``FeedService.emit()`` starts in the background.
 
-    ``FeedService.emit()`` (used via ``emit_safe()`` by ``start_agent``,
-    ``start_batch``, and auto-handoff) schedules ``_persist()`` as a
-    fire-and-forget background task. ``reset_db_rows`` calls this at teardown,
-    so the task is not cancelled mid-commit when the test's loop closes; a test
-    that queries feed rows after emitting calls it before the query. A no-op
-    when nothing is pending.
+    ``reset_db_rows`` calls this at teardown, so none is cancelled mid-commit when the test's loop closes; a test that
+    queries feed rows after emitting calls it before the query.
     """
     from sova.work.feed import get_feed_service
 
@@ -1306,71 +1244,20 @@ def _isolate_planner_health() -> Iterator[None]:
 def _shared_test_db_engine():
     """Initialize one in-memory DB per xdist worker, reused across every migrated test module.
 
-    ``create_async_engine()`` doesn't need a running loop, and empirically
-    aiosqlite (current version) resolves the event loop per call rather than
-    binding a connection to the loop that opened it, so a connection pooled
-    here under ``asyncio.run()``'s throwaway loop is reused safely by each
-    test's own per-test loop later. ``asyncio.run()`` is used (not an async
-    fixture) specifically so this fixture can be session-scoped without
-    requiring every consuming test to opt into a session-scoped event loop.
+    ``asyncio.run()`` rather than an async fixture, so it can be session-scoped; aiosqlite resolves the loop per call,
+    so the connection works on each test's own loop.
 
-    ``init_db()``'s own pool (the default ``AsyncAdaptedQueuePool``, sized for
-    production) opens a brand-new, separately-empty ``sqlite+aiosqlite://``
-    connection on every checkout beyond the first: fine for the old per-test
-    pattern (one engine per test, effectively one connection ever checked
-    out), but this engine is now shared and some suites
-    (``test_supervisor_api.py::test_concurrent_adds_no_duplicates``, which
-    fires three concurrent requests via ``asyncio.gather`` against the same
-    app) legitimately hold several concurrent sessions per test, each
-    demanding its own checkout from the pool, exhausting the single
-    already-schema'd connection and handing out "no such table" connections
-    instead. Patching ``create_async_engine`` to force ``StaticPool`` only for
-    this call keeps one physical connection (and therefore one schema) for
-    every checkout, without touching ``sova/db/session.py``'s production pool
-    choice.
+    ``StaticPool`` is forced for this call only: the default pool opens a new, empty in-memory database on every
+    checkout beyond the first, and some tests hold several sessions at once. So every session of a test shares one
+    connection and one transaction: a second session's ``commit()`` persists the first one's writes. A test about commit
+    or rollback, or about "the failure path leaves no row behind", needs its own engine (a ``tmp_path`` file DB, as in
+    ``tests/test_db.py``).
 
-    Consequence: every session opened against this engine within a migrated
-    test shares that one physical connection, and therefore one transaction,
-    with every other session opened in the same test (confirmed: a write made
-    by one uncommitted session is visible to a second session opened in the
-    same test, and that second session's ``commit()`` persists the first
-    session's uncommitted write; a later ``rollback()`` on the first session
-    cannot undo it). Production never shares a connection this way (it uses
-    the default queue pool over a real file). A test for commit/rollback
-    semantics specifically, or for "the failure path leaves no row behind",
-    cannot be migrated onto this shared engine and still assert what it
-    means to assert; give it its own engine (a ``tmp_path`` file DB via
-    ``init_db()``/``close_db()``, as ``tests/test_db.py`` does) instead.
-
-    Session-scoped per worker process, not global: in-memory SQLite is
-    process-local, so pytest-xdist's default per-worker-process session scope
-    already gives each worker its own isolated DB with no extra configuration.
-
-    Not autouse: only the test modules that migrated off a local
-    ``init_db``/``close_db`` fixture depend on this (see ``reset_db_rows``
-    below), since forcing ``SOVA_DATABASE_URL`` onto every test in the suite
-    would break tests that specifically assert default DB path fallback
-    behavior with that variable unset.
-
-    Returns the ``(engine, session_factory, url)`` this fixture created, not
-    ``None``: ``reset_db_rows`` re-pins ``sova.db.session``'s globals to these
-    exact objects before every test, because some tests still call
-    ``init_db()``/``close_db()`` themselves (``tests/test_db.py``, whose subject
-    they are, and every CLI command a test invokes, which calls
-    ``init_db(project_dir)``), and those calls overwrite the same module-level
-    ``_engine``/``_session_factory`` globals this fixture set up. Holding the
-    objects here, rather than trusting the globals to still point at them
-    later, is what survives that interleaving.
-
-    Such a ``close_db()`` disposes this engine's actual connection outright:
-    ``close_db()`` disposes *every* engine in ``_engines``, not just the
-    caller's own, and ``reset_db_rows`` put this one there. For true in-memory
-    SQLite that is not a "lost connection", it is a lost *database*: the next
-    checkout silently opens a brand-new, schema-less one. The same happens when
-    a task cancelled at a test's event-loop close invalidates the connection.
-    ``reset_db_rows`` below treats a missing-table error on its own delete
-    sweep as exactly that signal and recreates the schema rather than failing
-    the test.
+    Not autouse: ``SOVA_DATABASE_URL`` on every test would break those that assert the default DB path. Returns
+    ``(engine, session_factory, url)``, which ``reset_db_rows`` pins again before every test: tests and CLI commands
+    that call ``init_db()``/``close_db()`` overwrite the module globals. Their ``close_db()`` also disposes this engine,
+    and for in-memory SQLite that loses the database: the sweep takes a missing table as that signal and recreates the
+    schema.
     """
     mp = pytest.MonkeyPatch()
     url = "sqlite+aiosqlite://"
@@ -1382,33 +1269,16 @@ def _shared_test_db_engine():
     asyncio.run(init_db(run_migrations=False))
 
     engine, factory = _dbs._engine, _dbs._session_factory
-    # Undo immediately rather than at session teardown: this monkeypatch is only
-    # needed to get ``init_db()`` to build *this* engine. Left in place for the
-    # rest of the session it would pin ``SOVA_DATABASE_URL`` in ``os.environ`` for
-    # every other test in the worker too, since ``mp.undo()`` only runs at the
-    # very end. ``_get_database_url()`` treats that env var as taking precedence
-    # over an explicit ``project_dir``, so a test calling
-    # ``get_session(project_dir=tmp_path)`` after this fixture first ran would
-    # silently be redirected onto this shared in-memory DB instead of its own
-    # project directory (observed in ``tests/test_settings_service.py``'s
-    # per-project DB tests under a full-suite run). ``reset_db_rows`` below reasserts
-    # the env var and the ``create_async_engine`` call is never needed again (the
-    # same ``engine``/``factory`` objects are reused directly), so nothing here
-    # depends on the patch staying active past this point.
+    # Undone at once, not at session teardown: ``_get_database_url()`` prefers ``SOVA_DATABASE_URL`` over an explicit
+    # ``project_dir``, so a later ``get_session(project_dir=tmp_path)`` in this worker would silently use the shared
+    # in-memory DB. ``reset_db_rows`` sets the variable again for the tests that want it.
     mp.undo()
     yield (engine, factory, url)
     asyncio.run(engine.dispose())
 
 
 async def _delete_all_rows() -> None:
-    """Empty every table on the current engine, in FK-safe order.
-
-    Acquired through ``async with await get_session()`` rather than a bare
-    ``session = await get_session()``: ``docs/database-guidelines.md`` documents
-    the latter as the leaking pattern, and this runs once per test across the
-    whole suite, so a session left unclosed on the error path would be the most
-    frequently executed instance of it in the repository.
-    """
+    """Empty every table on the current engine, in FK-safe order."""
     async with await get_session() as session, session.begin():
         for table in reversed(Base.metadata.sorted_tables):
             await session.execute(table.delete())
@@ -1476,11 +1346,9 @@ print(json.dumps({"upgrades": upgrades, "session_module": dbs.__file__}))
 def _migrated_db_template(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
     """The SQLite file the real ``_run_migrations()`` brought to head, built once per xdist worker.
 
-    Built in the fixture body, in a subprocess under ``TEMPLATE_BUILD_ENV``, so the test that first requests it
-    (and whatever it patched) cannot change how it is built; only a worker that uses it pays for the migrations.
-    The build must have gone through alembic's ``command.upgrade`` and stamped the script head, never the
-    create_all fallback. Only ``migrated_db_from_template`` reads it, and only to copy it: no engine opens the
-    template after it is built, so no test can change it, which the session-end snapshot comparison checks.
+    Built in a subprocess under ``TEMPLATE_BUILD_ENV``, so whatever the first test patched cannot change it. It must
+    have gone through alembic's ``command.upgrade``, never the create_all fallback. ``migrated_db_from_template`` only
+    copies it and no engine opens it afterwards, which the session-end snapshot comparison checks.
     """
     import sqlite3
     from contextlib import closing
@@ -1526,11 +1394,10 @@ def _migrated_db_template(tmp_path_factory: pytest.TempPathFactory) -> Iterator[
 def migrated_db_from_template(_migrated_db_template: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Start every new SQLite database this test opens from a copy of the migrated template.
 
-    Running all migrations on a fresh file takes seconds; the same ``_run_migrations()`` call on a copy of a
-    database already at head takes its fast path. The copy is made where the real code would build the schema: an
-    empty or missing file about to be migrated. So a test still sees no database file until the code under test
-    opens one, a database that already holds tables is migrated for real, and every test gets its own copy. Never
-    use it in a test about the migrations themselves (``tests/test_db.py``).
+    Running all migrations on a fresh file takes seconds; on a copy already at head ``_run_migrations()`` takes its fast
+    path. The copy is made where the real code would build the schema, so a test still sees no file until the code under
+    test opens one, and a database that already holds tables is migrated for real. Never use it in a test about the
+    migrations (``tests/test_db.py``).
     """
     real_run_migrations = _dbs._run_migrations
 
@@ -1583,34 +1450,15 @@ def _copy_migrated_template(template: Path, db_path: Path) -> bool:
 async def reset_db_rows(_shared_test_db_engine: tuple, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[None]:
     """Delete every row from every table so each test starts with an empty, migrated schema.
 
-    Thin wrapper around ``reset_shared_db_rows()``: the fixture form is what every
-    migrated test module requests, and the plain-function form is what
-    ``tests/test_shared_db_fixture.py`` calls directly to exercise this logic
-    deterministically within a single test, since relying on two separate test
-    items to land on the same pytest-xdist worker is not guaranteed under the
-    default ``load`` distribution CI runs under (``-n auto`` with no ``--dist``
-    flag): confirmed by running the row-isolation pair under ``-n 4`` with the
-    delete sweep stubbed out, which still passed because the two tests landed on
-    different workers, each with its own empty in-memory DB.
+    A thin wrapper: ``tests/test_shared_db_fixture.py`` calls ``reset_shared_db_rows()`` directly, since two test items
+    need not land on the same xdist worker.
 
-    Ordering hazard for file-specific seeding fixtures: this fixture is
-    requested via ``pytest.mark.usefixtures("reset_db_rows")``, not
-    ``autouse=True``, so pytest resolves it *after* any module- or
-    class-level ``autouse=True`` fixture in the same file. A seeding fixture
-    written the natural way, as ``@pytest.fixture(autouse=True)``, runs
-    *before* this sweep and has its rows silently deleted before the test
-    body ever sees them (confirmed: such a fixture inserting one ``TaskRun``
-    leaves the test body with zero rows). The fix is to take this fixture as
-    an explicit parameter even when the seeding fixture is itself autouse
-    (``async def seed_rows(reset_db_rows): ...``), which forces pytest to
-    resolve it first regardless of autouse ordering.
+    A seeding fixture must take this one as a parameter (``async def seed_rows(reset_db_rows): ...``). pytest resolves
+    it after any ``autouse=True`` fixture of the file, so rows an independent seeding fixture inserts are deleted before
+    the test body sees them.
 
-    Teardown awaits any feed-persistence task the test scheduled
-    (``drain_feed_persist()``): pytest-asyncio cancels a task still pending when
-    the test's loop closes, and a cancel mid-commit invalidates the shared
-    connection, losing the in-memory DB until the next sweep recreates it. It
-    then disposes every other engine the test left behind (see
-    ``_dispose_other_engines``).
+    Teardown awaits feed-persistence tasks (``drain_feed_persist()``): one cancelled mid-commit invalidates the shared
+    connection. It then disposes every other engine the test left behind (``_dispose_other_engines``).
     """
     engine, factory, url = _shared_test_db_engine
     await reset_shared_db_rows(engine, factory, url, monkeypatch)
@@ -1622,12 +1470,9 @@ async def reset_db_rows(_shared_test_db_engine: tuple, monkeypatch: pytest.Monke
 async def _dispose_other_engines(shared: Any) -> None:
     """Dispose every engine in ``sova.db.session`` except *shared*, and forget it.
 
-    A CLI command under test calls ``init_db(project_dir)``, and ``get_session(project_dir)``
-    opens a per-project engine; nothing closes those once tests stopped calling
-    ``close_db()``. Left alone, each is garbage-collected when the next sweep overwrites
-    its ``_engines`` entry, and its unclosed aiosqlite connection then warns on whichever
-    test happens to be running (the ``ResourceWarning``/``PytestUnraisableExceptionWarning``
-    entries ``pyproject.toml`` no longer allowlists).
+    A CLI command under test calls ``init_db(project_dir)``, and ``get_session(project_dir)`` opens a per-project
+    engine. Left alone, each is garbage-collected later and its unclosed connection warns on whichever test is running
+    then.
     """
     stale = [e for e, _ in _dbs._engines.values() if e is not shared]
     if _dbs._engine is not None and _dbs._engine is not shared:
@@ -1643,66 +1488,19 @@ async def _dispose_other_engines(shared: Any) -> None:
 async def reset_shared_db_rows(engine: Any, factory: Any, url: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """Delete every row from every table so each test starts with an empty, migrated schema.
 
-    Row deletion, not engine disposal: the shared engine above is reused for
-    the whole worker process, and an ``init_db(run_migrations=False)`` plus
-    ``close_db()`` cycle per test measured 22.7ms against 3.2ms for a delete
-    sweep over all 26 tables (40 iterations each, matching the 23.5ms/3.5ms
-    figures in issue #1189). Runs before
-    the test body, not after, so a test that errors before its own cleanup
-    never leaves rows for the next test to trip over. Reverse
-    ``Base.metadata.sorted_tables`` order matches the dependency order
-    ``create_all`` uses, so a delete never hits a row another table's FK still
-    points at (SQLite does not enforce FK constraints by default here, but the
-    order is kept correct regardless).
+    Row deletion, not engine disposal: 3.2 ms against 22.7 ms per test. It runs before the test body, so a test that
+    fails early leaves nothing for the next.
 
-    Re-pins ``sova.db.session``'s ``_engine``/``_session_factory``/``_engines``
-    and ``os.environ["SOVA_DATABASE_URL"]`` before touching the DB: an
-    unmigrated file's own ``init_db()``/``close_db()`` fixture, run earlier in
-    the same worker, binds those same module globals to its own private engine
-    and, at its teardown, both nulls them out and unconditionally
-    ``os.environ.pop("SOVA_DATABASE_URL", None)``s the exact env var
-    ``_shared_test_db_engine`` set once for the whole worker session. Once
-    that var is gone, the next call to ``get_session()`` resolves a completely
-    different (file-backed or home-fallback) database with no schema at all,
-    which is what actually produced this fixture's "no such table" failures
-    under full-suite xdist runs, not a lost connection. So both the globals
-    and the env var are reasserted here, every test, rather than once.
+    First it pins ``sova.db.session``'s globals and ``SOVA_DATABASE_URL`` again: another file's own
+    ``init_db()``/``close_db()`` fixture rebinds the globals and pops the variable, after which ``get_session()`` opens
+    a different database with no schema. The variable goes through the test's own ``monkeypatch``: with a raw
+    ``os.environ`` write, a test that sets the variable as well could undo in the wrong order and pin the shared URL for
+    the rest of the worker.
 
-    Sets the env var through the test's own ``monkeypatch`` fixture (the same
-    instance injected into the test function, since ``monkeypatch`` is
-    function-scoped and every consumer within one test shares it), not a raw
-    ``os.environ`` assignment: a raw assignment plus a hand-rolled "restore
-    the prior value" in a ``finally`` block is not safe when the test body
-    *also* calls ``monkeypatch.setenv("SOVA_DATABASE_URL", ...)`` (e.g.
-    ``tests/test_roles.py``'s env-scrubbing tests), because pytest does not
-    guarantee that our fixture's teardown runs after that monkeypatch
-    instance's own undo. When it runs first, the test's later undo restores
-    to whatever this fixture had just set, permanently pinning the shared
-    in-memory URL in ``os.environ`` for every later test in the worker
-    (observed: it broke ``tests/test_settings_service.py``'s per-project DB
-    tests under a full-suite run, since ``_get_database_url()`` treats that
-    env var as taking precedence over an explicit ``project_dir``). Routing
-    both mutations through the one shared ``monkeypatch`` instance's own undo
-    stack makes the two sets unwind in the correct order regardless of which
-    fixture's teardown pytest happens to run first.
-
-    Re-pinning the globals and the env var is not sufficient on its own: an
-    ``OperationalError: no such table`` on the delete sweep below, confirmed
-    under full-suite xdist runs, means some unmigrated file's ``close_db()``
-    disposed this *exact* engine object's one physical connection (not just
-    reassigned the globals away from it) before this fixture re-pinned them.
-    Re-pinning the Python objects cannot undo that: for ``sqlite+aiosqlite://``
-    (true in-memory, no file), a disposed engine's next checkout silently
-    opens a brand-new, schema-less in-memory database rather than erroring.
-    Recreating the schema on that same engine, once, self-heals it: the next
-    checkout lands on the same fresh connection the disposal already produced,
-    and the delete sweep (which found nothing to delete anyway, since that
-    connection starts empty) is retried against it. The retry is a real second
-    attempt, not a bare ``except`` that assumes the first failure was harmless:
-    an ``OperationalError`` from any other cause (a locked database, say) rolls
-    the first sweep's deletes back, so swallowing it would hand the test a
-    half-populated DB and a silently broken isolation guarantee. Letting the
-    second attempt raise fails the test loudly instead.
+    "no such table" on the sweep means some ``close_db()`` disposed this very engine, and the next checkout opened an
+    empty in-memory database: the schema is recreated once and the sweep retried. A real second attempt, never a bare
+    ``except``: an error with another cause (a locked database) rolled the deletes back, and must fail the test instead
+    of handing it a half-populated DB.
     """
     monkeypatch.setenv("SOVA_DATABASE_URL", url)
     _dbs._engine = engine
@@ -1710,12 +1508,8 @@ async def reset_shared_db_rows(engine: Any, factory: Any, url: str, monkeypatch:
     _dbs._engines[url] = (engine, factory)
     await _free_shared_connection(engine)
 
-    # No ``await drain_feed_persist()`` here: this runs as fixture *setup*, before
-    # the test body, so it could only ever drain tasks left over from the
-    # *previous* test, and ``reset_db_rows``'s teardown already drained those. A
-    # migrated test that itself calls ``emit()``/``emit_safe()`` and then queries
-    # feed rows must ``await drain_feed_persist()`` inside the test body, before
-    # the query.
+    # No ``drain_feed_persist()`` here: this is setup, and the previous test's teardown already drained. A test that
+    # emits and then queries feed rows awaits it inside its body.
     try:
         await _delete_all_rows()
     except OperationalError:
@@ -1741,17 +1535,16 @@ async def _serves_its_queue(driver: Any) -> bool:
 async def _free_shared_connection(engine: Any) -> None:
     """Make the shared connection usable from this test's event loop, replacing it when an earlier test holds it.
 
-    SQLAlchemy's asyncio adapter serializes statements on one connection through ``_execute_mutex``, and an
-    ``asyncio.Lock`` binds to the running loop the first time two coroutines contend for it. Every test runs on its
-    own loop but this engine keeps one connection for the whole worker, so a test that runs queries concurrently
-    (``retrieve_relevant()`` gathers its tier searches) binds the lock to its loop, and the next test that contends
-    fails with "is bound to a different event loop". A lock nobody holds is therefore replaced on every test.
+    SQLAlchemy's adapter serializes statements through ``_execute_mutex``, and an ``asyncio.Lock`` binds to the running
+    loop the first time two coroutines contend for it. A test that runs queries concurrently binds it to its own loop,
+    and the next one that contends fails with "is bound to a different event loop". A lock nobody holds is therefore
+    replaced on every test.
 
-    A lock still held belongs to a task the previous test abandoned with a statement in flight (issue #1760). Its
-    loop is closed, so it can be neither awaited nor cancelled, and the connection goes with it: ``close=False``
-    drops the pool without waiting for the old worker thread, and the sweep recreates the lost in-memory schema.
-    A commit or rollback takes no lock, so one abandoned in flight shows only as a worker thread that dies reporting
-    to the closed loop, maybe not before this check; a query on that connection would wait forever.
+    A lock still held belongs to a task the previous test abandoned with a statement in flight. Its loop is closed, so
+    it can be neither awaited nor cancelled, and the connection goes with it: ``close=False`` drops the pool without
+    waiting for the old worker thread, and the sweep recreates the schema. A commit or rollback takes no lock, so one
+    abandoned in flight shows only as a worker thread that dies reporting to the closed loop, maybe not before this
+    check; a query on that connection would wait forever.
     """
     record = engine.pool.__dict__.get("connection")  # reading StaticPool.connection would open one
     connection = record.dbapi_connection if record is not None else None
@@ -1784,11 +1577,9 @@ def _is_db_url_key(node: ast.expr) -> bool:
 def raw_db_url_writes(source: str) -> list[int]:
     """Line numbers where *source* assigns, deletes, pops or setdefaults ``os.environ["SOVA_DATABASE_URL"]``.
 
-    Such a write outlives the test unless it is undone by hand, and the old per-file
-    ``setup_db`` fixtures undid it with an unconditional ``pop``: that removed the
-    variable ``reset_db_rows`` had set for the whole worker and sent the next test to
-    a schema-less database. ``monkeypatch.setenv``/``delenv`` (or
-    ``patch.dict(os.environ, ...)``) restore the previous value instead.
+    Such a write outlives the test: an unconditional ``pop`` removed the variable ``reset_db_rows`` had set for the
+    whole worker and sent the next test to a schema-less database. ``monkeypatch`` or ``patch.dict(os.environ, ...)``
+    restores the previous value instead.
     """
     lines = []
     for node in ast.walk(ast.parse(source)):
@@ -1836,12 +1627,8 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
 def _isolate_sova_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Strip ambient ``SOVA_*`` config env vars so tests are deterministic.
 
-    Pydantic Settings models (``TaskSourceConfig`` and friends) read
-    ``SOVA_*`` env vars with higher precedence than DB/TOML/defaults. A
-    developer shell that exports, e.g., ``SOVA_TASK_JIRA_API_TOKEN`` (Jira
-    credentials loaded from the keychain) would otherwise leak into config
-    construction and change assertions. Tests that need a specific env var set
-    it explicitly via ``monkeypatch.setenv`` after this fixture runs.
+    They rank above stored values, so a developer shell that exports one would change assertions. A test that needs one
+    sets it with ``monkeypatch.setenv``.
     """
     _strip_sova_env(monkeypatch)
 
@@ -1856,23 +1643,10 @@ def _strip_sova_env(monkeypatch: pytest.MonkeyPatch) -> None:
 def _isolate_provider_routing_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Strip ambient third-party provider-routing env vars and parent-session markers.
 
-    A developer machine configured to route the Claude Code CLI through
-    Vertex/Bedrock (``CLAUDE_CODE_USE_VERTEX``, ``ANTHROPIC_VERTEX_PROJECT_ID``,
-    ``CLOUD_ML_REGION``, ...) exports these in every shell, including the one
-    the test runner inherits. ``sova.llm.backends.detect_backend`` and
-    ``sova.dashboard.services.setup_service``'s routing-warning check both read
-    ``os.environ`` directly (by design: see their docstrings), so without this
-    fixture a test asserting "no routing vars present" passes in CI but fails
-    on exactly that kind of machine. ``PARENT_SESSION_VARS`` (``CLAUDECODE``,
-    ``CLAUDE_CODE_SESSION_ID``, ``CLAUDE_CODE_MESSAGING_TOKEN``, ...) is scrubbed
-    alongside it so a suite run from inside a Claude Code session matches CI.
-    This is the sibling of ``_isolate_sova_env`` above, for env vars rather than
-    ``SOVA_*`` config. Deliberately narrower than ``sova.utils.env.SCRUBBED_VARS``:
-    that production constant also folds in ``CODEX_CREDENTIAL_VARS`` and
-    ``OPENAI_CREDENTIAL_VARS``, which are real credentials a test may need to
-    set and assert against, not routing/session noise to isolate from. Tests
-    that need a specific var set it explicitly via ``monkeypatch.setenv`` after
-    this fixture runs.
+    A machine that routes Claude Code through Vertex or Bedrock exports them in every shell, and ``detect_backend`` and
+    the setup service's routing warning read ``os.environ`` directly. ``PARENT_SESSION_VARS`` goes too, so a run from
+    inside a Claude Code session matches CI. Narrower than ``sova.utils.env.SCRUBBED_VARS``, whose credentials a test
+    may need to set and assert on.
     """
     _strip_provider_routing_env(monkeypatch)
 
@@ -1888,14 +1662,9 @@ def _strip_provider_routing_env(monkeypatch: pytest.MonkeyPatch) -> None:
 def _isolate_os_keyring(monkeypatch: pytest.MonkeyPatch) -> None:
     """Report the OS keyring as unavailable so no test reaches the developer's real one.
 
-    ``keyring_store.is_keyring_available()`` probes the real backend once per
-    process. CI runners have none, so every secret falls back to its plaintext
-    DB value there; a macOS machine has the Keychain, so the same tests write
-    real ``sova`` entries into the developer's keychain and read back
-    ``keyring_store.SENTINEL`` instead of the value they stored. Pinning the
-    cached probe result to ``False`` matches CI. Tests that exercise the
-    keyring path patch ``is_keyring_available`` or ``_backend_usable``
-    themselves, which overrides this per test.
+    CI has none; on macOS the same tests would write real ``sova`` entries into the Keychain and read back
+    ``keyring_store.SENTINEL``. A test of the keyring path patches ``is_keyring_available`` or ``_backend_usable``
+    itself.
     """
     _disable_os_keyring(monkeypatch)
 
@@ -1910,22 +1679,9 @@ def _disable_os_keyring(monkeypatch: pytest.MonkeyPatch) -> None:
 def _isolate_cwd(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
     """Run each test from an empty directory so the repo's own config cannot leak.
 
-    ``load_config(None)`` falls back to ``Path.cwd()``, which under pytest is the
-    repository root, so any unscoped config load reads the developer's real
-    ``.claude/sova.db``. A machine with, e.g., ``llm.routing.triage`` configured
-    then fails assertions that assume an unrouted task type, while CI (which has
-    no such file) stays green: the same tree passes in one place and fails in the
-    other, and CI cannot catch it.
-
-    This is the sibling of ``_isolate_sova_env`` above, one layer down: that
-    fixture strips ambient ``SOVA_*`` env vars for the same reason. Chdir rather
-    than patching ``load_config`` keeps production semantics intact, since a
-    directory with no config source legitimately yields defaults.
-
-    Tests that need a real project directory already pass ``tmp_path`` or an
-    explicit path; none depend on the process cwd being the checkout (verified by
-    running the full suite from an unrelated directory: identical collection,
-    zero failures).
+    ``load_config(None)`` falls back to ``Path.cwd()``, the repository root under pytest, and would read the developer's
+    real ``.claude/sova.db``: the tree then passes in CI and fails here. Chdir rather than patching ``load_config``
+    keeps production semantics.
     """
     monkeypatch.chdir(tmp_path_factory.mktemp("cwd"))
 
@@ -1934,23 +1690,9 @@ def _isolate_cwd(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempP
 def _isolate_home_config(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
     """Redirect ``~/.config/sova`` so no test can reach the developer's real global state.
 
-    ``_get_database_url()`` (``sova/db/session.py``) falls back to
-    ``Path.home() / ".config" / "sova" / "sova.db"`` whenever a test calls into DB
-    code with no ``project_dir`` and no ``SOVA_DATABASE_URL``; a test that hits
-    this path writes real ``task_runs``/``step_executions`` rows into the
-    developer's actual database (observed: 655 polluting rows removed by hand on
-    2026-10-13). ``sova.config.registry`` and ``sova.awareness.auth.google_oauth``
-    have the same problem one layer worse: their ``_REGISTRY_DIR``/``_REGISTRY_FILE``
-    and ``_CONFIG_DIR``/``_ALLOWED_ROOTS`` module constants are bound to the real
-    ``Path.home()`` at import time, so patching ``Path.home`` after those modules
-    have already been imported would not retroactively change them; they are
-    monkeypatched directly here as well.
-
-    This is the sibling of ``_isolate_cwd`` above, one layer up: that fixture
-    redirects ``Path.cwd()`` fallbacks, this one redirects ``Path.home()``
-    fallbacks. Function-scoped (one fake home per test, like ``_isolate_cwd``)
-    rather than session-scoped, so one test's registry writes can't leak into
-    another's.
+    Without a ``project_dir`` and ``SOVA_DATABASE_URL`` the DB code falls back to ``~/.config/sova/sova.db``, and tests
+    once wrote 655 rows into the real one. ``sova.config.registry`` and ``sova.awareness.auth.google_oauth`` bind their
+    paths to ``Path.home()`` at import time, so their constants are patched directly. One fake home per test.
     """
     _redirect_home(monkeypatch, tmp_path_factory.mktemp("home"))
 
@@ -1983,12 +1725,8 @@ def _redirect_home(monkeypatch: pytest.MonkeyPatch, fake_home: Path) -> None:
     monkeypatch.delenv(check_turn.CHECK_WAIT_DIR_ENV_KEY, raising=False)
     monkeypatch.delenv(check_turn.CHECK_TURN_OWNER_ENV_KEY, raising=False)
 
-    # ``_CONFIG_DIR``, ``_ALLOWED_ROOTS``, and the ``DEFAULT_TOKEN_PATH``/
-    # ``DEFAULT_CREDENTIALS_PATH`` constants derived from it are all bound to
-    # the real ``Path.home()`` at import time, so a test that forgets to pass
-    # an explicit ``token_path``/``credentials_path`` would otherwise read or
-    # write the developer's real Google OAuth token and client secrets under
-    # ``~/.config/sova`` instead of hitting the ``_ALLOWED_ROOTS`` guard.
+    # Bound to the real ``Path.home()`` at import time: a test that passes no ``token_path`` or ``credentials_path``
+    # would read or write the developer's real Google OAuth token and client secrets.
     from sova.awareness.auth import google_oauth
 
     monkeypatch.setattr(google_oauth, "_CONFIG_DIR", fake_config_dir)
@@ -2001,12 +1739,8 @@ def _redirect_home(monkeypatch: pytest.MonkeyPatch, fake_home: Path) -> None:
 def _reset_connectivity_tracker() -> None:
     """Start every test with the network considered healthy.
 
-    The tracker is a process-wide singleton that gates agent spawning, and it is
-    fed by ``track_rate_limit`` from every ``gh`` call site. A test that
-    simulates a transport failure twice would otherwise declare an outage for
-    the rest of the session and block spawns in unrelated tests. Resetting also
-    decouples the suite from the developer's actual connection, which the probe
-    would otherwise record.
+    The tracker is a process-wide singleton fed by every ``gh`` call site: a test that simulates two transport failures
+    would otherwise declare an outage and block spawns in unrelated tests.
     """
     from sova.supervisor.network_health import reset
 
@@ -2068,12 +1802,9 @@ def _reset_unpriced_model_warnings() -> Iterator[None]:
 def _reset_work_item_graph_state() -> None:
     """Forget the work-items poll's in-flight graph builds and recorded failures.
 
-    ``_load_graph_or_none`` keeps one shared build per project and skips the rebuild for a
-    while after a failure, both in module state. Without this reset, a test that makes the
-    build fail would leave every later test on the same project key classifying as blocked.
-    This only forgets the builds: it is sync, and cancelling a task needs the loop it runs on, so a
-    test that leaves a build running cancels it itself (``_cancel_builds_left_running`` in the
-    graph-load test classes of ``test_work_item_service.py``).
+    Both are module state: a test that makes a build fail would leave every later test on the same project key
+    classifying as blocked. Sync, and cancelling needs the task's own loop, so a test that leaves a build running
+    cancels it itself (``_cancel_builds_left_running`` in ``test_work_item_service.py``).
     """
     from sova.dashboard.services.work_item_service import reset_graph_load_state
 
@@ -2127,12 +1858,9 @@ def _config_reads_seeded_settings() -> Iterator[None]:
 
 
 def seed_project_settings(project_dir: Path, values: dict[str, Any] | None = None) -> None:
-    """Upsert flattened, JSON-encoded config values into ``project_settings``.
+    """Upsert flattened, JSON-encoded config values into ``project_settings``, creating the DB and schema if absent.
 
-    Creates the SQLite DB and schema under ``{project_dir}/.claude/sova.db`` if
-    absent. Nested dicts are flattened to dot-notation keys; flat dotted keys
-    pass through unchanged. Purely synchronous so it works with or without a
-    running event loop.
+    Nested dicts are flattened to dotted keys. Synchronous, so it works with or without a running event loop.
     """
     from sqlalchemy import create_engine
 
@@ -2164,29 +1892,9 @@ def seed_project_settings(project_dir: Path, values: dict[str, Any] | None = Non
 def seed_config():
     """Seed DB-backed project settings so ``load_config`` reads them.
 
-    Returns a callable ``seed(project_dir, values=None, **kwargs)`` that writes
-    ``ProjectSetting`` rows into ``{project_dir}/.claude/sova.db``, mirroring
-    production.
-
-    Values may be provided as a mapping and/or keyword arguments. Nested dicts
-    are flattened to dot-notation (``{"pipeline": {"auto_handoff": False}}`` ->
-    ``pipeline.auto_handoff``); flat dotted keys (``{"pipeline.auto_handoff":
-    False}``) are accepted as-is. Values are JSON-encoded to match production
-    storage, so native Python types (str, int, float, bool, list) are passed
-    naturally at call sites.
-
-    Example::
-
-        def test_something(tmp_path, seed_config):
-            seed_config(tmp_path, github_repo="user/repo", pipeline={"auto_handoff": False})
-            cfg = load_config(tmp_path)
-            assert cfg.github_repo == "user/repo"
-
-    Calling it with no values still creates the DB and ``project_settings``
-    table, matching an empty (installed but unconfigured) project.
-
-    Note: ``SOVA_*`` environment variables still take precedence over seeded
-    values (env > DB > defaults), matching production config priority.
+    Returns ``seed(project_dir, values=None, **kwargs)``. Nested dicts and dotted keys both work:
+    ``seed_config(tmp_path, github_repo="user/repo", pipeline={"auto_handoff": False})``. With no values it still
+    creates the DB, an installed but unconfigured project. ``SOVA_*`` variables still take precedence.
     """
 
     def _seed(project_dir: Path | str, values: dict[str, Any] | None = None, **kwargs: Any) -> None:
@@ -2209,16 +1917,8 @@ def setup_root_tmp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def csrf_request_headers(client: Any) -> dict[str, str]:
     """Build a legitimate double-submit CSRF pair for a require_same_origin_csrf route.
 
-    ``create_app()`` builds ``app.state.allowed_origins`` from the default
-    host/port (127.0.0.1:8111), not from the test transport's base_url
-    ("http://test"), so the Origin header must match that default bind rather
-    than the client's own base_url. Sets the cookie on *client* (httpx persists
-    cookies across requests on the same client) and returns the matching
-    Origin + X-CSRF-Token headers.
-
-    Shared here rather than copied per test module: three dashboard test files
-    need the same pair, and SonarCloud's new-code duplication gate counts
-    near-identical helper bodies.
+    Sets the cookie on *client* and returns the matching Origin and X-CSRF-Token headers. The Origin is
+    ``create_app()``'s default bind (127.0.0.1:8111), not the client's own base_url.
     """
     from sova.utils.origin import CSRF_COOKIE_NAME, CSRF_HEADER_NAME
 
@@ -2230,11 +1930,9 @@ def csrf_request_headers(client: Any) -> dict[str, str]:
 def closing_stand_in(result: Any = None, *, raises: BaseException | type[BaseException] | None = None) -> Callable:
     """Build a ``side_effect`` for a mocked ``asyncio.run``, ``wait_for`` or ``create_task`` that closes its coroutine.
 
-    A mock of one of these with only a ``return_value``, or a ``side_effect`` exception, drops the coroutine it
-    is handed without awaiting or closing it. Garbage collection finalizes it later, and its "never awaited"
-    warning fails whichever test happens to be running then, not the one that leaked it. The stand-in closes
-    the coroutine first, then raises ``raises`` when given and otherwise returns ``result``. An argument that
-    is not a coroutine (a future, a plain value) is left alone.
+    Such a mock otherwise drops the coroutine unawaited, and its "never awaited" warning fails whichever test runs when
+    it is garbage-collected. The stand-in closes the coroutine, then raises ``raises`` when given, else returns
+    ``result``.
     """
 
     def stand_in(awaitable: object, *_args: object, **_kwargs: object) -> Any:
@@ -2252,10 +1950,8 @@ def closing_stand_in(result: Any = None, *, raises: BaseException | type[BaseExc
 def _module_dashboard_app(tmp_path_factory: pytest.TempPathFactory) -> tuple[Any, dict[str, Any]]:
     """Build one single-project dashboard app per test module, and record its initial ``app.state``.
 
-    Built under the isolation the autouse fixtures give each test (an empty cwd, a fake
-    home, no ambient ``SOVA_*`` or provider-routing env, no OS keyring), applied here by
-    hand because a module-scoped fixture is set up before those function-scoped ones run:
-    ``create_app()`` reads the config of ``Path.cwd()`` while it builds.
+    Under the isolation the autouse fixtures give each test, applied by hand: a module-scoped fixture is set up before
+    those run, and ``create_app()`` reads the config of ``Path.cwd()``.
     """
     from sova.dashboard.app import create_app
 
@@ -2273,13 +1969,10 @@ def _module_dashboard_app(tmp_path_factory: pytest.TempPathFactory) -> tuple[Any
 def dashboard_app(_module_dashboard_app: tuple[Any, dict[str, Any]]) -> Iterator[Any]:
     """The module's shared dashboard app, reset to how ``create_app(multi_project=False)`` left it.
 
-    ``create_app()`` mounts every router and builds a Jinja environment whose compiled
-    templates it keeps, so building it per test repeated that work for each of several
-    hundred tests. Between tests this clears ``dependency_overrides``, restores
-    ``app.state``, empties both rate limiters' counters, and points the control and handoff
-    services at this test's working directory, which ``create_app()`` would have done.
-    A test that needs an app built differently (an env var or config read at build time,
-    an explicit ``project_dir``, multi-project mode) calls ``create_app()`` itself.
+    Building it per test repeated the router mounts and template compiles for several hundred tests. The reset clears
+    ``dependency_overrides``, restores ``app.state``, empties both rate limiters, and points the control and handoff
+    services at this test's directory. A test that needs an app built differently (an env var or config read at build
+    time, an explicit ``project_dir``, multi-project mode) calls ``create_app()`` itself.
     """
     from sova.dashboard.rate_limit import API_RATE_LIMITER_STATE
     from sova.runs import handoff_store
@@ -2418,16 +2111,7 @@ async def seed_data(session: AsyncSession):
 
 @pytest.fixture
 async def client(dashboard_app):
-    """Shared dashboard test client, pre-armed with a valid CSRF/origin pair.
-
-    Router-level `require_same_origin_csrf` (#1204) now guards every mutating
-    route by construction, so a mutating request needs a matching Origin header
-    and CSRF cookie/header pair even for routes that were never individually
-    opted in before. Setting it once here, rather than per call site, is what
-    `csrf_request_headers()`'s own docstring recommends to avoid duplicating it
-    across the (now much larger) set of tests that post to a guarded route; a
-    GET request is unaffected since the guard no-ops for safe methods.
-    """
+    """Shared dashboard test client, pre-armed with a valid CSRF/origin pair, which every mutating route requires."""
     app = dashboard_app
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
         ac.headers.update(csrf_request_headers(ac))
@@ -2451,10 +2135,9 @@ async def client_no_raise(dashboard_app):
 def fake_runtime() -> Iterator[Any]:
     """The shared fake ``AgentRuntime``, installed as the process-wide runtime for the test.
 
-    Every test that needs a coding agent (CLI tests, the dashboard's ``start_command()`` and
-    ``start_agent()`` tests, core steps) takes this one rather than building a ``MagicMock`` runtime, so a
-    change to the runtime contract is made in ``tests/process_fakes.py`` only. ``spawn_calls`` records each
-    spawn; its processes stay alive until the test calls ``finish()``, and any left open are finished here.
+    Every test that needs a coding agent takes this one, so a change to the runtime contract is made in
+    ``tests/process_fakes.py`` only. ``spawn_calls`` records each spawn; its processes stay alive until the test calls
+    ``finish()``, and any left open are finished here.
     """
     import sova.ipc.runtime as runtime_module
     from tests.process_fakes import FakeAgentRuntime
@@ -2485,16 +2168,10 @@ def fake_provider() -> Iterator[Any]:
 def quiet_logs() -> Iterator[None]:
     """Keep a CLI command from rewiring process-wide logging, and send structlog output to a throwaway sink.
 
-    The suite's logging goes to ``sys.stdout`` (see ``configure_test_logging()``), which a ``CliRunner`` captures
-    into ``result.stdout``, while production logs to stderr. A test of a command whose stdout is a contract
-    (`linked-issues` prints JSON, `pr-verdict` prints one word) takes this so it can assert on that stream whole;
-    a test that needs a log event uses ``structlog.testing.capture_logs()``, which does not depend on the sink.
-
-    ``sova run`` also calls production ``setup_logging()``, which reconfigures structlog for the whole process
-    with ``cache_logger_on_first_use``, so every module logger first used during that run stays bound to the
-    ``CliRunner``'s stderr and rotating log handler, both closed afterwards, and a later test on the same
-    xdist worker fails with "I/O operation on closed file". It is replaced here by a no-op: the rotation
-    behaviour it sets up is covered by ``tests/test_logging_rotation.py``.
+    For a test of a command whose stdout is a contract: the suite logs to ``sys.stdout``, which a ``CliRunner``
+    captures, while production logs to stderr. ``setup_logging()``, which ``sova run`` calls, is a no-op here: with
+    ``cache_logger_on_first_use`` it would bind module loggers to the runner's streams, and a later test on the same
+    worker would fail with "I/O operation on closed file". ``tests/test_logging_rotation.py`` covers it.
     """
     with open(os.devnull, "w", encoding="utf-8") as sink, pytest.MonkeyPatch.context() as mp:
         mp.setattr("sova.utils.logging.setup_logging", lambda **_kwargs: None)
@@ -2560,10 +2237,9 @@ async def _wait_for_idle_database(timeout: float = 5.0) -> bool:
 async def project_agents(git_project: Path, fake_runtime: Any, fake_gh: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
     """A real ``ProjectAgents`` for ``git_project``, registered as the dashboard's default project pool.
 
-    ``start_agent()`` and ``start_command()`` run unpatched against it: the real project directory, git
-    repository and database, with only the agent (``fake_runtime``) and ``gh`` (``fake_gh``) faked. Taking
-    ``fake_runtime`` first makes its processes outlive the teardown here, which cancels the background tasks
-    the start left running so no finalizer runs against a finished test.
+    ``start_agent()`` and ``start_command()`` run unpatched against it, with only the agent (``fake_runtime``) and
+    ``gh`` (``fake_gh``) faked. Taking ``fake_runtime`` first makes its processes outlive the teardown here, which
+    cancels the background tasks the start left running.
     """
     from sova.runs import pool as agent_pool
     from sova.runs.resource import cancel_background_tasks
@@ -2622,12 +2298,10 @@ WORK_PAGE_JS_DIR = DASHBOARD_DIR / "static" / "js" / "pages" / "work"
 
 @functools.cache
 def agents_page_source() -> str:
-    """The Work page markup (the former Agents page) followed by every ES module it loads, as one string.
+    """The Work page markup followed by every ES module it loads, as one string, for assertions about its JS source.
 
-    The page's script lives in `static/js/pages/agents/*.js` and `static/js/pages/work/*.js`, not inline in
-    `work.html`, so a source-level assertion about its JS (there is no JS test harness) searches this.
-    Cached: the files do not change during a run and a test may call it many times. Assert on
-    markup (an element id) against the rendered response instead, which this string is not.
+    Cached: the files do not change during a run. Assert on markup (an element id) against the rendered response
+    instead.
     """
     parts = [(DASHBOARD_DIR / "templates" / "work.html").read_text(encoding="utf-8")]
     parts += [p.read_text(encoding="utf-8") for p in sorted(AGENTS_PAGE_JS_DIR.glob("*.js"))]
@@ -2657,12 +2331,8 @@ INVARIANT_REPO_EPOCH = "2020-01-01T12:00:00+00:00"
 class InvariantRepo:
     """A throwaway clone of a bare ``origin``, with ``main`` pushed so ``origin/main`` exists.
 
-    The scripts under ``invariants/`` judge a branch against ``origin/main``, so
-    their tests need a real remote-tracking ref rather than a single local repo.
-    Global and system git config are ignored, so a developer's signing or hook
-    settings cannot change the outcome. Shared here rather than copied per test
-    module: every invariant test needs the same setup, and SonarCloud's new-code
-    duplication gate counts near-identical helper bodies.
+    The scripts under ``invariants/`` judge a branch against ``origin/main``, so a single local repo is not enough.
+    Global and system git config are ignored, so a developer's signing or hook settings cannot change the outcome.
     """
 
     def __init__(self, root: Path) -> None:
@@ -2800,12 +2470,9 @@ def invariant_history(
 ) -> Callable[..., InvariantRepo]:
     """Build a repository history once per module, and hand each test its own copy of it.
 
-    ``invariant_history(dest, build, *args)`` runs ``build(repo, *args)`` on a fresh
-    InvariantRepo the first time the module asks for that ``(build, args)`` pair, then
-    returns a copy of the result at ``dest`` (usually ``tmp_path``). Use it when several
-    tests, or parametrized cases, start from the same commits: each history is built by
-    git once instead of once per test. ``build``'s return value is discarded, so a test
-    that needs a commit reads it back from a ref.
+    ``invariant_history(dest, build, *args)`` runs ``build(repo, *args)`` the first time the module asks for that pair,
+    then returns a copy at ``dest``. ``build``'s return value is discarded, so a test that needs a commit reads it back
+    from a ref.
     """
     built: dict[tuple[object, ...], InvariantRepo] = {}
 
@@ -2833,11 +2500,9 @@ def full_stash_pathspecs(
 def stub_collision_cleanup() -> Iterator[None]:
     """Stub the untracked-file collision cleanup around mocked git calls.
 
-    Tests of `sync_branch`, the address-review rebase and the dashboard's branch-freeing stash script `run` call by
-    call; the cleanup and the stash-pathspec probe (`sova/git/untracked_collisions.py`) have their own tests and would
-    consume scripted results. The probe stub excludes every runtime path, as when none of them is ignored.
-    Apply it with `pytest.mark.usefixtures("stub_collision_cleanup")` to those mocked-`run` classes only: tests that
-    use a real repository must run the real cleanup, so it is deliberately not autouse.
+    Tests that script `run` call by call would lose scripted results to the cleanup and the stash-pathspec probe
+    (`sova/git/untracked_collisions.py`), which have their own tests. Not autouse on purpose: a test that uses a real
+    repository must run the real cleanup.
     """
     with (
         patch("sova.git.branch.clear_conflicting_runtime_files", new_callable=AsyncMock),

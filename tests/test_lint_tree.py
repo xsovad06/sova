@@ -1,10 +1,7 @@
 """The whole-tree invariant scans run in `make lint` and CI's invariants job, not in pytest.
 
-`invariants/no-double-dash.sh --all` and `invariants/file-encoding.sh --all` used to run
-inside the suite (issue #1191 moved them: 33 s of a local run for the double-dash scan alone);
-`invariants/logger-name.sh --all` joined them in #1387, the warning-only
-`invariants/function-complexity.sh --all` in #1386.
-Nothing else would notice if a later edit dropped them from both places, so this pins them.
+Nothing else would notice if a later edit dropped `no-double-dash.sh --all`, `file-encoding.sh --all`,
+`logger-name.sh --all` or the warning-only `function-complexity.sh --all` from both places.
 """
 
 from __future__ import annotations

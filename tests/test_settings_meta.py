@@ -30,12 +30,9 @@ class TestSettingMeta:
     def test_container_valued_settings_declare_their_container_type(self) -> None:
         """A ``list[str]`` field registered as ``"string"`` cannot be saved at all.
 
-        ``_cast_value()`` only builds a list for ``value_type="list"``, so such a
-        field is cast to a bare string, ``_validate_config_consistency()`` then
-        rejects it with "Input should be a valid list", and the key becomes
-        unsettable from both `sova config set` and the settings page. Guarding the
-        whole registry at once, because the mismatch is invisible until someone
-        tries to write that one key (``triage.skip_labels``, issue #1178).
+        ``_cast_value()`` builds a list only for ``value_type="list"``, so ``_validate_config_consistency()`` rejects
+        the value and the key is unsettable from both `sova config set` and the settings page. The whole registry is
+        checked, because nobody notices until they write that one key.
         """
         flat: dict = {}
         flatten_dict("", ProjectConfig().model_dump(), flat)

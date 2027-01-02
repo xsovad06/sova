@@ -578,11 +578,8 @@ class TestValidateStep:
                 MagicMock(success=True, stdout="All checks passed\n", stderr="", timed_out=False),  # fix 2 passes
                 MagicMock(success=True, stdout=""),  # git status --porcelain (worktree clean)
             ]
-            # routed_task_type_model simulates what the real dispatch_prompt()
-            # (mocked out here) would set on an attempt whose configured
-            # route survived the compatibility check (issue #780 review):
-            # only attempt 1 carries a task_type, so this has no bearing on
-            # attempt 2, which never routes regardless of the field.
+            # What the real dispatch_prompt() sets on an attempt whose configured route survived the compatibility
+            # check. Only attempt 1 carries a task_type, so attempt 2 never routes.
             mock_invoke.return_value = LLMResult(
                 text="Attempted fix", model="sonnet", cost_usd=Decimal("0.01"), routed_task_type_model="haiku"
             )
@@ -1248,10 +1245,8 @@ class TestRearrangeCommitsStep:
     async def test_validate_excludes_agent_infrastructure_pathspecs(self, tmp_path: Path) -> None:
         """The diff checks must exclude .claude/ and .sova/ entirely.
 
-        ensure_claude_artifacts() mirrors .claude/{commands,rules,skills} from the
-        primary checkout into every worktree on every run, so churn there is
-        inherited state rather than the agent's output. Counting it paused every
-        address-review run whenever the primary checkout was dirty (issue #1090).
+        ensure_claude_artifacts() mirrors .claude/ from the primary checkout into every worktree, so churn there is
+        inherited. Counting it paused every address-review run while the primary checkout was dirty.
         """
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
         step = RearrangeCommitsStep()

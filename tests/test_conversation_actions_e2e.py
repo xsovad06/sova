@@ -1,12 +1,9 @@
-"""End to end (issue #1545): an integrate run merged its PR and then failed, leaving the worktree and the local branch
-behind; a conversation about the issue proposes the cleanup through the real ``sova_propose_action`` MCP tool, and
-the user's confirm removes both.
+"""End to end: a conversation proposes the cleanup an integrate run left undone, and the user's confirm runs it.
 
-Everything runs for real except the agent itself and GitHub: a temporary repository with a bare origin (the PR was
-squash merged and its remote branch deleted, as GitHub leaves it), the dashboard app and its routes, the MCP tool
-over the loopback client, the registry's cleanup with its git commands, the feed event and the Activity payload. A
-fake runtime holds the conversation's turn open (only a running turn may propose), and ``gh`` answers that issue #42
-is closed and that its PR was merged at the branch's tip.
+The run merged its PR and then failed, leaving the worktree and the local branch. Only the agent and GitHub are faked:
+the repository has a bare origin without the merged branch, and the dashboard app, the real ``sova_propose_action`` MCP
+tool over the loopback client, the registry's cleanup, the feed event and the Activity payload are real. A fake runtime
+holds the conversation's turn open, since only a running turn may propose.
 """
 
 from __future__ import annotations

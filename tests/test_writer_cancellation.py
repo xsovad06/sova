@@ -1,11 +1,8 @@
 """Cancellation safety for the buffered DB writers.
 
-Regression coverage for the write-lock deadlock: an agent exit cancels the
-output and resource flush tasks, and a flush cancelled between INSERT and
-COMMIT used to abandon its SQLAlchemy connection. SQLite keeps the write lock
-held by an abandoned connection forever, which bricks the whole project
-database: every later write (task_runs finalization, the liveness sweep,
-new agent registration) fails with "database is locked" and no agent can run.
+An agent exit cancels the output and resource flush tasks. One cancelled between INSERT and COMMIT used to abandon its
+connection, and SQLite keeps the write lock of an abandoned connection forever: every later write to the project
+database fails with "database is locked".
 """
 
 from __future__ import annotations
@@ -35,10 +32,8 @@ _CANCEL_DELAYS = (0.001, 0.002, 0.004, 0.006, 0.010)
 async def _dispose_engines():
     """Dispose engines after each test.
 
-    ``sova.db.session._engines`` is a module-global cache, but pytest-asyncio
-    gives every test its own event loop. Without disposal the pooled aiosqlite
-    connections (and their worker threads) outlive the loop they were created
-    on and make later tests in the same process non-deterministic.
+    ``sova.db.session._engines`` is module-global, but every test gets its own event loop: pooled aiosqlite connections
+    would outlive the loop they were created on.
     """
     yield
     from sova.db.session import close_db

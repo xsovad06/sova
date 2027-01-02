@@ -189,12 +189,8 @@ class TestCrossFieldValidation:
     async def test_concurrent_updates_never_persist_an_unloadable_combination(self, tmp_path) -> None:
         """Two saves that are each valid against the old state must not both land.
 
-        Without serializing validate-then-persist, setting llm.provider="ollama"
-        (valid while llm.model is still set) and llm.model="" (valid while
-        llm.provider is still "claude-code") can both validate against the same
-        stale snapshot and both persist, leaving provider="ollama" with an empty
-        model: unloadable. The lock in update_config() must force one to see the
-        other's write and get rejected instead.
+        llm.provider="ollama" and llm.model="" would each validate against the same stale snapshot and leave an
+        unloadable config. The lock in update_config() makes one see the other's write and be rejected.
         """
         import asyncio
 

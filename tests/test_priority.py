@@ -10,19 +10,15 @@ import pytest
 from sova.adapters.priority import Priority
 from sova.utils.files import read_text_or_none
 
-# The four-level 'critical/high/medium/low' issue-priority list (no blocker,
-# no undefined) that predated this registry. A reintroduction of this exact
-# straggler shape, outside the registry itself, means a new call site is
-# re-deriving its own priority table instead of reading sova/adapters/priority.py.
+# The four-level issue-priority list that predated this registry. This shape outside the registry means a call site
+# derives its own priority table instead of reading sova/adapters/priority.py.
 _STRAGGLER_PRIORITY_PATTERNS = (
     re.compile(r'Literal\[\s*"critical",\s*"high",\s*"medium",\s*"low"\s*\]'),
     re.compile(r'"critical"\s*\|\s*"high"\s*\|\s*"medium"\s*\|\s*"low"'),
 )
 
-# Same straggler shape in a JS/Jinja object literal: exactly the four keys
-# 'critical', 'high', 'medium', 'low' in that order with nothing else in the
-# literal (a six-key object that also has 'blocker'/'undefined' does not
-# match, since those keys sit outside the matched span).
+# The same shape in a JS/Jinja object literal: exactly these four keys in this order. A six-key object with 'blocker'
+# and 'undefined' does not match.
 _STRAGGLER_JS_PATTERN = re.compile(
     r"\{\s*critical\s*:\s*[^,{}]+,\s*high\s*:\s*[^,{}]+,\s*medium\s*:\s*[^,{}]+,\s*low\s*:\s*[^,{}]+\s*\}",
     re.IGNORECASE,
@@ -55,13 +51,9 @@ class TestFromJira:
 
 
 class TestNoStragglerPriorityTables:
-    """Guard against a new call site re-deriving its own 4-level priority
-    table instead of reading Priority. Excludes this module's own fixtures
-    (the patterns above) and the registry itself, which legitimately defines
-    the level names; review-finding severity ratings (reviewer.py,
-    formatting.py, address_review.py) are a distinct 'severity' domain,
-    not issue priority, and use their own int-scored shapes rather than
-    this pattern.
+    """Guard against a new call site re-deriving its own 4-level priority table instead of reading Priority.
+
+    Review-finding severity (reviewer.py, formatting.py, address_review.py) is another domain with int-scored shapes.
     """
 
     def test_no_hardcoded_four_level_priority_list(self) -> None:

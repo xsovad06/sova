@@ -583,10 +583,8 @@ class TestAddressExternalFindingsStep:
     async def test_execute_does_not_resolve_threads_when_push_fails(self) -> None:
         """A successful fix that never reaches the PR branch must not resolve its threads.
 
-        ``_persist_changes`` commits locally but the push itself fails, so
-        CodeRabbit (reviewing the PR's remote head) never sees the fix.
-        Resolving the thread anyway would mark the finding addressed on GitHub
-        while the actual PR branch is unchanged.
+        The commit is local and the push fails, so the finding would read as addressed on GitHub while the PR branch is
+        unchanged.
         """
         cfg = ProjectConfig(external_reviews=_ext_config())
         ctx = _make_ctx(config=cfg, pr_number=94, branch_name="feat/test")
@@ -651,13 +649,9 @@ class TestAddressExternalFindingsStep:
     async def test_execute_dispatch_failure_with_pushed_edits_continues_pipeline(self) -> None:
         """A RuntimeError from dispatch_prompt must still commit/push detected edits.
 
-        When that push actually reaches the PR branch, the step reports
-        success (naming the dispatch failure in its summary) rather than
-        ending the run: monitor_ci and handoff_to_reviewer still need to run
-        against the commit that was just pushed. It must still not resolve
-        CodeRabbit threads for findings that were never fully addressed, and
-        the fallback commit message must be distinguishable from the
-        success-path message.
+        When the push reaches the PR branch the step succeeds, naming the failure in its summary: monitor_ci and
+        handoff_to_reviewer still have to run on that commit. It must not resolve the CodeRabbit threads, and its commit
+        message must differ from the success path's.
         """
         cfg = _sova_commit_config(external_reviews=_ext_config())
         ctx = _make_ctx(config=cfg, pr_number=94, branch_name="feat/test")
@@ -697,12 +691,9 @@ class TestAddressExternalFindingsStep:
         mock_resolve.assert_not_awaited()
 
     async def test_execute_success_bills_a_failed_fallback_attempt_too(self) -> None:
-        """A model-fallback chain can bill a failed earlier attempt via
-        agent_dispatch's failure-path ctx.add_usage() before the eventual
-        success. StepResult.cost_usd on the success path must carry that
-        spend too, the same way the two dispatch-failure branches above
-        already read ctx.cost_usd's delta rather than a single call's own
-        cost_usd (PR #1305 review).
+        """StepResult.cost_usd on the success path carries a failed earlier attempt of the model-fallback chain too.
+
+        That attempt is billed through ctx.add_usage(), so the step reads ctx.cost_usd's delta, not one call's own cost.
         """
         cfg = ProjectConfig(external_reviews=_ext_config())
         ctx = _make_ctx(config=cfg, pr_number=94, branch_name="feat/test")

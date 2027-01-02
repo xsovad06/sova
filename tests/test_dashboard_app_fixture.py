@@ -1,9 +1,8 @@
 """Guards for ``tests/conftest.py``'s module-scoped ``dashboard_app`` fixture.
 
-The app is built once per test module and reused, so whatever one test changes on it
-must be undone before the next. Two tests in this file are not guaranteed to share a
-pytest-xdist worker (see ``tests/test_shared_db_fixture.py``), so each cross-test check
-runs a generated module in a subprocess, where its tests always run in order.
+The app is reused within a test module, so whatever one test changes must be undone before the next. Two tests here need
+not share an xdist worker, so each cross-test check runs a generated module in a subprocess, where its tests run in
+order.
 """
 
 from __future__ import annotations

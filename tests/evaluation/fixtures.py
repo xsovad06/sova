@@ -1,24 +1,12 @@
 """Representative role/step task fixtures for the model-evaluation harness.
 
-Each fixture approximates one pipeline step's real workload at a scale cheap
-enough to run repeatedly against several candidate models. The set covers the
-workloads issue #1129 names (triage, extraction, planning, research, spec
-drafting, development, review, validation and CI fixes, PR-body drafting, and
-oversight), not every step in the pipeline. The researcher role contributes
-two fixtures (research, spec); ``validate`` and ``monitor_ci`` each get their
-own fixture (issue #780), since a default worth adopting for
-``llm.routing["monitor_ci"]`` needs its own measured cost-per-accepted-fix
-rather than borrowing ``validate``'s.
+Each approximates one pipeline step's real workload at a scale cheap enough to run repeatedly. ``validate`` and
+``monitor_ci`` have one each, since a default for ``llm.routing["monitor_ci"]`` needs its own measured cost per accepted
+fix.
 
-Most fixtures check more than the marker heading: ``required_content`` names
-substrings a genuinely correct answer must contain (not merely a
-correctly-formatted one), and ``accept`` lets a fixture supply a stricter
-custom check in place of the default substring test. One fixture
-(``oversight/analysis``) stays heading-only, because the prompt has no single
-correct answer to check a response against; for it, the harness measures
-format compliance (did the model follow the heading instruction), not answer
-quality, and ``cost_per_accepted_result()`` for that row should be read
-accordingly, not as a capability signal.
+Most check more than the marker heading: ``required_content`` names substrings a correct answer must contain, ``accept``
+is a stricter custom check. ``oversight/analysis`` stays heading-only, because its prompt has no single correct answer:
+its ``cost_per_accepted_result()`` measures format compliance, not capability.
 """
 
 from __future__ import annotations
@@ -38,20 +26,10 @@ from sova.roles.planner import build_planning_prompt
 class EvalFixture:
     """One task to run against a candidate model.
 
-    ``role``/``step`` match the pipeline's own role and step names (see
-    the step lists in ``docs/architecture/pipelines-and-steps.md``), so a result can
-    be mapped straight back to the ``roles.*_model``/``agent.model`` setting
-    it stands in for. ``oversight`` is the one exception: it is a background
-    daemon rather than a pipeline role, and its model comes from
-    ``oversight.analysis_model``.
-
-    ``required_content`` is an additional, case-insensitive set of substrings
-    that must all appear in the response for it to be accepted, on top of
-    ``accept_marker``; an empty tuple (the default) means the marker alone is
-    checked, for a prompt with no single correct answer to verify against.
-    ``accept``, when set, replaces the default marker/required_content check
-    entirely for this fixture (see ``harness.accept_on_marker`` for the
-    default it overrides).
+    ``role``/``step`` are the pipeline's own names, so a result maps straight to the ``roles.*_model`` or
+    ``agent.model`` setting it stands in for (``oversight``: ``oversight.analysis_model``). ``required_content`` are
+    case-insensitive substrings the response must contain besides ``accept_marker``; ``accept``, when set, replaces both
+    checks.
     """
 
     role: str
@@ -63,25 +41,12 @@ class EvalFixture:
 
 
 def _accept_research(fixture: EvalFixture, result: LLMResult) -> bool:
-    """The marker, plus the exact timeout value as a whole number.
-
-    A plain substring check for "45" also accepts "450", which the prompt
-    never states; matching on a word boundary distinguishes a genuinely
-    correct extraction from one that merely happens to contain the right
-    digits.
-    """
+    """The marker, plus the exact timeout value as a whole number: a substring check for "45" also accepts "450"."""
     return fixture.accept_marker in result.text and re.search(r"\b45\b", result.text) is not None
 
 
 def _accept_triage(fixture: EvalFixture, result: LLMResult) -> bool:
-    """The marker, plus an unambiguous "bug" classification.
-
-    The prompt itself lists all three classification options ("bug, feature,
-    or task"), so a plain substring check for "bug" also passes a response
-    that merely restates the prompt. Requiring "bug" while ruling out the
-    other two options' names distinguishes an actual classification from an
-    echo of the question.
-    """
+    """The marker, plus an unambiguous "bug" classification: the prompt names all three, so an echo of it must fail."""
     if fixture.accept_marker not in result.text:
         return False
     text_lower = result.text.lower()
@@ -89,38 +54,21 @@ def _accept_triage(fixture: EvalFixture, result: LLMResult) -> bool:
 
 
 def _accept_develop(fixture: EvalFixture, result: LLMResult) -> bool:
-    """`def clamp` plus evidence of tests, not just the function definition.
-
-    The prompt asks for unit tests covering three branches (in-range,
-    below-low, above-high); a response with the function but no tests, or a
-    single smoke-test assertion, should not pass as "tests covering three
-    cases". Counting ``assert`` occurrences is a coarse proxy for that
-    without hardcoding the exact values a correct test would use.
-    """
+    """`def clamp` plus evidence of tests, at least three ``assert``s: the prompt asks for tests of three branches."""
     return fixture.accept_marker in result.text and result.text.count("assert") >= 3
 
 
-# Requires the zero-check/guard and the raise to be close to each other
-# (within 120 characters, DOTALL so the gap may cross lines), not merely
-# both present anywhere in the response: a prose sentence like "the test
-# expects b == 0 to raise a ValueError" would satisfy a bare co-occurrence
-# check without the code actually doing it. ``_accept_monitor_ci`` additionally
-# scopes the search to the function body alone (see ``_function_body_from()``),
-# so a restated requirement in prose *before or after* the code block can't
-# substitute for the code itself.
+# The zero check and the raise must be within 120 characters, not merely both present: a sentence like "the test expects
+# b == 0 to raise a ValueError" would satisfy a bare co-occurrence check. ``_accept_monitor_ci`` also searches the
+# function body alone (``_function_body_from()``).
 _GUARD_THEN_RAISE_RE = re.compile(r"(?s)(?:b\s*(?:==|!=)\s*0|not\s+b|if\s+b\s*:).{0,120}?raise\s+ValueError")
 
 
 def _function_body_from(text: str, marker: str) -> str:
-    """Return *text* from *marker* through the end of that function's body.
+    """Return *text* from *marker* through the end of that function's body, or all of it without the marker.
 
-    The body ends at the first subsequent line that is non-blank and starts
-    with no leading whitespace: a blank line inside the function does not
-    end it, but prose or a second code block following it (a common "code
-    block, then an explanation" LLM response shape) must not be mistaken for
-    part of the function (issue #780 review). Falls back to the whole text
-    when *marker* is not found, matching the caller's own pre-existing
-    fallback.
+    The body ends at the first non-blank line with no leading whitespace: prose or a second code block after it must not
+    be taken for part of the function.
     """
     start = text.find(marker)
     if start == -1:
@@ -138,17 +86,9 @@ def _function_body_from(text: str, marker: str) -> str:
 def _accept_monitor_ci(fixture: EvalFixture, result: LLMResult) -> bool:
     """The marker, plus the zero-input behaviour the prompt specifies, not just a repeated log line.
 
-    The prompt's CI log already contains "ZeroDivisionError" and "division by
-    zero", so a substring check for either would also pass a response that
-    merely echoes the failure. A bare conditional is not enough either: both
-    ``"if b == 0: return a / b"`` and a comment containing "if b" read as a
-    guard while still dividing by zero. The prompt states the required
-    behaviour (raise ``ValueError`` when ``b`` is zero), so acceptance needs
-    the comparison against zero (or the equivalent ``if b:`` positive form)
-    to be immediately followed by the raise, within the actual function
-    body: a restated diagnosis, a guard that does not change the outcome,
-    and prose that merely describes the required fix either ahead of or
-    after unchanged code all fail.
+    The CI log in the prompt already contains "ZeroDivisionError", and ``"if b == 0: return a / b"`` reads as a guard
+    while still dividing by zero. So the comparison against zero must be followed by the raise the prompt asks for,
+    within the function body.
     """
     if fixture.accept_marker not in result.text:
         return False

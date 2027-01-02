@@ -256,11 +256,8 @@ def new_york_local_time(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 class TestBuildItemMixedDueDateForms:
     """_build_item() compares aware local datetimes, so a naive and a 'Z' due date must agree.
 
-    The fixed ``now`` is 2026-03-08 12:00 EDT, just after the US spring-forward
-    (02:00 local that day), so the local UTC offset is -05:00 before the
-    transition and -04:00 after it. Each 'Z' case below falls on a different
-    calendar date in UTC than in New York, which is exactly where comparing UTC
-    dates (the old naive-compare behaviour) classifies it wrongly.
+    The fixed ``now`` is just after the US spring-forward, so the local offset changes that day. Each 'Z' case falls on
+    another calendar date in UTC than in New York, which is where comparing UTC dates classifies it wrongly.
     """
 
     NOW = datetime(2026, 3, 8, 12, 0, tzinfo=ZoneInfo("America/New_York"))

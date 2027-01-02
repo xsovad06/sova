@@ -356,10 +356,8 @@ class TestReconnectDiagnostic:
 class TestScanWindowBoundary:
     """The scan window is itself a truncation, so it must not slice a secret loose.
 
-    Redaction shrinks a secret-dense window (a 48-char ``api_key=`` pair becomes
-    an 18-char marker), which can pull a boundary-sliced fragment back inside
-    ``max_chars``. A GitHub PAT is the sharpest case: the pattern needs 36+ word
-    characters, so a sliced prefix silently stops matching.
+    Redaction shrinks a secret-dense window, which can pull a boundary-sliced fragment back inside ``max_chars``. A
+    GitHub PAT is the sharpest case: its pattern needs 36+ word characters, so a sliced prefix stops matching.
     """
 
     @pytest.mark.parametrize("max_chars", [_MAX_CONTENT_CHARS, _MAX_OUTPUT_HEAD_CHARS, _MAX_COMMAND_CHARS])
@@ -386,12 +384,9 @@ class TestScanWindowBoundary:
 class TestBoundaryMarginResidual:
     """Pins what the margin drop (strategy 2) does and does not bound.
 
-    ``_BOUNDARY_MARGIN_CHARS`` bounds a sliced secret only when the pattern's
-    value ends its match at a fixed minimum width. A pattern needing trailing
-    context after an unbounded value leaves a fragment as long as that value,
-    so the front of the match can survive. These tests assert the accepted
-    residual explicitly, so neither a widened margin nor a new pattern can
-    change it without a deliberate edit here.
+    ``_BOUNDARY_MARGIN_CHARS`` bounds a sliced secret only when the value ends its match at a fixed minimum width. A
+    pattern that needs context after an unbounded value leaves a fragment as long as that value. This accepted residual
+    is asserted, so nothing changes it without a deliberate edit here.
     """
 
     def test_connection_string_inside_the_window_is_redacted_whole(self) -> None:

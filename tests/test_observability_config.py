@@ -137,26 +137,16 @@ class TestCoverageReporting:
         assert "sonar.python.coverage.reportPaths=${{ runner.temp }}/sova-coverage/coverage.xml" in sonar_text
 
     def test_sonar_never_runs_pytest_itself(self, sonar_text: str) -> None:
-        # sonarcloud.yml downloads the coverage-xml artifact ci.yml's python-test
-        # job already produced (issue #1187) rather than re-running the suite
-        # itself just to generate coverage.xml a second time. The "no pytest"
-        # substring check itself lives only in
-        # tests/test_ci_docs_only.py::TestSonarCloudWorkflow::test_no_install_or_test_steps_remain
-        # (which also covers pip install / setup-python) to avoid asserting
-        # the same thing in two files.
+        # sonarcloud.yml downloads the artifact of ci.yml's python-test job instead of running the suite. The "no
+        # pytest" check lives in
+        # tests/test_ci_docs_only.py::TestSonarCloudWorkflowGate::test_no_install_or_test_steps_remain.
         assert "coverage-xml" in sonar_text
         assert "download-artifact" in sonar_text
 
     def test_python_tests_runs_on_push_to_main(self, ci_text: str) -> None:
-        # sonarcloud.yml's workflow_run trigger needs an artifact on a push to
-        # main too, not just on pull requests. Asserts the positive contract
-        # (the job runs unconditionally, and its artifact upload step is
-        # gated only on the matrix leg, never on the event) rather than the
-        # absence of one literal string: excluding push via
-        # `if: github.event_name == 'pull_request'`, a `needs` gate, or an
-        # event-scoped `if:` added to the upload step would all pass a
-        # substring-absence check while still breaking the artifact
-        # workflow_run depends on.
+        # sonarcloud.yml needs an artifact on a push to main too. Asserts the positive contract (the job runs
+        # unconditionally, its upload is gated only on the matrix leg): checking for the absence of one string would
+        # miss a `needs` gate or an event-scoped `if:` elsewhere.
         job_block = _job_block(ci_text, "python-test")
         assert not re.search(r"^    (if|needs):", job_block, re.MULTILINE), (
             "python-test must have no job-level condition or dependency, so a push event is never excluded"

@@ -1,15 +1,12 @@
 """The import-linter baseline (``ignore_imports``) may only shrink.
 
-import-linter alerts on an ignore entry that no longer matches, so a removed import forces its entry out of
-``pyproject.toml``. Nothing stops a pull request from appending an entry for a new upward import, or swapping one
-entry for another, so this test pins the exact set: a new entry fails until the upward import is inverted, and a
-removed one fails until it is also deleted from ``EXPECTED_BASELINE`` here. The pin only ever loses lines (issue
-#1274).
+import-linter alerts on an ignore entry that no longer matches, but nothing stops a PR from appending or swapping one,
+so this pins the exact set: a new entry fails until the upward import is inverted, a removed one until it is also
+deleted from ``EXPECTED_BASELINE``.
 
-The second contract forbids ``sova.dashboard`` to every package outside it but the composition roots (#1274). It is
-pinned the same way: its ignore list is exactly ``EXPECTED_COMPOSITION_ROOTS``, and its source modules are every
-top-level package and module under ``sova/`` except the dashboard, read from the file system so a new package is not
-silently left out of the rule.
+The second contract forbids ``sova.dashboard`` to every package outside it but the composition roots. Its ignore list is
+exactly ``EXPECTED_COMPOSITION_ROOTS``, and its source modules are everything under ``sova/`` except the dashboard, read
+from the file system, so a new package is not silently left out.
 """
 
 from __future__ import annotations

@@ -25,11 +25,8 @@ from sova.runs.pool import ProjectAgents
 from sova.runs.validation import check_issue_budget, check_memory_pressure, check_network_connectivity
 from sova.supervisor.network_health import ConnectivityStatus
 
-# Uses the shared per-worker in-memory DB, emptied before each test
-# (see ``tests/conftest.py:reset_db_rows``). A test here that leaves a
-# background task touching the DB when its event loop closes (the real
-# ``start_agent()`` calls in ``TestDuplicateAgentPrevention``) can invalidate the
-# shared connection; the next test's sweep recreates the schema.
+# The shared in-memory DB, emptied before each test (tests/conftest.py:reset_db_rows). A background task that still
+# touches it when the test's event loop closes can lose the connection; the next sweep recreates the schema.
 pytestmark = pytest.mark.usefixtures("reset_db_rows", "no_launch_gh")
 
 
@@ -205,10 +202,8 @@ class TestBudgetOverride:
     async def test_force_alone_does_not_bypass_budget(self, tmp_path: Path) -> None:
         """start_agent with force=True but budget_override=False still returns the budget error.
 
-        Regression test: force is used by unrelated callers (CLI --force,
-        resume_from_approval) to skip conflict/state checks. It must NOT
-        silently bypass the budget guard: only an explicit budget_override
-        confirmation should do that.
+        force comes from callers that skip conflict and state checks (CLI --force, resume_from_approval); only an
+        explicit budget_override may bypass the budget guard.
         """
         pa = ProjectAgents()
 

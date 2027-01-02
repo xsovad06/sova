@@ -1,12 +1,8 @@
 """AST-based guard against hardcoded model= literals at LLM call sites.
 
-A regex cannot distinguish ``model="sonnet"`` in a real call from the same
-text in a docstring, a log line (``log.info("llm.invoke", model=model)``),
-or a test fixture. AST gives exact call-site resolution: only a bare string
-constant passed as the ``model`` keyword to ``invoke()``, ``invoke_command()``,
-or ``invoke_streaming()`` is flagged. A defaulting expression such as
-``ctx.resolved_model or "haiku"`` is a legitimate fallback and is not a bare
-``ast.Constant``, so it is never flagged.
+Flags only a bare string constant passed as ``model`` to ``invoke()``, ``invoke_command()`` or ``invoke_streaming()``,
+which a regex cannot tell from a docstring, a log line or a test fixture. A defaulting expression such as
+``ctx.resolved_model or "haiku"`` is a legitimate fallback.
 """
 
 from __future__ import annotations
@@ -39,11 +35,8 @@ def _collect_import_aliases(tree: ast.AST) -> dict[str, str]:
 def _callee_name(func: ast.expr, aliases: dict[str, str]) -> str | None:
     """Return the called function's name for a bare-name or attribute-form call.
 
-    Resolving attribute-form callees (``client.invoke(...)``,
-    ``provider.invoke(...)``) is required, or call sites like
-    ``sova/git/rebase.py`` escape inspection entirely. Bare names are
-    resolved through *aliases* first, so an imported-as-renamed target
-    function is still recognized.
+    Without the attribute form (``client.invoke(...)``), call sites like ``sova/git/rebase.py`` escape inspection.
+    *aliases* resolves an imported-as-renamed target.
     """
     if isinstance(func, ast.Name):
         return aliases.get(func.id, func.id)
@@ -74,10 +67,7 @@ def _find_literal_model_calls(path: Path) -> list[tuple[str, int]]:
 def test_no_hardcoded_model_literals_at_invoke_sites() -> None:
     """No invoke()/invoke_command()/invoke_streaming() call may hardcode model=.
 
-    Model selection must flow through task_type routing, role config, or a
-    defaulting expression over ctx.resolved_model / config (never a bare
-    string baked into the call site). tests/ is excluded: test fixtures
-    legitimately pass literal model names.
+    The model must come from task_type routing, role config, or a defaulting expression over config. tests/ is excluded.
     """
     unexpected: list[tuple[str, int]] = []
     for path in sorted(_SOVA_ROOT.rglob("*.py")):

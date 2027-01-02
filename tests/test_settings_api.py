@@ -14,11 +14,8 @@ from sova.commands.distribution import install_commands
 from sova.config.models import ProjectConfig
 from tests.conftest import csrf_request_headers as _csrf_request_headers
 
-# Uses the shared per-worker in-memory DB, emptied before each test
-# (see ``tests/conftest.py:reset_db_rows``). A test here that leaves a
-# background task touching the DB when its event loop closes (the real
-# ``start_agent()`` calls in ``TestDuplicateAgentPrevention``) can invalidate the
-# shared connection; the next test's sweep recreates the schema.
+# The shared in-memory DB, emptied before each test (tests/conftest.py:reset_db_rows). A background task that still
+# touches it when the test's event loop closes can lose the connection; the next sweep recreates the schema.
 pytestmark = pytest.mark.usefixtures("reset_db_rows")
 
 
@@ -106,15 +103,7 @@ class TestLLMSettingsAPI:
     async def test_installation_diff_unreadable_managed_file_not_500(
         self, client: AsyncClient, tmp_path, monkeypatch
     ) -> None:
-        """A single non-UTF-8 managed local file must not 500 the whole diff.
-
-        Regression test for a CRITICAL review finding: _reverse_diff_files()
-        used to read every managed local file with no error guard, so one
-        corrupted file (BOM, stray byte, editor corruption) raised
-        UnicodeDecodeError and broke the installation-review modal for the
-        entire project. The endpoint must still return 200 with the other
-        (unrelated, unaffected) files intact.
-        """
+        """A single non-UTF-8 managed local file must not 500 the whole diff: the other files stay in the answer."""
         canonical_dir = tmp_path / "canonical"
         canonical_dir.mkdir()
         (canonical_dir / "standup.md").write_text(
@@ -149,20 +138,9 @@ class TestLLMSettingsAPI:
     async def test_installation_diff_unreadable_canonical_file_not_500(
         self, client: AsyncClient, tmp_path, monkeypatch
     ) -> None:
-        """A single non-UTF-8 canonical source file must not 500 the whole diff.
+        """A single non-UTF-8 canonical source file must not 500 the whole diff: the other files stay in the answer.
 
-        Regression test for a HIGH review finding: the CRITICAL fix above only
-        hardened the managed *local* file read. The adjacent *canonical* source
-        reads in _diff_files() and _reverse_diff_files() were still unguarded, so
-        a single corrupted canonical file (bad checkout, non-UTF-8 edit) raised
-        UnicodeDecodeError uncaught and produced the same blanket 500 on every
-        request, since _diff_files() reads every canonical file unconditionally.
-        The endpoint must still return 200 with the other (unrelated, unaffected)
-        files intact. Commands are discovered via discover(), which parses
-        frontmatter from every canonical file up front and already skips unreadable
-        ones (catalog._parse_command_file), so the corrupted file surfaces here as
-        "removed" (indistinguishable from a file deleted upstream) rather than
-        raising or vanishing silently.
+        discover() already skips an unreadable command, so it surfaces here as "removed", like a file deleted upstream.
         """
         canonical_dir = tmp_path / "canonical"
         canonical_dir.mkdir()
@@ -179,12 +157,9 @@ class TestLLMSettingsAPI:
 
         install_commands(canonical_dir, commands_dir, ProjectConfig())
 
-        # Corrupt the canonical source after install. The local copy is left
-        # untouched (matches the manifest hash), so this exercises only the
-        # forward diff's unguarded canonical read (_diff_files) and the reverse
-        # diff's early hash-match skip, not the "local drift" DriftEntry path
-        # (covered separately by test_unreadable_canonical_file_treated_as_removed
-        # in tests/test_commands.py).
+        # Corrupted after install, with the local copy untouched, so this exercises the forward diff's canonical read
+        # and the reverse diff's hash-match skip. The "local drift" path is in tests/test_commands.py
+        # (test_unreadable_canonical_file_treated_as_removed).
         (canonical_dir / "standup.md").write_bytes(b"\xff\xfe not valid utf-8")
 
         # Added to canonical only after corruption, so it's unrelated new upstream

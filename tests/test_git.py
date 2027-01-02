@@ -1077,13 +1077,10 @@ class TestGetCIChecksWithHead:
 
 
 class TestShaHasWorkflowRuns:
-    """Workflow-run corroboration for an empty check list (#1314 CodeRabbit review).
+    """Workflow-run corroboration for an empty check list.
 
-    An empty check list cannot on its own distinguish "CI never triggered
-    for this commit" from "the checks have not registered yet", because
-    every check lookup reads the same head commit. The workflow-run record
-    is created when the workflow is triggered, ahead of its check runs, so
-    it is the one independent signal available.
+    Alone it cannot tell "CI never triggered for this commit" from "the checks have not registered yet". The
+    workflow-run record is created ahead of its check runs, so it is the one independent signal.
     """
 
     async def test_returns_none_on_fetch_failure(self) -> None:
@@ -1351,13 +1348,11 @@ class TestGetCIChecksForSha:
             assert checks is None
 
     async def test_does_not_raise_when_only_one_failure_carries_404_signature(self) -> None:
-        """Both calls failing is not enough on its own: the 404/422 'no such
-        commit' signature must be confirmed on BOTH endpoints, not just one,
-        or a mixed pair (one 404, one unrelated transient error such as a
-        network reset) is misclassified as 'commit does not exist' instead of
-        a retryable failure. This is the corroboration contract the
-        function's own docstring and the UnknownCommitError class docstring
-        already promise (#1175 CodeRabbit review round 4, finding 3)."""
+        """The 404/422 'no such commit' signature must be confirmed on BOTH endpoints, not just one.
+
+        Otherwise one 404 plus an unrelated transient error reads as 'commit does not exist' instead of a retryable
+        failure.
+        """
         with patch("sova.git.pr.run", new_callable=AsyncMock) as mock_run:
             mock_run.side_effect = [
                 _shell_fail(stderr="gh: Not Found (HTTP 404)"),
@@ -1550,13 +1545,10 @@ class TestCopyClaudeArtifacts:
 
 
 class TestPreservePartialWork:
-    """preserve_partial_work() (issue #978, revised in #1260): shared by WorkflowEngine
-    timeout preservation and the sova run SIGTERM handler.
+    """preserve_partial_work(): shared by WorkflowEngine timeout preservation and the sova run SIGTERM handler.
 
-    Commits (not just stages) so the work survives worktree cleanup and
-    stash cycles on the next attempt. The message uses a conventional-commit
-    type and scope (``chore(core): ...``) so it passes
-    invariants/commit-format.sh, unlike the earlier ``wip:`` message.
+    Commits, not just stages, so the work survives worktree cleanup and stash cycles on the next attempt, with a message
+    that passes invariants/commit-format.sh.
     """
 
     @pytest.mark.parametrize("agent_file", [".claude/commands/develop.md", ".agent-summary.md"])

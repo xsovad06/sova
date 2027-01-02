@@ -1,20 +1,11 @@
-"""Opt-in smoke tests against a real Codex CLI.
+"""Opt-in smoke tests against a real Codex CLI, with real (billable) requests against OpenAI's API.
 
-Unlike every other test in this repo, these shell out to the actual
-``codex`` binary and make real (billable) requests against OpenAI's API.
-They are gated two ways, per issue #946's design decision: the
-``codex_smoke`` marker alone is not enough, because ``make test-py`` and CI
-both collect this file (``pytest tests/`` runs with no ``-m`` deselection for
-this marker). The ``skipif`` below is what actually keeps this test out of
-the default run: it requires both ``SOVA_CODEX_SMOKE=1`` and an installed
-``codex`` CLI.
+The ``codex_smoke`` marker alone does not keep them out of a default run, because ``make test-py`` and CI collect this
+file: the ``skipif`` below does, requiring ``SOVA_CODEX_SMOKE=1`` and an installed ``codex`` CLI. Run them with
+``make test-codex-smoke`` after ``codex login``.
 
-Run locally with: ``make test-codex-smoke`` (requires ``codex login`` to
-already be authenticated).
-
-Every test here operates on a disposable repository under ``tmp_path``, never
-the SOVA checkout: ``disposable_repo`` asserts this explicitly before
-yielding. No test pushes, opens a PR, or calls any GitHub API.
+Every test works on a disposable repository under ``tmp_path``, which ``disposable_repo`` asserts. None pushes, opens a
+PR or calls a GitHub API.
 """
 
 from __future__ import annotations
@@ -96,16 +87,10 @@ async def _spawn(
     *,
     read_only: bool = False,
 ) -> FileAgentProcess:
-    """Spawn with file-based output, the way the dashboard actually spawns.
+    """Spawn with file-based output, the way the dashboard spawns.
 
-    ``output_dir`` is not optional here: a pipe-based spawn (``output_dir=None``)
-    returns an ``AgentProcess`` whose stdout/stderr are OS pipes that nothing in
-    this module drains, and ``codex exec --json`` emits a JSON line per reasoning
-    step and per command. Once more than one pipe buffer's worth of unread output
-    accumulates, Codex blocks on write and never exits, so ``await process.wait()``
-    would hang until the 300s timeout instead of failing with a diagnosis. Files
-    have no such backpressure, and they also leave the captured output on disk for
-    a human to read after a failure.
+    With ``output_dir=None`` nothing here would drain the pipes, so Codex would block on a full buffer and
+    ``process.wait()`` hang until the timeout. Files also leave the output on disk to read after a failure.
     """
     return await runtime.spawn(prompt, cwd, output_dir=output_dir, run_label="smoke", read_only=read_only)
 
@@ -129,11 +114,8 @@ async def _spawn_and_wait(
 def _codex_produced_events(output_dir: Path, run_label: str = "smoke") -> bool:
     """Whether Codex wrote at least one JSONL lifecycle event to captured stdout.
 
-    Proves a run actually reached Codex's event stream. Without it a negative
-    assertion ("the repository was not modified") passes vacuously whenever
-    the CLI never ran a turn at all, e.g. it exited on an argument error or an
-    expired login. An unreadable capture file counts as no events, which fails
-    the assertion with a pointer to the stderr capture rather than raising.
+    Without it a negative assertion ("the repository was not modified") passes vacuously when the CLI never ran a turn.
+    An unreadable capture file counts as no events.
     """
     stdout_path = output_dir / f"{run_label}.stdout"
     try:

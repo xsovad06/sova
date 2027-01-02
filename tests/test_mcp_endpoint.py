@@ -104,10 +104,8 @@ async def test_mcp_endpoint_ignores_client_supplied_project_dir(
 ):
     """A client-supplied project_dir argument must never reach the tool function.
 
-    project_dir scopes every DB/session call a tool makes; if the server forwarded
-    it verbatim from client JSON, a token valid for one run could redirect a query
-    at an arbitrary other project's database (#1204). The server must always
-    resolve it itself and ignore whatever the caller sends.
+    It scopes every DB call a tool makes, so a token valid for one run could redirect a query at another project's
+    database.
     """
     run1 = seed_runs[0]
     token = generate_mcp_token(run1.id, test_secret)

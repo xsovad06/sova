@@ -1,25 +1,10 @@
-"""Regression tests for issue #924: no code outside sova/llm/ may call an LLM
-provider directly, bypassing the LLMProvider/create_provider() abstraction,
-either by importing an HTTP/SDK client itself or by constructing a concrete
-provider class (LiteLLMProvider/AnthropicAPIProvider/ClaudeCodeProvider)
-directly.
+"""No code outside sova/llm/ may call an LLM provider directly, bypassing LLMProvider/create_provider().
 
-Three kinds of check:
-
-1. AST-based import scans across the whole ``sova/`` tree (both ``import x``
-   and ``from x import y`` forms), so a new direct-API call added anywhere
-   (not just in the two call sites this issue fixed) fails CI instead of
-   silently reintroducing the bypass.
-2. An AST-based scan for direct construction of a concrete provider class
-   outside ``sova/llm/``, the shape this issue originally fixed (rebase
-   consensus, the LLM suggestion service): a new direct call site reached
-   through ``LiteLLMProvider(...)``/``AnthropicAPIProvider(...)``/
-   ``ClaudeCodeProvider(...)`` bypasses ``create_provider()`` just as
-   thoroughly as a raw HTTP/SDK call would, so it is held to the same
-   allowlist discipline.
-3. Behavioral tests for the capability gate (``sova.llm.backends.
-   is_anthropic_capable``) that the two fixed call sites (rebase consensus,
-   the LLM suggestion service) now use to decide whether to run at all.
+1. AST import scans of the whole ``sova/`` tree, so a new direct HTTP or SDK client anywhere fails CI.
+2. A scan for the construction of a concrete provider class (``LiteLLMProvider``, ``AnthropicAPIProvider``,
+   ``ClaudeCodeProvider``) outside ``sova/llm/``, which bypasses ``create_provider()`` as thoroughly.
+3. Behavioral tests for the capability gate (``sova.llm.backends.is_anthropic_capable``) by which the rebase consensus
+   and the LLM suggestion service decide whether to run at all.
 """
 
 from __future__ import annotations
@@ -36,11 +21,9 @@ from sova.llm.backends import is_anthropic_capable, is_anthropic_model_id
 REPO_ROOT = Path(__file__).parent.parent
 SOVA_ROOT = REPO_ROOT / "sova"
 
-# Modules outside sova/llm/ known to need a direct HTTP/SDK client for something other than an LLM call: Jira REST
-# API, push notifications, dependency registry lookups, the setup wizard's connection checks, the MCP operator
-# tools' loopback client of the running SOVA server, and the awareness subsystem's Google OAuth flow (Gmail/GCal,
-# unrelated to any LLM provider's ADC usage). Any new import of one of these identifiers outside sova/llm/ must be
-# added here deliberately, after confirming it is not a direct LLM provider call (#924).
+# Modules outside sova/llm/ that need a direct HTTP/SDK client for something other than an LLM call: the Jira REST API,
+# push notifications, registry lookups, the setup wizard's connection checks, the MCP operator tools' loopback client,
+# and awareness' Google OAuth flow. Add an entry only after confirming it is no LLM provider call.
 _ALLOWED_HTTP_IMPORT_USERS: dict[str, frozenset[Path]] = {
     "httpx": frozenset(
         {
@@ -55,18 +38,10 @@ _ALLOWED_HTTP_IMPORT_USERS: dict[str, frozenset[Path]] = {
     "google.auth": frozenset({SOVA_ROOT / "awareness" / "auth" / "google_oauth.py"}),
 }
 
-# Module identifiers that must only ever be imported inside sova/llm/ or an
-# audited call site above: each is an LLM provider SDK or an HTTP client
-# capable of reaching one directly. Two entries are scoped to their first two
-# dotted segments rather than the bare root, because the bare root is also
-# used for unrelated, legitimate purposes elsewhere: "urllib.parse" (URL
-# parsing, six non-LLM call sites) vs. "urllib.request" (an actual HTTP
-# client), and "google.auth" (ADC credentials; legitimately used both inside
-# sova/llm/ and, for an unrelated OAuth flow, in sova/awareness/) vs. other
-# "google.*" namespace packages. "requests"/"aiohttp" are included even
-# though nothing in sova/ currently imports them outside sova/llm/,
-# specifically so a future addition is caught rather than silently passing
-# because no rule covered that root.
+# Each is an LLM provider SDK or an HTTP client that can reach one, so only sova/llm/ and the audited call sites above
+# may import it. Two entries have two segments, because their bare root has legitimate uses: "urllib.parse" against
+# "urllib.request", and other "google.*" packages against "google.auth". "requests" and "aiohttp" are listed although
+# nothing outside sova/llm/ imports them, so a future addition is caught.
 _LLM_CAPABLE_IMPORT_ROOTS: frozenset[str] = frozenset(
     {"anthropic", "openai", "litellm", "requests", "aiohttp", "urllib.request", "google.auth"}
 )
@@ -75,14 +50,10 @@ _LLM_CAPABLE_IMPORT_ROOTS: frozenset[str] = frozenset(
 # bypasses create_provider() exactly as a raw HTTP/SDK call would.
 _PROVIDER_CLASS_NAMES: frozenset[str] = frozenset({"LiteLLMProvider", "AnthropicAPIProvider", "ClaudeCodeProvider"})
 
-# Audited call sites that legitimately construct a provider class directly
-# outside sova/llm/, each for a reason documented at the call site itself:
-# sova/git/rebase.py's multi-model consensus resolver builds one LiteLLMProvider
-# per configured consensus model (gated by sova.llm.backends.detect_backend,
-# see _load_consensus_config's docstring), and
-# sova/dashboard/services/setup_service.py's Connections page builds a candidate
-# provider to validate before persisting it (see architecture.md, "The
-# Connections page builds a candidate provider without an LLMConfig").
+# Call sites that legitimately construct a provider class outside sova/llm/: sova/git/rebase.py builds one
+# LiteLLMProvider per configured consensus model (see _load_consensus_config), and
+# sova/dashboard/services/setup_service.py builds a candidate provider to validate it before persisting
+# (docs/architecture/provider-connections-candidate.md).
 _ALLOWED_PROVIDER_CONSTRUCTION_USERS: frozenset[Path] = frozenset(
     {
         SOVA_ROOT / "git" / "rebase.py",
@@ -90,11 +61,8 @@ _ALLOWED_PROVIDER_CONSTRUCTION_USERS: frozenset[Path] = frozenset(
     }
 )
 
-# Anthropic API/Vertex-for-Claude endpoint path fragments that must only ever
-# be constructed inside sova/llm/ (the provider layer), never by a caller
-# building its own request. Scoped to the API path, not the bare hostname:
-# sova/supervisor/network_health.py legitimately probes "api.anthropic.com"
-# for reachability without ever building a Messages API request.
+# Endpoint path fragments that only sova/llm/ may construct. The API path, not the bare hostname:
+# sova/supervisor/network_health.py legitimately probes "api.anthropic.com" for reachability.
 _ANTHROPIC_ENDPOINT_FRAGMENTS = (
     "api.anthropic.com/v1/messages",
     "publishers/anthropic/models",
@@ -105,11 +73,8 @@ _ANTHROPIC_ENDPOINT_FRAGMENTS = (
 def _modules_outside_llm() -> dict[Path, ast.Module]:
     """Map every ``sova/`` module outside ``sova/llm/`` to its parsed AST.
 
-    Cached: all scans below walk the same tree, and re-parsing several
-    hundred files once per test is the whole cost of this module. A file that
-    fails to parse (should never happen for committed source) is skipped
-    rather than raising, so a syntax error elsewhere doesn't mask this
-    module's own failures.
+    Cached, since parsing several hundred files per test is the whole cost here. A file that fails to parse is skipped,
+    so a syntax error elsewhere does not mask this module's own failures.
     """
     modules: dict[Path, ast.Module] = {}
     for path in SOVA_ROOT.rglob("*.py"):
@@ -140,14 +105,8 @@ def _sources_outside_llm() -> dict[Path, str]:
 def _imported_roots(tree: ast.Module) -> set[str]:
     """Return every imported module identifier in *tree*, at both granularities.
 
-    ``import a.b.c`` and ``from a.b.c import d`` each contribute the bare root
-    ``"a"`` *and* the two-segment form ``"a.b"``, so a caller checking a
-    dotted identifier (``"urllib.request"``, ``"google.auth"``) can tell it
-    apart from an unrelated sibling submodule (``"urllib.parse"``,
-    ``"google.generativeai"``) that happens to share the same root.
-    ``from . import x`` (a relative import, ``module`` is ``None``)
-    contributes nothing, since a relative import can never reach an external
-    SDK.
+    ``import a.b.c`` contributes ``"a"`` and ``"a.b"``, so a check for ``"urllib.request"`` can tell it from
+    ``"urllib.parse"``. A relative import contributes nothing: it can never reach an external SDK.
     """
     roots: set[str] = set()
     for node in ast.walk(tree):

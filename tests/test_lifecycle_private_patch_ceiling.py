@@ -1,11 +1,9 @@
-"""A shrink-only ceiling on private-name patches in the start_agent and finalize tests (#1680).
+"""A shrink-only ceiling on private-name patches in the start_agent and finalize tests.
 
 A test that patches ``_create_task_run`` or ``_wait_and_finalize`` passes whether or not a run row is written, and
-breaks when ``start_agent()`` is split even though its behaviour is unchanged. New tests there use the
-``project_agents``, ``fake_runtime`` and ``fake_gh`` fixtures and assert on the ``TaskRun`` row and the handoff file
-instead. Each file lists the private names it may still patch, exactly: the list may only shrink, so remove an
-entry when a rewrite removes its patch and never add one (the same convention as the import-layering baseline). A
-list, not a count, so replacing the one permitted patch with another private one fails too.
+breaks when ``start_agent()`` is split with its behaviour unchanged. New tests use the ``project_agents``,
+``fake_runtime`` and ``fake_gh`` fixtures and assert on the ``TaskRun`` row and the handoff file. Each file lists
+exactly the private names it may still patch: remove an entry when a rewrite removes its patch, never add one.
 """
 
 from __future__ import annotations

@@ -419,13 +419,11 @@ class TestInnerCheckLoopTimeControl:
         assert "check fix LLM failed" not in result.error
 
     def test_check_loop_budget_skips_bailout_when_runaway_capped(self, mock_ctx):
-        """When the step's remaining deadline was capped by the run-wide runaway
-        wall-clock guard (not the step's own configured timeout), the loop must
-        NOT preemptively bail out with a plain failed result: doing so would
-        return a StepResult with runaway_triggered unset, routing the failure
-        through the generic FAILED path instead of WorkflowEngine's resumable
-        PAUSED/"runaway" path. Letting the outer asyncio.timeout fire instead
-        preserves that classification (issue #977)."""
+        """With the deadline capped by the runaway guard, the loop must NOT bail out with a plain failed result.
+
+        That would leave runaway_triggered unset and end in the generic FAILED path instead of the resumable PAUSED
+        "runaway" one, which the outer asyncio.timeout leads to.
+        """
         step = DevelopStep()
         mock_ctx.step_time_remaining = 100  # insufficient for a worst-case cycle
         mock_ctx.step_deadline_is_runaway = True

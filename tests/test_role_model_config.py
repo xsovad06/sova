@@ -1,9 +1,7 @@
 """Tests for role-scoped model config (reviewer, developer, planner).
 
-Covers the new ``RolesConfig`` fields, their registration in
-``_ROLE_MODEL_FIELDS`` and the settings UI, and per-tier parity: under stock
-config the reviewer, panel, and supervisor planner must resolve to exactly the
-models they used before role config existed.
+Under stock config the reviewer, panel and supervisor planner must resolve to exactly the models they used before role
+config existed.
 """
 
 from __future__ import annotations

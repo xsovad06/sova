@@ -426,12 +426,9 @@ class TestDevelopStepExecute:
         mock_invoke.assert_awaited_once()
         assert mock_invoke.call_args.kwargs["args"] == "42"
         assert mock_invoke.call_args.kwargs["task_type"] == "develop"
-        # With no engine deadline, DevelopStep's own /develop invocation stays
-        # on the flat legacy develop.step_timeout, regardless of complexity tier: making
-        # it tier-aware would let a COMPLEX run's /develop invocation consume
-        # the entire widened per-tier hard timeout, leaving the inner
-        # check/fix loop no headroom (the exact starvation failure the
-        # per-tier hard timeout was introduced to fix).
+        # With no engine deadline the /develop call stays on the flat develop.step_timeout whatever the tier:
+        # tier-aware, a COMPLEX run's call could take the whole widened hard timeout and leave the check/fix loop no
+        # headroom.
         assert mock_invoke.call_args.kwargs["timeout"] == 999
 
     @pytest.mark.parametrize("comments", [["Please also cover aliases."], RuntimeError("gh down")])
@@ -798,10 +795,8 @@ class TestDevelopStepInnerCheckLoop:
                 return MagicMock(timed_out=False, success=True, stdout="file.py | 1 +\n")
             return MagicMock(timed_out=False, success=True, stdout="")
 
-        # loop_start, then (check_start, duration) per real check run: initial
-        # (5s), cycle-1 re-run (50s, the slow one), cycle-2 re-run (1s, fast
-        # again), cycle-3 re-run (1s). _check_loop_budget is mocked out, so no
-        # time.monotonic() calls happen from inside it.
+        # loop_start, then (check_start, duration) per real check run: initial (5s), cycle 1 (50s, the slow one), cycles
+        # 2 and 3 (1s each). _check_loop_budget is mocked out, so it makes no time.monotonic() calls.
         monotonic_values = [0, 0, 5, 5, 55, 55, 56, 56, 57]
 
         with (

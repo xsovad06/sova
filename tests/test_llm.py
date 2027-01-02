@@ -600,11 +600,7 @@ class TestResolveTaskTypeModel:
     def test_unrouted_task_type_keeps_model(self) -> None:
         """No cfg passed: the sentinel path loads config, finds no route, keeps the model.
 
-        ``load_config`` is patched rather than left to resolve on its own. Without
-        the patch this reads whatever ``.claude/sova.db`` the cwd resolves to, so a
-        developer with ``llm.routing.triage`` configured got that route back and the
-        assertion failed while CI passed (issue #1092). The patch keeps the
-        ``_CFG_UNSET`` loading branch under test without depending on the machine.
+        ``load_config`` is patched: otherwise this reads whatever ``.claude/sova.db`` the cwd resolves to.
         """
         from sova.config.models import ProjectConfig
         from sova.llm.client import _resolve_task_type_model
@@ -1038,13 +1034,7 @@ class TestResolvePrimaryRoot:
 
 class TestProviderInitFromConfig:
     def test_init_llm_provider_makes_no_network_calls(self) -> None:
-        """Regression guard for R7: startup init must stay network-call-free.
-
-        _init_llm_provider only constructs objects (load_config is a local DB
-        read, create_provider/create_runtime build lazy objects). If a future
-        change adds a live availability probe here, this test fails loudly
-        instead of the probe silently running on every command.
-        """
+        """Startup init must stay network-call-free: a live availability probe here would run on every command."""
         import socket
 
         from sova.cli.app import _init_llm_provider
@@ -1086,10 +1076,8 @@ class TestReloadProviderCapabilityWarning:
     def test_warns_once_when_reports_cost_false(self, reloads: int) -> None:
         """A provider declaring reports_cost=False must warn at the chokepoint, and not again for the same type.
 
-        Stubs create_provider rather than standing up LiteLLM: the concrete
-        capability values are asserted in TestLiteLLMProvider.test_capabilities,
-        and mutating litellm_provider's module globals here would leak an
-        import-guard override into every later test in the session.
+        Stubs create_provider: mutating litellm_provider's module globals would leak into every later test in the
+        session.
         """
         from sova.config.models import ProjectConfig
         from sova.llm import ProviderCapabilities
@@ -1622,12 +1610,9 @@ class TestLiteLLMProvider:
     async def test_openai_key_not_sent_to_cross_vendor_fallback_model(self, mock_litellm: MagicMock) -> None:
         """An OpenAI-resolved api_key must never reach a non-OpenAI-routed call.
 
-        self.api_key is only ever resolved for vendor="openai" (see
-        create_provider), but fallback_model/llm.routing.* can still name a
-        Claude/Gemini/Vertex/Ollama model, which LiteLLM happily routes. An
-        explicit api_key= kwarg overrides LiteLLM's own per-provider env
-        resolution, so sending the OpenAI key there would leak it to the
-        wrong vendor's endpoint (issue #1148)."""
+        fallback_model or llm.routing.* can name another vendor's model, and an explicit api_key= overrides LiteLLM's
+        own per-provider env resolution, so the key would go to the wrong vendor's endpoint.
+        """
         from sova.llm.litellm_provider import LiteLLMProvider
 
         mock_litellm.acompletion.side_effect = [
@@ -1662,11 +1647,8 @@ class TestLiteLLMProvider:
             "vertex_ai/gemini-2.5-pro",
             "gemini/gemini-2.5-pro",
             "ollama/llama3.1",
-            # A denylist of five known prefixes left every other
-            # LiteLLM-routed vendor exposed: an explicit api_key= kwarg
-            # overrides LiteLLM's own per-provider env resolution, so any of
-            # these would have received the OpenAI key under the old check
-            # (CodeRabbit finding, litellm_provider.py:724).
+            # The provider's key check must be an allowlist: a denylist of known prefixes left every other vendor, such
+            # as those below, exposed to the OpenAI key.
             "azure/gpt-4o",
             "groq/llama3-70b",
             "mistral/mistral-large",
@@ -3319,10 +3301,7 @@ class TestClaudeCodeAuthAwareness:
     async def test_cli_invocations_honor_configured_passthrough(self) -> None:
         """A deployment that opts CLAUDE_CODE_USE_VERTEX back in must see it on every probe.
 
-        Regression guard: the provider's own scrub_agent_env() calls used to ignore
-        agent.env_passthrough entirely, so a Vertex/Bedrock deployment that opted the
-        variable back in for spawned agents (sova/ipc/runtime.py) still had it stripped
-        here, breaking check_available() and invoke() for that same deployment.
+        The provider's own scrub_agent_env() calls once ignored agent.env_passthrough and stripped it again.
         """
         from sova.llm.providers.claude_code import ClaudeCodeProvider
 
@@ -3836,10 +3815,8 @@ class TestClaudeCodeListAvailableModels:
                     )
                 idx = args.index("--model")
                 ok = args[idx + 1] == working_id
-                # A real unavailable-model failure carries stderr (or an
-                # is_error payload); a nonzero exit with clean JSON and empty
-                # stderr is what invoke() itself treats as a success, so
-                # simulating failure that way would not be a failure at all.
+                # A real unavailable-model failure carries stderr: invoke() treats a nonzero exit with clean JSON and
+                # empty stderr as a success.
                 return ShellResult(returncode=0 if ok else 1, stdout="{}", stderr="" if ok else "model not found")
 
             return _run

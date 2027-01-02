@@ -1,9 +1,7 @@
-"""The shared modal component (`sovaModalOpen`, `sovaModalClose`, `sovaConfirm` in `js/core/modal.js`, #1224).
+"""The shared modal component (`sovaModalOpen`, `sovaModalClose`, `sovaConfirm` in `js/core/modal.js`).
 
-There is no browser here, so the component runs under node against `tests/fixtures/fake_dom.cjs`: the real
-`escapeHtml` (core/format.js), the component helpers (core/components.js) and the modal (core/modal.js), in a VM context
-whose `document` is the fake DOM. A missing `node` skips locally but fails under CI (the same rule as
-`test_dashboard_agents_modules.py`).
+Runs under node against `tests/fixtures/fake_dom.cjs` with the real core scripts it needs. A missing `node` skips
+locally but fails under CI.
 """
 
 from __future__ import annotations

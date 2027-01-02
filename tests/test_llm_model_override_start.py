@@ -1,10 +1,7 @@
-"""Per-run "Internal LLM model (this run only)" override on agent start (issue #1036).
+"""Per-run "Internal LLM model (this run only)" override on agent start: the dashboard half.
 
-Covers the dashboard half: the ``/agents/start`` router's server-side checks
-(role eligibility, discovery membership at submit time) and
-``agent_lifecycle.start_agent()`` threading the validated value into only that
-run's ``spawn_direct()`` child env. The ``sova run`` child half (the override
-reaching ``_invoke_with_fallback``) is in tests/test_llm_fallback_loop.py.
+The ``/agents/start`` router's checks (role eligibility, discovery membership at submit time) and ``start_agent()``
+threading the value into only that run's child env. The ``sova run`` half is in tests/test_llm_fallback_loop.py.
 """
 
 from __future__ import annotations
@@ -398,12 +395,9 @@ class TestStartAgentRouterRuntimeModel:
 
     @pytest.mark.parametrize("role", ["reviewer", "researcher", "planner"])
     async def test_direct_spawn_roles_without_a_pin_field_skip_discovery(self, client: AsyncClient, role: str) -> None:
-        """A catalog ID for a role that only ever ignores ``model`` with a warning
+        """A role that only ignores ``model`` with a warning must not be checked against runtime discovery.
 
-        (direct-spawn but not in RUNTIME_MODEL_PIN_ROLES) must not be checked
-        against runtime discovery: the value never reaches the runtime, so an
-        unavailable or unauthenticated catalog must not 503 a request the
-        server was always going to accept.
+        The value never reaches the runtime, so an unavailable catalog must not 503 a request the server would accept.
         """
         discovery_patch, start_patch = self._patches(RuntimeError("discovery must not be called"))
         with discovery_patch as mock_discovery, start_patch as mock_start:

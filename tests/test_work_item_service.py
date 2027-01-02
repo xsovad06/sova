@@ -100,12 +100,10 @@ def _state(**kwargs: object) -> WorkItemState:
 
 
 class TestComputeWorkItemState:
-    """Priority cascade: running > PR (via resolve_next_action(), #991) > label.
+    """Priority cascade: running > PR (via resolve_next_action()) > label.
 
-    compute_work_item_state() is now a thin adapter over resolve_next_action():
-    it no longer trusts pr_data["computed_state"] for CI/draft/mergeable, only for
-    deriving external_changes_requested. See TestResolveNextAction for the full
-    golden table over the ladder itself.
+    pr_data["computed_state"] is trusted only for external_changes_requested, not for CI, draft or mergeable.
+    TestResolveNextAction holds the full golden table of the ladder.
     """
 
     # Priority 1: Running agent

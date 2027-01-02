@@ -254,11 +254,10 @@ class FakeGh:
         return [entry["stdin"] for entry in entries if all(part in " ".join(entry["args"]) for part in parts)]
 
 
-# Auto gc and `git maintenance run --auto` fork a detached process that can still be writing into a test repository
-# while pytest removes it, or race the next git call for its lock (#1680). Every git call a fake helper or the
-# invariant tests make passes this; a helper that hands its repository to code under test also writes it into the
-# repository's own config (``disable_background_maintenance``), which that code's git calls read.
-# It replaces the count tests/conftest.py sets, so it repeats the signing settings from there.
+# Auto gc and `git maintenance run --auto` fork a detached process that can still write into a test repository while
+# pytest removes it, or race the next git call for its lock. A helper that hands its repository to code under test also
+# writes this into the repository's config (``disable_background_maintenance``). It replaces the count tests/conftest.py
+# sets, so it repeats the signing settings from there.
 NO_BACKGROUND_MAINTENANCE = {
     "GIT_CONFIG_COUNT": "4",
     "GIT_CONFIG_KEY_0": "gc.auto",
@@ -304,14 +303,11 @@ def tree_snapshot(root: Path) -> list[tuple[str, int, int]]:
 class GitTemplates:
     """Git trees built once per xdist worker and copied per test, so a test pays one copy instead of the git calls.
 
-    ``tests/conftest.py`` hands over the worker's ``tmp_path_factory`` and the fixed build environment
-    (``TEMPLATE_BUILD_ENV``) at session start, so every template lives in that worker's own temporary directory,
-    never in the repository's working tree, and no two workers share one. A build gets that environment as an
-    explicit mapping, which every subprocess it starts must take as ``env=``: ``os.environ`` is never touched, so
-    the requesting test's environment cannot reach the build. A build still runs in-process, so a patch the test
-    holds (a mocked ``subprocess.run``, say) could reach it; ``assert_sane()`` then fails the build loudly instead
-    of handing an empty template to every later test. At session end ``assert_unchanged()`` fails if any test
-    wrote into a template.
+    Every template lives in the worker's own temporary directory. A build gets the fixed environment
+    (``TEMPLATE_BUILD_ENV``) as an explicit mapping, which every subprocess it starts must take as ``env=``, so the
+    requesting test's environment cannot reach it. A build still runs in-process, so a patch the test holds (a mocked
+    ``subprocess.run``) could: ``assert_sane()`` then fails loudly instead of handing an empty template to every later
+    test. At session end ``assert_unchanged()`` fails if any test wrote into a template.
     """
 
     factory: pytest.TempPathFactory | None = None
@@ -372,10 +368,9 @@ def assert_sane(root: Path, env: Mapping[str, str]) -> None:
 def copy_git_tree(template: Path, dest: Path) -> Path:
     """Copy the git repositories under *template* to *dest* and make the copy stand on its own.
 
-    Each repository's ``config`` gets every absolute path into the template (a remote URL, say) rewritten to the
-    copy, so no git call in a test can reach the template; each work tree's index is refreshed, since the copied
-    files have new inodes and ctimes and plumbing would otherwise report them stat-dirty. A template must hold no
-    linked worktree: its ``.git/worktrees`` metadata points back at the template's path.
+    Absolute paths into the template in each repository's ``config`` are rewritten to the copy, so no git call can reach
+    the template. Each index is refreshed: the copied files have new inodes and ctimes, which plumbing would report as
+    stat-dirty. A template must hold no linked worktree, whose metadata points back at its path.
     """
     shutil.copytree(template, dest, symlinks=True, dirs_exist_ok=True)
     for git_dir in _git_dirs(dest):
@@ -399,10 +394,9 @@ def copy_git_tree(template: Path, dest: Path) -> Path:
 def copy_git_template(build: GitBuild, dest: Path, env: Mapping[str, str] | None = None) -> Path:
     """Give *dest* its own copy of the tree ``build(root, build_env)`` makes, built once per worker (``GitTemplates``).
 
-    Use it for a repository many tests start from unchanged. ``build`` runs the git commands the per-test setup
-    ran, each with ``env=build_env`` (the session's fixed build environment plus *env*, an identity the build
-    needs, say), never the calling test's environment, so which test asks first cannot change the commits;
-    anything a test changes it changes in its own copy.
+    For a repository many tests start from unchanged. ``build`` runs each git command with ``env=build_env`` (the
+    session's fixed environment plus *env*), never the calling test's, so which test asks first cannot change the
+    commits.
     """
     return copy_git_tree(GitTemplates.path_for(build, env), dest)
 
@@ -410,12 +404,10 @@ def copy_git_template(build: GitBuild, dest: Path, env: Mapping[str, str] | None
 def send_signal_when(sig: signal.Signals, condition: Callable[[], bool], *, timeout: float = 20.0) -> threading.Event:
     """Deliver *sig* to this process once *condition()* holds, from a daemon thread; set the event to cancel.
 
-    For a test that drives a command which only ends on a signal (`sova watch` on SIGINT, `sova run` on
-    SIGTERM). The caller's *condition* must be true only after the command has installed its own handler,
-    because a signal that arrives earlier takes the default action and ends the test run (`sova watch` has no
-    handler of its own: it relies on asyncio turning SIGINT into a cancellation, so it needs the inherited
-    SIGINT handler to be Python's default). Gives up quietly
-    after *timeout* seconds, so a command that never reaches the condition fails on its own assertions.
+    For a command that ends only on a signal. *condition* must become true only after the command has installed its
+    handler: an earlier signal takes the default action and ends the test run (`sova watch` has none of its own and
+    relies on Python's default SIGINT handler). Gives up quietly after *timeout* seconds, so the test fails on its own
+    assertions.
     """
     cancelled = threading.Event()
 
