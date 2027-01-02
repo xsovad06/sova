@@ -14,7 +14,6 @@ hand-authored copies did (issue #324). Run it via `make marketplace`.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from collections.abc import Callable
@@ -29,7 +28,6 @@ _PLUGIN_DIR = _REPO_ROOT / "plugins" / "sova"
 _PLUGIN_COMMANDS_DIR = _PLUGIN_DIR / "commands"
 _PLUGIN_JSON_PATH = _PLUGIN_DIR / ".claude-plugin" / "plugin.json"
 _MARKETPLACE_JSON_PATH = _REPO_ROOT / ".claude-plugin" / "marketplace.json"
-_MANIFEST_PATH = _PLUGIN_DIR / ".marketplace-manifest.json"
 _CHANGELOG_PATH = _REPO_ROOT / "CHANGELOG.md"
 # A released section of CHANGELOG.md, as scripts/changelog.py writes it: "## 0.1.0 (2026-11-27)".
 _RELEASE_HEADING_RE = re.compile(r"^## (\d+\.\d+\.\d+) \(", re.MULTILINE)
@@ -467,8 +465,8 @@ def _sync_marketplace_json(plugin_json: dict[str, object]) -> None:
     _MARKETPLACE_JSON_PATH.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
-def export() -> dict[str, str]:
-    """Regenerate the marketplace package and return {relative_path: sha256} for the manifest."""
+def export() -> None:
+    """Regenerate the marketplace package."""
     version = read_release_version()
     plugin_json = _build_plugin_json(version)
     _PLUGIN_JSON_PATH.write_text(json.dumps(plugin_json, indent=2) + "\n", encoding="utf-8")
@@ -480,22 +478,13 @@ def export() -> dict[str, str]:
         if existing.stem not in selected:
             existing.unlink()
 
-    source_hashes: dict[str, str] = {}
     for name in SELECTED_COMMANDS:
-        source_path = _COMMANDS_DIR / f"{name}.md"
-        rel_key = str(source_path.relative_to(_REPO_ROOT))
-        source_hashes[rel_key] = hashlib.sha256(source_path.read_bytes()).hexdigest()
-        rendered = render_command(name)
-        (_PLUGIN_COMMANDS_DIR / f"{name}.md").write_text(rendered, encoding="utf-8")
-
-    manifest = {"version": version, "source_hashes": source_hashes}
-    _MANIFEST_PATH.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    return source_hashes
+        (_PLUGIN_COMMANDS_DIR / f"{name}.md").write_text(render_command(name), encoding="utf-8")
 
 
 def main() -> None:
-    hashes = export()
-    print(f"Exported {len(hashes)} commands to {_PLUGIN_COMMANDS_DIR.relative_to(_REPO_ROOT)}")
+    export()
+    print(f"Exported {len(SELECTED_COMMANDS)} commands to {_PLUGIN_COMMANDS_DIR.relative_to(_REPO_ROOT)}")
 
 
 if __name__ == "__main__":

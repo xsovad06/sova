@@ -8,7 +8,6 @@ against SOVA's own root-level marketplace.json used for direct install.
 
 from __future__ import annotations
 
-import hashlib
 import importlib.util
 import json
 import os
@@ -351,20 +350,6 @@ class TestNoDrift:
             "Run `make marketplace` and commit the result."
         )
 
-    def test_manifest_source_hashes_match_current_commands(self) -> None:
-        manifest = json.loads((_PLUGIN_DIR / ".marketplace-manifest.json").read_text(encoding="utf-8"))
-        for rel_path, recorded_hash in manifest["source_hashes"].items():
-            actual = hashlib.sha256((_REPO_ROOT / rel_path).read_bytes()).hexdigest()
-            assert actual == recorded_hash, (
-                f"{rel_path} changed since the marketplace package was last generated. "
-                "Run `make marketplace` and commit the result."
-            )
-
-    def test_manifest_covers_exactly_the_selected_commands(self) -> None:
-        manifest = json.loads((_PLUGIN_DIR / ".marketplace-manifest.json").read_text(encoding="utf-8"))
-        recorded = {Path(p).stem for p in manifest["source_hashes"]}
-        assert recorded == set(marketplace_export.SELECTED_COMMANDS)
-
 
 class TestExportEndToEnd:
     """Exercises export()/main() against an isolated fixture repo, not the real one.
@@ -393,7 +378,6 @@ class TestExportEndToEnd:
         plugin_json_path.parent.mkdir(parents=True)
         marketplace_json_path = repo_root / ".claude-plugin" / "marketplace.json"
         marketplace_json_path.parent.mkdir(parents=True)
-        manifest_path = plugin_dir / ".marketplace-manifest.json"
         changelog_path = repo_root / "CHANGELOG.md"
 
         for name in marketplace_export.SELECTED_COMMANDS:
@@ -425,23 +409,21 @@ class TestExportEndToEnd:
         monkeypatch.setattr(marketplace_export, "_PLUGIN_COMMANDS_DIR", plugin_commands_dir)
         monkeypatch.setattr(marketplace_export, "_PLUGIN_JSON_PATH", plugin_json_path)
         monkeypatch.setattr(marketplace_export, "_MARKETPLACE_JSON_PATH", marketplace_json_path)
-        monkeypatch.setattr(marketplace_export, "_MANIFEST_PATH", manifest_path)
         monkeypatch.setattr(marketplace_export, "_CHANGELOG_PATH", changelog_path)
 
         return {
             "plugin_commands_dir": plugin_commands_dir,
             "plugin_json_path": plugin_json_path,
             "marketplace_json_path": marketplace_json_path,
-            "manifest_path": manifest_path,
             "changelog_path": changelog_path,
         }
 
-    def test_export_writes_plugin_json_marketplace_json_and_manifest(
+    def test_export_writes_plugin_json_and_marketplace_json(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         paths = self._isolate(tmp_path, monkeypatch)
 
-        hashes = marketplace_export.export()
+        marketplace_export.export()
 
         assert marketplace_export.read_release_version() == "9.9.9"
 
@@ -454,11 +436,6 @@ class TestExportEndToEnd:
         assert entry["version"] == "9.9.9"
         assert entry["description"] == plugin_json["description"]
         assert entry["source"] == "./plugins/sova"  # untouched marketplace-only field
-
-        manifest = json.loads(paths["manifest_path"].read_text(encoding="utf-8"))
-        assert manifest["version"] == "9.9.9"
-        assert set(hashes) == {f"commands/{name}.md" for name in marketplace_export.SELECTED_COMMANDS}
-        assert manifest["source_hashes"] == hashes
 
         for name in marketplace_export.SELECTED_COMMANDS:
             assert (paths["plugin_commands_dir"] / f"{name}.md").exists()
