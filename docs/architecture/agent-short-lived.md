@@ -1,0 +1,1 @@
+- **Short-lived agent model**: agents run, write handoff, exit; dashboard provides the interactive bridge

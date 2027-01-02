@@ -1,0 +1,1 @@
+- **Issue state ownership is human**: agents never auto-move issues to DONE. Issues stay IN_REVIEW until the human merges via `/integrate-pr`. The agent prepares the PR; the human approves and merges.

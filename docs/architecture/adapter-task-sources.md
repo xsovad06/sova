@@ -1,0 +1,1 @@
+- **Adapter pattern for task sources**: swap GitHub/JIRA/Linear without touching core

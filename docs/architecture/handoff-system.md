@@ -1,0 +1,5 @@
+- **Handoff system**: agents write `.claude/agent-control/handoff.json` to pass state between agents
+  - `handoff_service.py`: read/write/archive handoff files (mtime-cached)
+  - Dashboard renders handoff action buttons on the Work page (awaiting_action/completed/failed). Failed runs also show a "Re-run" button that pre-fills issue, role, and PR number.
+  - `_process_auto_handoff()` in `sova/runs/handoff.py` auto-triggers `HandoffAction` entries with `auto_execute=True` after agent exit, enabling autonomous role chaining. The `auto_execute` flag is set per `pipeline.auto_handoff` / `pipeline.auto_address_review` config
+  - Enables chaining: `integrate-pr` (full pipeline: rebase, CI, merge, cleanup)

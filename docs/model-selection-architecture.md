@@ -216,7 +216,7 @@ pin.
 ([assess.py:48-60](sova/core/steps/assess.py#L48-L60)), which returns the role config first,
 else the complexity route with pinning; `agent.model` is only the last-resort fallback
 (line 59). So a MODERATE issue runs on `sonnet`, a COMPLEX issue on the pinned opus, a TRIVIAL
-issue on `haiku`. The tier is `sova.core.issue_tier.resolve_issue_tier()`'s: the spec's rating, else research's, else the keyword heuristic's (docs/architecture-deep-dive.md). A `llm.routing.develop` route outranks it for the develop step, so size routing reaches develop only while that route is unset. Correction to the briefing and to designs 1 and 3: the backward-compat
+issue on `haiku`. The tier is `sova.core.issue_tier.resolve_issue_tier()`'s: the spec's rating, else research's, else the keyword heuristic's (docs/architecture/tier-one-per-issue.md). A `llm.routing.develop` route outranks it for the develop step, so size routing reaches develop only while that route is unset. Correction to the briefing and to designs 1 and 3: the backward-compat
 invariant is **not** "opus everywhere". Any defaults-parity test must assert the correct model
 **per complexity tier**, or it will mask a real routing regression.
 
@@ -390,7 +390,7 @@ their catalog rather than returning empty.
   `available_models` handler, `sova/settings/model_catalog.py:get_available_models()`)
   is the one HTTP surface that feeds every LLM-layer dropdown (the launch modal's per-run override
   in 2.8, and the settings UI's grouped `<select>` pattern documented in
-  `docs/architecture-deep-dive.md`, "Enumerable settings"). `layer="runtime"` is served as well (#1039) and backs the
+  `docs/architecture/config-enumerable-settings.md`). `layer="runtime"` is served as well (#1039) and backs the
   launch modal's separate agent/runtime "Model" select plus the `roles.developer_runtime_model`
   setting; the complexity suggestion endpoint now only supplies the default that select
   preselects for a role that hands the choice straight to `runtime.spawn()`.

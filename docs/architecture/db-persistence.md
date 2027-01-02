@@ -1,0 +1,1 @@
+- **DB persistence**: TaskRun, CostRecord, StepExecution tracked in SQLite/PostgreSQL

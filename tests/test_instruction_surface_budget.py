@@ -11,6 +11,10 @@ not a loophole for this test to flag. What stays behind is a short rule line
 with a `(full entry: docs/X.md, "Title")` pointer, and every such pointer must
 resolve to a real heading or entry in that doc.
 
+The architecture entries are one file each under `docs/architecture/` (issue #1883), so
+that two pull requests meet there only when they edit the same entry. No checked-in file
+lists them: the folder is the index, which is why its names and shape are checked here.
+
 The six distributable guideline templates in `sova/commands/data/guidelines/`
 are always loaded too, in every project SOVA installs into (they carry no
 `paths:` frontmatter), so they get caps of their own.
@@ -19,15 +23,17 @@ are always loaded too, in every project SOVA installs into (they carry no
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+import shutil
 from pathlib import Path
+
+import pytest
 
 from sova.utils.files import read_text_or_none
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _BUDGET_CHARS = 43_000
 _ARCHITECTURE_RULES = _REPO_ROOT / ".claude" / "rules" / "architecture.md"
-_DEEP_DIVE = _REPO_ROOT / "docs" / "architecture-deep-dive.md"
+_ENTRIES_DIR = _REPO_ROOT / "docs" / "architecture"
 _GUIDELINES_DIR = _REPO_ROOT / "sova" / "commands" / "data" / "guidelines"
 
 # Per-file caps (issue #1338). A `.claude/rules/**/*.md` file not listed here gets
@@ -48,18 +54,17 @@ _GUIDELINES_BUDGET_CHARS = 20_000
 _INDEX_BULLET_RE = re.compile(r"^- (?:\*\*(?P<bold>[^*]+)\*\*|(?P<plain>[^\n]+))", re.MULTILINE)
 
 # A pointer left behind by a move: "full entry: docs/X.md" with an optional
-# ', "Title"'. Without a title, the pointer names the entry its own bullet's
-# bold label names.
+# ', "Title"'. Without a title, the pointer names the one entry of a docs/architecture/
+# file, and in any other doc the entry its own bullet's bold label names.
 _POINTER_RE = re.compile(r'full entry: (?P<doc>docs/[\w./-]+\.md)(?:, "(?P<title>[^"]+)")?')
 _BOLD_LABEL_RE = re.compile(r"^\s*- \*\*(?P<label>.+?)\*\*", re.MULTILINE)
 _TOP_LEVEL_BOLD_LABEL_RE = re.compile(r"^- \*\*(?P<label>.+?)\*\*", re.MULTILINE)
 _DOC_PATH_RE = re.compile(r"docs/[\w./-]+\.md")
 
-# An index title is matched against an entry label by its first characters, since the index may
-# shorten or reword the tail of a long label.
-_TOPIC_PREFIX_CHARS = 40
-# Decisions whose body lives in a Supporting Modules entry rather than a Key Design Decisions bullet.
-_SUPPORTING_MODULES_DECISIONS = ("Codex skills are mechanically rendered",)
+_ENTRY_NAME_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+){1,5}\.md")
+_ENTRY_NAME_MAX_CHARS = 60
+# How the folder is used. It is about the entries, not one of them.
+_ENTRIES_NOTE = "README.md"
 
 
 def _unconditional_surface_files(root: Path = _REPO_ROOT) -> list[Path]:
@@ -85,7 +90,7 @@ def test_unconditional_instruction_surface_under_budget() -> None:
     total = sum(sizes.values())
     assert total <= _BUDGET_CHARS, (
         f"Always-loaded instruction surface is {total} chars (budget: {_BUDGET_CHARS}): {sizes}. "
-        "Relocate narrative/cookbook-style content into docs/ (see docs/architecture-deep-dive.md "
+        "Relocate narrative/cookbook-style content into docs/ (see docs/architecture/README.md "
         "for the established pattern: a short rule line with a `(full entry: docs/X.md)` pointer "
         "stays in the always-loaded file, the full entry moves to the on-demand doc) instead of "
         "growing these files further."
@@ -147,78 +152,91 @@ def _index_topics(text: str) -> list[str]:
     return topics
 
 
-def _section(text: str, heading: str) -> str:
-    """The body of a "## heading" section, up to the next "## " heading."""
-    assert f"\n{heading}\n" in text, f"{heading!r} missing from {_DEEP_DIVE.name}"
-    start = text.index(f"\n{heading}\n") + len(heading) + 2
-    return text[start:].split("\n## ", 1)[0]
+def _entry_files(folder: Path) -> list[Path]:
+    return [path for path in sorted(folder.rglob("*")) if path.is_file() and path != folder / _ENTRIES_NOTE]
 
 
-def _missing_topics(index_text: str, is_present: Callable[[str], bool]) -> list[str]:
-    topics = _index_topics(index_text)
-    assert topics, "indexed section has no topics: index bullets may have been removed"
-    return [topic for topic in topics if not is_present(topic)]
+def _entry_title(text: str) -> str | None:
+    """The title on an entry's first line: its bold label, or the heading of an entry that is a whole section."""
+    first = text.split("\n", 1)[0]
+    label = _TOP_LEVEL_BOLD_LABEL_RE.match(first)
+    if label:
+        return label.group("label")
+    return first.removeprefix("## ") if first.startswith("## ") else None
 
 
-def _has_bold_label(topic: str, section: str) -> bool:
-    """True when a bullet of `section` carries the topic as its bold label.
-
-    The index may shorten or reword the tail of a label, so only the first
-    `_TOPIC_PREFIX_CHARS` characters are compared. Matching bold labels in the
-    one section alone (not the whole document) is what keeps a topic from
-    passing on an incidental mention elsewhere, such as a Component Notes bullet
-    or another entry's prose, after its own entry was deleted.
-    """
-    prefix = topic[:_TOPIC_PREFIX_CHARS]
-    return any(m.group("label").startswith(prefix) for m in _BOLD_LABEL_RE.finditer(section))
-
-
-def _has_decision_entry(topic: str, decisions: str, supporting_modules: str) -> bool:
-    """True when a Key Design Decisions bullet carries the topic as its bold label.
-
-    The `_SUPPORTING_MODULES_DECISIONS` exception is looked for inside the Supporting Modules section only:
-    its body is prose in another module's entry, so there is no bold label to match.
-    """
-    if _has_bold_label(topic, decisions):
-        return True
-    return topic.startswith(_SUPPORTING_MODULES_DECISIONS) and topic[:_TOPIC_PREFIX_CHARS] in supporting_modules
+def _entry_problems(folder: Path) -> list[str]:
+    """What keeps a file of *folder* from being one entry that a listing of the folder can find."""
+    problems = []
+    for path in _entry_files(folder):
+        name = path.relative_to(folder).as_posix()
+        if not _ENTRY_NAME_RE.fullmatch(name) or len(name) > _ENTRY_NAME_MAX_CHARS:
+            problems.append(
+                f"{name}: not two to six lower-case words joined by hyphens, {_ENTRY_NAME_MAX_CHARS} at most"
+            )
+            continue
+        text = _read(path)
+        title = _entry_title(text)
+        if title is None:
+            problems.append(f"{name}: the first line is not the entry's `- **Title**`")
+        elif text.startswith("- ") and len(_TOP_LEVEL_BOLD_LABEL_RE.findall(text)) > 1:
+            problems.append(f"{name}: holds more than one entry")
+    return problems
 
 
-def test_architecture_index_topics_resolve_to_deep_dive_entries() -> None:
-    """Every topic the two indexes point readers at must exist in the deep-dive doc.
+def test_each_architecture_entry_is_a_file_of_its_own() -> None:
+    assert _entry_files(_ENTRIES_DIR), f"no entries found in {_ENTRIES_DIR}"
+    assert not _entry_problems(_ENTRIES_DIR)
 
-    architecture.md keeps the Supporting Modules index and tells readers to
-    "grep that file for a topic below to read its full entry"; the Key Design
-    Decisions index moved into the deep-dive itself (issue #1338).
-    Relocation is only lossless if every indexed topic still resolves to a
-    real body. A topic silently dropped from the deep-dive during a future
-    edit would otherwise go unnoticed, since nothing else checks that the
-    index and the content it points to stay in sync.
-    """
+
+@pytest.mark.parametrize(
+    ("name", "text", "problem"),
+    [
+        pytest.param("widget-cache.md", "- **Widgets are cached**: why.\n\n  - a detail\n", None, id="new-entry"),
+        pytest.param("widget-layout.md", "## Widget layout\n\n- **One**: a\n- **Two**: b\n", None, id="whole-section"),
+        pytest.param("widgets.md", "- **Widgets**: why.\n", "not two to six", id="one-word"),
+        pytest.param("Widget-Cache.md", "- **Widgets**: why.\n", "not two to six", id="upper-case"),
+        pytest.param("caches/widget-cache.md", "- **Widgets**: why.\n", "not two to six", id="in-a-subfolder"),
+        pytest.param(f"widget-{'x' * 51}.md", "- **Widgets**: why.\n", "not two to six", id="61-characters"),
+        pytest.param("widget-cache.md", "Widgets are cached.\n", "first line", id="no-title"),
+        pytest.param("widget-cache.md", "- **One**: a\n- **Two**: b\n", "more than one entry", id="two-entries"),
+    ],
+)
+def test_adding_an_entry_needs_only_its_own_file(tmp_path: Path, name: str, text: str, problem: str | None) -> None:
+    folder = tmp_path / "architecture"
+    shutil.copytree(_ENTRIES_DIR, folder)
+    (folder / name).parent.mkdir(exist_ok=True)
+    (folder / name).write_text(text, encoding="utf-8")
+
+    found = _entry_problems(folder)
+
+    if problem is None:
+        assert not found
+    else:
+        assert len(found) == 1
+        assert found[0].startswith(f"{name}: ")
+        assert problem in found[0]
+
+
+def test_no_two_entries_share_a_title() -> None:
+    """A title is what other documents and issues cite, so a search for it must end at one file."""
+    by_title: dict[str | None, list[str]] = {}
+    for path in _entry_files(_ENTRIES_DIR):
+        by_title.setdefault(_entry_title(_read(path)), []).append(path.name)
+    assert not {title: names for title, names in by_title.items() if len(names) > 1}
+
+
+def test_supporting_module_topics_resolve_to_entries() -> None:
+    """architecture.md lists titles to look up in the folder, and a listed topic with no entry leads nowhere."""
     architecture_text = _read(_ARCHITECTURE_RULES)
-    deep_dive_text = _read(_DEEP_DIVE)
-
-    marker = "Grep that file for a topic below to read its full entry:"
+    marker = "Each topic below is the title of one file there:"
     assert marker in architecture_text, "architecture.md lost its Supporting Modules index"
-    supporting_index = architecture_text.split(marker, 1)[1].split("\n## ", 1)[0]
-    # Each topic must be a bold-labelled bullet of the section it points at, not a mention elsewhere.
-    decisions_index = _section(deep_dive_text, "## Key Design Decisions Index")
-    decisions = _section(deep_dive_text, "## Key Design Decisions")
-    supporting_modules = _section(deep_dive_text, "## Supporting Modules")
-    missing = _missing_topics(supporting_index, lambda topic: _has_bold_label(topic, supporting_modules))
-    assert not missing, f"Supporting Modules topics missing from {_DEEP_DIVE.name}: {missing}"
+    topics = _index_topics(architecture_text.split(marker, 1)[1].split("\n## ", 1)[0])
+    assert topics, "the Supporting Modules index has no topics"
 
-    missing = _missing_topics(decisions_index, lambda topic: _has_decision_entry(topic, decisions, supporting_modules))
-    assert not missing, f"Key Design Decisions Index topics missing an entry in {_DEEP_DIVE.name}: {missing}"
-
-    # The index is the only list of decision titles, so the other direction must hold too.
-    indexed = _index_topics(decisions_index)
-    unindexed = [
-        label
-        for label in (m.group("label") for m in _TOP_LEVEL_BOLD_LABEL_RE.finditer(decisions))
-        if not any(topic[:_TOPIC_PREFIX_CHARS] == label[:_TOPIC_PREFIX_CHARS] for topic in indexed)
-    ]
-    assert not unindexed, f"Key Design Decisions entries missing from the index in {_DEEP_DIVE.name}: {unindexed}"
+    titles = [_entry_title(_read(path)) or "" for path in _entry_files(_ENTRIES_DIR)]
+    missing = [topic for topic in topics if not any(title.startswith(topic) for title in titles)]
+    assert not missing, f"Supporting Modules topics with no entry in {_rel(_ENTRIES_DIR)}: {missing}"
 
 
 def _resolves(doc_text: str, title: str) -> bool:
@@ -234,6 +252,33 @@ def _resolves(doc_text: str, title: str) -> bool:
     return False
 
 
+def _check_pointers(root: Path) -> tuple[int, list[str]]:
+    """How many pointers the always-loaded files of *root* hold, and those that lead to no entry."""
+    pointers = 0
+    broken: list[str] = []
+    for path in _unconditional_surface_files(root):
+        rel = path.relative_to(root).as_posix()
+        for line in _read(path).splitlines():
+            for match in _POINTER_RE.finditer(line):
+                pointers += 1
+                doc = root / match.group("doc")
+                title = match.group("title")
+                if not doc.is_file():
+                    broken.append(f"{rel}: {match.group('doc')} does not exist")
+                    continue
+                if title is None:
+                    if doc.parent == root / "docs" / "architecture":
+                        continue
+                    label = _BOLD_LABEL_RE.match(line)
+                    if label is None:
+                        broken.append(f"{rel}: untitled pointer outside a bold-labelled bullet: {line[:80]}")
+                        continue
+                    title = label.group("label")
+                if not _resolves(_read(doc), title):
+                    broken.append(f"{rel}: {title!r} is not a heading or entry in {match.group('doc')}")
+    return pointers, broken
+
+
 def test_every_surface_pointer_resolves_to_a_doc_entry() -> None:
     """Each "(full entry: docs/X.md[, "Title"])" pointer names a real heading or entry.
 
@@ -242,26 +287,35 @@ def test_every_surface_pointer_resolves_to_a_doc_entry() -> None:
     (the entry renamed, the doc moved) sends an agent looking for a rule's
     detail to nothing, with no other signal that the text was lost.
     """
-    pointers = 0
-    broken: list[str] = []
-    for path in _unconditional_surface_files():
-        for line in _read(path).splitlines():
-            for match in _POINTER_RE.finditer(line):
-                pointers += 1
-                doc = _REPO_ROOT / match.group("doc")
-                title = match.group("title")
-                if title is None:
-                    label = _BOLD_LABEL_RE.match(line)
-                    if label is None:
-                        broken.append(f"{_rel(path)}: untitled pointer outside a bold-labelled bullet: {line[:80]}")
-                        continue
-                    title = label.group("label")
-                if not doc.is_file():
-                    broken.append(f"{_rel(path)}: {match.group('doc')} does not exist")
-                elif not _resolves(_read(doc), title):
-                    broken.append(f"{_rel(path)}: {title!r} is not a heading or entry in {match.group('doc')}")
+    pointers, broken = _check_pointers(_REPO_ROOT)
     assert pointers, "no pointers found: _POINTER_RE no longer matches the surface files' pointer format"
     assert not broken, "Unresolvable pointers:\n" + "\n".join(broken)
+
+
+@pytest.mark.parametrize(
+    ("pointer", "broken"),
+    [
+        pytest.param("docs/architecture/widget-cache.md", None, id="entry-file"),
+        pytest.param("docs/architecture/widget-gone.md", "does not exist", id="missing-entry-file"),
+        pytest.param('docs/architecture/widget-cache.md, "Gadgets"', "'Gadgets' is not", id="wrong-title"),
+        pytest.param('docs/guide.md, "Widgets"', None, id="titled-heading"),
+        pytest.param("docs/guide.md", "'Rule' is not", id="label-with-no-heading"),
+    ],
+)
+def test_a_pointer_to_a_missing_entry_is_reported(tmp_path: Path, pointer: str, broken: str | None) -> None:
+    for rel, text in {
+        "CLAUDE.md": f"- **Rule**: short (full entry: {pointer}).\n",
+        "AGENTS.md": "",
+        "docs/guide.md": "## Widgets\n",
+        "docs/architecture/widget-cache.md": "- **Widgets are cached**: why.\n",
+    }.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(text, encoding="utf-8")
+
+    pointers, found = _check_pointers(tmp_path)
+
+    assert pointers == 1
+    assert [broken in line for line in found] == ([] if broken is None else [True])
 
 
 def test_every_doc_path_named_in_the_surface_exists() -> None:

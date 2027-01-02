@@ -108,7 +108,7 @@ the active agent runtime's own catalog, #1039), not the axis of every setting it
 `llm.provider` can actually reach and feeds the grouped dropdowns on the settings page and the
 launch modal's per-run override, for the fields that are themselves LLM-layer values (`llm.model`,
 `llm.fallback_model`, and similar; `llm.routing` is object-valued and has no enumerable editor
-today, see `docs/architecture-deep-dive.md`, "Enumerable settings"). The split is per-consumer, not per-field: a model
+today, see `docs/architecture/config-enumerable-settings.md`). The split is per-consumer, not per-field: a model
 routed through `prepare_invocation()` reaches the AgentRuntime for any pipeline step with
 `requires_tools = True` (`sova/core/agent_dispatch.py`), so `roles.*_model` (`developer_model`,
 `reviewer_model`, etc., all `options_source="llm"`) and any `llm.routing[task_type]` value are

@@ -1,0 +1,1 @@
+- **Handoff protocol**: JSON-based inter-agent state passing via file + DB

@@ -1,0 +1,1 @@
+- **Combined server**: `sova server start` runs dashboard + scheduler in one async process

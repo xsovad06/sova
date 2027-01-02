@@ -1,0 +1,1 @@
+- **Ephemeral agents**: spawn, work, write handoff, die. No persistent sessions.

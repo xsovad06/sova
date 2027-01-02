@@ -1,0 +1,1 @@
+- **Python for SOVA**: unified stack for CLI, agent, dashboard. Zero-config SQLite for single dev.
