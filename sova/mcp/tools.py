@@ -25,20 +25,9 @@ _GUIDED_COMMANDS = ("/develop", "/address-pr")
 
 
 def _validate_project_dir(project_dir: str, allowed_root: Path | None) -> Path:
-    """Resolve and validate a project directory path.
+    """Resolve and validate a project directory path; under *allowed_root* when one is set (path traversal guard).
 
-    Args:
-        project_dir: Raw path string from the caller.
-        allowed_root: If set, the resolved path must be under this root
-            (path traversal guard). None disables the check.
-
-    Returns:
-        The resolved Path.
-
-    Raises:
-        FileNotFoundError: If the path does not exist.
-        NotADirectoryError: If the path is not a directory.
-        ValueError: If the path escapes the allowed root.
+    Raises FileNotFoundError, NotADirectoryError, or ValueError when the path escapes the root.
     """
     resolved = Path(project_dir).resolve()
     if not resolved.exists():
@@ -55,12 +44,9 @@ def _validate_project_dir(project_dir: str, allowed_root: Path | None) -> Path:
 def _resolve_caller_dir(project_dir: str, allowed_root: Path | None) -> Path:
     """``_validate_project_dir``, with its rejection reported to the MCP client.
 
-    mcp 2.x sends a client only a ``ToolError``'s text: any other exception
-    reaches it as a bare "Error executing tool <name>", with the detail kept in
-    the server log. A missing or out-of-bounds project path is the calling
-    model's to correct, so that message must reach it. Nothing else is
-    converted: a config that fails to load or an error inside the command run
-    stays opaque, since its text can carry internal detail.
+    mcp 2.x sends a client only a ``ToolError``'s text, and a wrong project path is the calling model's to correct.
+    Nothing else is converted: a config that fails to load or an error inside the command run stays opaque, since its
+    text can carry internal detail.
     """
     try:
         return _validate_project_dir(project_dir, allowed_root)
@@ -71,11 +57,7 @@ def _resolve_caller_dir(project_dir: str, allowed_root: Path | None) -> Path:
 def register_tools(server: MCPServer, *, project_dir: Path | None = None) -> None:
     """Register all SOVA tools on the given MCP server.
 
-    Args:
-        server: The MCPServer to register tools on.
-        project_dir: If provided, tools are bound to this project directory
-            and the ``project_dir`` parameter is removed from tool signatures.
-            Paths are also constrained to stay within this root.
+    With *project_dir* the tools are bound to that directory and their paths must stay within it.
     """
     # When bound to a startup project, use it as the allowed root for
     # path-traversal protection and as the default directory.

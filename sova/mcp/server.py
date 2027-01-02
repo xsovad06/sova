@@ -13,19 +13,11 @@ from sova.mcp.tools import register_tools
 def create_server(
     *, project_dir: Path | None = None, read_only: bool = False, conversation_id: int | None = None
 ) -> MCPServer:
-    """Create and configure the SOVA MCP server.
+    """Create the SOVA MCP server.
 
-    Args:
-        project_dir: If provided, all tools are bound to this project
-            directory and path-traversal protection is enabled.
-        read_only: Register only the read tools (sova_status, sova_pending,
-            sova_explain_issue, sova_list_files, sova_search_files,
-            sova_read_file): the server a feed-panel conversation turn gets.
-        conversation_id: With *read_only*, also register sova_propose_action bound to this conversation (the
-            server ``conversation_mcp_command()`` starts for a turn).
-
-    Returns:
-        An MCPServer instance with all SOVA tools registered.
+    *project_dir* binds every tool to that directory, with path-traversal protection. *read_only* registers only the
+    read tools, for a feed-panel conversation turn; *conversation_id* then adds sova_propose_action bound to that
+    conversation (``conversation_mcp_command()`` starts such a server).
     """
     server = MCPServer(
         name="sova",
