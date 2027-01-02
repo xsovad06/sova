@@ -1,11 +1,8 @@
-"""AgentRunProvider: SOVA agent activity aggregation across registered projects.
+"""AgentRunProvider: SOVA agent activity across registered projects.
 
-Queries TaskRun records from each registered project's SQLite database
-and surfaces them as awareness items: failures and human-handoff runs
-as NEEDS_ATTENTION, in-progress and completed runs as INFORMATIONAL.
-
-Follows the cross-project pattern from sova/oversight/fleet.py: read_only_db()
-connections, schema guard, per-project timeout, Python-level aggregation.
+Reads each project's TaskRun records: failures and human-handoff runs become NEEDS_ATTENTION, in-progress and completed
+ones INFORMATIONAL. Follows the cross-project pattern of sova/oversight/fleet.py: read_only_db() connections, schema
+guard, per-project timeout.
 """
 
 from __future__ import annotations
@@ -31,12 +28,8 @@ _MAX_CONCURRENT = 5
 _QUERY_TIMEOUT_SECONDS = 5.0
 _ROW_LIMIT = 200
 
-# Statuses that classify a run as NEEDS_ATTENTION with urgency 2.
-# "stopped" (issue #978) covers both a manual dashboard stop and a watchdog
-# kill (step timeout, zombie process, memory pressure): before that status
-# existed, every one of these exited nonzero and surfaced here as "failed",
-# so watchdog interventions must keep surfacing rather than silently
-# downgrading to informational now that they carry a more specific status.
+# Runs that are NEEDS_ATTENTION with urgency 2. "stopped" covers a manual dashboard stop and a watchdog kill (step
+# timeout, zombie process, memory pressure), which must keep surfacing as they did when they read "failed".
 _NEEDS_ATTENTION_STATUSES = frozenset({"failed", "rejected", "interrupted", "stopped"})
 
 # Statuses where a run is waiting on human action, classified as NEEDS_ATTENTION urgency 1.
@@ -134,10 +127,8 @@ async def _query_project(slug: str, db_path: Path, since: datetime) -> list[Awar
                 log.debug("agent_runs.no_task_runs_table", slug=slug)
                 return []
 
-        # SQLAlchemy stores started_at in SQLite without timezone suffix and with a space
-        # separator (e.g. "2026-07-29 21:34:57.123456"). isoformat() would produce a T
-        # separator and +00:00 suffix, causing lexicographic comparison to fail near the
-        # lookback boundary. Use strftime to match the actual storage format.
+        # SQLAlchemy stores started_at in SQLite with a space separator and no timezone suffix. isoformat() would
+        # produce a T and +00:00, and the lexicographic comparison would fail near the lookback boundary.
         since_str = since.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")
         sql = """
             SELECT id, issue_number, role, status, pr_number,

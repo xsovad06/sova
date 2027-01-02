@@ -43,13 +43,7 @@ class AwarenessItem:
 
 
 class AwarenessProvider(ABC):
-    """Base class for awareness data sources.
-
-    AwarenessProvider is separate from TaskAdapter. TaskAdapter manages
-    issue lifecycles (create, transition, assign, comment). AwarenessProvider
-    is read-only: fetch items from a source, categorize them, and report
-    what needs attention.
-    """
+    """Base class for awareness data sources: read-only, unlike TaskAdapter, which manages issue lifecycles."""
 
     name: str = ""
     display_name: str = ""

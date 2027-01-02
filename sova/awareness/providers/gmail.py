@@ -1,9 +1,6 @@
-"""GmailProvider: Gmail awareness via Google API.
+"""GmailProvider: recent inbox emails as awareness items, by actionability (human or automated, unread or read).
 
-Queries recent emails from the user's Gmail inbox, categorizes by
-actionability (human vs automated, unread vs read), and surfaces
-them as awareness items. Requires google-api-python-client; gracefully
-skipped when not installed.
+Requires google-api-python-client; skipped when it is not installed.
 """
 
 from __future__ import annotations
@@ -84,10 +81,8 @@ _AUTOMATED_PREFIXES = (
     "automated",
 )
 
-# All keywords must be lowercase (matching is done against lowercased fields).
-# Sender-only: broad vendor names or common English words/surnames, matched
-# against the sender field only to avoid filtering human emails that mention
-# CI tools in the subject (e.g. "Jenkins maintenance window").
+# All keywords must be lowercase (matching is done against lowercased fields). Sender-only: vendor names and common
+# words that would otherwise filter human emails mentioning a CI tool in the subject ("Jenkins maintenance window").
 _CI_SENDER_KEYWORDS = (
     "noreply@github.com",
     "notifications@github.com",
