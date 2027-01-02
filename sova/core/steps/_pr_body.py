@@ -1,12 +1,7 @@
 """Shared PR-body generation: prompt assembly, the closing ``## Issue`` section and section ownership.
 
-Used by ``CreatePRStep`` (first generation) and ``RefreshPrBodyStep``
-(regeneration after an address-review round changes the diff), so both
-produce the same ``## Summary`` / ``## Review guidance`` / ``## Test plan``
-shape and the same ``Closes #N`` section from the same code path. The
-``run()``/``invoke()`` calls themselves stay in each step module (rather than
-being wrapped here too), so each step's tests keep patching that step's own
-module, exactly as before this split.
+``CreatePRStep`` and ``RefreshPrBodyStep`` both build the body here, so a refresh keeps its shape. Each step makes the
+``run()``/``invoke()`` calls itself, so its tests patch its own module.
 """
 
 from __future__ import annotations
@@ -56,11 +51,8 @@ _OWNERSHIP_MARKER_RE = re.compile(
 )
 
 _OUTPUT_ONLY_BODY_INSTRUCTION = "Output ONLY the markdown body (no fences, no commentary, no preamble)."
-# Used instead of the plain instruction above whenever a title block is also
-# requested: the bare "Output ONLY the markdown body" instruction otherwise
-# contradicts the later request for a trailing block in the same response, and
-# a model that obeys this earlier, more emphatic instruction over the later one
-# silently disables title generation for the whole project.
+# For a prompt that also asks for a title block: a model that obeys the plain "Output ONLY the markdown body" over the
+# later request would silently turn title generation off for the whole project.
 _OUTPUT_BODY_THEN_EXTRA_INSTRUCTION = (
     "Output ONLY the markdown body (no fences, no commentary, no preamble), then, after the "
     "body, the additional block described below, and nothing else."
@@ -179,28 +171,11 @@ nothing after the title line.
 
 
 def _closing_keyword_re(issue_number: str) -> re.Pattern[str]:
-    """Match a GitHub closing keyword for *issue_number*.
+    """Match a line that is *only* a GitHub closing reference to *issue_number*, in any keyword form GitHub knows.
 
-    Covers every keyword form GitHub recognizes for auto-closing
-    (close/closes/closed, fix/fixes/fixed, resolve/resolves/resolved), not
-    just the present-tense forms: an LLM-generated Jira PR body that writes
-    "Fix #42" instead of "Fixes #42" previously kept a live GitHub
-    closing reference that this function was supposed to strip.
-
-    Requires the keyword immediately before the issue reference, not just the
-    bare ``#N`` substring: a stacked PR's body can legitimately mention
-    ``Closes #12`` for a different issue while still needing its own closing
-    line appended for ``ctx.issue_number``.
-
-    Anchored to a line that is *only* the closing reference, not just any
-    occurrence of the keyword: a summary bullet mentioning the issue inline
-    (``This PR fixes #42 by rewiring the parser.``) must survive untouched,
-    since stripping would mangle prose rather than remove a stray
-    closing-keyword echo. An optional leading list marker (``- Closes #42``)
-    and trailing sentence punctuation (``Closes #42.``) are tolerated, since
-    those are the two shapes an LLM most often produces when it ignores the
-    prompt's instruction not to emit closing syntax, and neither one carries
-    any other prose for the stripped line to lose.
+    A reference to another issue (a stacked PR's ``Closes #12``) and a keyword inside a sentence are left alone, since
+    stripping them would mangle prose. A leading list marker (``- Closes #42``) and a final ``.`` or ``;`` are
+    tolerated: models write those despite the prompt.
     """
     return re.compile(
         rf"^[ \t]*(?:[-*+]|\d+\.)?[ \t]*{CLOSING_KEYWORDS}{CLOSING_SEPARATOR}"
@@ -249,14 +224,9 @@ def build_prompt(
 ) -> str:
     """Build the PR-body prompt.
 
-    A candidate PR title (``type(scope): subject``) is also requested,
-    scoped to ``ctx.config.commit.types``/``.scopes``, whenever *request_title*
-    is True and the project is not JIRA-tracked (a JIRA title uses the
-    bracketed ``[KEY-N]`` format instead, which this prompt never touches).
-    ``CreatePRStep`` wants the title (its only source for one); callers that
-    discard it, e.g. ``RefreshPrBodyStep`` regenerating only the body, pass
-    ``request_title=False`` so the block is never requested at all, rather
-    than paying for it and then stripping it off every response.
+    With *request_title* it also asks for a ``type(scope): subject`` title, except on a JIRA-tracked project, whose
+    title is ``[KEY-N]``. A caller that would discard the title (``RefreshPrBodyStep``) passes False, rather than paying
+    for it.
     """
     ts = ctx.config.task_source
     request_title = request_title and not ts.is_jira
@@ -305,10 +275,8 @@ def build_prompt(
 def split_title_tail(raw_text: str) -> tuple[str, str | None]:
     """Split the LLM's raw output into (remainder, candidate_title_line).
 
-    Only the marker and the title line itself are removed, not everything
-    after the marker, so any body text that follows the title block survives.
-    A candidate that is itself another marker (the model emitted the title
-    block and omitted the actual title line) is rejected rather than consumed.
+    Only the marker and the title line go, so body text after them survives. A candidate that is itself a marker is
+    rejected: the model left the title out.
     """
     if TITLE_MARKER not in raw_text:
         return raw_text, None
@@ -342,16 +310,10 @@ def strip_closing_lines(body: str, issue_number: str, *, replaced: Collection[st
 
 
 def _neutralize_inline_closing_keyword(body: str, issue_number: str) -> str:
-    """Defuse a closing keyword the LLM wrote inline, mid-sentence.
+    """Defuse a closing keyword the LLM wrote inline, mid-sentence, by swapping it for a neutral word.
 
-    Two callers. :func:`compose_body` uses it for a Jira body, which never carries a
-    GitHub closing reference: a summary bullet that reads "This PR fixes #42 by rewiring
-    the parser" would otherwise still close a GitHub issue of that number, even though the
-    standalone-line strip leaves it alone on purpose. ``RefreshPrBodyStep`` uses it when a
-    refresh keeps a hand-written ``Part of #N``, where an inline "fixes #N" in the
-    regenerated prose would otherwise close the issue the person marked partial.
-    Swaps the keyword itself for a neutral word so the sentence still reads
-    naturally, rather than deleting the whole mention.
+    GitHub acts on "This PR fixes #42 by rewiring the parser" too, and the standalone-line strip leaves that alone. Used
+    for a Jira body, which must never close a GitHub issue, and by a refresh that keeps a hand-written ``Part of #N``.
     """
     pattern = re.compile(
         rf"\b{CLOSING_KEYWORDS}({CLOSING_SEPARATOR}#{re.escape(issue_number)}\b)",
@@ -368,12 +330,9 @@ def _mask_code(text: str) -> str:
 def _quote_foreign_closing_keywords(body: str, issue_number: str) -> str:
     """Put a closing keyword that names any issue but *issue_number* in a code span.
 
-    The run works on one issue, so a closing reference to another one in LLM prose is never
-    intended, yet GitHub links it all the same: PR #1364's Test plan said "its original text
-    closes #12", GitHub listed the PR as closing #12, and the dashboard showed it as #12's PR.
-    GitHub links nothing in a code span, and ``parse_issue_links()`` skips code spans too, so
-    the quoted text reads the same and every reader agrees it closes nothing. Text already in a
-    code span or fenced block is left alone.
+    The run works on one issue, so a closing reference to another in LLM prose is never intended, yet GitHub links it:
+    PR #1364's Test plan said "its original text closes #12", and the PR showed up as #12's. GitHub and
+    ``parse_issue_links()`` both ignore a code span. Text already in code is left alone.
     """
     masked = _mask_code(body)
     for match in reversed(list(CLOSES_RE.finditer(masked))):
@@ -387,23 +346,12 @@ def _quote_foreign_closing_keywords(body: str, issue_number: str) -> str:
 def compose_body(sections_markdown: str, issue_number: str, *, is_jira: bool, jira_link: str = "") -> str:
     """Add the closing line to *sections_markdown* as its own ``## Issue`` section.
 
-    A GitHub body always gets ``Closes #N``, written here and never derived from the
-    model's output: any closing keyword the LLM wrote on its own line is replaced so the
-    result is deterministic whatever the model echoed.
+    The line is written here, never taken from the model's output, and has a heading of its own, so ``apply_sections()``
+    finds and replaces it on a refresh whatever became of the other sections. A JIRA body gets no closing keyword
+    anywhere, not even inside a sentence: it would close this repo's issue of that number.
 
-    Rendering the line as a dedicated, code-controlled heading (rather
-    than trailing text appended after whichever section happens to be last)
-    is what lets ``apply_sections()`` always find and replace it by heading
-    during a refresh, even when an address-review round's LLM output
-    renames, reorders, or drops the other section headings.
-
-    A JIRA body never carries a GitHub closing keyword in any position, not
-    just on a standalone line: an inline mid-sentence mention ("This change
-    fixes #48928 by rewiring it") still refers to a GitHub issue number in
-    this repo and would close it on merge, so the JIRA branch neutralizes it.
-
-    A code fence the model left open is closed first, or the ``## Issue`` section
-    would land inside it and render (and parse) as code.
+    A code fence the model left open is closed first, or the section would render (and parse) as code
+    (docs/architecture/pr-closes-its-issue.md).
     """
     close_re = _closing_keyword_re(issue_number)
     body = close_re.sub("", sections_markdown).rstrip()
@@ -468,10 +416,8 @@ async def generate_pr_body_text(
 ) -> LLMResult:
     """Build the PR-body prompt, invoke the LLM, and return the result.
 
-    The call is bounded by ``commit.pr_body_timeout``. One that times out is retried once
-    with half the diff it first sent (at most half of ``commit.pr_body_diff_cap``): the same
-    input would likely time out again. When there is no real diff to shrink (empty, failed or
-    one character), the timeout propagates without a retry. A second timeout, or any other
+    A call that exceeds ``commit.pr_body_timeout`` is retried once with half the diff it first sent, since the same
+    input would likely time out again; without a diff to shrink it is not retried. A second timeout, or any other
     failure, propagates, so the caller falls back to a body without model text.
     """
     commit = ctx.config.commit
@@ -535,10 +481,7 @@ def _iter_sections(markdown: str) -> Iterator[tuple[str, int, int]]:
 def split_sections(markdown: str) -> dict[str, str]:
     """Split a flat ``## Heading`` markdown body into ``{heading: content}``.
 
-    A heading repeated in the same document (an LLM restating a section) is
-    concatenated rather than silently keeping only the last occurrence, with
-    a warning naming the repeat so a malformed LLM response is visible in
-    the run log instead of looking like a clean, lossless refresh.
+    A repeated heading is concatenated and logged, instead of silently keeping only its last occurrence.
     """
     sections: dict[str, str] = {}
     for heading, start, end in _iter_sections(markdown):

@@ -53,14 +53,9 @@ def _normalize_commit_subject(
 ) -> str:
     """Normalize a commit subject to conventional commit format.
 
-    Lowercases the subject's first letter and trims the whole line to 72
-    characters, the same two rules :func:`is_valid_commit_line` enforces on
-    an LLM-proposed subject: this is the fallback that runs whenever that
-    proposal fails, so it has to satisfy the convention by itself. Validates
-    against the configured *types*/*scopes* (defaulting to the conventional
-    types and no scope restriction when omitted), not a hardcoded type list, so a project whose
-    ``commit.types`` carries its own vocabulary (e.g. ``["feature",
-    "bugfix"]``) does not raise here on every single fallback commit.
+    The fallback when an LLM's subject fails, so it has to satisfy :func:`is_valid_commit_line` by itself. Checked
+    against the configured *types* and *scopes*: with a hardcoded list, a project with a vocabulary of its own
+    (``["feature", "bugfix"]``) would fail on every fallback commit.
     """
     types = types if types is not None else FALLBACK_COMMIT_TYPES
     scopes = scopes if scopes is not None else ()
@@ -76,11 +71,8 @@ def _normalize_commit_subject(
     if is_valid_commit_line(normalized, types=types, scopes=scopes):
         return normalized
 
-    # The requested commit_type/default_scope can't build a valid line (only
-    # reachable via a caller that bypassed CommitConfig's own type/scope
-    # validation): retry once with the guaranteed-safe defaults rather than
-    # raise and abort the whole commit step over what a fallback builder
-    # should always be able to produce by itself.
+    # Only a caller that bypassed CommitConfig's validation gets here. Retry with the safe defaults rather than abort
+    # the commit step.
     log.warning(
         "step.commit.subject_fallback_invalid",
         line=normalized,
@@ -145,12 +137,8 @@ class _ChangeSurvey:
     def changed_paths(self) -> list[str]:
         """Return the changed file paths, for type/scope inference.
 
-        Backed by an exact ``--name-only`` path list (collected alongside
-        the ``--stat`` text in :meth:`CommitStep._detect_changes`), not by
-        parsing the diffstat: ``--stat`` is a lossy display format that
-        abbreviates a long path's leading segments to ``.../`` (exactly the
-        segments scope inference matches against) and mangles a rename into
-        ``{old => new}``, neither of which is a real path.
+        From a ``--name-only`` list, never the diffstat, which shortens leading folders to ``.../`` and writes a rename
+        as ``{old => new}``.
         """
         return list(self.changed_files)
 
@@ -201,10 +189,8 @@ class CommitStep(BaseStep):
     async def _detect_changes(self, ctx: ExecutionContext) -> _ChangeSurvey:
         diff_result = await run("git", "diff", "--stat", "HEAD", cwd=ctx.working_dir)
         staged = await run("git", "diff", "--cached", "--stat", cwd=ctx.working_dir)
-        # Exact path lists for type/scope inference, separate from the
-        # human/LLM-readable --stat text above: -z with core.quotePath=false
-        # so a rename ("a => b") or a non-ASCII path reads as a real path
-        # rather than diffstat's abbreviated/C-escaped display form.
+        # Real paths for type/scope inference: the --stat text shortens them, and core.quotePath would escape non-ASCII
+        # ones.
         unstaged_names = await run(
             "git", "-c", "core.quotePath=false", "diff", "--name-only", "-z", "HEAD", cwd=ctx.working_dir
         )
@@ -259,25 +245,13 @@ class CommitStep(BaseStep):
     async def _propose_commit_subject(
         self, ctx: ExecutionContext, task_title: str, survey: _ChangeSurvey
     ) -> str | None:
-        """Ask an LLM call for a validated conventional-commit subject line.
+        """Ask an LLM call for a validated conventional-commit subject line; None when it fails or is skipped.
 
-        Fed the diffstat *survey* as well as the task title: the type and the
-        scope follow from which paths changed, and a title-only prompt can
-        only ever echo the issue's own wording back (the "feat(core):
-        <verbatim issue title>" failure this call exists to end).
+        Fed the diffstat *survey* too: type and scope follow from the changed paths, and a title-only prompt just echoes
+        the issue's wording. ``llm.routing.commit_message`` can send it to a cheaper model.
 
-        Uses ``task_type="commit_message"``, so an operator who configures
-        ``llm.routing.commit_message`` (docs/model-selection-architecture.md)
-        routes this specific call to a cheaper model than the run's own; with
-        no such override, it runs on the run's model like any other call.
-
-        Best-effort: any failure (provider error, invalid proposal) returns
-        None so the caller falls back to the deterministic builder. Skips
-        the call entirely once the run's budget is exhausted, or nearly so
-        (the same ``BUDGET_SKIP_HOOKS_THRESHOLD`` ``execute()`` already uses
-        to decide ``--no-verify``): the deterministic builder produces an
-        acceptable subject for free, so a budget-exhausted run should not
-        spend more of it on a proposal that is purely a quality improvement.
+        Skipped once the run's budget is nearly used up (``BUDGET_SKIP_HOOKS_THRESHOLD``), since the caller's
+        deterministic builder gives an acceptable subject for free.
         """
         if ctx.is_budget_exceeded or ctx.resource_remaining_fraction < BUDGET_SKIP_HOOKS_THRESHOLD:
             log.info("step.commit.subject_proposal_skipped_budget", fraction=ctx.resource_remaining_fraction)

@@ -1,27 +1,12 @@
-"""Fold a pre-push hook fix into the branch commit it belongs to.
+"""Fold a pre-push hook fix into the branch commit it belongs to, for ``ValidateStep``.
 
-Used by ``ValidateStep`` after its hook-fix LLM call edits the worktree (or,
-for a commit-message-only violation, rewords a commit itself): rather than
-appending a new "fix pre-push hook violations" commit, the fix is squashed
-into the commit it actually belongs to via ``git commit --fixup`` plus a
-non-interactive ``git rebase --autosquash``, scoped to commits not yet
-reachable from the base branch.
+``git commit --fixup`` plus a non-interactive ``git rebase --autosquash``, scoped to commits not yet reachable from the
+base branch. Every outcome but "folded, and no marker commit survives" unwinds to the fix as a staged diff: a leftover
+``fixup!`` subject passes no conventional-commit hook and would make the branch unpushable.
 
-Every outcome other than "the fix is folded and no marker commit survives"
-unwinds back to the fix as a staged diff. A leftover ``fixup!``/``squash!``
-subject is worse than the separate commit this replaces: no
-conventional-commit hook accepts it, and it would reach ``git push`` in the
-step that was supposed to make the branch pushable.
-
-The fold target can be a commit already pushed to this branch's own remote
-tip (``resolve_fixup_target`` only excludes commits reachable from the base
-branch, not from ``origin/<this branch>``), so folding routinely rewrites
-commits ``ValidateStep`` runs before the step that pushes them. That is
-intended: this branch is SOVA's own, every pipeline that reaches this module
-already force-pushes with ``--force-with-lease`` afterward, and
-``PushStep._log_dropped_commits`` announces exactly what the rewrite dropped.
-The lease only has to protect against a concurrent writer moving origin
-since the last fetch, not against this agent rewriting its own history.
+Commits already pushed to this branch are rewritten too, on purpose: the branch is SOVA's own and every pipeline that
+gets here force-pushes with ``--force-with-lease`` afterwards, which only guards against a concurrent writer. How the
+fold picks its target, and its edge cases: docs/architecture/commit-convention-unset.md.
 """
 
 from __future__ import annotations
@@ -50,12 +35,8 @@ _AUTOSQUASH_PREFIXES = ("fixup! ", "squash! ", "amend! ")
 def _noninteractive_rebase_env() -> dict[str, str]:
     """Build the env every non-interactive ``git rebase`` call in this module shares.
 
-    ``GIT_SEQUENCE_EDITOR`` covers the todo list; ``GIT_EDITOR`` covers the
-    commit message editor a ``squash!`` commit still opens, which would
-    otherwise block on the operator's interactive editor until the step
-    timeout. Snapshotting ``os.environ`` fresh on each call (rather than
-    once at import time) keeps this correct under a test that mutates the
-    environment after import.
+    ``GIT_SEQUENCE_EDITOR`` covers the todo list, ``GIT_EDITOR`` the message editor a ``squash!`` commit still opens,
+    which would block until the step timeout.
     """
     return {**os.environ, "GIT_SEQUENCE_EDITOR": "true", "GIT_EDITOR": "true"}
 
@@ -63,27 +44,14 @@ def _noninteractive_rebase_env() -> dict[str, str]:
 async def _changed_paths(cwd: Path | str | None) -> list[str]:
     """Return every staged, unstaged, and untracked path, relative to the repo root.
 
-    ``[]`` means "nothing changed" and also "``git status`` failed": a caller that must tell them apart uses
-    :func:`_changed_paths_or_none`.
+    ``[]`` also means "``git status`` failed"; a caller that must tell them apart uses :func:`_changed_paths_or_none`.
 
-    Uses NUL-separated ``-z`` output with ``core.quotePath=false`` pinned for
-    this call, rather than plain newline-separated ``--porcelain`` text: with
-    the default ``core.quotePath=true``, git renders any non-ASCII or
-    special-character path as a double-quoted, C-escaped string (e.g.
-    ``"h\\303\\251llo.txt"``), and reading that quoted text as a literal path
-    makes every later ``git log -- <path>`` lookup match nothing, silently
-    folding the fix into ``HEAD`` instead of the commit that actually owns
-    it. For a rename/copy, ``-z`` emits the new path followed by a second
-    NUL-separated field holding the old path; only the new path is kept,
-    since that is what branch history is matched against; a caller that stages
-    into an index which still holds the old path (``_checked_tree()`` starts
-    from ``HEAD``) reads :func:`_status_or_none` instead.
+    ``-z`` with ``core.quotePath=false``: git otherwise prints a non-ASCII path quoted and escaped, which matches
+    nothing in a later ``git log -- <path>`` and silently folds the fix into ``HEAD``. Of a rename only the new path is
+    listed; a caller whose index still holds the old one reads :func:`_status_or_none`.
 
-    ``--untracked-files=all`` is load-bearing: every caller feeds these paths
-    to a forced ``git add -f`` (so a tracked file under a gitignored folder is
-    staged), which is safe only while each untracked file is listed on its own
-    and an ignored one never is. The default mode would list a new folder as
-    one ``newpkg/`` entry, and a forced add of it stages its ignored files too.
+    Never drop ``--untracked-files=all``: every caller feeds these paths to ``git add -f``, and the default mode would
+    list a new folder as one entry, whose forced add stages its ignored files too.
     """
     paths = await _changed_paths_or_none(cwd)
     return paths if paths is not None else []
@@ -93,11 +61,9 @@ async def _changed_paths(cwd: Path | str | None) -> list[str]:
 class _Status:
     """One ``git status`` read: what changed, and which index deletions must never be staged back as files.
 
-    ``changed`` is every listed path (a rename by its new path), the list that targeting and "is there anything
-    to fold" read. ``adds`` is the part of it that may be force-added. ``removed`` holds the paths the index
-    deletes: a staged deletion (``D `` in status) and a rename's old path. A forced add of one would stage an
-    ignored file that a person kept at that name, and git's status does not list such a file, so neither list
-    may carry a deletion that the add would reverse.
+    ``changed`` is every listed path (a rename by its new path), ``adds`` the part that may be force-added, ``removed``
+    the staged deletions and the old paths of renames. Force-adding one of those would stage an ignored file a person
+    kept at that name, and git's status does not list such a file.
     """
 
     changed: list[str]
@@ -130,10 +96,7 @@ async def _status_or_none(cwd: Path | str | None) -> _Status | None:
             else:
                 adds.append(path)
         if "R" in status or "C" in status:
-            # The next NUL-separated field is the rename/copy's old path,
-            # which is not itself a changed path to match against. A copy
-            # ("C", with status.renames=copies configured) carries this
-            # second field exactly like a rename does, but its source stays.
+            # The next field is the rename's or copy's old path, not a changed path itself. Only a rename removes it.
             if "R" in status and i < len(fields) and fields[i]:
                 removed.append(fields[i])
             i += 1
@@ -154,10 +117,8 @@ async def _head_sha(cwd: Path | str | None) -> str | None:
 async def note_address_tree_change(ctx: ExecutionContext, step: str) -> None:
     """Record that ``step`` left HEAD at a tree none of the address cycle's decisions was checked at.
 
-    The resolve step then says which step changed the code (a commit hook or autofix during rearrange_commits, a
-    pre-push fix in validate) when it sets those decisions aside, so an operator can tell a hook that rewrites
-    every fix from an unexplained change. Only an address-review cycle with decisions records anything; an
-    unreadable HEAD records nothing. Never raises.
+    The resolve step then names the step that changed the code when it sets those decisions aside, so an operator can
+    tell a hook that rewrites every fix from an unexplained change. Never raises.
     """
     if ctx.pipeline_variant != "address_review" or not ctx.address_decisions:
         return
@@ -190,15 +151,9 @@ async def _is_on_base(cwd: Path | str | None, sha: str, base_ref: str) -> bool:
 async def _resolve_base_ref(cwd: Path | str | None, base_branch: str) -> str | None:
     """Resolve the ref this module diffs/rebases against, tolerating a missing remote.
 
-    Tries ``origin/<base>`` (the common case), then the local ``<base>``
-    branch, then the current branch's own ``@{upstream}``, returning the
-    first that resolves to a real commit. A worktree with no fetched
-    ``origin/<base>`` (a stacked base branch, a locally-initialized repo, a
-    remote named something other than ``origin``) previously made every
-    caller in this module fail closed to "nothing can be folded", turning a
-    routine hook-fix into a hard ``ValidateStep`` failure. Returns ``None``
-    only when none of the three resolve, e.g. a fully local, remoteless repo
-    whose branch name matches none of this chain.
+    ``origin/<base>``, else the local ``<base>``, else the branch's own ``@{upstream}``; None when none resolves. A
+    stacked base branch or a remote with another name has no ``origin/<base>``, and failing on that would fail
+    ``ValidateStep`` over a routine hook fix.
     """
     for candidate in (f"origin/{base_branch}", base_branch, "@{upstream}"):
         result = await run("git", "rev-parse", "--verify", "--quiet", candidate, cwd=cwd)
@@ -212,24 +167,12 @@ async def resolve_fixup_target(
 ) -> str | None:
     """Pick the single commit a staged fix should fold into.
 
-    Returns the most recent commit in ``<base_ref>..HEAD`` that last touched
-    every changed path (*changed_paths*, re-read from ``git status`` when
-    omitted), where ``base_ref`` is resolved by :func:`_resolve_base_ref`
-    (``origin/<base>``, falling back to the local branch or ``@{upstream}``).
-    Falls back to ``HEAD`` when the changed paths span more than one such
-    commit, when any path was never touched by a branch commit, when the
-    resolved commit is (unexpectedly) reachable from the base branch (a
-    fixup must never target a commit already on the base), when the resolved
-    commit's subject is shared by another commit in range (``--autosquash``
-    matches a ``fixup!`` marker by subject text, so a duplicate makes the
-    target ambiguous and HEAD is the one commit that can never be confused
-    for another), or when no base ref could be resolved at all. Returns
-    ``None`` when ``HEAD`` itself cannot be resolved (not a git repo, or no
-    commits yet), and equally when ``HEAD`` is itself reachable from the base
-    ref: a branch with no commits of its own has no commit the fix may
-    legally be folded into, and targeting the base commit anyway leaves an
-    unsquashable ``fixup!`` commit behind (its target is outside the rebase
-    range) whose subject no conventional-commit hook accepts.
+    The most recent branch commit that last touched every changed path (*changed_paths*, re-read from ``git status``
+    when omitted). ``HEAD`` when that is not one clear commit: the paths span several, one was never touched by a branch
+    commit, no base ref resolved, or another commit has the same subject, by which ``--autosquash`` matches.
+
+    ``None`` when ``HEAD`` cannot be resolved or is itself on the base: a branch without commits of its own has nothing
+    to fold into, and a ``fixup!`` for a base commit could never be squashed.
     """
     head = await _head_sha(cwd)
     if head is None:
@@ -286,19 +229,18 @@ async def force_add_paths(
 ) -> ShellResult:
     """Stage exactly *paths*, forced, literally, and never more than they name.
 
-    The one staging call of the fold, ``_checked_tree()`` and the Codex host amend. ``-f`` because git refuses a
-    tracked file under a gitignored folder (a force-added spec) without it; ``--literal-pathspecs`` because a path
-    like ``*.md`` is not a glob. Forcing is safe only while every path names one file: ``_status_or_none()`` lists
-    each untracked file on its own (``--untracked-files=all``), so a new folder is never one entry, and this drops
-    any entry ending in ``/``. A tracked file replaced by a directory is the other way a path names more than
-    itself: a forced add of it would stage the directory's ignored files too, so only its deletion is staged
-    (``git rm --cached``) and the directory's own untracked files arrive through their own entries. A symlink is
-    one file even when it points at a directory, and a submodule is added as usual. *remove_paths* are index
-    deletions staged without adding anything back (a rename's old path, or a staged deletion, for an index that
-    still holds them). A failed index lookup, or a path whose name was not valid UTF-8 (the shell layer replaced
-    its bytes, so it may now name another file), fails the call before anything is staged. When a later git call
-    fails after an earlier one changed the index, the index is put back, so a failure never leaves a deletion
-    staged without its replacement. Returns the first failing git call, else the last one.
+    ``-f`` because git otherwise refuses a tracked file under a gitignored folder; ``--literal-pathspecs`` because a
+    path like ``*.md`` is not a glob. Forcing is safe only while every path names one file:
+
+    - An entry ending in ``/`` is dropped; ``_status_or_none()`` lists each untracked file on its own.
+    - A tracked file replaced by a directory only gets its deletion staged, or the directory's ignored files would come
+      too.
+    - A symlink is one file even when it points at a directory, and a submodule is added as usual.
+
+    *remove_paths* are index deletions staged without adding anything back. A failed index lookup, or a path that was
+    not valid UTF-8 (it may now name another file), fails the call before anything is staged. When a later git call
+    fails, the index is put back, so a deletion is never left staged without its replacement. Returns the first failing
+    git call, else the last one.
     """
     to_add: list[str] = []
     to_unstage: list[str] = list(remove_paths or [])
@@ -359,10 +301,9 @@ async def _snapshot_index(cwd: Path | str | None, env: dict[str, str] | None = N
 async def _restore_index(cwd: Path | str | None, snapshot: str | None, env: dict[str, str] | None = None) -> None:
     """Put the index back to *snapshot* (taken before the fold's ``git add``), leaving the worktree alone.
 
-    Called on every abort path after the add has run: without this, the abort leaves the whole worktree
-    (including the legitimate fix) staged, and the operator sees ``validate_output()``'s generic "staged but
-    uncommitted changes" summary instead of the real cause. With no snapshot, or when ``git read-tree`` fails,
-    the index is emptied (``git reset``) rather than left holding the fold's add, and the failure is logged.
+    Called on every abort path after the add: the operator would otherwise see "staged but uncommitted changes" instead
+    of the real cause. Without a usable snapshot the index is emptied rather than left holding the fold's add, and the
+    failure is logged.
     """
     if snapshot is not None:
         restored = await run("git", "read-tree", snapshot, cwd=cwd, env=env)
@@ -403,24 +344,16 @@ async def _fold_uncommitted_changes(
 
     pre_add_index = await _snapshot_index(cwd)
 
-    # Staged explicitly by path, not `git add -A`: the latter sweeps in
-    # whatever agent/tool artifact (`.claude/`, `.agents/`, ...) sits
-    # alongside the fix, folding tooling noise into a real branch commit and
-    # pushing it with the PR. `CommitStep` and `ValidateStep`'s own gates
-    # already exclude these paths from "the agent's own work"; this is the
-    # one place in the fold pipeline that previously disagreed with them.
-    # Forced, literal and bounded to what each path names: see `force_add_paths()`.
-    # A staged deletion is already in the index; adding its path would stage a kept ignored file back.
+    # By path, not `git add -A`, which would fold agent artifacts (`.claude/`, `.agents/`) into a branch commit and push
+    # them. A staged deletion is already in the index; adding its path would stage a kept ignored file back.
     add_result = await force_add_paths(cwd, [p for p in status.adds if not _left_out(p, own_paths)])
     if not add_result.success:
         log.warning("step._commit_fold.add_failed", stderr=add_result.stderr[:200])
         await _restore_index(cwd, pre_add_index)
         return None
 
-    # Same guard git_ops.commit() applies, for the same reason: `git add -A`
-    # sweeps in whatever else the fix agent left in the worktree, and a
-    # credential or dependency tree folded into a branch commit is pushed
-    # with it. Fail closed when the index cannot be verified.
+    # As in git_ops.commit(): a credential or dependency tree the fix agent left behind would be pushed with the fold.
+    # Fail closed when the index cannot be verified.
     scan = await unstage_suspicious_files(cwd)
     bad = scan.unstaged + scan.still_staged
     if not scan.checked or bad:
@@ -445,11 +378,8 @@ async def _fold_uncommitted_changes(
 async def _has_pending_autosquash_commits(cwd: Path | str | None, base_branch: str) -> bool | None:
     """Check for a fixup!/squash!/amend! commit the agent reworded by itself.
 
-    Returns ``None`` when the check itself could not run (the ``git log``
-    call failed, or no base ref could be resolved at all): the rest of the
-    module treats ``None`` as "markers may survive", fail-closed like
-    :func:`_is_on_base`, rather than letting an unresolvable question read as
-    "nothing pending" and silently let a marker commit through.
+    ``None`` when the check could not run. The fold reads that as "markers may survive", never as "nothing pending";
+    :func:`has_unresolved_marker_commits` deliberately does not.
     """
     base_ref = await _resolve_base_ref(cwd, base_branch)
     if base_ref is None:
@@ -463,20 +393,10 @@ async def _has_pending_autosquash_commits(cwd: Path | str | None, base_branch: s
 async def has_unresolved_marker_commits(cwd: Path | str | None, base_branch: str) -> bool:
     """Return True when a fixup!/squash!/amend! commit is confirmed still on the branch.
 
-    Public wrapper so ``ValidateStep`` can tell, after calling
-    :func:`fold_fix_into_branch`, whether a ``False`` result means "nothing
-    needed folding" or "a marker commit survived and the branch is not
-    pushable", and fail the attempt in the latter case instead of retrying
-    the hook on an unpushable branch. Deliberately *not* fail-closed the way
-    :func:`_has_pending_autosquash_commits` is for :func:`_fold`'s own
-    internal decisions: failing this gate aborts the whole validate step,
-    a far more disruptive consequence than that function's own
-    "try harder to clean up, then log and retry" path, so only a
-    *confirmed* marker commit trips it. An unresolvable check (e.g. no
-    ``origin/<base>`` tracking ref yet on a brand-new worktree, a condition
-    this module elsewhere handles routinely) or a git/filesystem error
-    severe enough to raise both return ``False``, leaving the step to
-    retry the hook exactly as it did before this check existed.
+    Tells ``ValidateStep`` whether a ``False`` from :func:`fold_fix_into_branch` means "nothing to fold" or "a marker
+    survived and the branch cannot be pushed". Deliberately *not* fail-closed, unlike
+    :func:`_has_pending_autosquash_commits`: a True aborts the whole validate step, and a check that could not run (no
+    ``origin/<base>`` yet on a new worktree) is routine.
     """
     try:
         return await _has_pending_autosquash_commits(cwd, base_branch) is True
@@ -522,25 +442,16 @@ _MAX_MARKER_DROP_ITERATIONS = 10
 async def _drop_stranded_empty_markers(cwd: Path | str | None, base_branch: str) -> bool:
     """Drop any surviving marker commit that carries no actual diff.
 
-    A ``fixup!``/``squash!``/``amend!`` commit whose target sits outside the
-    rebase range is replayed verbatim by ``--autosquash`` rather than being
-    squashed away. When that commit is empty (the agent's own stray reword
-    marker, created with ``--allow-empty`` and aimed at an unreachable
-    target), there is nothing to lose by dropping it outright:
-    ``git rebase --onto <marker>^ <marker>`` replays everything after it
-    onto its own parent, removing exactly that one commit. A non-empty
-    marker is left alone (see :func:`_fold`): rewriting or dropping real
-    content without knowing the intended message risks losing work.
+    ``--autosquash`` replays a marker whose target is outside the rebase range as it is. An empty one (an agent's stray
+    reword marker) loses nothing when dropped; one with content stays, since rewriting it without knowing the intended
+    message risks losing work.
     """
     dropped_any = False
     for _ in range(_MAX_MARKER_DROP_ITERATIONS):
         markers = await _marker_commits(cwd, base_branch)
         if not markers:
             break
-        # Check every surviving marker, not just the oldest: an empty,
-        # droppable marker that happens to sit newer than a non-empty one
-        # was previously never reached, since the loop bailed out as soon as
-        # markers[0] (oldest) turned out non-empty.
+        # Every surviving marker, not just the oldest: an empty one can sit behind one with content.
         sha = None
         for candidate in markers:
             if await _is_empty_commit(cwd, candidate):
@@ -548,10 +459,7 @@ async def _drop_stranded_empty_markers(cwd: Path | str | None, base_branch: str)
                 break
         if sha is None:
             break
-        # --no-autosquash: a user's rebase.autoSquash=true must not change
-        # what this drop does, and still opens the commit message editor for
-        # any squash!/amend! marker it would otherwise replay, which the
-        # same non-interactive env below neutralizes.
+        # --no-autosquash, so a user's rebase.autoSquash=true does not change what this drop does.
         result = await run(
             "git",
             "rebase",
@@ -611,48 +519,32 @@ async def _fold(cwd: Path | str | None, base_branch: str, own_paths: frozenset[s
 
     squashed = await _autosquash(cwd, base_branch)
     pending_after = await _has_pending_autosquash_commits(cwd, base_branch)
-    # The rebase exiting 0 is not proof the marker commits are gone: a
-    # fixup! whose target sits outside the rebase range is simply replayed
-    # as an ordinary commit, so the branch would keep a commit no
-    # conventional-commit hook accepts. An unresolvable check (None) is
-    # treated the same as "markers may survive", fail-closed.
+    # Exit 0 is no proof: a fixup! whose target is outside the rebase range is replayed as an ordinary commit. None (the
+    # check could not run) counts as "markers may survive".
     if squashed and pending_after is False:
         return True
 
-    # A surviving marker with no real content (an agent-authored reword
-    # marker aimed at a target outside the rebase range) can be dropped
-    # outright, covering the agent-created case the unwind below never
-    # reaches (it only undoes a fixup commit this module created itself).
+    # An agent's own empty reword marker, which the unwind below never reaches: that only undoes our own fixup commit.
     if await _drop_stranded_empty_markers(cwd, base_branch):
         pending_after = await _has_pending_autosquash_commits(cwd, base_branch)
 
     if squashed and pending_after is False and pre_fixup_head is not None:
-        # Our own fixup commit was actually squashed in; the marker that
-        # kept pending_after True right after the rebase was an unrelated
-        # stray empty one, just dropped above, not a sign our own autosquash
-        # failed. Checking this before the generic branch below matters:
-        # unwinding here would reset past a completed, correct fold of a
-        # real fix. (A pure marker-cleanup run with no fix of its own,
-        # pre_fixup_head is None, still falls through to "nothing to
-        # unwind" below: nothing of ours was ever folded in that case.)
+        # Our own fixup was squashed in; the marker seen after the rebase was an unrelated empty one, dropped just now.
+        # Returning before the branches below matters: unwinding here would undo a correct fold.
         return True
 
     if pending_after is False and pre_fixup_head is None:
         return False  # Marker cleaned up (or never existed); nothing to unwind.
 
     if pre_fixup_head is not None:
-        # Undo our own fixup commit, restoring the fix as a staged diff: the
-        # caller retries the hook with the same file contents, and the
-        # validate gate reports the leftover staged change honestly instead
-        # of a bogus "fixup! ..." commit reaching git push.
+        # Undo our own fixup commit, leaving the fix staged: the caller retries the hook with the same file contents,
+        # and no "fixup! ..." commit reaches git push.
         reset = await run("git", "reset", "--soft", pre_fixup_head, cwd=cwd)
         if not reset.success:
             log.error("step._commit_fold.unwind_failed", stderr=reset.stderr[:200])
     else:
-        # No uncommitted fix to unwind to, and the surviving marker carries
-        # real content that cannot be safely dropped or rewritten here:
-        # leave it, but make the stranded state visible in the log so the
-        # validate step's failure output can explain it.
+        # The surviving marker has content that cannot be dropped or rewritten safely: leave it, but log it, so the
+        # validate step's failure can explain it.
         subjects = await _surviving_marker_subjects(cwd, base_branch)
         if subjects:
             log.error("step._commit_fold.marker_commit_stranded", subjects=subjects)

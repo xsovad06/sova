@@ -125,10 +125,10 @@ def _follows_separator(word: _Word, masked: str) -> bool:
 def _listed_words(item: str) -> list[_Word]:
     """Return the paths one list item lists before its description, which opens at the first ``: `` after a path.
 
-    Every file in the item counts when nothing tells where the list ends, since repeating a file is safer than
-    hiding one: no such colon (``- `a.py` - like `b.py```), a label before the first path (``Tests: `a.py`,
-    `b.py```) or a symbol in its place (``Callers of `run`: `a.py```). A word that may not be a file counts
-    only when a list separator joins it to a counted one, so ``- `a.py` `Step```  lists no symbol.
+    Every file counts when nothing tells where the list ends, since repeating a file is safer than hiding one: no such
+    colon (``- `a.py` - like `b.py```), a label before the first path (``Tests: `a.py`, `b.py```) or a symbol in its
+    place (``Callers of `run`: `a.py```). A word that may not be a file counts only when a list separator joins it to a
+    counted one, so ``- `a.py` `Step```  lists no symbol.
     """
     masked = _mask_asides(item)
     words = _path_words(item, masked)

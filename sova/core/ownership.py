@@ -1,12 +1,8 @@
 """Who owns a PR or issue: the one ownership check the supervisor gate and every dashboard start path share.
 
-A PR is owned by its author and an issue by its assignees, both read from the tracker. A write (start, resume,
-review, address, integrate, handoff execute, auto-chain) on a PR or issue owned by another login than
-``github_user`` is refused; ``supervisor.respect_ownership = false`` turns the check off everywhere. An
-unreadable author or assignee list is unknown and never refuses (logged with ``exc_info``). The PR monitor's
-CodeRabbit retry follows the same rule and setting through ``pr_owned_by_other()``.
-
-Lives in ``sova.core`` so ``sova.supervisor`` and ``sova.dashboard`` both import it downward.
+A PR is owned by its author and an issue by its assignees; a write on one owned by another login than ``github_user`` is
+refused. An unreadable owner is unknown and never refuses. ``supervisor.respect_ownership = false`` turns the check off
+everywhere (docs/architecture/ownership-check.md).
 """
 
 from __future__ import annotations
@@ -98,13 +94,12 @@ async def check_ownership(
 ) -> OwnershipCheck:
     """Whether *github_user* may write to the PR or issue an action is about to act on.
 
-    With *check_pr* (review, address, integrate, any run on a known PR) the PR author decides: *known_pr_info*,
-    else the author of *pr_number*, else the open PR found for *issue*. When no PR or author is found, or without
-    *check_pr*, the issue's assignees decide (*task_assignees*, else read through *adapter*) unless
-    *compare_assignees* is False (a Jira project: its assignee is not a GitHub login).
+    With *check_pr* (any run on a known PR) the PR author decides: *known_pr_info*, else the author of *pr_number*, else
+    the open PR found for *issue*. Otherwise, or when none is found, the issue's assignees decide, unless
+    *compare_assignees* is False (a Jira assignee is not a GitHub login).
 
-    Any failure is logged and returns UNKNOWN. A caller bounds the lookups with ``asyncio.timeout()`` around
-    the call, and treats its expiry as UNKNOWN too.
+    Any failure is logged and returns UNKNOWN. A caller bounds the lookups with ``asyncio.timeout()`` and treats its
+    expiry as UNKNOWN too.
     """
     if not respect_ownership:
         return OwnershipCheck(Ownership.OFF)

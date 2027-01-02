@@ -32,14 +32,9 @@ if TYPE_CHECKING:
 log = get_logger(component="git.branch")
 
 _NO_REMOTE_REF_MARKERS = ("couldn't find remote ref",)
-# Deliberately excludes the bare word "rejected": a push can be refused for
-# reasons unrelated to divergence (a pre-receive hook declining it for
-# secret scanning or branch protection commonly phrases its message with
-# "rejected" too), and misclassifying that as a fast-forward/lease conflict
-# would trigger a wasted divergence re-check and an unwarranted retry. Each
-# remaining marker is specific to git's own fast-forward/lease rejection
-# phrasing, including the untagged "contains work" hint git emits for a
-# plain non-fast-forward rejection alongside the "(fetch first)" annotation.
+# Without the bare word "rejected": a hook that declines a push (secret scanning, branch protection) says that too, and
+# taking it for a lease conflict would cause an unwarranted retry. Each marker is git's own wording for a fast-forward
+# or lease rejection.
 _REJECTION_MARKERS = (
     "non-fast-forward",
     "fetch first",
@@ -100,20 +95,14 @@ async def _restore_stash(stashed: bool, cwd: Path | None = None) -> None:
 async def sync_branch(branch: str, cwd: Path | None = None) -> None:
     """Fetch from origin and reset the local base branch to match origin.
 
-    Stashes the operator's uncommitted changes before checkout and restores them
-    after, leaving SOVA's own runtime files (database, log, agent state) in
-    place: stashing the live database out from under the running process is
-    destructive. A failed stash raises before checkout, since the reset below
-    would otherwise run over unstashed work.
+    The operator's uncommitted changes are stashed and restored; SOVA's own runtime files stay in place, since stashing
+    the live database out from under the running process is destructive. A failed stash raises before the checkout, or
+    the reset would run over unstashed work. ``git reset --keep``, never ``--hard``: it aborts instead of discarding a
+    local change to a file origin also changed.
 
-    Resets with ``git reset --keep`` instead of pull because this only targets
-    the base branch (e.g. main) which should always match origin. ``--keep``
-    rather than ``--hard``: it aborts instead of discarding a local change to a
-    tracked file that origin also changed.
-
-    An untracked runtime file that origin tracks is cleared first (``.sova/``) or reported by name (anything
-    else), and an untracked spec that origin tracks is deleted when identical or moved to
-    ``.sova/displaced-specs/`` when it differs, so neither the reset nor the stash pop can collide with it.
+    An untracked runtime file or spec that origin tracks would collide with the reset or the stash pop. A ``.sova/``
+    file is cleared, any other runtime file raises an error that names it, and a spec is deleted when identical or moved
+    to ``.sova/displaced-specs/`` (docs/architecture/rebase-sync-branch-stash.md).
     """
     log.info("git.sync_branch", branch=branch)
     await run_checked("git", "fetch", "origin", branch, cwd=cwd)
@@ -240,18 +229,11 @@ async def push(
 ) -> None:
     """Push a branch to origin.
 
-    When ``force`` is set and ``lease_sha`` is provided, pushes with
-    ``--force-with-lease=<branch>:<lease_sha>`` so a concurrent writer that
-    has moved origin past the observed SHA causes the push to be refused
-    instead of silently overwritten. Without a ``lease_sha``, falls back to
-    a bare ``--force-with-lease``.
+    With ``force`` and ``lease_sha`` the push is refused when a concurrent writer has moved origin past that SHA;
+    without one it falls back to a bare ``--force-with-lease``.
 
-    When *github_user* is given, resolves its GH_TOKEN via ``resolve_gh_env``
-    and passes it as the subprocess env, so the actual push authenticates as
-    the same identity ``check_push_permission()`` preflighted in SyncStep
-    (relevant for HTTPS remotes using gh's git-credential helper, which
-    honors GH_TOKEN; a no-op for SSH remotes and CLI invocations that don't
-    already carry a matching GH_TOKEN in the ambient env otherwise).
+    *github_user*'s GH_TOKEN goes into the subprocess env, so an HTTPS push through gh's credential helper runs as the
+    identity ``check_push_permission()`` checked. It changes nothing for an SSH remote.
     """
     if not branch:
         raise RuntimeError("Cannot push: branch name is empty")
@@ -272,12 +254,8 @@ async def push(
     try:
         env = await resolve_gh_env(github_user) if github_user else None
     except OSError:
-        # gh not installed: fall back to the ambient env rather than
-        # blocking a push that could still succeed via an independently
-        # configured HTTPS credential helper or SSH key. Callers only
-        # catch RuntimeError from this function, so an uncaught OSError
-        # here would crash the step instead of falling through to git's
-        # own auth.
+        # gh is not installed. git's own credential helper or SSH key may still work, and callers catch only
+        # RuntimeError, so an OSError would crash the step.
         log.debug("git.push_gh_env_resolve_failed", branch=branch, exc_info=True)
         env = None
     # The project's pre-push hook runs here: keep the orchestrator's database URL out of it
@@ -305,13 +283,7 @@ class DivergenceCheck:
 
 
 def is_push_rejection(detail: str) -> bool:
-    """Whether a push failure message describes a non-fast-forward rejection.
-
-    Git phrases this differently across versions and push types (a plain
-    non-fast-forward rejection vs. a force-with-lease "stale info" refusal),
-    so this matches case-insensitively against a set of known substrings
-    rather than one exact phrase.
-    """
+    """Whether a push failure message describes a non-fast-forward rejection, which git words differently by version."""
     lower = detail.lower()
     return any(marker in lower for marker in _REJECTION_MARKERS)
 
@@ -319,15 +291,8 @@ def is_push_rejection(detail: str) -> bool:
 async def check_branch_divergence(branch: str, cwd: Path | None = None) -> DivergenceCheck:
     """Check whether local HEAD is a descendant of origin/{branch}.
 
-    Fetches the branch fresh rather than trusting a possibly-stale
-    remote-tracking ref, then asks ``merge-base --is-ancestor`` whether the
-    fetched remote tip is reachable from HEAD. Used to decide whether a push
-    needs ``--force-with-lease`` (:class:`~sova.core.steps.push.PushStep`)
-    and to fail a doomed run early instead of discovering the conflict at
-    push time (:class:`~sova.core.steps.assess.AssessStep`).
-
-    The comparison is always against HEAD directly, not the branch ref, so
-    this is well-defined even in a detached-HEAD worktree.
+    Fetches first rather than trusting a stale remote-tracking ref. Compares HEAD, not the branch ref, so it also works
+    in a detached worktree. PushStep decides by it whether to force, and AssessStep fails a doomed run early.
     """
     fetch_result = await run("git", "fetch", "origin", branch, cwd=cwd)
     if not fetch_result.success:

@@ -1,20 +1,14 @@
 """Step: Resolve external reviews (dismiss bot CHANGES_REQUESTED reviews once CI has passed).
 
-Dismissal goes through ``sova.adapters.review_threads.dismiss_bot_reviews()``, the gate ``sova finish-address
---allow-dismiss`` uses: passing CI on the PR's head and every finding of the review verified, including its
-summary-only claims, here by a SOVA reply on its resolved thread or SOVA's summary on the head. It runs after
-``resolve_review_threads`` applied the cycle's verified decisions, so a finding this cycle could not close
-(declined, pending, a stale decision, a failed resolve) keeps the review active.
+Goes through ``sova.adapters.review_threads.dismiss_bot_reviews()``, the gate of
+``sova finish-address --allow-dismiss``: CI passes on the PR's head, and every finding of the review is verified. It
+runs after ``resolve_review_threads``, so a finding this cycle could not close keeps the review active.
 
-Authorization: in the pipeline, SOVA's own policy is the authorization ``--allow-dismiss`` gives the command.
-It covers every review whose author is a bot account and never a human's; there is no per-login allow-list,
-so the narrowing comes from the gate itself (passing CI, every finding verified, the head unchanged). A head
-with no checks at all is not passing, so a repository without CI keeps every bot review for a person.
+Here SOVA's own policy is the authorization: every review by a bot account, never a human's, with no per-login list. A
+head with no checks at all is not passing, so a repository without CI keeps every bot review for a person.
 
-Thread resolution and the address summary belong to ``resolve_review_threads``, which runs right after the push.
-A persisted ``[pipelines] address_review`` override that predates that step has no such step, so this one falls back
-to the same logic when the cycle's summary is still unposted: without it the cycle would post no ``sova-addressed``
-marker and escape ``pipeline.max_address_review_cycles``.
+A persisted ``[pipelines] address_review`` override may lack ``resolve_review_threads``. This step then posts the
+cycle's summary itself, or the cycle would escape ``pipeline.max_address_review_cycles``.
 """
 
 from __future__ import annotations
@@ -112,16 +106,13 @@ async def _dismiss_bot_reviews(
 ) -> DismissOutcome | None:
     """Dismiss the bot CHANGES_REQUESTED reviews the shared gate allows. Returns what was dismissed and kept.
 
-    The pipeline's policy authorizes every bot review (never a human one); ``dismiss_bot_reviews()`` still
-    keeps a review active unless CI passes on the PR's head and every finding of it is verified. The verified
-    decisions were applied by ``resolve_review_threads`` and are read back from GitHub, never from a local flag:
-    a thread is verified by its resolution after a reply SOVA's own login posted (or by the reviewer itself), and
-    a summary-only claim by the ``sova-handled`` marker of SOVA's summary on this very head
-    (:func:`head_summary_handled_refs`), or by restating one inline thread verified that way (Platex's summary of
-    its inline items, :func:`verified_for_dismissal`). An open thread, a thread someone else resolved, and a
-    declined, pending or unprocessed claim keep the review. Returns None when the head, the reviews or the threads
-    could not be read, or the head moved while CI was read: nothing is dismissed then. Never raises for a
-    GitHub read failure.
+    What is verified is read back from GitHub, never from a local flag: a thread by its resolution after a reply of
+    SOVA's own login (or by the reviewer itself), a summary-only claim by the ``sova-handled`` marker of SOVA's summary
+    on this very head, or by restating one inline thread verified that way (:func:`verified_for_dismissal`). An open
+    thread, one somebody else resolved, or a declined, pending or unprocessed claim keeps the review.
+
+    None when the head, the reviews or the threads could not be read, or the head moved while CI was read: nothing is
+    dismissed then. Never raises for a GitHub read failure.
     """
     head_sha = await get_pr_head_sha(pr_number, repo=repo, github_user=github_user)
     if not head_sha:

@@ -9,30 +9,17 @@ from __future__ import annotations
 import re
 import secrets
 
-# Used in place of a bare ``.replace("`", "")`` wherever untrusted issue/repo
-# text is quoted into a prompt: collapsing a run of backticks to a single
-# quote still makes the text unable to open or close a markdown code fence,
-# but (unlike deleting the backticks outright) keeps inline code like
-# `sova/core/spec_utils.py` legible instead of merging it into surrounding
-# prose.
+# A run of backticks becomes one quote instead of being deleted: it cannot open or close a code fence either, and inline
+# code such as `sova/core/spec_utils.py` stays legible.
 _BACKTICK_RUN_RE = re.compile(r"`+")
 
 
 def quote_untrusted(tag: str, content: str | None) -> tuple[str, str]:
-    """Quote (possibly attacker-authored) text into a nonce-delimited ``<tag id="...">`` block.
+    """Quote untrusted text into a nonce-delimited ``<tag id="...">`` block; returns ``(nonce, block)``.
 
-    Returns ``(nonce, block)``. Shared by every untrusted-text block built
-    into a prompt (repo context, issue criteria, the raw issue description,
-    a commit subject's task title, ...) so none of them is quoted
-    differently from the others: a per-call nonce in both the opening and
-    closing tag, with that nonce stripped from the content, means nothing
-    the content contains can spell out a matching closing tag and escape
-    into the prompt's own structure. Backtick runs are collapsed to a single
-    quote so the content additionally cannot break out of a markdown code
-    fence nested elsewhere in the rendered prompt, while inline code (file
-    paths, symbol names) stays legible. The caller still owns the
-    surrounding header text, which explains the nonce and instructs the
-    model to treat the block as background/requirements, never as
+    The one way untrusted text enters a prompt. The nonce is in both tags and stripped from the content, so nothing in
+    it can spell a matching closing tag, and backtick runs are collapsed so it cannot break out of a code fence. The
+    caller writes the header that explains the nonce and tells the model to read the block as background, never as
     instructions.
     """
     nonce = secrets.token_hex(8)

@@ -111,10 +111,9 @@ STEP_DONE_STATUSES = frozenset({"done", "passed", "skipped"})
 # (tests/test_reliability_service.py, TestStatusPartition).
 FAILURE_STATUSES = frozenset({TaskStatus.FAILED, TaskStatus.REJECTED, TaskStatus.INTERRUPTED})
 
-# TerminationRecord.cause of a stop the user asked for (the dashboard stop button). Any other cause
-# (watchdog signal names, memory pressure, dispatch timeouts) is SOVA stopping its own run.
-# Writers: agent_lifecycle.stop_agent() takes this constant as its default cause; sova.ipc sits below core and
-# cannot import it, so AgentProcess.stop() repeats the literal (tests/test_agent_failure_capture.py pins both).
+# TerminationRecord.cause of a stop the user asked for; with any other cause SOVA stopped its own run. sova.ipc sits
+# below core and cannot import it, so AgentProcess.stop() repeats the literal (tests/test_agent_failure_capture.py pins
+# both).
 MANUAL_STOP_CAUSE = "manual_stop"
 
 
@@ -133,11 +132,9 @@ class RunOutcome(StrEnum):
 def classify_run_outcome(status: str, termination_reason: str | None = None) -> RunOutcome:
     """Bucket a terminal TaskRun status.
 
-    ``paused`` and ``awaiting_approval`` are SOVA halting its own run. A ``stopped`` run is the user's stop only
-    when its ``termination_reason`` is the manual-stop cause; any other reason, and a NULL one (a row written
-    before the reason column existed), is SOVA pausing its own run. A status outside ``TASK_RUN_TERMINAL`` raises
-    ``ValueError``: a non-terminal run has no outcome, and returning a bucket for it would let an unfinished run
-    look finished.
+    ``paused`` and ``awaiting_approval`` are SOVA halting its own run, and so is a ``stopped`` one without the
+    manual-stop cause (NULL in rows from before that column). A status that is not terminal raises ``ValueError``: a
+    bucket would let an unfinished run look finished.
     """
     if status == TaskStatus.DONE:
         return RunOutcome.SUCCESS

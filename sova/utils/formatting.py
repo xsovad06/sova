@@ -82,10 +82,8 @@ def decimal_to_json(value: Decimal | None) -> str:
 def decimal_to_float(obj: object) -> object:
     """Convert every Decimal in *obj*, recursing through dicts, lists and tuples, to float for a JSON response.
 
-    For display values where float precision is acceptable (charts, projections); a monetary value
-    that must survive exactly goes through :func:`decimal_to_json` or :func:`format_cost_usd` instead.
-    A NaN or infinite Decimal becomes ``None``, since strict JSON (Starlette's ``JSONResponse``) has no
-    such number, and a tuple becomes a list, which is how JSON would carry it anyway.
+    For display values (charts, projections) only: money that must survive exactly goes through :func:`decimal_to_json`
+    or :func:`format_cost_usd`. A NaN or infinite Decimal becomes ``None``, since strict JSON has no such number.
     """
     if isinstance(obj, Decimal):
         return float(obj) if obj.is_finite() else None
@@ -100,12 +98,9 @@ _COST_USD_QUANTUM = Decimal("0.000001")
 
 
 def format_cost_usd(value: Decimal | float | int | None) -> str:
-    """Serialize a cost value to the 6-decimal-place precision a ``Numeric(10,6)``
-    ``TaskRun.total_cost_usd`` column produces, so every cost serialization site
-    (pool-tracked float, cached DB string, Decimal column, or NULL) agrees on a
-    zero cost's string form ("0.000000", never ``decimal_to_json``'s bare-None
-    "0.00"). Use this instead of calling ``decimal_to_json`` directly on a cost
-    field.
+    """A cost as a string with the 6 decimals of a ``Numeric(10,6)`` column; NULL is "0.000000" too.
+
+    Use it for every cost field, not ``decimal_to_json``, which writes NULL as "0.00".
     """
     decimal_value = value if isinstance(value, Decimal) else Decimal(str(value or 0))
     return decimal_to_json(decimal_value.quantize(_COST_USD_QUANTUM))

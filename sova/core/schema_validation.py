@@ -52,14 +52,7 @@ Please fix the validation error and return valid JSON."""
 
 
 def _try_parse_and_validate(raw_text: str, schema: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None, bool]:
-    """
-    Try to extract JSON from raw text and validate against schema.
-
-    Returns (validated_data, error_message, had_json).
-    - validated_data: Parsed object if successful, None otherwise
-    - error_message: Error description if failed, None if successful
-    - had_json: True if JSON was found (even if invalid), False if no JSON at all
-    """
+    """Extract JSON from *raw_text* and validate it: (data, error, had_json), had_json also for invalid JSON."""
     # Extract JSON from LLM response (handles markdown fences, prose)
     json_str = extract_json(raw_text)
     if not json_str:
@@ -86,23 +79,10 @@ async def validate_step_output(
     original_prompt: str,
     max_retries: int = 2,
 ) -> tuple[dict[str, Any], Decimal]:
-    """
-    Validate LLM output against a JSON Schema, retrying on validation errors.
+    """Validate LLM output against a JSON Schema, retrying with the error in the prompt.
 
-    Args:
-        raw_text: Raw LLM response text (may contain markdown fences, prose)
-        schema: JSON Schema to validate against
-        llm_invoke: Async function to retry LLM call with error context
-        original_prompt: Original prompt for context in retry
-        max_retries: Maximum retry attempts (default 2)
-
-    Returns:
-        Tuple of (validated_data, total_retry_cost)
-        - validated_data: Parsed and validated JSON object
-        - total_retry_cost: Accumulated cost from retry attempts (Decimal)
-
-    Raises:
-        ValidationError: If validation fails after all retries, includes retry_cost
+    Returns the validated object and what the retries cost; the ValidationError raised after *max_retries* carries that
+    cost as ``retry_cost``.
     """
     retry_cost = Decimal("0")
 

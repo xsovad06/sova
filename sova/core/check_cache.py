@@ -1,40 +1,16 @@
 """Reuse of a check-command run across pipeline call sites.
 
-The developer pipeline's command-level instructions (``develop.md`` Step 6,
-``simplify.md`` Step 3, ``review.md`` Step 7 run the project's fast check,
-``pr.md`` Step 8 its full check) and DevelopStep's inner check loop (the full
-check) can each repeat a check within a single autonomous cycle when nothing
-in the worktree changed between calls. This module lets a later call site
-skip a re-run when an earlier one in the same cycle already proved the
-identical worktree content passes the same command.
+A later call site of one autonomous cycle skips a check that already passed for the identical worktree content and
+command. Reuse is keyed to content (merge base, every changed or untracked file, the command) and works only under
+``PIPELINE_STAGE_ENV_KEY``, so a standalone ``/develop`` or ``/pr`` always runs its check. DevelopStep's inner loop is
+the one in-process caller, through ``has_recorded_pass()``.
 
-Every call site records its own result from inside the ``<check> && sova
-checks record`` chain, never as a separate step: an agent in a fix loop
-typically re-runs only the failing tests, so a record outside that chain
-would claim a full-check pass for content the full check never ran against.
+A call site records its result only inside the ``<check> && sova checks record`` chain: an agent in a fix loop re-runs
+just the failing tests, so a later record would claim a full pass for content the full check never saw.
 
-Reuse is content-addressed (a hash of the merge base, the content of every
-changed or untracked file, and the check command itself) and scoped to
-autonomous pipeline invocations only via ``PIPELINE_STAGE_ENV_KEY``: a
-standalone ``/develop``, ``/simplify``, ``/review``, ``/address-pr`` or ``/pr`` invocation never sees that env var, so
-``should_skip()`` always returns False for it and the command runs its documented check: the configured fast
-check for develop, simplify, review and address-pr (their own command text, falling back to the full check when no fast
-check is configured), the full check for ``pr.md``.
-DevelopStep's inner check loop is the one in-process caller: it uses
-``has_recorded_pass()`` for its first run only, since it is itself the
-pipeline.
-
-A check's own untracked outputs (coverage reports, build artifacts) are not content it read.
-The key is therefore taken from the worktree with those paths left out: ``should_skip()``
-notes the untracked paths before the check runs, ``record_result()`` records
-every path that did not exist before it as ``excluded`` (plus the paths earlier records in the
-marker already excluded, and the outputs of the baseline run that ``seed_outputs()`` noted), and a
-later lookup leaves the same paths out for as long as they stay
-untracked. Once such a path is staged or committed it is content again and is hashed.
-
-The marker is a plain worktree-local JSON file under
-``.claude/agent-control/``, matching the convention ``sova.ipc.handoff``
-already uses for cross-process state.
+A check's own untracked outputs (coverage reports, build artifacts) are not content it read: ``record_result()`` notes
+them as ``excluded`` and later lookups leave them out, until one is staged or committed and so is content again. The
+marker is a JSON file under the worktree's ``.claude/agent-control/`` (docs/architecture/check-reuse-marker.md).
 """
 
 from __future__ import annotations
@@ -63,10 +39,8 @@ PENDING_FILENAME = "check-pending.json"
 # overwrite it, so a later call site could never reuse the full pass.
 EARLIER_RECORDS_KEPT = 3
 
-# Set by sova.core.agent_dispatch on every tool-using pipeline step's spawned
-# agent, and nowhere else: a human's own interactive Claude Code session, and
-# the dashboard's one-off start_command() spawn, both reach the AgentRuntime
-# without going through agent_dispatch.py, so neither ever sees this var.
+# Set by sova.core.agent_dispatch on a pipeline step's agent, and nowhere else: a person's own session and the
+# dashboard's start_command() never see it.
 PIPELINE_STAGE_ENV_KEY = "SOVA_PIPELINE_STAGE"
 
 
@@ -81,16 +55,8 @@ def _pending_path(cwd: Path) -> Path:
 async def _diff_base(cwd: Path) -> str | None:
     """Resolve the commit the worktree diff is taken against, or None if git cannot answer.
 
-    The merge base with the base branch, not HEAD: a diff taken against HEAD
-    changes the moment CommitStep commits already-checked work (the pending
-    diff becomes empty and HEAD moves), even though the files the check
-    command reads are byte-identical. Keying on the cumulative
-    merge-base-to-worktree diff instead makes committing, amending, and
-    rearranging commits transparent, so review.md's recorded pass is still
-    reusable by pr.md on the other side of CommitStep.
-
-    Falls back to HEAD when no base-branch ref is reachable (a worktree with
-    no remote, e.g. a fixture repo), which only narrows reuse.
+    The merge base with the base branch, not HEAD, which moves the moment CommitStep commits checked work although no
+    file changed. HEAD is used when no base-branch ref is reachable, which only narrows reuse.
     """
     head = await run("git", "rev-parse", "HEAD", cwd=cwd)
     if not head.success or not head.stdout.strip():
@@ -168,21 +134,16 @@ async def _unhashed_state(full: Path) -> str | None:
 async def _path_states(top: Path, paths: list[str], unreadable: str | None = None) -> dict[str, str] | None:
     """Each path's state by what the file holds now, or None when any state cannot be read.
 
-    *unreadable*, when given, is the state of such a path instead, so the other paths' states are still returned.
+    *unreadable*, when given, is the state of such a path instead, so the other paths' states are still returned. Each
+    path gets an explicit state, never a default:
 
-    Each path gets an explicit state, never a default:
-
-    - a regular file: its ``git hash-object`` blob (one subprocess, nothing written to the
-      object database), plus the executable bit as git's diff folds it in (a check can test it);
-      no other stat data, such as a timestamp, is ever read
-    - a symlink: its target string (``link:<target>``), which is what git tracks; hash-object
-      would follow the link, failing on a link to a directory and missing a retarget to a file
-      with identical bytes
-    - a submodule or nested repository: ``repo:<checked-out commit>`` when it has no uncommitted
-      change (a bump changes the key), else None (see _nested_repo_state())
-    - a path missing from the worktree (deleted, or renamed away): ``absent``
-    - anything else (a socket, a fifo): None, since the state cannot be read and must not hash
-      like another one
+    - a regular file: its ``git hash-object`` blob plus the executable bit, which a check can test; no other stat data
+    - a symlink: its target (``link:<target>``), since hash-object follows it: that fails on a link to a directory and
+      misses a retarget to a file with the same bytes
+    - a submodule or nested repository: ``repo:<checked-out commit>``, or None when it has uncommitted changes (see
+      _nested_repo_state())
+    - a path missing from the worktree: ``absent``
+    - anything else (a socket, a fifo): None, so it never hashes like another path
     """
     states: dict[str, str] = {}
     to_hash: list[str] = []
@@ -219,11 +180,9 @@ async def _untracked_now(cwd: Path) -> set[str] | None:
 async def snapshot_untracked(cwd: Path) -> set[str] | None:
     """The untracked paths just before a check runs, to hand to record_result() as ``pre_untracked``.
 
-    A path the check itself creates (a coverage report, a build artifact) is not content the check
-    read, and a later run rewrites it with fresh bytes. Only the paths that did not exist before
-    the run, or that an earlier record already treats as outputs, are excluded: a path that was
-    already there is never taken out of the key on the strength of its content changing. Returns
-    None when git cannot answer, which only disables that exclusion.
+    Only a path that did not exist then, or that an earlier record or seed_outputs() noted, counts as a check's output.
+    Changed content alone never excludes a path that was already there. None when git cannot answer, which only disables
+    that exclusion.
     """
     return await _untracked_now(cwd)
 
@@ -259,26 +218,11 @@ async def _tracked_fingerprint(cwd: Path) -> str | None:
 async def _content_fingerprint(cwd: Path, base: str, exclude_paths: frozenset[str] = frozenset()) -> str | None:
     """Fingerprint every file that differs from *base* or is untracked, by path and content hash.
 
-    One path set, one rule: a path is hashed by what the file holds now (see _path_states()),
-    whether git reports it as committed, staged, unstaged or untracked. Keeping those
-    sources apart would make the key depend on git's bookkeeping: a new file
-    moves from the untracked listing into the diff the moment CommitStep runs
-    ``git add``, so the same bytes would hash differently on each side and a
-    recorded pass would never be reused after a commit.
+    One set for committed, staged, unstaged and untracked paths: a new file moves from one listing to another when
+    CommitStep runs ``git add``, and the same bytes must hash the same on both sides. It covers the whole repository,
+    not *cwd*'s subtree. ``.claude/agent-control/`` is left out, or writing the marker would invalidate its own hash.
 
-    Content, not just paths: an agent that creates a file and later edits it
-    leaves the path listing identical while the file the check command reads
-    has changed.
-
-    The set covers the whole repository, not just *cwd*'s subtree: paths come from the top
-    level (see _locate()). Every ``.claude/agent-control/`` directory is excluded because writing the
-    marker there is not a worktree change: without the exclusion, recording a passing
-    result would invalidate the very hash it was recorded under on any
-    project that has not gitignored that directory.
-
-    *exclude_paths* are untracked paths a recorded check wrote itself (see record_result());
-    only a path that is still untracked is left out, so a rewrite of that output does not change the
-    key, while one that has since been staged or committed counts as content again.
+    *exclude_paths* are outputs of a recorded check (see record_result()), left out only while still untracked.
     """
     states = await _content_states(cwd, base, exclude_paths)
     if states is None:
@@ -316,19 +260,9 @@ async def worktree_path_states(cwd: Path) -> dict[str, str] | None:
 async def _compute_hash(cwd: Path, check_cmd: str, exclude_paths: frozenset[str] = frozenset()) -> str | None:
     """Hash the worktree's content and check_cmd, or None when git cannot report the state.
 
-    Covers every change source DevelopStep.validate_output() already treats
-    as "the worktree changed": committed, staged, unstaged and untracked, all
-    through _content_fingerprint(). The merge base (_diff_base()) is part of
-    the key, so a rebase onto a moved base invalidates reuse, but the position
-    of origin/main itself never does.
-    check_cmd is folded in too, so a mid-cycle change to the configured check
-    command invalidates reuse instead of serving a stale result for a
-    different command. *exclude_paths* leaves a recorded check's own outputs out.
-
-    Returns None rather than folding a failed git call's empty output into
-    the payload: a hash built from a partial answer can collide with another
-    worktree's, so "could not determine the state" must never read as "the
-    state matches" (AGENTS.md, "Failure must not look like success").
+    The merge base is part of the key, so a rebase invalidates reuse; origin/main's own position is not. None rather
+    than a hash of a partial answer, which could match another worktree's: "could not determine the state" must never
+    read as "the state matches".
     """
     base = await _diff_base(cwd)
     if base is None:
@@ -377,15 +311,10 @@ def is_pipeline_dispatch() -> bool:
 
 
 async def should_skip(cwd: Path, check_cmd: str) -> bool:
-    """Return True when an identical check already passed earlier in this cycle.
+    """Return True when an identical check already passed earlier in this cycle; always False outside the pipeline.
 
-    Always False outside an autonomous pipeline dispatch (see
-    is_pipeline_dispatch()), and False for a failed or hash-mismatched
-    marker: only a marker recorded as passed, for this exact worktree
-    content and check command, is ever reused.
-
-    A miss means the caller is about to run the check, so the untracked paths
-    are noted first (see PENDING_FILENAME) for the record call chained after it.
+    On a miss the caller is about to run the check, so the untracked paths are noted first (see PENDING_FILENAME) for
+    the record call chained after it.
     """
     if not is_pipeline_dispatch():
         return False
@@ -400,14 +329,9 @@ async def should_skip(cwd: Path, check_cmd: str) -> bool:
 async def has_recorded_pass(cwd: Path, check_cmd: str) -> bool:
     """Return True when a pass is recorded for this exact worktree content and check command.
 
-    The content-hash lookup behind should_skip(), without its pipeline-dispatch
-    gate: DevelopStep's own process never has PIPELINE_STAGE_ENV_KEY (only the
-    agents it dispatches do), yet its inner loop re-runs the full check that a
-    later call site, or its own earlier run, already recorded a pass for.
-
-    Each record is compared on its own terms: the untracked outputs its check
-    wrote (``excluded``) are left out of the current content too, so rewriting a
-    coverage report after the run does not turn a hit into a miss.
+    should_skip()'s lookup without its pipeline gate, for DevelopStep's own process, which never has
+    PIPELINE_STAGE_ENV_KEY. Each record's ``excluded`` outputs are left out of the current content too, so a rewritten
+    coverage report does not turn a hit into a miss.
     """
     return await _matching_pass(cwd, check_cmd) is not None
 
@@ -469,10 +393,9 @@ async def _write_pending(cwd: Path, check_cmd: str) -> None:
 async def _take_pending(cwd: Path, check_cmd: str) -> set[str] | None:
     """Consume the pending note: the pre-check untracked state when it is still valid for *check_cmd*, else None.
 
-    Single use, so a later record call without its own should_skip() never inherits
-    an old note and treats a file an agent created since as a check output. Valid only while the
-    tracked state is the one the note was written under: a note from a failed run, followed by a
-    code fix, is discarded.
+    Single use, so a later record call never inherits an old note and takes a file an agent created since for a check
+    output. Valid only while the tracked state is the one it was written under: a code fix after a failed run discards
+    it.
     """
     content = read_text_or_none(_pending_path(cwd))
     try:
@@ -508,31 +431,18 @@ async def record_result(
 ) -> bool:
     """Persist the outcome of a check run, keyed to the worktree state that produced it.
 
-    *pre_untracked* is the set of untracked paths from just before the check ran
-    (snapshot_untracked(), or the note should_skip() left for the CLI call). A path
-    untracked now that did not exist then was created by the check and is recorded as
-    ``excluded``, together with the paths earlier records in the marker excluded and the
-    paths seed_outputs() noted from the baseline run (an output of an earlier check that this
-    one rewrites or leaves alone is still an output), so a later rewrite of it (a coverage
-    report, a build stamp) does not change the key. A path that
-    existed before the run is never excluded on the strength of its content changing: a
-    formatter that rewrites a source file the agent created must not take it out of the key.
-    An output that predates every record and was not seeded only costs a later reuse. Without a snapshot
-    nothing is excluded, which only narrows reuse.
+    *pre_untracked* is the set of untracked paths from just before the run. A path untracked now that is not in it was
+    created by the check and is recorded as ``excluded``, with the paths earlier records and seed_outputs() noted. A
+    path that existed before is never excluded for its changed content: a formatter that rewrites a source file the
+    agent created must not take it out of the key. Without a snapshot nothing is excluded, which only narrows reuse.
 
-    *use_pending* is True only for the CLI call, which reads the note should_skip() left.
-    An in-process caller passes False: when its own snapshot failed it means "exclude
-    nothing", and must not consume a note left for another call.
+    *use_pending* is True only for the CLI call, which reads the note should_skip() left. An in-process caller whose own
+    snapshot failed means "exclude nothing" and must not consume another call's note.
 
-    A new entry supersedes every earlier one for the same command whose content hash it
-    matches, however that earlier entry's exclusions were chosen: the latest word on a
-    command and content wins, so a later failure cannot be outvoted by an older pass.
-
-    Returns whether the marker was written. Recording is advisory: an
-    unhashable worktree or an unwritable marker path only costs a later call
-    site its reuse, so neither is raised at the caller (``sova checks
-    record`` runs chained after the real check command, and a non-zero exit
-    there would report a passing check as a failing one).
+    A new entry replaces every earlier one for the same command whose content hash it matches, so an older pass never
+    outvotes a later failure. Returns whether the marker was written. Recording is advisory and never raises:
+    ``sova checks record`` runs chained after the real check, and a failure there would report a passing check as a
+    failing one.
     """
     if pre_untracked is None and use_pending:
         pre_untracked = await _take_pending(cwd, check_cmd)
@@ -590,11 +500,9 @@ async def record_result(
 async def seed_outputs(cwd: Path, pre_untracked: set[str] | None) -> bool:
     """Note the untracked paths a run created since *pre_untracked*, as outputs every later record carries.
 
-    CaptureBaselineStep runs the project's test suite before any record exists. What it leaves
-    untracked (a coverage report, a build stamp) is output the later checks rewrite with fresh
-    bytes, so without this a path that predates the first record would sit in every key and
-    each check run would change it. Advisory: returns whether anything was written, and a failure
-    only costs a later reuse.
+    For CaptureBaselineStep's test run, which comes before any record: what it leaves (a coverage report) would
+    otherwise sit in every key and change with each check run. Advisory: returns whether anything was written, and a
+    failure only costs a later reuse.
     """
     if pre_untracked is None:
         return False
@@ -616,12 +524,10 @@ async def seed_outputs(cwd: Path, pre_untracked: set[str] | None) -> bool:
 
 
 def clear_marker(cwd: Path) -> None:
-    """Remove a worktree's marker and pending note so a worktree reused across cycles never inherits a stale one.
+    """Remove a worktree's marker and pending note, so a worktree reused across cycles never inherits a stale one.
 
-    Non-fatal: both call sites are pipeline steps whose own job (creating the
-    worktree, capturing the baseline) must not fail because an advisory
-    marker could not be deleted. A surviving marker still has to match the
-    content hash before it is ever reused.
+    Non-fatal: both callers are steps whose own job must not fail over an advisory marker, and a surviving one still has
+    to match the content hash.
     """
     try:
         _marker_path(cwd).unlink(missing_ok=True)

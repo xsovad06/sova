@@ -1,11 +1,7 @@
 """Shared diagnostic checks for `sova doctor` and the dashboard health panel.
 
-Every check function returns one or more DiagnosticCheck rows. run_all_checks()
-runs them all, in the order `sova doctor` has always used, and never raises:
-the checks that reach out to config, the database or a provider catch their own
-exceptions, and `_guarded()` is the backstop for the rest (the plain
-`shutil.which`/`Path` ones), so a single broken check costs one failed row
-rather than the whole report.
+Every check returns one or more DiagnosticCheck rows. run_all_checks() runs them in a fixed order and never raises: a
+check that breaks costs one failed row, not the whole report.
 """
 
 from __future__ import annotations
@@ -53,10 +49,8 @@ _EMPTY = "(empty)"
 _CLAUDE_DIR = ".claude"
 _DB_FILENAME = "sova.db"
 
-# Check-row labels that a check function and run_all_checks()'s _guarded()
-# call both have to name: the label _guarded() reports a crashed check under
-# has to be the same row the check itself would have produced, or a failure
-# shows up as an unfamiliar extra row instead of the check that broke.
+# Labels a check and its _guarded() call in run_all_checks() both name, so a crashed check is reported under its own row
+# instead of an unfamiliar extra one.
 _LABEL_GIT_IDENTITY = "git identity"
 _LABEL_GH_CLI = "gh CLI"
 _LABEL_CLAUDE_CLI = "claude CLI"
@@ -272,13 +266,11 @@ def _drifted_packages(locked: dict[str, set[str]]) -> tuple[list[str], int]:
 def _check_dependency_lock(lock_path: Path = _SOURCE_LOCK) -> list[DiagnosticCheck]:
     """Warn when an installed package's version is not the one SOVA's uv.lock pins.
 
-    CI installs exactly the locked versions (``make sync`` does the same locally), so an environment that
-    drifted from the lock is testing different code than CI. Only packages that are both installed and in
-    the lock are compared, and of those only the ones ``make sync`` installs (the core dependencies and the
-    dev extra), so a package that only another extra locks, or an unrelated system package, never warns
-    with no fix. A package the lock resolves differently per platform has several entries, and matching
-    any of them counts. No lock file (a wheel install) means no row: there is nothing to compare.
-    A lock that exists but cannot be read is a warning, not that silence.
+    An environment that drifted from the lock tests different code than CI. Only what ``make sync`` installs (the core
+    dependencies and the dev extra) is compared, so no other package warns without a fix. A package the lock resolves
+    per platform has several entries, and matching any of them counts.
+
+    No lock file (a wheel install) means no row; a lock that cannot be read is a warning.
     """
     if not lock_path.is_file():
         return []
@@ -427,10 +419,8 @@ def _pip_upgrade_advice(requirements: list[Requirement]) -> str:
 def _check_core_dependency_floors(pyproject_path: Path = _SOURCE_PYPROJECT) -> list[DiagnosticCheck]:
     """Fail when an installed core dependency is missing or below the floor SOVA declares for it.
 
-    Required, unlike the lock drift warning: a ``git pull`` that raised a floor, without ``make sync``, leaves the
-    server importing a package older than the code needs, which fails at run time on whichever path first uses it.
-    The fix is ``make sync`` in a checkout, and a pip upgrade of the unmet requirements in a wheel install. A
-    requirement that cannot be parsed fails too (its floor cannot be checked), with advice to fix that entry.
+    Required, unlike the lock drift warning: after a ``git pull`` that raised a floor, the server fails at run time on
+    whichever path first uses the old package. A requirement that cannot be parsed fails too.
     """
     declared, from_checkout = _declared_core_requirements(pyproject_path)
     if declared is None:
@@ -569,13 +559,9 @@ def _check_jira_config(cfg: ProjectConfig) -> list[DiagnosticCheck]:
 
 
 def _check_ldap_config(cfg: ProjectConfig) -> list[DiagnosticCheck]:
-    """Warn when LDAP is enabled but a directory setting it needs is empty.
+    """Warn when LDAP is enabled but lacks a directory setting it needs, or the optional ``ldap3`` package.
 
-    The directory has no default, so an enabled config without ``ldap.server`` or
-    ``ldap.base_dn`` builds no client, and ``ldap.team_mapping`` without
-    ``ldap.group_base_dn`` resolves no owner. The optional ``ldap3`` package must also be
-    importable, or no client is built. None of these fails a run, so the only other sign is a
-    log line. Nothing is reported while LDAP is disabled.
+    Without them no client is built or no owner resolved, which fails no run, so the only other sign is a log line.
     """
     ldap = cfg.ldap
     if not ldap.enabled:
@@ -606,10 +592,8 @@ async def _check_llm_provider(project_dir: Path) -> list[DiagnosticCheck]:
         try:
             provider = create_provider(cfg.llm, project_dir)
         except ValueError as exc:
-            # Only ValueError from create_provider (unknown provider type).
-            # pydantic.ValidationError also inherits ValueError in v2 but
-            # load_config() is called outside this inner try, so it won't
-            # be caught here.
+            # An unknown provider type. load_config() runs outside this inner try, so its ValidationError (also a
+            # ValueError) does not land here.
             checks.append(DiagnosticCheck(_LABEL_LLM_PROVIDER, False, str(exc), True))
             return checks
 
@@ -620,10 +604,9 @@ async def _check_llm_provider(project_dir: Path) -> list[DiagnosticCheck]:
     return checks
 
 
-# Files beside the database that share its ``sova.db`` prefix but hold no secrets: the migration lock and the
-# pending-migration record (sova/db/session.py), and the settings stamp with its temporary replacement
-# (sova/config/db_loader.py, ``<stamp>.<pid>.<thread>.tmp``). Exact names and one exact pattern, so a hand-made
-# copy whose name merely contains one of them (``sova.db.settings-stamp-backup``) is still checked.
+# Files that share the database's ``sova.db`` prefix but hold no secrets: the migration lock and pending-migration
+# record (sova/db/session.py), and the settings stamp with its temporary replacement (sova/config/db_loader.py). Exact
+# names and one exact pattern, so a hand-made copy such as ``sova.db.settings-stamp-backup`` is still checked.
 _NON_SECRET_DB_FILE_NAMES = frozenset({"sova.db.migrate.lock", "sova.db.migrate.pending", "sova.db.settings-stamp"})
 _NON_SECRET_DB_FILE_PATTERN = re.compile(r"sova\.db\.settings-stamp\.\d+\.\d+\.tmp")
 
@@ -636,16 +619,12 @@ def _is_non_secret_db_file(name: str) -> bool:
 def _check_database_file_modes(project_dir: Path) -> list[DiagnosticCheck]:
     """Warn about each ``.claude/sova.db*`` file whose permission bits are not exactly 0600.
 
-    The database, its ``-wal``/``-shm`` sidecars and every backup copy carry the secret-typed settings as
-    plaintext rows protected by file mode only (SECURITY.md). SOVA creates the database, the sidecars and its
-    own backups at 0600, but a hand-made copy keeps whatever mode its creator gave it. Advisory: doctor never
-    chmods. Silent when every file is 0600, when there is none (no ``.claude`` directory either), for a file that
-    vanishes between the listing and the ``stat()``, and on Windows, where the POSIX mode bits are not enforced.
-    A ``.claude`` directory that cannot be listed is a warning row, never a clean scan. ``stat()`` follows a symlink,
-    so a link is judged by the file it points to. The migration lock and the settings stamp SOVA keeps beside
-    the database share its name prefix but hold no secrets and are created at the umask's mode, so they are
-    skipped. A linked worktree reads the primary checkout's database (``owning_config_dir``), so that is the
-    directory scanned.
+    The database, its sidecars and every copy hold the secret settings as plaintext, and a hand-made copy keeps its
+    creator's mode (SECURITY.md). Advisory: doctor never chmods. The files that hold no secrets are skipped, and so is
+    Windows, which does not enforce the mode bits.
+
+    A ``.claude`` directory that cannot be listed is a warning row, never a clean scan. ``stat()`` follows a symlink, so
+    a link is judged by its target. A linked worktree uses the primary checkout's database, so that one is scanned.
     """
     if sys.platform == "win32":
         return []
@@ -683,9 +662,8 @@ def _check_database_file_modes(project_dir: Path) -> list[DiagnosticCheck]:
 
 
 # Secret-bearing files SOVA writes under ``.claude/``, probed by name so a missing ignore rule is reported before the
-# file first exists: the database and its sidecars, the pre-migration and manual backups (sova/db/session.py), the
-# daily and pre-restore backups (sova/db/backup.py) and the MCP token secret (sova/runs/mcp_token.py). Literal names
-# rather than the suffix constants, which would be an upward import; tests/test_diagnostics.py pins them to those.
+# file first exists. Literal names, since the suffix constants in sova/db and sova/runs would be an upward import;
+# tests/test_diagnostics.py pins them to those.
 _SECRET_FILE_PROBES = (
     _DB_FILENAME,
     "sova.db-wal",
@@ -768,12 +746,12 @@ def _git_failure(subcommand: str, result: ShellResult | str) -> list[DiagnosticC
 async def _check_secret_files_ignored(project_dir: Path) -> list[DiagnosticCheck]:
     """Warn about each secret-bearing ``.claude/`` file git does not ignore, and each one git tracks.
 
-    The candidates are the fixed probe names (``git check-ignore`` matches a path that does not exist yet, so a
-    missing rule is caught before the first daily backup) plus every existing ``sova.db*`` file, less the
-    secret-free lock, pending-migration record and settings stamp. ``--no-index`` judges a tracked file by the
-    ignore rules alone, so a tracked file an ignore rule covers gets only the tracked row. A linked worktree uses
-    the owning checkout's database (``owning_config_dir``), so that checkout is probed. Advisory: doctor never
-    edits ignore files or the index. No row outside a git work tree; one warning row when any git call fails.
+    The candidates are the fixed probe names (``git check-ignore`` matches a path that does not exist yet) plus every
+    existing ``sova.db*`` file that holds secrets. ``--no-index`` judges a tracked file by the ignore rules alone, so
+    one a rule covers gets only the tracked row. A linked worktree uses the owning checkout's database, so that one is
+    probed. Advisory: doctor never edits ignore files or the index (SECURITY.md).
+
+    No row outside a git work tree; one warning row when any git call fails.
     """
     from sova.config.loader import owning_config_dir
 
@@ -846,13 +824,9 @@ def _secret_file_rows(candidates: set[str], ignored: set[str], tracked: set[str]
 
 
 def _check_keyring_secrets(project_dir: Path) -> list[DiagnosticCheck]:
-    """Report a sentinel-without-entry mismatch for any keyring-backed secret.
+    """Report each secret whose database value points to the OS keychain where no entry can be read back.
 
-    Only emits a row when something is actionable: a secret's database value
-    is the keyring sentinel but no matching OS keychain entry can be read
-    back (deleted from the keychain, or the database was copied to another
-    machine without it). A healthy resolution (or a secret that was never
-    moved to the keyring) is silent.
+    The entry was deleted, or the database was copied to another machine without it. A healthy secret gets no row.
     """
     checks: list[DiagnosticCheck] = []
     try:
@@ -864,12 +838,9 @@ def _check_keyring_secrets(project_dir: Path) -> list[DiagnosticCheck]:
         for key, location in get_secret_locations(project_dir).items():
             if location != "keyring":
                 continue
-            # Secrets are written to the per-(project, provider) scoped name
-            # (see scoped_secret_name()), not the bare key: a bare-key lookup
-            # here would only ever find the legacy unscoped entry, reporting
-            # a mismatch for every secret resolved through the scoped path
-            # even though it resolves correctly. A key with a fixed scope (the
-            # ntfy token) does not depend on the LLM provider.
+            # Secrets are stored under the scoped name, so a lookup by the bare key alone finds only a legacy entry and
+            # would report a mismatch for each one. A key with a fixed scope (the ntfy token) does not depend on the
+            # provider.
             scope = keyring_store.fixed_scope(key) or cfg.llm.provider
             scoped = keyring_store.scoped_secret_name(key, project_dir, scope)
             if keyring_store.get_secret(scoped) or keyring_store.get_secret(key):
@@ -932,11 +903,7 @@ async def _check_ollama(project_dir: Path) -> list[DiagnosticCheck]:
         from sova.config.loader import load_config
 
         cfg = load_config(project_dir)
-        # Aliases and the direct model fields are scanned alongside routing:
-        # provider = "ollama" is the first-class way to point straight at a
-        # local model via llm.model/llm.fallback_model (no routing entry
-        # needed), so checking routing alone would report "no ollama models"
-        # on exactly that deployment shape.
+        # Not routing alone: provider = "ollama" may name its local model in llm.model or llm.fallback_model only.
         configured = [
             *cfg.llm.routing.values(),
             *cfg.llm.model_aliases.values(),
@@ -989,10 +956,9 @@ async def _check_ollama(project_dir: Path) -> list[DiagnosticCheck]:
 def _configured_model_fields_by_layer(cfg: ProjectConfig) -> tuple[dict[str, str], dict[str, str]]:
     """Split ``configured_model_fields()`` into fields llm.provider serves and the runtime's own pins.
 
-    ``agent.model`` and ``agent.fallback_models`` stay on the provider side: every text-only step
-    (create_pr, commit, refresh_pr_body) sends them through ``select_model()`` to llm.provider.
-    ``conflict_resolution.models`` is left out: rebase consensus builds its own LiteLLM provider per
-    entry, so llm.provider's catalog says nothing about whether those IDs exist.
+    ``agent.model`` and ``agent.fallback_models`` are on the provider side: every text-only step sends them through
+    ``select_model()``. ``conflict_resolution.models`` is left out: rebase consensus builds its own LiteLLM provider per
+    entry, so llm.provider's catalog says nothing about those IDs.
     """
     llm: dict[str, str] = {}
     runtime: dict[str, str] = {}
@@ -1078,13 +1044,11 @@ def _catalog_lookups(model: str) -> list[str]:
 def _provider_model(value: str, llm: LLMConfig, *, follow_aliases: bool = True) -> str:
     """Return the ID llm.provider receives for *value*: client-side alias resolution, then the provider's own.
 
-    ``follow_aliases=False`` skips the ``llm.model_aliases`` lookup and keeps only the tier correction
-    and provider normalization: an alias target is the value a field is *mapped to*, and the real resolver
-    never takes a second alias hop from it.
+    ``follow_aliases=False`` skips ``llm.model_aliases``, for a value that is itself an alias target: the real resolver
+    never takes a second hop.
 
-    ``AnthropicAPIProvider.invoke()`` runs ``normalize_model_name()`` (``resolve_model_alias``) after
-    ``resolve_alias()``, so a bare tier such as ``sonnet`` works there even when ``resolve_alias()``
-    left it unexpanded (a mapped alias, or ``llm.resolve_tier_aliases = false``).
+    The Anthropic provider resolves a bare tier after ``resolve_alias()``, so ``sonnet`` works there even when that left
+    it unexpanded.
     """
     from sova.llm.client import resolve_alias
     from sova.llm.models import resolve_model_alias
@@ -1154,10 +1118,8 @@ def _configured_model_row(
 async def _check_configured_models(project_dir: Path) -> list[DiagnosticCheck]:
     """Warn about configured model IDs absent from a discovered catalog, never about unverifiable ones.
 
-    One row per field a real catalog settles, warn-level when the ID is missing. Fields no catalog can
-    settle (curated or unreachable layer, transient failure, another backend's ID) share one
-    informational row, so a deployment whose provider cannot enumerate sees one note rather than a
-    warning per field. A backend-scoped alias inactive on this backend is never used, so it gets no row.
+    The fields no catalog can settle share one informational row, so a provider that cannot enumerate its models costs
+    one note, not a warning per field. A backend-scoped alias inactive on this backend is never used and gets no row.
     """
     from sova.config.loader import load_config
     from sova.llm.client import resolve_bare_tier_for_provider
@@ -1235,13 +1197,8 @@ async def _check_agent_runtime(project_dir: Path) -> list[DiagnosticCheck]:
             problem = runtime.sandbox_problem(detail)
             checks.append(DiagnosticCheck("agent sandbox", problem is None, problem or "ready", False))
 
-        # agent.max_budget is gt=0-validated (always positive), so every
-        # pipeline step's dispatch_command()/dispatch_prompt() call passes a
-        # non-None max_budget_usd. CodexRuntime.spawn() refuses that outright
-        # unless this flag is set, which otherwise only surfaces mid-pipeline
-        # on the first tool-using step, after create_worktree/capture_baseline
-        # have already done their setup work. Surfacing it here lets the
-        # operator fix it before ever starting a run.
+        # agent.max_budget is always positive, so every tool-using step passes a budget, which CodexRuntime.spawn()
+        # refuses without this flag. Said here, before a run has set up its worktree for nothing.
         if runtime_type == "codex" and not cfg.codex.allow_unenforced_budget:
             checks.append(
                 DiagnosticCheck(
@@ -1258,13 +1215,9 @@ async def _check_agent_runtime(project_dir: Path) -> list[DiagnosticCheck]:
 
 
 async def _check_awareness_providers(project_dir: Path) -> list[DiagnosticCheck]:
-    """Check configured awareness provider health (Gmail, Calendar, etc.).
+    """Check configured awareness provider health (Gmail, Calendar, etc.); no rows while awareness is disabled.
 
-    Skipped entirely when awareness.enabled is false, so projects that
-    don't use the subsystem see no noise. A provider name in config that
-    isn't in the registry (e.g. its optional dependency isn't installed)
-    is reported separately from providers that instantiated but can't
-    reach their source.
+    A configured name that is not in the registry is reported apart from a provider that cannot reach its source.
     """
     checks: list[DiagnosticCheck] = []
     try:
@@ -1286,10 +1239,7 @@ async def _check_awareness_providers(project_dir: Path) -> list[DiagnosticCheck]
                 detail = "unavailable: unknown name, missing optional dependency, or init failed"
                 checks.append(DiagnosticCheck(f"awareness: {name}", False, detail, False))
 
-        # Concurrent with per-provider isolation, mirroring
-        # dashboard/services/awareness_service.py:get_provider_statuses(). Each
-        # check is time-boxed so one hung provider (e.g. a stalled Gmail or
-        # Calendar network call) can't block the caller indefinitely.
+        # Each check is time-boxed, so one hung provider (a stalled Gmail or Calendar call) cannot block the caller.
         results = await asyncio.gather(
             *(asyncio.wait_for(p.health_check(), timeout=_AWARENESS_HEALTH_CHECK_TIMEOUT) for p in providers),
             return_exceptions=True,
@@ -1356,13 +1306,10 @@ def _check_install_completeness(project_dir: Path) -> list[DiagnosticCheck]:
 
 
 def _check_settings_hooks(settings_path: Path) -> DiagnosticCheck:
-    """Flag hook entries that make Claude Code ignore the whole settings.json.
+    """Flag hook entries that make Claude Code ignore the whole settings.json, permissions included.
 
-    Every entry under a hook event must be ``{"matcher": ..., "hooks": [...]}``;
-    a single entry without a ``hooks`` list makes Claude Code drop the file,
-    permissions included. SOVA's RTK injection used to write its entry that
-    way, and ``sova install --update`` now rewrites it; any other entry needs a
-    hand edit.
+    One entry under a hook event without a ``hooks`` list is enough. ``sova install --update`` rewrites the RTK entry
+    SOVA used to write that way; any other needs a hand edit.
     """
     name = "settings hooks"
     if not settings_path.is_file():
@@ -1398,11 +1345,8 @@ def _check_settings_hooks(settings_path: Path) -> DiagnosticCheck:
 async def _check_database_schema(project_dir: Path) -> list[DiagnosticCheck]:
     """Compare the project database's alembic revision with the migration head.
 
-    Warning-level, never required: ``init_db()`` migrates a database that is
-    behind on the next server start, so drift here is worth surfacing but does
-    not stop SOVA from working. A project with no database file yields no row,
-    since the "database" check in ``_check_install_completeness`` already reports
-    that and a schema comparison against nothing would only duplicate it.
+    Warning-level, never required: ``init_db()`` migrates a database that is behind on the next server start. No
+    database file means no row, since ``_check_install_completeness`` already reports that.
     """
     checks: list[DiagnosticCheck] = []
     try:
@@ -1437,16 +1381,8 @@ async def _check_database_schema(project_dir: Path) -> list[DiagnosticCheck]:
 async def _guarded(label: str, check: Callable[..., Any], *args: Any) -> list[DiagnosticCheck]:
     """Run one check, turning an unexpected raise into a single failed row.
 
-    Most checks already catch their own failures, but the ones that only touch
-    `shutil.which`/`platform`/`Path` carry no internal guard, so an OSError
-    reading the project dir (or a bug in a check) would otherwise abort the
-    whole report: a traceback instead of the `sova doctor` table, and every
-    other check's result lost on the dashboard panel. Reported as optional,
-    matching what the self-guarding checks do on their own error paths, so a
-    broken check never fails `sova doctor` with exit code 1.
-
-    CancelledError and KeyboardInterrupt derive from BaseException, so they
-    keep propagating rather than being recorded as a check failure.
+    The row is optional, as the checks' own error paths report, so a broken check never fails `sova doctor` with exit
+    code 1. CancelledError and KeyboardInterrupt are no ``Exception`` and keep propagating.
     """
     try:
         result = check(*args)
@@ -1535,11 +1471,9 @@ def claude_model_references(cfg: ProjectConfig, *, include_runtime_fields: bool 
 async def _check_openai_models(project_dir: Path) -> list[DiagnosticCheck]:
     """With ``llm.provider = "openai"``, warn about model fields that name a non-OpenAI model.
 
-    Under a Codex runtime every model field is checked. Under any other runtime the runtime-consumed fields
-    (``agent.model``, ``agent.fallback_models``, ``roles.developer_runtime_model``) name that runtime's own
-    models, so a mixed setup (OpenAI for text calls, the default runtime for tool steps) is not failed for
-    them: the row passes with a note that the tool steps spawn that runtime, and fails only on the fields
-    the OpenAI provider itself must serve.
+    Under any runtime but Codex, the fields that runtime reads (``agent.model``, ``agent.fallback_models``,
+    ``roles.developer_runtime_model``) name its own models, so a mixed setup passes with a note and fails only on the
+    fields the OpenAI provider itself must serve.
     """
     from sova.config.loader import load_config
 

@@ -10,11 +10,8 @@ from pathlib import Path
 from sova.utils.logging import get_logger
 
 log = get_logger(component="utils.rtk")
-# No warning in this module passes ``exc_info=True``: settings.json can hold an ``env`` block with credentials, and
-# these frames hold its raw text (``json.loads``) or parsed content (``data``), which a renderer that shows frame
-# locals (rich's, outside the fallback configured in ``sova/utils/logging.py``) would print. A
-# ``UnicodeDecodeError`` also carries the whole undecodable file in ``.object``. ``str(exc)`` names the cause
-# (the OS error, or the byte and position) without those values.
+# No warning in this module passes ``exc_info=True``: settings.json can hold credentials, which a renderer that shows
+# frame locals would print (see ``sova/utils/permissions.py``).
 
 _RTK_COMMAND = "rtk hook claude"
 _LEGACY_RTK_COMMAND = "rtk"
@@ -52,11 +49,8 @@ def is_rtk_available() -> bool:
 def inject_rtk_hook(claude_dir: Path) -> bool:
     """Inject the RTK PreToolUse hook into .claude/settings.json.
 
-    Uses read-modify-write with dedup to avoid destroying user config.
-    Rewrites flat RTK entries into the matcher format in place and upgrades
-    legacy ``"rtk"`` entries to ``"rtk hook claude"``; other entries are left
-    untouched. Returns True if the hook was added, rewritten or upgraded,
-    False if already current or error.
+    A flat RTK entry is rewritten into the matcher format and a legacy ``"rtk"`` command upgraded; other entries are
+    left untouched. Returns True if the file changed, False if already current or on error.
     """
     settings_path = claude_dir / "settings.json"
 
@@ -103,10 +97,8 @@ def inject_rtk_hook(claude_dir: Path) -> bool:
 def remove_rtk_hook(claude_dir: Path) -> HookRemovalResult:
     """Remove the RTK PreToolUse hook from .claude/settings.json.
 
-    Returns REMOVED if a hook was removed, NOT_FOUND if settings.json is absent, malformed or has no
-    RTK entry, and ERROR if settings.json could not be read as UTF-8 or the edited file could not be
-    written: the hook may well still be in it, and reporting NOT_FOUND would let an uninstall claim
-    there was nothing to remove.
+    NOT_FOUND also covers a missing or malformed file. ERROR means the file could not be read as UTF-8 or written, so
+    the hook may still be in it, and an uninstall must not claim there was nothing to remove.
     """
     settings_path = claude_dir / "settings.json"
 
@@ -157,12 +149,10 @@ def _is_flat_rtk_entry(hook: dict) -> bool:
 
 
 def _nest_flat_entries(entries: list) -> bool:
-    """Rewrite flat RTK entries into the matcher format, keeping exactly one RTK entry.
+    """Rewrite flat RTK entries into the matcher format; True if any was rewritten or dropped.
 
-    The first flat entry is wrapped in place, keeping any keys the user added
-    (``timeout``, their own ``matcher``), unless a nested RTK entry already
-    exists; every other flat RTK entry is dropped, since a duplicate would run
-    the hook twice. Returns True if any entry was rewritten or dropped.
+    Exactly one RTK entry is kept, since a duplicate would run the hook twice: the first flat one, with any keys the
+    user added (``timeout``, their own ``matcher``), unless a nested one already exists.
     """
     flat_indexes = [index for index, entry in enumerate(entries) if _is_flat_rtk_entry(entry)]
     if not flat_indexes:

@@ -8,19 +8,11 @@ _FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})")
 
 
 def mask_fenced_blocks(text: str) -> str:
-    """Replace fenced code block contents with spaces, preserving byte offsets.
+    """Replace fenced code block contents with spaces, keeping every character position.
 
-    Each character inside a fenced block is replaced with a space (newlines kept)
-    so that character positions in the masked text map 1:1 to the original.
-    Invariant depended on by every caller: ``len(_strip_fenced_blocks(text)) ==
-    len(text)`` always, since masking never adds, removes, or reorders lines or
-    characters, only overwrites some of them with spaces. Callers that find an
-    offset on the masked copy may use it to slice the original text directly.
+    The result always has the length of *text*, so a caller may use an offset found in it to slice the original.
 
-    Follows the GFM fenced-code-block rules: both backtick and tilde fences are
-    recognized, and a closing fence must use the same character as the opener
-    and be at least as long (so a fence opened with four backticks is not
-    closed by an inner line of exactly three).
+    Follows GFM: backtick and tilde fences, closed by the same character at least as long as the opener.
     """
     lines = text.split("\n")
     flags, _ = _scan_fences(lines)
@@ -60,11 +52,9 @@ def fenced_line_flags(lines: list[str]) -> list[bool]:
 def close_unterminated_fence(text: str) -> str:
     """Append a closing fence when *text* ends inside a fenced code block.
 
-    Anything appended after an unterminated fence renders as code, and every helper
-    here masks it, so a section added after one is invisible to both GitHub and
-    :func:`upsert_section`. Text whose fences all close is returned unchanged. The closing
-    fence keeps the opener's indentation: a column-0 line would end a list item, and so the
-    fence in it, leaving the appended fence to open a new block that swallows what follows.
+    Anything appended after an open fence renders as code, and every helper here masks it. The closing fence keeps the
+    opener's indentation: at column 0 it would end a list item, and the fence in it, and so open a new block that
+    swallows what follows.
     """
     _, opener = _scan_fences(text.split("\n"))
     if not opener:
@@ -100,14 +90,8 @@ def section_span(text: str, heading: str, *, ignore_case: bool = False) -> tuple
 def extract_section(text: str, heading: str, *, ignore_case: bool = False) -> str:
     """Extract the content of a markdown section (between ## heading and next ## or EOF).
 
-    Ignores ``## `` lines inside fenced code blocks so they are not treated as
-    section boundaries. Whitespace between ``##`` and *heading* is tolerated
-    unconditionally (e.g. ``##  Acceptance Criteria``); ``ignore_case=True``
-    additionally matches *heading* case-insensitively, for a heading whose
-    exact casing in source documents is not guaranteed. The separator uses
-    ``[ \\t]+`` rather than ``\\s+``: under ``re.MULTILINE``, ``\\s`` also
-    matches a newline, which would let a bare ``##`` line borrow the next
-    line's text as its heading.
+    ``## `` lines inside fenced code blocks are no boundary. The separator is ``[ \\t]+``, not ``\\s+``, which also
+    matches a newline and would let a bare ``##`` line borrow the next line as its heading.
     """
     span = section_span(text, heading, ignore_case=ignore_case)
     if span is None:
@@ -127,12 +111,9 @@ def replace_section_body(text: str, span: tuple[int, int], content: str) -> str:
 
 
 def upsert_section(text: str, heading: str, content: str) -> str:
-    """Insert or replace a ``## heading`` section with *content*.
+    """Replace the body of a ``## heading`` section with *content*, or append the section when there is none.
 
-    If the heading already exists, its body (up to the next ``## `` heading or
-    EOF) is replaced in place, making repeated calls idempotent. Otherwise the
-    section is appended to the end. Boundaries come from :func:`section_span`,
-    so the helpers always agree on what counts as the same heading.
+    Boundaries come from :func:`section_span`, so the helpers agree on what counts as the same heading.
     """
     span = section_span(text, heading)
     if span is None:
@@ -144,11 +125,10 @@ def upsert_section(text: str, heading: str, content: str) -> str:
 def _strip_glued_closing_fence(line: str, width: int) -> str:
     """Drop a closing fence run glued to the end of *line*, leaving an inline code span's delimiters alone.
 
-    The run must be at least *width* backticks, the opening fence's length. A line with an even number of such
-    runs ends in an inline code span that already closed itself, so its last run is not a fence. When the text
-    before the trailing run leaves a span open (an odd number of backtick runs), the span's own closing delimiter
-    is part of that trailing run: ``use `x````` under a three-backtick opener is ``use `x`` plus a fence, so
-    only the fence is dropped.
+    The run must be at least *width* backticks, the opening fence's length. An even number of such runs means the line
+    ends in a closed inline span, not a fence. An odd number of backtick runs before the last one leaves a span open,
+    whose own closing delimiter is part of that run: ``use `x````` under a three-backtick opener is ``use `x`` plus a
+    fence, so only the fence is dropped.
     """
     runs = re.findall(rf"`{{{width},}}", line)
     if len(runs) % 2 == 0 or not line.endswith("`" * width):
@@ -170,10 +150,9 @@ _ONE_LINE_INFO_STRING_RE = re.compile(r"[A-Za-z][\w+-]*(?=[\[{])|(?i:jsonc?|json
 def strip_code_fences(text: str) -> str:
     """Strip leading/trailing markdown code fences if present.
 
-    A last line that is only backticks (three or more) closes the wrapper whatever width the opener had, as
-    the strip always did: LLMs mismatch fence lengths, and a stray closing line would otherwise reach harden,
-    spec and PR-body output. The closing run has to be at least as long as the opening one only where that
-    disambiguates, for a fence glued to the end of a content line (a four-backtick wrapper loses all four).
+    A last line of only backticks (three or more) closes the wrapper whatever width the opener had: LLMs mismatch fence
+    lengths, and a stray closing line would reach the output. The width counts only for a fence glued to the end of a
+    content line (a four-backtick wrapper loses all four).
     """
     stripped = text.strip()
     opening = re.match(r"`{3,}", stripped)
@@ -207,15 +186,9 @@ def _is_atx_heading(line: str) -> bool:
 
 
 def strip_preamble(text: str) -> str:
-    """Strip LLM reasoning preamble before the first markdown heading.
+    """Strip LLM reasoning ("Now I have all the context needed...") before the first markdown heading.
 
-    LLMs sometimes prepend reasoning text like "Now I have all the context
-    needed. Let me produce the enriched issue body." before the actual output.
-    This function removes everything before the first markdown heading (lines
-    starting with ``#``), respecting fenced code blocks.
-
-    Returns the original text unchanged if no heading is found outside a code
-    block.
+    Returns the original text when no heading is found outside a fenced code block.
     """
     lines = text.split("\n")
     in_fence = False

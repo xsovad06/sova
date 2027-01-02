@@ -1,11 +1,8 @@
 """Step: Ensure worktree exists for the address-review pipeline.
 
-Unlike WorktreeStep (which creates a new branch), this step verifies that
-a worktree exists for an already-existing PR branch and creates one if missing.
-Before the rebase and every edit after it, the chosen worktree must hold the PR's
-branch, carry commits ahead of the base and hold the pushed PR head
-(``sova.git.pr_checkout``, issue #1666). A clean checkout strictly behind that head
-is fast-forwarded; nothing else is ever changed to make a worktree pass.
+Finds or creates the worktree of an existing PR branch. Before the rebase and every edit after it, that worktree must
+hold the PR's branch, commits ahead of the base and the pushed PR head (``sova.git.pr_checkout``, #1666). A clean
+checkout strictly behind that head is fast-forwarded; nothing else is ever changed to make a worktree pass.
 """
 
 from __future__ import annotations

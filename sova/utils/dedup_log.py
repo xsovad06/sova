@@ -1,12 +1,7 @@
-"""Warn once per version of a file, then log at debug on repeats.
+"""Warn once per version of a file, then log at debug on repeats, for a broken file that is read again and again.
 
-A file that is read on a recurring path (the dashboard's poll, the supervisor, every agent exit) and
-stays broken would otherwise log a warning on every cycle. A *version* is the file's ``(mtime, size)``:
-a new write is a new version and warns again, while a re-read of the same bytes does not.
-
-The table is a plain ``dict`` owned by the caller, so each feature keeps its own and its tests can
-inspect it. Keys are resolved paths, so two readers that spell one directory differently (a symlinked
-checkout, or ``/tmp`` against ``/private/tmp`` on macOS) share an entry instead of each warning once.
+A *version* is the file's ``(mtime, size)``, so a new write warns again. The caller owns the table, a plain ``dict``
+keyed by resolved path: two spellings of one directory (``/tmp`` and ``/private/tmp`` on macOS) share an entry.
 """
 
 from __future__ import annotations

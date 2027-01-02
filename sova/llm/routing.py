@@ -1,17 +1,7 @@
-"""Model routing rules: complexity-based and task-type-based.
+"""Model routing rules: complexity-based and task-type-based, with overrides from ``LLMConfig.routing``.
 
-Maps ComplexityTier values and task-type strings to model aliases.
-Supports per-tier and per-task-type config overrides via LLMConfig.routing.
-
-Task-type routing enables local model offloading: lightweight tasks (triage,
-extraction, pr_body) can be routed to ``ollama/`` models while heavy tasks
-(develop, review) stay on cloud models.
-
-When the routing table would return a generic alias (e.g. ``"opus"``), and the
-caller provides ``agent_model`` with a pinned version in the same family
-(e.g. ``"claude-opus-4-6"``), the pinned version is returned instead. This
-prevents the Claude CLI from resolving the alias to a newer version that may
-not be available on the user's deployment.
+A generic alias (``"opus"``) becomes ``agent_model``'s pinned version of the same family (``"claude-opus-4-6"``) when
+there is one: the Claude CLI could resolve the alias to a newer version the deployment does not have.
 """
 
 from __future__ import annotations
@@ -34,12 +24,8 @@ _DEFAULT_ROUTING: dict[ComplexityTier, str] = {
 
 _MODEL_FAMILIES: tuple[str, ...] = ("opus", "sonnet", "haiku", "fable")
 
-# Known task-type keys (disjoint from complexity-tier keys).
-# Used to disambiguate when both namespaces share the routing dict.
-# Advisory, not a runtime gate: routing looks the caller's key up in
-# ``llm.routing`` directly and never checks membership here. The set is a
-# registry for consumers (settings UI, config validation) that need to tell
-# task-type keys apart from complexity-tier keys in the shared dict.
+# Known task-type keys, for consumers that must tell them from the complexity-tier keys in the same dict (settings UI,
+# config validation). Advisory: routing itself never checks membership here.
 TASK_TYPE_KEYS: frozenset[str] = frozenset(
     {
         "triage",
@@ -110,16 +96,9 @@ def route_model(
     llm_config: LLMConfig | None = None,
     agent_model: str | None = None,
 ) -> tuple[str, str]:
-    """Select model alias based on task type or complexity.
+    """Select a model alias and its reason: task-type routing, then a complexity override, then the default table.
 
-    Priority: task-type routing > complexity config override > default routing.
-
-    When the resolved model is a generic alias (``"opus"``, ``"sonnet"``,
-    ``"haiku"``) and ``agent_model`` is a pinned version in the same family,
-    the pinned version is returned instead to prevent the CLI from resolving
-    to an unavailable newer version.
-
-    Returns (model_alias, reason) tuple.
+    A generic alias is replaced by *agent_model*'s pinned version of the same family (see the module docstring).
     """
     # Task-type routing (most specific)
     routed = route_task_type(task_type, llm_config=llm_config, agent_model=agent_model)
@@ -142,12 +121,9 @@ def route_task_type(
     llm_config: LLMConfig | None,
     agent_model: str | None = None,
 ) -> tuple[str, str] | None:
-    """Resolve ``llm.routing[task_type]`` to a pinned (model, reason) pair.
+    """Resolve ``llm.routing[task_type]`` to a pinned (model, reason) pair; None without a configured route.
 
-    Returns None when the caller passed no task type or no route is configured
-    for it, which is the default state of ``llm.routing``. Shared by
-    ``route_model()`` and the client's task-type path so both derive the same
-    model and the same reason string from one place.
+    Shared by ``route_model()`` and the client's task-type path, so both derive the same model and reason.
     """
     if not task_type or llm_config is None:
         return None
@@ -179,33 +155,12 @@ def _vendor_prefix(model_id: str) -> str | None:
 def task_type_model_compatible(model: str | None, catalog: list[str] | None) -> bool:
     """Return whether *model* is one a runtime's own *catalog* can serve.
 
-    ``catalog`` is ``None`` (the runtime states no catalog of its own) or
-    empty (reachable, but with no catalog of its own) when there is
-    nothing confirmed to check against: the caller must fail open and treat
-    *model* as compatible rather than block it for lack of information, same
-    as every other availability check in this project. An exact id match, or
-    a shared model family (``get_model_family``) with any catalog entry,
-    counts as compatible, but only within one vendor dialect: a family name
-    is a substring test, so ``"ollama/sonnet"`` shares a family with every
-    Claude ``sonnet`` id while naming a model the Claude CLI cannot parse.
-    A litellm-style ``<vendor>/<model>`` prefix therefore has to match the
-    catalog's own prefix (``None`` for a bare id), which leaves a model with
-    no recognized family (``"ollama/qwen3"``) and a foreign-vendor one
-    (``"ollama/sonnet"``) both incompatible with a Claude-only catalog.
+    Fails open without a catalog. An exact id matches, and so does a shared model family, but only under the same
+    ``<vendor>/`` prefix: ``"ollama/sonnet"`` shares a family with every Claude ``sonnet`` id while naming a model the
+    Claude CLI cannot parse. A model of no known family matches on the vendor prefix alone: that is evidence that
+    ``_MODEL_FAMILIES`` is stale, not that the model cannot run (docs/architecture/fix-loop-one-cheap-try.md).
 
-    A model whose family ``get_model_family()`` does not recognize at all
-    (e.g. a new first-party family released before ``_MODEL_FAMILIES`` is
-    updated for it) falls open on vendor dialect alone: compatible whenever
-    some catalog entry shares its vendor prefix, since an unrecognized family
-    is evidence this function's own family list is stale, not evidence the
-    model is actually incompatible with the runtime. A dated, pinned model id
-    in exactly this situation is the configuration AGENTS.md's model-selection
-    guidance recommends (explicit IDs over generic aliases), so judging it
-    incompatible for lack of family recognition is the silent-downgrade
-    failure mode this check exists to prevent (issue #780 review).
-
-    Pure: takes the already-fetched catalog rather than a runtime instance,
-    so this module never imports ``sova.ipc.runtime`` (see module docstring).
+    Takes the already-fetched catalog, not a runtime, so this module never imports ``sova.ipc.runtime``.
     """
     if not model or not catalog:
         return True

@@ -1,14 +1,12 @@
 """Step: Resolve review threads (apply the cycle's per-finding decisions, post the address summary after push).
 
-Runs directly after ``push`` and before CI, never waits on CI (it reads the head's CI state only to state it in
-the summary) and calls no LLM. The agent's verified decision on a finding (fixed or already fixed, with
-evidence) is what answers it, not a push or a green build: a push that fixed one claim closes no other, and an
-already-fixed thread closes with no push at all, as does a declined thread, answered with its reason (never
-counted as fixed). ``resolve_next_action()`` ranks ``ci_failed`` above every thread and verdict rule, so
-resolving early cannot make a red PR look ready, and putting the step ahead of ``monitor_ci`` means a CI
-timeout can no longer strand the threads or the cycle record. The replies,
-resolutions and summary go through ``apply_dispositions()`` in ``sova.adapters.review_threads``, the writer
-``sova finish-address`` uses, so the Claude and Codex runtimes and the ``/address-pr`` command write alike.
+What answers a finding is the agent's verified decision, not a push or a green build: a push that fixed one claim closes
+no other, and an already-fixed or declined thread closes with no push at all. The writes go through
+``apply_dispositions()``, which ``sova finish-address`` uses too.
+
+Runs right after ``push`` and never waits on CI, so a CI timeout cannot strand the threads or the cycle record.
+Resolving early cannot make a red PR look ready: ``resolve_next_action()`` ranks ``ci_failed`` above every thread and
+verdict rule (docs/architecture/review-threads-resolved-by-push.md).
 """
 
 from __future__ import annotations
@@ -175,10 +173,8 @@ async def _content_changed(ctx: ExecutionContext, base: str) -> bool:
 async def _head_moved(ctx: ExecutionContext, head_sha: str | None) -> bool:
     """True when this cycle's fixes are on the remote branch: HEAD's content left the cycle's base and origin has it.
 
-    A successful ``push`` is not proof, because pushing an unchanged branch also succeeds. Only a HEAD that
-    differs from the one ``address_review`` started from, whose tree differs too (a history rewrite alone
-    changes the SHA but no code), and that the remote branch now points at, shows the cycle's fixes were
-    published. A rebase before ``address_review`` is already part of the base.
+    A successful ``push`` is no proof, since pushing an unchanged branch succeeds too. The tree has to differ as well: a
+    history rewrite alone changes the SHA but no code.
     """
     base = ctx.address_cycle_base_head
     if not head_sha or not base or head_sha == base:
@@ -237,16 +233,14 @@ async def _pr_head(ctx: ExecutionContext, pushed_head: str | None) -> str | None
 async def finish_cycle_for_context(ctx: ExecutionContext) -> StepResult:
     """Apply the cycle's recorded decisions through the shared ``apply_dispositions()`` writer.
 
-    Shared by ``ResolveReviewThreadsStep`` (right after ``push``) and ``ResolveExternalReviewsStep``, which
-    runs it as a fallback for a persisted ``[pipelines] address_review`` override that predates this step.
-    The findings and the PR head are read fresh first: a decision holds only while the checked-out commit is still
-    the PR's head, its tree is the one the agent checked, and its claim is unchanged (:func:`verify_decisions`).
-    An incomplete read writes no reply, resolution or dismissal, but still counts the cycle with a marker-only
-    summary (:func:`_count_unapplied_cycle`). Each verified thread, and each declined one with its reason, gets one
-    reply and its resolution whether or not anything was pushed; every other finding (needs input, stale,
-    unprocessed, newly arrived, a declined summary-only claim) stays open with its reason in the summary. A thread
-    a person resolved meanwhile is recorded as already resolved and not written to. Dismissal stays with
-    ``ResolveExternalReviewsStep``, after CI.
+    Also the fallback of ``ResolveExternalReviewsStep`` for a pipeline without this step. The findings and the head are
+    read fresh first: a decision holds only while the checked-out commit is the PR's head, its tree is the one the agent
+    checked, and its claim is unchanged (:func:`verify_decisions`).
+
+    An incomplete read writes no reply, resolution or dismissal, but still counts the cycle
+    (:func:`_count_unapplied_cycle`). A verified thread, or one declined with a reason, gets one reply and its
+    resolution. Every other finding, a declined summary-only claim included, stays open with its reason in the summary,
+    and a thread a person resolved meanwhile is not written to (docs/architecture/address-verified-finding-decision.md).
     """
     skipped = _skip_result(ctx)
     if skipped is not None:
@@ -441,10 +435,9 @@ def _assessment_reasons(ctx: ExecutionContext) -> dict[str, str]:
 async def _count_unapplied_cycle(ctx: ExecutionContext, head: str | None, why: str) -> bool:
     """Post a marker-only summary for a cycle whose decisions could not be applied; True when it is on the PR.
 
-    The ``sova-addressed`` marker is what ``pipeline.max_address_review_cycles`` counts, so a cycle that stops
-    before its writes must still post it, or an unresumed run would escape the budget. It closes nothing and names
-    no verified claim. It carries the cycle id, so it is posted once however often this is retried, and the
-    resumed cycle rewrites it with its rows; a failed review lookup posts nothing (it could post it twice).
+    ``pipeline.max_address_review_cycles`` counts that marker, so a cycle that stops before its writes would otherwise
+    escape the budget. It carries the cycle id, so a retry never posts a second one and the resumed cycle rewrites it
+    with its rows; a failed review lookup posts nothing, since it could post it twice.
     """
     if not ctx.address_cycle_id or ctx.address_summary_posted:
         return ctx.address_summary_posted
@@ -495,10 +488,9 @@ _OPEN_LABELS = {
 def _cycle_result(ctx: ExecutionContext, outcome: FinishOutcome) -> StepResult:
     """The step result: the code result and the GitHub write result stated apart, failing on any failed write.
 
-    For example ``Code: fixes pushed. GitHub: 1 thread resolved, 1 declined thread answered and resolved, 1 finding
-    left open (1 unprocessed), address summary posted``: a declined thread this call answered and resolved is counted
-    apart from the fixes, and the open findings are split by why, so unprocessed work never reads as a deliberate
-    decline. Only an entry this call resolved counts: a declined summary claim or a thread closed earlier does not.
+    For example ``Code: fixes pushed. GitHub: 1 thread resolved, 1 declined thread answered and resolved, 1 finding left
+    open (1 unprocessed), address summary posted``. Open findings are split by why, so unprocessed work never reads as a
+    deliberate decline, and only what this call resolved is counted.
     """
     closed = [h for h in outcome.handled if h.get("resolved")]
     resolved = sum(1 for h in closed if h.get("status") != "declined")

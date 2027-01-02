@@ -1,37 +1,19 @@
 """Step: check the new code the way SonarCloud's quality gate will, before the first push.
 
-SonarCloud judges a pull request only after its CI passed, so a coverage gap
-or a rule finding it raises costs another push and another CI run. This step
-runs right after ``develop``, whose inner check loop just ran ``make check``
-and so wrote a ``coverage.xml`` for exactly this worktree. It reports the
-share of added lines that run covered (``sova.core.new_code_coverage``, no
-extra test run) and the local SonarCloud rule findings on them
-(``sova.core.local_sonar_rules``), plus the comment and docstring length
-findings (``sova.core.local_prose_rules``). When coverage is below
-``external_reviews.sonarcloud.coverage_threshold`` or a rule fires, the agent
-gets one prompt for both and leaves its edits uncommitted, so ``commit``,
-``validate`` and ``review`` handle them like the rest of the change.
+Whatever SonarCloud raises after CI costs another push and CI run. When coverage of the added lines is below
+``external_reviews.sonarcloud.coverage_threshold``, or a local rule (``sova.core.local_sonar_rules``,
+``sova.core.local_prose_rules``) fires, the agent gets one prompt for both and leaves its edits uncommitted for the
+later steps.
 
-It runs right after ``develop`` rather than right before ``push``: later steps
-edit files without running ``make check`` again, so by ``push`` the report
-usually predates the code and says nothing about it. The agent's own edits here
-can still add a rule finding (merged branches pushing a function over the
-Cognitive Complexity limit, a nested ``with``), and the rules need no test run,
-so ``check_new_code_rules`` (:class:`CheckNewCodeRulesStep`) runs them again
-right before ``commit``.
+It runs right after ``develop``, whose check just wrote ``coverage.xml`` for exactly this worktree: later steps edit
+files without running that check again. The agent's own edits here can still break a rule, so ``check_new_code_rules``
+(:class:`CheckNewCodeRulesStep`) runs the rules alone again right before ``commit``.
 
-Coverage is measured once: after the agent adds tests the report predates
-them, and re-measuring would need another test run (``validate``'s
-``make check`` is the one that measures them, before ``push``). A coverage gap
-therefore gets one agent pass. The rules need no test run, so they are
-re-checked from the recomputed diff after every pass, up to
-``external_reviews.sonarcloud.local_precheck_attempts`` passes. Whatever
-shortfall remains is logged and the pipeline goes on to push, never blocked
-by it.
+Coverage is measured once, since measuring again would need another test run, so a gap gets one agent pass. The rules
+are checked again after every pass, up to ``local_precheck_attempts``. What remains is logged and never blocks the push.
 
-The SonarCloud half runs only where SonarCloud is set up
-(``external_reviews.sonarcloud.local_precheck``); the prose half runs in every
-project unless ``validation.prose_budget`` is off.
+The SonarCloud half needs ``external_reviews.sonarcloud.local_precheck``; the prose half runs in every project unless
+``validation.prose_budget`` is off (docs/architecture/sonarcloud-gate-before-push.md).
 """
 
 from __future__ import annotations

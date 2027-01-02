@@ -21,12 +21,8 @@ log = get_logger(component="utils.gh")
 # never blocks a run's first step for anywhere near the default 300s.
 _PUSH_PERMISSION_TIMEOUT_SECONDS = 15
 
-# Repo push permissions change rarely; cache confirmed (ALLOWED/DENIED)
-# results to avoid spending the shared 5000/hr GitHub API quota re-checking
-# on every SyncStep run under fleet concurrency, matching the TTL-cache
-# pattern used by coderabbit_quota.py, work/pr_state.py, and git/pr.py's
-# _find_pr_cache. UNKNOWN is never cached: it can reflect a transient
-# failure, and the fail-open contract already tolerates re-checking it.
+# Confirmed answers only, to spare the shared 5000/hr GitHub API quota when many runs start at once. UNKNOWN is never
+# cached: it can be a transient failure.
 _PUSH_PERMISSION_CACHE_TTL = 300.0  # 5 minutes
 _push_permission_cache: dict[tuple[str, str], tuple[float, "PushPermissionCheck"]] = {}
 
@@ -43,12 +39,8 @@ class PushPermission(Enum):
 class PushPermissionCheck:
     """Outcome of :func:`check_push_permission`, including which identity was checked.
 
-    ``checked_as`` is the github_user whose token was confirmed to be in use for
-    the API call (i.e. ``resolve_gh_env`` succeeded for it). It is ``None`` when
-    no user was configured, or when a user was configured but token resolution
-    failed and the call ran under whatever account is ambient-active instead:
-    in that case the caller must not report the configured user as the one that
-    was actually checked.
+    ``checked_as`` is None when no user was configured or that user's token could not be resolved: the call then ran as
+    whichever account is active, and the caller must not name the configured user as the one checked.
     """
 
     permission: PushPermission
@@ -56,14 +48,10 @@ class PushPermissionCheck:
 
 
 async def resolve_gh_env(github_user: str | None) -> dict[str, str] | None:
-    """Build an env dict with GH_TOKEN for the configured GitHub user.
+    """The environment with GH_TOKEN for *github_user*, or None to inherit the parent's.
 
-    Uses ``gh auth token --user <user>`` to retrieve the token from the
-    local gh credential store, then injects it as GH_TOKEN so each
-    subprocess authenticates as the correct user without mutating
-    global ``gh auth`` state.
-
-    Returns None if no user is configured (inherits parent env).
+    None when no user is configured or that user's token cannot be read (logged). The token comes from the local gh
+    credential store, so each subprocess acts as the right user without changing the global ``gh auth`` state.
     """
     if not github_user:
         return None
@@ -138,10 +126,9 @@ def same_login(first: str, second: str) -> bool:
 def is_bot_author(author: dict | str | None) -> bool:
     """True when a PR or review *author* is a bot account (Dependabot, Renovate, any GitHub App).
 
-    *author* is an author object or a bare login. ``gh --json author`` marks a bot with ``is_bot`` and spells
-    its login ``app/<name>``; the REST API sets ``type: "Bot"`` and spells it ``<name>[bot]``; GraphQL sets
-    ``__typename: "Bot"`` and spells it ``<name>`` with no marker, so a bare GraphQL login is only known as a
-    bot by its object. Any of these counts. An ordinary login, an empty one or None is not a bot.
+    *author* is an author object or a bare login. ``gh --json author`` sets ``is_bot`` and spells the login
+    ``app/<name>``, the REST API ``type: "Bot"`` and ``<name>[bot]``, GraphQL ``__typename: "Bot"`` and a bare
+    ``<name>``, so a bare GraphQL login cannot be recognized.
     """
     if isinstance(author, dict):
         if author.get("is_bot") is True or "Bot" in (author.get("type"), author.get("__typename")):
@@ -154,10 +141,9 @@ def is_bot_author(author: dict | str | None) -> bool:
 async def get_acting_gh_login(github_user: str | None) -> str | None:
     """The login SOVA's ``gh`` calls act as for *github_user*, or None when it cannot be read.
 
-    Runs ``gh api user`` with the same environment every SOVA ``gh`` call uses (``resolve_gh_env``), so the
-    answer is the account a write would really be made as: *github_user* when its token is in the credential
-    store, else the machine's active ``gh`` account. None means unknown (``gh`` missing, logged out, timed
-    out or unreadable output): the caller must fail open on it, never read it as a match.
+    Asked with the environment every SOVA ``gh`` call uses, so it is the account a write would really be made as:
+    *github_user*, or the active ``gh`` account when that user has no token. The caller must fail open on None, never
+    read it as a match.
     """
     key = github_user or ""
     cached = _gh_login_cache.get(key)
@@ -214,15 +200,8 @@ async def _get_origin_url(cwd: Path | str) -> str | None:
 def _is_ssh_remote(url: str) -> bool:
     """Return True if *url* is an SSH-based git remote, not HTTPS.
 
-    check_push_permission() verifies push access via a GitHub REST API
-    token, which has no bearing on SSH key-based push authentication: the
-    actual ``git push`` (sova/git/branch.py:push()) authenticates over
-    whichever channel the remote uses, with no GH_TOKEN override, so an SSH
-    remote's real push auth is a completely different mechanism than this
-    check exercises (this repo's own CLAUDE.md documents `core.sshCommand`
-    for exactly this reason). Skip the API check entirely for SSH remotes
-    rather than reporting a DENIED/ALLOWED verdict that reflects an auth
-    path the real push will not use.
+    A push over SSH signs in with a key, so check_push_permission(), which asks the API with a token, says nothing about
+    it.
     """
     return url.startswith(("git@", "ssh://"))
 
@@ -241,10 +220,8 @@ async def _skip_for_ssh_remote(repo: str, cwd: Path | str | None) -> bool:
 def _classify_permission_result(result: ShellResult, repo: str, checked_as: str | None) -> PushPermissionCheck:
     """Classify a completed ``gh api repos/{repo} --jq .permissions.push`` call.
 
-    DENIED only for a definitive GitHub answer (``push: false``, or an HTTP
-    404 the account cannot see). Every other shape (network error, malformed
-    output, a permissions object missing the ``push`` key) is UNKNOWN, so a
-    flaky or unreachable GitHub check never blocks a run on its own.
+    DENIED only for a definitive answer (``push: false``, or a 404 for a repo the account cannot see). Everything else
+    is UNKNOWN, so a flaky GitHub check never blocks a run on its own.
     """
     if not result.success:
         stderr = result.stderr.lower()
@@ -268,12 +245,8 @@ def _classify_permission_result(result: ShellResult, repo: str, checked_as: str 
 def _cache_lookup(repo: str, checked_as: str | None) -> PushPermissionCheck | None:
     """Return a cached confirmed result, or None on a miss.
 
-    Caching is skipped entirely when ``checked_as`` is None: the API call ran
-    under whatever gh account is ambient-active (no user configured, or a
-    configured user's token failed to resolve), and that account can change
-    between calls (a human running ``gh auth switch``, or a different CI job
-    on a shared runner). There is no stable identity to key an entry on, so
-    a hit here would risk silently reusing a different account's verdict.
+    Never cached when ``checked_as`` is None: the call ran as whichever gh account was active, and that can change
+    between calls (``gh auth switch``), so a hit could be another account's answer.
     """
     if checked_as is None:
         return None
@@ -295,27 +268,11 @@ async def check_push_permission(
 ) -> PushPermissionCheck:
     """Check whether the active gh account can push to *repo*.
 
-    Returns DENIED only when GitHub definitively reports no push access; see
-    ``_classify_permission_result``. Every other outcome (gh not installed,
-    network error, malformed output) returns UNKNOWN, so a flaky or
-    unreachable GitHub check never blocks a run on its own. A short, explicit
-    timeout keeps that fail-open guarantee fast even when the GitHub API
-    hangs instead of erroring immediately.
+    DENIED only when GitHub definitively says so; anything else, a hung API included (short timeout), is UNKNOWN, so the
+    check never blocks a run on its own. With *cwd*, a repo whose ``origin`` is an SSH remote is not checked at all
+    (``_is_ssh_remote``). Confirmed answers are cached for a few minutes.
 
-    When *cwd* is given and the repo's ``origin`` remote is SSH-based, the
-    API call is skipped entirely (see ``_is_ssh_remote``): a REST
-    permissions check cannot represent SSH push auth, so checking it would
-    produce a verdict unrelated to what the real push actually uses.
-
-    Confirmed results (ALLOWED/DENIED) are cached for a few minutes per
-    (repo, checked_as) to avoid spending API quota re-checking permissions
-    that change rarely, under fleet concurrency where many runs start close
-    together. Caching is skipped entirely when ``checked_as`` is None (see
-    ``_cache_lookup``/``_cache_store``).
-
-    The returned ``checked_as`` tells the caller which identity's token was
-    actually used, so a caller reporting a denial never blames an identity
-    whose credentials were never exercised (see ``PushPermissionCheck``).
+    The returned ``checked_as`` names the identity really used, so a caller never blames one that was not checked.
     """
     if not repo:
         return PushPermissionCheck(PushPermission.UNKNOWN)
@@ -326,10 +283,7 @@ async def check_push_permission(
     try:
         env = await resolve_gh_env(github_user)
     except OSError:
-        # gh not installed: resolve_gh_env's own `gh auth token` call raises
-        # before this function's own try/except (guarding the API call
-        # below) is even reached. Fail open like every other gh-unavailable
-        # path here, rather than letting the run crash on a missing binary.
+        # gh is not installed, which resolve_gh_env() already hits. Fail open as below.
         log.debug("gh.push_permission_check_error", repo=repo, exc_info=True)
         return PushPermissionCheck(PushPermission.UNKNOWN)
     checked_as = github_user if github_user and env is not None else None
@@ -354,11 +308,8 @@ async def check_push_permission(
 
     from sova.supervisor.github_quota import track_rate_limit
 
-    # checked_as, not github_user: when token resolution for a configured
-    # github_user failed, the API call above actually ran under whatever
-    # account is ambient-active, and crediting the quota hit to the
-    # configured (unexercised) identity would misattribute it, the same
-    # bug this PR fixed for the user-facing error message below.
+    # checked_as, not github_user: when that user's token did not resolve, the call ran as the active account, whose
+    # quota it used.
     track_rate_limit(result, checked_as or "")
 
     check = _classify_permission_result(result, repo, checked_as)
@@ -367,19 +318,12 @@ async def check_push_permission(
     return check
 
 
-# The one place the auto-close keyword list lives: GitHub's full set of nine forms
-# (close/closes/closed, fix/fixes/fixed, resolve/resolves/resolved). Every pattern that reads
-# or rewrites a PR body for a closing reference builds from it (CLOSES_RE and
-# closing_pattern_for() here, plus the two line-anchored patterns in
-# sova/core/steps/_pr_body.py), so a PR body that writes "Fix #42" cannot be stripped as an
-# auto-close reference by one reader and ignored as a link to the issue by another.
-#
-# The keyword list alone is not the shared shape: the readers and the rewriter in _pr_body.py
-# must also agree on the optional colon after it (so "Fixes: #42", which GitHub honors, is a
-# closing reference to all of them: CLOSING_SEPARATOR) and on the leading word boundary (so
-# "bugfix #12" and "disclosed #7" are not: CLOSING_REFERENCE_PREFIX, which the two readers here
-# start from; the line-anchored patterns in _pr_body.py get their boundary from the line start,
-# and its inline rewriter spells the "\b" itself because it must capture the separator).
+# The one auto-close keyword list: GitHub's nine forms. Every reader and rewriter of a PR body builds from it (CLOSES_RE
+# and closing_pattern_for() here, the line-anchored patterns in sova/core/steps/_pr_body.py), or "Fix #42" could be
+# stripped as a closing line by one and ignored as a link by another. They must also agree on the optional colon
+# ("Fixes: #42" closes: CLOSING_SEPARATOR) and the leading word boundary ("bugfix #12" does not:
+# CLOSING_REFERENCE_PREFIX). _pr_body.py's inline rewriter spells that "\b" itself, because it must capture the
+# separator.
 CLOSING_KEYWORDS = r"(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)"
 CLOSING_SEPARATOR = r"\s*:?\s+"
 CLOSING_REFERENCE_PREFIX = rf"\b{CLOSING_KEYWORDS}{CLOSING_SEPARATOR}"
@@ -402,25 +346,16 @@ TITLE_ISSUE_RE = re.compile(r"[(\[]#(\d+)[)\]]")
 def closing_pattern_for(issue_num: str) -> re.Pattern[str]:
     """Pattern matching a closing keyword that references exactly *issue_num*.
 
-    A numeric GitHub issue needs its ``#``, as in CLOSES_RE: GitHub does not auto-close on
-    ``Fixes 42``, and a bare number would make ``Fixed 3 flaky tests`` look like the PR for
-    issue #3, so ``find_pr_for_issue()`` could adopt the wrong PR. A Jira-keyed issue is
-    never written with a ``#`` (``Closes PROJ-123``), so for a non-numeric key it is optional.
+    A GitHub issue needs its ``#``, or ``Fixed 3 flaky tests`` would look like the PR for issue #3 and
+    ``find_pr_for_issue()`` could adopt the wrong PR. A Jira key is written without one (``Closes PROJ-123``).
     """
     hash_prefix = "#" if re.fullmatch(r"[0-9]+", issue_num) else "#?"
     return re.compile(rf"{CLOSING_REFERENCE_PREFIX}{hash_prefix}{re.escape(issue_num)}\b", re.IGNORECASE)
 
 
-# "part of" is not a GitHub auto-close keyword. SOVA no longer writes it, but a
-# hand-written or older PR body can carry it; it still links the PR to the
-# issue, just without auto-closing it on merge. Checked
-# only after CLOSES_RE finds nothing: this repo also uses "Part of #N" for
-# epic linkage, so a PR body that mentions an epic that way before its own
-# "Closes #N" must still resolve to the PR's own issue, not the epic. The
-# search itself is scoped to the "## Issue" section first (see
-# resolve_linked_issue()), the heading _pr_body.py always renders the PR's
-# own closing line under, so an epic mention written earlier in
-# "## Summary" can never win a bare whole-body search.
+# Links a PR to its issue without closing it on merge. SOVA no longer writes it, but a hand-written or older PR body
+# can. In the same text a closing keyword is read before it, and the "## Issue" section before the rest of the body:
+# this repo also writes "Part of #N" for an epic, which must not win over the PR's own issue.
 _PART_OF_RE = re.compile(r"part of\s+#(\d+)", re.IGNORECASE)
 
 # GitHub links nothing written in a code span, so a PR body that quotes `Closes #12` while
@@ -431,12 +366,10 @@ INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`)[^\n]+?(?<!`)\1(?!`)")
 
 @dataclass(frozen=True)
 class IssueLinks:
-    """The issues a PR body links to, split by what merging the PR must do to each.
+    """The issues a PR body links to, in the body's order, split by what merging the PR must do to each.
 
-    ``closes`` holds every issue a closing keyword names (``Closes #N``, ``Fixed: #N``): the PR
-    finishes it. ``part_of`` holds the ``Part of #N`` issues the PR only partly satisfies, which
-    stay open. A bare ``#N`` is in neither: it is a mention, not a link. Both keep the body's
-    order without duplicates, and an issue the body both closes and calls "part of" is closed.
+    ``closes`` are the ones it finishes, ``part_of`` the ones that stay open. A bare ``#N`` is a mention and in neither;
+    an issue the body both closes and calls "part of" is closed.
     """
 
     closes: tuple[str, ...]
@@ -462,17 +395,13 @@ def closing_issue_refs(body: str, *, repo: str) -> set[tuple[str, int]]:
 def parse_issue_links(body: str) -> IssueLinks:
     """Split the issue references in a PR *body* into closing and "Part of" links.
 
-    Fenced blocks and code spans are ignored. Closing keywords are read from the whole body,
-    as GitHub reads them. A "Part of" link is read from the ``## Issue`` section when the body
-    has one (the section _pr_body.py and /pr write the closing decision under), so a
-    "Part of #<epic>" mention in ``## Summary`` is not taken for the PR's own issue; without
-    that section the whole body is read, as in resolve_linked_issue().
+    Fenced blocks and code spans are ignored. Closing keywords are read from the whole body, as GitHub reads them, "Part
+    of" from the ``## Issue`` section when there is one, so an epic mentioned in ``## Summary`` is not taken for the
+    PR's own issue.
 
-    Keyword matching is textual and does not understand negation or quotation, which keeps it at
-    parity with GitHub: GitHub closes on "does not close #12" and "Doesn't fix #7 yet" too, so
-    ignoring such text here would not stop the close. A PR body that must mention a closing
-    phrase without linking has to put it in a code span or fenced block, or word it differently
-    (for example "stays open" instead of "does not close #12").
+    Negation is not understood, on purpose: GitHub closes on "does not close #12" too, so ignoring it here would not
+    stop the close. A body that must say so uses a code span or other words ("stays open")
+    (docs/architecture/pr-closing-keyword.md).
     """
     prose = linkable_prose(body)
     closes = tuple(dict.fromkeys(m.group(1) for m in CLOSES_RE.finditer(prose)))
@@ -505,27 +434,20 @@ class PrIssueChoice:
 def choose_pr_issue(body: str, branch: str, closing_refs: Iterable[int | str] = ()) -> PrIssueChoice:
     """Resolve the issue a PR is for from its *body*, *branch* and GitHub's *closing_refs*.
 
-    The one rule set behind the dashboard rows and the run's recorded issue. resolve_linked_issue()
-    shares it but passes no *closing_refs* (it never fetches closingIssuesReferences), so it applies
-    only the no-reference rules below. Code spans and fenced blocks never name an issue
-    (parse_issue_links()).
+    The one rule set behind the dashboard rows, the run's recorded issue and resolve_linked_issue(), which passes no
+    *closing_refs*. Code spans and fenced blocks never name an issue. With references, the first rule that applies wins:
 
-    With GitHub closing references, the first rule that applies wins:
-
-    1. The ``## Issue`` section names the branch's ``issue-N``: N, even when GitHub lists another
-       issue (a stray closing phrase elsewhere in the body made it list that one).
-    2. The section names a listed reference: that one, so a stacked PR that states its closing
-       issue in the section keeps it.
+    1. The ``## Issue`` section names the branch's ``issue-N``: N, even when GitHub lists another issue (a stray closing
+       phrase elsewhere in the body made it list that one).
+    2. The section names a listed reference: that one, so a stacked PR keeps the closing issue it states there.
     3. The branch encodes ``issue-N``: N, even when GitHub lists only other issues.
     4. Otherwise the first listed reference.
 
-    When the winner is not among the listed references (rules 1 and 3 can pick one GitHub does not
-    list), the listed references are dropped from ``candidates`` rather than kept as fallbacks.
+    A winner GitHub does not list drops the listed ones from ``candidates`` instead of keeping them as fallbacks.
 
-    Without references the ``## Issue`` section is read first (closing before "Part of"), then the
-    body's closing references, then its "Part of" references; the branch's issue breaks a tie inside
-    the scope that is read. Every other candidate follows, so a caller that must reject one (a PR
-    number) can try the next. A branch with no ``issue-N`` leaves the order to the body.
+    Without references: the ``## Issue`` section (closing before "Part of"), then the body's closing references, then
+    its "Part of" ones; the branch's issue breaks a tie inside the scope that is read. Every other candidate follows, so
+    a caller that must reject one (a PR number) can try the next.
     """
     branch_match = BRANCH_ISSUE_RE.search(branch or "")
     branch_issue = branch_match.group(1) if branch_match else None
@@ -579,18 +501,10 @@ async def resolve_linked_issue(
     repo: str,
     github_user: str | None = None,
 ) -> str | None:
-    """Extract the linked issue number from a PR body (e.g. 'Closes #26' or 'Part of #26').
+    """The issue a PR is for, read from its body and branch (``choose_pr_issue()``); None when the body has no link.
 
-    References are read with parse_issue_links(), so keywords inside fenced blocks and code spans
-    are ignored. The ``## Issue`` section is read first, closing references before "Part of" ones, so
-    a "Part of #<epic>" mention or a stray closing phrase elsewhere in the body never wins over the
-    PR's own issue. Only when that section names no issue are the body's closing references, then
-    its "Part of" references, used. When several issues are named in the winning scope, the branch's
-    ``issue-N`` breaks the tie if it is one of them, otherwise the first is returned.
-
-    Returns the issue number as a string, or None if the body has no link.
-    Raises RuntimeError when the PR body cannot be fetched or parsed, so a
-    failed lookup is never mistaken for a PR without a linked issue.
+    Raises RuntimeError when the PR cannot be fetched or parsed, so a failed lookup never looks like a PR without an
+    issue.
     """
     env = await resolve_gh_env(github_user)
     result = await run(

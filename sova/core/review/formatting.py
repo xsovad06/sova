@@ -132,10 +132,8 @@ def _format_finding_line(f: dict, inline_comment_keys: set[tuple[str, int]] | No
     if inline_comment_keys and (file_path, line_num) in inline_comment_keys:
         return f"- **[{label} {sev}/10]** [{cat}] {loc}: {INLINE_COMMENT_STUB}"
 
-    # Flattened to a single physical line: _parse_finding_lines() in
-    # address_review.py reads findings line-by-line, so an embedded newline
-    # in an LLM-authored description would otherwise silently truncate it
-    # on round-trip.
+    # One physical line: address_review.py reads an entry with _FINDING_LINE_RE, which ends at the line end, so a
+    # newline in an LLM's description would silently cut it off there.
     desc = _escape_markers(" ".join((f.get("description") or "Issue detected").split()))
     suggestion = _escape_markers(" ".join((f.get("suggestion") or "").split()))
 
@@ -200,25 +198,16 @@ def format_review_body(
     """Format a complete review body in markdown.
 
     Args:
-        findings: List of finding dicts with keys: file, line, severity,
-            category, description, suggestion.
+        findings: Dicts with keys file, line, severity, category, description, suggestion.
         summary: Overall review summary text.
-        positives: Positive observations. Section omitted when empty/None.
-        sha: Full SHA of the reviewed PR head commit. When known, embedded in
-            the marker so the verdict can be anchored to the reviewed commit.
-            When every blocking finding is the incomplete-review cap, the
-            ``sova-review-incomplete`` marker follows the verdict marker.
-        revise_at: Severity at or above which a finding blocks the verdict
-            and is listed under ``### Findings``. Findings below this are
-            advisory: still recorded, listed under
-            ``### Advisory (not blocking)`` instead.
-        block_at: Severity at or above which the verdict is ``BLOCK`` rather
-            than ``REVISE``.
-        inline_comment_keys: ``(file, line)`` pairs that already got their own
-            inline PR review comment. Their body entry collapses to a
-            one-line reference instead of repeating the full text.
-        rerun_pending: The reviewer re-runs this partly reviewed diff itself, so
-            the ``sova-review-incomplete`` marker is added whatever else
+        positives: Positive observations; no section when empty.
+        sha: Full SHA of the reviewed head, embedded in the marker so the verdict is anchored to that commit.
+        revise_at: A finding at or above it blocks the verdict; one below is listed as advisory.
+        block_at: A finding at or above it makes the verdict ``BLOCK`` rather than ``REVISE``.
+        inline_comment_keys: ``(file, line)`` pairs with an inline comment of their own, whose body entry is a one-line
+            reference to it.
+        rerun_pending: The reviewer re-runs this partly reviewed diff itself. The ``sova-review-incomplete`` marker,
+            otherwise added only when every blocking finding is the incomplete-review cap, is then added whatever else
             blocks: no fix cycle may start from half a review.
     """
     verdict = verdict_from_findings(findings, revise_at=revise_at, block_at=block_at)
@@ -262,10 +251,8 @@ def format_review_body(
 def normalize_sha(value: object) -> str | None:
     """Normalize a review's commit anchor, or None when it is unusable.
 
-    Lowercased so the anchor compares equal to the lowercase head sha GitHub
-    reports; a case mismatch would read as a stale verdict. An unknown or
-    malformed anchor leaves the marker unanchored (fresh, never stale) rather
-    than embedding a value the dashboard cannot parse.
+    Lowercased like the head sha GitHub reports: a case mismatch would read as a stale verdict. Without a usable anchor
+    the marker stays unanchored, which reads as fresh.
     """
     if isinstance(value, str) and SHA_RE.fullmatch(value):
         return value.lower()
@@ -303,13 +290,7 @@ def format_from_json(
     block_at: int = _SEVERITY_CRITICAL,
     inline_comment_keys: set[tuple[str, int]] | None = None,
 ) -> str:
-    """Parse JSON review data and format as markdown review body.
-
-    For CLI use from the /review-pr command::
-
-        python3 -c "import sys; from sova.core.review.formatting import format_from_json; \\
-            print(format_from_json(sys.stdin.read()))" < /tmp/review.json
-    """
+    """Parse JSON review data and format it as a markdown review body, for the /review-pr command's shell call."""
     return format_from_data(
         json.loads(json_text),
         revise_at=revise_at,

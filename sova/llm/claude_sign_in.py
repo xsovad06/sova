@@ -1,9 +1,8 @@
 """How the operator's Claude Code signs in, for a call that skips their settings files.
 
 ``--setting-sources ""`` keeps the user settings file out of a conversation turn, and with it an API key helper or the
-provider variables of its ``env`` block, so such an operator's turn would fail to sign in. This reads those values and
-nothing else: never hooks, permissions, MCP servers or any other setting. The file is the operator's own; a project's
-settings files are not read, since a checkout must not choose where the turn's credentials go.
+provider variables of its ``env`` block, so that turn could not sign in. This reads those values and nothing else. A
+project's settings files are not read: a checkout must not choose where the turn's credentials go.
 """
 
 from __future__ import annotations
@@ -34,10 +33,10 @@ class ClaudeSignInError(RuntimeError):
 def claude_sign_in(env: Mapping[str, str] | None = None) -> tuple[dict[str, Any], dict[str, str]]:
     """``(settings, environment)`` holding only the sign-in values of the operator's user settings file.
 
-    *env* is the child's source environment (None: this process's), whose ``CLAUDE_CONFIG_DIR`` moves that file. The
-    environment values can be secrets, so they belong in the child's environment, never on its argv. Both are empty when
-    there is no file or it holds no such value; a file that cannot be used raises ``ClaudeSignInError``, since a call
-    without its values could run on another account or provider.
+    The environment values can be secrets, so they belong in the child's environment, never on its argv. *env* is the
+    child's source environment (None: this process's), whose ``CLAUDE_CONFIG_DIR`` moves that file. Both are empty
+    without such a value; a file that cannot be used raises ``ClaudeSignInError``, since the call could run on another
+    account or provider.
     """
     config_dir = (os.environ if env is None else env).get("CLAUDE_CONFIG_DIR")
     path = (Path(config_dir) if config_dir else Path.home() / ".claude") / "settings.json"

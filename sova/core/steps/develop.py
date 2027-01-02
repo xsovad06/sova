@@ -1,17 +1,9 @@
-"""Step 4: Develop. Invoke Claude CLI for TDD implementation.
+"""Step 4: Develop. Runs the configured agent's /develop, then the project's check until it passes.
 
-This is the critical step where actual code is written. The gate check
-ensures that development actually produced code changes (preventing the
-issue #60 failure mode where the agent ran through the entire pipeline
-with zero changes).
-
-After the /develop command returns, an inner check loop runs the project's
-check command (e.g. ``make check``) and feeds failures back to the LLM for
-correction, repeating until green or ``develop.max_fix_cycles`` exhausted.
-Its first run is skipped when the develop agent already recorded a pass for
-the identical worktree content (``sova.core.check_cache``). Before every run
-the branch is rebased when its base has moved, since a project's check can
-compare it with ``origin/<base>``.
+The gate fails a run that changed no code. After /develop an inner loop runs the check command and feeds failures back
+to the LLM, up to ``develop.max_fix_cycles``. Its first run is skipped when the agent already recorded a pass for the
+identical content (``sova.core.check_cache``). Before every run the branch is rebased when its base has moved, since a
+check can compare it with ``origin/<base>`` (docs/architecture/develop-follows-base-branch.md).
 """
 
 from __future__ import annotations
@@ -88,18 +80,9 @@ log = get_logger(component="step.develop")
 async def _ensure_task(ctx: ExecutionContext) -> None:
     """Populate ``ctx.task`` from the tracker if an earlier step did not.
 
-    ``SyncStep`` fetches the task fail-open, and a configured pipeline can omit
-    both it and ``FetchTaskStep``, so ``ctx.task`` can still be ``None`` here.
-    Every spec freshness check below needs it, and fails closed without it, so
-    try once more before giving up on the spec entirely. Bounded by
-    ``develop.task_fetch_timeout`` (default 15s; see ``DevelopConfig``).
-
-    Side effect, deliberately: the fetched task is written to ``ctx.task``
-    itself (not kept local to this step), so a later step that reads
-    ``ctx.task`` after DevelopStep runs sees it populated even though no
-    SyncStep/FetchTaskStep ran. ``ctx.has_issue`` gates the fallback the same
-    way it gates ``FetchTaskStep``'s own fetch (see ``fetch_task.py``), so the
-    two agree on when a tracker round-trip is possible at all.
+    ``SyncStep`` fetches it fail-open, and a configured pipeline can omit both that and ``FetchTaskStep``, while every
+    spec freshness check below fails closed without it. Writing it to ``ctx.task`` is deliberate, so later steps see it
+    too. ``ctx.has_issue`` gates the fetch as in ``FetchTaskStep``.
     """
     if ctx.task is not None or not ctx.has_issue:
         return
@@ -166,11 +149,9 @@ def _cap_spec_context(head: str, questions: str, *, plan: str = "", tail: str = 
 def _fit_issue_body(body: str, budget: int) -> tuple[str, bool]:
     """Fit *body* within *budget* characters, returning ``(text, trimmed)``.
 
-    ``ResearchStep`` (and triage) append their sections to the END of the body, so a plain head trim cuts
-    the research guidance (affected files, suggested approach) first. The ``## Research`` section is split
-    out and given at least half of the budget, plus any the text before it does not need; the rest of the body
-    gets what is left. Each
-    ``trim_payload`` marker is reserved for, so the result stays within *budget*.
+    ``ResearchStep`` and triage append their sections at the END, so a plain head trim would cut the research guidance
+    first. The ``## Research`` section therefore gets at least half of the budget, plus what the text before it does not
+    need. Room for the ``trim_payload`` markers is reserved.
     """
     if len(body) <= budget:
         return body, False
@@ -189,17 +170,12 @@ def _fit_issue_body(body: str, budget: int) -> tuple[str, bool]:
 async def _issue_context_for_develop(ctx: ExecutionContext) -> str:
     """Return the issue's title, body and comments for /develop, or "" when there is no body.
 
-    Without an approved spec the agent would otherwise fetch the issue itself,
-    which a runtime without network access cannot do: a Codex workspace-write
-    sandbox blocks ``gh``, so the agent found no task and changed nothing.
-    SOVA already holds the task, so it hands it over. The title, body and comments
-    are attacker-controllable on a public tracker, so each is quoted in a
-    nonce-delimited block (``quote_untrusted``) and the surrounding text says to treat
-    them as data. The adapter contract returns comments newest first: the first
-    ``_MAX_INLINE_COMMENTS`` are kept and stay in that order, labelled as such.
-    The whole context is capped at ``_SPEC_CONTEXT_LIMIT``, trimming the comments
-    (to a quarter of it) before the body. Comments are fetched fail-open, since a
-    clarification there is worth having but never worth failing the step over.
+    SOVA hands the task over because the agent may not be able to fetch it: a Codex workspace-write sandbox blocks
+    ``gh``. The texts are attacker-controllable on a public tracker, so each is quoted (``quote_untrusted``) and named
+    as data.
+
+    The adapter returns comments newest first, and the first ``_MAX_INLINE_COMMENTS`` stay in that order. The whole
+    context is capped at ``_SPEC_CONTEXT_LIMIT``, trimming the comments before the body. Comments are fetched fail-open.
     """
     body = getattr(ctx.task, "body", None)
     if not isinstance(body, str) or not body.strip():
@@ -274,23 +250,15 @@ def _research_files_block(ctx: ExecutionContext, sections: str, budget: int) -> 
 def _load_spec_for_develop(
     ctx: ExecutionContext, spec_data: object = _READ_SPEC, *, research_files: bool = True
 ) -> tuple[str, str]:
-    """Load approved spec sections as compressed context for the develop step.
+    """Load approved spec sections as compressed context for the develop step, as ``(content, note)``.
 
-    ``spec_data`` is the already-read approved spec from ``_read_approved_spec`` (None when there is none);
-    left at its default, the spec is read here. Passing it lets one read feed both the context and the drift
-    check, so they describe the same content. ``research_files=False`` leaves out the optional research file list.
+    ``spec_data`` is the approved spec already read by ``_read_approved_spec``, so the context and the drift check
+    describe the same content. None means there is none, and both results are empty; left at its default, it is read
+    here.
 
-    Returns ``(content, note)``. ``content`` is the spec content string, or
-    empty string if no approved spec exists. ``note`` is empty when the spec
-    is current (or absent), and a short operator-visible note otherwise:
-    surfaced by ``DevelopStep.execute()`` into ``StepResult.summary`` so a
-    degraded spec is never silently invisible.
-
-    A non-current spec (stale, unmatched, or unverifiable; see
-    ``SpecFreshness``) is still used, with an explicit caveat prepended,
-    rather than dropped outright: the fingerprint covers the whole issue body
-    byte-for-byte, so a single checkbox edit or typo fix would otherwise
-    discard the entire spec as context for no real reason.
+    A spec that is not current is still used, with a caveat in front: its fingerprint covers the whole issue body, so a
+    ticked checkbox would otherwise discard it. ``note`` says so to the operator, through ``StepResult.summary``
+    (docs/architecture/spec-outdated-degraded.md).
     """
     try:
         from sova.core.spec_utils import SpecFreshness, check_spec_freshness, read_spec, spec_freshness_caveat
@@ -386,20 +354,11 @@ async def _spec_drift_caveat(ctx: ExecutionContext, spec_data: dict | None) -> s
 async def _append_implementation_notes(ctx: ExecutionContext) -> None:
     """Summarize implementation deviations and append to spec (non-fatal).
 
-    Develop already ran against whatever spec state ``_load_spec_for_develop``
-    saw at the start of this step. If the issue changed while the (long-running)
-    /develop dispatch was in flight, the spec is now stale by the time this
-    runs; a short stub is appended instead of writing nothing, so the spec is
-    never left with no record at all that an implementation happened against
-    it. The "unverifiable" case (no ``ctx.task`` to compare against) is left
-    unannotated: there is nothing concrete to report there.
+    When the issue changed while /develop ran, the spec is stale by now and only a short stub is appended, so the spec
+    still records that an implementation happened. Without ``ctx.task`` there is nothing concrete to report.
 
-    The stub is skipped (never overwriting) when a real ``## Implementation
-    Notes`` section is already present: ``append_spec_section`` replaces an
-    existing section rather than appending to it, and this step can run more
-    than once per issue (retry, ``--force``, a second developer run in the
-    handoff chain), so writing the stub unconditionally would erase a prior
-    run's real provenance the first time the spec later looks non-current.
+    The stub never replaces a real ``## Implementation Notes`` section: ``append_spec_section`` overwrites an existing
+    one, and this step can run more than once per issue, so it would erase an earlier run's notes.
     """
     try:
         from sova.core.spec_utils import SpecFreshness, check_spec_freshness, read_spec
@@ -512,10 +471,8 @@ def _resolve_check_cmd(ctx: ExecutionContext) -> str | None:
     return None
 
 
-# Chars of check output kept when logging and when persisting a failure
-# summary. The tail, not the head, is diagnosable: a check command (e.g.
-# ``make check``) prints lint/build output first and the failing test names
-# last.
+# Characters of check output kept in the log and the failure summary. The tail: a check prints lint and build output
+# first and the failing test names last.
 _CHECK_OUTPUT_TAIL_CHARS = 500
 
 # Check output kept for the fix prompt.
@@ -644,14 +601,9 @@ class _CheckRun:
 def _report_check_timeout(effective_timeout: float, configured_timeout: int, cycles_done: int) -> str:
     """Log a check killed by its own timeout and return its attributable loop result.
 
-    A timed-out check's output is only the shell's "Command timed out" line, so there is nothing for a fix
-    cycle to work on: the loop ends here instead. The ``check_timeout`` prefix is the machine-readable code
-    (as ``hook_timeout`` is in ValidateStep), distinct from ``fix_llm_timeout``. The limit named is the one
-    that fired: ``develop.check_timeout``, or the step's remaining deadline when
-    _check_timeout_for_remaining() capped the check below it, so the operator raises the right setting.
-    Naming the cap rather than the configured value in that case is deliberate (issue #1712 review): raising
-    develop.check_timeout would not help a check the step deadline cut short. The text comes from the shared
-    format_check_timeout(), which the dashboard classifier matches by prefix.
+    Its output is only "Command timed out", nothing a fix cycle could work on, so the loop ends here. The limit named is
+    the one that fired: when the step's remaining deadline capped the check, raising develop.check_timeout would not
+    help. The text comes from format_check_timeout(), whose prefix the dashboard classifier matches.
     """
     log.warning(
         "step.develop.check_timeout",
@@ -665,26 +617,12 @@ def _report_check_timeout(effective_timeout: float, configured_timeout: int, cyc
 def _with_check_output_tail(summary: str, check_output: str) -> str:
     """Append the tail of *check_output* to a failure *summary*.
 
-    Without this, a loop exit that bails before a fix cycle completes
-    (budget exhausted, step deadline approaching, duplicate failure, cycles
-    exhausted, or a fix cycle itself giving up: no changes produced, test
-    weakening detected) leaves ``step_executions.output_summary`` and
-    ``failure_records.message`` with only the generic reason string, since
-    both are populated from this return value, not from the log line that
-    already carries the tail (issue #1260).
+    Without it, a loop that ends before a fix cycle completes stores only the generic reason.
 
-    *check_output* is a target project's own raw subprocess output, and this
-    return value flows into ``TaskRun.error_message``, which the dashboard
-    displays: redact before truncating (mirroring ``_build_exit_failure_message()`` in
-    ``sova/runs/db.py``) so a secret can't be sliced in
-    half at the truncation boundary and survive redaction as a mangled
-    fragment. The tail's lines are joined with " | " rather than embedded
-    newlines for the same reason that function does it: this value is
-    rendered in dashboard table cells and single-line log records. The
-    "\\n\\nLast check output" separator before it is a stable split point
-    ``WorkflowEngine._handle_step_failure_result()`` uses to classify only
-    the reason paragraph, not a target project's own output, as a billing or
-    rate-limit failure (issue #1260 review).
+    The output is the project's own and reaches ``TaskRun.error_message``, which the dashboard displays: redact before
+    truncating, or a secret cut in half at the boundary would survive. Its lines are joined with " | " for table cells
+    and log records. "\\n\\nLast check output" is the split point ``WorkflowEngine._handle_step_failure_result()`` uses
+    to classify only the reason, never the project's output, as a billing failure.
     """
     redacted = scan_and_redact(check_output).redacted_text
     tail = redacted[-_CHECK_OUTPUT_TAIL_CHARS:].strip()
@@ -696,54 +634,32 @@ def _with_check_output_tail(summary: str, check_output: str) -> str:
 
 _TEST_FILE_RE = re.compile(r"(?:^|/)(?:test_[^/]+\.py|tests\.py|[^/]+_test\.py)$")
 
-# Fixed allowance for the non-LLM overhead inside a fix cycle (git diff/status
-# calls in _detect_fix_changes, ruff, commit) that check_timeout + fix_timeout
-# alone do not account for. A slow or heavily loaded environment can add
-# enough real wall-clock time here that a cycle allowed to start under a bare
-# check_timeout + fix_timeout reserve still overruns step_time_remaining,
-# landing back on the uninformative step_hard_timeout path this budget check
-# exists to avoid.
+# The non-LLM part of a fix cycle (git calls, ruff, commit). Without it a cycle that just fits check_timeout +
+# fix_timeout could still overrun the step and end as an uninformative step_hard_timeout.
 _CYCLE_OVERHEAD_BUFFER_SECONDS = 60
 
-# A floor on the measured-duration-derived check reserve (see
-# _check_loop_budget): a check that failed fast (e.g. a lint error caught in
-# under a second) does not guarantee the *next* cycle's check will be just as
-# fast, since a later-running, slower failure mode (e.g. a full test suite
-# that only runs once lint passes) can surface instead. Without a floor the
-# reserve could shrink to near zero and let a cycle start that the step's
-# remaining deadline can't actually absorb.
+# A floor on the measured check time: after a check that failed in a second on lint, the next one may run the whole test
+# suite.
 _MIN_CHECK_RESERVE_SECONDS = 10.0
 
-# Safety margin subtracted from the step's remaining deadline when bounding a
-# check invocation's own timeout (see _check_timeout_for_remaining): leaves
-# room for the cheap git/log bookkeeping around the check call itself so the
-# check's own timeout, not the outer asyncio.timeout, is what fires first.
+# Leaves room for the git calls around a check, so the check's own timeout fires before the step's.
 _CHECK_TIMEOUT_SAFETY_MARGIN_SECONDS = 5
 
 
 def _check_timeout_for_remaining(ctx: ExecutionContext, configured_timeout: int) -> int:
     """Bound a check invocation's timeout by the step's actual remaining deadline.
 
-    _check_loop_budget() only runs once, at the start of a cycle, sized from
-    the *previous* check's measured duration. A cycle admitted on a fast
-    measurement (e.g. lint failed in 2s) can still run into a slower failure
-    mode on the re-run (lint now passes, the full test suite runs next), and
-    without this bound that re-run check would still be launched with the
-    full configured ``check_timeout``, overrunning the step's own deadline
-    and getting killed by the outer WorkflowEngine timeout as an
-    uninformative ``step_hard_timeout`` instead of ending as a timed-out
-    check result the loop reports through _report_check_timeout().
+    _check_loop_budget() admits a cycle on the *previous* check's duration, and the re-run can take far longer (lint
+    passes now, so the full suite runs). Unbounded, it would be killed by the engine as ``step_hard_timeout`` instead of
+    ending as a timed-out check _report_check_timeout() can report.
     """
     if ctx.step_time_remaining is None or ctx.step_deadline_is_runaway:
         return configured_timeout
     return max(1, min(configured_timeout, int(ctx.step_time_remaining) - _CHECK_TIMEOUT_SAFETY_MARGIN_SECONDS))
 
 
-# Floor on the initial /develop call's timeout (see _initial_develop_timeout):
-# equal to the develop.fix_timeout default, so the initial call is never
-# shorter than one fix invocation. When the step deadline minus a worst-case
-# fix cycle falls below this, the floor wins over the reserve and the cycle
-# afterwards ends on _check_loop_budget()'s "step deadline approaching" path.
+# The initial /develop call never gets less than one fix invocation (develop.fix_timeout's default). When the deadline
+# leaves less, this floor wins, and the loop then ends with "step deadline approaching".
 _MIN_INITIAL_DEVELOP_TIMEOUT_SECONDS = 600
 
 # Below this much remaining step time, a timed-out initial /develop call leaves the partial-work commit to the
@@ -754,11 +670,9 @@ _MIN_PARTIAL_WORK_COMMIT_WINDOW_SECONDS = _CHECK_TIMEOUT_SAFETY_MARGIN_SECONDS *
 def _worst_case_cycle_seconds(develop_cfg: DevelopConfig, measured_check_duration: float | None = None) -> float:
     """Return the worst-case wall time of one check/fix cycle.
 
-    A check reserve, plus develop.fix_timeout, plus _CYCLE_OVERHEAD_BUFFER_SECONDS.
-    The check reserve is *measured_check_duration* capped at develop.check_timeout
-    and floored at _MIN_CHECK_RESERVE_SECONDS, or the full develop.check_timeout
-    when nothing has been measured yet. Shared by _check_loop_budget() and
-    _initial_develop_timeout() so the two reserves cannot drift apart.
+    The check's part is *measured_check_duration*, capped at develop.check_timeout and floored at
+    _MIN_CHECK_RESERVE_SECONDS, or the full check_timeout before anything was measured. Shared by _check_loop_budget()
+    and _initial_develop_timeout(), so their reserves cannot drift apart.
     """
     check_reserve: float = develop_cfg.check_timeout
     if measured_check_duration is not None:
@@ -769,21 +683,12 @@ def _worst_case_cycle_seconds(develop_cfg: DevelopConfig, measured_check_duratio
 def _initial_develop_timeout(ctx: ExecutionContext) -> int:
     """Size the initial /develop call so one worst-case fix cycle still fits after it.
 
-    Returns the lesser of develop.step_timeout (the operator's ceiling) and the
-    greater of _MIN_INITIAL_DEVELOP_TIMEOUT_SECONDS and the step's remaining
-    deadline minus one unmeasured worst-case cycle and the safety margin. A call
-    that would otherwise run into the outer step deadline then ends as an
-    attributable LLMTimeoutError instead of ``step_hard_timeout``.
+    develop.step_timeout is the ceiling. A call that would run into the step's deadline then ends as an attributable
+    LLMTimeoutError instead of ``step_hard_timeout``. One cycle is reserved, not the first check as well: a slow one
+    ends on _check_loop_budget()'s message, which is attributable too.
 
-    The reserve is one cycle, not the initial check plus one cycle: a slow
-    initial check can still leave too little for the first fix, which then ends
-    on _check_loop_budget()'s "step deadline approaching" path, also attributable.
-
-    With no engine deadline, or a deadline capped by the runaway guard,
-    develop.step_timeout is returned unchanged so the outer timeout still routes
-    to the resumable PAUSED path. With develop.max_fix_cycles at 0, or no check
-    command for _run_inner_check_loop() to run (_resolve_check_cmd()), no cycle
-    runs, so there is nothing to reserve and develop.step_timeout is returned as well.
+    Returned unchanged without an engine deadline, when no cycle can run, and when the runaway guard capped the
+    deadline: the engine's timeout must then fire and pause the run.
     """
     configured = ctx.config.develop.step_timeout
     remaining = ctx.step_time_remaining
@@ -866,13 +771,12 @@ async def _same_as_fork_point(cwd: Path, fork_point: str, path: str) -> bool | N
 
 
 async def _measure_diff(ctx: ExecutionContext) -> tuple[int, int, int, int] | None:
-    """Return (files, changed lines, test files, untracked files not line-counted) since the fork point from
-    ``ctx.base_branch``; None on git failure or when an untracked file could not be read.
+    """Return (files, changed lines, test files, untracked files not line-counted) since the fork point.
 
-    Covers committed, staged, unstaged and untracked work. Lockfiles and runtime artifacts
-    (``_NON_SUBSTANTIVE_RE``) are skipped and test code (``_TEST_CODE_RE``) is only counted, so neither feeds the
-    score. Binary files count as files with no lines. A tracked file that was deleted and recreated shows up as
-    both a numstat deletion and an untracked file: it counts once, and not at all when its content is unchanged.
+    None on git failure or when an untracked file could not be read. Covers committed, staged, unstaged and untracked
+    work. Lockfiles and runtime artifacts (``_NON_SUBSTANTIVE_RE``) are skipped and test code (``_TEST_CODE_RE``) is
+    only counted, so neither feeds the score. A tracked file that was deleted and recreated shows up twice: it counts
+    once, and not at all when its content is unchanged.
     """
     cwd = ctx.working_dir
     try:
@@ -1148,10 +1052,8 @@ class DevelopStep(BaseStep):
     ) -> StepResult:
         """Fail the step after the initial /develop call timed out, committing its partial work.
 
-        Only the initial dispatch is routed here: its timeout is sized shorter than the step deadline
-        (_initial_develop_timeout()), so it expires inside the step rather than in the engine's outer
-        timeout, which is where partial work used to be committed. Commit it the same way, and report a
-        skipped commit in the summary as the engine does.
+        That call's timeout is shorter than the step's deadline, so the engine's own timeout, which commits partial
+        work, never fires. A skipped commit is reported in the summary, as the engine does.
         """
         partial_work = False
         remaining = ctx.step_time_remaining
@@ -1173,13 +1075,11 @@ class DevelopStep(BaseStep):
         )
 
     async def _run_inner_check_loop(self, ctx: ExecutionContext) -> tuple[bool, str]:
-        """Run the project's check command and fix failures via LLM.
+        """Run the project's check command and fix failures via LLM; returns (passed, summary).
 
-        Returns a (passed, summary) tuple where passed is True when checks
-        succeed (or are skipped) and summary is a short description string.
-        A loop that ended on a timed-out check returns a ``check_timeout (`` summary, one whose
-        check never got its turn a ``check_queue_timeout (`` one (_is_check_timeout_summary()), and one
-        whose branch could not be rebased onto its moved base a ``base_update_failed (`` one.
+        passed is True for a skipped check too. A summary that starts with ``check_timeout (``,
+        ``check_queue_timeout (`` (the check never got its turn) or ``base_update_failed (`` (the branch could not be
+        rebased) is a machine-readable code.
         """
         # A stamp from an earlier attempt names a report this attempt's own runs may have replaced, and an empty
         # one reads as "provenance unknown" to check_new_code, so no path below leaves a stale one behind.
@@ -1479,47 +1379,18 @@ class DevelopStep(BaseStep):
         cycle: int,
         measured_check_duration: float | None = None,
     ) -> str | None:
-        """Check time and budget constraints for the inner check loop.
+        """Check time and budget constraints for the inner check loop; an error summary, or None to continue.
 
-        Returns error summary if budget exceeded, None if OK to continue.
+        A worst-case cycle must still fit the step's remaining deadline, or the engine would kill the step mid-cycle
+        with a generic "step_hard_timeout" instead of this loop's own summary.
 
-        Two time constraints are checked: the loop's own max_fix_time window,
-        and (when known) the step's own remaining hard-timeout budget. A
-        worst-case cycle (check reserve + fix_timeout, plus a fixed buffer for
-        the non-LLM overhead between them: git diff/status calls, ruff, commit)
-        must still fit inside what is left of the develop step's per-tier hard
-        timeout (develop.step_timeout_normal/_complex), otherwise
-        the outer WorkflowEngine hard timeout would kill the step mid-cycle,
-        reporting the generic "step_hard_timeout" instead of this loop's own
-        diagnostic summary, and starving whatever pipeline steps run after
-        this one.
+        *measured_check_duration* is the longest check of this loop so far, not the last: a fast failure makes another
+        cycle easier to fit, but one slow run (lint passed, so the suite ran) keeps the reserve sized for it. None
+        reserves the full check_timeout.
 
-        The check reserve is sized from *measured_check_duration* (the
-        highest wall-clock duration any check run in this loop has taken so
-        far, a high-water mark rather than just the most recent run), capped
-        at develop.check_timeout and floored at _MIN_CHECK_RESERVE_SECONDS,
-        rather than always assuming the full check_timeout ceiling: a fast
-        check (e.g. a syntax error caught in a couple of seconds) should
-        make another cycle easier to fit, not harder, but the next cycle's
-        check isn't guaranteed to hit the same fast failure mode. The
-        high-water mark means a slow failure mode observed once (e.g. lint
-        passed and the full test suite ran) keeps the reserve sized for it
-        on every subsequent cycle, rather than shrinking back down if a
-        later cycle happens to fail fast again. ``None`` (no measurement
-        available, e.g. a direct unit-test call to this method) falls back
-        to the full check_timeout ceiling, matching the previous behavior.
-        Each check invocation's own timeout is separately bounded by
-        _check_timeout_for_remaining() so even an admitted cycle's re-run
-        check ends as a diagnosable timeout rather than overrunning into the
-        outer step-level hard timeout.
-
-        When the step's remaining deadline was itself capped by the run-wide
-        runaway wall-clock guard (ctx.step_deadline_is_runaway), this
-        preemptive check is skipped: bailing out here would return a plain
-        failed StepResult and silently lose the runaway guard's
-        pause/resume (PAUSED) semantics. Instead the loop is allowed to run
-        until the outer asyncio.timeout fires, which WorkflowEngine already
-        classifies as a resumable runaway event.
+        The deadline check is skipped when the runaway guard capped that deadline (ctx.step_deadline_is_runaway): a
+        failed StepResult here would lose the guard's pause, which the engine's own timeout keeps. *max_fix_time* still
+        applies.
         """
         elapsed = time.monotonic() - loop_start_time
         if elapsed >= max_fix_time:
@@ -1565,16 +1436,10 @@ class DevelopStep(BaseStep):
 
         ``None`` when none is recorded; ``""`` for a record that stored no stamp.
 
-        The marker is keyed by the command text, so both spellings of the project's full check are
-        looked up: *check_cmd* (this step's own, ``make check`` when a Makefile exists and
-        ``check_cmd`` is unset) and the one the develop command renders for the agent
-        (``build_variables()``'s ``check_cmd``, ``lint_cmd && test_cmd`` when unset). Without the
-        second, a project that leaves ``check_cmd`` unset would never match and always re-run.
-
-        Only the loop's first run consults it: a run after a fix cycle checks
-        the fix, which no earlier record covers. A failed lookup reads as no
-        record, so the check runs, and so does a render that changed files after
-        the agent's own check (``ctx.render_changed_tree``).
+        The marker is keyed by the command text, so both spellings of the full check are looked up: this step's
+        *check_cmd* and the one the develop command renders for the agent, which differ when ``check_cmd`` is unset.
+        Only the loop's first run asks, since no earlier record covers a fix. A failed lookup, or a render that changed
+        files after the agent's check, reads as no record.
         """
         if ctx.render_changed_tree:
             log.info("step.develop.recorded_pass_outdated_by_render")
@@ -1595,17 +1460,9 @@ class DevelopStep(BaseStep):
     async def _record_full_pass(self, ctx: ExecutionContext, check_cmd: str, pre_untracked: set[str] | None) -> None:
         """Record this loop's own full-check pass for the worktree content, so a later call site reuses it.
 
-        Recorded only under *check_cmd*, the command this loop actually ran: a record must never
-        claim a pass for a spelling that did not run (``make check`` need not cover the ``lint_cmd &&
-        test_cmd`` that ``pr.md`` renders when ``check_cmd`` is unset, so that project's ``pr.md``
-        runs its own check).
-
-        *pre_untracked* is the set of untracked paths from before the run, so the paths the check
-        creates, and the ones earlier records or the baseline run already treat as outputs, stay out
-        of the key.
-        The agent's fast check records under its own command text and never satisfies this loop's
-        lookup; this record is the one a later ``should-skip`` or ``has_recorded_pass`` call reuses.
-        Advisory: a failure only costs a later call site its reuse.
+        Only under *check_cmd*, the command that really ran: ``make check`` need not cover the ``lint_cmd && test_cmd``
+        that ``pr.md`` renders when ``check_cmd`` is unset. *pre_untracked* keeps the paths the check creates out of the
+        key. Advisory: a failure only costs a later call site its reuse.
         """
         try:
             # use_pending=False: this call has its own snapshot, so a failed one means "exclude
@@ -1918,10 +1775,8 @@ class DevelopStep(BaseStep):
         base = await base_refs(ctx.working_dir, ctx.base_branch)
         log_result = await run("git", "log", "--oneline", "HEAD", "--not", *base, cwd=ctx.working_dir)
         has_commits = bool(log_result.success and log_result.stdout.strip())
-        # Also check for untracked new files: Claude often writes new modules without staging them.
-        # git diff and git log are blind to untracked files, so they miss this case entirely.
-        # --untracked-files=all forces one line per file rather than collapsing a wholly-untracked
-        # directory into a single parent-level line _NON_SUBSTANTIVE_RE's prefixes can't match.
+        # git diff and git log do not show untracked files, and the agent often leaves new modules unstaged. One line
+        # per file, or _NON_SUBSTANTIVE_RE's prefixes could not match a collapsed directory.
         status_result = await run("git", "status", "--porcelain", "--untracked-files=all", cwd=ctx.working_dir)
         has_untracked = bool(
             status_result.success and any(line.startswith("??") for line in status_result.stdout.splitlines())

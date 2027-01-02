@@ -1,14 +1,8 @@
 """Shared Claude CLI stdout/stderr failure-detail parsing.
 
-Both ``sova.llm.providers.claude_code`` (the ``LLMProvider`` path, a batch
-``claude --output-format json`` call) and ``sova.core.agent_dispatch`` (the
-AgentRuntime path, streaming ``claude --output-format stream-json``) spawn the
-same CLI and must apply the same precedence when building a failure message
-from a dead process: the CLI writes its real error to stdout as structured
-JSON (``is_error``, ``terminal_reason``, ``result``), while stderr often
-carries only an incidental warning. Stdout's structured error always wins
-when present; stderr is used only as a fallback, with leading warning lines
-stripped so a warning never masquerades as the cause.
+For both users of the CLI, ``sova.llm.providers.claude_code`` and ``sova.core.agent_dispatch``. The CLI writes its real
+error to stdout as JSON, while stderr often carries only an incidental warning: stdout's structured error wins, and
+stderr is a fallback without its leading warning lines (docs/architecture/llm-failure-prefers-stdout.md).
 """
 
 from __future__ import annotations
@@ -31,12 +25,9 @@ def strip_leading_warnings(stderr: str) -> str:
 
 
 def parse_stdout_error(stdout: str) -> tuple[list[str], str | None]:
-    """Parse stdout for a structured Claude CLI error payload.
+    """Parse stdout for a structured Claude CLI error payload, as ``(parts, raw_fallback)``.
 
-    Returns (parts, raw_fallback): ``parts`` is non-empty only when stdout
-    carries a structured is_error/terminal_reason/result payload; otherwise
-    ``raw_fallback`` holds the truncated raw stdout text (or None if stdout
-    is empty) to fall back on once stderr has been exhausted.
+    Without one, ``parts`` is empty and ``raw_fallback`` holds the truncated stdout text (None if stdout is empty).
     """
     if not stdout.strip():
         return [], None
@@ -60,14 +51,7 @@ def parse_stdout_error(stdout: str) -> tuple[list[str], str | None]:
 
 
 def extract_claude_cli_failure_detail(*, stdout: str, stderr: str) -> str:
-    """Return the best available error detail from a failed Claude CLI run.
-
-    Claude CLI writes the real error to stdout as JSON (is_error, result,
-    terminal_reason), while stderr often carries only an incidental warning.
-    Stdout's structured error always wins when present; stderr is used only
-    as a fallback, with leading warning lines stripped so a warning never
-    masquerades as the cause.
-    """
+    """Return the best available error detail from a failed Claude CLI run (see the module docstring)."""
     stdout_parts, stdout_raw_fallback = parse_stdout_error(stdout)
     if stdout_parts:
         return "; ".join(stdout_parts)[:500]

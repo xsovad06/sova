@@ -63,11 +63,8 @@ _DEFAULT_REVIEW_MODEL = DEFAULT_SONNET_MODEL
 # Schema-validation retries per review call: a call that returns an invalid payload is asked again this many times.
 _SCHEMA_MAX_RETRIES = 2
 
-# Synthetic leading key ``load_spec_sections`` inserts into its returned dict
-# when the spec is not current, carrying a caveat for both the review prompt
-# (rendered as its own "### Staleness Note" block) and ``run_review`` (which
-# also reads it to repeat the caveat in ``ReviewResult.summary``). The entry
-# stays in the dict: popping it would drop the block from the prompt.
+# The key ``load_spec_sections`` puts first when the spec is not current. The prompt renders it as its own block and
+# ``run_review`` repeats it in ``ReviewResult.summary``; popping it there would drop it from the prompt.
 _STALENESS_NOTE_HEADING = "Staleness Note"
 
 
@@ -90,11 +87,11 @@ async def run_review(
 ) -> ReviewResult:
     """Review *diff* with the model, in chunks when it is too large, and return the findings and the spend.
 
-    *result* is filled in as calls complete, so a caller holding it keeps them if the review is cancelled. The
-    caller adds the spend to ``ctx`` and writes the cost records. *budget* caps a single review in dollars and
-    defaults to ``agent.max_budget``. With *head_sha*, the commit *diff* ends at, the single reviewer is shown function
-    context too (``prompt_diff()``, which takes *base_ref*). Raises only ``ConfigurationError``; a part the model could
-    not review is named in the result instead (``ReviewResult.complete``).
+    *result* is filled in as calls complete, so a caller holding it keeps them if the review is cancelled. The caller
+    adds the spend to ``ctx`` and writes the cost records. *budget* caps a single review in dollars (default
+    ``agent.max_budget``). With *head_sha*, the commit *diff* ends at, the single reviewer is shown function context too
+    (``prompt_diff()``). Raises only ``ConfigurationError``; a part the model could not review is named in the result
+    (``ReviewResult.complete``).
     """
     spec_sections = load_spec_sections(ctx, task)
     staleness_note = spec_sections.get(_STALENESS_NOTE_HEADING) if spec_sections else None
@@ -111,10 +108,7 @@ async def run_review(
 
     rules_block = await load_rules_block(ctx.project_dir)
     if ctx.config.review.panel.enabled:
-        # Panel review does not consume repo_context today: it is a
-        # separate, already-elaborate chunking path, and the feature
-        # (opt-in sub-call) is deliberately scoped to the default
-        # single-reviewer path.
+        # repo_context is not passed on: that opt-in sub-call is deliberately scoped to the single reviewer.
         result = await run_panel(
             ctx, task, diff, files, spec_sections, addressed_findings, result=result, rules_block=rules_block
         )
@@ -365,12 +359,9 @@ async def _run_criteria_pass(
 ) -> None:
     """Check the issue's acceptance criteria once for a diff split into several chunks.
 
-    *declined* is what earlier address cycles declined or left for the operator
-    (``ReviewerRole._load_settled_or_waiting_findings()``), shown as in the whole-diff prompt.
-
-    Each chunk prompt omits the criteria check (it cannot see a criterion another chunk meets), and every
-    PR closes its issue, so without this pass the largest PRs would merge unchecked. A failure of the pass
-    is logged and noted in the summary but never aborts the review.
+    A chunk prompt cannot see a criterion another chunk meets, so without this pass the largest PRs would close their
+    issue unchecked. A failure is logged and noted in the summary but never aborts the review. *declined* is what
+    earlier address cycles declined or left for the operator.
     """
     if not chunk_notes:
         result.criteria_unchecked = True
@@ -418,10 +409,9 @@ async def _review_chunk_with_retry(
 ) -> tuple[list[ReviewFinding], str]:
     """Review one chunk, retrying the whole attempt once on a transient failure within what is left of *chunk_budget*.
 
-    A ``PromptInjectionError`` is not retried (the guard is deterministic), nor is a content-filter block on any hop
-    of the model chain (``was_content_filtered()``): the same prompt was blocked again in every observed case (#1531).
-    Raises the last error when both attempts fail. *label* names a call that is not one of the diff's chunks (the
-    criteria pass) in logs and errors. *rules_block* is the recorded rules as embedded in *prompt*.
+    A ``PromptInjectionError`` is not retried (the guard is deterministic), nor is a content-filter block on any hop of
+    the model chain: the same prompt was blocked again in every observed case (#1531). Raises the last error when both
+    attempts fail. *label* names a call that is none of the diff's chunks (the criteria pass).
     """
     first_call = len(result.llm_results)
 
@@ -512,26 +502,10 @@ async def _review_chunk(
 def resolve_review_model(ctx: ExecutionContext) -> str:
     """Resolve the model for review work, honouring ``roles.reviewer_model``.
 
-    ``roles.reviewer_model`` defaults to a Claude model ID, and an
-    operator may still set a bare Claude family alias ("sonnet"), which
-    only the Claude Code CLI and the Anthropic API provider's own alias
-    table can expand. Any other ``llm.provider`` (openai, ollama, vertex,
-    litellm, hybrid) routes through LiteLLM, which sends the model string
-    straight to the backend, so a bare alias there is not necessarily a
-    real model ID, and openai or ollama serve no Claude ID at all.
-
-    For those providers, a still-bare tier name is first run through
-    ``sova.llm.client.resolve_alias()``: the one choke point that already
-    honours ``llm.model_aliases`` (including the backend-scoped
-    ``"{backend}:{tier}"`` key) and, for VERTEX/BEDROCK, expands the tier
-    to a servable, concrete candidate ID of its own. Only when that
-    leaves the alias unresolved (no mapping, no backend candidate table,
-    e.g. plain LiteLLM/OpenAI) does this fall back to the provider's own
-    ``llm.model``: vendor provider types require it to be set explicitly
-    (see ``LLMConfig._default_model_for_litellm``). Resolving through
-    ``resolve_alias()`` first prevents this fallback from discarding an
-    explicit, correctly-mapped ``roles.reviewer_model`` (e.g. a Vertex
-    deployment where "opus" already resolves to a pinned snapshot ID).
+    That setting may hold a bare Claude alias, which only the Claude Code CLI and the Anthropic API can expand; any
+    other provider sends the string straight to its backend. So a bare tier name goes through ``resolve_alias()`` first,
+    which honours ``llm.model_aliases`` and a Vertex or Bedrock candidate, and only an alias it leaves unresolved
+    becomes the provider's own ``llm.model`` (docs/architecture/reviewer-trusted-subprocess.md).
     """
     resolved = resolve_model(
         role="reviewer",
@@ -563,11 +537,8 @@ def resolve_review_model(ctx: ExecutionContext) -> str:
 def load_spec_sections(ctx: ExecutionContext, task: Task) -> dict[str, str] | None:
     """Load spec sections for intent-anchored review. Returns None if no spec exists.
 
-    A non-current spec (stale or unmatched; see ``SpecFreshness``) is still
-    returned, with a leading ``"Staleness Note"`` entry carrying an explicit
-    caveat, rather than dropped outright: the hash covers the whole issue
-    body byte-for-byte, so a single checkbox edit would otherwise silently
-    remove the entire ``spec_alignment`` review dimension for no real reason.
+    A spec that is not current still comes back, with a leading ``"Staleness Note"``: its hash covers the whole issue
+    body, so a single ticked checkbox would otherwise drop the whole ``spec_alignment`` dimension.
     """
     issue = ctx.issue_number
     if not issue or not str(issue).isdigit():

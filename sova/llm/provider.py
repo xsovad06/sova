@@ -59,13 +59,10 @@ def _resolve_primary_root(cwd: Path) -> Path | None:
 
 
 def _assert_command_exists(command: str, cwd: Path) -> Path:
-    """Fail fast if a slash command file is missing from the target project.
+    """Fail fast if a slash command file is missing from the target project; return its path.
 
-    When running inside a worktree, attempts to restore ``.claude/`` artifacts
-    from the primary checkout before raising, since rebase stash operations
-    can destroy them. Returns the resolved command file path, so a caller that
-    needs the markdown body (``sova.core.agent_dispatch``) does not duplicate
-    the ``.claude/commands/`` layout or skip the validation above.
+    Inside a worktree it first restores the ``.claude/`` artifacts from the primary checkout, since rebase stash
+    operations can destroy them.
     """
     name = command.lstrip("/")
     if not name or "/" in name or "\\" in name or ".." in name:
@@ -93,23 +90,15 @@ def _assert_command_exists(command: str, cwd: Path) -> Path:
 class ProviderCapabilities:
     """Feature flags a caller can introspect instead of assuming Claude-CLI behavior.
 
-    Every field defaults to ``False`` so a provider subclass that does not
-    override :attr:`LLMProvider.capabilities` is never assumed more capable
-    than it has proven to be (fail toward "assume unreliable"), rather than the
-    fallback and budget layers assuming CLI-only features (native
-    ``--fallback-model``, native ``--max-budget-usd`` enforcement, trustworthy
-    cost reporting, open-ended model enumeration) are universal across
-    providers.
+    Every field defaults to ``False``, so a provider is never assumed more capable than it has proven to be.
     """
 
     supports_cli_fallback: bool = False
     supports_budget_cap: bool = False
     reports_cost: bool = False
     dynamic_models: bool = False
-    # invoke_command() runs the slash command's own body with repository and
-    # shell tools (the claude CLI). Without it, the command name is sent as
-    # plain text, so a step whose command must read code or call gh has to
-    # reach an AgentRuntime instead.
+    # invoke_command() runs the command's own body with repository and shell tools. Without it only the command's name
+    # is sent, so a step whose command must read code or call gh has to reach an AgentRuntime instead.
     runs_commands_with_tools: bool = False
 
 
@@ -134,23 +123,15 @@ class LLMProvider(ABC):
         max_tokens: int | None = None,
         tools: bool = False,
     ) -> LLMResult:
-        """Run a prompt and return the parsed result.
+        """Run a prompt and return the parsed result, tool-free unless *tools* is True.
 
-        Tool-free unless the caller passes ``tools=True``. A tool-free turn on a provider that
-        spawns a workspace-aware subprocess (``ClaudeCodeProvider``) runs without tools and
-        without project hook/MCP discovery, matching ``_probe_model()``'s
-        ``--safe-mode``/``--tools ""`` argv (an "isolated" turn): the right mode for any call
-        whose prompt carries the answer's whole input, and the only safe one for a prompt that
-        quotes tracker or repository text, which nothing may turn into a command. Pass
-        ``tools=True`` only for a turn that must read or edit the checkout or run the project's
-        slash commands (the default ``invoke_command()``).
-        Without a *system_prompt* of its own, an isolated Claude CLI turn also
-        replaces the CLI's agent system prompt with ``ISOLATED_SYSTEM_PROMPT``
-        (``sova/llm/cli_args.py``), which tells the model it has no tools.
-        ``ClaudeCodeProvider`` also spawns an isolated turn in one fixed empty
-        directory rather than *cwd*, so the checkout's path and git state stay
-        out of the prompt (#1549). Providers that never load workspace context (LiteLLM, the Anthropic
-        API) accept and ignore it, since there is nothing to isolate from.
+        A tool-free turn is right for a prompt that carries its whole input, and the only safe one for a prompt that
+        quotes tracker or repository text. Pass ``tools=True`` only for a turn that must read or edit the checkout or
+        run the project's slash commands.
+
+        ``ClaudeCodeProvider`` isolates a tool-free turn: no tools, hooks or MCP servers, ``ISOLATED_SYSTEM_PROMPT``
+        unless *system_prompt* is given, and one fixed empty directory instead of *cwd*, so the checkout's path and git
+        state stay out of the prompt. A provider that never loads workspace context has nothing to isolate.
         """
         ...
 
@@ -235,23 +216,13 @@ class LLMProvider(ABC):
                 results.append(BatchResult(request=req, error=str(exc), credential_rejected=rejected))
         return results
 
-    # Stays async with no internal await: callers always `await` this method
-    # polymorphically without knowing the concrete provider type, and the
-    # three overriding implementations (LiteLLM, Anthropic API, Claude Code)
-    # do perform real async I/O, so the signature must match across all of
-    # them for interface parity.
+    # Async with no await inside: callers await it without knowing the provider, and the overriding implementations do
+    # real async I/O.
     async def list_available_models(self, *, allow_probe: bool = True) -> list[ModelInfo]:  # NOSONAR(S7503)
-        """Return the models this provider knows how to reach.
+        """Return the models this provider knows how to reach: here, the curated static list.
 
-        Concrete default (not abstract) so existing and third-party provider
-        subclasses keep working without implementing enumeration: it returns
-        the curated static list unconditionally, doing no network or
-        subprocess work of its own. Providers capable of real discovery
-        override this.
-
-        ``allow_probe`` lets a latency- or cost-sensitive caller (a dashboard
-        poll, a doctor smoke pass) request the curated answer with zero extra
-        work; providers that never probe, including this default, ignore it.
+        Concrete, so a subclass without enumeration keeps working. ``allow_probe=False`` asks for the curated answer
+        with no extra work (a dashboard poll, a doctor smoke pass).
         """
         return list(CURATED_MODELS)
 
@@ -274,49 +245,16 @@ class LLMProvider(ABC):
 
     @property
     def capabilities(self) -> ProviderCapabilities:
-        """Declare what this provider can reliably guarantee.
-
-        Concrete default (not abstract) so existing and third-party provider
-        subclasses do not break. Providers override this to opt into stronger
-        guarantees as they earn them; the conservative default means an
-        unaudited provider is treated as unable to cap budget or report cost.
-        """
+        """Declare what this provider can reliably guarantee: nothing, until a provider overrides it."""
         return ProviderCapabilities()
 
 
 async def get_model_capabilities() -> dict[str, list[str] | str]:
-    """Compose layer-1 (coding-agent runtime) and layer-2 (LLM provider) model
-    enumeration into one capability view for the currently configured
-    deployment.
+    """Model IDs of layer 1 (the coding-agent runtime) and layer 2 (the LLM provider), or "unavailable" per layer.
 
-    Reads whatever ``sova.ipc.runtime.get_runtime()`` and
-    ``sova.llm.client.get_provider()`` currently point at (both process-wide
-    singletons kept in sync with config via ``reload_runtime()``/
-    ``reload_provider()``), rather than taking a credential or config
-    argument: neither layer's own probe needs one to answer "what can the
-    currently active deployment reach", and threading one through here would
-    just duplicate the config resolution those singletons already did.
-
-    Returns ``{"layer1": [...] | "unavailable", "layer2": [...] | "unavailable"}``.
-    ``"unavailable"`` means the runtime's CLI is not installed/authenticated
-    (layer1) or the LLM provider itself is not configured/authenticated
-    (layer2); a real answer, even an empty list, means the layer is reachable
-    but (for now) has no further model IDs to report.
-
-    Never raises, and never lets one layer's failure answer for the other:
-    each layer is probed under its own ``try``/``except`` and its own
-    timeout, so a provider that raises ``ValueError`` on a misconfigured
-    deployment, or a CLI probe that hangs, degrades that one layer to
-    ``"unavailable"`` while the other still reports its real catalog. Both
-    layers' own enumeration already fails open, but neither guarantees it
-    for every third-party subclass, and ``list_available_models()`` has no
-    internal timeout: ``sova.settings.model_catalog.get_available_models()`` wraps the
-    layer-2 call for the same two reasons.
-
-    The two layers are probed concurrently, so the worst case is one
-    timeout rather than two in series. They are fully independent today:
-    no runtime's layer-1 probe delegates into layer-2 provider enumeration
-    (``AiderRuntime`` included), so the two caches never overlap.
+    "unavailable" means not installed, configured or authenticated; a list, even an empty one, means reachable. Each
+    layer is probed under its own ``try`` and timeout, so one that raises or hangs never answers for the other, and both
+    run concurrently, so the worst case is one timeout.
     """
     layer1, layer2 = await asyncio.gather(
         _layer_or_unavailable("layer1", _enumerate_runtime_models),
@@ -325,10 +263,8 @@ async def get_model_capabilities() -> dict[str, list[str] | str]:
     return {"layer1": layer1, "layer2": layer2}
 
 
-# Mirrors _ENUMERATION_TIMEOUT_SECONDS in
-# sova/settings/model_catalog.py (duplicated rather than imported:
-# sova.llm sits below sova.settings in the layers contract). Both layers' probes are the
-# same subprocess/HTTP candidate passes that constant was sized for.
+# A copy of _ENUMERATION_TIMEOUT_SECONDS in sova/settings/model_catalog.py, for the same probes: sova.llm sits below
+# sova.settings in the layers contract and cannot import it.
 CAPABILITY_PROBE_TIMEOUT = 45.0
 
 
@@ -395,42 +331,16 @@ def _resolve_scoped_api_key(cfg: LLMConfig, project_dir: Path | None) -> str:
 def create_provider(cfg: LLMConfig, project_dir: Path | None = None) -> LLMProvider:
     """Create an LLM provider instance from the whole ``llm`` config section.
 
-    Takes the entire :class:`~sova.config.models.LLMConfig` rather than a
-    hand-picked set of keyword arguments so a newly added field cannot silently
-    no-op at a call site that was never updated to forward it (the failure mode
-    that made ``reload_provider`` drop fields after a settings hot-reload; see
-    docs/model-selection-risk-assessment.md, R12).
+    The whole :class:`~sova.config.models.LLMConfig`, not picked arguments, so a new field cannot silently no-op at a
+    call site that never forwards it (docs/model-selection-risk-assessment.md, R12).
 
-    Args:
-        cfg: The project's ``llm`` config section. ``cfg.provider`` selects the
-            backend; the remaining fields are read per backend (``model``,
-            ``fallback_model`` and ``api_base`` for LiteLLM; ``model`` and
-            ``api_key`` for the Anthropic API). ``api_key`` is resolved through
-            ``_resolve_scoped_api_key`` (OS keyring, scoped to this project and
-            provider, then the legacy unscoped keyring entry, then
-            ``cfg.api_key`` as stored in the database), then falls back to the
-            ``ANTHROPIC_API_KEY`` env var when still empty. The ``openai``
-            vendor reuses the same ``api_key`` field, passed explicitly into
-            ``LiteLLMProvider`` (which forwards it as the ``api_key=`` argument
-            to the underlying LiteLLM call) rather than mutating
-            ``os.environ["OPENAI_API_KEY"]``: a resolved credential must never
-            leak into the whole process's environment, where every other
-            subprocess spawned by SOVA (including sandboxed coding-agent
-            runtimes) would inherit it. ``model`` and ``fallback_model`` are
-            resolved through ``cfg.model_aliases`` first, so a deployment can
-            point a generic tier name (e.g. ``"smart"``) at these fields
-            exactly as it can at a per-call ``model=`` argument.
-        project_dir: The project this provider is being created for, used to
-            scope the keyring lookup. Defaults to the dashboard's
-            request-scoped project (multi-project mode) or the current
-            working directory (single-project/CLI mode).
+    ``api_key`` is resolved for this project and provider by ``_resolve_scoped_api_key`` (OS keyring first, then the
+    database), then from ``ANTHROPIC_API_KEY`` for the Anthropic API. For ``openai`` it is passed to ``LiteLLMProvider``
+    as an argument, never put into ``os.environ``, where every subprocess SOVA spawns would inherit it. ``model`` and
+    ``fallback_model`` go through ``cfg.model_aliases`` first.
 
-    Returns:
-        An LLMProvider instance.
-
-    Raises:
-        ValueError: If the provider type is unknown.
-        ImportError: If litellm or anthropic SDK is not installed.
+    *project_dir* scopes the keyring lookup and defaults to the request's project or the current working directory.
+    Raises ``ValueError`` for an unknown provider type and ``ImportError`` when its SDK is not installed.
     """
     if cfg.provider == "claude-code":
         from sova.llm.providers.claude_code import ClaudeCodeProvider

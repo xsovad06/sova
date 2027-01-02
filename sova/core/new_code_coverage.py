@@ -1,25 +1,13 @@
 """Share of a change's added lines that its own test run covered, read from a Cobertura report.
 
-The report is the ``coverage.xml`` the pipeline's ``make check`` already wrote
-(pytest-cov's ``--cov-report=xml``): nothing here runs a test. SonarCloud's
-new-code coverage is ``(covered conditions + covered lines) / (conditions +
-lines)`` over the added lines, and this module counts the same way: a line
-the report lists is an executable line, and its ``condition-coverage`` adds
-its conditions when the report measured branches. A report without branch
-data (``--cov-branch`` off, as in SOVA's own CI) reduces both to line coverage,
-which is what SonarCloud reads from that same report.
+The report is the ``coverage.xml`` the pipeline's check already wrote; nothing here runs a test. Counts as SonarCloud
+does: ``(covered conditions + covered lines) / (conditions + lines)`` over the added lines the report lists, which
+without ``--cov-branch`` is line coverage. Added lines come from a zero-context diff against the merge base, working
+tree and untracked files included.
 
-Added lines come from a zero-context diff against the merge base, working
-tree and untracked files included, so the check works before the change is
-committed. Only files the report measures count (SOVA's ``--cov=sova`` makes
-that ``sova/``), and an added line the report does not list (blank, comment,
-docstring) is neither covered nor uncovered, as in SonarCloud.
-
-A report that is missing, unreadable, older than a changed Python file, or
-rewritten after the pipeline's own check run (a targeted test run the agent
-made later, in a project whose pytest writes the report on every run) is a
-state of its own, never a coverage figure: such a report says nothing about
-the change as a whole.
+A report that is missing, unreadable, older than a changed Python file, or rewritten after the pipeline's own check run
+is a state of its own, never a figure: it says nothing about the change as a whole
+(docs/architecture/sonarcloud-gate-before-push.md).
 """
 
 from __future__ import annotations
@@ -135,10 +123,8 @@ class NewCodeCoverage:
 def parse_cobertura(text: str, root: Path) -> tuple[dict[str, dict[int, LineHits]], float | None] | None:
     """Parse a Cobertura report into repo-relative path -> line -> hits, plus its timestamp in seconds.
 
-    Returns ``None`` for a report that is not Cobertura XML. A class filename
-    is resolved against each ``<source>`` (absolute, or relative to *root*);
-    a source outside *root* (a report copied from another checkout) falls
-    back to the source directory's own name, so ``/elsewhere/sova`` plus
+    ``None`` for a report that is not Cobertura XML. A class filename is resolved against each ``<source>``; one outside
+    *root* (a report copied from another checkout) falls back to that directory's own name, so ``/elsewhere/sova`` plus
     ``core/x.py`` still maps to ``sova/core/x.py``.
     """
     try:
@@ -236,12 +222,8 @@ _DIFF_ARGS = (
 async def _index_with_untracked(cwd: Path) -> AsyncIterator[dict[str, str] | None]:
     """The environment of a throwaway index that also lists the untracked Python files, or ``None``.
 
-    A diff against the base commit sees an untracked file as new, and a file
-    the agent moved with a plain ``mv`` (before ``git add``) as a deletion plus
-    an unrelated addition: ``-M`` pairs files only when both sides are in the
-    index. Listing them there as intent-to-add lets git detect the move, so the
-    moved file is not read as wholly new code. The repository's own index is
-    never touched. ``None`` when the throwaway index could not be built.
+    ``-M`` pairs a move only when both sides are in the index, so a file moved with a plain ``mv`` would read as wholly
+    new code. The repository's own index is never touched. ``None`` when the throwaway one could not be built.
     """
     untracked = await run("git", "ls-files", "--others", "--exclude-standard", "-z", cwd=cwd)
     index = await run("git", "rev-parse", "--git-path", "index", cwd=cwd)
@@ -274,11 +256,8 @@ async def _index_with_untracked(cwd: Path) -> AsyncIterator[dict[str, str] | Non
 async def added_lines(cwd: Path, base_sha: str) -> dict[str, set[int]] | None:
     """Lines the change adds since *base_sha*, committed or not, by repo-relative path.
 
-    Untracked Python files count as added (other untracked files are left
-    out: nothing reads their lines), and one that is a moved tracked file
-    only by the lines it changed. Returns ``None`` when git cannot answer or
-    prints a diff header the parser cannot read, never an empty mapping that
-    would read as "nothing added".
+    Untracked Python files count as added, and a moved tracked file only by the lines it changed. ``None`` when git
+    cannot answer or its diff cannot be read, never an empty mapping that would read as "nothing added".
     """
     async with _index_with_untracked(cwd) as env:
         if env is None:
@@ -396,11 +375,9 @@ def measure(
 ) -> NewCodeCoverage:
     """Measure the share of *added* lines the report in *cwd* covers, against *threshold* percent.
 
-    *expected_stamp* is :func:`report_stamp` taken right after the pipeline's
-    own check run wrote the report; a report that no longer matches it is
-    ``REPLACED``. Without one (no check run recorded) only staleness is checked.
-    *provenance_unknown* (no stamp: develop ran no check, or reused a record that stored none)
-    reads any report as ``UNVERIFIED``: what wrote it last cannot be told.
+    *expected_stamp* is :func:`report_stamp` taken right after the pipeline's own check run wrote the report: one that
+    no longer matches is ``REPLACED``; without a stamp only staleness is checked. *provenance_unknown* reads any report
+    as ``UNVERIFIED``, since nobody can tell what wrote it last.
     """
     python_added = {path: lines for path, lines in added.items() if path.endswith(".py") and lines}
     if not python_added:

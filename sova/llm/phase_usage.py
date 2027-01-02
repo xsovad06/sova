@@ -1,23 +1,12 @@
-"""Per-phase model-call, token and time tally for a ``command:*`` agent run (issue #1336).
+"""Per-phase model-call, token and time tally for a ``command:*`` agent run.
 
-A command run is one long Claude Code session. Its markdown command prints a
-marker line (``echo "::sova-phase::<name>"``) at the start of each phase; the
-dashboard's stream reader feeds every stream-json event to a ``PhaseTally``,
-which charges each model call and its context tokens to the phase in effect
-when that call's first event arrived.
+The command prints a marker line (``echo "::sova-phase::<name>"``) at the start of each phase, and ``PhaseTally``
+charges each model call and its context tokens to the phase in effect when that call's first event arrived.
 
-A model call is one distinct assistant ``message.id``: one API request, which
-re-reads the whole context, so calls times context size is what drives input
-spend. The CLI repeats a message across one event per content block, so
-counting events would overcount (run 2921: 96 assistant events, 51 ids).
-Model calls are not the CLI's ``num_turns``, which counts user-side messages
-(each tool result separately, plus the prompt and any injected message): a
-reply that runs three tools in parallel is one call but three turns, so across
-63 recorded runs ``num_turns`` exceeded the call count by 0 to 14. The two are
-stored side by side and never derived from each other. A subagent's messages
-(``parent_tool_use_id`` set) are model calls too, charged to the phase they
-ran in. Output tokens are not tallied: the per-message figures are partial
-(2921's sum to 305 against 15,108 in the result event).
+A model call is one distinct assistant ``message.id``: the CLI repeats a message across one event per content block, so
+counting events would overcount. It is not the CLI's ``num_turns``, which counts user-side messages; the two are never
+derived from each other. A subagent's messages count too. Output tokens are not tallied, since the per-message figures
+are partial (docs/architecture/cost-per-step-tokens.md).
 """
 
 from __future__ import annotations
@@ -31,12 +20,9 @@ from sova.llm.models import usage_token_count
 
 UNMARKED_PHASE = "unmarked"
 
-# The phase names each command prints, in file order. This is a contract:
-# reports compare these names across runs, so renaming one breaks every
-# comparison that spans the rename. tests/test_command_phase_markers.py checks
-# each command file carries exactly these markers. Issue #1176 split address-pr's
-# "push-ci-wait" into "push" and "ci-wait" (the thread replies and summary now come
-# before the CI wait): runs recorded before it keep "push-ci-wait", which covers both.
+# The phase names each command prints, in file order. This is a contract: reports compare them across runs, so renaming
+# one breaks every comparison that spans the rename. tests/test_command_phase_markers.py checks the command files. Older
+# address-pr runs carry "push-ci-wait", which covers today's "push" and "ci-wait".
 COMMAND_PHASES: dict[str, tuple[str, ...]] = {
     "integrate-pr": (
         "identify",
@@ -52,12 +38,9 @@ COMMAND_PHASES: dict[str, tuple[str, ...]] = {
     "address-pr": ("fix", "squash-rebase", "push", "threads-summary", "ci-wait"),
 }
 
-# An `echo` of the marker as a command of its own: at a line start or after
-# `;` or `&&`, and ending at the line end or the next `;`, `&&` or `||`.
-# Agents chain the marker with the phase's first command
-# (`echo "::sova-phase::fix"; sed -n 1,5p f`, issue #1376), while a command
-# that merely mentions one (a grep for it, prose inside a longer echo, a pipe
-# into another command) never switches the phase.
+# An `echo` of the marker as a command of its own: at a line start or after `;` or `&&`, up to the line end or the next
+# separator. Agents chain it with the phase's first command, while a command that merely mentions one (a grep for it,
+# prose inside a longer echo, a pipe into another command) never switches the phase.
 _MARKER_LINE = re.compile(
     r"""(?:^|;|&&)\s*echo\s+(["']?)::sova-phase::([a-z][a-z0-9-]*)\1\s*(?=$|;|&&|\|\|)""", re.MULTILINE
 )

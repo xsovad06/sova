@@ -1,11 +1,6 @@
 """Core workflow engine and execution context.
 
-Due to circular import constraints with sova.dashboard, symbols are not re-exported
-at the package root. Import from submodules directly::
-
-    from sova.core.workflow import WorkflowEngine
-    from sova.core.context import ExecutionContext
-    from sova.core.state import TaskStatus
+Nothing is re-exported here, because of circular imports with sova.dashboard: import from the submodules.
 
 Allowed imports: the sibling layer sova.work, sova.settings, sova.llm, sova.git, sova.ipc, sova.adapters, sova.db,
   sova.config, sova.utils.

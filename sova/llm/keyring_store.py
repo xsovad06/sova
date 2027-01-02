@@ -1,19 +1,11 @@
 """Optional OS-keyring-backed storage for secret settings.
 
-Wraps the optional ``keyring`` package behind an import guard, mirroring the
-Headroom compression pattern in ``sova/llm/compression.py``. When the package
-is not installed, or no usable backend exists (e.g. headless Linux with no
-Secret Service, where ``keyring.get_keyring()`` returns the null
-``keyring.backends.fail.Keyring``), every function degrades gracefully and
-the caller falls back to plaintext database storage. No exception escapes
-this module.
+Without the ``keyring`` package or a usable backend (headless Linux with no Secret Service), every function degrades
+gracefully and the caller falls back to plaintext database storage. No exception escapes this module.
 
-Only settings named in ``RESOLVED_SECRET_KEYS`` are moved into the keyring by
-the settings layer (``sova/settings/store.py``). Their
-read paths must resolve the sentinel before use: the LLM provider and
-notifications resolve at consumption, while the Jira token and the SMTP
-password are resolved by ``load_config()`` because their consumers read those
-config fields directly.
+Only settings named in ``RESOLVED_SECRET_KEYS`` are moved into the keyring, and their read paths must resolve the
+sentinel before use: the LLM provider and notifications at consumption, the Jira token and the SMTP password in
+``load_config()``, because their consumers read those config fields directly.
 """
 
 from __future__ import annotations
@@ -81,10 +73,7 @@ _backend_usable: bool | None = None
 def is_keyring_available() -> bool:
     """Return True if ``keyring`` is importable and has a usable backend.
 
-    Backend usability is probed lazily (``keyring.get_keyring()`` can be slow
-    and can raise on a machine with no Secret Service/Keychain/Credential
-    Manager) and cached for the life of the process, since availability does
-    not change mid-run.
+    Probed lazily, since that can be slow or raise, and cached for the life of the process.
     """
     global _backend_usable  # noqa: PLW0603
     if not _KEYRING_IMPORTABLE:
@@ -148,19 +137,11 @@ def delete_secret(name: str) -> bool:
 def scoped_secret_name(name: str, project_dir: str | Path, provider: str) -> str:
     """Build the per-project, per-provider keyring entry name for *name*.
 
-    A bare, global name (e.g. ``"llm.api_key"``) would let two SOVA projects
-    on the same machine, or two providers configured within the same
-    project over time, read or overwrite each other's credential in the one
-    shared OS keychain namespace (``SERVICE_NAME``). The scoped name embeds
-    the resolved absolute project path and the provider id, so each
-    (project, provider) pair gets its own keyring entry. The bare ``name``
-    remains the legacy, unscoped entry that ``resolve_secret()`` can still
-    read as a read-only fallback via its ``legacy_name`` parameter.
+    All projects on a machine share one keychain namespace (``SERVICE_NAME``), so a bare name would let two projects or
+    providers overwrite each other's credential. ``resolve_secret()`` can still read the legacy bare entry.
 
-    *provider* is the LLM provider id for ``llm.api_key``, or a fixed scope
-    for a key in ``_FIXED_SCOPES``: ``NTFY_SCOPE`` for the ntfy token and
-    ``JIRA_SCOPE`` for the Jira API token (``JIRA_TOKEN_KEY``). *project_dir*
-    must be the checkout that owns the settings database holding the marker.
+    *provider* is the LLM provider id for ``llm.api_key``, or a fixed scope for a key in ``_FIXED_SCOPES``.
+    *project_dir* must be the checkout that owns the settings database holding the marker.
     """
     resolved_dir = str(Path(project_dir).resolve())
     return f"{name}:{provider}:{resolved_dir}"
@@ -192,10 +173,8 @@ def resolve_secret(
 ) -> str:
     """Resolve a secret's live value: *name*'s own keyring entry, the shared one, the legacy one, then *db_value*.
 
-    *name* is normally built by :func:`scoped_secret_name` and *shared_name* by :func:`shared_name_for`.
-    *legacy_name* is a pre-upgrade unscoped entry (``"llm.api_key"``), only ever read here, never rewritten or
-    deleted. A marker in *db_value* counts as absent: the keychain entry behind it is gone, or the database was
-    copied to another machine without it. Returns "" when nothing resolves; a caller adds its own last fallback.
+    *legacy_name* is a pre-upgrade unscoped entry, only ever read here. A marker in *db_value* counts as absent: the
+    keychain entry behind it is gone, or the database was copied to another machine. Returns "" when nothing resolves.
     """
     value = get_secret(name)
     if value:
@@ -247,9 +226,7 @@ def write_verified_secret(name: str, value: str) -> Literal["stored", "unverifie
 def migrate_plaintext_to_keyring(name: str, value: str) -> bool:
     """Write ``value`` to the keyring and verify it by reading it back.
 
-    Returns True only when the round-trip succeeds, so a caller can safely
-    replace its plaintext copy with ``SENTINEL``. A partial failure (write
-    succeeds but read-back fails or disagrees) reports False so the caller
-    leaves the plaintext copy in place rather than losing the value.
+    True only when the round-trip succeeds, so the caller can replace its plaintext copy with ``SENTINEL`` without
+    losing the value.
     """
     return write_verified_secret(name, value) == "stored"

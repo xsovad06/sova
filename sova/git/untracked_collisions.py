@@ -1,23 +1,14 @@
 """Clear untracked files that a branch switch or reset to ``ref`` would refuse to overwrite.
 
-A stash that leaves SOVA's runtime files in place (``sync_branch``, the address-review rebase, the dashboard's
-branch-freeing stash) cannot move an untracked file out of git's way, and ``git checkout`` / ``reset --keep`` /
-``rebase`` abort with "untracked working tree file would be overwritten" when the target ref tracks the same path.
-Two cases reach that state:
+A stash that leaves SOVA's runtime files in place cannot move an untracked file out of git's way, and git aborts when
+the target ref tracks the same path. That happens to a spec, which SpecStep writes into the primary checkout and the PR
+commits from a worktree, and to a runtime file a PR leaked into history. A stashed spec would make ``git stash pop``
+abort and strand the entry, so it is cleared first (docs/architecture/rebase-sync-branch-stash.md).
 
-* A spec: SpecStep writes it untracked into the primary checkout and the PR commits it from a worktree, so once the
-  PR merges it is untracked locally and tracked upstream. Stashing the local copy makes ``git stash pop`` abort
-  ("already exists, no checkout") and strands a stash entry, so the copy is cleared before stashing instead.
-* A runtime file that a PR leaked into history (``.sova/test-baseline.json``).
-
-``runtime_stash_pathspecs()`` builds those stashes' pathspecs, and ``stage_all_except()`` runs the ``git add -A``
-of ``branch.commit()`` and ``worktree.preserve_partial_work()``, both dropping the runtime-path excludes git would
-refuse.
-
-The collision helpers are best effort on git failures (the caller's own git command then reports the real error), and
-raise only where an operator has to decide something. ``runtime_stash_pathspecs()`` and ``stage_all_except()`` are the
-exception: they raise when the probe fails, since a stash run on guessed pathspecs can write an entry and then fail,
-and an add run on them can stage a runtime file or fail after staging the rest.
+``runtime_stash_pathspecs()`` and ``stage_all_except()`` build the stashes' and the ``git add -A``'s pathspecs without
+the excludes git would refuse. Both raise when their probe fails: a stash or an add on guessed pathspecs can fail
+halfway or stage a runtime file. The collision helpers are best effort on git failures, and raise only where an operator
+has to decide something.
 """
 
 from __future__ import annotations
@@ -96,10 +87,9 @@ def _displaced_name(rel: str, blob: str) -> str:
 async def set_aside_conflicting_specs(ref: str, cwd: Path | None = None) -> list[str]:
     """Clear each untracked ``.claude/specs/`` file that *ref* tracks, so a later stash and pop cannot collide.
 
-    A copy byte-identical to upstream is deleted (the checkout restores it). A copy whose content differs, which
-    is the usual case for a reviewed spec because the reviewer appends a "Review Rationale" section in the
-    worktree, is moved to ``.sova/displaced-specs/`` so the operator's text stays recoverable. Returns the
-    destination paths of the moved copies (relative to *cwd*).
+    An identical copy is deleted, since the checkout restores it. One that differs, usual for a reviewed spec, is moved
+    to ``.sova/displaced-specs/``, so the operator's text stays recoverable. Returns where the moved copies went
+    (relative to *cwd*).
     """
     local_paths = await _untracked((SPECS_DIR,), cwd, include_ignored=False)
     if not local_paths:
@@ -185,18 +175,15 @@ async def _probe_exclude_pathspecs(
 ) -> tuple[tuple[str, ...], frozenset[str], tuple[str, ...]]:
     """Pathspecs for a whole-tree ``git add`` or stash that skips the runtime path prefixes *excluded*.
 
-    Such a command exits 1 with "The following paths are ignored" when an exclude's literal part, or a directory
-    above it, is an ignored path that exists: ``git add -A`` after staging everything else, a pathspec stash after
-    writing its entry. ``sova install`` ignores every runtime path, and every agent worktree holds
-    ``.claude/agent-control/``, so the full excludes fail whenever there is work. ``git add --dry-run`` with the same
-    pathspecs fails the same way without side effects, and its list decides which excludes to drop: ``git add -A``
-    and ``--include-untracked`` skip ignored files on their own. A dropped name-prefix exclude can still cover files
-    that are not ignored (``.claude/sova.db-wal`` when only ``.claude/sova.db`` is), and those are excluded one by
-    one. A tracked file under an ignored directory cannot be excluded at all; the callers handle it.
+    Such a command exits 1 when an exclude names an ignored path that exists, ``git add -A`` after staging everything
+    else, a stash after writing its entry. ``git add --dry-run`` fails the same way without side effects, and the paths
+    it lists decide which excludes to drop: both commands skip ignored files on their own. Files a dropped name-prefix
+    exclude still covers that are not ignored (``.claude/sova.db-wal`` when only ``.claude/sova.db`` is) are excluded
+    one by one. A tracked file under an ignored directory cannot be excluded at all; the callers handle it.
 
     Returns the pathspecs, the ignored paths git listed, and the include pathspecs of the dropped excludes. Raises
-    ``RuntimeError`` when the probe or the file scan failed (a timeout included): a probe that fails without naming an
-    ignored path is not "nothing ignored", and running the command on the full excludes could fail halfway.
+    ``RuntimeError`` when the probe or the scan failed: that is not "nothing ignored", and the full excludes could fail
+    halfway.
     """
     pathspecs = exclude_pathspecs(excluded, extra=extra)
     probe_env = {**(os.environ if env is None else env), "LC_ALL": "C"}
@@ -224,14 +211,9 @@ async def runtime_stash_pathspecs(
 ) -> tuple[str, ...]:
     """Pathspecs for a ``git stash --include-untracked`` that leaves the runtime path prefixes *excluded* in place.
 
-    The excludes git would refuse are dropped (``_probe_exclude_pathspecs()``). A tracked file under an ignored
-    directory cannot be excluded: the ``.sova/`` baseline is stashed and restored with the operator's work, and any
-    other modified one is refused (see below).
-
-    Raises ``RuntimeError`` before anything is stashed when the stash cannot be built safely: the probe or the file
-    scan failed (a timeout included), or a modified tracked runtime file (the live database, the log) lies under an
-    ignored path, where no exclude can keep it out of the stash. *timeout* bounds each git call, so a caller on a
-    request path can hold the probe to its own budget.
+    A tracked file under an ignored directory cannot be excluded: the ``.sova/`` baseline is stashed and restored with
+    the operator's work. Any other modified one (the live database, the log) raises ``RuntimeError`` before anything is
+    stashed, as a failed probe does. *timeout* bounds each git call, for a caller on a request path.
     """
     pathspecs, ignored, includes = await _probe_exclude_pathspecs(excluded, cwd, timeout=timeout)
     if ignored:
@@ -248,11 +230,9 @@ async def stage_all_except(
 ) -> None:
     """``git add -A`` over the whole tree, leaving the path prefixes *excluded* (and the *extra* pathspecs) unstaged.
 
-    The excludes git would refuse are dropped (``_probe_exclude_pathspecs()``), then *excluded* is unstaged: that
-    drops a tracked file under an ignored directory (a leaked ``.sova/test-baseline.json``), which no exclude can keep
-    out, and anything an earlier command staged there (a deletion included). Contents stay on disk. When any of this
-    fails, the probe included, *excluded* is dropped from the index and a ``RuntimeError`` raised, so that neither this
-    caller nor a later explicit-files commit picks up a runtime file. *env* can name another index
+    Afterwards *excluded* is unstaged, which drops a tracked file under an ignored directory that no exclude can keep
+    out, and anything staged there earlier. Contents stay on disk. When any of this fails, *excluded* is dropped from
+    the index and a ``RuntimeError`` raised, so no later commit picks up a runtime file. *env* can name another index
     (``GIT_INDEX_FILE``).
     """
     try:

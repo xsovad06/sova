@@ -248,12 +248,10 @@ def _file_has_conflict(path: Path) -> bool:
 
 
 async def _unresolved_paths(files: list[str], *, cwd: Path) -> list[str] | None:
-    """Verify that *files* were really resolved, returning those that were not.
+    """Verify that *files* were really resolved, returning those that were not; None when git could not check.
 
-    Returns None when the git-level check could not run. Git treats a file
-    staged with conflict markers still inside it as resolved, so `rebase
-    --continue` would happily commit those markers; the content check is what
-    catches that.
+    Git treats a file staged with conflict markers still inside as resolved, and `rebase --continue` would commit them,
+    so the content is checked too.
     """
     unmerged = await _get_conflicted_files(cwd=cwd)
     if unmerged is None:
@@ -270,26 +268,11 @@ def _load_consensus_config(
 ) -> tuple[list[str], float, dict[str, str], float | None]:
     """Load conflict resolution config. Returns (models, threshold, templates, timeout).
 
-    ``cr.models`` are invoked directly via ``LiteLLMProvider`` (see
-    ``_create_providers``), with no vendor and no dialect prefix, which
-    litellm routes straight to the Anthropic direct API against
-    ``ANTHROPIC_API_KEY``. They are Anthropic model IDs by convention (the
-    consensus feature was designed around Claude), so when the *actual*
-    active backend is not ``Backend.FIRSTPARTY`` (``sova.llm.backends.
-    detect_backend()``), those entries are dropped here rather than silently
-    reaching Anthropic. This is deliberately a route check, not just a vendor
-    check (``is_anthropic_capable()`` alone): ``llm.provider="claude-code"``
-    is Anthropic-capable unconditionally, but ``CLAUDE_CODE_USE_VERTEX``/
-    ``CLAUDE_CODE_USE_BEDROCK`` redirect it off FIRSTPARTY, and
-    ``llm.provider="vertex"``/``"litellm"``/``"hybrid"`` route through
-    LiteLLM under a backend that is never FIRSTPARTY either, even when
-    ``cfg.llm.model`` itself names an Anthropic model (#924). Entries naming
-    some other vendor are kept: an explicitly listed ``"gpt-5"`` under
-    ``llm.provider="openai"`` is a coherent operator choice, not the implicit
-    Anthropic assumption this guards. If fewer than two entries survive, the
-    caller's existing ``use_consensus = len(cr_models) >= 2`` check degrades
-    to the single-model path, which is already provider-routed through
-    ``dispatch_runtime_prompt()``.
+    ``cr.models`` go straight to the Anthropic API through LiteLLM, whatever ``llm.provider`` says. So when the active
+    backend is not ``Backend.FIRSTPARTY``, the Anthropic entries are dropped rather than silently bypassing the
+    configured route. That is a route check, not a vendor check: ``claude-code`` can serve Claude but may be redirected
+    to Vertex or Bedrock (#924). Entries of other vendors are kept as the operator's choice. With fewer than two left,
+    the caller uses the single-model path, which follows the configured provider.
     """
     try:
         from sova.llm.backends import Backend, detect_backend, is_anthropic_model_id
@@ -920,10 +903,8 @@ async def _replay_commits(
 ) -> tuple[RebaseResult, Decimal]:
     """Replay the branch's commits onto ``origin/<base>``; a failure can leave the rebase stopped halfway.
 
-    *resolve* starts the single-model resolver on the conflicted files.
-
-    *max_commits* caps the conflicting commits and *max_attempts* the resolver's tries at each one, so a
-    multi-commit rebase cannot use up every try on its first commit.
+    *resolve* starts the single-model resolver. *max_commits* caps the conflicting commits and *max_attempts* the tries
+    at each, so a multi-commit rebase cannot use up every try on its first commit.
     """
     started = await _git("rebase", f"origin/{base}", cwd=cwd)
     if started.success:
@@ -965,21 +946,16 @@ async def rebase_with_conflict_resolution(
     on_cost: Callable[[Decimal], None] | None = None,
     **resolver: Unpack[_ResolverOptions],
 ) -> tuple[RebaseResult, Decimal]:
-    """Rebase onto *base*, using the LLM to resolve conflicts if needed.
+    """Rebase onto *base*, using the LLM to resolve conflicts if needed; returns (RebaseResult, cost_usd).
 
-    When multiple models are configured via ``[conflict_resolution]`` in
-    SOVA config, files are resolved using multi-model consensus before falling
-    back to the single-model interactive path.
+    With several ``conflict_resolution.models`` files are resolved by consensus first. Uncommitted changes are stashed
+    and restored, so the worktree need not be clean.
 
-    Stashes any uncommitted changes before rebasing and restores them after,
-    so the worktree does not need to be clean before calling this function.
-    Staged changes stay staged, unless they no longer apply to the new base.
-
-    Returns a (RebaseResult, cost_usd) tuple. On a failure, or a cancellation, the branch, the index and every file
-    git does not ignore are put back as they were. *on_unrestored* is told why when even that fails, and *on_cost* each
-    resolver cost as it is spent, since a cancelled caller gets no result. Where the state to go back to cannot be
-    recorded (no branch checked out, another git operation unfinished), the rebase runs without it and only aborts and
-    unstashes, unless *require_restore_point*.
+    On a failure, or a cancellation, the branch, the index and every file git does not ignore are put back as they were.
+    *on_unrestored* is told why when even that fails, and *on_cost* gets each resolver cost as it is spent, since a
+    cancelled caller gets no result. Where that state cannot be recorded (no branch checked out, an unfinished git
+    operation), the rebase still runs, but a failure only aborts and unstashes, unless *require_restore_point*
+    (docs/architecture/rebase-llm-conflict-resolution.md).
     """
     consensus = await _prepare_consensus(cwd, project_dir)
     fetch = await run("git", "fetch", "origin", base, cwd=cwd)

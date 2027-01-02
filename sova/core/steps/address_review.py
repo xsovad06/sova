@@ -57,13 +57,9 @@ if TYPE_CHECKING:
 
 log = get_logger(component="step.address_review")
 
-# Per-field cap on a finding's description and suggestion, applied where every
-# finding source meets in _format_findings_prompt(). On this repository's PRs a
-# human inline comment stays under 3000 characters and a condensed CodeRabbit
-# comment is capped at 4000, but a whole review body that degrades to one finding
-# reaches 20,000, so the cap keeps one free-text review from swamping the prompt.
-# The findings themselves are never capped in number: the prompt asks for every
-# one to be addressed.
+# Per-field cap on a finding's description and suggestion. Inline comments stay well below it, but a whole review body
+# that degrades to one finding can reach 20,000 characters and would swamp the prompt. The number of findings is never
+# capped.
 _FINDING_TEXT_LIMIT = 8000
 
 _CODERABBIT_LOGINS = frozenset({"coderabbitai", "coderabbit"})
@@ -77,11 +73,10 @@ _LEADING_HTML_COMMENTS_RE = re.compile(r"^(?:\s*<!--.*?-->)*\s*", re.DOTALL)
 _SEVERITY_TAGS = {"critical": 9, "high": 7, "medium": 5, "low": 3}
 # A category token placed in the prompt's header line, outside the quoted finding text.
 _CATEGORY_RE = re.compile(r"[a-z0-9][a-z0-9 _-]{0,31}")
-# The agent's per-finding decisions close its reply; ResolveReviewThreadsStep re-verifies each against the PR head and
-# applies them, pushed or not. The tag's random per-cycle id is given only in SOVA's own instructions, so a block
-# quoted from review text (which is untrusted and knows no id) is never read as decisions.
-# A body never spans another opening tag, so a quoted opening tag before the real block cannot swallow it. The
-# closing tag needs no id, but an agent often repeats the opening tag's: only that same id closes the block too.
+# The agent's per-finding decisions, which close its reply. The tag's random per-cycle id is given only in SOVA's own
+# instructions, so a block quoted from untrusted review text is never read as decisions, and a body never spans another
+# opening tag, so a quoted one before the real block cannot swallow it. The closing tag needs no id; an agent that
+# repeats one closes the block only with the same id (docs/architecture/address-verified-finding-decision.md).
 _DECISIONS_OPEN_RE = re.compile(r'<sova-decisions\s+id="([A-Za-z0-9]{1,64})"\s*>')
 _DECISIONS_RE = re.compile(
     _DECISIONS_OPEN_RE.pattern + r'((?:(?!<sova-decisions\b).)*?)</sova-decisions(?:\s+id="\1")?\s*>', re.DOTALL
@@ -231,10 +226,9 @@ async def _load_review_findings_by_issue(issue_number: str) -> list[dict] | None
     return []
 
 
-# Matches a finding entry of SOVA's own review body, as sova.core.review.formatting._format_finding_line() emits it:
+# A finding entry of SOVA's own review body, as sova.core.review.formatting._format_finding_line() writes it:
 #   - **[HIGH 7/10]** [bug] `path/to/file.py:42`: Description text Fix: suggestion
-# or, for a file-level finding with no line number:
-#   - **[HIGH 7/10]** [bug] `path/to/file.py`: Description text
+# (without ``:42`` for a file-level finding)
 _FINDING_LINE_RE = re.compile(
     r"^-\s+\*\*\[\w+\s+(?P<severity>\d+)/10\]\*\*\s*"
     r"\[(?P<category>[^\]]*)\]\s*`(?P<location>[^`]*)`:\s*(?P<rest>.*)$"
@@ -247,10 +241,7 @@ _LINE_RANGE_RE = re.compile(r"^\d+\s*-\s*\d+$")
 def _split_on_fix_marker(rest: str) -> tuple[str, str]:
     """Split ``description Fix: suggestion`` on the first whitespace-bounded ``Fix:``.
 
-    A regex split on ``(?>\\s+)Fix:(?>\\s+)`` re-scans a long whitespace run
-    from every starting position once the atomic group fails to find
-    ``Fix:`` after it, making a run with no marker O(n^2). A direct
-    ``str.find`` for the literal ``Fix:`` is unambiguous and O(n).
+    Not a regex: one re-scans a long whitespace run from every start position, which is O(n^2) without a marker.
     """
     start = 0
     while True:
@@ -265,11 +256,8 @@ def _split_on_fix_marker(rest: str) -> tuple[str, str]:
 def _split_location(location: str) -> tuple[str, int | None]:
     """Split a ``file`` or ``file:line`` location into (file, line).
 
-    A file path can itself contain a colon (e.g. a Windows-style path), so a
-    trailing segment is only stripped when it is a line number: all digits, or
-    a ``10-15`` range (which a hand-written review may use and which has no
-    single line to anchor to, so the file is kept and the line left unknown).
-    Anything else leaves the whole string as the file path unchanged.
+    Only a line number is split off, since a path can contain a colon itself. A ``10-15`` range (from a hand-written
+    review) has no single line to anchor to, so the line stays unknown.
     """
     file_path, sep, maybe_line = location.rpartition(":")
     if sep and maybe_line.isdigit():
@@ -300,12 +288,8 @@ def _parse_inline_comment_body(text: str) -> tuple[str, str]:
 def _parse_paginated_gh_json(stdout: str) -> list:
     """Parse ``gh api --paginate`` stdout into a single flat list.
 
-    Per ``gh api --help``, each page is a separate JSON array, concatenated
-    with no separator (``[...][...]``), which ``json.loads`` rejects outright
-    once there is more than one page (default page size 30). ``JSONDecoder.raw_decode``
-    reads one JSON value at a time and reports where it stopped, so looping it
-    over the remaining text recovers every page without needing ``--slurp``
-    (not available on all installed `gh` versions).
+    Each page is a JSON array of its own, concatenated with no separator, which ``json.loads`` rejects from the second
+    page on. ``--slurp`` is not available in every installed `gh`.
     """
     import json as _json
 
@@ -369,19 +353,11 @@ def _inline_comment_entry(
 async def _load_inline_review_comments(
     ctx: ExecutionContext,
 ) -> dict[tuple[str, int], list[tuple[str, str, bool, int | None]]]:
-    """Fetch non-bot inline PR review comments, keyed by ``(path, line)``.
+    """Fetch non-bot inline PR review comments, keyed by ``(path, line)``; only their ids are used, never their text.
 
-    The thread-id lookup reads their ids, never their text, and ``_thread_ids_for_comments()``
-    limits it to this pipeline's own threads.
-
-    Each location maps to a *list* of matches rather than the last one seen:
-    two distinct findings can land on the same ``(path, line)``, and a human's
-    own top-level comment on that line is a third candidate. Picking one
-    silently would risk attributing the wrong text to a finding. The third
-    tuple element flags whether the raw body matches SOVA's own inline-comment
-    shape (``_INLINE_COMMENT_HEAD_RE``), so a same-location human note never
-    outranks SOVA's own comment when both exist. The fourth is the comment's
-    database id, which ``_thread_ids_for_comments()`` maps to a review thread.
+    Each location maps to *every* match, since two findings or a person's own comment can share a line. An entry's third
+    element says whether the body has SOVA's own shape (``_INLINE_COMMENT_HEAD_RE``), so a human note never outranks
+    SOVA's comment; the fourth is the comment's database id, for ``_thread_ids_for_comments()``.
     """
     try:
         from sova.utils.gh import resolve_gh_env
@@ -463,11 +439,9 @@ async def _thread_ids_for_comments(
 ) -> list[str]:
     """Map inline review comment database ids to the GraphQL ids of the threads they open.
 
-    The REST comment endpoint returns comment ids, but a thread can only be replied to and
-    resolved by its GraphQL id. Only a thread whose first comment was written by this pipeline's own
-    GitHub user is returned: a comment id can land on a human reviewer's thread through a same-location
-    fallback in hydration, and replying to or resolving someone else's thread is not this step's call.
-    A failed thread fetch returns an empty list, so the threads stay open.
+    Only a thread whose first comment this pipeline's own GitHub user wrote is returned: hydration can land on a
+    person's thread at the same location, and resolving that is not this step's call. A failed thread fetch returns an
+    empty list, so the threads stay open.
     """
     if threads is None:
         threads = await _fetch_threads_best_effort(ctx)
@@ -521,15 +495,9 @@ class _GuardScreen:
 def _fence_if_high_risk(text: str, *, source: str, loc: str, screen: _GuardScreen) -> str:
     """Replace *text* with a placeholder when it alone trips the prompt guard.
 
-    ``dispatch_prompt()`` runs the fail-closed ``guard_prompt()`` over the
-    whole assembled findings prompt, and a finding's description/suggestion
-    is the most untrusted text in it (a CodeRabbit or human review comment
-    body). Scanning per finding here, before assembly, means one comment
-    whose wording trips the guard degrades to a single withheld finding
-    instead of failing the whole step on every retry with no way to clear
-    the block (nothing in the pipeline can edit the offending GitHub
-    comment). ``sanitize_external_input()`` alone does not mitigate this: it
-    only logs, it never rewrites or drops the text.
+    ``dispatch_prompt()`` guards the whole prompt and fails closed, so one review comment that trips it would fail the
+    step on every retry, and nothing in the pipeline can edit that comment. ``sanitize_external_input()`` does not help:
+    it only logs.
     """
     result = screen.hit(text)
     if result is None:
@@ -585,11 +553,9 @@ _LOCATION_UNSAFE_RE = re.compile(r"[^\w./\-+@~:,=()\[\] ]")
 def _finding_location(finding: dict) -> str:
     """The ``file:line`` a finding's prompt header names; review text can supply it, so it is untrusted too.
 
-    The header sits outside the quoted block, so the location is cut down to what a path holds: whitespace
-    (newlines included) collapses to single spaces, any character a path does not use (a backtick closing the
-    inline code span, a control character, markup) becomes ``_``, and it is capped at ``_LOCATION_LIMIT``. A
-    location that still trips the prompt guard is withheld (:class:`_GuardScreen`): a SOVA-format summary entry
-    from any reviewer (``**[HIGH 7/10]** [bug] `<location>`: ...``) puts it there.
+    The header stands outside the quoted block, so the location is cut down to what a path holds: whitespace collapses,
+    any other character (a backtick that would close the code span, markup) becomes ``_``, and it is capped at
+    ``_LOCATION_LIMIT``. One that still trips the prompt guard is withheld (:class:`_GuardScreen`).
     """
     loc = str(finding.get("file", "unknown"))
     if finding.get("line"):
@@ -609,18 +575,14 @@ def _format_findings_prompt(
 ) -> str:
     """Format findings into a prompt for the LLM to address.
 
-    ``decisions_nonce`` is the id the agent's closing decisions block must carry (:func:`parse_decisions`); a
-    fresh one is drawn when none is given.
+    ``decisions_nonce`` is the id the agent's closing decisions block must carry (:func:`parse_decisions`); a fresh one
+    is drawn when none is given.
 
-    ``pending_docs_path`` points at a queue of documentation and knowledge that
-    a previous integrate run found missing and deliberately did not push. It is
-    drained here, on a branch that is about to be pushed anyway, because a
-    documentation push onto an otherwise-ready PR costs a full CI cycle and
-    delays the merge by the length of the suite.
+    ``pending_docs_path`` is a queue of documentation a previous integrate run found missing and did not push: on a
+    branch about to be pushed anyway it costs no CI cycle of its own.
 
-    ``security`` is the project's ``security`` config: its guard switch, threshold and deny patterns gate the
-    per-finding fencing in ``_fence_if_high_risk()``, as ``guard_prompt()`` applies them to the whole prompt.
-    Without one (a direct call, a test) the guard is on at ``prompt_guard_threshold`` with no deny patterns.
+    ``security`` is the project's ``security`` config, applied per finding as ``guard_prompt()`` applies it to the whole
+    prompt. Without one the guard is on at ``prompt_guard_threshold`` with no deny patterns.
     """
     screen = _GuardScreen.of(security) if security is not None else _GuardScreen(prompt_guard_threshold)
     lines = []
@@ -665,18 +627,9 @@ def _format_findings_prompt(
                 f"{i}. [{f.get('severity', '?')}/10] [{f.get('category', 'other')}] `{loc}`{source_tag}{ref_tag}"
                 f"{claim_tag}"
             )
-            # Review/CodeRabbit comment bodies are the most untrusted text in
-            # this prompt. sanitize_external_input() only logs on a high-risk
-            # match (never raises, never rewrites the body), giving visibility
-            # into which finding tripped a pattern without corrupting a
-            # legitimate finding that merely quotes injection-looking text.
-            # _fence_if_high_risk() is the actual mitigation: a finding whose
-            # own text would trip guard_prompt() is replaced with a
-            # placeholder here, before assembly, so one poisoned comment
-            # degrades to a withheld finding instead of deadlocking the step
-            # (dispatch_prompt() still runs guard_prompt() over the whole
-            # assembled prompt afterward as a second, fail-closed check on
-            # SOVA-authored scaffolding text).
+            # Review comments are the most untrusted text in this prompt. sanitize_external_input() only logs, which
+            # shows the finding that tripped a pattern. _fence_if_high_risk() is the mitigation: that one finding is
+            # withheld, instead of the whole step failing when dispatch_prompt() guards the assembled prompt.
             if location_withheld:
                 lines.append(quote_untrusted("review_finding", _WITHHELD_LOCATION_TEXT)[1])
                 lines.extend(_operator_answer_lines(f, loc=loc, screen=screen))
@@ -713,10 +666,7 @@ def _format_findings_prompt(
             ]
         )
     else:
-        # No review findings, but a pending-docs queue is non-empty (the only
-        # reason this function is called with an empty findings list). Fold in
-        # the queue on its own, so it still rides whatever push comes next
-        # instead of sitting deferred indefinitely.
+        # Only called without findings when the pending-docs queue is not empty: it then rides the next push on its own.
         lines.extend(
             [
                 "There are no code review findings to address. Fold in the",
@@ -879,14 +829,14 @@ def _decision_entries(text: str, nonce: str) -> tuple[list, str]:
 def parse_decisions(text: str, findings: list[dict], nonce: str) -> tuple[list[dict], list[str]]:
     """The agent's valid decisions on ``findings`` (the ones it was given), and why each other entry was rejected.
 
-    Only a ``<sova-decisions id="<nonce>">`` block counts, ``nonce`` being the id this cycle's prompt gave, and the
-    whole batch is rejected when the reply holds more than one: a block quoted from review text cannot stand in for
-    or add to the agent's own. Every entry of a ref named twice is rejected, as is one naming a finding not given
-    this cycle or a declined or needs-input decision with no public reason; a finding with no valid decision stays
-    open as unprocessed. Each decision carries its finding's fingerprints (the claim's and its reviewer's
-    follow-up), so an edit to the claim or a reviewer's reply before it is applied invalidates it, and its reply is
-    neutralized into a short public note (:func:`_public_note`), or kept whole when it is the question of a
-    needs-input decision (:func:`_public_question`).
+    Only a ``<sova-decisions id="<nonce>">`` block with this cycle's id counts, and two of them reject the whole batch:
+    a block quoted from review text cannot stand in for or add to the agent's own. An entry is rejected when its ref is
+    named twice or was not given this cycle, or when a declined or needs-input decision has no public reason. A finding
+    with no valid decision stays open.
+
+    Each decision carries its finding's fingerprints, so an edit to the claim or a reviewer's reply before it is applied
+    invalidates it. Its reply is neutralized into a short public note (:func:`_public_note`), or kept whole when it is a
+    needs-input question (:func:`_public_question`).
     """
     given = {str(f["ref"]): f for f in findings if f.get("ref")}
     if not given:
@@ -923,11 +873,9 @@ _CHECKED_TREE_FAILED_EVENT = "step.address_review.checked_tree_failed"
 async def _checked_tree(cwd: Path, own_paths: frozenset[str] = frozenset()) -> str:
     """The tree the worktree's content becomes once SOVA folds it into the branch, or "" when it cannot be read.
 
-    HEAD plus every staged, unstaged and untracked change except agent artifacts not in *own_paths* (what the fold
-    step commits), written through a throwaway index so neither the real index nor the stash stack is touched. A
-    decision is bound to it: a later change to the code (a hook fix, an autofix) gives the branch another tree and so
-    invalidates the decision, and the step that made it is named (``note_address_tree_change()``). Never raises: any
-    error yields "", which leaves every decision open.
+    HEAD plus every change but agent artifacts not in *own_paths*, written through a throwaway index, so neither the
+    real index nor the stash is touched. A decision is bound to it: a later change to the code gives the branch another
+    tree and invalidates the decision. Never raises: "" leaves every decision open.
     """
     try:
         with tempfile.TemporaryDirectory(prefix="sova-checked-") as scratch:
@@ -1095,14 +1043,11 @@ async def _load_handoff_findings(ctx: ExecutionContext) -> list[dict]:
 async def _load_all_findings(ctx: ExecutionContext) -> tuple[list[dict], list[str]]:
     """Load the findings to address, plus the review thread ids of the CodeRabbit findings among them.
 
-    The PR's findings come from the loader ``sova finish-address --list`` reads too
-    (:func:`sova.core.review_findings.read_address_snapshot`): every page of the threads, reviews and
-    conversation comments, each claim once, plus the PR's own reviewer handoff entries GitHub does not show, so
-    both routes list the same refs. Without a PR the handoff is all there is. A finding from an author this
-    step does not trust carries ``untrusted``: in an unattended run it is listed for the operator's assessment, never
-    fixed here, and in a person's run it is assessed as an unverified claim (:func:`_record_addressed_findings`). A
-    claim repeated by several authors is acted on once, through its first trusted copy. Raises
-    :class:`IncompleteReviewRead` when a source could not be read in full.
+    Read as ``sova finish-address --list`` reads them (:func:`sova.core.review_findings.read_address_snapshot`), so both
+    routes list the same refs; without a PR the handoff is all there is. A finding from an author this step does not
+    trust carries ``untrusted``: an unattended run lists it for the operator and never fixes it, a person's run assesses
+    it as an unverified claim. Raises :class:`IncompleteReviewRead` when a source could not be read in full
+    (docs/architecture/address-one-findings-list.md).
     """
     from sova.core.review_findings import read_address_snapshot
     from sova.git.pr import get_pr_head_sha
@@ -1138,12 +1083,9 @@ def _claim_root(finding: ReviewFinding, by_ref: dict[str, ReviewFinding]) -> str
 def _select_snapshot_findings(snapshot: ReviewSnapshot, github_user: str | None) -> tuple[list[dict], list[str]]:
     """The snapshot's findings to address, one row per claim, plus the CodeRabbit thread ids among the trusted ones.
 
-    Each row carries its claim's own ref (the copy no other repeats), so the step's refs are exactly the claims
-    ``sova finish-address --list`` reports. A claim with a trusted copy is acted on through the first such copy's
-    text, also when an untrusted author made it first, and records every copy's ref as handled
-    (``duplicate_refs``), so none of them comes back on the next read. A claim no trusted author made is kept with
-    ``untrusted`` set: assessed as an unverified claim in a person's run, set aside for the operator otherwise. With
-    no login of its own known, this step trusts no GitHub author.
+    A claim with a trusted copy is acted on through that copy's text, also when an untrusted author made it first, and
+    records every copy's ref in ``duplicate_refs``, so none comes back on the next read. A claim no trusted author made
+    keeps ``untrusted``. With no login of its own known, this step trusts no GitHub author.
     """
     from sova.adapters.review_threads import is_trusted_finding
 
@@ -1232,10 +1174,8 @@ def _match_inline_comment_id(
 ) -> int | None:
     """The id of the inline comment behind *finding*, matched by ``(file, line)``, or None.
 
-    Only a SOVA-shaped comment whose thread is still unresolved is a candidate: a human note at the same
-    location is never matched (resolving it would close someone else's thread), and a comment from an
-    earlier address cycle whose thread is already resolved must not make the location ambiguous. When several
-    open SOVA comments remain, the newest (highest id) is the current cycle's.
+    Only a SOVA-shaped comment whose thread is still open is a candidate: matching a human note would close someone
+    else's thread, and one from an earlier cycle is already resolved. Of several, the newest is this cycle's.
     """
     matches = inline.get((finding.get("file") or "", finding.get("line")))
     if not matches:
@@ -1247,11 +1187,9 @@ def _match_inline_comment_id(
 async def _addressed_thread_ids(ctx: ExecutionContext, findings: list[dict], cr_thread_ids: list[str]) -> list[str]:
     """Collect the review thread ids behind *findings*, deduplicated in first-seen order.
 
-    CodeRabbit findings arrive with their thread ids. A finding hydrated from an inline comment carries the
-    comment's id. Every other finding (the reviewer's ``pending_findings`` from the handoff file or the
-    database, which is the normal Reviewer -> Developer path) has none, so it is matched to the inline
-    comment ReviewerRole posted for it by ``(file, line)``, among the comments whose thread is still open.
-    The comment ids are then mapped to threads.
+    CodeRabbit findings bring theirs, and a finding hydrated from an inline comment brings the comment's id. The
+    reviewer's ``pending_findings``, the normal path, have neither, so each is matched by ``(file, line)`` to the
+    comment ReviewerRole posted for it (docs/architecture/review-threads-resolved-by-push.md).
     """
     thread_ids = [t for t in cr_thread_ids if t]
     comment_ids = {f["comment_id"] for f in findings if f.get("comment_id") is not None}
@@ -1291,22 +1229,19 @@ async def _record_addressed_findings(
 ) -> tuple[list[dict], list[dict], list[dict]]:
     """Set aside untrusted and withheld findings, record this cycle's findings and threads on ``ctx``.
 
-    Returns the findings still prompted (untrusted ones dropped, but for those a person's start admitted), the withheld
-    ones among them, and the addressable rest. Recorded before the LLM runs: if the dispatch then fails or times
-    out after committing fixes, the persisted record still carries what this cycle was given, so a resume (which
-    may skip this step once it is marked done) does not post an empty "no findings pending" summary over them. A
-    finding the prompt formatter withholds (its text tripped the prompt guard) is never seen by the LLM, so it is
-    neither reported as addressed nor has its thread replied to or resolved.
+    Returns the findings still prompted, the withheld ones among them, and the addressable rest. Recorded before the LLM
+    runs: after a dispatch that failed or timed out, a resume may skip this step, and must not post an empty "no
+    findings pending" summary. The LLM never sees a withheld finding, so that is neither reported as addressed nor has
+    its thread resolved.
     """
     from sova.adapters.review_threads import UNTRUSTED_REASON
 
     untrusted = [f for f in findings if f.get("untrusted")]
     admitted = _operator_admitted(ctx, untrusted)
     if admitted:
-        # A person started this run, which is the assessment the open row below asks for: every claim they could
-        # see, an unfamiliar reviewer's too, reaches the agent as a quoted claim it must verify independently. The
-        # text still authorizes nothing; every write stays behind the guard, stale-finding, head and verified-push
-        # checks.
+        # A person started this run, which is the assessment the open row below asks for, so an unfamiliar reviewer's
+        # claim reaches the agent too, quoted and to be verified. Its text still authorizes nothing: every write stays
+        # behind the guard, stale-finding, head and verified-push checks.
         log.info("address_review.operator_assessment", pr=ctx.pr_number, refs=[f.get("ref") for f in admitted])
         admitted_ids = {id(f) for f in admitted}
         untrusted = [f for f in untrusted if id(f) not in admitted_ids]
@@ -1383,11 +1318,9 @@ class AddressReviewStep(BaseStep):
         head_result = await run("git", "rev-parse", "HEAD", cwd=ctx.working_dir)
         if head_result.success:
             self._head_before_llm = head_result.stdout.strip()
-        # Recorded before the early returns below: a cycle that finds nothing to address
-        # still counts against pipeline.max_address_review_cycles once its summary is posted.
-        # A base already recorded (a retry, or a resume of a run whose address_review failed
-        # after its LLM committed fixes) is kept: those commits belong to this cycle, and
-        # re-basing on them would make the push look like it moved nothing.
+        # Before the early returns below: a cycle with nothing to address still counts against
+        # pipeline.max_address_review_cycles. A base already recorded (a retry or resume after the LLM committed fixes)
+        # is kept, since those commits belong to this cycle and a new base would make the push look empty.
         if not (ctx.address_cycle_recorded and ctx.address_cycle_base_head):
             ctx.address_cycle_base_head = self._head_before_llm or ""
         # The cycle's id survives a retry or resume of this step, like its base: its summary is found by it.
@@ -1436,10 +1369,8 @@ class AddressReviewStep(BaseStep):
         except RuntimeError as exc:
             return StepResult(success=False, summary="Failed to address review findings", error=str(exc))
         self._had_findings = bool(findings)
-        # Outside the dispatch guard: a defect in the agent's decisions block is reported as rejected decisions
-        # (every finding without one stays unprocessed), never as a failed dispatch that discards the agent's work.
-        # The decisions are carried to ResolveReviewThreadsStep, which re-checks each against a fresh read of the
-        # findings and the PR head and replies to and resolves only the verified ones.
+        # Outside the dispatch guard: a defect in the decisions block rejects decisions, and must not discard the
+        # agent's work as a failed dispatch. ResolveReviewThreadsStep re-checks each decision against a fresh read.
         ctx.address_docs_drained = has_pending_docs
         ctx.address_fix_done = True
         _record_decisions(ctx, result, addressable, nonce)
@@ -1583,13 +1514,7 @@ class AddressReviewStep(BaseStep):
                 log.warning("address_review.verdict_label_clear_failed", issue=issue, label=label, exc_info=True)
 
     async def validate_output(self, ctx: ExecutionContext) -> GateCheckResult:
-        """Gate: the LLM must have produced new changes, commits, or confirmed prior fixes.
-
-        Three passing conditions:
-        1. Uncommitted changes exist (LLM modified files)
-        2. HEAD moved (LLM committed directly)
-        3. Branch is already ahead of base (findings were fixed in prior runs)
-        """
+        """Gate: uncommitted changes, a moved HEAD, or a branch already ahead of base (findings fixed in prior runs)."""
         if _pre_push_review_to_fix(ctx) is not None:
             return await self._validate_pre_push(ctx)
         diff_result = await run("git", "diff", "--stat", "HEAD", cwd=ctx.working_dir)
@@ -1611,12 +1536,8 @@ class AddressReviewStep(BaseStep):
         log_result = await run("git", "log", "--oneline", "HEAD", "--not", *base, cwd=ctx.working_dir)
         has_prior_commits = bool(log_result.success and log_result.stdout.strip())
         if has_prior_commits:
-            # NOT treated as evidence for label clearing: on the address-review
-            # pipeline the branch is a PR branch, so base..HEAD is populated by
-            # the feature's own pre-existing commits before this run ever
-            # starts. That makes this condition trivially true regardless of
-            # whether this specific cycle fixed anything, so it cannot be used
-            # to justify clearing a stale sova:revise/sova:block label.
+            # Not evidence for clearing a stale sova:revise/sova:block label: a PR branch is always ahead of base, so
+            # this says nothing about what this cycle fixed.
             log.info("step.address_review.findings_already_fixed")
             return GateCheckResult(passed=True)
 

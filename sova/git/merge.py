@@ -235,10 +235,8 @@ class MergeMethodChoice:
 async def resolve_merge_method(cfg: IntegrationConfig, *, repo: str, env: dict[str, str] | None) -> MergeMethodChoice:
     """Resolve ``auto`` to the repository's one allowed method; an explicit method is returned without a lookup.
 
-    `gh pr merge` without a method flag prompts for one, which fails headless, so the `sova pr merge` path
-    (:func:`sova.git.pr_phases.merge`, through ``direct_merge_config``) and its revert gate resolve ``auto`` here
-    before building the command. :func:`merge_pr` does not: it passes ``auto`` on as no flag, for a caller that
-    resolves the method first.
+    `gh pr merge` without a method flag prompts for one, which fails headless, so the `sova pr merge` path and its
+    revert gate resolve it first. :func:`merge_pr` does not: it passes ``auto`` on as no flag.
     """
     if cfg.merge_method != "auto":
         return MergeMethodChoice(method=cfg.merge_method)
@@ -588,9 +586,8 @@ async def _move_to_post_merge_state(
     return result.success
 
 
-# Workflow labels that no longer apply once a merged PR has finished an issue. Suitability and hold labels
-# (agent:ready, agent:on-hold) are a person's call and stay, sova:approved as a finished issue's record;
-# agent:on-qa is the on_qa state itself.
+# Workflow labels that no longer apply once a merged PR has finished an issue. Suitability and hold labels are a
+# person's call and stay, and so do sova:approved, as a record, and agent:on-qa, which is the on_qa state itself.
 # TestMergedStripLabelsProse pins the commands' prose to this tuple.
 _MERGED_STRIP_LABELS = ("agent:in-review", "agent:in-progress", "sova:revise", "sova:block")
 # The merged PR's review verdict, which a "Part of" issue must not carry into its next PR: sova:approved alone
@@ -602,11 +599,10 @@ _VERDICT_LABELS = ("sova:approved", "sova:revise", "sova:block")
 class MergedIssues:
     """What :func:`handle_merged_pr_issues` did to each issue a merged PR body closes or is part of.
 
-    Of the "Part of" issues, ``returned`` went from review to TRIAGED, ``restored`` went back to the states a
-    person had set before the review, and ``part_of`` were left in their state.
-    ``labels_left`` maps a moved issue whose workflow labels were not all removed to the labels still on it,
-    or to None when its labels could not be read. ``labels_missing`` maps a restored issue to the labels it did
-    not get back. Each is a failure (:attr:`has_failures`).
+    Of the "Part of" issues, ``returned`` went from review to TRIAGED, ``restored`` back to the states a person had set
+    before the review, and ``part_of`` were left as they were. ``labels_left`` maps a moved issue to the workflow labels
+    still on it, or to None when its labels could not be read; ``labels_missing`` a restored issue to those it did not
+    get back. Each is a failure.
     """
 
     transitioned: list[str] = field(default_factory=list)
@@ -654,9 +650,8 @@ async def _strip_workflow_labels(
 ) -> tuple[str, ...] | None:
     """Remove those of *labels* the issue carries. Returns the ones left, or None if unreadable.
 
-    Only carried labels are removed, so a repository that never created one (``sova:block``) is no error, and a
-    label already gone by the time of the delete ("Label does not exist") counts as removed. A removal that fails
-    or raises leaves that label in the result and the rest are still tried, so a partial removal never reads as
+    Only carried labels are removed, so a repository without one is no error, and one already gone counts as removed. A
+    removal that fails leaves its label in the result and the rest are still tried, so a partial removal never reads as
     unreadable labels.
     """
     view = await run("gh", "issue", "view", issue, "--repo", repo, "--json", "labels", env=env)
@@ -786,11 +781,10 @@ async def _return_part_of_issues(
 ) -> None:
     """Move each "Part of" issue still in review out of it: its PR is merged and work remains.
 
-    It goes back to the human-only or needs-spec state a person's start on the PR took from it, else to TRIAGED. An
-    issue another open PR links stays in review, and any other state is not this merge's to change. An issue in
-    review loses the merged PR's verdict labels either way. The labels that decide who may work on the issue
-    (``agent:ready``, ``agent:interactive-recommended``) are not touched, so only an issue SOVA was allowed to start
-    becomes startable again.
+    It goes back to the human-only or needs-spec state a person's start took from it, else to TRIAGED. An issue another
+    open PR links stays in review, and any other state is not this merge's to change. The merged PR's verdict labels go
+    either way. ``agent:ready`` and ``agent:interactive-recommended`` are not touched, so only an issue SOVA was allowed
+    to start becomes startable again.
     """
     in_open_prs = await _issues_of_other_open_prs(pr_number, repo=repo, github_user=github_user)
     linked, outcome.part_of = outcome.part_of, []
@@ -843,18 +837,13 @@ async def handle_merged_pr_issues(
 ) -> MergedIssues | None:
     """Apply *post_merge_state* to the issues a merged GitHub PR closes, and take its "Part of" issues out of review.
 
-    The merged PR's body decides, through :func:`parse_issue_links`: an issue a closing keyword
-    names moves to *post_merge_state*. A ``Part of #N`` issue (a hand-written or older PR body) stays open;
-    with an *adapter*, one still in review goes back (:func:`_return_part_of_issues`), since
-    :func:`mark_pr_issues_in_review` or a person's start moved it there. A bare ``#N`` is left untouched. Which
-    issue the caller associates with the PR plays no part (#1340). Returns None when the PR body cannot be read, so
+    The merged PR's body decides (:func:`parse_issue_links`), never the issue the caller associates with the PR (#1340).
+    A ``Part of #N`` issue stays open and, with an *adapter*, leaves review. None when the body cannot be read, so
     "could not tell" never reads as "nothing linked".
 
-    A closing issue moved to ``done`` or ``on_qa`` also loses the :data:`_MERGED_STRIP_LABELS` it carries,
-    whether the adapter or the ``gh`` fallback moved it. A removal that fails is listed in ``labels_left``;
-    the close itself stands (#1425). GitHub only: every caller (``sova linked-issues --apply``, the merge queue
-    monitor, crash recovery) checks ``task_source.type == "github"`` first, so a Jira ticket never reaches the
-    ``gh`` label calls.
+    A closing issue moved to ``done`` or ``on_qa`` also loses the :data:`_MERGED_STRIP_LABELS`; one that cannot be
+    removed is listed in ``labels_left`` while the close stands (#1425). GitHub only: every caller checks
+    ``task_source.type`` first (docs/architecture/pr-closing-keyword.md).
     """
     env = await resolve_gh_env(github_user)
     links = await read_issue_links(pr_number, repo=repo, env=env)

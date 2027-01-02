@@ -1,12 +1,4 @@
-"""LiteLLM provider: routes LLM calls through LiteLLM's unified API.
-
-Supports 100+ models from all major providers (OpenAI, Anthropic, Google,
-Mistral, DeepSeek, Cohere, Ollama, etc.) via a single integration.
-
-Requires the optional ``litellm`` dependency::
-
-    pip install sova[litellm]
-"""
+"""LiteLLM provider: routes LLM calls through LiteLLM's unified API (``pip install sova[litellm]``)."""
 
 from __future__ import annotations
 
@@ -43,10 +35,7 @@ from sova.utils.logging import get_logger
 
 log = get_logger(component="llm.litellm")
 
-# Enumeration sources (Vertex publisher catalog, Ollama /api/tags, an
-# OpenAI-compatible /v1/models) are all best-effort discovery, not the model
-# invocation path, so they get their own short bound distinct from
-# _DEFAULT_TIMEOUT below.
+# For the enumeration sources: best-effort discovery, so a shorter bound than _DEFAULT_TIMEOUT below.
 _ENUMERATION_HTTP_TIMEOUT = 10.0
 
 # Every publisher this provider knows how to enumerate on Vertex AI. "openai"
@@ -54,11 +43,8 @@ _ENUMERATION_HTTP_TIMEOUT = 10.0
 # models, filtered below to exclude any proprietary GPT/o-series entry.
 _VERTEX_PUBLISHERS: tuple[str, ...] = ("anthropic", "google", "openai")
 
-# Page size for the Vertex publisher-models API. Only the first page is read:
-# a catalog larger than this is silently truncated rather than paged, which is
-# acceptable here in a way it would not be for a count-based gate (see the
-# reviewThreads truncation rule in .claude/rules/architecture.md), because a
-# short enumeration list only degrades a suggestion, never a decision.
+# Only the first page is read. Truncating a longer catalog is acceptable here, unlike for a count-based gate
+# (docs/architecture/review-threads-three-valued.md): a short list only degrades a suggestion, never a decision.
 _VERTEX_PAGE_SIZE = 1000
 
 _OLLAMA_DEFAULT_BASE = "http://localhost:11434"
@@ -67,13 +53,9 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 def _credential_safe_target(url: str) -> bool:
-    """Return True when *url* may carry a bearer credential.
+    """Return True when *url* may carry a bearer credential: over ``https``, or to a loopback host.
 
-    A plaintext credential must never leave the machine over an unencrypted
-    channel: safe when the scheme is ``https`` (the wire is encrypted end to
-    end) or when the host resolves to loopback (the request never leaves the
-    machine even over plain HTTP, e.g. a local OpenAI-compatible shim). An
-    unparseable host is treated as unsafe, the fail-closed direction.
+    An unparseable host is treated as unsafe, the fail-closed direction.
     """
     parsed = urlsplit(url)
     if parsed.scheme == "https":
@@ -95,20 +77,10 @@ async def _fetch_json_entries(
     headers: dict[str, str] | None = None,
     params: dict[str, int] | None = None,
 ) -> list[dict]:
-    """GET *url* and return the dict entries of its ``data[key]`` list.
+    """GET *url* and return the dict entries of its ``data[key]`` list; ``[]`` for any failure, never a raise.
 
-    Shared by every enumeration source (Vertex publisher catalog, Ollama
-    ``/api/tags``, an OpenAI-compatible ``/v1/models``): all three are
-    best-effort discovery, so an unreachable or malformed source contributes
-    nothing rather than raising.
-
-    Every layer of the payload is shape-checked rather than trusted, because
-    ``api_base`` is operator-supplied and an OpenAI-compatible endpoint is an
-    arbitrary third-party server: a top-level scalar, a ``data[key]`` that is
-    not a list, or a non-dict entry inside it would each otherwise reach a
-    caller's ``entry.get(...)`` as an ``AttributeError`` that escapes this
-    module's never-raise contract (the same "valid JSON is not necessarily a
-    JSON object" trap documented in .claude/rules/architecture.md).
+    Every layer of the payload is shape-checked: ``api_base`` is operator-supplied, and valid JSON of another shape
+    would reach a caller's ``entry.get(...)`` as an ``AttributeError``.
     """
     try:
         async with httpx.AsyncClient(timeout=_ENUMERATION_HTTP_TIMEOUT) as client:
@@ -223,25 +195,15 @@ def _installed_litellm_version() -> str:
 class LiteLLMProvider(LLMProvider):
     """Routes LLM calls through LiteLLM's unified API.
 
-    Supports automatic fallback: if the primary model fails, the fallback
-    model is tried. Cost tracking maps LiteLLM's response metadata to
-    SOVA's LLMResult format.
-
-    Note: ``cwd`` and ``max_budget_usd`` parameters are accepted by the
-    interface but ignored. They are Claude Code CLI-specific concepts.
-    LiteLLM uses API keys and model-level pricing instead.
+    ``cwd`` and ``max_budget_usd`` are accepted by the interface but ignored: they are Claude Code CLI concepts.
     """
 
     _DEFAULT_TIMEOUT: float = 300.0
 
     @property
     def capabilities(self) -> ProviderCapabilities:
-        # reports_cost=True: LiteLLM populates a real per-result cost for any
-        # model in its pricing database, and _get_cost()/cost_source now flag
-        # the unpriced case (CostSource.UNKNOWN/FREE_LOCAL) instead of a value
-        # that lies. supports_budget_cap stays False: max_budget_usd is still
-        # accepted but ignored by this provider (see class docstring), so the
-        # client-side budget-cap gate is the only enforcement for it.
+        # reports_cost: a model without a price is flagged (CostSource.UNKNOWN/FREE_LOCAL), never reported as a false
+        # $0. supports_budget_cap stays False: this provider ignores max_budget_usd.
         return ProviderCapabilities(reports_cost=True, dynamic_models=True)
 
     def __init__(
@@ -258,26 +220,14 @@ class LiteLLMProvider(LLMProvider):
         self.fallback_model = fallback_model
         self.api_base = api_base
         self.timeout = timeout or self._DEFAULT_TIMEOUT
-        # Passed explicitly into every acompletion()/completion() call via
-        # _base_kwargs() rather than mutated into os.environ: a credential
-        # resolved for this one provider instance must never leak into the
-        # whole process's environment, where any other subprocess SOVA spawns
-        # would inherit it (issue #1148). None (the default) means "let
-        # LiteLLM resolve its own env var", preserving the documented
-        # env-var contract for a deployment that sets OPENAI_API_KEY itself.
+        # Passed into every LiteLLM call, never put into os.environ, where every subprocess SOVA spawns would inherit
+        # it. None lets LiteLLM resolve its own env var.
         self.api_key = api_key
-        # Which cfg.llm.provider value constructed this instance (litellm,
-        # hybrid, openai, ollama, or vertex; see create_provider()).
-        # check_available() uses it to run a vendor-specific credential
-        # check instead of reporting "litellm is importable" as authenticated
-        # for a vendor it has no actual evidence about.
+        # The cfg.llm.provider value behind this instance, so check_available() can check that vendor's credentials
+        # instead of reporting "litellm is importable" as authenticated.
         self.vendor = vendor
-        # Warn once per model per provider instance: a long-running process can
-        # invoke the same unpriced model many times, and repeating the warning
-        # on every call would bury the signal it is meant to raise. Scoped to
-        # the instance (not module level) so it resets naturally when a new
-        # provider is constructed (e.g. reload_provider()) rather than needing
-        # an explicit reset hook.
+        # Warn once per model: repeated on every call, the warning would bury its signal. Per instance, so a new
+        # provider starts fresh.
         self._warned_unpriced_models: set[str] = set()
         self._vertex_token_provider = VertexTokenProvider()
 
@@ -372,13 +322,9 @@ class LiteLLMProvider(LLMProvider):
                 yield event
 
     async def list_available_models(self, *, allow_probe: bool = True) -> list[ModelInfo]:
-        """Enumerate reachable models across every configured backend.
+        """Enumerate reachable models across Vertex AI, Ollama and an OpenAI-compatible endpoint, where configured.
 
-        Attempts Vertex AI (if ``ANTHROPIC_VERTEX_PROJECT_ID`` is set),
-        Ollama (if ``self.model`` targets it), and an OpenAI-compatible
-        endpoint (if ``self.api_base`` is set and the model doesn't already
-        identify a local or Vertex target). Falls back to the curated static
-        list when none of those are configured or all of them fail.
+        Falls back to the curated static list when none is configured or all of them fail.
         """
         if not allow_probe:
             return list(CURATED_MODELS)
@@ -386,18 +332,9 @@ class LiteLLMProvider(LLMProvider):
         return await cached_enumeration(self._enumeration_identity(), self._enumerate_all_backends)
 
     async def _enumerate_all_backends(self) -> list[ModelInfo] | None:
-        # Each source returns None when it is not configured at all, so
-        # "configured but produced nothing" is read off the outcomes rather
-        # than from a second copy of the three configuration conditions.
-        #
-        # Gathered rather than awaited in sequence: the sources are independent
-        # and each is bounded by _ENUMERATION_HTTP_TIMEOUT, so running them one
-        # after another would multiply that bound by the number configured for
-        # no benefit. return_exceptions=True keeps this module's never-raise
-        # contract intact even if a source grows an unguarded failure path, and
-        # such a raise maps to [] (configured, produced nothing), never to None
-        # (not configured): the former retries on the next call, while the
-        # latter would cache the curated fallback as this deployment's answer.
+        # Each source returns None when it is not configured. Gathered, since each can take _ENUMERATION_HTTP_TIMEOUT. A
+        # source that raises counts as [] (configured, produced nothing), never as None: [] retries on the next call,
+        # while None would cache the curated fallback as this deployment's answer.
         results = await asyncio.gather(
             self._enumerate_vertex(),
             self._enumerate_ollama(),
@@ -415,41 +352,19 @@ class LiteLLMProvider(LLMProvider):
         if models:
             return _dedup_models(models)
         if any(outcome is not None for outcome in outcomes):
-            # Something was configured and produced nothing, so this is an
-            # outage (ADC expired, Ollama daemon down, api_base unreachable),
-            # not a fact about the deployment. None makes cached_enumeration()
-            # serve the curated fallback without pinning it for the whole TTL,
-            # so the next call retries instead of reporting a stale catalog.
+            # Configured but empty is an outage, not a fact about the deployment. None serves the curated fallback
+            # without caching it, so the next call retries.
             return None
         # Nothing to enumerate at all: the curated list is this deployment's
         # stable answer, so it is safe to cache.
         return list(CURATED_MODELS)
 
     def _enumeration_identity(self) -> str:
-        """Return the enumeration cache key for this provider's deployment.
+        """The enumeration cache key: everything that selects which catalog this deployment reads.
 
-        May differ from ``client.provider_identity()`` (the config-derived
-        key for the reactive negative cache): every vendor-alias provider
-        type (litellm, vertex, openai, ollama, hybrid) constructs this same
-        class, so this key is derived from what the instance actually knows
-        (model, api_base) rather than the config section name. A mismatch
-        only means the enumeration cache misses a sharing opportunity with
-        the fallback loop's negative cache, never a correctness failure.
-
-        The Vertex project and region are part of the key even though they
-        come from the environment rather than the instance: they select which
-        publisher catalog ``_enumerate_vertex()`` reads, so two deployments
-        differing only in those would otherwise share one cached catalog.
-
-        The resolved OpenAI-compatible key (``self.api_key``, falling back to
-        ``OPENAI_API_KEY`` for a deployment that sets it directly rather than
-        through SOVA's resolved credential) is folded in the same way, as a
-        SHA-256 fingerprint rather than the raw key (matching
-        ``_anthropic_api_enumeration_identity()``'s never-leaks-the-key
-        contract): ``_enumerate_openai_compatible()`` resolves this same key
-        at call time, so two different accounts hitting the same
-        ``api_base`` would otherwise share one cached catalog for up to the
-        enumeration TTL.
+        The Vertex project and region of the environment count too, and so does the OpenAI key (``self.api_key``, else
+        ``OPENAI_API_KEY``), or two accounts would share one cached catalog; the key goes in as a SHA-256 fingerprint,
+        never raw. May differ from ``client.provider_identity()``: a mismatch only costs a cache miss.
         """
         api_key = self.api_key or os.environ.get("OPENAI_API_KEY", "").strip()
         key_fingerprint = hashlib.sha256(api_key.encode()).hexdigest()[:12] if api_key else ""
@@ -538,11 +453,8 @@ class LiteLLMProvider(LLMProvider):
         base = self.api_base.rstrip("/")
         prefix = base if base.endswith("/v1") else f"{base}/v1"
         url = f"{prefix}/models"
-        # Same credential source the LiteLLM invocation itself resolves this
-        # endpoint's key from (see docs/model-selection-migration-guide.md,
-        # "OpenAI"); an unauthenticated probe against a key-protected
-        # endpoint gets a 401, which _fetch_json_entries silently turns into
-        # an empty list, so enumeration never caches and keeps retrying.
+        # The same key the LiteLLM call itself uses. Without it a key-protected endpoint answers 401, which
+        # _fetch_json_entries silently turns into an empty list, so enumeration never caches.
         headers = None
         api_key = self.api_key or os.environ.get("OPENAI_API_KEY", "").strip()
         if api_key and _credential_safe_target(url):
@@ -641,11 +553,8 @@ class LiteLLMProvider(LLMProvider):
     async def check_available(self) -> tuple[bool, str]:
         """Check LiteLLM availability plus, for a known vendor, its credentials.
 
-        ``litellm`` being importable only proves the package is installed; it
-        says nothing about whether the active vendor (openai/ollama/vertex)
-        can actually serve a request. ``vendor="litellm"``/``"hybrid"`` (generic
-        routing, no fixed vendor) keep the package-only check, since there is
-        no single credential shape to probe.
+        An importable package says nothing about the vendor. ``vendor="litellm"``/``"hybrid"`` have no single credential
+        to probe, so they keep the package-only check.
         """
         if not _HAS_LITELLM:
             return False, "litellm is not installed (pip install sova[litellm])"
@@ -660,11 +569,8 @@ class LiteLLMProvider(LLMProvider):
 
         if self.vendor == "ollama":
             base = (self.api_base or _OLLAMA_DEFAULT_BASE).rstrip("/")
-            # api_base is caller-supplied (the Connections page lets an operator
-            # test a candidate endpoint before activating it), so only http/https
-            # are allowed: a file://, gopher://, or other exotic scheme turned
-            # this reachability probe into an SSRF primitive with a stronger
-            # blast radius than "is this host up".
+            # An operator can test any endpoint from the Connections page, so only http(s) is allowed: file:// or
+            # gopher:// would turn this reachability probe into a stronger SSRF primitive.
             if urlsplit(base).scheme not in ("http", "https"):
                 return False, f"litellm {version} but {base!r} is not an http(s) URL"
             try:
@@ -740,32 +646,19 @@ class LiteLLMProvider(LLMProvider):
     def _model_matches_key_vendor(self, model: str) -> bool:
         """Return True when *model* actually routes to the vendor ``self.api_key`` was resolved for.
 
-        Only ``self.vendor == "openai"`` is checked against *model*:
-        ``create_provider()`` only ever resolves ``self.api_key`` for that
-        vendor, and an explicitly cross-vendor-prefixed *model* (a
-        ``fallback_model`` or ``llm.routing.*`` entry naming a Claude,
-        Gemini, Vertex, or Ollama model, which LiteLLM happily routes) must
-        never receive it: an explicit ``api_key=`` kwarg overrides LiteLLM's
-        own per-provider env resolution, so attaching the OpenAI key to a
-        non-OpenAI-routed call sends that credential to the wrong vendor's
-        endpoint (issue #1148). Every other vendor keeps today's unconditional
-        behavior: a caller that constructs this provider directly with its
-        own explicit ``api_key=`` (e.g. a custom ``vendor="litellm"``
-        endpoint) still gets it forwarded to every call that provider makes.
+        An explicit ``api_key=`` overrides LiteLLM's own per-provider resolution, so the OpenAI key on a fallback or
+        routed model of another vendor would go to that vendor's endpoint. Only ``vendor="openai"`` is checked, the one
+        vendor ``create_provider()`` resolves a key for: a caller that passes its own key still gets it forwarded to
+        every call (docs/architecture/provider-key-route-allowlist.md).
         """
         if self.vendor != "openai":
             return True
         lowered = model.lower()
         if lowered.startswith("openai/"):
             return True
-        # Allowlist, not denylist: a bare model id (no "<provider>/" prefix)
-        # routes to OpenAI by LiteLLM's default, but any other prefixed id
-        # (azure/, groq/, mistral/, bedrock/, openrouter/, together_ai/,
-        # deepseek/, cohere/, claude-, anthropic/, vertex_ai/, gemini/,
-        # ollama/, ...) routes elsewhere and must never receive this key.
-        # Denying only a handful of known prefixes left every other
-        # LiteLLM-routed vendor exposed to the same cross-vendor leak this
-        # method exists to prevent.
+        # Allowlist, not denylist: a bare model id routes to OpenAI by LiteLLM's default, except a claude or gemini one,
+        # and any other prefix routes elsewhere, so a denylist would leave every vendor it does not name exposed to the
+        # leak.
         return "/" not in lowered and not lowered.startswith(("claude", "gemini"))
 
     def _base_kwargs(self, model: str, *, max_tokens: int | None = None) -> dict:
@@ -776,12 +669,8 @@ class LiteLLMProvider(LLMProvider):
         if self.api_base:
             kwargs["api_base"] = self.api_base
         if self.vendor == "vertex":
-            # litellm's Vertex AI dialect resolves the project/region itself
-            # from these kwargs rather than SOVA's ANTHROPIC_VERTEX_PROJECT_ID/
-            # CLOUD_ML_REGION env vars (it has no knowledge of either), so
-            # without them it falls back to its own ADC project and default
-            # us-central1 location, where Claude models are usually not
-            # enabled, silently missing the operator's configured deployment.
+            # LiteLLM knows neither ANTHROPIC_VERTEX_PROJECT_ID nor CLOUD_ML_REGION: without these kwargs it uses its
+            # own ADC project and us-central1, where Claude models are usually not enabled.
             project = _vertex_project_id()
             if project:
                 kwargs["vertex_project"] = project
@@ -793,14 +682,9 @@ class LiteLLMProvider(LLMProvider):
     def _report_unpriced(self, model: str, requested_model: str, *, exc_info: bool = False) -> CostSource:
         """Log a cost lookup miss (once per model per instance) and return its provenance.
 
-        *model* is the ID the provider echoed back; *requested_model* is the ID the
-        call was made with. Both are checked, because LiteLLM does not guarantee
-        the echoed ID carries the provider prefix the request used. Local/
-        self-hosted models (e.g. Ollama) are never in LiteLLM's hosted pricing
-        database, so a lookup miss there is expected and harmless (logged at debug,
-        ``CostSource.FREE_LOCAL``), unlike a genuine pricing gap on a hosted model
-        (logged as a warning, ``CostSource.UNKNOWN``). Dedup is keyed on the echoed
-        *model*, matching what is stored and compared on every call.
+        *model* is the ID the provider echoed back, *requested_model* the one the call was made with. Both are checked
+        for a local model, because the echoed ID may lack the provider prefix. A local model is never in the price table
+        (debug, ``FREE_LOCAL``); for a hosted one a miss is a genuine gap (warning, ``UNKNOWN``).
         """
         already_warned = model in self._warned_unpriced_models
         self._warned_unpriced_models.add(model)
@@ -823,18 +707,9 @@ class LiteLLMProvider(LLMProvider):
     ) -> tuple[Decimal, CostSource]:
         """Get cost and its provenance from LiteLLM's cost tracking.
 
-        When *completion_response* is provided (non-streaming calls), passes it
-        directly to ``litellm.completion_cost`` for accurate pricing.  For
-        streaming calls where only token counts are available, uses
-        ``litellm.cost_per_token`` for per-token pricing.
-
-        Returns ``(Decimal('0'), CostSource.UNKNOWN | CostSource.FREE_LOCAL)`` when
-        cost calculation fails, *and* when it succeeds but reports a non-positive
-        figure: LiteLLM's documented failure mode for an unpriced model is
-        returning ``0.0`` from ``completion_cost()``/``cost_per_token()`` instead
-        of raising, so a bare try/except would otherwise let that case through as
-        a silent, unlogged $0: exactly the budget blind spot this reporting
-        exists to surface.
+        Priced from *completion_response* when given, else (streaming) from the token counts. A non-positive figure
+        counts as unpriced too: LiteLLM returns ``0.0`` for an unpriced model instead of raising, and a silent $0 is the
+        budget blind spot this reporting exists to surface.
         """
         try:
             if completion_response is not None:

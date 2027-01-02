@@ -1,10 +1,4 @@
-"""Shared suspicious-staged-file guard.
-
-Leaf module (no intra-sova imports beyond utils) so both ``sova/git/branch.py``
-(``commit()``, which raises on a match) and ``sova/git/worktree.py``
-(``preserve_partial_work()``, which logs and continues) can share one
-implementation instead of drifting apart (issue #1260 review).
-"""
+"""Shared suspicious-staged-file guard, for ``branch.commit()`` (raises) and ``preserve_partial_work()`` (logs)."""
 
 from __future__ import annotations
 
@@ -30,11 +24,8 @@ SUSPICIOUS_PATHS = frozenset(
     }
 )
 
-# Chunk size for batched `git reset HEAD --` calls: even a conservative 128KB
-# ARG_MAX budget holds thousands of short relative paths at this size, so a
-# gitignore-less project whose `git add -A` swept a whole dependency tree
-# into the suspicious set still unstages in a handful of subprocesses rather
-# than one per offending file.
+# Batches `git reset HEAD --` well below ARG_MAX, so a whole dependency tree swept in by `git add -A` is unstaged in a
+# handful of subprocesses.
 _RESET_CHUNK_SIZE = 200
 
 
@@ -42,12 +33,9 @@ _RESET_CHUNK_SIZE = 200
 class SuspiciousUnstageResult:
     """Outcome of scanning the index for suspicious staged paths.
 
-    ``checked=False`` means the staged-file query itself failed (e.g. a
-    concurrent git process holding ``index.lock``), so nothing could be
-    verified: callers must treat this the same as "unsafe", never as "clean".
-    ``still_staged`` holds paths the reset attempt itself failed to remove
-    from the index, verified by re-querying the index rather than trusting
-    the reset command's own exit code.
+    ``checked=False`` means the query failed (a held ``index.lock``): treat it as "unsafe", never as "clean".
+    ``still_staged`` holds paths the reset did not remove, found by reading the index again rather than trusting its
+    exit code.
     """
 
     checked: bool

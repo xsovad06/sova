@@ -48,14 +48,9 @@ class ClaudeCodeProvider(LLMProvider):
     """LLM provider that wraps the Claude Code CLI (``claude -p``)."""
 
     def __init__(self) -> None:
-        # Set unconditionally at the top of every check_available() call
-        # (including its early-return paths for a missing/broken CLI), so a
-        # same-instance get_auth_details() call (the setup_service.get_auth_status()
-        # flow) reuses that outcome instead of spawning a second CLI process.
-        # `_probed` distinguishes "check_available() never ran" (probe fresh)
-        # from "it ran and found no auth data" (data genuinely absent, do not
-        # re-probe); `_last_auth_probe` alone can't carry that distinction
-        # since a completed probe can also legitimately be None.
+        # `_probed` tells "check_available() never ran" (probe fresh) from "it ran and found no auth data" (do not probe
+        # again): `_last_auth_probe` is None in both cases. Set at the top of every check_available() call, so
+        # get_auth_details() reuses that outcome instead of spawning a second CLI process.
         self._probed = False
         self._last_auth_probe: dict | None = None
 
@@ -239,22 +234,14 @@ class ClaudeCodeProvider(LLMProvider):
     async def list_available_models(self, *, allow_probe: bool = True) -> list[ModelInfo]:
         """Probe the curated candidate list and return the ones that actually work.
 
-        There is no free model-listing endpoint on the CLI, so the only way to
-        learn the account's working model set is a minimal ``claude -p`` turn
-        per candidate. That cost is bounded: at most one probe per
-        ``(identity, model)`` per process (cached), only over the curated
-        list, only when ``allow_probe`` is True, and skipped entirely when the
-        account is not authenticated.
+        The CLI has no model listing, so each candidate costs a minimal ``claude -p`` turn: at most one per
+        ``(identity, model)`` per process, and none without ``allow_probe`` or a login.
         """
         if not allow_probe:
             return list(CURATED_MODELS)
 
-        # Probed fresh rather than via get_auth_details(): that method reuses
-        # whatever check_available() last cached on this instance, which can
-        # be stale if the CLI account was switched afterward. Enumeration
-        # must key its cache (and its probe results) off the account that is
-        # actually active right now, not a possibly-stale prior identity, so
-        # it never stores or serves another account's catalog.
+        # Probed fresh, not through get_auth_details(), which reuses what check_available() cached: after an account
+        # switch that would store or serve another account's catalog.
         auth = await _probe_auth()
         if auth is None or auth.get("loggedIn") is not True:
             return list(CURATED_MODELS)
@@ -263,10 +250,8 @@ class ClaudeCodeProvider(LLMProvider):
         return await cached_enumeration(identity, lambda: _probe_curated_models(identity))
 
     async def check_available(self) -> tuple[bool, str]:
-        # Cleared unconditionally, including every early-return path below, so
-        # a later failing call always invalidates a cached successful probe
-        # from an earlier one: get_auth_details() must never serve stale
-        # account data for the current auth state.
+        # Cleared on every path, so a failing call invalidates an earlier successful probe and get_auth_details() never
+        # serves stale account data.
         self._probed = True
         self._last_auth_probe = None
 
@@ -289,17 +274,10 @@ class ClaudeCodeProvider(LLMProvider):
         return True, f"{version} ({auth_detail})"
 
     async def get_auth_details(self) -> dict | None:
-        """Return the parsed ``claude auth status --json`` payload, or ``None``.
+        """Return the parsed ``claude auth status --json`` payload, or ``None`` unless it says ``loggedIn`` is true.
 
-        Reuses the outcome of a preceding ``check_available()`` call on this
-        same instance, whatever it was (including "CLI missing" or "--version
-        failed", both of which mean no auth data was ever fetched), instead of
-        spawning a second CLI process. Probes fresh only when this instance has
-        never had ``check_available()`` called on it.
-
-        ``None`` covers a probe never reached, a probe failure, unparseable
-        output, and any ``loggedIn`` value other than ``True``: callers must
-        never build an account identity from a partial or failed probe.
+        Reuses the outcome of an earlier ``check_available()`` on this instance, whatever it was, instead of spawning a
+        second CLI process. ``None`` covers a partial or failed probe too: never build an account identity from one.
         """
         data = self._last_auth_probe if self._probed else await _probe_auth()
         if data is None or data.get("loggedIn") is not True:
@@ -313,17 +291,10 @@ class ClaudeCodeProvider(LLMProvider):
 
 
 async def _probe_auth() -> dict | None:
-    """Run ``claude auth status --json`` once and return the parsed payload.
+    """Run ``claude auth status --json`` once and return the parsed payload, or ``None`` when there is none.
 
-    Returns ``None`` on subprocess failure, unparseable output, or output that
-    doesn't parse to a JSON object. Callers derive their own meaning (fails
-    open vs. explicitly logged out) from the returned ``loggedIn`` field, so
-    this function does not interpret it.
-
-    A logged-out CLI exits 1 while still printing ``{"loggedIn": false, ...}``
-    (measured on Claude Code 2.1.318 and 2.1.331), so a non-zero exit keeps its payload
-    when, and only when, that payload says ``loggedIn`` is ``false``: a failed
-    probe can report a logout but never a login.
+    A logged-out CLI exits 1 while still printing ``{"loggedIn": false, ...}``, so a non-zero exit keeps its payload
+    only when that says ``false``: a failed probe can report a logout but never a login.
     """
     try:
         result = await run(
@@ -364,29 +335,12 @@ def _claude_code_enumeration_identity(auth: dict) -> str:
 async def _probe_model(model_id: str, cwd: Path) -> bool:
     """Run a minimal claude -p turn with *model_id* and report whether it worked.
 
-    A timeout (run() returns ShellResult(timed_out=True) rather than raising)
-    or a nonzero exit both count as unavailable for this model only. An
-    OSError (the CLI binary disappearing mid-process) is caught here rather
-    than propagated, matching _probe_auth()'s fail-open contract.
+    Judged by the same _partial_success_payload() guard as invoke(), not a bare exit-code check: a stricter probe would
+    drop a model invoke() accepts. A timeout or an OSError counts as unavailable.
 
-    "Worked" is resolved through the same _partial_success_payload() guard
-    invoke() uses, not a bare exit-code check: the CLI exits nonzero on a
-    fallback warning while still emitting a clean JSON result, and a probe
-    stricter than the call path it predicts would drop a model invoke() would
-    have accepted.
-
-    Isolated from workspace configuration: ``--safe-mode`` disables CLAUDE.md
-    auto-discovery, hooks, MCP servers, and custom commands/agents for this
-    one invocation (auth, model selection, and permissions still work
-    normally, unlike ``--bare``, which additionally forces API-key-only auth
-    and would break subscription/OAuth accounts), and ``--tools ""`` disables
-    every built-in tool. Without both, a repository under enumeration (e.g.
-    a fork PR's contributor-controlled worktree) could execute commands with
-    the authenticated user's privileges merely by being probed for model
-    availability, since bypassPermissions mode otherwise loads whatever
-    project hooks and MCP config sit in the inherited cwd. It also runs in
-    *cwd*, the _isolated_cwd() its caller resolved once for the whole pass,
-    like an isolated invoke(), so it never starts inside a worktree at all.
+    Isolated (``--safe-mode --tools ""``, in *cwd*, its caller's _isolated_cwd()): bypassPermissions mode would
+    otherwise let a contributor-controlled worktree execute commands with the user's privileges merely by being probed.
+    Not ``--bare``, which forces API-key-only auth and would break subscription/OAuth accounts.
     """
     try:
         result = await run(
@@ -405,22 +359,12 @@ async def _probe_model(model_id: str, cwd: Path) -> bool:
 async def _probe_curated_models(identity: str) -> list[ModelInfo] | None:
     """Probe every curated candidate on *identity* and return the working ones.
 
-    Per-model outcomes are cached separately from the whole-list result, so a
-    later enumeration after the list TTL expires re-uses the probe answers
-    instead of paying for another full pass.
+    Outcomes are cached per model, so a later enumeration does not pay for another full pass. Returns ``None``, never
+    ``[]``, when no candidate worked: that is an account- or CLI-level outage, and caching it would leave every caller
+    with an empty model list.
 
-    Returns ``None``, never ``[]``, when no candidate worked: a whole-list
-    wipeout is an account- or CLI-level outage rather than a real "this
-    account can reach no models" fact, and caching it would leave every
-    caller with an empty model list for the full enumeration TTL.
-    ``cached_enumeration()`` turns ``None`` into the curated fallback without
-    caching it, matching _enumerate_all_backends()'s handling of the same case.
-
-    The isolated directory is resolved once, before the first uncached probe.
-    When it is unusable (``ConfigurationError`` from _isolated_cwd()) no probe
-    can run: that local setup fault says nothing about any model, so this logs
-    it once and returns ``None`` (curated served, nothing cached), and the next
-    enumeration probes again once the directory is fixed.
+    An unusable isolated directory is a local setup fault that says nothing about any model: it is logged once, and
+    ``None`` makes the next enumeration probe again.
     """
     cache = get_availability_cache()
     working: list[ModelInfo] = []
@@ -444,10 +388,8 @@ async def _probe_curated_models(identity: str) -> list[ModelInfo] | None:
 def _cli_env(*, isolated: bool) -> dict[str, str]:
     """Return the scrubbed environment for a Claude CLI child.
 
-    An isolated call also drops ``GIT_LOCATION_VARS``: a ``GIT_DIR`` or
-    ``GIT_WORK_TREE`` inherited from a git hook that launched SOVA would point
-    the CLI back at that repository from inside the empty _isolated_cwd(),
-    reopening the #1549 leak.
+    An isolated call also drops ``GIT_LOCATION_VARS``: a ``GIT_DIR`` inherited from a git hook that launched SOVA would
+    point the CLI back at that repository from inside the empty _isolated_cwd().
     """
     return scrub_agent_env(
         passthrough=configured_passthrough(),
@@ -458,32 +400,13 @@ def _cli_env(*, isolated: bool) -> dict[str, str]:
 def _isolated_cwd() -> Path:
     """Return the one fixed, empty, non-git directory isolated CLI calls run in, creating it if needed.
 
-    Spawned from the caller's cwd, a tool-free call told the model that
-    checkout's path and repository state (#1549): a reviewer's cwd is the
-    primary checkout on ``main``, not the PR branch it reviews. An empty
-    non-git directory reports neither. Config is still resolved from the
-    caller's cwd in ``sova.llm.client``; only the subprocess cwd moves.
+    In the caller's cwd the CLI tells the model that checkout's path and git state, which is often not the PR branch it
+    reviews. Fixed rather than fresh per call, because the CLI's transcripts, filed by cwd, are the only record of what
+    an isolated call sent and returned. ``XDG_CACHE_HOME`` moves it (docs/architecture/llm-cli-shared-argv.md).
 
-    It lives in the user cache directory, ``$XDG_CACHE_HOME/sova/isolated-cwd``
-    (``~/.cache`` when that is unset or not absolute, per the XDG spec), not
-    under ``~/.config``, which dotfile setups often keep under Git. Pointing
-    ``XDG_CACHE_HOME`` elsewhere is the override for a cache that is in Git too.
-
-    The directory is fixed rather than fresh per call because the CLI files
-    each session under ``~/.claude/projects/<cwd slug>/``, and those
-    transcripts are the only record of what an isolated call sent and
-    returned.
-
-    ``mkdir(exist_ok=True)`` is idempotent, so concurrent isolated calls (the
-    panel's review chunks) need no lock. A directory that cannot be created
-    raises ``ConfigurationError`` instead of falling back to the caller's cwd:
-    a silent fallback would reopen the leak while looking like success. So
-    does one inside a Git worktree, since the CLI would then report that
-    repository's state, and one whose Git ancestry cannot be checked.
-
-    Synchronous filesystem work: async callers run it through
-    ``asyncio.to_thread()`` so a slow (network-mounted) home never blocks the
-    event loop.
+    A directory that cannot be created, sits inside a Git worktree or cannot be checked raises ``ConfigurationError``: a
+    silent fallback to the caller's cwd would reopen the leak while looking like success. Blocking filesystem work:
+    async callers run it through ``asyncio.to_thread()``.
     """
     cache_home = os.environ.get("XDG_CACHE_HOME", "").strip()
     base = Path(cache_home) if cache_home and Path(cache_home).is_absolute() else Path.home() / ".cache"
@@ -510,15 +433,9 @@ def _isolated_cwd() -> Path:
 def _partial_success_payload(result: ShellResult) -> dict | None:
     """Return the JSON payload of a nonzero exit that still succeeded, else None.
 
-    The Claude CLI exits nonzero for incidental conditions (a fallback
-    warning) while still writing a complete, non-error JSON result to stdout,
-    so a bare exit-code check would discard a usable turn. Only stdout that is
-    a JSON *object* qualifies: ``json.loads`` accepts a bare scalar or array
-    too, and calling ``.get()`` on one raises an AttributeError that no caller
-    here guards against.
-
-    Shared by invoke() and _probe_model() so the probe cannot end up stricter
-    than the invocation path whose behavior it is meant to predict.
+    The Claude CLI exits nonzero for incidental conditions (a fallback warning) while still writing a complete result.
+    Only a JSON *object* qualifies, since callers call ``.get()`` on it. Shared by invoke() and _probe_model(), so the
+    probe cannot end up stricter than the call it predicts.
     """
     if result.success or not result.stdout.strip() or result.stderr.strip():
         return None
@@ -534,12 +451,8 @@ def _partial_success_payload(result: ShellResult) -> dict | None:
 def _interpret_auth_probe(data: dict | None) -> tuple[bool, str]:
     """Interpret an already-fetched ``claude auth status --json`` payload.
 
-    An installed but logged-out CLI passes ``--version`` and then fails every
-    agent run at invocation time, so installation alone is not readiness.
-
-    Fails open: CLI builds without the ``auth`` subcommand, or output this does
-    not understand, report as available with an unknown auth state rather than
-    blocking an otherwise working setup.
+    A logged-out CLI passes ``--version`` and then fails every agent run, so installation alone is not readiness. Fails
+    open: a CLI build without the ``auth`` subcommand, or with output this does not understand, reports as available.
     """
     if data is None:
         return True, "auth state unknown"
@@ -575,10 +488,7 @@ def _parse_json_output(stdout: str) -> LLMResult:
 
 
 def _parse_result(data: dict) -> LLMResult:
-    # build_claude_cli_result() is the shared parser with
-    # ClaudeCodeRuntime.parse_output() in sova/ipc/runtime.py, so the two
-    # cannot drift apart on field names again (cache_read_input_tokens vs
-    # cache_read_tokens, model from modelUsage vs a bare "model" key).
+    # Shared with ClaudeCodeRuntime.parse_output(), so the two cannot drift apart on the CLI's field names.
     return build_claude_cli_result(data, stop_reason=data.get("stop_reason", ""))
 
 

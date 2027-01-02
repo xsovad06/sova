@@ -1,13 +1,8 @@
 """Step 3b: Capture test baseline snapshot before development begins.
 
-Runs the project's test suite in the fresh worktree and stores per-test
-results as a JSON artifact. Downstream steps (ValidateStep, MonitorCIStep)
-diff current results against this baseline to distinguish true regressions
-from pre-existing failures. It first links the project's ``.venv`` and
-``worktree.copy_files`` into the worktree, so the suite runs with the project's
-dependencies and records per-test results rather than an exit code.
-
-Non-fatal: a failed capture does not block the pipeline.
+ValidateStep and MonitorCIStep compare later results with it, to tell regressions from failures that were there before.
+The project's ``.venv`` and ``worktree.copy_files`` are linked into the worktree first, or the run would only give an
+exit code. Non-fatal: a failed capture does not block the pipeline.
 """
 
 from __future__ import annotations

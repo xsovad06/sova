@@ -1,34 +1,13 @@
 """Dispatch boundary between the text-only LLMProvider path and AgentRuntime.
 
-A step that only needs a text response (triage, research, review) goes
-through ``sova.llm.client.invoke_command()``, which calls the configured
-``LLMProvider``. A step that needs to actually edit files
-(``BaseStep.requires_tools = True``, e.g. ``DevelopStep``) must instead go
-through the configured ``AgentRuntime`` (``sova.ipc.runtime.get_runtime()``):
-some ``LLMProvider`` implementations (LiteLLM, the Anthropic API) are pure
-text-completion backends with no mechanism to edit a working tree at all, so
-routing a tool-using step to one of them does not fail, it just silently
-produces a chat response with zero file changes, discovered only later by
-``validate_output()``'s diff check (wasting the request in the meantime).
+Every step that edits files (``BaseStep.requires_tools = True``) must call ``dispatch_command()`` (a slash command) or
+``dispatch_prompt()`` (a step-assembled prompt), never ``sova.llm.client`` directly: some providers (LiteLLM, the
+Anthropic API) have no way to edit a tree, so such a step would not fail, it would get a chat answer and no file
+changes.
 
-``dispatch_command()`` (for a slash command) and ``dispatch_prompt()`` (for a
-step-assembled prompt) are the chokepoints every tool-using step must call
-instead of ``invoke_command()``/``invoke()`` directly. Neither ever falls back
-from AgentRuntime to LLMProvider: when the configured runtime's CLI is not
-installed or not runnable, they raise immediately rather than silently
-degrading to a text-only call that cannot do the work (Design Decision 3 in
-issue #1125, the no-implicit-fallback rule already established for model
-selection in docs/model-selection-architecture.md). This check does not probe
-authentication: see ``_require_runtime()``.
-
-Both tool paths run the same pre-flight the ``invoke*`` entry points run
-(``sova.llm.client.prepare_invocation()``), so bypassing the LLMProvider does
-not also bypass the runaway call guard, ``llm.routing`` task-type routing,
-alias resolution, or the configured timeout default. They likewise reuse the
-``invoke*`` path's own model fallback walk
-(``sova.llm.client.walk_model_chain()``) and its budget-cap pre-check, so
-``agent.fallback_models`` still applies and an already-exhausted budget still
-raises ``BillingError`` instead of spawning an uncapped agent.
+There is no fallback from AgentRuntime to LLMProvider: an unusable runtime raises at once. The tool path runs the same
+pre-flight as ``invoke*()`` (call guard, ``llm.routing``, alias resolution, default timeout), the same model fallback
+walk and the same budget check (docs/architecture/agent-tools-never-degrade.md).
 """
 
 from __future__ import annotations
@@ -82,33 +61,19 @@ if TYPE_CHECKING:
 
 log = get_logger(component="core.agent_dispatch")
 
-# The Claude Code CLI's own argument placeholder, as it appears in a rendered
-# command body under .claude/commands/. See _assemble_prompt(). Excludes a
-# backtick-quoted occurrence, which is a prose reference back to the slot
-# (e.g. "where issue-number matches `$ARGUMENTS`"), not the slot itself: a
-# command body can refer to its own placeholder more than once, and only the
-# bare, unquoted occurrence is the substitution point.
+# The Claude Code CLI's own argument placeholder in a rendered command body. A backtick-quoted occurrence is prose that
+# refers back to the slot, not the slot itself.
 _ARGUMENTS_PLACEHOLDER = "$ARGUMENTS"
 _ARGUMENTS_PLACEHOLDER_RE = re.compile(r"(?<!`)" + re.escape(_ARGUMENTS_PLACEHOLDER) + r"(?!`)")
 
-# litellm vendor-prefix dialect. "vertex_ai/" is the one case where the bare
-# id under the prefix is still a real Claude model id (Claude Code's own
-# Vertex routing is env-based, not prefix-based), so it is stripped rather
-# than rejected. Every other recognized prefix here names a model the Claude
-# CLI cannot serve under any spelling: llm.provider and agent.runtime are
-# independently configurable, so client.prepare_invocation()'s
-# provider-scoped resolution can hand this path a litellm-dialect id (e.g.
-# llm.provider="vertex" with the default agent.runtime="claude-code", or an
-# llm.routing entry naming a local model).
+# litellm vendor prefixes. Under "vertex_ai/" the bare id is still a real Claude model id (Claude Code's own Vertex
+# routing goes by environment), so that prefix is stripped. Every other one names a model the Claude CLI cannot serve;
+# it gets here because llm.provider and agent.runtime are configured apart.
 _LITELLM_VERTEX_PREFIX = "vertex_ai/"
 _LITELLM_FOREIGN_VENDOR_PREFIXES = ("openai/", "ollama/", "gemini/", "mistral/", "cohere/", "bedrock/", "azure/")
 
-# Task types _ensure_task_type_model_compatible() applies to: only the fix
-# loops that have a dev-model escalation path to fall back to (issue #780).
-# Every other tool-using task type (develop, address_review, ...) keeps the fail-loud
-# _sanitize_model_for_runtime() check in _dispatch_to_runtime(): a model the runtime cannot
-# serve raises AgentRuntimeUnavailableError naming the config keys to fix, never a silent
-# downgrade to the dev model.
+# The fix loops, the only task types with an escalation path to the dev model. For every other tool-using one, a model
+# the runtime cannot serve fails loudly in _sanitize_model_for_runtime() and is never silently downgraded.
 _TASK_TYPE_MODEL_COMPATIBILITY_SCOPE: frozenset[str] = frozenset({"validate", "monitor_ci"})
 
 
@@ -122,17 +87,11 @@ class AgentRuntimeUnavailableError(RuntimeError):
 
 
 def _resolve_command_body(command: str, cwd: Path) -> str:
-    """Read the canonical markdown body for *command* out of ``cwd``.
+    """Read the canonical markdown body for *command* out of ``cwd``, without its frontmatter.
 
-    Strips YAML frontmatter when present, since that is metadata for command
-    discovery/rendering, not instructions for the agent. A runtime with no
-    slash-command concept of its own (Codex) needs the literal body text, not
-    a bare ``"/develop"`` reference it cannot resolve on its own.
-
-    Locating and validating the file is delegated to the same
-    ``_assert_command_exists()`` the LLMProvider path uses, so the tool path
-    gets its name validation and worktree ``.claude/`` restore attempt rather
-    than a second copy of the ``.claude/commands/`` layout.
+    A runtime with no slash commands of its own (Codex) needs the text, not a bare ``"/develop"``.
+    ``_assert_command_exists()`` is the provider path's own check, so both share the name validation and the
+    ``.claude/`` restore attempt in a worktree.
     """
     cmd_path = _assert_command_exists(command, cwd)
     content = read_text_or_none(cmd_path)
@@ -145,24 +104,9 @@ def _resolve_command_body(command: str, cwd: Path) -> str:
 def _assemble_prompt(body: str, args: str) -> str:
     """Substitute *args* into *body* the way the Claude Code CLI would.
 
-    A rendered command body carries the CLI's own ``$ARGUMENTS`` placeholder at
-    the point the task belongs (``.claude/commands/develop.md`` puts it under
-    "**Task to develop**:", and later steps refer back to it), and the CLI
-    substitutes it when it expands a ``/command`` reference. The AgentRuntime
-    path spawns the body as a literal prompt, so it has to do that
-    substitution itself: appending the args instead would leave the agent
-    reading a bare ``$ARGUMENTS`` where its task should be, and every
-    instruction referring back to that placeholder would dangle.
-
-    A body with no placeholder (not every command takes arguments inline)
-    keeps the appended form, which is what the CLI's own prompt assembly
-    produces for those.
-
-    Only the bare, unquoted placeholder is substituted
-    (``_ARGUMENTS_PLACEHOLDER_RE``): a backtick-quoted occurrence is prose
-    referring back to the real slot, not a second slot, and substituting it
-    too would duplicate the (potentially multi-KB) args payload into the
-    instruction text and garble the sentence around it.
+    The runtime gets the body as a literal prompt, so a ``$ARGUMENTS`` left in it would stand where the agent's task
+    should be, and every later reference to it would dangle. Only the bare placeholder is substituted: a backtick-quoted
+    one is prose, and the args can be several KB. A body without a placeholder gets the args appended, as the CLI does.
     """
     if _ARGUMENTS_PLACEHOLDER_RE.search(body):
         return _ARGUMENTS_PLACEHOLDER_RE.sub(lambda _m: args, body).strip()
@@ -172,12 +116,8 @@ def _assemble_prompt(body: str, args: str) -> str:
 def _sanitize_model_for_claude_cli(model: str | None) -> str | None:
     """Make *model* servable by a bare ``claude --model`` invocation, or raise.
 
-    ``client.prepare_invocation()`` resolves a model through ``llm.provider``
-    (e.g. a Vertex-routed ``agent.fallback_models`` entry, or an
-    ``llm.routing`` route naming a litellm-prefixed local model), which is
-    independently configurable from ``agent.runtime``. Handing a
-    litellm-dialect id straight to the Claude CLI fails inside the spawned
-    process with an opaque model error instead of a clear configuration one.
+    The id was resolved through ``llm.provider``, which is configured apart from ``agent.runtime``. A litellm-dialect id
+    handed to the Claude CLI fails inside the process with an opaque model error.
     """
     if model is None or "/" not in model:
         return model
@@ -196,12 +136,9 @@ def _sanitize_model_for_claude_cli(model: str | None) -> str | None:
 
 
 def _sanitize_model_for_runtime(runtime: AgentRuntime, model: str | None) -> str | None:
-    """Scope ``_sanitize_model_for_claude_cli()`` to the runtime it actually applies to.
+    """Apply ``_sanitize_model_for_claude_cli()`` to the Claude Code runtime only.
 
-    Only ``ClaudeCodeRuntime`` spawns a bare ``claude --model`` CLI that
-    cannot parse a litellm vendor prefix; a different runtime either ignores
-    this argument entirely (see ``AgentRuntime.honours_model_override``) or
-    accepts a different model dialect.
+    Every other runtime ignores the model argument (``AgentRuntime.honours_model_override``) or speaks another dialect.
     """
     if runtime.name != "claude-code":
         return model
@@ -211,13 +148,8 @@ def _sanitize_model_for_runtime(runtime: AgentRuntime, model: str | None) -> str
 async def _worktree_fingerprint(cwd: Path) -> str | None:
     """Return a cheap fingerprint of *cwd*'s git state, or ``None`` if unavailable.
 
-    Used by ``_dispatch_to_runtime()`` to detect whether a side-effecting
-    agent process edited the worktree before failing. Unlike the LLMProvider
-    path, where a failed attempt has no effect on the working tree, a failed
-    attempt here is a real coding agent that may have already edited,
-    staged, or committed files, so retrying the identical prompt on the next
-    fallback model would run against a half-modified tree with no snapshot
-    or reset.
+    Tells whether a failed agent had already changed the worktree: retrying the same prompt on the next fallback model
+    would then run against a half-modified tree.
     """
     from sova.utils.shell import run
 
@@ -228,39 +160,21 @@ async def _worktree_fingerprint(cwd: Path) -> str | None:
     return f"{head.stdout.strip()}\n{status.stdout}"
 
 
-# Seconds an AgentRuntime.check_available() answer is trusted before being
-# re-probed. check_available() spawns a subprocess (e.g. `claude --version`,
-# up to a several-second timeout); a multi-attempt fix loop (DevelopStep,
-# ValidateStep, MonitorCIStep) calls _require_runtime() once per attempt, so
-# without this a single step could pay that probe cost many times over for an
-# answer that does not change within one step's lifetime.
+# How long a check_available() answer is trusted. The check spawns a subprocess, and a fix loop asks once per attempt.
 _RUNTIME_AVAILABILITY_TTL_SECONDS = 30.0
 
-# Keyed by the runtime instance itself, not id(runtime): reload_runtime() swaps
-# the module-level singleton to a new instance on a config change, and a plain
-# id()-keyed dict risks a stale hit after the old instance is garbage
-# collected and CPython reuses its id for an unrelated object (observed in
-# practice with short-lived fake runtimes across tests). A WeakKeyDictionary
-# ties each entry's lifetime to the actual runtime object, so that collision
-# cannot happen, and entries for a discarded runtime are reclaimed for free.
+# Keyed by the runtime instance, not id(runtime): reload_runtime() swaps the instance, and CPython can reuse the id of a
+# collected one for another object.
 _runtime_availability_cache: weakref.WeakKeyDictionary[AgentRuntime, tuple[float, bool, str]] = (
     weakref.WeakKeyDictionary()
 )
 
 
 async def _require_runtime(step: BaseStep, runtime: AgentRuntime | None = None) -> AgentRuntime:
-    """Return the configured runtime, or raise if it cannot actually run.
+    """Return the configured runtime, or raise if it is not installed or not runnable.
 
-    The no-implicit-fallback rule: a tool-using step whose runtime is not
-    installed or not runnable fails here, rather than degrading to an
-    LLMProvider that has no way to edit files.
-
-    This does not probe authentication. ``check_available()`` is implemented
-    per runtime: today only ``CodexRuntime`` checks login state (``codex
-    login status``); ``ClaudeCodeRuntime`` and ``AiderRuntime`` only run
-    ``<cli> --version``, so an installed-but-unauthenticated Claude Code CLI
-    passes this gate and fails later, inside the spawned process, which is
-    outside this function's reach.
+    Says nothing about sign-in: only ``CodexRuntime.check_available()`` checks that, so a Claude Code CLI that is not
+    signed in passes here and fails inside the spawned process.
     """
     runtime = runtime if runtime is not None else get_runtime()
     cached = _runtime_availability_cache.get(runtime)
@@ -285,14 +199,8 @@ async def _require_runtime(step: BaseStep, runtime: AgentRuntime | None = None) 
 def _guard_prompt_or_raise(prompt: str, cfg: ProjectConfig | None) -> None:
     """Run ``guard_prompt()`` and re-raise a rejection as a classified ``LLMError``.
 
-    ``invoke()``/``invoke_command()`` let ``PromptInjectionError`` (a bare
-    ``Exception``, not a ``RuntimeError``) propagate uncaught, which is fine
-    there because nothing downstream of them catches ``RuntimeError``
-    specifically. Every migrated step's ``except RuntimeError`` handler
-    (``AddressReviewStep.execute()`` and peers) does catch specifically that,
-    so on the tool path a guard rejection must arrive as an ``LLMError``
-    (itself a ``RuntimeError``) or it escapes the step's own error handling
-    entirely instead of becoming an ordinary failed ``StepResult``.
+    ``PromptInjectionError`` is no ``RuntimeError``, which is what the steps catch: unwrapped it would escape their
+    error handling instead of becoming a failed ``StepResult``.
     """
     from sova.llm.guard import PromptInjectionError, guard_prompt
 
@@ -303,27 +211,14 @@ def _guard_prompt_or_raise(prompt: str, cfg: ProjectConfig | None) -> None:
 
 
 def _raise_if_budget_cap_unsupported(runtime: AgentRuntime, max_budget_usd: Decimal | None) -> None:
-    """Raise before spawning a runtime that cannot enforce ``max_budget_usd`` itself.
+    """Raise before spawning a runtime that cannot enforce ``max_budget_usd`` itself, when nothing is left of it.
 
-    The runtime-path twin of ``sova.llm.client._raise_if_budget_cap_unsupported``,
-    and it has to be its own check rather than a reuse: capability is the
-    *runtime's* (``AgentRuntime.enforces_budget_cap``), and the configured
-    LLMProvider's answer is unrelated here, so a cap-supporting provider must
-    not vouch for a runtime that logs "budget not enforced" and spawns anyway
-    (``CodexRuntime``, ``AiderRuntime``).
+    A check of its own, apart from ``sova.llm.client``'s: the cap is the *runtime's* to enforce, so a provider that can
+    must not vouch for one that cannot. Every step passes ``max_budget - ctx.cost_usd``, so a non-positive value means
+    the run is over budget.
 
-    Every step passes ``max_budget - ctx.cost_usd``, so a non-positive value
-    means the run is already over budget and there is nothing left to spend.
-
-    This only covers the already-exhausted case. ``CodexRuntime.spawn()``
-    layers its own, stricter check for a non-exhausted budget on top: it
-    refuses *any* ``max_budget_usd`` at all (not just <= 0) unless
-    ``codex.allow_unenforced_budget`` is set. That check lives inside
-    ``CodexRuntime`` rather than here because today it is Codex-specific
-    (``AiderRuntime``, the other non-enforcing runtime, still proceeds on a
-    positive budget with only a logged warning, matching this function's own
-    behavior); keep the two in sync if a second runtime needs the same
-    opt-in gate, rather than letting a third one-off check appear.
+    ``CodexRuntime.spawn()`` is stricter: it refuses any budget unless ``codex.allow_unenforced_budget`` is set. Keep
+    the two in sync if a second runtime needs that opt-in, rather than adding a third check.
     """
     if max_budget_usd is None or max_budget_usd > 0:
         return
@@ -346,10 +241,9 @@ def _codex_billing_hint(runtime: AgentRuntime) -> str:
 
 def _stamp_runtime_report(result: LLMResult, runtime: AgentRuntime, ctx: ExecutionContext | None) -> None:
     """Record what a runtime that ignores the model override says it ran."""
-    # Never written to ctx.resolved_model: it is the Claude model id later text-only steps ask for, so a runtime's
-    # name there would leak into their calls. The step-scoped runtime_model is preferred only for this step's
-    # CostRecord (issue #1128), and is always set so Codex spend is never labelled as Claude spend.
-    # runtime_name routes the result's usage to that record through ctx.add_usage().
+    # Never written to ctx.resolved_model: that is the Claude model id later text-only steps ask for. runtime_model
+    # labels only this step's CostRecord, and is always set, so Codex spend is never labelled as Claude spend.
+    # runtime_name routes the usage to that record through ctx.add_usage().
     result.runtime_name = runtime.name
     if ctx is not None:
         if result.model:
@@ -477,35 +371,15 @@ async def _dispatch_to_runtime(
 ) -> LLMResult:
     """Spawn *prompt* on *runtime*, walking the configured model fallback chain.
 
-    The shared tail of ``dispatch_command()`` and ``dispatch_prompt()``. Both
-    reuse ``sova.llm.client.walk_model_chain()`` rather than spawning the
-    resolved model once, so ``agent.fallback_models`` keeps working for a
-    tool-using step: without it, a rate-limited or unavailable primary model
-    failed the whole step while the provider path would have hopped to the next
-    candidate. Each hop is handed the following candidate as its
-    runtime-level ``fallback_model``, exactly as the provider path hands it to
-    the CLI, so a runtime with its own inner fallback agrees with this one.
+    Like the provider path, each hop is handed the next candidate as its ``fallback_model``, so a runtime with a
+    fallback of its own agrees with this one. Two differences, because a coding agent has side effects:
 
-    Two divergences from the LLMProvider path's walk, both because the
-    executor here is a side-effecting coding agent rather than a stateless
-    completion call:
+    - A runtime that ignores ``spawn(model=...)`` (Codex) is not walked at all: every hop would rerun the same agent.
+    - No hop follows a failed attempt that changed the worktree (``_worktree_fingerprint()``): the next model would
+      start on that half-modified tree.
 
-    - ``runtime.honours_model_override`` gates whether the walk runs at all.
-      Codex ignores ``spawn(model=...)`` entirely, so walking
-      ``agent.fallback_models`` for it would re-run a byte-identical agent
-      invocation once per candidate for a model that never changes.
-    - ``_is_eligible()`` blocks a fallback hop once a failed attempt is found
-      to have already changed the worktree (see ``_worktree_fingerprint()``):
-      unlike the provider path, a failed attempt here may have already
-      edited, staged, or committed files, and retrying the identical prompt
-      on the next model would run against that half-modified tree with no
-      snapshot or reset.
-
-    *pin* is forwarded to every attempt's ``_run_agent_process()`` call, so a
-    failed terminal result is billed under the same runtime-attribution
-    predicate a successful one would get (see ``_run_agent_process()``).
-    *route_honoured*/*task_type* are forwarded the same way, for the same
-    reason on the routed-spend side.
+    *pin*, *route_honoured* and *task_type* go to every attempt, so a failed turn is billed as its successful one would
+    be.
 
     Once the call ended, also in an error, SOVA regenerates the files a sandboxed agent cannot write
     (``_render_command()``). A cancelled call renders nothing.
@@ -584,20 +458,12 @@ async def _dispatch_to_runtime(
         caller_fallback=fallback_model,
         timeout=timeout,
         max_budget_usd=max_budget_usd,
-        # Scoped by runtime name, not client.provider_identity(cfg): the
-        # executor here is runtime.spawn(), independently configurable from
-        # llm.provider (agent.runtime="codex" with llm.provider="claude-code"
-        # is a valid combination), so a model marked unavailable on one must
-        # never suppress it on the other.
+        # By runtime name, not client.provider_identity(cfg) alone: llm.provider is configured apart from agent.runtime,
+        # so a model marked unavailable on one must never be suppressed on the other.
         identity=f"runtime:{runtime.name}:{client.provider_identity(cfg)}",
         is_eligible=_is_eligible,
-        # The identity function, not client's default (get_provider()'s own
-        # normalize_model_name): the executor here is runtime.spawn(), not
-        # the configured LLMProvider, so de-duplicating/availability-filtering
-        # the chain must never construct a provider the runtime path has no
-        # other use for (and which can fail to construct on its own, e.g. a
-        # litellm provider with a missing optional dependency, failing a
-        # tool-using step whose runtime is perfectly healthy).
+        # Not client's default, which asks get_provider(): the runtime path has no other use for a provider, and
+        # building one can fail (a missing optional dependency) while the runtime is perfectly healthy.
         normalize=lambda m: m,
         excluded_seconds=(lambda: ctx.check_wait_seconds) if ctx is not None else None,
     )
@@ -613,54 +479,14 @@ def _ensure_task_type_model_compatible(
 ) -> tuple[str | None, bool]:
     """Fall back *routed_model* to *dev_model* when *runtime* cannot honour a configured task-type route.
 
-    Catches what ``_sanitize_model_for_runtime()`` would otherwise raise or
-    silently no-op on: a route naming a model family the runtime's own
-    (already-cached) catalog does not carry, or a runtime whose
-    ``honours_model_override`` is False, for which a configured route would
-    never actually change what runs anyway. Scoped to the models an operator
-    actually routed: the default empty ``llm.routing`` (and a *cfg* that
-    failed to load) leaves every dispatch byte-identical to today.
+    Judged on the id the spawn receives (after ``_sanitize_model_for_runtime()``) and against ``cached_models()``, which
+    never probes; a runtime that declares no catalog counts as compatible. A task type outside
+    ``_TASK_TYPE_MODEL_COMPATIBILITY_SCOPE`` passes unchanged and fails loudly in ``_dispatch_to_runtime()``.
+    *dev_model* may be a bare alias, so the fallback goes through ``client.select_model()``.
 
-    Compatibility is judged on the form the spawn will actually receive, not
-    the raw routed id: *routed_model* is run through
-    ``_sanitize_model_for_runtime()`` first (the same sanitizer
-    ``_dispatch_to_runtime()`` applies right before spawning), so a
-    ``vertex_ai/``-prefixed route is compared to the runtime's catalog with
-    that prefix already stripped, matching what the Claude CLI is actually
-    handed. A route the sanitizer itself rejects (a foreign vendor prefix
-    ``agent.runtime="claude-code"`` cannot serve at all) is incompatible by
-    construction, with no catalog lookup needed.
-
-    Never probes the runtime's catalog: ``AgentRuntime.cached_models()``, not
-    ``list_available_models()``, so this hot path pays no probe. A pipeline
-    process never warms that cache, so the answer there comes from the
-    runtime's static ``declared_models()``; a runtime that declares nothing
-    reports no catalog at all and *routed_model* fails open as compatible.
-
-    The fallback itself is resolved through ``client.select_model()``, the
-    same ``llm.model_aliases``/backend-aware chokepoint every other model on
-    this path goes through: *dev_model* is the raw ``model`` argument passed
-    into ``dispatch_command()``/``dispatch_prompt()``, which can be a bare,
-    unresolved alias (e.g. ``agent.model = "opus"``), and handing that
-    straight to a Vertex/Bedrock-routed backend is the #1033 failure mode
-    ``client.prepare_invocation()`` exists to prevent.
-
-    Scoped to ``_TASK_TYPE_MODEL_COMPATIBILITY_SCOPE``: a task type outside
-    it (every tool-using step other than the validate/monitor_ci fix loops)
-    falls through unchanged here and keeps hitting the fail-loud
-    ``_sanitize_model_for_runtime()`` check downstream in
-    ``_dispatch_to_runtime()`` instead of silently downgrading to the dev
-    model.
-
-    Returns ``(model_to_dispatch, route_honoured)``. *route_honoured* is the
-    single source of truth ``dispatch_command()``/``dispatch_prompt()`` tag
-    onto the eventual ``LLMResult.routed_task_type_model`` for
-    ``ExecutionContext.add_usage()`` to split spend on (issue #780 review):
-    comparing the *reported* model id against ``resolved_model`` after the
-    fact cannot tell a route this function already swapped back to
-    *dev_model* from one that merely resolves to *dev_model* verbatim under
-    a route/agent-model family pin (``sova.llm.routing.pin_to_configured_model``),
-    so it is False in both of those cases, not just the swapped-back one.
+    Returns ``(model_to_dispatch, route_honoured)``. *route_honoured* decides how spend is split, and is False too for a
+    route that resolves to *dev_model* itself: comparing model ids afterwards could not tell the two apart
+    (docs/architecture/fix-loop-one-cheap-try.md).
     """
     if (
         cfg is None
@@ -694,10 +520,8 @@ def _apply_runtime_model_pin(
 ) -> tuple[str | None, tuple[str, str] | None]:
     """Return the model to hand *runtime*, and the ``(model, reason)`` pin when one applied.
 
-    The role comes from *ctx*; without one (a direct test call) there is no
-    role to pin for. *cfg* is ``prepare_invocation()``'s fresh load, so a pin
-    saved mid-run applies from the next step, the same as an ``llm.routing``
-    change; ``ctx.config`` (the run-start snapshot) covers a failed reload.
+    *cfg* is ``prepare_invocation()``'s fresh load, so a pin saved mid-run applies from the next step; ``ctx.config``
+    (the run-start snapshot) covers a failed reload. Without *ctx* there is no role to pin for.
     """
     if ctx is None:
         return routed_model, None
@@ -713,11 +537,8 @@ def _attribute_pinned_result(
 ) -> None:
     """Route a pinned dispatch's spend to the runtime CostRecord, under the model that ran.
 
-    The provider CostRecord is labelled ``ctx.resolved_model``, which a pin
-    deliberately leaves alone (later text-only steps read it), so without the
-    ``runtime_name`` tag the pinned model's tokens would be recorded under the
-    routed model's name. Same mechanism as the model-ignoring branch of
-    ``_dispatch_to_runtime()`` (issue #1128).
+    The provider CostRecord is labelled ``ctx.resolved_model``, which a pin leaves alone because later text-only steps
+    read it, so without the ``runtime_name`` tag the spend would be recorded under the routed model's name.
     """
     if pin is None or ctx is None:
         return
@@ -726,11 +547,7 @@ def _attribute_pinned_result(
     ctx.runtime_model_reason = pin[1]
 
 
-# Cap on how many non-result stdout lines _run_agent_process() retains for a
-# failure-detail fallback. A develop/address-review agent can run for tens of
-# minutes and emit far more content than any failure message needs; bounding
-# this keeps the buffer itself from becoming a memory concern on a runaway
-# turn that never reaches a terminal result event.
+# Bounds the stdout lines kept for a failure's detail, so a runaway turn that never reports a result costs no memory.
 _STDOUT_FAILURE_BUFFER_MAX_LINES = 200
 
 
@@ -752,57 +569,18 @@ async def _run_agent_process(
 ) -> LLMResult:
     """Spawn *prompt* on *runtime* and wait for its terminal result.
 
-    Mirrors ``LLMProvider.invoke()``'s contract: raises a classified
-    ``LLMError`` subclass on failure (so existing ``except RuntimeError``
-    fix-loop handling in step code needs no AgentRuntime-specific branch),
-    and raises ``LLMTimeoutError`` distinctly on timeout (matching the
-    "fix_llm_timeout" vs "fix_llm_failed" marker convention in
-    ``sova.llm.errors.format_fix_llm_failure``).
+    Fails the way ``LLMProvider.invoke()`` does: ``LLMTimeoutError`` on a timeout, another classified ``LLMError``
+    otherwise, also for a terminal result that reports a failed turn. Every exit from the wait stops the spawned process
+    first: a raise out of a parser would otherwise leave the agent editing the worktree with nobody left to kill it.
 
-    Every exit from the wait, not just a timeout or a cancellation, stops the
-    spawned process before propagating: a parser raising on a malformed line,
-    or any other error out of the drain tasks, would otherwise leave the agent
-    running and still editing the worktree after this call has already failed
-    the step, with nothing left holding a handle to kill it.
+    *ctx* gets the "content" events as they arrive, so the dashboard's run log is not silent until the step ends. *pin*,
+    *route_honoured* and *task_type* bill a failed turn into the same CostRecord bucket as its successful one.
 
-    A terminal result event that reports a failed turn (``LLMResult.is_error``,
-    i.e. ``stop_reason == "error"``) is raised as a classified error rather
-    than returned: the agent told us it failed, and returning it as a success
-    would hand the step an empty-but-"successful" turn to act on.
-
-    *ctx*, when given, feeds every "content" stream event to
-    ``ctx.output_writer`` as it arrives: without it, a long tool-using step
-    produces no incremental output anywhere (content events were parsed and
-    discarded), leaving the dashboard run log silent until the whole step
-    finishes.
-
-    *pin*, when given, is the role-level model pin ``_apply_runtime_model_pin()``
-    resolved for this dispatch. A failed terminal result is billed with the
-    same runtime-attribution predicate the success path applies (see
-    ``_dispatch_to_runtime()`` and ``_attribute_pinned_result()``), so a
-    failed turn never lands in a different CostRecord bucket than an
-    otherwise-identical successful one would have.
-
-    *route_honoured*/*task_type* mirror the success path's own
-    ``result.routed_task_type_model`` tagging (``dispatch_command()``/
-    ``dispatch_prompt()``, right after ``_dispatch_to_runtime()`` returns): a
-    failed turn that dispatch resolved onto a configured ``llm.routing[task_type]``
-    route is billed into ``ctx.routed_spend`` the same way a successful one
-    would be, instead of silently landing in the step's base-model
-    CostRecord. Only applies when *pin* is ``None``, matching the callers'
-    own precedence (a role-level runtime pin always outranks a task-type
-    route).
-
-    *check_wait_dir*, when given, is where the agent's own full check announces that it waits for the
-    machine-wide turn: that time counts against neither *timeout* nor the step's deadline.
+    *check_wait_dir* is where the agent's own full check announces that it waits for the machine-wide turn: that time
+    counts against neither *timeout* nor the step's deadline.
     """
-    # Marks the spawned agent as an autonomous pipeline dispatch, distinct
-    # from a human's own interactive session or the dashboard's one-off
-    # start_command() spawn (neither goes through this module). Lets a
-    # command's full-check instruction (develop.md, review.md, pr.md) reuse
-    # an identical check an earlier call site in this cycle already ran; see
-    # sova.core.check_cache.should_skip(). The pytest worker cap reaches the
-    # agent's own `make check` the same way (sova.utils.env.with_pytest_worker_cap()).
+    # Marks the agent as an autonomous pipeline dispatch, which lets its full-check instruction reuse an identical check
+    # of this cycle (sova.core.check_cache.should_skip()). Its own `make check` gets the pytest worker cap the same way.
     spawn_env = with_pytest_worker_cap(
         {**os.environ, PIPELINE_STAGE_ENV_KEY: "1"}, ctx.config if ctx is not None else None
     )
@@ -844,10 +622,10 @@ async def _run_agent_process(
         async for line in proc.stdout_lines():
             event = parse_line(line)
             if codex_parser is not None and codex_parser.session_id != seen_session:
-                # Persisted at thread.started, before any usage is known, so a run killed before turn.completed
-                # can still recover this spawn's spend from its rollout file (issue #1395). Never awaited here:
-                # a write waiting on the database lock must not stop stdout being read. The engine waits for it
-                # (ctx.codex_session_writes) before the step records its spend.
+                # Persisted at thread.started, so a run killed before turn.completed can still recover this spawn's
+                # spend from its rollout file (docs/architecture/codex-recovered-spend.md). Never awaited here: a write
+                # waiting on the database lock must not stop stdout being read. The engine waits for it before the step
+                # records its spend.
                 seen_session = codex_parser.session_id
                 _start_codex_session_write(ctx, codex_parser)
             if event is None:
@@ -865,16 +643,13 @@ async def _run_agent_process(
                     # Only a valid id (an invalid one has no entry on the step) whose result carries tokens: a
                     # failure event with no usage field leaves the session unbilled, so recovery reads its rollout.
                     sessions_with_result.add(codex_parser.session_id)
-                # accumulate, not overwrite: a spawn that runs several turns
-                # (Codex or Claude Code) reports each turn's own token usage, not
-                # a thread-cumulative total, so a later turn.completed would
-                # otherwise silently drop every earlier turn's spend.
+                # A spawn that runs several turns reports each turn's own usage, not a cumulative total, so overwriting
+                # would drop every earlier turn's spend.
                 result = accumulate_llm_result(result, event.result)
                 continue
-            # A decoded agent event (``event.lines``: its text and tool calls) is the agent's own
-            # output, not the CLI's error, and classify_error() would read a word in it ("rate_limit",
-            # "is not available") as the failure's category. A progress line is the CLI's own note
-            # (a Codex reconnect), so it stays: it is what explains a stream that ended without a result.
+            # A decoded agent event is the agent's own output, not the CLI's error: classify_error() would take a word
+            # in it ("rate_limit") for the failure's category. A progress line is the CLI's own note (a Codex reconnect)
+            # and stays, since it explains a stream that ended without a result.
             cli_note = not event.lines or KIND_PROGRESS in event.kinds
             if event.text and cli_note and len(stdout_lines) < _STDOUT_FAILURE_BUFFER_MAX_LINES:
                 stdout_lines.append(event.text)
@@ -892,23 +667,18 @@ async def _run_agent_process(
 
     try:
         async with asyncio.timeout(timeout) as scope, agent_waits_excluded(ctx, scope, check_wait_dir):
-            # TaskGroup, not asyncio.gather(): when one drain task raises (the
-            # parser-error case this function handles below), a TaskGroup
-            # cancels its sibling and waits for it before propagating, so the
-            # other task is never left pending past this block. gather() alone
-            # leaves a failed sibling running until something else happens to
-            # await it (here, only incidentally via _stop_quietly() killing the
-            # process), which otherwise surfaces as an unawaited pending task.
+            # Not asyncio.gather(): when one drain task raises, a TaskGroup cancels the other and waits for it, where
+            # gather() leaves it running.
             async with asyncio.TaskGroup() as tg:
                 tg.create_task(_drain_stdout())
                 tg.create_task(_drain_stderr())
             await proc.wait()
     except TimeoutError as exc:
         await _stop_quietly(proc, runtime, cause="agent_dispatch_timeout")
-        # The CLI was stopped before its "result" event, so its own cost figure never arrives. What the stream
-        # already reported is billed as an estimate instead: recorded at nothing, a timed-out attempt read as
-        # free and stayed invisible to agent.max_budget (issue #1735). Left alone once a result did arrive (a
-        # Codex turn that completed and then lingered is recovered from its rollout file).
+        # The CLI was stopped before its "result" event, so its own cost figure never arrives. What the stream already
+        # reported is billed as an estimate, or a timed-out attempt would read as free and stay invisible to
+        # agent.max_budget (#1735). Left alone once a result did arrive (a Codex turn that completed and then lingered
+        # is recovered from its rollout file).
         if result is None and ctx is not None:
             # A failure while estimating or billing must never replace the timeout: callers classify and retry on
             # LLMTimeoutError, so the estimate is best-effort and the error below is always reached.
@@ -934,13 +704,7 @@ async def _run_agent_process(
         await _stop_quietly(proc, runtime, cause="agent_dispatch_cancelled")
         raise
     except ExceptionGroup as eg:
-        # A real failure inside _drain_stdout()/_drain_stderr() (a parser
-        # error, not a CancelledError) surfaces from the TaskGroup wrapped in
-        # an ExceptionGroup, even though only one of the two tasks ever raises
-        # in practice. Unwrapped back to that original exception so
-        # downstream classification (classify_error/resolve_error_category,
-        # which inspect the exception's own message) sees the real error
-        # rather than ExceptionGroup's own generic "N sub-exception(s)" text.
+        # Unwrapped, so classify_error() reads the drain task's own message and not ExceptionGroup's generic one.
         await _stop_quietly(proc, runtime, cause="agent_dispatch_error")
         raise eg.exceptions[0] from eg
     except BaseException:
@@ -956,13 +720,11 @@ async def _run_agent_process(
         ctx.codex_sessions_billed.update(sessions_with_result)
         ctx.codex_sessions_counted.update(sessions_with_result)
 
-    # A Codex turn succeeded only when it completed and its process then exited cleanly: an ``error`` event the
-    # parser classed as a reconnect note never ends a turn (CodexStreamParser), so the exit code is what still
-    # catches a CLI that failed after reporting the turn. Only an exit code the CLI chose (positive) fails it: a
-    # signal (negative) is a stop from outside, often a process that lingered after its turn was already reported
-    # and billed, and failing that turn would rerun and pay for it again. The final agent message is not required:
-    # a tool-using step's work is the tree it changed, which the step's own gate checks, so a completed turn that
-    # ended on a tool call is returned with an empty answer.
+    # A Codex turn succeeded only when it completed and its process then exited cleanly: an ``error`` event classed as a
+    # reconnect note never ends a turn, so only the exit code catches a CLI that failed after reporting it. Only a code
+    # the CLI chose (positive) fails the turn: a signal is a stop from outside, often of a process that lingered after
+    # its turn was billed, and failing that turn would pay for it again. No final message is required either: the work
+    # is the changed tree, which the step's gate checks.
     exited_cleanly = codex_parser is None or proc.returncode is None or proc.returncode <= 0
     if result is not None and not result.is_error and exited_cleanly:
         result.messages = ["\n".join(parts) for parts in agent_messages.values()]
@@ -983,14 +745,8 @@ async def _run_agent_process(
                 ctx, runtime, result, model=model, pin=pin, route_honoured=route_honoured, task_type=task_type
             )
     else:
-        # Stdout-first, matching the documented "Failure capture must prefer
-        # stdout's structured error over stderr" decision
-        # (sova/llm/providers/claude_code.py:_extract_failure_detail()): the
-        # CLI writes its real error to stdout, while stderr often carries
-        # only an incidental warning. "\n".join(stdout_lines) covers content
-        # events other than the agent's own decoded output (see _drain_stdout()); extract_claude_cli_failure_detail()
-        # additionally tries to parse that joined text as a structured JSON
-        # payload the way the provider's own stdout fallback does.
+        # Stdout first: the CLI writes its real error there, while stderr often carries only an incidental warning (see
+        # extract_claude_cli_failure_detail()).
         stdout_text = "\n".join(stdout_lines).strip()
         stderr_text = "\n".join(stderr_lines).strip()
         detail = extract_claude_cli_failure_detail(stdout=stdout_text, stderr=stderr_text)
@@ -1014,14 +770,9 @@ def _bill_failed_result(
 ) -> None:
     """Add a failed or timed-out dispatch's spend to *ctx*, attributed as its successful turn would be.
 
-    The agent still spent real money before reporting a terminal failure (run #998: all four findings fixed,
-    then an error turn), or before a timeout stopped it. Billing it here, rather than discarding it along with
-    the raised error, keeps per-run/per-issue budget caps accurate for a productive-but-ultimately-failing
-    dispatch. Tagged with the same predicate the success path applies (_dispatch_to_runtime()'s
-    ``not runtime.honours_model_override`` branch, and _attribute_pinned_result()'s pinned branch): a
-    model-honouring runtime's failed turn with no pin is billed like an unpinned successful one (provider
-    cost_source, not the runtime bucket), since untagging it unconditionally here previously misattributed it to
-    a provider that never ran.
+    The agent spent real money before it failed (run #998 fixed all four findings, then ended in an error turn), so
+    dropping it would falsify the run's and the issue's budget caps. A failed turn with no pin on a runtime that honours
+    the model goes to the provider's share, never to the runtime's.
     """
     if not runtime.honours_model_override:
         result.runtime_name = runtime.name
@@ -1089,22 +840,10 @@ _STOP_QUIETLY_TIMEOUT_SECONDS = 15.0
 async def _stop_quietly(proc: AgentProcess | FileAgentProcess, runtime: AgentRuntime, *, cause: str) -> None:
     """Stop *proc*, never letting the stop itself replace the real failure.
 
-    ``_run_agent_process()`` calls this from exception handlers, where a raise
-    out of ``proc.stop()`` would discard the timeout, cancellation, or parser
-    error that is the actual cause and report a kill failure instead.
-
-    Shielded and bounded: called from an ``except asyncio.CancelledError``
-    branch, ``proc.stop()`` is itself a cancellable await inside an
-    already-cancelling task. A second cancellation (the ``sova run`` SIGTERM
-    handler's grace timer, or an outer cancel scope that does not wait for
-    cleanup) would otherwise interrupt the kill before SIGTERM/SIGKILL is
-    sent, leaving the spawned agent (started with ``start_new_session=True``,
-    so it does not die with the parent) running and still editing the
-    worktree, the exact outcome this handler exists to prevent. A failure or
-    timeout inside the shielded stop is logged and suppressed; a
-    ``CancelledError`` from this function's own await (once the shield/timeout
-    itself is cancelled) is deliberately not swallowed, so an outer
-    cancellation is never silently absorbed.
+    Shielded and bounded: it runs inside a task that may already be cancelling, and a second cancellation (the
+    ``sova run`` SIGTERM handler's grace timer) would interrupt the kill before a signal is sent. The agent has its own
+    session, so it would survive this process and keep editing the worktree. A failed or timed-out stop is logged; a
+    ``CancelledError`` of this function's own await is re-raised, so an outer cancellation is never absorbed.
     """
     try:
         await asyncio.shield(
@@ -1132,22 +871,10 @@ async def dispatch_command(
     timeout: float | None = None,
     ctx: ExecutionContext | None = None,
 ) -> LLMResult:
-    """Run a slash command, routing through AgentRuntime when *step* needs tools.
+    """Run a slash command, through AgentRuntime when *step* needs tools, else through the configured LLMProvider.
 
-    ``step.requires_tools`` is the capability flag (``BaseStep``'s own
-    semantics: does this step edit files), so a text-only step keeps calling
-    ``sova.llm.client.invoke_command()`` through the configured
-    ``LLMProvider`` unchanged. A tool-using step always goes through
-    ``sova.ipc.runtime.get_runtime()`` instead, regardless of which
-    ``LLMProvider`` the project configured, and fails immediately (no silent
-    fallback) when that runtime is not actually usable.
-
-    *ctx*, when passed, feeds the spawned agent's incremental stdout into
-    ``ctx.output_writer`` (see ``_run_agent_process()``), so a long tool-using
-    step is observable in the dashboard run log before it finishes rather than
-    silent until it does. Optional because not every caller holds a full
-    ``ExecutionContext`` (e.g. a direct test call); omitting it only disables
-    the live feed, not dispatch itself.
+    *ctx* feeds the agent's output into the run log while it works, and carries the role's model pin and the billing of
+    a failed or timed-out attempt: without it the command still runs, but none of these apply.
     """
     if not step.requires_tools:
         return await client.invoke_command(
@@ -1177,11 +904,8 @@ async def dispatch_command(
         args = client.maybe_compress(args, cwd, cfg=cfg)
 
     prompt = _assemble_prompt(body, args)
-    # Pin resolved first: a role-level roles.developer_runtime_model pin
-    # outranks a task-type route for a tool-using step (design decision 6,
-    # issue #780), so when one applies the compatibility check never runs
-    # and never logs a warning about a route that had no bearing on what
-    # actually gets spawned (issue #780 review).
+    # The pin first: a role-level runtime pin outranks a task-type route, so when one applies the compatibility check
+    # must not warn about a route that decides nothing.
     resolved_model, pin = _apply_runtime_model_pin(runtime, cfg, ctx, resolved_model)
     route_honoured = False
     if pin is None:
@@ -1229,15 +953,8 @@ async def dispatch_prompt(
 ) -> LLMResult:
     """Run a raw *prompt*, routing through AgentRuntime when *step* needs tools.
 
-    The prompt-level sibling of ``dispatch_command()``, for a tool-using step
-    that assembles its own prompt rather than naming a slash command: today
-    ``DevelopStep``'s inner fix loop, which asks the agent to edit source
-    files until the project's check command passes. That loop is as
-    tool-dependent as the ``/develop`` invocation it follows, so leaving it on
-    ``sova.llm.client.invoke()`` would reintroduce the exact silent
-    degradation ``requires_tools`` exists to prevent, one call later.
-
-    See ``dispatch_command()`` for *ctx*.
+    ``dispatch_command()``'s sibling for a step that assembles its own prompt, such as ``DevelopStep``'s fix loop. See
+    there for *ctx*.
     """
     if not step.requires_tools:
         return await client.invoke(
@@ -1280,13 +997,10 @@ async def dispatch_runtime_prompt(
 ) -> LLMResult:
     """Run *prompt* on the configured AgentRuntime, whatever *step*.requires_tools says.
 
-    ``dispatch_prompt()``'s tool path, callable directly: always by conflict
-    resolution (``sova/git/rebase.py``), and by ``ResearchStep`` when the
-    configured ``LLMProvider`` is text-only. *read_only* asks the
-    runtime to deny writes (and, for Codex, network) to the whole process tree,
-    for an analysis whose result the calling step persists itself. *run_config* is the run's own config, from a
-    caller with no *ctx* to pass: the agent starts with it. *renders* is False for a worktree SOVA must not run
-    ``render_cmd`` in after the call.
+    ``dispatch_prompt()``'s tool path, callable directly: by conflict resolution (``sova/git/rebase.py``), and by
+    ``ResearchStep`` when the configured ``LLMProvider`` is text-only. *read_only* makes the runtime deny writes (for
+    Codex, network too) to the whole process tree. *run_config* is the run's own config, from a caller with no *ctx*.
+    *renders* is False for a worktree SOVA must not run ``render_cmd`` in after the call.
     """
     if config_dir is not None:
         cfg, resolved_model, resolved_timeout = await client.prepare_invocation(

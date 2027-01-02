@@ -49,13 +49,7 @@ def _check_anthropic() -> None:
 
 
 def _anthropic_api_enumeration_identity(api_key: str) -> str:
-    """Return the enumeration cache key for a configured API key.
-
-    A SHA-256 fingerprint, not any slice of the key itself: this identity is
-    only ever used as an in-memory dict key, but credential-handling code
-    should never carry a partial secret regardless of whether anything reads
-    it, matching _sanitize_error()'s never-leaks-the-key contract below.
-    """
+    """Return the enumeration cache key for an API key: a SHA-256 fingerprint, never a slice of the key itself."""
     fingerprint = hashlib.sha256(api_key.encode()).hexdigest()[:12]
     return f"anthropic-api:{fingerprint}"
 
@@ -156,13 +150,8 @@ class AnthropicAPIProvider(LLMProvider):
     async def _fetch_sdk_models(self) -> list[ModelInfo] | None:
         """Return the SDK's model list, or None when it yields nothing usable.
 
-        ``None`` (rather than the curated list) so ``cached_enumeration()``
-        serves the fallback without caching it: a transient SDK failure must
-        not pin the static list for the whole enumeration TTL. An empty
-        catalog is reported the same way, matching the other two providers'
-        outage handling: an account that can authenticate but lists no model
-        at all is a service-side anomaly, not a fact worth caching as this
-        deployment's answer for the next 30 minutes.
+        ``None`` makes ``cached_enumeration()`` serve the curated list without caching it. An empty catalog counts too:
+        an account that can authenticate but lists no model is a service-side anomaly.
         """
         try:
             client = await self._get_client()
@@ -356,26 +345,10 @@ class AnthropicAPIProvider(LLMProvider):
 
     @property
     def capabilities(self) -> ProviderCapabilities:
-        # cost_usd is computed locally by compute_anthropic_cost() rather than
-        # reported by the callee (claude-code reads total_cost_usd straight off
-        # the CLI). That is the right rate card for a model this provider
-        # recognizes, but LLMConfig.model accepts arbitrary IDs and one with no
-        # rate card entry silently costs $0 (compute_anthropic_cost's own
-        # documented fallback). reports_cost=True would suppress the R6
-        # warning for exactly that case, letting agent.max_budget /
-        # max_issue_budget silently fail to enforce against a newly released
-        # or custom model ID the rate card hasn't caught up with yet. False
-        # keeps the warning live and relies on the runaway guard as the
-        # backstop, matching litellm_provider's stance until pricing is
-        # tracked per-model rather than assumed reliable. There is no CLI
-        # --max-budget-usd equivalent for a raw API call, and no CLI process
-        # to hand a --fallback-model to.
-        # dynamic_models=True: list_available_models() reads the account's real
-        # catalog through the SDK's models.list(), so a model released after
-        # this code shipped is reported without a code change. That is exactly
-        # the "open-ended model enumeration" the flag describes, and leaving it
-        # False would make a caller that gates on it skip the most accurate
-        # enumeration source of the three providers.
+        # reports_cost stays False: cost is computed here from the rate card, and a model ID without an entry silently
+        # costs $0, so the budget warning must stay live (docs/model-selection-risk-assessment.md, R6). A raw API call
+        # has no --max-budget-usd or --fallback-model.
+        # dynamic_models: list_available_models() reads the account's real catalog.
         return ProviderCapabilities(
             supports_cli_fallback=False,
             supports_budget_cap=False,

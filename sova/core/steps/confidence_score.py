@@ -1,9 +1,7 @@
 """Step: Confidence Score (LLM-generated deployment risk score for the PR diff).
 
-Advisory by default (``confidence.gate_enabled=False``): the score is computed
-and persisted but does not influence handoff routing. Never blocks the
-pipeline: any failure (LLM error, budget exhausted, malformed response)
-degrades gracefully to "scoring skipped".
+Advisory unless ``confidence.gate_enabled`` is on: the score is stored but does not influence the handoff. Any failure
+degrades to "scoring skipped" and never blocks the pipeline (docs/architecture/confidence-scoring-advisory.md).
 """
 
 from __future__ import annotations
@@ -35,11 +33,8 @@ _CRITICAL_PATH_RE = re.compile(
 )
 _LOW_PRIORITY_PATH_RE = re.compile(r"(^|/)(tests?|docs?)/|(^|/)test_|_test\.py$|\.md$", re.IGNORECASE)
 
-# LLM prose is embedded verbatim in the PR body, where two constructs are not
-# inert: a "## " line becomes a section boundary that breaks upsert_section's
-# in-place replacement (orphaning stale content on every re-run), and a bare
-# "#123" next to a closing keyword makes GitHub close an unrelated issue when
-# the PR merges.
+# Two things are not inert in a PR body: a "## " line becomes a section boundary that breaks upsert_section's
+# replacement, and a bare "#123" next to a closing keyword makes GitHub close an unrelated issue on merge.
 _MD_HEADING_RE = re.compile(r"^(#{1,6})(?= )", re.MULTILINE)
 _ISSUE_REF_RE = re.compile(r"(?<![`\w])#(\d+)")
 
@@ -86,11 +81,8 @@ def build_confidence_prompt(task_title: str, diff_stat: str, diff_content: str) 
 def _file_priority(path: str) -> int:
     """Lower is higher priority (kept whole first when truncating).
 
-    Tests and docs are matched before the critical-path patterns on purpose:
-    ``tests/test_migration.py`` and ``docs/security-guidelines.md`` both hit
-    ``_CRITICAL_PATH_RE`` while carrying none of the deployment risk it exists
-    to catch, and promoting them to priority 0 spends the diff budget before
-    any real source file is seen.
+    Tests and docs are matched first on purpose: ``tests/test_migration.py`` also matches ``_CRITICAL_PATH_RE`` without
+    carrying its risk, and would spend the diff budget before any real source file.
     """
     if _LOW_PRIORITY_PATH_RE.search(path):
         return 2
@@ -146,20 +138,14 @@ class ConfidenceScoreStep(BaseStep):
         ctx.confidence_score = None
         ctx.confidence_details = None
 
-        # Refresh the remote-tracking ref before diffing against it: this step
-        # runs after external-review and CI steps, long enough after SyncStep's
-        # own fetch that the base branch can have advanced in the meantime. A
-        # fetch failure degrades to "scoring skipped" rather than diffing
-        # against a stale ref and silently scoring the wrong file set.
+        # The base can have advanced since SyncStep's own fetch, long before. A failed fetch skips the scoring rather
+        # than score the wrong files against a stale ref.
         fetch_result = await run("git", "fetch", "origin", ctx.base_branch, cwd=ctx.working_dir)
         if not fetch_result.success:
             log.warning("step.confidence_score.base_fetch_failed", stderr=fetch_result.stderr[:200])
             return StepResult(success=True, summary="Confidence scoring skipped: could not refresh base branch")
 
-        # The remote-tracking ref, not the local one: a long pipeline run (CI
-        # waits, review rounds) can leave the local base branch stale while
-        # origin/{base} advances, which would otherwise pollute the diff with
-        # the base's own unrelated commits.
+        # The remote-tracking ref: a stale local base would mix the base's own commits into the diff.
         diff_range = f"origin/{ctx.base_branch}...HEAD"
         files_result = await run("git", "diff", diff_range, "--name-only", cwd=ctx.working_dir)
         if not files_result.success:

@@ -99,13 +99,10 @@ async def run_test_suite(
     *,
     env: dict[str, str] | None = None,
 ) -> BaselineSnapshot:
-    """Run the project's test suite and capture results.
+    """Run the project's test suite: per-test results with pytest-json-report, otherwise only the exit code.
 
-    The caller holds the machine-wide check turn (``full_check_turn()``) and passes that turn's *env*
-    (``full_check_env()``); without it the worker cap is read from the config of the current working directory.
-
-    For pytest projects with pytest-json-report installed, captures per-test
-    results. Otherwise falls back to exit-code-only mode.
+    The caller holds the machine-wide check turn (``full_check_turn()``) and passes its *env* (``full_check_env()``);
+    without it the worker cap comes from the config of the current working directory.
     """
     if not cwd or not cwd.exists():
         raise ValueError(f"Invalid cwd for test suite: {cwd}")
@@ -176,10 +173,7 @@ def diff_results(
 ) -> RegressionReport:
     """Compare current test results against the baseline.
 
-    Only meaningful when both snapshots are in per_test mode. An exit_code
-    snapshot cannot be compared and yields an empty report, so a caller
-    checks ``is_per_test`` first: ``ValidateStep`` skips the regression run
-    entirely for an exit-code baseline rather than comparing exit codes.
+    An exit-code snapshot cannot be compared and yields an empty report, so a caller checks ``is_per_test`` first.
     """
     if not baseline.is_per_test or not current.is_per_test:
         return RegressionReport(regressions=[], fixed=[], new_failures=[])

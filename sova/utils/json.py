@@ -1,10 +1,4 @@
-"""JSON parsing utilities for LLM responses.
-
-Handles common LLM response patterns:
-- Markdown code fences (```json ... ```)
-- Prose before/after the JSON
-- JSON embedded in explanatory text
-"""
+"""JSON parsing utilities for LLM responses, which wrap the JSON in code fences or in prose."""
 
 from __future__ import annotations
 
@@ -24,11 +18,8 @@ def _from_first_bracket(inner: str) -> str:
 def _first_object_with_key(text: str, key: str) -> dict | None:
     """Return the first JSON object in *text* that has *key*, else the first object decoded, else ``None``.
 
-    Scans ``{`` positions left to right with ``raw_decode`` and skips past every object it decodes, so an
-    object nested inside an earlier object is never returned on its own: ``{"review": {"findings": []}}``
-    yields the outer object. A ``[`` is not a scan position, so an object inside a top-level array is
-    reached and can match, even ahead of a later top-level object with the key. Both rules keep the
-    semantics of the reviewer's deleted ``_extract_json``, which scanned the same way.
+    An object nested in an earlier one is never returned on its own: ``{"review": {"findings": []}}`` yields the outer
+    object. One inside a top-level array can match, even ahead of a later top-level object with the key.
     """
     decoder = json.JSONDecoder()
     first: dict | None = None
@@ -50,11 +41,9 @@ def _first_object_with_key(text: str, key: str) -> dict | None:
 
 def _from_fences(cleaned: str) -> str | None:
     """Return the JSON inside the code fence of *cleaned*, or ``None`` when no fence decides it."""
-    # A response that is wrapped in one fence goes through the canonical stripper, so triage's
-    # strip_code_fences() and this function agree on every wrapper shape (wide fences, a closing fence
-    # glued to the last line, a closing fence of another width). If a fence is left in the result, the
-    # fence was not the whole wrapper (prose follows it, or the content holds fences of its own), and
-    # the search below decides where the JSON is.
+    # A response wrapped in one fence goes through the canonical stripper, so triage and this function agree on every
+    # wrapper shape. A fence left in the result means it was not the whole wrapper (prose follows it, or the content has
+    # fences of its own), and the search below decides where the JSON is.
     if cleaned.startswith("```"):
         unwrapped = strip_code_fences(cleaned)
         if unwrapped and "```" not in unwrapped:
@@ -99,19 +88,13 @@ def _first_json_value(cleaned: str) -> str:
 
 
 def extract_json(text: str, *, prefer_key: str | None = None) -> str:
-    """Extract JSON from LLM response, stripping markdown fences and prose.
+    """Extract JSON from LLM response, stripping markdown fences and prose; the result is a string, not parsed.
 
-    Returns the extracted JSON as a string (not parsed). The caller should
-    call json.loads() on the result.
+    With *prefer_key*, the first object anywhere in *text* that has that key wins (a response may echo an example before
+    its real answer), else the first object that decodes, else the result without *prefer_key*.
 
-    With *prefer_key*, the first object anywhere in *text* that has that key wins (a response that
-    echoes an example object before its real answer, for instance); when none has it, the first object
-    that decodes wins, even after an array or a stray bracket; when no object decodes, the result is the
-    same as without *prefer_key*.
-
-    Returns an empty string when the text has no ``{`` or ``[`` at all. Text whose brackets do not
-    decode comes back as the unparseable remainder, so a caller wraps ``json.loads`` in a ``try`` and
-    treats both results as "no JSON".
+    "" when the text has no ``{`` or ``[``. Brackets that do not decode come back as they are, so a caller wraps
+    ``json.loads`` in a ``try`` and treats both as "no JSON".
     """
     cleaned = text.strip()
     if not cleaned:

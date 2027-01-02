@@ -91,12 +91,10 @@ def _has_odoo_manifest(project_dir: Path) -> bool:
 
 
 def detect_persona(project_dir: Path) -> str | None:
-    """Scan project directory for marker files and detect tech stack.
+    """Detect the tech stack from marker files: the persona name (e.g. "django", "fastapi", "python") or None.
 
-    Returns the persona name (e.g., "django", "fastapi", "python") or None.
-    Detection order: specific frameworks first, generic language fallbacks last.
-    Raises ``OSError`` when the project directory or a Python dependency file cannot be read. A subdirectory
-    it cannot enter and an unreadable Odoo manifest are skipped.
+    Specific frameworks first, generic language fallbacks last. Raises ``OSError`` when the project directory or a
+    Python dependency file cannot be read; a subdirectory it cannot enter and an unreadable Odoo manifest are skipped.
     """
     # Django: manage.py (top or one directory down) + "django" in requirements
     if is_django_project(project_dir):

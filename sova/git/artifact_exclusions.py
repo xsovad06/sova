@@ -1,12 +1,7 @@
 """Shared git pathspec/regex helpers for excluding agent files.
 
-Leaf module (only depends on ``sova.agents.registry``) so every step and git
-helper that needs to tell the task's work apart from inherited
-``.claude/``/``.sova/``/runtime-skills mirror churn and an agent's own notes
-shares one definition instead of drifting. Hoisted out of three near-identical copies in
-``sova/core/steps/develop.py``, ``sova/core/steps/rearrange_commits.py`` and
-``sova/git/worktree.py`` (issue #1090 review), each of which independently
-derived the same prefixes from ``artifact_exclusion_prefixes()``.
+The one definition of what is not the task's work: inherited ``.claude/``, ``.sova/`` and runtime-skills mirror churn,
+and an agent's own notes. A leaf module (only ``sova.agents.registry``), so every step and git helper can use it.
 """
 
 from __future__ import annotations
@@ -36,11 +31,8 @@ IGNORABLE_UNTRACKED_RE = re.compile("|".join(rf"^{re.escape(prefix)}" for prefix
 def pathspec_include(prefix: str) -> str:
     """Build a git pathspec matching *prefix*.
 
-    A bare name-prefix (no trailing ``/``, e.g. ``.agents/skills/sova-``) needs
-    a trailing ``*`` to match everything under matching directories: git's
-    default (non-literal) pathspec wildcard matching already treats ``*`` as
-    matching any characters including ``/``, so no explicit ``:(glob)`` magic
-    is required.
+    A bare name-prefix (``.agents/skills/sova-``) needs a trailing ``*``, which git's default wildcard matches across
+    ``/`` too.
     """
     return prefix if prefix.endswith("/") else f"{prefix}*"
 
@@ -55,20 +47,16 @@ def pathspec_exclude(prefix: str) -> str:
 EXCLUDED_PATHSPECS = tuple(pathspec_exclude(prefix) for prefix in sorted(MIRRORED_PREFIXES))
 
 
-# SOVA's own runtime files: the database (and its -wal/-shm/-journal and .settings-stamp siblings), its log, the
-# agent-control/output dirs, worktrees and the `.sova/` baseline dir. Git-ignored in SOVA's own
-# repository; `sova install` writes the ignorable ones into `.git/info/exclude` for other projects.
-# Prefixes without a trailing `/` are name prefixes (`.claude/sova.db` covers `sova.db-wal` too).
+# SOVA's own runtime files, git-ignored in SOVA's own repository; `sova install` writes the ignorable ones into
+# `.git/info/exclude` for other projects. Prefixes without a trailing `/` are name prefixes (`.claude/sova.db` covers
+# `sova.db-wal` too).
 RUNTIME_STATE_PATHS = (
     SOVA_STATE_DIR,
     ".claude/sova.db",
-    # The config cache's settings stamp (`db_loader.SETTINGS_STAMP_SUFFIX`, a literal: this module stays a leaf, and
-    # tests/test_artifact_exclusions.py checks the two agree). Staging and stashing do not need it: the `sova.db`
-    # prefix exclude, or its `.*` sidecar glob once a project ignores `sova.db`, already covers the stamp, so
-    # `exclude_pathspecs()` emits no pathspec of its own for it. That also keeps an ignored stamp created between the
-    # probe and the command (its first write, by `invalidate_config_cache()`) from making git refuse a literal
-    # exclude. The entry exists for INFO_EXCLUDE_ENTRIES: `sova install` re-run on a project whose hand-written
-    # ignore list names only `sova.db` appends the stamp to `.git/info/exclude` (#1522).
+    # The config cache's settings stamp (`db_loader.SETTINGS_STAMP_SUFFIX`, a literal so this module stays a leaf;
+    # tests/test_artifact_exclusions.py checks they agree). `exclude_pathspecs()` emits nothing for it: the `sova.db`
+    # exclude or its `.*` glob covers it, and git would refuse a literal exclude for an ignored stamp created after the
+    # probe. The entry is for INFO_EXCLUDE_ENTRIES, for a project whose ignore list names only `sova.db` (#1522).
     ".claude/sova.db.settings-stamp",
     ".claude/sova.log",
     # Where the old config file goes after its import (`legacy_toml.ARCHIVE_PATH`, a literal for the same reason as
@@ -97,21 +85,17 @@ def exclude_pathspecs(
 ) -> tuple[str, ...]:
     """The pathspecs for a whole-tree ``git add -A`` or ``git stash --include-untracked`` that skips *excluded*.
 
-    *ignored* holds the paths git reported as ignored for these pathspecs (``untracked_collisions``' probe): an
-    exclude whose literal part is one of them, or lies under one, is dropped, since git refuses the command for it.
-    *keep* names files a dropped exclude still has to leave out; each is excluded by its literal path.
-    A dropped name-prefix exclude whose directory is not itself ignored (``.claude/sova.db`` ignored, ``.claude/``
-    not) also gets ``<prefix>-*`` and ``<prefix>.*`` glob excludes, which git accepts (neither matches the ignored
-    path itself) and which cover a sidecar (``sova.db-wal``, ``sova.db.settings-stamp``) created after *keep* was
-    listed. *extra* is appended as is, so it holds only pathspecs git never refuses: no literal part
-    (``:(exclude,glob)**/.env``), or a path that is not ignored.
+    git refuses the command for an exclude whose literal part is an ignored path or lies under one, so those in
+    *ignored* (what git reported, see ``untracked_collisions``) are dropped. *keep* names files a dropped exclude still
+    has to leave out, each by its literal path. *extra* is appended as is, so it holds only pathspecs git never refuses.
 
-    A name prefix that another name prefix in *excluded* already covers through a sidecar separator
-    (``.claude/sova.db.settings-stamp`` under ``.claude/sova.db``) gets no pathspec: the covering prefix's exclude or
-    sidecar globs keep it out, and a literal exclude of its own could be refused if the file appears, ignored, after
+    A dropped name prefix whose directory is not ignored itself also gets ``<prefix>-*`` and ``<prefix>.*`` globs, which
+    git accepts and which cover a sidecar (``sova.db-wal``) created after *keep* was listed. A prefix another one
+    already covers that way gets no pathspec: a literal exclude of its own could be refused if the file appears after
     the probe.
 
-    ``:/`` (repo root) rather than ``.``: a bare ``.`` would narrow the command to the cwd subtree.
+    ``:/`` (repo root) rather than ``.``, which would narrow the command to the cwd subtree
+    (docs/architecture/rebase-sync-branch-stash.md).
     """
     excluded = tuple(prefix for prefix in excluded if not _covered_by_sidecar_prefix(prefix, excluded))
     return (
@@ -153,19 +137,16 @@ def is_under_any(path: str, dirs: frozenset[str]) -> bool:
 def unstage_command(paths: tuple[str, ...]) -> tuple[str, ...]:
     """The ``git reset`` argv that drops *paths* from the index and leaves their contents on disk.
 
-    Run before a pathspec stash that excludes *paths*: the stash still records the whole index, so a
-    staged excluded file lands in the stash's index tree, and the later ``reset --keep`` turns it into an
-    untracked file that makes ``git stash pop`` abort, stranding the operator's work in the stash. Run after
-    a ``git add -A`` that excludes *paths* (``stage_all_except()``), to drop a tracked file under an ignored
-    directory, which no exclude can keep out.
+    Before a pathspec stash that excludes *paths*: the stash records the whole index, so a staged excluded file would
+    make a later ``git stash pop`` abort and strand the operator's work. After a ``git add -A`` that excludes them: it
+    drops a tracked file under an ignored directory, which no exclude can keep out.
     """
     return ("git", "reset", "-q", "--", *(pathspec_include(prefix) for prefix in paths))
 
 
-# The address-review rebase stash runs in a worktree and leaves only the runtime state in place; `.claude/specs/` is
-# stashed with the rest, since a tracked spec with uncommitted edits left behind would make `git rebase` refuse to
-# run. A name of its own (not branch.commit()'s RUNTIME_STATE_PATHS argument), so a later change to what
-# `git add -A` skips does not silently change what the rebase stash moves.
+# Only the runtime state stays in place; `.claude/specs/` is stashed with the rest, since a tracked spec with
+# uncommitted edits would make `git rebase` refuse to run. A name of its own, so a later change to what `git add -A`
+# skips does not silently change what the rebase stash moves.
 WORKTREE_STASH_EXCLUDED_PATHS = RUNTIME_STATE_PATHS
 
 # Lines `sova install` appends to `.git/info/exclude` (gitignore syntax, so the name prefixes become globs).

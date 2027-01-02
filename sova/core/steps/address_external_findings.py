@@ -43,12 +43,8 @@ def _findings_commit_message(ctx: ExecutionContext) -> str:
 def _preserve_commit_message(ctx: ExecutionContext) -> str:
     """Build the failure-path commit subject.
 
-    Distinct from :func:`_findings_commit_message`: a reader of ``git log``
-    (human or bot) must be able to tell, from the subject line alone, that
-    the dispatch that produced this commit failed and never confirmed every
-    finding was addressed, rather than reading the same confident "address
-    external review findings" subject on both an actually-complete fix and a
-    partial one.
+    Not :func:`_findings_commit_message`: ``git log`` alone must show that this agent failed and never confirmed every
+    finding was addressed.
     """
     commit_type = resolve_default_type(ctx.config.commit.types, preferred="fix")
     scope = resolve_default_scope(ctx.config.commit.scopes)
@@ -59,11 +55,8 @@ def _preserve_commit_message(ctx: ExecutionContext) -> str:
 class _UncommittedChangesCheck:
     """Outcome of checking whether the worktree holds uncommitted edits.
 
-    ``checked=False`` means at least one of the underlying git queries itself
-    failed (e.g. index.lock contention), so whether edits exist is genuinely
-    unknown. Callers must never treat that the same as ``has_changes=False``:
-    a helper that swallows a query failure into the "clean" answer silently
-    drops real work it never actually looked at.
+    ``checked=False`` means a git query failed (a held index.lock), so it is unknown. Never treat that as
+    ``has_changes=False``: it would silently drop work nobody looked at.
     """
 
     checked: bool
@@ -73,12 +66,8 @@ class _UncommittedChangesCheck:
 class _DispatchFailedButPreserved(RuntimeError):
     """A dispatch failure whose preserved edits were pushed to the PR branch.
 
-    Raised by :meth:`AddressExternalFindingsStep._apply_fixes` instead of the
-    bare dispatch error when preservation got the agent's pre-failure edits
-    onto the remote: ``execute()`` uses this to let the pipeline continue
-    (``monitor_ci``/``handoff_to_reviewer`` still need to run against the
-    commit that was just pushed) rather than ending the run on a PR whose new
-    head nothing is watching.
+    ``execute()`` lets the pipeline go on after it: ``monitor_ci`` and ``handoff_to_reviewer`` still have to run on the
+    commit just pushed, or nothing would watch the PR's new head.
     """
 
     def __init__(self, original: BaseException) -> None:
@@ -116,16 +105,11 @@ class ExternalWork:
 def batches_into_sonarcloud(ctx: ExecutionContext) -> bool:
     """Whether the external findings wait for the fixes after CI, so they share a push with them.
 
-    monitor_ci folds them into its fixes of a red head (leaving their threads open), and
-    address_sonarcloud_findings (which runs on every head that passed) into
-    its SonarCloud fix, or fixes them alone when SonarCloud found nothing.
-    Only when SonarCloud is set up (else that step skips itself) and this run's
-    pipeline has both steps, address_external_findings first: the address-review
-    pipeline has no address_external_findings (address_review handles the review
-    threads there), and a custom pipeline without the later step keeps the
-    per-step behaviour. Nor when CI fixing is off (``ci.max_fix_attempts`` 0):
-    monitor_ci then stops on a red head before it collects anything, and the
-    run never reaches a green head for address_sonarcloud_findings.
+    monitor_ci folds them into its fixes of a red head (leaving their threads open), and address_sonarcloud_findings
+    into its own fix on a green one. Only when SonarCloud is set up and this run's pipeline has both steps,
+    address_external_findings first: the address-review pipeline lacks it (address_review handles the threads there),
+    and a custom one without the later step keeps the per-step behaviour. Nor with ``ci.max_fix_attempts`` 0, when a red
+    head stops monitor_ci before it collects anything (docs/architecture/sonarcloud-gate-before-push.md).
     """
     ext = ctx.config.external_reviews
     if not (ext.batch_fixes and ext.sonarcloud_configured) or ctx.config.ci.max_fix_attempts == 0:
@@ -223,11 +207,9 @@ class ExternalBatch(ExternalWork):
 async def collect_batch(ctx: ExecutionContext, *, sonar_coverage: bool, step: str) -> ExternalBatch:
     """Collect the external findings on the PR now, for *step* to fix together with its own in one push.
 
-    SonarCloud's issues are left out: address_sonarcloud_findings reads them
-    itself. Nothing is carried from an earlier head or lost by a resume that
-    skipped address_external_findings: what the agent gets is what the tools
-    report now. The findings are recorded on ctx as found; one the prompt guard
-    withholds stays out of the batch, and its thread stays open for a person.
+    Nothing is carried from an earlier head: the agent gets what the tools report now. SonarCloud's issues are left out,
+    since address_sonarcloud_findings reads them itself. A finding the prompt guard withholds stays out of the batch,
+    and its thread stays open for a person.
     """
     from sova.adapters.external_reviews import withheld_findings
 
@@ -256,11 +238,9 @@ async def collect_batch(ctx: ExecutionContext, *, sonar_coverage: bool, step: st
 async def threads_touched(ctx: ExecutionContext, batch: ExternalWork, since_sha: str) -> list[str]:
     """The batch's thread ids whose finding's file the commits after *since_sha* changed.
 
-    address_sonarcloud_findings' combined pass, whose prompt also held
-    SonarCloud's findings, resolves only these: a fix that never touched a
-    thread's file proves nothing about it, so that thread stays open for the
-    next cycle. (monitor_ci resolves none at all: its fix is led by the CI
-    failure, so even a touched file says nothing about a review finding.)
+    address_sonarcloud_findings resolves only these: a fix that never touched a thread's file proves nothing about it,
+    so that thread stays open. monitor_ci resolves none, since a fix led by a CI failure says nothing about a review
+    finding even in a touched file.
     """
     if not (batch.thread_ids and since_sha):
         return []
@@ -278,10 +258,8 @@ async def resolve_addressed_threads(
 ) -> None:
     """Resolve the CodeRabbit threads a pushed fix addressed, then ask CodeRabbit to re-review.
 
-    Gated on actual evidence of edits that reached the PR branch, not
-    billing: an agent run can be billed while producing zero file changes,
-    and a local commit whose push failed never reaches the PR CodeRabbit
-    is reviewing. Neither must resolve threads for a fix reviewers can't see.
+    Gated on edits that reached the PR branch: a billed agent run can change nothing, and a commit whose push failed is
+    one the reviewers cannot see.
     """
     from sova.adapters.external_reviews import resolve_coderabbit_threads
 
@@ -299,10 +277,9 @@ async def resolve_addressed_threads(
     log.info(
         "step.address_external_findings.threads_resolved", step=step, count=resolved_count, requested=len(thread_ids)
     )
-    # Resolving threads does not dismiss CodeRabbit's CHANGES_REQUESTED review: only its re-review of the
-    # pushed head does, and the PR waits in awaiting_bot_rereview until then. Asked for once per step
-    # run (CodeRabbit allows one manual review an hour). A failed mutation is logged and not
-    # counted, so a run that resolved no thread has nothing to ask a re-review for.
+    # Only a re-review of the pushed head dismisses CodeRabbit's CHANGES_REQUESTED, and the PR waits in
+    # awaiting_bot_rereview until then. Asked for once per step run (CodeRabbit allows one manual review an hour), and
+    # only when a thread was really resolved.
     if resolved_count:
         await trigger_coderabbit_review(ctx, ctx.pr_number, step=step)
 
@@ -391,25 +368,15 @@ class AddressExternalFindingsStep(BaseStep):
 
         prompt = _fix_prompt(ctx, all_findings, coverage_prompt)
 
-        # Captured so a dispatch failure can still bill the StepResult it
-        # returns: agent_dispatch._run_agent_process() calls ctx.add_usage()
-        # for a failed turn's reported cost before raising, so the spend is
-        # already on ctx.cost_usd by the time either except branch below
-        # runs. Without this delta, the failed StepResult.cost_usd (what
-        # StepExecution.cost_usd, surfaced on the run-detail dashboard,
-        # records) would read 0 for a run that spent real money.
+        # A failed turn's cost reaches ctx.cost_usd before the dispatch raises, so both failure branches below bill it
+        # from this delta; their StepResult would read 0 otherwise.
         cost_before = ctx.cost_usd
         try:
             _, has_changes, new_commits, pushed = await self._apply_fixes(ctx, prompt)
         except _DispatchFailedButPreserved as exc:
-            # The agent's pre-failure edits made it to the remote PR branch,
-            # so the pipeline must keep going: monitor_ci needs to watch the
-            # commit that was just pushed, and handoff_to_reviewer still needs
-            # to spawn the Reviewer against it. Ending the run here (as a bare
-            # dispatch failure would) strands the PR on a brand-new,
-            # unreviewed head with nothing watching it. CodeRabbit threads are
-            # still never resolved on this path: a dispatch that failed never
-            # confirmed it addressed every finding.
+            # The edits reached the PR branch, so the pipeline goes on: monitor_ci and handoff_to_reviewer have a new,
+            # unreviewed head to watch. No thread is resolved, since a failed dispatch never confirmed it addressed
+            # every finding (docs/architecture/agent-dispatch-failure-owns-edits.md).
             log.error(
                 "step.address_external_findings.dispatch_failed_partial_preserved",
                 error=str(exc.original),
@@ -448,41 +415,25 @@ class AddressExternalFindingsStep(BaseStep):
         result = StepResult(
             success=True,
             summary=summary,
-            # ctx.cost_usd - cost_before, not _apply_fixes()'s own returned
-            # cost: a fallback chain can bill a failed earlier attempt via
-            # agent_dispatch's failure-path ctx.add_usage() before the
-            # eventual success, and that spend must land in this
-            # StepResult/StepExecution the same way the two failure branches
-            # above already account for it, not only in the run-wide total.
+            # The delta, not _apply_fixes()'s own cost: a fallback chain may have billed a failed attempt first.
             cost_usd=ctx.cost_usd - cost_before,
         )
         return ExternalPass(result, pushed=pushed, changed=has_changes or new_commits)
 
     async def _check_uncommitted_changes(self, ctx: ExecutionContext) -> _UncommittedChangesCheck:
-        """Check whether the worktree holds edits that are not yet committed.
+        """Check whether the worktree holds edits that are not yet committed: unstaged, staged or untracked.
 
-        Covers all three shapes an agent's work can take: unstaged edits to
-        tracked files, already-staged edits, and brand-new untracked files.
-        The untracked check is not redundant: an agent that only creates files
-        (a new test module, for instance) moves neither ``git diff`` nor
-        ``git diff --cached``, so omitting it reads real work as "no changes"
-        and discards it. Mirrored agent infrastructure (``.claude/``,
-        ``.sova/``, a runtime's own skills mirror) is excluded from both the
-        diff pathspecs and the untracked-file scan: none of it is the agent's
-        own work, so churn there must never be read as "uncommitted changes"
-        (issue #1090's failure mode, reopened here without the exclusion).
-        Agent note names (``.agent-*``) are excluded from the untracked scan only.
+        The untracked ones matter: an agent that only creates files moves neither diff, so its work would read as "no
+        changes" and be discarded. Mirrored agent folders (``.claude/``, ``.sova/``, a runtime's skills) are left out of
+        all three, since churn there is not the agent's work (#1090); agent notes (``.agent-*``) out of the untracked
+        scan only.
 
-        Returns ``checked=False`` when any of the three underlying git
-        queries itself fails, so a caller never mistakes "could not verify"
-        for "verified clean".
+        ``checked=False`` when any git query fails, so "could not verify" never reads as "clean".
         """
         diff_result = await run("git", "diff", "--stat", "HEAD", "--", ".", *EXCLUDED_PATHSPECS, cwd=ctx.working_dir)
         staged = await run("git", "diff", "--cached", "--stat", "--", ".", *EXCLUDED_PATHSPECS, cwd=ctx.working_dir)
-        # --untracked-files=all forces one line per untracked file rather than
-        # collapsing a wholly-untracked directory (e.g. a fresh `.agents/skills/`
-        # mirror in a project that doesn't track it) into a single parent-level
-        # line that IGNORABLE_UNTRACKED_RE's per-directory prefixes can't match.
+        # One line per untracked file: a wholly untracked directory would collapse into a parent-level line that
+        # IGNORABLE_UNTRACKED_RE's per-directory prefixes cannot match.
         status = await run("git", "status", "--porcelain", "--untracked-files=all", cwd=ctx.working_dir)
 
         if not (diff_result.success and staged.success and status.success):
@@ -506,12 +457,10 @@ class AddressExternalFindingsStep(BaseStep):
         return _UncommittedChangesCheck(checked=True, has_changes=has_changes)
 
     async def _detect_changes(self, ctx: ExecutionContext, prev_count: int) -> tuple[bool, bool]:
-        """Detect if LLM produced changes and new commits.
+        """Detect if LLM produced changes and new commits, as (has_changes, new_commits).
 
-        Returns (has_changes, new_commits) tuple. An unverifiable uncommitted-
-        changes check (``checked=False``) is treated as ``has_changes=True``:
-        failure must not look like success, and a silent "no changes" answer
-        here is indistinguishable from the agent genuinely doing nothing.
+        A check that could not be made counts as changes: a silent "no changes" would look like an agent that did
+        nothing.
         """
         check = await self._check_uncommitted_changes(ctx)
         if not check.checked:
@@ -531,26 +480,16 @@ class AddressExternalFindingsStep(BaseStep):
     async def _apply_fixes(self, ctx: ExecutionContext, prompt: str) -> tuple[Decimal, bool, bool, bool]:
         """Invoke the agent to fix external findings, commit, and push.
 
-        Returns ``(cost, has_changes, new_commits, pushed)`` so the caller can
-        gate outward-facing side effects (resolving external review threads)
-        on actual evidence of edits that reached the PR branch, rather than on
-        whether the call was billed or merely committed locally: a push that
-        fails must not resolve threads for a fix the PR's reviewers can't see.
+        Returns ``(cost, has_changes, new_commits, pushed)``, so the caller resolves review threads only for edits that
+        reached the PR branch.
 
-        If the dispatch itself fails, any edits the agent made before the
-        failure are still committed and pushed (never discarded). When that
-        push actually succeeds, raises :class:`_DispatchFailedButPreserved`
-        instead of the bare dispatch error, so the caller can let the
-        pipeline continue against the commit that just reached the PR branch.
-        Otherwise re-raises the original ``RuntimeError`` so the caller
-        reports a plain dispatch failure.
+        Edits made before a failed dispatch are still committed and pushed. When that push succeeds,
+        :class:`_DispatchFailedButPreserved` replaces the dispatch error, so the pipeline can go on with the pushed
+        commit; otherwise the original ``RuntimeError`` is re-raised.
         """
         from sova.core.agent_dispatch import dispatch_prompt
 
-        # Captured before dispatch: the agent runtime commits directly to the
-        # worktree, so "previous" commit count must be read before it runs,
-        # not after (text-only invoke() could never move HEAD, so this ordering
-        # did not matter under the prior implementation).
+        # Read before the dispatch: the agent commits to the worktree itself.
         base = await base_refs(ctx.working_dir, ctx.base_branch)
         log_result = await run("git", "log", "--oneline", "HEAD", "--not", *base, cwd=ctx.working_dir)
         prev_commits = log_result.stdout.strip() if log_result.success else ""
@@ -562,11 +501,8 @@ class AddressExternalFindingsStep(BaseStep):
                 prompt,
                 model=ctx.resolved_model or ctx.config.agent.model,
                 fallback_model=ctx.get_cli_fallback_model(),
-                # Reuses "address_review" rather than a key of its own: both
-                # steps address reviewer findings against an open PR, and a
-                # second key would split one routing decision across two
-                # config entries (same reasoning as develop.py's "extraction"
-                # tag).
+                # "address_review" rather than a key of its own: both steps address findings on an open PR, and a second
+                # key would split one routing decision across two config entries.
                 task_type=ctx.routing_task_type("address_review"),
                 cwd=ctx.working_dir,
                 max_budget_usd=ctx.config.agent.max_budget - ctx.cost_usd,
@@ -576,10 +512,8 @@ class AddressExternalFindingsStep(BaseStep):
             ctx.add_usage(result)
         except RuntimeError as exc:
             log.warning("step.address_external_findings.llm_failed", exc_info=True)
-            # Preservation is best effort and must never shadow the dispatch
-            # error: _detect_changes() shells out, so a missing git binary or a
-            # deleted cwd raises OSError, which is not a RuntimeError and would
-            # otherwise escape past execute()'s handler and lose the real cause.
+            # Best effort, and must never shadow the dispatch error: a missing git binary or a deleted cwd raises
+            # OSError, which would escape execute()'s handler and lose the real cause.
             persisted = False
             preserved_changes = preserved_commits = pushed = False
             try:
@@ -614,26 +548,16 @@ class AddressExternalFindingsStep(BaseStep):
     ) -> tuple[bool, bool, bool]:
         """Detect the agent's edits, commit any uncommitted ones under *message*, then push.
 
-        Returns ``(has_changes, new_commits, pushed)``: the first two match
-        :meth:`_detect_changes`'s tuple so the caller can gate outward-facing
-        side effects (resolving external review threads) on it; ``pushed`` is
-        ``True`` only when the push actually succeeded, so a caller deciding
-        whether preserved work truly reached the PR branch (as opposed to a
-        local-only commit a failed push left stranded) can tell the two apart.
-        Pushes if the fallback commit above succeeded or the agent added
-        commits of its own; the latter is a commit-count comparison, which
-        cannot detect the agent amending, squashing, or rebasing its own
-        history (HEAD moves without the count changing), a known gap rather
-        than a guarantee.
+        Returns ``(has_changes, new_commits, pushed)``; *pushed* only when the push succeeded, which tells work on the
+        PR branch from a commit left local. Known gap: new commits are found by count, so an agent that only amends or
+        squashes its own history goes unnoticed.
         """
         from sova.git import operations as git_ops
 
         has_changes, new_commits = await self._detect_changes(ctx, prev_count)
 
-        # Tracked separately from has_changes: a failed commit leaves the edits
-        # in the worktree and HEAD where it was, so pushing on has_changes alone
-        # would force-with-lease the remote back over whatever is already there
-        # while publishing none of the work the push was meant to preserve.
+        # Apart from has_changes: after a failed commit HEAD has not moved, so a push would force the remote back over
+        # what is there and publish none of the work.
         committed = False
         if has_changes:
             try:

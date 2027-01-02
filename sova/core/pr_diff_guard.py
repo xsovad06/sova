@@ -1,12 +1,8 @@
-"""Pure git/text analysis guard against silent reverts and dependency pin downgrades.
+"""Pure git/text analysis guard against silent reverts and dependency pin downgrades; no LLM call.
 
-Deterministic by design: no LLM call anywhere in this module. A squash-capable
-command (address-pr, rearrange-commits) rewrites a branch's history, which can
-silently discard a sibling PR's change that landed on the base since the fork
-point (see `.claude/rules/bash-patterns.md` "silent-revert-guard" and
-`.claude/rules/architecture.md` "Silent Reverts"). This module is the
-git-diff-level counterpart used by pipeline validators and command recipes,
-not a replacement for the repo-structural `invariants/silent-revert-guard.sh`.
+A command that rewrites a branch's history (address-pr, rearrange-commits) can silently discard a change a sibling PR
+landed on the base since the fork point (AGENTS.md, "Silent Reverts"). Pipeline validators and command recipes use this
+one; it does not replace `invariants/silent-revert-guard.sh` (docs/architecture/git-diff-guard-scope.md).
 """
 
 from __future__ import annotations
@@ -20,37 +16,25 @@ from sova.utils.shell import run as run_shell
 
 log = get_logger(component="core.pr_diff_guard")
 
-# Bumped from the module's original 15s: a large repo or a slow link can
-# legitimately take longer than that to fetch the base branch, and a timeout
-# here degrades the whole guard to "inconclusive" rather than a real verdict.
-# Not config-derived (no setting exists for this specific fetch);
-# raise this constant directly if a project still finds it too tight.
+# Generous, because a timeout here makes the whole guard inconclusive. No setting exists: raise it directly.
 _FETCH_TIMEOUT_SECONDS = 60
 
 
 @dataclass(frozen=True)
 class GuardResult:
-    """Outcome of a guard check.
+    """Outcome of a guard check; ``ok=False`` always carries a human-readable ``reason``.
 
-    ``ok=False`` always carries a human-readable ``reason``. A guard that
-    could not reach a verdict (unresolvable merge-base, git failure) also
-    returns ``ok=False``, but with ``inconclusive=True``: per the project's
-    established "could not verify" vs "verified bad" distinction, the
-    caller must not record this the same way as a confirmed revert (see
-    `sova/runs/outcome.py::_check_pr_diff_guard`, which maps it to the run's
-    ``network_blocked``/"interrupted" outcome instead of "failed").
+    ``inconclusive=True`` is "could not verify", not "verified bad": the caller must not record it as a confirmed revert
+    (`sova/runs/outcome.py::_check_pr_diff_guard` maps it to "interrupted", not "failed").
     """
 
     ok: bool
     reason: str | None = None
     files: frozenset[str] = frozenset()
     inconclusive: bool = False
-    # The branch's fork point from the base, as resolved against ``pre_run_sha``
-    # and ``head_ref`` respectively. Exposed so a caller running a second guard
-    # (e.g. pin-downgrade detection) can diff from the same fork points rather
-    # than from a stale pre-run SHA that predates a rebase onto a newer base
-    # commit, and can tell "already present before this run" apart from
-    # "introduced by this run" by diffing each side from its own fork point.
+    # The branch's fork point from the base before and after the run. A second guard (the pin-downgrade scan) diffs each
+    # side from its own, since the run may have rebased onto a newer base, and so tells "already there" from "introduced
+    # by this run".
     pre_merge_base: str | None = None
     post_merge_base: str | None = None
 
@@ -90,17 +74,8 @@ def detect_reverted_files(
 ) -> frozenset[str]:
     """Return candidate files the command touched that are not this PR's own business.
 
-    Flags a file only when it is both new to the diff (not in
-    ``pre_run_files``, so the PR never intended to touch it) and one the base
-    branch changed since the fork (``base_changed_files``). A file the PR
-    already owned, or one the base left untouched, is never flagged: the
-    first is an expected, already-reviewed change, and the second has no
-    sibling-PR content to have silently discarded.
-
-    This is a cheap pre-filter on path sets alone, not a confirmed revert: the
-    branch may have made its own new edit to a file the base also happened to
-    change. ``check_silent_revert`` confirms each candidate's content before
-    reporting it.
+    A file counts when it is new to the diff and the base changed it since the fork. Only a cheap pre-filter on paths:
+    the branch may have made its own edit to it, so ``check_silent_revert`` confirms each candidate's content.
     """
     return (post_run_files - pre_run_files) & base_changed_files
 
@@ -116,26 +91,14 @@ async def _blob_sha(repo_dir: Path | str, ref: str, path: str) -> str | None:
 async def _confirm_content_reverted(
     repo_dir: Path | str, path: str, head_ref: str, pre_merge_base: str, base_ref: str
 ) -> tuple[bool, bool]:
-    """Confirm a set-identity candidate actually carries reverted content.
+    """Confirm a set-identity candidate actually carries reverted content, as ``(reverted, inconclusive)``.
 
-    Returns ``(reverted, inconclusive)``. Only the branch head's blob being
-    byte-identical to the pre-sibling blob, while the base's own blob
-    differs, is the "forked-before-the-fix content survived the rebase"
-    signature this guard exists to catch. A branch that made its own new
-    edit to a file the base also touched produces a different HEAD blob and
-    is not a revert (``False, False``).
+    A revert is the branch head's blob being identical to the pre-run one while the base's differs: content from before
+    the sibling's fix survived the rebase. A branch's own new edit gives a different blob and is none.
 
-    The branch head having no blob at all (``head_blob is None``) while the
-    file existed pre-run (``pre_blob`` resolved) means the branch legitimately
-    deleted a path the base also changed: a deliberate deletion is not "the
-    old content survived", so this is reported ``inconclusive`` rather than a
-    confirmed revert. An unresolvable ``pre_blob`` (the path did not exist at
-    the fork point at all, e.g. the base itself added it after the fork) means
-    there is no pre-sibling content for the branch to have reverted: the
-    branch head having content here is the branch's own edit of the base's
-    new file (typically after rebasing onto it), so this is ``False, False``,
-    not a confirmed revert. An unresolvable ``base_blob`` stays fail-closed
-    as a confirmed revert (``True, False``).
+    No blob at the head is a deletion by the branch, which may be deliberate: inconclusive. No blob before the run means
+    the base added the file after the fork, so there was nothing to revert. An unresolvable base blob stays fail-closed
+    as a confirmed revert.
     """
     head_blob = await _blob_sha(repo_dir, head_ref, path)
     if head_blob is None:
@@ -163,22 +126,12 @@ async def check_silent_revert(
 ) -> GuardResult:
     """Check that a squash-capable command did not silently revert a sibling PR's change.
 
-    Fetches ``base_branch`` first: a stale local ``origin/<base_branch>`` ref
-    would silently miss a sibling PR that landed on the base very recently,
-    which is exactly the scenario this guard exists to catch. Computes the
-    PR's own file set both before (``pre_run_sha``) and after (``head_ref``)
-    the command ran, each against its own fork point (the command may have
-    rebased onto a newer base commit in between), then flags any file that
-    is new to the diff and was also changed by the base since that fork
-    point.
+    ``base_branch`` is fetched first: a stale ``origin/<base_branch>`` would miss a sibling PR that landed just now. The
+    PR's file set before (``pre_run_sha``) and after (``head_ref``) is each taken against its own fork point, since the
+    command may have rebased in between.
 
-    ``pre_run_sha`` is a baseline recorded before this call, often the PR
-    branch's remote head at command start: a commit pushed from elsewhere
-    (the GitHub web UI, another machine) between that capture and this
-    worktree's own last fetch of the branch may not exist in this repo yet.
-    That is "cannot verify", not "verified bad", so a missing baseline (after
-    trying to fetch ``head_ref`` to pull it in) skips the check with
-    ``ok=True`` rather than failing closed.
+    ``pre_run_sha`` may be a commit pushed from elsewhere that this repo never fetched. That is "cannot verify", not
+    "verified bad", so a baseline still missing after a fetch of ``head_ref`` skips the check with ``ok=True``.
     """
     base_ref = f"origin/{base_branch}"
 
@@ -218,10 +171,8 @@ async def check_silent_revert(
     if post_run_files is None:
         return GuardResult(ok=False, reason=f"could not diff {head_ref} against its fork point", inconclusive=True)
 
-    # Diffed from pre_merge_base, not post_merge_base: address-pr's normal job
-    # is to rebase onto the current base, which makes post_merge_base equal to
-    # the base tip and this diff empty. The sibling's change lives between the
-    # pre-run fork point and the current base tip.
+    # From pre_merge_base, not post_merge_base: after a rebase onto the current base the latter is the base tip and this
+    # diff would be empty.
     base_changed_files = await diff_file_set(repo_dir, pre_merge_base, base_ref)
     if base_changed_files is None:
         return GuardResult(ok=False, reason=f"could not diff {base_ref} against its fork point", inconclusive=True)
@@ -236,12 +187,8 @@ async def check_silent_revert(
         elif reverted:
             confirmed.append(path)
 
-    # A confirmed revert always wins over an inconclusive deletion: evaluating
-    # every candidate (rather than returning on the first inconclusive one)
-    # means a run that both legitimately deleted one file and silently
-    # reverted another is reported as the revert it actually is, not
-    # downgraded to an ambiguous "branch deleted X" because the deletion
-    # happened to sort first.
+    # A confirmed revert wins over an inconclusive deletion, so every candidate is judged first: otherwise a deletion
+    # that happens to sort first would hide the revert.
     if confirmed:
         return GuardResult(
             ok=False,
@@ -277,10 +224,8 @@ _PACKAGE_JSON_DEP_RE = re.compile(r'^(?P<marker>[+-])\s*"(?P<name>[^"]+)":\s*"\^
 _PYTHON_DEP_FILES = ("requirements.txt", "requirements-dev.txt", "pyproject.toml")
 _NPM_DEP_FILES = ("package.json", "package-lock.json")
 
-# package.json keys that happen to match _PACKAGE_JSON_DEP_RE's shape (a quoted
-# key followed by a quoted value starting with a digit) but name the package's
-# own metadata, not a dependency pin. A project lowering its own version, or
-# narrowing an engines range, is not a dependency pin downgrade.
+# package.json's own metadata keys, which match _PACKAGE_JSON_DEP_RE too. A project that lowers its own version or an
+# engines range downgrades no dependency.
 _PACKAGE_JSON_METADATA_KEYS = frozenset(
     {"name", "version", "engines", "node", "npm", "main", "module", "license", "private", "packageManager"}
 )
@@ -296,36 +241,20 @@ def _is_npm_dep_file(path: str) -> bool:
     return name in _NPM_DEP_FILES
 
 
-# Matches the line that opens a lockfile package entry, e.g.
-# `"node_modules/requests": {` (npm v2/v3 "packages" object, keyed by path) or
-# `"requests": {` (v1 "dependencies" object, keyed by bare name). Present on
-# "+", "-", or unchanged context lines alike, since only tracking the key is
-# needed here, not whether the entry itself changed.
+# The line that opens a lockfile package entry: `"node_modules/requests": {` (npm v2/v3, keyed by path) or
+# `"requests": {` (v1, by bare name). Matched on context lines too, since only the key is needed.
 _LOCKFILE_KEY_OPEN_RE = re.compile(r'^[ +-]\s*"(?P<key>[^"]+)":\s*\{\s*$')
 
-# Container keys that open an object holding package entries, rather than a
-# package entry themselves. A v2/v3 lockfile's root self-entry is keyed ""
-# inside "packages" (`"packages": { "": { "version": ... } }`), and the empty
-# key never matches `_LOCKFILE_KEY_OPEN_RE` (its capture group requires at
-# least one character), so a version line nested directly under one of these
-# containers would otherwise still be tagged with the container's own key
-# and reported as a downgrade of a nonexistent "packages" or "dependencies"
-# package. A real per-package entry always re-tags `current_key` to its own
-# name before its version line, so this only ever filters a container's
-# direct, unnamed version line.
+# Containers of package entries, not entries themselves. A v2/v3 lockfile keys its root entry "", which
+# _LOCKFILE_KEY_OPEN_RE never matches, so that version line would be reported as a downgrade of a package named
+# "packages". A real entry sets `current_key` to its own name first.
 _LOCKFILE_CONTAINER_KEYS = frozenset(
     {"packages", "dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "engines"}
 )
 
 
 def _lockfile_package_name(key: str) -> str:
-    """Derive a reportable package name from a lockfile object key.
-
-    A v2/v3 "packages" key is a path (``node_modules/<name>``, possibly
-    nested as ``node_modules/a/node_modules/<name>``); a v1 "dependencies"
-    key is already the bare name. Either way, the segment after the last
-    "node_modules/" is the package name.
-    """
+    """The package name in a lockfile key: what follows the last "node_modules/", or the whole key in a v1 file."""
     return key.rsplit("node_modules/", 1)[-1]
 
 
@@ -334,24 +263,10 @@ def _parse_pin_lines_positional(
 ) -> list[tuple[str | None, str | None, str | None]]:
     """Pair removed/added versions by their enclosing lockfile package key.
 
-    ``_NPM_LOCK_RE`` has no ``name`` group: a lockfile's "version" line never
-    carries the package name on its own line. Pairing by raw line adjacency
-    alone mispairs an ordinary dependency replacement: when package A's
-    entry is removed and package B's entry is added at the same diff
-    position (e.g. `npm install` swapping one dependency for another), git
-    groups the whole removed block before the whole added block, so A's
-    "-version" line sits immediately before B's "+version" line with nothing
-    in common between them.
-
-    Each version line is instead tagged with the most recently seen
-    enclosing object key (``_LOCKFILE_KEY_OPEN_RE``), and a removal is
-    paired with the next addition only when both share that key; a removal
-    whose key never recurs (the whole entry was deleted, or replaced by a
-    differently-keyed entry) is discarded rather than paired with an
-    unrelated addition. When no key line precedes a version line at all (a
-    hand-built diff fragment with no surrounding object), the key is
-    ``None`` for every line and pairing falls back to pure adjacency,
-    matching the pre-existing behavior for that case.
+    A lockfile's "version" line does not name its package, and adjacency alone mispairs a replacement: when
+    `npm install` swaps A for B, git prints A's removed entry right before B's added one. So a removal is paired with
+    the next addition under the same key, and dropped when that key never recurs. Without any key line (a hand-built
+    fragment) pairing falls back to adjacency.
     """
     pairs: list[tuple[str | None, str | None, str | None]] = []
     pending: dict[str | None, str] = {}
@@ -380,15 +295,9 @@ def _parse_pin_lines_positional(
 def _parse_pin_lines_named(diff_text: str, pattern: re.Pattern[str]) -> list[tuple[str | None, str | None, str | None]]:
     """Pair removed/added versions by captured package name, per occurrence.
 
-    A single (removed, added) slot per name would let a package pinned in
-    two places in one file (``dependencies`` and ``devDependencies`` in
-    package.json, or a project's own dependencies and an optional-dependency
-    group in pyproject.toml) have the second occurrence silently overwrite
-    the first: a removal from one section would pair with an addition from
-    the other, masking or fabricating a downgrade. Each occurrence is
-    instead collected in diff order and paired positionally per name: the
-    Nth removal of a name pairs with the Nth addition of that same name; an
-    unmatched occurrence (unequal counts) is dropped.
+    A package can be pinned twice in one file (``dependencies`` and ``devDependencies``), and one slot per name would
+    pair a removal from one section with an addition from the other. So the Nth removal of a name pairs with its Nth
+    addition, and an unmatched one is dropped.
     """
     removed_by_name: dict[str, list[str]] = {}
     added_by_name: dict[str, list[str]] = {}
@@ -417,16 +326,8 @@ def _parse_pin_lines(
 ) -> list[tuple[str | None, str | None, str | None]]:
     """Return a list of (package, removed_version, added_version) from a unified diff body.
 
-    ``_NPM_LOCK_RE`` has no ``name`` group: a lockfile's "version" line never
-    carries the package name itself. Grouping those lines by name would
-    collapse every version change in the file into one dict key (all but the
-    last pair silently discarded), so a file with no name capture is instead
-    paired positionally (see ``_parse_pin_lines_positional``).
-
-    ``_PACKAGE_JSON_DEP_RE`` also matches package.json's own metadata fields
-    (``version``, ``engines.node``, ...), which share its "quoted key, quoted
-    digit-leading value" shape but are not dependency pins; those are dropped
-    here rather than reported as downgrades.
+    A pattern without a ``name`` group (``_NPM_LOCK_RE``) is paired by position, since grouping by name would collapse
+    the whole file into one key. package.json's own metadata fields are dropped.
     """
     if "name" not in pattern.groupindex:
         pins = _parse_pin_lines_positional(diff_text, pattern)
@@ -512,15 +413,10 @@ async def _pin_downgrades_for_file(
 
 
 async def check_pin_downgrades(repo_dir: Path | str, from_ref: str, to_ref: str) -> tuple[list[PinDowngrade], bool]:
-    """Detect dependency pins that moved to an older version in the diff.
+    """Detect dependency pins that moved to an older version, as ``(downgrades, inconclusive)``.
 
-    Returns ``(downgrades, inconclusive)``. ``diff_file_set()`` distinguishes
-    "git failed" (``None``) from "nothing changed" (an empty set); collapsing
-    both into "no downgrades" would silently disable this check on a git
-    failure, since an empty result and a failed one are both in the
-    function's success range. ``inconclusive=True`` means the scan could not
-    be trusted (the file-set diff failed, or a per-file diff failed), per the
-    project's "could not verify" vs "verified bad" distinction.
+    ``inconclusive`` means a diff failed and the scan cannot be trusted; "no downgrades" would silently turn the check
+    off on a git failure.
     """
     changed = await diff_file_set(repo_dir, from_ref, to_ref)
     if changed is None:

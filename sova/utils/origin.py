@@ -21,12 +21,9 @@ def strip_brackets(host: str) -> str:
 
 
 def is_loopback_host(host: str) -> bool:
-    """Return True when `host` names the loopback interface.
+    """Return True when `host` names the loopback interface, in any spelling a `--host` flag may carry.
 
-    Accepts every spelling a `--host` flag may carry: the literal names in
-    `LOOPBACK_HOSTS`, any address in 127.0.0.0/8, and IPv6 loopback with or
-    without URL brackets. A value that is neither `localhost` nor a parseable
-    IP address is treated as non-loopback, which is the fail-closed direction.
+    A value that is neither `localhost` nor a parseable IP address is not loopback: the fail-closed direction.
     """
     bare = strip_brackets(host)
     if bare in LOOPBACK_HOSTS:

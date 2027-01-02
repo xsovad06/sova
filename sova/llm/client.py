@@ -60,10 +60,7 @@ from sova.llm.models import (
     resolve_model_alias,
 )
 
-# Module-level, unlike get_provider()'s lazy per-call ClaudeCodeProvider import:
-# reload_provider() is the chokepoint tests patch as sova.llm.client.create_provider,
-# and a name bound at import time is what makes that the correct, unambiguous
-# patch target rather than sova.llm.provider.create_provider.
+# At module level, so sova.llm.client.create_provider is the one patch target for reload_provider().
 from sova.llm.provider import KEYRING_KEY_PROVIDERS, create_provider
 from sova.utils.logging import get_logger
 
@@ -91,11 +88,9 @@ def get_provider() -> LLMProvider:
     return _provider
 
 
-# Multi-project server: one provider per project, built from that project's own ``llm`` section. The global
-# provider above is built from the project the server started in, so a project on another provider (OpenAI
-# while the hub is on Claude Code) had its in-process calls (supervisor planner, batch harden, oversight)
-# sent to the wrong backend with its own model names. Off by default: a ``sova run`` process serves one
-# project, and tests inject a provider with ``set_provider()``.
+# Multi-project server: one provider per project, from its own ``llm`` section, since the global one above is built from
+# the project the server started in. Off by default: a ``sova run`` process serves one project, and tests inject a
+# provider with ``set_provider()``.
 _project_scoped_providers = False
 _project_providers: dict[Path, tuple[str, LLMProvider]] = {}
 _project_providers_lock = threading.Lock()
@@ -129,10 +124,7 @@ def project_scoped_providers_enabled() -> bool:
 def clear_project_providers(project_dir: Path | None = None) -> None:
     """Drop *project_dir*'s provider, or every per-project provider, so the next call rebuilds it.
 
-    A settings save drops only the saved project's entry: the other projects' providers are still current.
-    A dropped provider is not closed, as ``reload_provider()`` does not close the global one it replaces:
-    no provider has a close method, and an in-flight call may still hold it, so it is released with its
-    last reference.
+    A dropped provider is not closed: an in-flight call may still hold it, and it is released with its last reference.
     """
     global _project_providers_generation  # noqa: PLW0603
     root = _config_root(project_dir) if project_dir is not None else None
@@ -163,13 +155,12 @@ def _cached_project_provider(key: tuple[Path, str]) -> LLMProvider | None:
 def provider_for(cfg: ProjectConfig | None, cwd: Path | str | None, *, generation: int | None = None) -> LLMProvider:
     """Return the provider for the project owning *cwd*, or the global provider.
 
-    The global provider is returned unless project scoping is enabled and both the project's config and
-    a directory naming the project are known. A project's provider is rebuilt when its ``llm`` section
-    changes, so a provider switch in the settings needs no server restart.
+    The global one unless project scoping is enabled and both the project's config and directory are known. Rebuilt when
+    the project's ``llm`` section changes, so a provider switch needs no server restart.
 
-    Building one may read the OS keyring, which can block, so it happens outside the cache lock and an
-    event-loop caller uses ``provider_for_async()``. *generation* is ``_project_providers_generation`` as read
-    before *cfg* was loaded, when the caller loaded it itself.
+    Building one may read the OS keyring, which can block, so it happens outside the cache lock and an event-loop caller
+    uses ``provider_for_async()``. *generation* is ``_project_providers_generation`` as read before *cfg* was loaded,
+    when the caller loaded it itself.
     """
     if generation is None:
         generation = _project_providers_generation
@@ -314,28 +305,16 @@ def reset_provider() -> None:
     _provider_source = None
 
 
-# Once-per-process dedup for the reports_cost=False warning below. A plain
-# module global (not a ContextVar): the warning is about which provider TYPE
-# is installed process-wide, not about a single run's context, so it must
-# stay suppressed across every reload_provider() call (dashboard settings
-# saves, hot-reloads) as long as the provider type hasn't actually changed.
+# Once per process for the reports_cost=False warning below. A module global, not a ContextVar: it is about the provider
+# type installed process-wide, so it stays suppressed across reload_provider() calls.
 _last_warned_provider_type: str | None = None
 
 
 def reload_provider(cfg: ProjectConfig, project_dir: Path | None = None) -> None:
-    """Recreate the global LLM provider from fresh config.
+    """Recreate the global LLM provider from fresh config; in-flight calls keep the old one.
 
-    Python's GIL ensures the reference swap is atomic. In-flight calls hold
-    their own reference to the old provider, which stays alive via refcount.
-
-    ``project_dir`` scopes the keyring lookup for a resolved API key (issue
-    #1148) and must be passed explicitly by any caller that already knows the
-    project this config was loaded for (e.g. the dashboard lifespan's
-    resolved project directory, which does not match the ambient
-    ``sova.config.context`` contextvar outside of a request): leaving it
-    unset falls back to that contextvar, then the process's CWD, which is
-    only correct when this call happens to run inside the right request or
-    the right working directory.
+    Pass ``project_dir``, which scopes the keyring lookup, whenever the caller knows the project (the dashboard lifespan
+    does): unset, it falls back to the request's contextvar and then the process's CWD, which may be another project's.
     """
     global _last_warned_provider_type, _provider_source  # noqa: PLW0603
 
@@ -346,15 +325,9 @@ def reload_provider(cfg: ProjectConfig, project_dir: Path | None = None) -> None
     set_provider(provider)
     _provider_source = (cfg.llm.provider, resolve_project_dir(project_dir))
 
-    # Single chokepoint for the CLI callback, dashboard lifespan, and the
-    # "llm" hot-reload dispatch target in settings.py: a provider that can't
-    # report real cost makes the dollar-based budget guard blind (R6). Logged
-    # once per provider type, not once per call: reload_provider() re-runs on
-    # every dashboard settings save and every hot-reload, and a provider type
-    # that already warned would otherwise re-log indefinitely. Re-warns only
-    # when the provider type actually changes (e.g. litellm -> anthropic ->
-    # litellm), including back to a previously-warned type, since that is a
-    # genuine new swap the operator should see.
+    # A provider that can't report real cost makes the dollar-based budget guard blind
+    # (docs/model-selection-risk-assessment.md, R6). Warned once per provider type, since this runs on every settings
+    # save, and again when the type changes.
     if not provider.capabilities.reports_cost:
         if cfg.llm.provider != _last_warned_provider_type:
             log.warning(
@@ -378,31 +351,16 @@ def reset_provider_warning_state() -> None:
 async def reload_provider_async(cfg: ProjectConfig, project_dir: Path | None = None) -> None:
     """Async wrapper for ``reload_provider()``, safe to call from a request handler.
 
-    ``create_provider()``'s anthropic branch resolves ``llm.api_key`` through
-    ``keyring_store.resolve_secret()``, whose first call in the process probes
-    the OS keyring backend (``keyring.get_keyring()``), which can be slow on a
-    misconfigured or headless machine. Called synchronously, that probe blocks
-    the single-threaded event loop for every other concurrent request or
-    agent-poll during that first call. Offloaded to a worker thread so the
-    dashboard lifespan and the settings hot-reload path never pay for it
-    in-line; ``reload_provider()`` itself stays synchronous for the CLI
-    callback, which runs before any event loop exists.
-
-    ``project_dir``: see ``reload_provider()``.
+    Resolving ``llm.api_key`` can probe the OS keyring, which is slow on a misconfigured or headless machine and would
+    block the event loop.
     """
     await asyncio.to_thread(reload_provider, cfg, project_dir)
 
 
 # ---------------------------------------------------------------------------
 # LLM invocation-count runaway guard (docs/model-selection-risk-assessment.md, R6)
-#
-# A ContextVar holding a *mutable* counter object, not a plain int: plain-int
-# ContextVars are copy-on-inherit into child asyncio tasks, so a mutation made
-# inside a child task (e.g. a step's own asyncio.gather sub-tasks) would never
-# propagate back to the parent run. A shared mutable object inherited by
-# reference propagates correctly, while a separate top-level run that installs
-# its own counter object stays isolated (required because the dashboard
-# process runs batch triage concurrently with other work).
+# A ContextVar holding a *mutable* counter: a child asyncio task copies the variable but shares the object, so its calls
+# count for the run, while another top-level run's own counter stays isolated.
 # ---------------------------------------------------------------------------
 
 
@@ -423,12 +381,9 @@ def start_call_counter() -> None:
     _call_counter.set(_CallCounter())
 
 
-# The role whose run is making LLM calls, so the model fallback chain can use that role's own fallbacks
-# (roles.<role>_fallback_models, #1463). Set for the duration of one role's run by running_role(), where each
-# role runs: WorkflowEngine.run() (every pipeline), TriageRole.execute(), ReviewerRole.execute() (panel review
-# included), PlannerRole.execute() and SupervisorPlanner.plan(). A role's run is the scope, not deferred work:
-# a task created inside it is that role's work, and anything outside every scope (a CLI harden, a scheduler
-# loop) reads None and walks agent.fallback_models, never another role's list.
+# The role whose run is making LLM calls, so the fallback chain can use that role's own fallbacks
+# (roles.<role>_fallback_models). running_role() sets it where each role runs. The run is the scope: a task created
+# inside it is that role's work, and anything outside every run reads None and walks agent.fallback_models.
 _running_role: ContextVar[str | None] = ContextVar("_running_role", default=None)
 
 
@@ -487,23 +442,8 @@ def _increment_call_counter(n: int = 1) -> None:
 def _check_runaway_call_limit(cfg: ProjectConfig | None) -> None:
     """Reject a new invocation once ``runaway.max_llm_calls`` is already reached.
 
-    WorkflowEngine._check_runaway_guard() only checks between steps, so a
-    step that issues many invoke() calls inside a single execute() (e.g.
-    MonitorCIStep's CI-fix loop, AddressReviewStep's consensus loop) could
-    otherwise keep dispatching provider calls past the configured ceiling.
-    Checked before the counter increments and before any provider attempt, at
-    every one of the four call-counting entry points (invoke, invoke_command,
-    invoke_streaming, invoke_batch).
-
-    The message is prefixed identically to _check_runaway_guard's own
-    ("Runaway guard: ..."), so once this propagates up through a step's
-    execute() and is stringified into StepResult.error, WorkflowEngine's
-    _is_runaway_failure() recognizes it and routes the failure through the
-    same PAUSED path as every other runaway trip, instead of a generic
-    FAILED.
-
-    0 disables the check (matching every other runaway limit); a missing
-    config (no project resolved yet) never blocks.
+    WorkflowEngine checks only between steps, and one step can make many calls (a CI-fix loop). Its
+    _is_runaway_failure() recognizes the "Runaway guard:" prefix, so the run is PAUSED instead of FAILED.
     """
     if cfg is None or not cfg.runaway.max_llm_calls:
         return
@@ -513,12 +453,9 @@ def _check_runaway_call_limit(cfg: ProjectConfig | None) -> None:
 
 # ---------------------------------------------------------------------------
 # Model fallback loop
-#
-# SOVA owns the fallback chain (docs/model-selection-architecture.md, Q5). The
-# Claude CLI's --fallback-model stays as a fast provider-internal inner layer:
-# the loop hands it the same next hop it would pick itself, so both layers
-# agree. WorkflowEngine's own advance is off unless llm.engine_owned_fallback
-# is set, so the two walks never nest.
+# SOVA owns the fallback chain (docs/model-selection-architecture.md, Q5). The Claude CLI's --fallback-model stays as a
+# fast inner layer that gets the same next hop. WorkflowEngine's own advance is off unless llm.engine_owned_fallback is
+# set, so the two walks never nest.
 # ---------------------------------------------------------------------------
 
 # Floor for one attempt: a shorter slice is not worth starting.
@@ -529,9 +466,7 @@ _MIN_ATTEMPT_SECONDS = 60.0
 # ("disable the negative-availability cache for this walk").
 _IDENTITY_UNSET = object()
 
-# Per-run "Internal LLM model" override chosen in the dashboard's launch modal.
-# The dashboard sets it only in the spawned ``sova run`` child's own env (via
-# ``spawn_direct(extra_env=...)``), never in its own process or in config, so
+# Per-run "Internal LLM model" override from the launch modal. Set only in the spawned ``sova run`` child's env, so
 # concurrent runs cannot see each other's choice and nothing is persisted.
 RUN_MODEL_OVERRIDE_ENV = "SOVA_LLM_MODEL_OVERRIDE"
 
@@ -551,45 +486,26 @@ _DEADLINE_SAFETY_MARGIN = 0.95
 # without restarting the process.
 _UNAVAILABLE_TTL_SECONDS = 300.0
 
-# Enumeration results (list_available_models()) are a positive, relatively
-# stable fact, unlike the reactive negative cache above: a deployment's model
-# catalog does not change mid-session, so this stays separate from
-# _UNAVAILABLE_TTL_SECONDS rather than inheriting its fast-expiry lifetime.
+# A deployment's model catalog does not change mid-session, unlike the reactive negatives above, so it lives longer.
 _ENUMERATION_TTL_SECONDS = 1800.0
 
-# (provider, model, next_hop, timeout, max_budget_usd) -> result. Lets invoke()
-# and invoke_command() share one chain walk without the loop knowing which
-# provider call it drives. The provider is threaded through explicitly (not
-# re-fetched via get_provider() inside the closure) so the budget-cap gate and
-# every attempt in one fallback walk observe the same provider instance even if
-# reload_provider() swaps the global mid-walk.
+# (provider, model, next_hop, timeout, max_budget_usd) -> result. The provider is passed in, not re-fetched, so the
+# budget-cap gate and every attempt of one walk see the same instance even if reload_provider() swaps the global.
 _AttemptFn = Callable[["LLMProvider", str | None, str | None, float, Decimal | None], Awaitable[LLMResult]]
 
-# (model, next_hop, timeout, max_budget_usd) -> result: the same shape with the
-# executor already bound by the caller. ``walk_model_chain()`` drives this one,
-# so the chain walk is shared by the provider path (which binds a provider) and
-# by ``sova.core.agent_dispatch``'s tool path (which binds an AgentRuntime and
-# has no provider at all).
+# The same with the executor already bound by the caller: walk_model_chain() drives this one for the provider path and
+# for sova.core.agent_dispatch's tool path, which has no provider at all.
 _ChainAttemptFn = Callable[[str | None, str | None, float, Decimal | None], Awaitable[LLMResult]]
 
 
 class ModelAvailabilityCache:
     """Process-local negative cache of models that failed as unavailable.
 
-    Populated purely reactively from ``ModelUnavailableError`` caught inside the
-    fallback loop: it never probes the provider, so it adds no hang surface to
-    the CLI callback or to ``spawn_direct`` subprocesses. Entries are per
-    process, not per issue, and are lost on resume or restart.
+    Filled only from ``ModelUnavailableError`` inside the fallback loop, never by probing. Keyed by
+    ``(provider_identity, model)``: in a multi-project server, a model disabled on one project's deployment must not be
+    skipped on another's (docs/model-selection-architecture.md, Q2).
 
-    Keyed by ``(provider_identity, model)`` per docs/model-selection-architecture.md
-    (Q2), not by model name alone: a process hosting multiple projects
-    (``sova server start --multi``) must not let a model disabled on one
-    project's deployment poison the lookup for another project whose deployment
-    enables it.
-
-    The cache is an optimization, never a hard gate. Callers must keep the last
-    candidate even when every entry is marked, so a stale negative entry can
-    never break all LLM calls in the process.
+    An optimization, never a hard gate: callers keep the last candidate even when every entry is marked.
     """
 
     def __init__(
@@ -626,11 +542,7 @@ class ModelAvailabilityCache:
     def get_enumeration(self, identity: str) -> list[ModelInfo] | None:
         """Return the cached enumeration result for *identity*, or None if absent/expired.
 
-        A fresh list each time, never the stored one: the cached result is
-        handed straight back to callers by ``list_available_models()``, and a
-        caller that sorts or filters the list in place would otherwise corrupt
-        every later read for the whole enumeration TTL. ``ModelInfo`` is frozen,
-        so a shallow copy is enough.
+        A fresh list each time: a caller that sorts or filters it in place would otherwise corrupt every later read.
         """
         entry = self._enumeration.get(identity)
         if entry is None:
@@ -660,14 +572,8 @@ class ModelAvailabilityCache:
     def set_probe_outcome(self, identity: str, model: str, available: bool) -> None:
         """Cache a per-model probe outcome for *identity*.
 
-        A working model keeps the full enumeration TTL: that a model answers is
-        a stable positive fact about the deployment. A failing probe gets the
-        short reactive TTL instead (the same lifetime ``mark_unavailable()``
-        uses), because a whole-list wipeout is read as an outage:
-        ``cached_enumeration()`` deliberately serves the curated fallback
-        without caching it so the next call retries, and pinning the negative
-        probe answers for the full enumeration TTL would leave that retry with
-        nothing to re-probe and silently defeat it.
+        A failing probe gets the short reactive TTL: ``cached_enumeration()`` serves the curated fallback uncached so
+        that the next call retries, and a negative kept for the full TTL would leave that retry nothing to re-probe.
         """
         ttl = self._enumeration_ttl if available else self._ttl
         self._probe_outcomes[(identity, model)] = (time.monotonic() + ttl, available)
@@ -683,12 +589,7 @@ class ModelAvailabilityCache:
     def clear_enumeration(self) -> None:
         """Drop every cached enumeration result, forcing the next call to re-enumerate.
 
-        Deliberately narrower than ``reset()``: per-model probe outcomes
-        (``set_probe_outcome()``) are left untouched, since a model that
-        worked is a stable positive fact independent of which enumeration
-        pass discovered it, and a failing probe already expires on its own
-        short reactive TTL. A caller wanting a full re-probe of individual
-        models, not just a fresh enumeration pass, must clear those too.
+        Per-model probe outcomes stay: a model that worked is a stable fact, and a failing probe expires on its own.
         """
         self._enumeration.clear()
 
@@ -716,12 +617,8 @@ def reset_availability_cache() -> None:
 def clear_enumeration() -> None:
     """Drop every cached enumeration result in the process-local availability cache.
 
-    Enumeration identity (e.g. ``LiteLLMProvider._enumeration_identity()``,
-    which embeds ``api_base`` and a key fingerprint) is provider-private and
-    not reconstructible by an outside caller, so a forced refresh clears
-    every identity's entry rather than one. In a multi-project process the
-    only cost to another project sharing it is one extra re-enumeration on
-    its next poll.
+    Every identity's, not one: an identity is provider-private, so an outside caller cannot rebuild it. Another project
+    in the process only pays one extra enumeration.
     """
     _availability_cache.clear_enumeration()
 
@@ -732,12 +629,8 @@ async def cached_enumeration(
 ) -> list[ModelInfo]:
     """Run *compute* at most once per *identity* per TTL, single-flighted.
 
-    Every provider that implements ``list_available_models()`` needs the same
-    check-cache / take-per-identity-lock / re-check / compute / store sequence,
-    so it lives here next to the cache rather than being hand-rolled per
-    provider. A ``compute`` returning ``None`` means "enumeration failed":
-    ``CURATED_MODELS`` is returned and nothing is cached, so the next call
-    retries instead of pinning the fallback for the whole TTL.
+    ``None`` from *compute* means "enumeration failed": ``CURATED_MODELS`` is returned and nothing is cached, so the
+    next call retries.
     """
     cache = get_availability_cache()
     cached = cache.get_enumeration(identity)
@@ -766,10 +659,7 @@ def _normalize_model(model: str | None) -> str | None:
 def provider_identity(cfg: ProjectConfig | None) -> str:
     """Return the availability cache's scoping key for the active deployment.
 
-    Combines ``llm.provider`` and ``llm.api_base`` so two projects on the same
-    provider type but different deployments (e.g. two Vertex projects) are
-    never conflated, and a missing config degrades to a single shared identity
-    rather than raising.
+    Includes ``llm.api_base``, so two deployments of one provider type are not conflated.
     """
     if cfg is None:
         return "unknown:"
@@ -786,33 +676,16 @@ def _build_candidate_chain(
 ) -> list[str | None]:
     """Return the ordered chain: *primary* followed by the role's fallbacks.
 
-    The fallbacks are ``cfg.fallback_models_for(role)``: the role's own ``roles.<role>_fallback_models`` when
-    set, else ``agent.fallback_models``. *role* defaults to the role whose run is making the call
-    (``current_role()``); outside every role's run there is none, so the default list applies.
+    The fallbacks are the role's own ``roles.<role>_fallback_models`` when set, else ``agent.fallback_models``. *role*
+    defaults to the role whose run is making the call (``current_role()``); outside every run the default list applies.
+    *prepend* (the per-run override) is tried before *primary*.
 
-    *prepend*, when set (the per-run override, see ``run_model_override()``),
-    goes ahead of *primary* so the override is tried first and the configured
-    chain still follows it if the override hits a fallback-eligible error.
+    Fallbacks go through ``select_model`` as the primary already did, or every hop would send an unmapped name.
+    Duplicates are found on the normalized name, while the chain keeps the names config asked for. A ``None`` primary
+    means "provider default" and is never compared.
 
-    Fallback candidates go through ``select_model`` for the same reason the
-    primary does at the call sites: an alias map that resolved only the primary
-    would leave every fallback hop sending an unmapped name to the provider.
-    The primary arrives already resolved, and a second lookup is a no-op because
-    resolution is a single hop.
-
-    De-duplication runs on the normalized name so an alias cannot repeat the
-    model it resolves to, matching ``WorkflowEngine._advance_fallback``'s
-    skip-duplicates behavior. A ``None`` primary means "provider default": it is
-    never normalized and never compared against a named model. Candidates are
-    appended unnormalized so what reaches the provider is exactly what config
-    asked for.
-
-    *normalize* defaults to ``_normalize_model`` (``get_provider().normalize_model_name``)
-    on the LLMProvider path, but ``walk_model_chain()``'s AgentRuntime caller
-    passes the identity function instead: that path's executor is not the
-    configured provider, and reaching for one just to de-duplicate a chain
-    the runtime will walk itself is a provider construction (and its
-    normalization rules) the runtime path has no business paying for.
+    *normalize* is the identity function for the AgentRuntime path: its executor is not the configured provider, and
+    constructing one just to de-duplicate a chain is no business of that path.
     """
     chain: list[str | None] = []
     seen: set[str | None] = set()
@@ -850,14 +723,8 @@ def _drop_unavailable(
 def _raise_if_budget_cap_unsupported(provider: LLMProvider, max_budget_usd: Decimal | None) -> None:
     """Raise before invoking a provider that cannot enforce ``max_budget_usd`` itself.
 
-    Every step passes ``max_budget - ctx.cost_usd`` as *max_budget_usd*, so a
-    non-positive value means the run is already over budget. When
-    ``provider.capabilities.supports_budget_cap`` is True (claude-code today,
-    via ``--max-budget-usd``), this is a no-op: the provider handles its own
-    enforcement, including today's behavior for a non-positive value, so
-    defaults stay unchanged for the default provider. Every other provider
-    silently ignores the parameter, so this pre-invoke check is the only
-    enforcement point left for it.
+    Every step passes ``max_budget - ctx.cost_usd``, so a non-positive value means the run is already over budget. A
+    provider without ``supports_budget_cap`` silently ignores the parameter, so this is the only enforcement for it.
     """
     if max_budget_usd is None or max_budget_usd > 0:
         return
@@ -879,27 +746,14 @@ async def _invoke_with_fallback(
     max_budget_usd: Decimal | None = None,
     cwd: Path | str | None = None,
 ) -> LLMResult:
-    """Bind the active provider to *attempt* and walk the model chain on it.
+    """Bind the active provider to *attempt* and walk the model chain on it (``walk_model_chain()``).
 
-    The provider is fetched exactly once, before the budget-cap check, and that
-    same instance is threaded into every attempt in the walk.
-    ``get_provider()`` called again per-attempt would let ``reload_provider()``
-    swap in a different provider mid-walk (e.g. a cap-supporting one to a
-    LiteLLM instance that ignores ``max_budget_usd``) after the check already
-    passed against the old one.
+    The provider is fetched once, before the budget-cap check: fetched per attempt, ``reload_provider()`` could swap in
+    one that ignores the cap after the check passed. The one exception is the first 401 of the walk, which rebuilds it
+    and retries the same candidate before the walk or a circuit breaker sees the failure.
 
-    See ``walk_model_chain()`` for the walk itself, which this shares with the
-    AgentRuntime path in ``sova.core.agent_dispatch``.
-
-    A per-run override (``run_model_override()``) is tried ahead of *primary*
-    here and only here: it names an LLM-layer model, while the AgentRuntime
-    path walks the coding agent's own model namespace. ``LLMResult.model``
-    still comes from whichever attempt succeeded, so a run that falls back off
-    the override reports the model that actually executed.
-
-    The one exception to the single provider: the first 401 of the walk rebuilds
-    it and retries the same candidate, before the walk (or any circuit breaker
-    around it) sees the failure. Later candidates use the rebuilt provider.
+    A per-run override (``run_model_override()``) is tried ahead of *primary* here and only here: it names an LLM-layer
+    model, not one of the coding agent's. ``LLMResult.model`` reports the model that actually executed.
     """
     provider = await provider_for_async(cfg, cwd)
     _raise_if_budget_cap_unsupported(provider, max_budget_usd)
@@ -964,69 +818,27 @@ async def walk_model_chain(
 ) -> LLMResult:
     """Walk the model chain until an attempt succeeds, sharing one deadline and budget.
 
-    *prepend* is forwarded to ``_build_candidate_chain()``; only
-    ``_invoke_with_fallback()`` sets it (the per-run override).
+    Every attempt gets whatever is left of ``timeout * _DEADLINE_SAFETY_MARGIN``, not a slice, so a fast failure leaves
+    nearly all of it for the next hop. It also gets *max_budget_usd* in full. That cannot spend the cap repeatedly: an
+    exhausted budget raises ``BillingError``, which is not fallback-eligible. A single-candidate chain calls straight
+    through with the caller's values unchanged.
 
-    *is_eligible* defaults to ``is_fallback_eligible`` (the LLMProvider path's
-    behavior, unchanged). The AgentRuntime path in ``sova.core.agent_dispatch``
-    passes a stricter predicate: a failed attempt there is a real coding agent
-    that may have already edited the worktree, so advancing to the next model
-    is only safe when the tree is provably unchanged since the walk started.
-    Both the type-based classification ``is_fallback_eligible`` performs and
-    *is_eligible* must agree an error is retryable before the chain advances.
+    Only an error that both ``is_fallback_eligible`` and *is_eligible* accept advances the chain. Eligibility follows
+    the resolved category, since providers still raise a bare ``RuntimeError``. Exhaustion re-raises the last eligible
+    error.
 
-    *normalize* defaults to ``_normalize_model`` (``get_provider().normalize_model_name``),
-    correct for the LLMProvider path where the executor *is* the configured
-    provider. The AgentRuntime path passes the identity function instead: its
-    executor is not the configured provider (independently configurable via
-    ``agent.runtime``), so reaching for one here just to de-duplicate or
-    availability-filter the chain would construct a provider the runtime
-    path never otherwise needs, and a provider that fails to construct (e.g.
-    a misconfigured optional dependency) would then fail a tool-using step
-    whose runtime is perfectly healthy.
+    The defaults fit the LLMProvider path. The AgentRuntime path in ``sova.core.agent_dispatch``, whose executor is not
+    the configured provider, passes its own:
 
-    *identity* scopes the negative-availability cache (``mark_unavailable()``/
-    ``is_unavailable()``). It defaults to ``provider_identity(cfg)``, correct
-    for the LLMProvider path where the executor *is* the configured provider.
-    The AgentRuntime path in ``sova.core.agent_dispatch`` executes through a
-    different component (``agent.runtime``, independently configurable from
-    ``llm.provider``) and must pass its own runtime-scoped identity instead:
-    reusing the provider's identity would let a model marked unavailable on
-    one executor silently suppress it on the other, even though the two can
-    disagree on what the model actually supports. Passing ``identity=None``
-    opts out of the negative cache entirely (every call treated as a fresh
-    probe).
+    - *is_eligible*: a failed agent may have edited the worktree, so the next model is safe only when the tree is
+      unchanged.
+    - *normalize*: the identity function, since constructing a (possibly misconfigured) provider could fail a healthy
+      runtime's step.
+    - *identity*: its own cache scope, or a model unavailable on one executor would be skipped on the other. ``None``
+      opts out of the negative cache.
 
-    A single-candidate chain (the default, empty ``agent.fallback_models``)
-    delegates straight through with the timeout, *max_budget_usd*, and the
-    caller-supplied *caller_fallback* unchanged, so the no-fallback path stays
-    identical to a direct provider call.
-
-    Multi-candidate chains share one deadline of ``timeout *
-    _DEADLINE_SAFETY_MARGIN``, and every attempt gets whatever is left of it
-    rather than a per-candidate slice. The primary therefore runs with the full
-    window the caller configured; a fast failure leaves nearly all of it for the
-    next hop, and a primary that consumes the whole deadline legitimately spent
-    the caller's time, so no fallback follows. Each attempt also receives the
-    chain's next hop as its provider-level fallback, so the CLI's inner fallback
-    agrees with this one.
-
-    A caller-supplied *max_budget_usd* is passed to each attempt in full, for
-    the same reason: pre-dividing it would silently halve the ceiling the caller
-    set. This cannot spend the cap repeatedly, because an exhausted budget
-    raises ``BillingError``, which is not fallback-eligible and re-raises before
-    another candidate is tried.
-
-    Only errors accepted by ``is_fallback_eligible`` advance the chain; anything
-    else re-raises immediately. Eligibility is category-based, not type-based,
-    so the bare ``RuntimeError`` every provider still raises is classified from
-    its message rather than dropping straight through. Exhaustion re-raises the
-    last eligible error.
-
-    The executor (a provider, or an AgentRuntime for the tool path) is bound
-    into *attempt* by the caller, and the caller is also responsible for its
-    own budget-cap pre-check: capability lives on the executor, which this walk
-    deliberately knows nothing about.
+    *prepend* goes to ``_build_candidate_chain()``. The budget-cap pre-check is the caller's, since capability lives on
+    the executor.
     """
     if identity is _IDENTITY_UNSET:
         identity = provider_identity(cfg)
@@ -1053,15 +865,7 @@ async def walk_model_chain(
             log.warning("llm.fallback.budget_exhausted", model=model, remaining_s=round(remaining, 1))
             break
 
-        # Every attempt gets what is left of the shared deadline, so the
-        # primary runs with the whole window the caller asked for. Splitting
-        # the window across candidates up front instead would hand the model
-        # that almost always succeeds a fraction of the configured timeout
-        # (half of it with a single fallback entry), turning a slow-but-healthy
-        # call into a timeout. A fast failure still leaves nearly the full
-        # window for the next hop, and a primary that burns the whole deadline
-        # has genuinely spent the caller's budget, so there is nothing left to
-        # fall back with, which is the correct outcome, not a lost chance.
+        # What is left, not a share: splitting the window up front would turn a slow but healthy primary into a timeout.
         attempt_timeout = remaining
         attempt_budget = max_budget_usd
         next_hop = chain[index + 1] if index + 1 < len(chain) else None
@@ -1084,9 +888,6 @@ async def walk_model_chain(
             if category is ModelUnavailableError and identity is not None:
                 get_availability_cache().mark_unavailable(identity, normalize(model))
             # A failed attempt reports no cost, so there is nothing to deduct.
-            # The chain cannot spend the cap repeatedly: budget exhaustion
-            # raises BillingError, which is not fallback-eligible and re-raises
-            # above before another candidate is tried.
             last_error = exc
             log.warning(
                 "llm.fallback.advance",
@@ -1123,30 +924,21 @@ async def invoke(
     """Run a prompt via the active LLM provider.
 
     Args:
-        task_type: Routing category (e.g. "triage", "harden", "planner").
-            When set, a configured ``llm.routing[task_type]`` entry selects the
-            model, outranking *model*. Under the default empty ``llm.routing``
-            no key matches and *model* is used unchanged. Routing to a local
-            model (``ollama/*``) additionally requires a provider that can reach
-            it (``litellm`` or ``hybrid``).
-        system_prompt: Optional system prompt for the LLM call.
-        max_tokens: Optional max output tokens (provider-dependent).
-        tools: ``True`` opts in to a turn with tools and workspace context. The default is a
-            tool-free, hook-free turn; see ``LLMProvider.invoke()`` for when a caller needs tools.
-        untrusted_segments: Data blocks embedded verbatim in *prompt* (a reviewed diff) that the
-            injection guard scans separately and does not reject the prompt for; everything else in
-            the prompt stays fully guarded. Allowed only with ``tools=False``: the guard protects
-            calls that reach tools, so a data block is exempt only on a tool-free turn.
+        task_type: Routing category (e.g. "triage"). A configured ``llm.routing[task_type]`` entry outranks *model*. A
+            local model (``ollama/*``) also needs a provider that can reach it (``litellm`` or ``hybrid``).
+        tools: Opts in to a turn with tools and workspace context; see ``LLMProvider.invoke()`` for when a caller needs
+            it.
+        untrusted_segments: Data blocks embedded verbatim in *prompt* (a reviewed diff) that the injection guard scans
+            separately and does not reject the prompt for. Allowed only with ``tools=False``: the guard protects calls
+            that reach tools.
     """
     from sova.llm.guard import guard_prompt
 
     if untrusted_segments and tools:
         raise ValueError("untrusted_segments requires tools=False: the guard protects calls that reach tools")
     original_prompt = prompt
-    # Config is loaded unconditionally, and before the guard and compression: the guard screens with the
-    # calling project's security settings, the fallback chain lives in agent.fallback_models (needed even
-    # when both model and timeout are supplied), and reusing the returned config in maybe_compress avoids
-    # loading it twice per call.
+    # Loaded before the guard, which screens with the calling project's security settings, and shared with
+    # maybe_compress.
     cfg, resolved, resolved_timeout = await prepare_invocation(
         model=model, task_type=task_type, timeout=timeout, cwd=cwd
     )
@@ -1188,20 +980,10 @@ async def invoke(
 
 
 def record_compression_savings(result: LLMResult, original: str, compressed: str) -> None:
-    """Estimate and record compression savings on *result*.
+    """Estimate and record compression savings on *result*; public because ``sova.core.agent_dispatch`` compresses too.
 
-    Public because ``sova.core.agent_dispatch`` needs it too: the AgentRuntime
-    path also calls ``maybe_compress()`` on its (often large) prompts, and
-    without this call its compression savings would silently read zero in the
-    same way the LLM call itself would have if it had skipped
-    ``prepare_invocation()``.
-
-    ``maybe_compress`` returns the exact same string object on every passthrough
-    path (compression disabled, unavailable, below ``min_chars``, or Headroom
-    error), so an identity check reliably detects "compression did not run" and
-    leaves both columns NULL. When compression ran, ``tokens_saved`` is estimated
-    from the character delta (~4 chars/token) and clamped at 0 for net-zero or
-    expanded payloads.
+    ``maybe_compress`` returns the same string object on every passthrough path, so the identity check detects "did not
+    run" and leaves both columns NULL. Savings are estimated at about 4 characters per token.
     """
     if compressed is original:
         return
@@ -1215,24 +997,13 @@ _resolve_config_root = resolve_config_root
 def _config_root(cwd: Path | str | None) -> Path | None:
     """Return the checkout that owns *cwd*'s config, or None for the process default.
 
-    A linked git worktree carries no config of its own: ``.claude/sova.db`` is
-    gitignored. Pipeline steps pass
-    ``ctx.working_dir`` (that worktree) as *cwd*, so a lookup scoped to it
-    returned bare defaults and silently emptied ``llm.routing``,
-    ``agent.fallback_models``, and ``compression`` for every worktree-scoped
-    step, which is what kept task-type routing dead in the pipeline.
-
-    A directory that holds its own config source is used as-is, so a project
-    installed inside a monorepo subtree keeps resolving to itself. Only a
-    directory with neither source resolves upward, which is the worktree case.
+    A linked git worktree has none of its own (``.claude/sova.db`` is gitignored), and a lookup scoped to it would
+    return bare defaults, silently emptying ``llm.routing`` and ``agent.fallback_models``. A directory with its own
+    config source is used as-is, so a project inside a monorepo subtree resolves to itself.
     """
     if not cwd:
         return None
-    # Resolved before the cache lookup: two spellings of the same directory
-    # (relative vs. absolute, or a symlinked worktree path) would otherwise be
-    # distinct lru_cache keys, repeating the git shell-out and consuming the
-    # bounded cache faster. load_config() resolves its own project_dir anyway,
-    # so this is the same normalization the loader would apply regardless.
+    # Resolved first: two spellings of one directory would be distinct lru_cache keys and repeat the git call.
     return _resolve_config_root(Path(cwd).resolve())
 
 
@@ -1251,15 +1022,7 @@ def _try_load_config(cwd: Path | str | None = None) -> ProjectConfig | None:
 
 
 async def _try_load_config_async(cwd: Path | str | None = None) -> ProjectConfig | None:
-    """Async-safe wrapper for ``_try_load_config``.
-
-    ``_config_root`` may shell out to git (``_resolve_primary_root``, a
-    blocking ``subprocess.run``) on a worktree cwd with no config of its own,
-    which every pipeline step now passes. Run on the event loop, that call
-    would stall it (and any concurrent cancellation) for up to its 5s
-    timeout. Offloaded to a worker thread so the four ``invoke*`` entry
-    points never block on it directly.
-    """
+    """Async-safe wrapper for ``_try_load_config``, which may shell out to git for up to 5s."""
     return await asyncio.to_thread(_try_load_config, cwd)
 
 
@@ -1278,17 +1041,9 @@ def _resolve_task_type_model(
 ) -> str | None:
     """Resolve *model* from ``llm.routing[task_type]`` when a route is configured.
 
-    A configured route outranks *model*. It has to: every pipeline step passes
-    ``model=ctx.resolved_model or ctx.config.agent.model``, so a route that lost
-    to an explicit model could never fire. Under the default empty
-    ``llm.routing`` no key matches and *model* is returned untouched, which keeps
-    resolution identical to having no routing at all.
-
-    A matched route is pinned to ``agent.model`` when the two share a model
-    family, mirroring ``route_model()`` so a bare alias is never handed to the
-    CLI to resolve into a version the deployment may not have. Routes to
-    non-family models (``ollama/*`` and other third-party IDs) are returned
-    verbatim, so local-model offloading is unaffected.
+    A route outranks *model*: every pipeline step passes one, so a route that lost to it could never fire. A route in
+    ``agent.model``'s family is pinned to that version, as in ``route_model()``; others (``ollama/*``) are returned
+    verbatim.
     """
     if not task_type:
         return model
@@ -1311,66 +1066,20 @@ def _resolve_task_type_model(
 def resolve_alias(model: str, cfg: LLMConfig) -> str:
     """Resolve *model* through ``cfg.model_aliases``, backend-aware.
 
-    Shared by ``select_model`` (which holds a full ``ProjectConfig`` and passes
-    ``cfg.llm``) and ``create_provider`` (which only ever holds the ``llm``
-    section already, so it passes it straight through); both call paths
-    share this one signature.
+    Lookup order, in a single hop so a self-referential map cannot loop: ``"{backend}:{model}"`` (``detect_backend()``),
+    the bare ``model`` key, *model* itself.
 
-    Lookup order:
+    With ``cfg.resolve_tier_aliases`` (the default), a value that is still a bare tier name, or that the backend cannot
+    serve, is corrected to a concrete ID: on FIRSTPARTY through ``sova.llm.models.resolve_model_alias``, so a CLI-side
+    change cannot retarget a config nobody edited, and on VERTEX/BEDROCK through the tier's candidates
+    (``tier_candidates_for``). Two kinds of pinned ID count as their tier too: a known candidate whose deployment has
+    since moved to another backend (``tier_for_known_candidate``), and a shipped default ID
+    (``tier_for_shipped_default``), which the operator's entry for that tier governs unless one names the ID itself.
+    With no servable candidate the value stays unchanged.
 
-    1. ``"{backend}:{model}"`` in ``cfg.model_aliases``, where *backend* is
-       ``sova.llm.backends.detect_backend(cfg)``. A key scoped to a different
-       backend is never matched (``"vertex:sonnet"`` never fires on
-       firstParty).
-    2. The bare ``model`` key (today's lookup), unchanged.
-    3. *model* itself, unmapped.
-
-    Resolution is still a single hop: the value found above is never chased
-    further, which keeps a self-referential map from looping.
-
-    When ``cfg.resolve_tier_aliases`` is set (the default) and the value found
-    above either is still an unresolved generic tier name or cannot be served
-    by the detected backend, it is corrected to a servable, concrete ID:
-
-    - On FIRSTPARTY, via ``sova.llm.models.resolve_model_alias`` (the same
-      subscription-valid mapping ``normalize_model_name`` and the cost model
-      use), so a bare tier name is resolved by SOVA itself rather than left
-      for the Claude CLI to resolve: a CLI-side alias-resolution change must
-      not silently retarget a config nobody edited (issue #619).
-    - On VERTEX/BEDROCK, via that tier's ordered candidate list
-      (``tier_candidates_for``).
-
-    The tier is normally *model* itself (one of ``sova.llm.backends.TIER_NAMES``),
-    but a pinned candidate ID reached directly (not through a tier alias,
-    e.g. ``agent.model`` set to a Vertex snapshot ID) is also recognized via
-    ``tier_for_known_candidate``, so a pinned value whose backend has since
-    drifted (#1029: pinned while Vertex-routed, then the deployment moved to
-    firstParty/Bedrock without the pinned value being updated) is corrected
-    the same way. A shipped default ID (``claude-sonnet-5-6``,
-    ``tier_for_shipped_default``) stands in for the bare tier default it
-    replaced (#1381): an entry for that tier (``"{backend}:sonnet"``, then
-    ``"sonnet"``) governs it when none is keyed by the ID itself, and reached
-    unmapped on VERTEX/BEDROCK it takes the tier's candidate. If no candidate
-    is servable either, the value found above is returned unchanged rather
-    than ``None``.
-
-    An unmapped name, or a name mapped to itself, passes through unchanged and
-    is never logged, so the default empty map reproduces today's resolution
-    exactly.
-
-    Backend detection reads the environment a spawned Claude CLI child would
-    actually see, not this (parent) process's own ``os.environ``: only the
-    ``claude-code`` provider ever spawns that child, and
-    ``sova.ipc.runtime``/``sova.llm.providers.claude_code`` scrub
-    ``CLAUDE_CODE_USE_VERTEX``/``CLAUDE_CODE_USE_BEDROCK`` from its
-    environment unless ``agent.env_passthrough`` opts them back in. Reading
-    the raw parent environment here could detect VERTEX/BEDROCK, resolve an
-    ``@``-pinned Vertex ID, and hand it to a child that actually runs
-    FIRSTPARTY once scrubbed, where that ID is not servable (CodeRabbit,
-    PR #1106). ``routing_env_vars_present()`` is a raw-``os.environ``
-    pre-check so the (otherwise per-call) config load behind
-    ``configured_passthrough()`` is only paid when one of the two vars is
-    actually set.
+    The backend is detected from the environment a spawned Claude CLI child would see, not from this process's own: the
+    routing vars are scrubbed from it unless ``agent.env_passthrough`` keeps them, and the child could not serve an
+    ``@``-pinned Vertex ID (docs/model-selection-architecture.md).
     """
     env = None
     if cfg.provider == "claude-code" and routing_env_vars_present():
@@ -1397,12 +1106,8 @@ def resolve_alias(model: str, cfg: LLMConfig) -> str:
         resolved, reason = model, "passthrough"
 
     if cfg.resolve_tier_aliases:
-        # A value pinned while vertex-routed (cfg.provider == "vertex", e.g.
-        # "vertex_ai/claude-sonnet-4-5@20250929") carries the litellm
-        # "vertex_ai/" prefix this module adds below. The candidate table
-        # stores bare IDs, so the prefix must be stripped before the
-        # known-candidate lookup or a pinned value whose backend has since
-        # drifted off vertex is never recognized (CodeRabbit, PR #1106).
+        # Without the litellm prefix added below: the candidate table stores bare IDs, so a value pinned while
+        # vertex-routed would otherwise not be recognized.
         lookup_model = resolved.removeprefix("vertex_ai/")
         tier = model if model in TIER_NAMES else (former_tier or tier_for_known_candidate(lookup_model))
         needs_fix = tier is not None and (
@@ -1425,15 +1130,9 @@ def resolve_alias(model: str, cfg: LLMConfig) -> str:
                 candidates = tier_candidates_for(backend, tier, cfg.tier_candidates)
                 if candidates:
                     resolved = candidates[0]
-                    # cfg.provider == "vertex" means create_provider() routes
-                    # through LiteLLMProvider, which forwards the model ID to
-                    # litellm unchanged; litellm's Vertex AI dialect requires
-                    # the "vertex_ai/" prefix (see _VENDOR_MODEL_EXAMPLES in
-                    # sova/config/models.py). Backend.VERTEX also covers the
-                    # claude-code CLI's own env-based Vertex routing, which
-                    # expects a bare ID, so the prefix is scoped to the
-                    # "vertex" provider only, never the backend as a whole
-                    # (CodeRabbit, PR #1106).
+                    # The "vertex" provider goes through LiteLLM, whose Vertex AI dialect requires the prefix. The
+                    # claude-code CLI's own Vertex routing expects a bare ID, so this depends on the provider, never on
+                    # the backend.
                     if cfg.provider == "vertex" and not resolved.startswith("vertex_ai/"):
                         resolved = f"vertex_ai/{resolved}"
                     reason = "tier_candidate"
@@ -1465,16 +1164,11 @@ _NO_CLAUDE_PROVIDERS = frozenset({"openai", "ollama"})
 def resolve_bare_tier_for_provider(model: str, cfg: LLMConfig) -> tuple[str, str] | None:
     """Return ``(model_id, "alias" | "fallback")`` for a bare tier on a non-Claude provider, else None.
 
-    The one rule for a bare tier name (``sonnet``) under a provider that sends model strings straight to its
-    backend (anything but claude-code and anthropic): run it through ``resolve_alias()``, and when that leaves
-    it unchanged, fall back to ``cfg.model`` if one is set. A shipped default ID (``claude-sonnet-5-6``,
-    ``tier_for_shipped_default``) takes the same rule on every such provider, so a project that never set the
-    key resolves exactly as it did with the bare ``sonnet`` default (a Vertex or Bedrock candidate, else
-    ``cfg.model``), and so does any Claude model ID under a provider that serves no Claude model (openai,
-    ollama) (#1126, #1381).
-    ``ReviewerRole`` applies it to the reviewer model and the configured-models doctor check applies it to
-    ``roles.reviewer_model``, so they cannot drift apart. Returns None when the rule does not apply (Claude
-    provider, not a tier, or nothing to substitute).
+    Such a provider sends model strings straight to its backend, so a tier goes through ``resolve_alias()`` and, when
+    that leaves it unchanged, falls back to ``cfg.model``. A shipped default ID takes the same rule, so a project that
+    never set the key resolves as it did with the bare default; so does any Claude model ID under a provider that serves
+    none (openai, ollama). ``ReviewerRole`` and the configured-models doctor check share this, so they cannot drift
+    apart.
     """
     if cfg.provider in ("claude-code", "anthropic"):
         return None
@@ -1490,26 +1184,10 @@ def resolve_bare_tier_for_provider(model: str, cfg: LLMConfig) -> tuple[str, str
 
 
 def select_model(model: str | None, cfg: ProjectConfig | None) -> str | None:
-    """Resolve *model* through the client-side ``llm.model_aliases`` map.
+    """Resolve *model* through the client-side ``llm.model_aliases`` map; ``None`` means "provider default".
 
-    Alias resolution is client-side on purpose. ``normalize_model_name`` is
-    provider-owned and a no-op on the default claude-code path, so it cannot
-    serve as the alias layer (docs/model-selection-architecture.md, Q3).
-
-    Takes the whole project config, like its sibling resolvers
-    (``_resolve_task_type_model``, ``_resolve_timeout``): every call site
-    already holds one, and the resolution paths folded in below read outside
-    the ``llm`` section.
-
-    A ``None`` model means "provider default" and is never aliased; an unmapped
-    name passes through unchanged, so the default empty map reproduces today's
-    resolution exactly.
-
-    Scope: today this applies the alias map only. PR4 (#913) folds task-type,
-    role and complexity resolution into this same function to make it the single
-    precedence choke point the architecture doc describes; until then the other
-    resolution paths stay where they are (``_resolve_task_type_model`` here,
-    ``resolve_model``/``route_model`` in sova/llm/routing.py).
+    Client-side on purpose: ``normalize_model_name`` is provider-owned and a no-op on the default claude-code path
+    (docs/model-selection-architecture.md, Q3).
     """
     if model is None or cfg is None:
         return model
@@ -1541,22 +1219,11 @@ async def prepare_invocation(
     timeout: float | None,
     cwd: Path | str | None,
 ) -> tuple[ProjectConfig | None, str | None, float]:
-    """Run the pre-flight shared by every invocation path and resolve model/timeout.
+    """Run the pre-flight shared by every invocation path: ``(config, resolved model, timeout)``.
 
-    Returns the loaded config (so a caller that also compresses its payload
-    does not reload it), the routed and alias-resolved model, and the
-    config-defaulted timeout. Counts the call against ``runaway.max_llm_calls``
-    and rejects it if that ceiling is already reached, before any provider or
-    runtime attempt.
-
-    Public because ``sova.core.agent_dispatch`` needs the identical pre-flight
-    for its AgentRuntime path, which bypasses the ``invoke*`` entry points
-    entirely. Reaching the runtime without it would leave a tool-using step
-    uncounted by the runaway guard, silently ignore a configured
-    ``llm.routing[task_type]`` route (which outranks the ``model`` every
-    pipeline step passes, so dropping it disables routing for that step), hand
-    an unresolved alias to a backend that cannot serve it (the #1033 failure
-    mode), and wait without a timeout when the caller supplied none.
+    Counts the call against ``runaway.max_llm_calls`` and rejects it when that is reached. Public because
+    ``sova.core.agent_dispatch`` bypasses the ``invoke*`` entry points: without it a tool-using step would be uncounted,
+    ignore ``llm.routing[task_type]``, send an unresolved alias and wait without a timeout.
     """
     cfg = await _try_load_config_async(cwd)
     _check_runaway_call_limit(cfg)
@@ -1570,18 +1237,9 @@ _CODE_PREFIXES = ("def ", "class ", "import ", "from ", "function ", "const ", "
 
 
 def classify_content_type(text: str) -> str:
-    """Return a fast compression strategy hint from the payload prefix.
+    """Return a compression strategy hint from the first 100 characters; unrecognized content is "text".
 
-    Only the first 100 characters are inspected so classification stays cheap on
-    large payloads. Unrecognized content falls back to "text".
-
-    Design tradeoffs:
-    - Code prefixes like 'from ' may match natural language ('from the perspective
-      of...'), optimizing for precision over recall. Ambiguous cases fall back to
-      'text', which is acceptable for a fast heuristic.
-    - Prompts with >100 leading spaces may be misclassified as 'text' after
-      slice+strip produces empty string. This pathological edge case is acceptable
-      given the function's goal of fast classification.
+    Code prefixes such as 'from ' can match natural language, which is acceptable for a fast heuristic.
     """
     head = text[:100].lstrip()
     if head.startswith(_DIFF_PREFIXES):
@@ -1599,17 +1257,10 @@ def maybe_compress(
     *,
     cfg: ProjectConfig | None = _CFG_UNSET,  # type: ignore[assignment]
 ) -> str:
-    """Compress *prompt* via Headroom when compression is enabled.
+    """Compress *prompt* via Headroom when compression is enabled; unchanged on any failure.
 
-    Gated on ``compression.enabled`` so the optional ``headroom-ai`` import path
-    is never touched when disabled. Returns the prompt unchanged on any failure,
-    so compression can never break the LLM call path.
-
-    *cfg* lets a caller that already loaded config (e.g. ``invoke()``) pass it
-    straight through instead of triggering a second ``load_config()`` round
-    trip. The sentinel default (rather than ``None``) distinguishes "caller
-    didn't load config, load it here" from "caller loaded it and got None
-    (load failure)", so a failed load is never retried pointlessly.
+    *cfg* saves a second config load. Its sentinel default tells "not loaded yet" from ``None`` (a failed load), which
+    is not retried.
     """
     if cfg is _CFG_UNSET:
         cfg = _try_load_config(cwd)
@@ -1638,10 +1289,7 @@ async def invoke_command(
 ) -> LLMResult:
     """Run a slash command via the active LLM provider.
 
-    Args:
-        task_type: Routing category (e.g. "develop", "review"). A routing
-            key only, never part of the payload: it is neither appended to
-            *command*/*args* nor compressed.
+    *task_type* (e.g. "develop") only selects the model; it is never part of the payload.
     """
     # Config is loaded before compression so args is compressed with the same
     # cfg used for timeout/chain resolution, instead of loading it twice.
@@ -1696,12 +1344,9 @@ async def invoke_batch(
     cwd: Path | str | None = None,
     task_type: str | None = None,
 ) -> list[BatchResult]:
-    """Submit a batch of prompts. Uses a dedicated batch provider if available,
-    otherwise falls back to the global provider's sequential default.
+    """Submit a batch of prompts to a dedicated batch provider if available, else to the global one in sequence.
 
-    Args:
-        task_type: Routing category (e.g. "triage"). Used to resolve a model for
-            requests that carry none; an explicit ``BatchRequest.model`` wins.
+    *task_type* resolves a model only for requests that carry none.
     """
     if not requests:
         return []
@@ -1714,27 +1359,11 @@ async def invoke_batch(
     # resolution, so a 50-issue triage batch does not reload config 50 times.
     cfg = await _try_load_config_async(cwd)
 
-    # The batch backends post the model straight into an HTTP request body,
-    # which (unlike the Claude CLI) rejects bare aliases. Resolve task-type
-    # routing, the client-side alias map (matching invoke()/invoke_streaming()),
-    # and the hardcoded tier expansion here so both backends are covered at the
-    # one choke point.
-    #
-    # Unlike invoke()'s "route outranks model" contract (pipeline steps always
-    # pass a default model, so the route would never fire otherwise), an
-    # explicit BatchRequest.model is a genuine per-request caller choice and
-    # must win over task_type routing: routing only fills in for requests that
-    # carry none. _resolve_task_type_model() is therefore only consulted when
-    # req.model is empty, rather than delegating priority to its own contract.
-    #
-    # When cfg failed to load, routing can never resolve anything anyway, so
-    # the call is skipped entirely rather than made once per request: cfg=None
-    # is indistinguishable from "not passed" to that helper, and it would
-    # otherwise retry _try_load_config(cwd=None) on every iteration, silently
-    # reloading from the wrong cwd besides.
-    # Checked once against the whole batch, before any request is prepared or
-    # dispatched: a batch submitted once the ceiling is already reached is
-    # rejected outright rather than partially processed.
+    # The batch backends post the model straight into an HTTP body, which rejects bare aliases, so everything is
+    # resolved here. Unlike in invoke(), an explicit BatchRequest.model is a genuine per-request choice and wins over
+    # task_type routing.
+    # Checked against the whole batch first: one submitted past the ceiling is rejected outright, not partially
+    # processed.
     _check_runaway_call_limit(cfg)
     # One increment per request: each is an independent LLM invocation, even
     # though the batch backends may submit them as a single HTTP call.
@@ -1745,11 +1374,7 @@ async def invoke_batch(
         guard_prompt(req.prompt, config=cfg)
         resolved = req.model
         if cfg is not None and not req.model:
-            # Only consulted when req.model is empty: _resolve_task_type_model()
-            # itself lets a configured route outrank whatever model it is given
-            # (see its docstring), so calling it with a non-empty req.model would
-            # let routing override an explicit per-request choice regardless of
-            # this function's own precedence contract.
+            # Only without a model of its own: _resolve_task_type_model() lets a route outrank the model it is given.
             routed = _resolve_task_type_model(None, task_type, cfg=cfg)
             # Explicit None check, not `or`: a routed model can legitimately be
             # the empty-string "provider default" sentinel, which `or` would
@@ -1821,10 +1446,8 @@ async def invoke_streaming(
     """Stream output from the active LLM provider."""
     from sova.llm.guard import guard_prompt
 
-    # Loaded once and shared, matching invoke(): the guard, compression, task-type routing
-    # and the alias map all need it, and each would otherwise reload it. Also
-    # needed before the counter increments, so the runaway call-limit check
-    # can reject the invocation before any provider attempt.
+    # Shared by the guard, compression, routing and the alias map, and loaded before the counter increments, so the
+    # call-limit check can reject first.
     cfg = await _try_load_config_async(cwd)
     guard_prompt(prompt, config=cfg)
     _check_runaway_call_limit(cfg)
@@ -1870,17 +1493,9 @@ def resolve_model(
     llm_config: LLMConfig | None = None,
     agent_model: str | None = None,
 ) -> tuple[str, str] | None:
-    """Resolve the model for a given agent role.
+    """Resolve the model for a given agent role: role-specific config, then complexity routing, else None.
 
-    Priority: role-specific config > complexity-based routing > None.
-
-    Args:
-        agent_model: pinned model from ``agent.model`` config. Passed through
-            to ``route_model()`` so generic aliases are replaced with the
-            pinned version when they share the same family.
-
-    Returns:
-        (model_alias, reason) tuple, or None if no model is resolved.
+    *agent_model* pins a generic alias of its own family (``route_model()``). Returns ``(model_alias, reason)``.
     """
     field_name = _ROLE_MODEL_FIELDS.get(role)
     if field_name:

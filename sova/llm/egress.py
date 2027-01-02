@@ -159,15 +159,10 @@ def _keeping_lines(replacement: str | Callable[[re.Match[str]], str]) -> Callabl
 
 
 def scan_and_redact(text: str, *, keep_lines: bool = False) -> EgressScanResult:
-    """Scan text for sensitive patterns and return a redacted version.
+    """Scan text for sensitive patterns; return the categories found and a version with [REDACTED:...] markers.
 
-    With *keep_lines*, a redacted value that spans lines leaves that many line breaks behind its marker, so every
-    later line keeps its number.
-
-    Returns an EgressScanResult with:
-    - clean: True if no sensitive patterns were found
-    - flags: list of detected pattern categories
-    - redacted_text: text with sensitive values replaced by [REDACTED:...] markers
+    With *keep_lines*, a redacted value that spans lines leaves that many line breaks behind its marker, so every later
+    line keeps its number.
     """
     if not text:
         return EgressScanResult(clean=True, redacted_text=text)
@@ -193,13 +188,8 @@ def scan_and_redact(text: str, *, keep_lines: bool = False) -> EgressScanResult:
 def filter_egress(text: str, *, mode: EgressMode = "warn", destination: str = "") -> str | None:
     """Filter outgoing text based on the configured egress mode.
 
-    Args:
-        text: The text to filter.
-        mode: "off" (passthrough), "warn" (redact and return), "block" (return None).
-        destination: Label for log messages (e.g. "post_comment", "create_pr").
-
-    Returns:
-        The (possibly redacted) text, or None if mode is "block" and sensitive data was found.
+    *mode* is "off" (passthrough), "warn" (redact and return) or "block" (None when sensitive data was found).
+    *destination* labels the log message.
     """
     if mode == "off" or not text:
         return text

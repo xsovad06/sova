@@ -1,10 +1,9 @@
 """The CI state of one commit, read and awaited through head-bound check lookups.
 
-Shared by ``sova finish-address`` (the summary line and ``--wait-ci``) and the address-review pipeline's
-summary and bot-review dismissal, so both read the same answer for the same commit. Bound to a SHA through
-:func:`sova.git.pr.get_ci_checks_for_sha`, never to whatever the PR reports, so a poll right after a push
-can never see the previous commit's green checks. Checks register one by one after a push, so the state also
-depends on the base branch's required checks, by the rule `sova pr wait-ci` uses (:mod:`sova.git.required_checks`).
+Shared by ``sova finish-address`` and the address-review pipeline, so both read the same answer. Bound to a SHA
+(:func:`sova.git.pr.get_ci_checks_for_sha`), so a poll right after a push never sees the previous commit's green checks.
+Checks register one by one, so the state also depends on the base branch's required checks
+(:mod:`sova.git.required_checks`).
 """
 
 from __future__ import annotations
@@ -52,10 +51,9 @@ NO_CHECKS = "no_checks"
 class HeadCiState:
     """The CI state of one commit: passing, failing, pending, no_checks or unknown (a lookup failed).
 
-    ``pending`` also names each required check that has not registered yet and, once no check is pending, each
-    workflow run that can still start a job. ``cancelled`` names the failing checks that were cancelled rather than
-    failed, and ``head_moved`` says a wait stopped because the commit is no longer the PR's head (its state then
-    describes a superseded commit).
+    ``pending`` also names each required check that has not registered yet and, once no check is pending, each workflow
+    run that can still start a job. ``cancelled`` names failing checks that were cancelled. ``head_moved``: a wait
+    stopped because the commit is no longer the PR's head, so the state describes a superseded one.
     """
 
     state: str
@@ -103,12 +101,12 @@ def classify_checks(
 ) -> HeadCiState:
     """Fold a commit's checks and the names it is *required* to have into one state. A failing check wins.
 
-    ``None`` for either (the lookup failed) is unknown. A required check that has not registered is pending. With
-    none required, so is an empty or all-skipped list: GitHub may not have registered the checks that count yet.
-    A completed check with no conclusion is pending too: it has not said it passed.
+    ``None`` for either (the lookup failed) is unknown. Pending are a required check that has not registered, a
+    completed one with no conclusion and, with none required, an empty or all-skipped list, since the checks that count
+    may not have registered yet.
 
-    *unfinished* names the workflow runs, read before the checks, that can still start a job: they only turn what
-    would be a pass into pending, and ``None`` (the lookup failed) turns it into unknown.
+    *unfinished* names the workflow runs, read before the checks, that can still start a job: they turn a pass into
+    pending, and ``None`` turns it into unknown.
     """
     if checks is None:
         return HeadCiState(UNKNOWN)
@@ -235,14 +233,12 @@ async def poll_head_ci(
 ) -> HeadCiState:
     """Poll ``sha``'s checks until one fails or all pass, appending each state read to ``seen``.
 
-    Stops early, too, once no check has run on the commit for ``NO_CHECKS_GRACE_SECONDS`` and none is required
-    (``no_checks``), or a read failed ``MAX_UNKNOWN_READS`` times in a row (``unknown``).
+    Also stops once no check has run for ``NO_CHECKS_GRACE_SECONDS`` and none is required, or after
+    ``MAX_UNKNOWN_READS`` failed reads in a row. It has no deadline of its own: the caller bounds it.
 
-    Has no deadline of its own: the caller bounds it (``asyncio.timeout``). While the state is pending or
-    unknown (a commit GitHub has not recorded yet), polling goes on only while ``still_head()`` says ``sha`` is
-    still the PR's head; once it is not, the wait stops with ``head_moved`` set, since a superseded commit's
-    checks answer nothing about the PR. A failure made only of cancelled checks is checked the same way:
-    concurrency groups cancel a superseded commit's runs, which is no failure of the code.
+    Polling goes on only while ``still_head()`` says ``sha`` is the PR's head, since a superseded commit's checks say
+    nothing about the PR. A failure made only of cancelled checks is checked the same way: concurrency groups cancel a
+    superseded commit's runs.
     """
     empty_limit = _empty_read_limit(interval)
     empty_reads = unknown_reads = 0
@@ -276,10 +272,8 @@ async def wait_for_head_ci(
 ) -> HeadCiState:
     """Poll ``sha``'s checks until one fails, all pass, or ``wait_seconds`` run out.
 
-    Returns at once on a failing check (even with others still pending) and on an all-green head. The budget
-    bounds every sleep and check read alike; when it runs out, returns the last state that was read
-    successfully, which names the checks still pending, so one failed final read does not hide them (unknown
-    when no read succeeded).
+    When the budget runs out, the last state that was read successfully is returned (unknown when none was), which names
+    the checks still pending, so one failed final read does not hide them.
     """
     seen: list[HeadCiState] = []
     try:

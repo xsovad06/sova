@@ -29,13 +29,9 @@ if TYPE_CHECKING:
 
 log = get_logger(component="core.spec_utils")
 
-# Sections SOVA appends to an issue body after the spec was written (triage,
-# research). Excluded from the issue-revision hash so those appends don't
-# make an otherwise-unchanged spec look stale. All three are always appended
-# at the end of the body (never interleaved), so ``_strip_appended_sections``
-# strips by position (first match to EOF) rather than per-heading, which
-# would otherwise stop at the first ``## `` subheading an LLM-authored
-# Research section happens to contain and leave residue after it.
+# Sections SOVA appends to an issue body after the spec was written. Left out of the issue-revision hash, or they would
+# make an unchanged spec look stale. They always come last, so everything from the first one on is cut: stopping at the
+# next ``## `` would trip over a subheading inside an LLM-written Research section.
 _APPENDED_SECTION_HEADINGS = ("Triage Assessment", "Research")
 _APPENDED_SECTION_RE = re.compile(
     r"^## (?:" + "|".join(re.escape(h) for h in _APPENDED_SECTION_HEADINGS) + r")\s*$",
@@ -48,11 +44,8 @@ _ISSUE_REVISION_HASH_LEN = 12
 # then prose) be captured as the hash.
 _ISSUE_REVISION_MARKER_RE = re.compile(r"\*\*Issue revision\*\*:[ \t]*(\S*)")
 _HEX_RE = re.compile(rf"[0-9a-fA-F]{{{_ISSUE_REVISION_HASH_LEN}}}")
-# MULTILINE + anchored to the start of a line: a genuine ATX title is "# "
-# (single hash, space), never "## " (a section heading), so this never
-# mis-fires on a ``## `` boundary. Searched against a fence-masked copy of
-# the spec (see ``spec_is_current``) so a "# " line inside a fenced example
-# block is never mistaken for the real title.
+# The title is "# " at a line start, never "## ". Searched in a fence-masked copy, so a "# " line in a fenced example is
+# not taken for it.
 _SPEC_TITLE_RE = re.compile(r"^# (.+)$", re.MULTILINE)
 
 # Prefix the spec template puts in front of the issue title in a spec's
@@ -89,16 +82,10 @@ def find_spec_file(issue_number: str, project_dir: Path | None = None) -> Path |
 
 
 def _unwrap_original_description(body: str) -> str:
-    """Undo the ``/spec`` command's optional Step 8 write-back, which restructures the
-    whole issue body as ``## Original Description`` + ``---`` + ``## Implementation Spec``.
+    """The original issue text, when ``/spec`` Step 8 has rewritten the body around it; else *body* unchanged.
 
-    That rewrite is purely cosmetic (the original requirement text is preserved
-    verbatim inside ``## Original Description``), so without this the hash would
-    change the moment a spec is written back, invalidating the hash it was meant
-    to protect. Returns the unwrapped original content when the heading is
-    present (which also drops ``## Implementation Spec`` and the ``---``
-    separator, since both fall after it and ``extract_section`` stops at the
-    next ``## ``), or *body* unchanged otherwise.
+    That optional write-back keeps the requirements under ``## Original Description``, so without this the hash would
+    change the moment a spec is written back. The heading's section ends before ``## Implementation Spec``.
     """
     original = _extract_section(body, "Original Description")
     if not original:
@@ -109,13 +96,10 @@ def _unwrap_original_description(body: str) -> str:
 
 
 def _strip_appended_sections(body: str) -> str:
-    """Remove SOVA-appended sections (see ``_APPENDED_SECTION_HEADINGS``) from an issue body,
-    and return the remainder with surrounding whitespace trimmed.
+    """Remove SOVA-appended sections (see ``_APPENDED_SECTION_HEADINGS``) from an issue body, trimmed.
 
-    Shared by the writer (``_stamp_issue_revision`` in ``spec.py``, which hashes
-    an issue's title/body when a spec is written) and the checker
-    (``spec_is_current``, which recomputes the same hash from the live issue),
-    so neither can drift on what counts as "the issue's own content".
+    The writer of the hash (``_stamp_issue_revision`` in ``spec.py``) and its checker share this, so they agree on what
+    counts as the issue's own content.
     """
     body = _unwrap_original_description(body)
     masked = _strip_fenced_blocks(body)
@@ -126,15 +110,10 @@ def _strip_appended_sections(body: str) -> str:
 
 
 def _frontmatter_span(text: str) -> str:
-    """Return the masked, frontmatter-bounded slice of *text* used for stamp placement/parsing.
+    """The part of *text* before its first ``## `` heading, with fenced code blocks masked.
 
-    Masks fenced code blocks (so a structural marker quoted inside an example
-    is invisible) and stops at the first ``## `` heading (frontmatter ends
-    there). Shared by ``spec_is_current``/``check_spec_freshness`` (marker
-    search) and ``_stamp_issue_revision`` in ``spec.py`` (insertion point), so
-    the writer can never place the stamp somewhere the checker doesn't look.
-    Length-preserving relative to *text* up to the returned slice's length, so
-    an offset found in the result maps 1:1 onto *text* itself.
+    The writer of a stamp and its readers share this, so it is never placed where they do not look, and one quoted in an
+    example is invisible. Offsets in the result are valid in *text*.
     """
     masked = _strip_fenced_blocks(text)
     heading_boundary = re.search(r"^## ", masked, re.MULTILINE)
@@ -145,12 +124,8 @@ def _frontmatter_span(text: str) -> str:
 def compute_issue_revision_hash(title: str, body: str) -> str:
     """Return a short fingerprint of an issue's title and body.
 
-    Truncated to 12 hex chars: this is a staleness fingerprint, not a
-    security boundary, and a short hash keeps the spec header line
-    human-scannable. The title is trimmed exactly like the legacy title
-    comparison in ``spec_is_current`` does, so the two paths cannot disagree
-    over whether a title differing only by surrounding whitespace counts as
-    a change.
+    For staleness, not security, so 12 hex characters keep the spec header readable. The title is trimmed as in
+    ``check_spec_freshness``'s title comparison, so surrounding whitespace is no change in either.
     """
     stripped_title = (title or "").strip()
     stripped_body = _strip_appended_sections(body or "")
@@ -161,13 +136,9 @@ def compute_issue_revision_hash(title: str, body: str) -> str:
 class SpecFreshness(Enum):
     """How trustworthy a spec is against an issue's current state.
 
-    ``CURRENT``: safe to use as-is. ``STALE``: an issue-revision hash mismatch,
-    meaning the issue provably changed after the spec was written. ``UNMATCHED``:
-    a legacy spec with no hash marker whose title no longer matches the issue,
-    so it cannot even be confirmed to be this issue's spec. ``UNVERIFIABLE``: no
-    task was available to compare against (e.g. a tracker outage). Each is
-    reported and handled distinctly by consumers rather than being collapsed
-    into one generic "stale" bucket: see ``spec_freshness_caveat``.
+    ``STALE``: the hash proves the issue changed after the spec was written. ``UNMATCHED``: a legacy spec without a hash
+    whose title is not the issue's, so it may not even be this issue's spec. ``UNVERIFIABLE``: no task to compare
+    against (a tracker outage). ``spec_freshness_caveat`` words each on its own.
     """
 
     CURRENT = "current"
@@ -179,35 +150,13 @@ class SpecFreshness(Enum):
 def check_spec_freshness(spec_text: str, task: Task | None) -> SpecFreshness:
     """Classify how trustworthy *spec_text* is against *task*'s current title/body.
 
-    A spec written after this check shipped carries a ``**Issue revision**:
-    <hash>`` line. A mismatched hash means the issue changed since the spec
-    was written (``STALE``); an unparseable/corrupted value (e.g. hand-edited)
-    is treated the same way rather than raising, since a byte-mismatch is the
-    expected "not current" outcome either way. Either case is decided here
-    directly, without falling through to the legacy title comparison below: a
-    spec new enough to carry the marker is never compared by title.
+    A spec with an ``**Issue revision**: <hash>`` line is judged by the hash alone: a mismatch is ``STALE``, and so is
+    an unparseable value. A legacy spec without one is judged by its ``# Spec: <title>`` heading: a mismatch is only
+    ``UNMATCHED``, since no hash proves the issue changed, and without a heading there is nothing to call it stale on.
+    No *task* is ``UNVERIFIABLE``.
 
-    A legacy spec with no such marker at all falls back to comparing its
-    ``# Spec: <title>`` heading against the issue's current title (trimmed,
-    exact match), so an unchanged legacy spec stays usable without forcing
-    every pre-existing spec to be regenerated. A mismatch there is
-    ``UNMATCHED`` rather than ``STALE``: there is no hash proving the issue
-    changed, only a title that no longer lines up, so the spec may simply not
-    be this issue's. A legacy spec with no title heading either (so there is
-    nothing to compare) is treated as ``CURRENT``: there is no signal to call
-    it stale on.
-
-    ``task is None`` (no issue available to compare against, e.g. a tracker
-    outage) is ``UNVERIFIABLE``, decided before any text parsing.
-
-    Both the marker search and the title search run against a fence-masked
-    copy of *spec_text* (see ``_strip_fenced_blocks``), and the marker search
-    is further restricted to the spec's frontmatter via ``_frontmatter_span``
-    (the text before the first ``## `` heading, which is where
-    ``_stamp_issue_revision`` always writes it). Otherwise a spec whose body
-    quotes the marker or a ``# `` heading inside a fenced example (this
-    module's own docs do) would have that quoted text read as the spec's real
-    stamp or title.
+    Both searches run on a fence-masked copy, the hash's only before the first ``## `` heading: a spec can quote a
+    marker or a ``# `` heading in an example.
     """
     if task is None:
         return SpecFreshness.UNVERIFIABLE
@@ -389,11 +338,9 @@ def check_spec_code_drift(spec_text: str, repo_dir: Path, base_branch: str) -> S
         if not match or not _FULL_SHA_RE.fullmatch(match.group(1)):
             return _UNVERIFIABLE_DRIFT
         sha = match.group(1).lower()
-        # git exits non-zero when either side does not resolve to a commit (unknown stamp, missing ref). The
-        # three-dot form diffs from the merge-base, so a ref that is behind the stamp reports nothing, not the
-        # stamp's own newer changes.
-        # --no-renames: a rename must report its source as well as its destination (a spec naming the old path
-        # is out of date), and it keeps the output independent of the user's diff.renames setting.
+        # git exits non-zero when either side is no commit. Three dots diff from the merge base, so a ref behind the
+        # stamp reports nothing instead of the stamp's own newer changes. --no-renames: a spec naming a renamed file's
+        # old path is out of date, whatever the user's diff.renames says.
         diff = _git_stdout(
             repo_dir,
             "diff",
@@ -438,11 +385,8 @@ def spec_drift_caveat(result: SpecDriftResult) -> str:
 def spec_complexity(text: str) -> ComplexityTier | None:
     """The tier on a spec's ``**Complexity**:`` line, or None when it has none or an unfilled placeholder.
 
-    Only the frontmatter (before the first ``## `` heading, fenced blocks masked) counts, so a line quoted in the
-    spec's body is never read as its rating. The tolerant ``rated_complexity()`` parse (the one research's rating
-    uses) accepts a list marker, the colon inside the bold and a reason after the tier, and rejects the
-    template's ``simple | moderate | complex`` placeholder. The spec page and ``sova.core.issue_tier`` both read it
-    here, so the page shows the tier a run routes by.
+    Only the text before the first ``## `` heading counts, so a line quoted in the spec's body is never read as its
+    rating. The spec page and ``sova.core.issue_tier`` both read it here, so the page shows the tier a run routes by.
     """
     return rated_complexity(_frontmatter_span(text))[0]
 
@@ -583,12 +527,8 @@ def parse_spec(text: str, path: Path, issue_number: str) -> dict:
 def _find_answer_marker(text: str) -> int | None:
     """Return the index of a whitespace-preceded ``A:`` in ``text``, or ``None``.
 
-    Requires at least two characters before ``A:`` (one for the question
-    text, one of whitespace separating it), matching the original
-    ``\\s+A:`` regex: a lone whitespace char immediately before ``A:`` with
-    nothing before it (e.g. ``"Q: A: answer"``) has no room left for a
-    non-empty question-text group, so the old regex failed to match at all
-    and left the line unsplit.
+    At least two characters must come before it: in ``"Q: A: answer"`` nothing is left for the question's text, so that
+    line is not split.
     """
     start = 0
     while True:
@@ -621,10 +561,9 @@ _TAB_WIDTH = 4
 class OpenQuestion:
     """One item of a spec's Open Questions section.
 
-    ``lines`` holds the question: its first line without the list marker or ``Q:`` prefix, then any continuation
-    lines (sub-points) exactly as written, except that an escaped answer marker is read back as ``A:``. ``answer``
-    is "" for an unanswered question. ``bare`` marks an item with no list marker (``2FA or SSO?``), which an
-    unanswered rewrite keeps exactly as written instead of numbering it.
+    ``lines`` is the question without its list marker or ``Q:`` prefix, continuation lines as written (an escaped answer
+    marker is read back as ``A:``). ``answer`` is "" for an unanswered question. ``bare`` marks an item without a list
+    marker (``2FA or SSO?``), which an unanswered rewrite keeps as written.
     """
 
     lines: list[str]
@@ -652,10 +591,9 @@ OpenQuestionsSegment = OpenQuestion | OpenQuestionsNote
 def _open_question_blocks(content: str) -> list[tuple[bool, list[str]]]:
     """Group the Open Questions section's lines into blocks, each ``(is_item, lines)``.
 
-    An unindented line starts an item, except a ``(`` line, a heading, table row or block quote, and a fenced code
-    block, which start a note (a run of such structure lines is one note, and a fence runs from its opener to its
-    closer with every line kept as written). An indented line continues the current block (or starts a note before
-    the first one), and so do blank lines when an indented line follows them.
+    An unindented line starts an item. A ``(`` line, a heading, a table row, a block quote or a fenced block starts a
+    note instead, and a run of such lines is one note. An indented line continues the current block, and so do blank
+    lines when an indented line follows them.
     """
     blocks: list[tuple[bool, list[str]]] = []
     current: list[str] | None = None
@@ -730,11 +668,9 @@ def _question_lines(first: str, sub_points: list[str]) -> list[str]:
 def _parse_open_question(block: list[str]) -> OpenQuestion:
     """Split one item into its question and answer: the answer starts at the item's first ``A:`` line.
 
-    Only a ``Q:`` item has an answer, as only ``render_open_questions()`` and the legacy form write one: an ``A:``
-    sub-point under any other item (a researcher's "A: option one") stays part of the question, and the writer
-    escapes such a sub-point once the item is answered. A ``Q:`` item with no ``A:`` line falls back to the legacy
-    single-line ``Q: ... A: ...`` form. The ``A:`` line wins so a question whose own text contains " A:" is never
-    split by the legacy rule once it is answered.
+    Only a ``Q:`` item has an answer: an ``A:`` sub-point under any other (a researcher's "A: option one") belongs to
+    the question. Without an ``A:`` line the legacy single-line ``Q: ... A: ...`` form applies, so an answered question
+    whose own text contains " A:" is never split.
     """
     marker = _LIST_MARKER_RE.match(block[0])
     first = block[0][marker.end() :] if marker else block[0]
@@ -831,12 +767,11 @@ def _render_open_question(number: int, question: OpenQuestion) -> list[str]:
 def render_open_questions(segments: Sequence[OpenQuestionsSegment]) -> str:
     """Serialize *segments* as the Open Questions section body, in the one canonical format.
 
-    An answered item is ``N. Q: <question>``, then ``A: <first answer line>`` and the remaining answer lines, all
-    indented by the width of ``N. `` (an answer whose first line is a code fence gets a bare ``A:`` line with the
-    fence beneath it, so the fence still opens and closes); an unanswered one is ``N. <question>``, or the line
-    as written when it had no list marker. Question sub-points are re-indented to that width with their relative
-    nesting kept, and a blank line separates them from the answer. A note is kept as written, set off by blank
-    lines. :func:`parse_open_questions_section` reads it back unchanged.
+    An answered item is ``N. Q: <question>``, then ``A: <first answer line>`` and the rest of the answer, all indented
+    by the width of ``N. ``; an answer that starts with a code fence gets a bare ``A:`` line, so the fence still opens
+    and closes. An unanswered one is ``N. <question>``, or as written when it had no list marker. Sub-points keep their
+    relative nesting, and notes stay as written between blank lines. :func:`parse_open_questions_section` reads it back
+    unchanged.
     """
     out: list[str] = []
     number = 0

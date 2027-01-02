@@ -39,10 +39,10 @@ async def retry_async(
 ) -> T:
     """Await ``fn()`` up to *attempts* times, waiting :func:`backoff_delay` between tries, and return its result.
 
-    Only an exception of *retry_on* for which *retry_if* (when given) is true is retried; any other exception,
-    and the last attempt's, propagates unchanged, so the caller keeps its own failure policy. *on_retry* is
-    called inside the ``except`` block before each wait with the failed attempt's number (1-based), its
-    exception and the delay, so it can log with ``exc_info=True``. A *base_delay* of 0 retries at once.
+    Only an exception of *retry_on* that *retry_if* (when given) accepts is retried; any other, and the last attempt's,
+    propagates unchanged, so the caller keeps its own failure policy. *on_retry* gets the failed attempt's number
+    (1-based), its exception and the delay, inside the ``except`` block, so it can log with ``exc_info=True``. A
+    *base_delay* of 0 retries at once.
     """
     if attempts < 1:
         raise ValueError(f"attempts must be at least 1, got {attempts}")

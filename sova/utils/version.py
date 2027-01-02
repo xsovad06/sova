@@ -1,9 +1,7 @@
 """Version and build provenance helpers.
 
-Single-sources the package version from installed distribution metadata
-(``importlib.metadata``) instead of a hardcoded string. pyproject.toml has no
-version field: setuptools-scm derives it from the nearest ``vX.Y.Z`` git tag
-at install time, so an editable install reports the version it was installed at.
+The version comes from the installed distribution metadata: setuptools-scm derives it from the nearest ``vX.Y.Z`` git
+tag at install time, so an editable install reports the version it was installed at.
 """
 
 from __future__ import annotations
@@ -43,19 +41,11 @@ def get_version() -> str:
 
 @lru_cache(maxsize=1)
 def get_git_sha() -> str | None:
-    """Return the short git commit SHA for this checkout, or None if unavailable.
+    """Return the short git commit SHA for this checkout, or None if unavailable; cached for the life of the process.
 
-    Best-effort and cached for the life of the process: a wheel install with
-    no ``.git`` directory, a missing git binary, or a timed-out call all
-    resolve to ``None`` rather than raising, since a packaged install has no
-    git history to report.
-
-    The ``.git`` check is what makes "no git history" mean ``None`` rather
-    than some other repository's SHA: ``git rev-parse`` walks up from its
-    ``cwd``, and a wheel installed into a venv inside a project checkout
-    (``<project>/.venv/lib/pythonX/site-packages``) would otherwise report
-    that project's HEAD as SOVA's build provenance. A linked worktree is
-    still covered, since its ``.git`` is a file rather than a directory.
+    The ``.git`` check matters: ``git rev-parse`` walks up from its ``cwd``, so a wheel installed into a venv inside a
+    project checkout would report that project's HEAD as SOVA's. A linked worktree passes it, since its ``.git`` is a
+    file.
     """
     if not (_SOURCE_DIR / ".git").exists():
         return None
@@ -129,10 +119,9 @@ def _resolve_ref_sha(git_dir: Path, ref: str) -> str | None:
 def _resolve_head_sha(source_dir: Path) -> str | None:
     """Return the full HEAD SHA by reading ``.git`` files directly, or None when it cannot be read.
 
-    No subprocess, so it is cheap enough for a per-request comparison. Handles a plain checkout, a
-    linked worktree (``.git`` is a ``gitdir:`` pointer file and refs live in the ``commondir``), a
-    detached HEAD, and a branch that exists only in ``packed-refs``. Any unreadable or malformed file
-    (a ref being rewritten by ``git pull``, non-UTF-8 bytes) yields None rather than raising.
+    No subprocess, so it is cheap enough for a per-request comparison. Handles a linked worktree (``.git`` is a
+    ``gitdir:`` pointer and refs live in the ``commondir``), a detached HEAD, and a branch only in ``packed-refs``. A
+    malformed file (a ref being rewritten by ``git pull``) yields None.
     """
     git_dir = _locate_git_dir(source_dir)
     if git_dir is None:

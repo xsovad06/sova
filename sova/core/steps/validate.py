@@ -1,12 +1,7 @@
-"""Step: Validate. Run project pre-push hooks before pushing.
+"""Step: Validate. Run the project's pre-push hook before pushing, and check for test regressions.
 
-Discovers the project's pre-push hook (via core.hooksPath, .githooks/
-auto-detect, or .git/hooks fallback) and runs it. If it fails, invokes
-Claude to fix the issues and folds the fix into the branch commit it
-belongs to (see sova.core.steps._commit_fold), then re-runs the hook.
-
-Also checks for test regressions against the baseline snapshot captured
-by CaptureBaselineStep (issue #233).
+A failing hook goes to an agent, whose fix is folded into the branch commit it belongs to (sova.core.steps._commit_fold)
+before the hook runs again. Regressions are judged against CaptureBaselineStep's snapshot.
 """
 
 from __future__ import annotations
@@ -50,12 +45,10 @@ _ZERO_SHA = "0" * 40
 
 
 async def build_pre_push_stdin(cwd: Path | None, branch: str) -> str:
-    """Build the ref line git feeds a pre-push hook on stdin.
+    """Build the ref line git feeds a pre-push hook on stdin: '<local_ref> <local_sha> <remote_ref> <remote_sha>'.
 
-    Git's contract is argv=(remote_name, remote_url) plus one
-    '<local_ref> <local_sha> <remote_ref> <remote_sha>' line per pushed ref.
-    Hooks routinely loop over these lines, so a hook run without them can find
-    nothing pushed and exit 0 with no check run: pass this wherever one is started.
+    Hooks loop over these lines, so one started without them can find nothing pushed and exit 0 with no check run: pass
+    this wherever a hook is started.
     """
     if not branch:
         branch = await get_current_branch(cwd)
@@ -118,13 +111,8 @@ class ValidateStep(BaseStep):
     requires_tools = True
     agent_outside_sandbox = True  # the agent commits
 
-    # Set True only once the hook-fix loop actually runs (the hook failed at
-    # least once), read back in validate_output(): a fresh instance per
-    # pipeline run (per get_developer_steps()/STEP_REGISTRY) so this never
-    # leaks across runs. Gates the untracked-file check there, which exists
-    # to catch a fix the loop left behind: an untracked build/test artifact
-    # already sitting in the worktree because the hook simply passed on the
-    # first try has nothing to do with that loop and must not fail the step.
+    # Gates the untracked-file check in validate_output(), which looks for a fix the loop left behind. When the hook
+    # passed on the first try, an untracked build artifact must not fail the step.
     _fix_loop_ran: bool = False
     # False when execute() stopped on a failing hook but let the run go on: that HEAD never passed it.
     _hook_passed: bool = False
@@ -274,11 +262,8 @@ class ValidateStep(BaseStep):
             )
             if retry.success:
                 if not folded and await self._worktree_is_dirty(cwd):
-                    # The hook passed because it reads the worktree, not the
-                    # commit range, but the fix was never folded in and is
-                    # still sitting there uncommitted: a "passed" summary
-                    # would hide exactly the failure validate_output()'s own
-                    # diff/untracked checks are about to catch anyway.
+                    # The hook passed because it reads the worktree, but the fix is still uncommitted, so the branch
+                    # lacks it.
                     log.error("step.validate.fold_failed", attempt=attempt)
                     return StepResult(
                         success=False,
@@ -322,27 +307,14 @@ class ValidateStep(BaseStep):
     ) -> None:
         """Turn an ordinary commit the fix agent made itself back into a staged diff.
 
-        The fix prompt asks the agent to leave file-content fixes uncommitted
-        (SOVA folds them in afterward) and to use ``git commit
-        --fixup=reword:<sha>`` for a commit-message fix. An agent that
-        ignores this and runs a plain ``git commit`` anyway produces a
-        commit :func:`fold_fix_into_branch` never looks at
-        (``_changed_paths()`` sees a clean tree, and the commit carries no
-        ``fixup!``/``squash!``/``amend!`` prefix for autosquash to find), so
-        it would survive on the branch with a non-conventional subject and
-        no reported violation. Detected deterministically rather than relying
-        on the prompt alone: if HEAD moved since *pre_dispatch_head* and the
-        new commit(s) carry no autosquash marker, ``git reset --soft`` turns
-        them back into the staged diff the rest of the fold pipeline expects.
+        The prompt asks the agent to leave file fixes uncommitted. A plain ``git commit`` instead is one
+        :func:`fold_fix_into_branch` never looks at, so it would stay on the branch with a non-conventional subject;
+        ``git reset --soft`` gives the fold its staged diff back.
 
-        Only unwinds a commit that was *added on top* of ``pre_dispatch_head``
-        (verified by ancestry below), never one that *replaced* it: ``git
-        commit --amend``/``git rebase -i`` is the far more natural way an
-        agent rewords a commit, and after either, ``pre_dispatch_head`` is no
-        longer an ancestor of the new HEAD. Resetting in that case would
-        revert the very reword the fix was supposed to make, so instead the
-        rewritten history is left alone for ``fold_fix_into_branch()``/the
-        hook retry to judge on its own merits.
+        Only a commit *added on top* of ``pre_dispatch_head`` is unwound, never one that *replaced* it:
+        ``git commit --amend`` is how an agent rewords a commit, and a reset would revert the very reword the fix was
+        for. One with an autosquash marker is left for the fold: the prompt asks for ``git commit --fixup=reword:<sha>``
+        to fix a message.
         """
         if not pre_dispatch_head.success:
             return
@@ -354,10 +326,8 @@ class ValidateStep(BaseStep):
 
         ancestry = await run("git", "merge-base", "--is-ancestor", pre_sha, "HEAD", cwd=cwd)
         if not ancestry.success:
-            # Either pre_dispatch_head is no longer reachable (history was
-            # rewritten, not appended to) or the check itself could not run.
-            # Either way, resetting risks discarding a legitimate reword, so
-            # leave history untouched.
+            # History was rewritten, or the check could not run. Resetting could discard a legitimate reword, so leave
+            # it.
             log.info("step.validate.commit_rewritten", attempt=attempt, ancestry_exit=ancestry.returncode)
             new_head = post_dispatch_head.stdout.strip()
             base_ref = await _resolve_base_ref(cwd, base_branch)
@@ -378,12 +348,8 @@ class ValidateStep(BaseStep):
     async def _worktree_is_dirty(cwd: Path | None) -> bool:
         """Return True when a staged, unstaged, or untracked (non-artifact) change remains.
 
-        Fails open (treated as clean) on an unresolvable ``git status`` or a
-        git/filesystem error severe enough to raise, matching
-        :func:`has_unresolved_marker_commits`'s own fail-open contract:
-        leaves the step to report success exactly as it did before this
-        check existed, rather than a new check's own failure to run turning
-        an otherwise-passing attempt into a reported one.
+        A failed ``git status`` reads as clean, like :func:`has_unresolved_marker_commits`: the check's own failure must
+        not turn a passing attempt into a failed one.
         """
         try:
             status = await run("git", "status", "--porcelain", "--untracked-files=all", cwd=cwd)
@@ -401,22 +367,11 @@ class ValidateStep(BaseStep):
         return False
 
     async def validate_output(self, ctx: ExecutionContext) -> GateCheckResult:
-        """Structural gate: commits must still exist after validation.
+        """Structural gate: commits must still exist after validation, and nothing of the fix loop may be left behind.
 
-        Checks commits ahead of base, plus unstaged, staged, and (only when
-        the hook-fix loop actually ran) untracked changes to catch anything
-        that loop left behind: the fix agent is told to leave its fix
-        uncommitted and let ``fold_fix_into_branch()`` fold it in, and if
-        that fold aborts (a suspicious staged file, a failed ``git add
-        -A``/fixup commit, an unresolvable merge-base) a fix that consisted
-        only of a *new* file is restored to untracked, not staged, which the
-        diff-only checks below never see. The untracked check is skipped
-        entirely when the hook simply passed without ever needing a fix: an
-        untracked build/test artifact already sitting in the worktree for
-        unrelated reasons has nothing to do with the hook-fix loop and must
-        not fail the whole step over it. Regression checking is performed
-        separately in verify_output() to allow longer timeouts for test
-        suite execution.
+        When the fold aborts, a fix that was only a *new* file ends up untracked, which the diffs do not show, so
+        untracked files count too, but only when the fix loop ran: a build artifact that was there anyway must not fail
+        the step. Regressions are checked in verify_output(), which allows a longer timeout.
         """
         base = await base_refs(ctx.working_dir, ctx.base_branch)
         log_result = await run("git", "log", "--oneline", "HEAD", "--not", *base, cwd=ctx.working_dir)

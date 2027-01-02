@@ -1,9 +1,8 @@
-"""Run a pipeline's full check in its machine-wide turn (issue #1749).
+"""Run a pipeline's full check in its machine-wide turn (#1749).
 
-The glue between ``sova.utils.check_turn`` and a pipeline step: the wait stops the step's clock, is written to the
-run's output so it is never read as a hang, and ends in an error of its own when ``develop.check_queue_timeout`` is
-reached. Every step that runs the project's whole check or test command goes through ``full_check_turn()``; a
-targeted test run and a git hook do not.
+The glue between ``sova.utils.check_turn`` and a pipeline step: the wait stops the step's clock, is written to the run's
+output so it is not read as a hang, and ends in an error of its own after ``develop.check_queue_timeout``. Every step
+that runs the whole check or test command goes through ``full_check_turn()``; a targeted test run and a git hook do not.
 """
 
 from __future__ import annotations

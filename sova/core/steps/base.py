@@ -1,12 +1,8 @@
 """Base step abstraction with gate checks.
 
-Every workflow step inherits from BaseStep and implements:
-- execute(): do the work
-- validate_output(): structural gate check (fast); a step with nothing to
-  check sets ``no_artifact = True`` instead, and any other step that does not
-  override it fails its gate
-- verify_output(): heavyweight verification (optional, e.g. test suite)
-- can_skip(): should this step be skipped for this context?
+A step implements execute() and validate_output(), a fast structural gate that fails closed unless it is overridden or
+the step sets ``no_artifact = True``. verify_output() is for heavy checks such as a test suite, can_skip() decides
+whether the step runs at all (docs/architecture/step-gate-checks.md).
 """
 
 from __future__ import annotations
@@ -44,11 +40,8 @@ class StepResult:
     partial_work: bool = False
     # Set by WorkflowEngine from the context delta, not by steps themselves.
     usage: TokenUsage | None = None
-    # Set by WorkflowEngine._run_step_with_timeout when a step is aborted
-    # because the runaway wall-clock deadline (not the step's own configured
-    # timeout) expired mid-execution. Routes the failure through the same
-    # PAUSED + failure_type="runaway_guard" path as the pre-step guard check,
-    # instead of the generic FAILED/step_hard_timeout path.
+    # Set by WorkflowEngine when the run's wall-clock deadline, not the step's own timeout, ended the step: the run is
+    # then PAUSED as "runaway_guard" instead of FAILED.
     runaway_triggered: bool = False
     # Set by a step whose failure a retry or a fallback-model hop would only repeat or worsen (the tracker holds
     # state the step could not repair). WorkflowEngine._handle_step_failure_result maps it to "non_retryable".
@@ -74,12 +67,8 @@ class BaseStep(ABC):
     # Routing category for llm.routing lookups, empty when the step is not
     # routable. Steps pass it to the LLM call via ctx.routing_task_type().
     TASK_TYPE: str = ""
-    # True when this step edits the working tree and therefore needs a real
-    # coding-agent runtime (sova.ipc.runtime.AgentRuntime), not a text-only
-    # LLMProvider. Steps that set this must dispatch through
-    # sova.core.agent_dispatch.dispatch_command() rather than calling
-    # sova.llm.client.invoke_command() directly, so a text-only provider
-    # fails fast instead of silently producing a no-op text response.
+    # True when this step edits the working tree, and so needs an AgentRuntime. Such a step must dispatch through
+    # sova.core.agent_dispatch, never sova.llm.client: a text-only provider would answer with text and change nothing.
     requires_tools: bool = False
     # True when this step's agent commits, or needs the network: neither works inside the sandbox agent.sandbox starts.
     agent_outside_sandbox: bool = False
@@ -107,23 +96,16 @@ class BaseStep(ABC):
         )
 
     async def verify_output(self, ctx: ExecutionContext) -> GateCheckResult:  # noqa: RUF029  # NOSONAR(S7503)
-        """Heavyweight verification pass after the structural gate passes.
+        """Heavyweight verification pass after the structural gate passes, such as the full test suite.
 
-        Override in subclasses that need expensive verification (e.g., running
-        the full test suite). The default is a passing no-op, but it stays a
-        coroutine (python:S7503 accepted exception, issue #1193): every
-        caller awaits it polymorphically through the ABC, and real overrides
-        (e.g. ValidateStep) do await inside their body.
+        A coroutine although the default awaits nothing: callers await it through the base class (#1193).
         """
         return GateCheckResult(passed=True)
 
     async def can_skip(self, ctx: ExecutionContext) -> bool:  # noqa: RUF029  # NOSONAR(S7503)
-        """Whether this step can be skipped for the given context.
+        """Whether this step can be skipped; by default when it already passed in a prior run (resume).
 
-        Default: skip if this step already passed in a prior run (resume).
-        Override in subclasses for additional skip logic. Stays a coroutine
-        (python:S7503 accepted exception, issue #1193) for the same
-        polymorphic-await reason as verify_output() above.
+        A coroutine for the same reason as verify_output().
         """
         return self.name in ctx.completed_steps
 
@@ -156,33 +138,12 @@ class BaseStep(ABC):
 def resolve_fix_attempt_route(ctx: ExecutionContext, task_type: str, attempt: int) -> tuple[str | None, str | None]:
     """Return the ``(model, task_type)`` pair a fix-loop attempt should dispatch with.
 
-    Shared by ``ValidateStep`` and ``MonitorCIStep``, whose fix loops make the
-    identical decision (issue #780): attempt 1 carries its ``task_type`` so a
-    configured ``llm.routing[task_type]`` cheap model gets exactly one try,
-    and every later attempt drops the task type so the step falls back to the
-    model the rest of the developer pipeline uses.
+    Attempt 1 carries its ``task_type``, so a configured cheap route gets exactly one try; later ones drop it and run on
+    the dev model, which a route would otherwise outrank. Attempt 1 goes through ``ctx.routing_task_type()``, so a model
+    fallback in flight is not pinned back to the route it is escaping.
 
-    The model returned is always the step's dev model; dropping the task type
-    is what changes which model actually runs, because
-    ``client.prepare_invocation()`` resolves a configured route *ahead* of the
-    passed model. Attempt 1 goes through ``ctx.routing_task_type()`` rather
-    than passing *task_type* straight through, so a model fallback already in
-    flight is not pinned back to the route that step-level retry is trying to
-    escape.
-
-    The escalation is recorded on ``ctx.step_model_selection_reason`` (step
-    scoped, so it cannot relabel a later step's CostRecord) only when attempt
-    1 is observed to have actually run a different model: ``ctx.routed_spend``
-    is populated by ``ctx.add_usage()`` only when a routed call's reported
-    model differed from ``resolved_model``, so gating on it (rather than on
-    config alone) avoids a false escalation record in every case where
-    config named a route but attempt 1 ran the dev model anyway: the default
-    empty ``llm.routing``; a fallback in flight suppressing the route; a
-    route ``_ensure_task_type_model_compatible()`` already found the runtime
-    could not honour and swapped back to the dev model; a runtime whose
-    ``honours_model_override`` is False (e.g. Codex), which never applies the
-    route in the first place; and a route that pins back to ``agent.model``
-    (same model, different spelling).
+    The escalation is recorded (step-scoped) only when ``ctx.routed_spend`` shows that attempt 1 really ran another
+    model: a configured route may not have taken effect (docs/architecture/fix-loop-one-cheap-try.md).
     """
     dev_model = ctx.resolved_model or ctx.config.agent.model
     routed_task_type = ctx.routing_task_type(task_type)
@@ -200,16 +161,8 @@ def resolve_fix_attempt_route(ctx: ExecutionContext, task_type: str, attempt: in
 def fix_attempt_routed_reason(result: LLMResult, task_type: str, attempt_task_type: str | None) -> str | None:
     """Return the ``routed_reason`` a fix-loop attempt passes to ``ctx.add_usage()``, or ``None``.
 
-    Non-``None`` only when *result* itself reports ``routed_task_type_model``:
-    ``sova.core.agent_dispatch`` sets that field from the same freshly loaded
-    config the dispatch actually used, only when a configured route for
-    *task_type* survived both the runtime-compatibility check and any
-    role-level runtime pin (issue #780). Reading it here rather than
-    re-deriving the answer from ``ctx.config.llm.routing`` (the run-start
-    snapshot) means a mid-run ``llm.routing`` edit is reflected identically to
-    how dispatch itself saw it, and a route the dispatch swapped back to the
-    dev model, or one that merely pins to it under a different spelling,
-    never gets split off into its own CostRecord (issue #780 review).
+    Read from *result*, where the dispatch recorded whether the route took effect, not from ``ctx.config.llm.routing``:
+    that is the run-start snapshot, and a route swapped back to the dev model must not get a CostRecord of its own.
     """
     if attempt_task_type is None or result.routed_task_type_model is None:
         return None
@@ -253,14 +206,11 @@ def with_partial_work_block(ctx: ExecutionContext, summary: str) -> str:
 async def preserve_step_partial_work(
     ctx: ExecutionContext, step_name: str, *, cause: Literal["timeout", "failed"] = "timeout"
 ) -> bool:
-    """Stage and commit the worktree's changes after *step_name* timed out or failed, so partial work is not lost.
+    """Stage and commit the worktree's changes after *step_name* timed out or failed; True when something was committed.
 
-    Shared by ``WorkflowEngine``'s outer step timeout and a step that catches its own LLM call's
-    ``LLMTimeoutError`` (``DevelopStep``), so both commit the same way. Returns True if partial work was
-    committed. No-op before a worktree exists: ``ctx.working_dir`` falls back to ``project_dir`` in that
-    window, and staging there could capture the operator's own uncommitted edits on whatever branch they
-    have checked out in the primary checkout. Also a no-op when ``ctx.partial_work_blocked`` is set: the
-    step could not put the branch back, and a commit now would record the PR on top of that broken base.
+    No-op before a worktree exists: ``ctx.working_dir`` is then ``project_dir``, and staging there could capture the
+    operator's own uncommitted edits in the primary checkout. Also a no-op when ``ctx.partial_work_blocked`` is set: the
+    step could not put the branch back, and a commit now would sit on that broken base.
     """
     if ctx.worktree_dir is None:
         return False

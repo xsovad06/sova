@@ -1,18 +1,16 @@
-"""Per-PR review retrospective: which recorded rules a merged PR's review findings repeat (issue #744).
+"""Per-PR review retrospective: which recorded rules a merged PR's review findings repeat.
 
-A recorded rule is a bold-labelled bullet (``- **label**...``) in ``AGENTS.md``, ``CLAUDE.md``,
-``.claude/rules/*.md`` or the primary checkout's ``.claude/agent-memory/common-mistakes.md``. For each merged PR,
-one cheap-model call decides, for every reviewer and external finding, which of those rules it shows was broken,
-and which earlier-round finding it re-raises. One ``pr_retros`` row per PR stores the verdicts, and
-``build_report()`` turns the rows into the monthly repeat rate.
+A recorded rule is a bold-labelled bullet (``- **label**...``) in ``AGENTS.md``, ``CLAUDE.md``, ``.claude/rules/*.md``
+or the primary checkout's ``.claude/agent-memory/common-mistakes.md``. One cheap-model call per PR decides for every
+finding which rule it shows was broken and which earlier round's finding it re-raises. One ``pr_retros`` row per PR
+stores the verdicts; ``build_report()`` turns them into the monthly repeat rate.
 
-A rule only counts against a PR when it existed before the PR was reviewed: a bullet written because of this
-PR's finding is not a repeat. Tracked files date each bullet by the first commit that added its label line;
-``common-mistakes.md`` is gitignored and has no history, so an entry citing ``PR #N`` is offered only to PRs
-numbered above N.
+A rule counts only when it existed before the PR was reviewed: a bullet written because of this PR's finding is no
+repeat. Tracked files date a bullet by the first commit that added its label line; ``common-mistakes.md`` has no
+history, so an entry citing ``PR #N`` is offered only to PRs numbered above N.
 
-A classification that fails or cannot be parsed raises ``RetroClassificationError`` and stores nothing, so a
-failed run never reads as "no repeats".
+A failed or unparsable classification raises ``RetroClassificationError`` and stores nothing, so it never reads as "no
+repeats".
 """
 
 from __future__ import annotations

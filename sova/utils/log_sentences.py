@@ -1,9 +1,8 @@
 """What the server's terminal says for each log event: the one file to edit when the wording changes.
 
-``sova.utils.log_console`` decides how a line looks and when it repeats; this module decides what it says. An info
-event is shown only when it has a sentence here. A warning or an error is shown, in its own words or in
-``generic()``'s, unless another line tells the same failure (``ToldBy``, ``UnlessTold``, or a speaker that returns
-None: ``_next_model_asked`` with no next model, ``_no_model_left`` for the planner).
+``sova.utils.log_console`` decides how a line looks and when it repeats. An info event is shown only when it has a
+sentence here; a warning or an error is always shown, unless another line tells the same failure
+(docs/architecture/server-terminal-log.md).
 """
 
 from __future__ import annotations
@@ -49,12 +48,11 @@ _ACRONYMS = {
 class Sentence:
     """One line of the terminal.
 
-    ``fix`` is what the reader can do about it, and ``note`` where to read more. ``tag`` replaces the word the level
-    gives (WARN, ERROR). ``once`` holds an info line back while it repeats, as every warning is. ``topic`` names a
-    problem and ``resolves`` ends one, so the same problem coming back later is told at once. A ``once`` line replaces
-    the others of its topic, and an empty ``text`` only resolves. ``server_wide`` is about
-    the whole server, whichever project's work met it. ``told_by`` names the events that tell the same failure when
-    they were logged just before.
+    ``fix`` is what the reader can do about it, ``note`` where to read more. ``tag`` replaces the word the level gives
+    (WARN, ERROR). ``once`` holds an info line back while it repeats, as every warning is, and replaces the others of
+    its topic. ``topic`` names a problem and ``resolves`` ends one, so it is told at once when it comes back; an empty
+    ``text`` only resolves. ``server_wide`` is about the whole server, whichever project met it. ``told_by`` names the
+    events that tell the same failure when they were logged just before.
     """
 
     text: str

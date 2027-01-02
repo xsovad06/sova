@@ -18,14 +18,9 @@ log = get_logger(component="llm.models")
 class ModelFamily(StrEnum):
     """Vendor family a model ID belongs to, for enumeration/UI grouping.
 
-    ``OPENAI_OSS`` is deliberately distinct from ``OPENAI``: a Vertex AI
-    deployment's ``openai`` publisher only ever serves ``gpt-oss*`` (open
-    weights), never proprietary GPT/o-series models, and collapsing the two
-    would let enumeration results imply access to models the deployment does
-    not actually grant. ``LOCAL`` covers Ollama-served and other self-hosted
-    models. ``UNKNOWN`` is the conservative default for an ID that matches no
-    recognized prefix: the model still exists and must not be dropped from
-    results, it is just unclassified.
+    ``OPENAI_OSS`` is not ``OPENAI``: Vertex AI's ``openai`` publisher serves only ``gpt-oss*``, and one family would
+    imply access to models the deployment does not grant. ``UNKNOWN`` is an ID with no recognized prefix, which must not
+    be dropped from results.
     """
 
     ANTHROPIC = "anthropic"
@@ -40,12 +35,8 @@ class ModelFamily(StrEnum):
 class ModelInfo:
     """A single model a provider knows how to reach.
 
-    ``tier`` reuses this codebase's generic tier vocabulary (``fast``,
-    ``smart``, ``cheap``, the keys of ``_MODEL_ALIASES``/``model_aliases``),
-    or ``""`` when a model does not map to one. ``source`` names where the
-    entry came from (e.g. ``"curated"``, ``"probed"``, ``"anthropic_api"``,
-    ``"vertex"``, ``"ollama"``, ``"openai_compatible"``), so a caller can tell
-    a confirmed-reachable entry from a static fallback one.
+    ``tier`` is a generic tier name (``fast``, ``smart``, ``cheap``) or ``""``. ``source`` says where the entry came
+    from ("curated", "probed", "vertex"), which tells a confirmed-reachable model from a static fallback.
     """
 
     id: str
@@ -62,22 +53,10 @@ class BatchTimeoutError(Exception):
 class CostSource(StrEnum):
     """Provenance of an ``LLMResult.cost_usd`` figure.
 
-    ``UNKNOWN`` is the conservative default: a hand-built ``LLMResult`` (a test
-    fixture, a third-party call site) is treated as unpriced rather than
-    silently claiming a trusted cost. ``FREE_LOCAL`` is distinct from
-    ``UNKNOWN``: local inference has no USD line item, so treating it as
-    unpriced would fire spurious budget-blind-spot warnings on exactly the
-    low-cost configurations it targets. ``SUBSCRIPTION`` is likewise distinct
-    from ``UNKNOWN``: a run billed against a flat-rate subscription (e.g.
-    Codex CLI authenticated via ``codex login``'s ChatGPT account rather than
-    an API key) has no incremental per-call dollar cost, which is a known
-    fact, not a gap in SOVA's pricing data. Conflating the two would make a
-    verified-free subscription run indistinguishable from a run whose cost
-    simply could not be determined. ``ESTIMATED`` is a dollar figure SOVA
-    computed itself from reported token counts and LiteLLM's public price
-    table (today: a metered Codex spawn, whose CLI reports tokens but no
-    cost), so it is counted like ``PRICED`` but shown as an estimate, never
-    as the provider's own bill.
+    ``UNKNOWN``, the conservative default, is unpriced. Two known zeros are kept apart from it, or they would fire
+    budget-blind-spot warnings: ``FREE_LOCAL`` (local inference) and ``SUBSCRIPTION`` (a flat-rate plan). ``ESTIMATED``
+    is computed by SOVA from token counts and LiteLLM's price table (a metered Codex spawn): counted like ``PRICED``,
+    but shown as an estimate.
     """
 
     PRICED = "priced"
@@ -90,18 +69,9 @@ class CostSource(StrEnum):
 def combine_cost_sources(current: CostSource | None, new: CostSource) -> CostSource:
     """Provenance of a cost summed from several results, independent of call order.
 
-    The label answers whether the summed ``cost_usd`` is a complete figure.
-    One ``UNKNOWN`` contribution makes the sum a lower bound, so it wins over
-    everything. Contributions that are all known but differ (priced dollars
-    plus a subscription or local call's known zero) still sum to a complete
-    figure, which is what ``PRICED`` asserts, unless one of them is
-    ``ESTIMATED``: the sum is then complete but partly an estimate, and
-    ``ESTIMATED`` keeps that visible. The full order for two differing
-    sources is ``UNKNOWN`` > ``ESTIMATED`` > ``PRICED``, where ``PRICED`` is
-    also the result of any other differing pair (``SUBSCRIPTION`` or
-    ``FREE_LOCAL`` with each other or with ``PRICED``); ``SUBSCRIPTION`` plus
-    ``ESTIMATED`` is ``ESTIMATED``. The result never depends on argument order.
-    ``current`` is ``None`` before the first contribution.
+    It says whether the sum is a complete figure. One ``UNKNOWN`` contribution makes it a lower bound and wins over
+    everything, then ``ESTIMATED``, which keeps an estimated share visible. Any other differing pair is ``PRICED``,
+    since known zeros still sum to a complete figure. ``current`` is ``None`` before the first contribution.
     """
     if current is None or current == new:
         return new
@@ -123,14 +93,8 @@ class LLMResult:
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
-    # None means the provider never reported a cache-write figure at all
-    # (today: Codex, whose JSONL carries no cache-creation field), distinct
-    # from an explicit 0 (a provider that reports cache writes and confirms
-    # none happened). Conflating the two stored a fabricated 0 in the nullable
-    # CostRecord.cache_write_tokens column, the exact NULL-vs-zero confusion
-    # that column's own convention exists to avoid. Every producer that does
-    # report the figure (Claude CLI, Anthropic API, litellm where available)
-    # still passes an explicit int.
+    # None means the provider never reported a cache-write figure (Codex), distinct from an explicit 0; the nullable
+    # CostRecord.cache_write_tokens column keeps that difference.
     cache_creation_tokens: int | None = None
     duration_ms: int = 0
     session_id: str = ""
@@ -139,59 +103,31 @@ class LLMResult:
     # min_chars, package missing, or error); an int (>= 0) when it did.
     pre_compression_input_tokens: int | None = None
     tokens_saved: int | None = None
-    # Codex-only breakdown detail: how many of the turn's output tokens were
-    # reasoning tokens. Deliberately absent from total_tokens, because Codex
-    # reports it as a component of output_tokens (OpenAI Responses API
-    # convention), so adding it would double-count. Stays None on every
-    # non-Codex result, which never populates it; a Codex result that omits
-    # the field reports 0.
+    # Codex only: how many of the output tokens were reasoning tokens. Not in total_tokens, since they are already
+    # inside output_tokens.
     reasoning_output_tokens: int | None = None
-    # Codex-only: whether `text` is a cut version of a longer raw message.
-    # Set from the raw, pre-redaction/pre-cap agent-message length, not from
-    # len(text) against the display cap: redaction can shrink `text` below
-    # the cap even when the original message was truncated, which would make
-    # a length-based check on `text` miss exactly the inputs it exists to
-    # catch. Always False on every non-Codex result.
+    # Codex only: whether `text` is a cut version of a longer message. Set from the raw length, since redaction can
+    # shrink a truncated message below the cap.
     truncated: bool = False
-    # Codex-only: the last agent message redacted but not capped, for a
-    # caller that treats the result as the turn's full answer (the research
-    # step) rather than a display preview. None on every non-Codex result,
-    # whose `text` is already the whole answer, and on a turn with no agent
-    # message. A result with `truncated` set and no `full_text` has lost the
-    # end of its answer.
+    # Codex only: the last agent message redacted but not capped, for a caller that needs the full answer (the research
+    # step). With `truncated` set and no `full_text`, the end of the answer is lost.
     full_text: str | None = None
     # Every message the agent itself wrote in this dispatch, oldest first and uncapped, set by
     # agent_dispatch._run_agent_process from StreamEvent.message. ``text`` is only the end of the last one.
     # Empty for an LLMProvider call and for a runtime whose stream exposes no messages. Never persisted.
     messages: list[str] = field(default_factory=list)
-    # Name of the model-ignoring AgentRuntime that produced this result (today
-    # only Codex), set by agent_dispatch._dispatch_to_runtime. None for every
-    # LLMProvider call and for a runtime that runs the model SOVA chose (Claude
-    # Code), whose results stay on the step's provider CostRecord.
-    # ExecutionContext.add_usage() routes a tagged result to the runtime's own
-    # record instead, so a step that dispatches to Codex and also makes a priced
-    # provider call never merges the two (issue #1128).
+    # The model-ignoring AgentRuntime behind this result (today only Codex), set by agent_dispatch._dispatch_to_runtime.
+    # ExecutionContext.add_usage() puts a tagged result on the runtime's own record, so a step that also makes a priced
+    # provider call never merges the two.
     runtime_name: str | None = None
 
-    # The model a fix-loop attempt's configured task-type route (llm.routing)
-    # actually dispatched to, set by agent_dispatch.py only when that route
-    # survived both the runtime-compatibility check and a role-level runtime
-    # pin, and differs from the step's dev model (issue #780 review). This is
-    # the authoritative signal ExecutionContext.add_usage() gates its
-    # routed_spend split on, rather than inferring "was this attempt routed"
-    # from comparing the provider's reported `model` against resolved_model:
-    # that comparison cannot tell a route the runtime already swapped back to
-    # the dev model, or one that merely pins to it under a different
-    # spelling, from a route that genuinely dispatched to a different model.
-    # None for every non-fix-loop call and for an attempt that was not
-    # actually routed.
+    # The model a fix loop's configured route actually dispatched to, set by agent_dispatch.py only when the route took
+    # effect and differs from the dev model. ExecutionContext.add_usage() splits spend on it: comparing model ids
+    # afterwards cannot tell (docs/architecture/fix-loop-one-cheap-try.md).
     routed_task_type_model: str | None = None
 
-    # The Claude CLI result event's num_turns: one per user-side message (each
-    # tool result, plus the prompt and any injected message), so it grows with
-    # how much tool work a session did. Not the number of model calls, which a
-    # reply running tools in parallel makes fewer (see sova.llm.phase_usage).
-    # None means not reported (Codex, the API providers), never zero.
+    # The Claude CLI's num_turns: one per user-side message (each tool result, the prompt), not the number of model
+    # calls (see sova.llm.phase_usage). None means not reported, never zero.
     num_turns: int | None = None
 
     @property
@@ -214,13 +150,10 @@ def _usage_number(entry: object, key: str) -> float:
 
 
 def _primary_model(model_usage: dict) -> str:
-    """Return the model that did most of a Claude CLI session's work.
+    """Return the model that did most of a Claude CLI session's work: highest cost, then most output tokens.
 
-    ``modelUsage`` lists every model the session called, and the CLI makes
-    small calls of its own on Haiku that it lists first. Taking the first key
-    therefore recorded a session that ran on Sonnet or Opus as Haiku. The
-    model with the highest cost wins, then the most output tokens, then the
-    listing order.
+    ``modelUsage`` lists the CLI's own small Haiku calls first, so the first key would record a Sonnet or Opus session
+    as Haiku.
     """
     keys = list(model_usage)
     return max(
@@ -277,14 +210,11 @@ def claude_assistant_usage(data: dict) -> StreamUsage | None:
 def estimate_streamed_usage(usages: Iterable[StreamUsage]) -> list[LLMResult]:
     """Estimated ``LLMResult``s, one per model, for a session that ended without a ``result`` event.
 
-    Empty when the stream reported no tokens. Each message is priced on its own with ``compute_model_cost()``,
-    because a prompt-length tier applies per call: pricing a model's messages as one sum would push two short
-    prompts over a threshold neither crossed. A model's cost is then the sum of its messages. Every result is
-    ``ESTIMATED`` and a lower bound: the CLI never confirmed it, and the stream's per-message output counts
-    are partial (see ``sova.llm.phase_usage``), while the input and cache counts that make up most of an agent
-    session's cost are exact. A model with no rate is ``UNKNOWN``, so an unpriced share is never read as a
-    complete figure. The results come most expensive model first (then most output tokens, then first seen, as
-    ``_primary_model()`` orders them), and are kept apart so the caller records each model's own share.
+    Each message is priced on its own, because a prompt-length tier applies per call: one sum would push two short
+    prompts over a threshold neither crossed. Every result is ``ESTIMATED`` and a lower bound: the stream's per-message
+    output counts are partial (see ``sova.llm.phase_usage``), while the input and cache counts, most of an agent
+    session's cost, are exact. A model with no rate is ``UNKNOWN``, so an unpriced share is never read as a complete
+    figure. Most expensive model first, kept apart so the caller records each model's own share.
     """
     per_model: dict[str, LLMResult] = {}
     for usage in usages:
@@ -341,15 +271,8 @@ def _claude_result_text(data: dict) -> str:
 def build_claude_cli_result(data: dict, *, stop_reason: str = "") -> LLMResult:
     """Build an ``LLMResult`` from a Claude CLI ``"result"`` event payload.
 
-    Shared by ``ClaudeCodeRuntime.parse_output()`` (streaming,
-    ``sova/ipc/runtime.py``) and ``_parse_result()`` (batch,
-    ``sova/llm/providers/claude_code.py``), which both parse the same
-    stream-json "result" event shape. Before this was shared, the two had
-    drifted apart: the runtime parser read ``cache_read_tokens``/
-    ``cache_creation_tokens`` and a bare ``data["model"]``, while the CLI
-    actually emits ``cache_read_input_tokens``/``cache_creation_input_tokens``
-    and the model under ``modelUsage``, so every tool-using pipeline step
-    recorded zero cache tokens and an empty model (#1125 round 4 review).
+    Shared by ``ClaudeCodeRuntime.parse_output()`` (streaming) and ``_parse_result()`` (batch), so the two cannot drift
+    apart on the CLI's field names: reading the wrong ones recorded zero cache tokens and an empty model.
     """
     raw_usage = data.get("usage")
     usage = raw_usage if isinstance(raw_usage, dict) else {}
@@ -392,10 +315,9 @@ def _sum_optional(a: int | None, b: int | None) -> int | None:
 def accumulate_llm_result(previous: LLMResult | None, latest: LLMResult) -> LLMResult:
     """Merge a turn's terminal result onto the earlier ones of its spawn.
 
-    A Codex thread can run several turns, and Claude Code starts another when a background command finishes. Each
-    reports its own token usage, so counters, durations and cost are summed and ``cost_source`` is combined (a priced
-    turn must not relabel an unpriced one); every other field describes *latest*. ``messages`` is set later, once
-    the stream ends. Claude Code's cost looked cumulative in one probe: the sum may overstate it.
+    A Codex thread can run several turns, and Claude Code starts another when a background command finishes; each
+    reports its own usage. So counters, durations and cost are summed and ``cost_source`` is combined, while every other
+    field describes *latest*. Claude Code's cost looked cumulative in one probe: the sum may overstate it.
     """
     if previous is None:
         return latest
@@ -447,24 +369,19 @@ class StreamMessage:
 
 @dataclass
 class StreamEvent:
-    """A streaming event from Claude Code CLI.
+    """A streaming event from an agent CLI.
 
     Types:
     - "content": partial text output (text field populated)
     - "result": final result with costs (result field populated)
     - "usage": an assistant message that produced no display line but reported token usage
 
-    ``usage`` is set on a "content" or "usage" event decoded from a Claude assistant message. It is what lets a
-    dispatch that times out before the "result" event still account for the spend (issue #1735).
+    ``usage`` comes from a Claude assistant message, so a dispatch that times out before the "result" event still
+    accounts for the spend. ``message`` is the agent's own text, without the display cap or summary lines of ``text``.
 
-    ``message`` is set on a "content" event that carries the agent's own text, without the display cap or summary
-    lines of ``text``.
-
-    ``lines`` is set when one event stands for several output lines (a Claude assistant event with a
-    tool call after its text); ``text`` is then those lines joined by newlines. ``kinds``, when set, holds
-    one entry per line, ``"text"``, ``"tool"`` (a tool call or tool error) or ``"progress"`` (the CLI's own
-    status note, such as a Codex stream reconnect: neither the agent's answer nor its tool use), so a consumer
-    never has to guess a line's kind from its text.
+    ``lines`` is set when one event stands for several output lines; ``text`` is then those lines joined. ``kinds``
+    holds one entry per line: ``"text"``, ``"tool"`` (a tool call or tool error) or ``"progress"`` (the CLI's own status
+    note), so a consumer never guesses a line's kind from its text.
     """
 
     type: str
@@ -515,11 +432,8 @@ class _LongPromptRates:
 class _ModelRates:
     """Per-million-token pricing for one rate card entry.
 
-    ``cache_read_multiplier`` scales ``input_per_mtok`` for tokens served from
-    the prompt cache: a tenth unless the entry sets its own.
-    ``long_prompt`` is set only for a model with prompt-length tiers (today
-    Haiku 5.5); it replaces both rates for a call whose whole prompt is longer
-    than its threshold.
+    ``cache_read_multiplier`` scales the input rate for cached tokens. ``long_prompt`` replaces both rates for a call
+    whose whole prompt is over its threshold (today only Haiku 5.5).
     """
 
     input_per_mtok: Decimal
@@ -535,12 +449,9 @@ class _ModelRates:
         return self.input_per_mtok, self.output_per_mtok
 
 
-# Per-million-token pricing for Anthropic Messages API, keyed by model ID and
-# resolved by _lookup_rates() below: an exact ID, or the ID of a dated snapshot of
-# one. A release gets its own entry; it is never priced from an older ID it merely
-# extends ("claude-opus-5-5" is not "claude-opus-5"), so one without an entry is
-# unpriced rather than silently billed at the wrong rate. An entry for a model
-# that is no longer aliased or curated stays, so recorded runs still price.
+# Anthropic Messages API pricing by model ID; _lookup_rates() also resolves a dated snapshot. A release is never priced
+# from an older ID it extends ("claude-opus-5-5" is not "claude-opus-5"): without an entry it is unpriced. An entry for
+# a model no longer aliased or curated stays, so recorded runs still price.
 _ANTHROPIC_RATE_CARD: dict[str, _ModelRates] = {
     "claude-fable-5-1": _ModelRates(Decimal("10"), Decimal("50"), cache_read_multiplier=Decimal("0.025")),
     "claude-fable-5": _ModelRates(Decimal("10"), Decimal("50")),
@@ -575,13 +486,9 @@ _SNAPSHOT_SUFFIX = re.compile(r"[-@]\d{8}$")
 
 _MTOK = Decimal("1_000_000")
 
-# Bare family aliases carry no version, but the rate card is keyed by full model
-# IDs. Map each alias to the current release in its family so rate lookups (used
-# for cost/savings estimates) resolve instead of falling back to 0. Keep in sync
-# with _ANTHROPIC_RATE_CARD and CURATED_MODELS as new releases ship.
-# These values are also sent to raw HTTP model endpoints via resolve_model_alias()
-# (batch submission, AnthropicAPIProvider.normalize_model_name), so a stale entry
-# does not merely skew a cost estimate: it makes those calls fail outright.
+# Each bare family alias to the current release, since the rate card is keyed by full model IDs. Keep in sync with
+# _ANTHROPIC_RATE_CARD and CURATED_MODELS. resolve_model_alias() also sends these to raw HTTP endpoints, so a stale
+# entry makes those calls fail outright.
 _ALIAS_TO_CURRENT_MODEL: dict[str, str] = {
     "opus": "claude-opus-5-6",
     "sonnet": "claude-sonnet-5-6",
@@ -593,12 +500,10 @@ _ALIAS_TO_CURRENT_MODEL: dict[str, str] = {
 
 
 def resolve_model_alias(model: str) -> str:
-    """Expand a bare family alias to the current full model ID in that family.
+    """Expand a bare family alias to the current full model ID; anything else passes through unchanged.
 
-    Unrecognized values (already-full IDs, third-party model names, empty
-    strings) pass through unchanged. Raw HTTP model endpoints reject bare
-    aliases, so any caller that hands a model straight to an API rather than to
-    the Claude CLI (which resolves aliases itself) must run it through here.
+    Raw HTTP model endpoints reject bare aliases, so a caller that bypasses the Claude CLI must run a model through
+    here.
     """
     return _ALIAS_TO_CURRENT_MODEL.get(model, model)
 
@@ -621,12 +526,8 @@ def model_tier_for_id(model_id: str) -> str:
 def classify_model_family(model_id: str) -> ModelFamily:
     """Classify a model ID into a vendor family by ID prefix.
 
-    Checked in a specific order: "gpt-oss" before the broader "gpt-" (Vertex's
-    openai publisher serves open-weight gpt-oss models only, never proprietary
-    GPT/o-series, so the two must never collapse to the same family), and
-    local-backend prefixes before anything else since "ollama/llama3" carries
-    no vendor-name prefix of its own. Returns ModelFamily.UNKNOWN rather than
-    raising or dropping the model: an unrecognized ID is still a real model.
+    The order matters: "gpt-oss" before the broader "gpt-" (see ``ModelFamily``), and local prefixes first, since
+    "ollama/llama3" carries no vendor name.
     """
     lowered = model_id.lower()
     if is_local_model_id(lowered):
@@ -642,13 +543,8 @@ def classify_model_family(model_id: str) -> ModelFamily:
     return ModelFamily.UNKNOWN
 
 
-# The ABC's concrete default and every provider's "enumeration unavailable"
-# fallback. Limited to the current-release Anthropic family (matching
-# _ALIAS_TO_CURRENT_MODEL): this is a safety net for callers that cannot
-# reach a real enumeration source, not a full model catalog.
-# Tiers come from model_tier_for_id() rather than being restated per entry, so
-# a model-ID revision in _ALIAS_TO_CURRENT_MODEL cannot leave a curated entry
-# advertising a tier it no longer holds.
+# The fallback when no real enumeration source answers: the current-release Anthropic family, not a full catalog. Tiers
+# come from model_tier_for_id(), so a revision of _ALIAS_TO_CURRENT_MODEL cannot leave a stale one here.
 CURATED_MODELS: tuple[ModelInfo, ...] = tuple(
     ModelInfo(
         id=model_id,
@@ -673,12 +569,9 @@ def compute_anthropic_cost(
     cache_read_tokens: int = 0,
     cache_creation_tokens: int = 0,
 ) -> Decimal:
-    """Compute USD cost from token counts using the Anthropic rate card.
+    """Compute USD cost from token counts using the Anthropic rate card; ``Decimal("0")`` for an unknown model.
 
-    The counts are the Messages API's own ``usage`` fields: ``input_tokens``
-    is the uncached input only, and the two cache counts are separate from it.
-
-    Returns ``Decimal("0")`` for unknown models rather than raising.
+    ``input_tokens`` is the uncached input only, as in the Messages API's own ``usage``.
     """
     rates = _lookup_rates(model)
     if rates is None:
@@ -709,10 +602,8 @@ def input_rate_per_mtok(model: str) -> Decimal:
 def _lookup_rates(model: str) -> _ModelRates | None:
     """Return the rate card entry for *model*: its exact ID, else that of the snapshot it dates.
 
-    Only a trailing snapshot date is stripped. A bare prefix match would price
-    any later release whose ID extends an older key (``claude-opus-5-7`` against
-    ``claude-opus-5``) at the older model's rates and report it as priced; such
-    an ID has no entry, so it returns ``None`` and surfaces as ``UNKNOWN``.
+    Only a snapshot date is stripped. A bare prefix match would price a later release (``claude-opus-5-7``) at an older
+    model's rates and report it as priced.
     """
     rates = _ANTHROPIC_RATE_CARD.get(model)
     if rates is not None:
@@ -745,13 +636,8 @@ def compute_model_cost(
 ) -> tuple[Decimal, CostSource]:
     """Compute USD cost and its provenance for *model*.
 
-    A wider entry point than ``compute_anthropic_cost()``, which stays
-    Anthropic-only and pinned to its existing zero-for-unknown contract
-    (``compute_anthropic_cost("gpt-4o", ...) == 0`` and
-    ``input_rate_per_mtok("gpt-4o") == 0`` are load-bearing test contracts).
-    Local/self-hosted models are trusted-but-zero (``FREE_LOCAL``) rather than
-    unpriced, and any model the rate card does not recognize is ``UNKNOWN``
-    rather than a silent ``$0`` indistinguishable from a genuinely free result.
+    Wider than ``compute_anthropic_cost()``, whose zero for an unknown model is a tested contract: here a local model is
+    ``FREE_LOCAL`` and an unrecognized one ``UNKNOWN``, not an indistinguishable $0.
     """
     if is_local_model_id(model):
         return Decimal("0"), CostSource.FREE_LOCAL
@@ -787,13 +673,9 @@ def reset_litellm_price_table() -> None:
 def load_litellm_price_table() -> dict[str, Any] | None:
     """LiteLLM's ``model_cost`` table, importing LiteLLM if needed; ``None`` when it is missing or broken.
 
-    Imported here, not at module load, so that only a caller that prices something pays for importing LiteLLM
-    (an optional extra). The first import is slow (seconds) and, unless ``LITELLM_LOCAL_MODEL_COST_MAP`` is set,
-    fetches the remote cost map, so a caller on the event loop warms it first in a worker thread
-    (``asyncio.to_thread(load_litellm_price_table)``, as ``warm_codex_pricing()`` and rollout recovery do); every
-    later call is a ``sys.modules`` lookup. A failed import is remembered (and logged once), so a missing or broken
-    install costs one attempt per process, not one per priced turn. The table itself is not cached, so a test can
-    swap the module.
+    Imported here, so only a caller that prices something pays for it. The first import takes seconds and may fetch the
+    remote cost map, so a caller on the event loop warms it in a worker thread first. A failed import is remembered, so
+    it costs one attempt per process. The table itself is not cached, so a test can swap the module.
     """
     global _LITELLM_UNAVAILABLE
     if _LITELLM_UNAVAILABLE:
@@ -857,13 +739,10 @@ def _rate(value: Any) -> Decimal | None:
 def estimate_openai_cost(model: str, input_tokens: int, cached_input_tokens: int, output_tokens: int) -> Decimal | None:
     """Estimated USD cost of one call reported in OpenAI's token convention, or ``None`` for an unpriced model.
 
-    OpenAI (and the Codex CLI) count cached tokens inside ``input_tokens``, unlike Anthropic, so the cost is
-    ``(input - cached) * input_rate + cached * cached_rate + output * output_rate``, with rates from
-    ``litellm.model_cost``. Reasoning tokens are already inside ``output_tokens`` and are not billed again. A
-    cached count above the input count (a malformed payload) is clamped to it, and an entry with no cache-read
-    rate bills cached tokens at the input rate rather than for free. Long-context tier rates are not applied,
-    which is one reason this is an estimate and not the provider's bill. A malformed rate in the table (not a
-    finite, non-negative number) makes the model unpriced.
+    OpenAI (and the Codex CLI) count cached tokens inside ``input_tokens``, unlike Anthropic, and reasoning tokens
+    inside ``output_tokens``. Rates come from ``litellm.model_cost``. A cached count above the input count is clamped to
+    it, an entry with no cache-read rate bills cached tokens at the input rate, and a malformed rate makes the model
+    unpriced. Long-context tier rates are not applied.
     """
     if not model:
         return None

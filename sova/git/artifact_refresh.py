@@ -1,15 +1,9 @@
 """Bring every idle worktree's rendered commands, skills and technology guidance up to the primary's after a sync.
 
-``sova commands update`` and the Settings sync write only the primary
-checkout's ``.claude/``. A worktree got a copy when it was created and a
-refresh when a run reused it, so between those an interactive session there
-kept following recipes the sync had already replaced. :func:`refresh_worktree_artifacts`
-runs right after a sync and copies the SOVA-rendered subset (commands,
-skills and the technology guidance file) into every worktree under ``.claude/worktrees/`` through
-``ensure_claude_artifacts()``, which never overwrites a file the branch
-tracks. A worktree with a live agent is left alone (its next reuse refreshes
-it), and a branch that tracks its own copies is named, since only a rebase
-onto a base that carries the synced copies changes those.
+A sync writes only the primary checkout's ``.claude/``, so an interactive session in a worktree kept following recipes
+it had replaced. Copies go through ``ensure_claude_artifacts()``, which never overwrites a file the branch tracks. A
+worktree with a live agent is left alone (its next reuse refreshes it), and a branch with its own tracked copies is
+named, since only a rebase changes those.
 """
 
 from __future__ import annotations
@@ -40,12 +34,9 @@ _AGENT_LIST_ERROR = "the running agents could not be read"
 class WorktreeRefresh:
     """What a post-sync refresh did, each list naming worktrees by branch (or directory, when detached).
 
-    ``refreshed``: the rendered copies were brought up to date. ``busy``: a
-    live agent runs there, so it was left alone. ``committed_copy``: the branch
-    tracks a rendered file that differs from the primary checkout's,
-    which stays until the branch is rebased. ``failed``: a copy, or the git
-    lookup behind ``committed_copy``, failed (logged). ``error``: no worktree
-    was touched because the running agents could not be read.
+    ``busy``: a live agent runs there, so it was left alone. ``committed_copy``: the branch tracks a rendered file that
+    differs from the primary's, which stays until a rebase. ``failed``: a copy, or the git lookup behind
+    ``committed_copy``, failed. ``error``: no worktree was touched because the running agents could not be read.
     """
 
     refreshed: list[str] = field(default_factory=list)

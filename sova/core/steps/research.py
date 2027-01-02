@@ -1,13 +1,9 @@
 """Step: Research. Investigate the codebase and append a research section to the issue.
 
-On a provider that runs slash commands with tools (the claude CLI), the
-/research command explores the codebase and writes the section back to the
-tracker itself. Every other provider (litellm, hybrid, anthropic, openai, ollama,
-vertex: whatever lacks the ``runs_commands_with_tools`` capability) cannot: it would
-receive the bare command name as a prompt. There the step hands the issue to
-the configured AgentRuntime in a read-only spawn, asks for the section as the
-agent's final message, and appends it to the issue body through the adapter,
-so the agent needs neither write access nor tracker credentials.
+On the claude CLI, /research writes the section to the tracker itself. A provider without the
+``runs_commands_with_tools`` capability would receive the bare command name as a prompt, so there the configured
+AgentRuntime gets the issue in a read-only spawn, answers with the section, and the step appends it through the adapter:
+the agent needs neither write access nor tracker credentials.
 """
 
 from __future__ import annotations
@@ -279,10 +275,10 @@ class ResearchStep(BaseStep):
     async def _reject_foreign_edit(self, ctx: ExecutionContext, before: Task, cost_usd: Decimal) -> StepResult | None:
         """Fail and restore the snapshot when /research changed the issue beyond appending its own section.
 
-        The command writes the whole body through ``gh issue edit``, so a model that reused a stale temp file
-        replaces the body with another issue's text (xsovad06/gwym#1019). None means the result is acceptable.
-        An adapter whose body is not a lossless round trip (Jira) gets the title check only, and is never
-        restored through ``edit_body``: that would overwrite a rich description with a flattened copy.
+        The command writes the whole body, so a model that reused a stale temp file replaces it with another issue's
+        text (docs/architecture/research-issue-body-snapshot.md). None means the result is acceptable. An adapter whose
+        body is not a lossless round trip (Jira) gets the title check only and is never restored: that would flatten a
+        rich description.
         """
         try:
             after = await ctx.adapter.get_task(ctx.issue_number)

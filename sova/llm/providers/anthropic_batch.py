@@ -1,9 +1,7 @@
-"""Batch provider with Vertex AI and Anthropic direct backends.
+"""Batch provider with Vertex AI and Anthropic direct backends, at a 50% cost discount.
 
-Submits batches of LLM requests for async processing at 50% cost discount.
-Auto-detects backend: Vertex AI (GCS + batchPredictionJobs) when GCP env vars
-and a GCS bucket are configured, Anthropic direct (Message Batches API) when
-ANTHROPIC_API_KEY is set.
+Vertex AI (GCS + batchPredictionJobs) when GCP env vars and a GCS bucket are configured, Anthropic direct (Message
+Batches API) when ANTHROPIC_API_KEY is set.
 """
 
 from __future__ import annotations
@@ -69,11 +67,7 @@ class BatchProvider(LLMProvider):
         self._gcs_bucket = gcs_bucket
         self._gcs_prefix = gcs_prefix
         self._vertex_token_provider = VertexTokenProvider()
-        # Warn once per model per provider instance: a batch can hold thousands
-        # of items, and one line per item would bury the signal it is meant to
-        # raise. Scoped to the instance (not module-level) so it is reset by
-        # simply creating a new BatchProvider, rather than needing an explicit
-        # reset hook or leaking across tests/settings hot-reloads.
+        # Warn once per model: a batch can hold thousands of items. Per instance, so a new BatchProvider starts fresh.
         self._warned_unpriced_models: set[str] = set()
 
     async def invoke(
@@ -610,10 +604,8 @@ class BatchProvider(LLMProvider):
     def normalize_model_name(self, model: str) -> str:
         """Expand a bare family alias to a full model ID.
 
-        Defense in depth: ``client.invoke_batch()`` already normalizes every
-        request before it reaches this provider, so this is a no-op on the
-        production path. It protects any other caller that constructs a
-        ``BatchProvider`` and calls ``invoke_batch()`` directly.
+        Defense in depth: ``client.invoke_batch()`` has already done it, but not for a caller that uses this provider
+        directly.
         """
         return resolve_model_alias(model)
 
@@ -675,18 +667,8 @@ class BatchProvider(LLMProvider):
     def _batch_cost(self, model: str, input_tokens: int, output_tokens: int) -> tuple[Decimal, CostSource]:
         """Return the discounted USD cost and provenance of one batch message.
 
-        Anthropic bills the Batch API at 50% of the standard rate card. A model
-        the rate card does not recognize yields ``(0, CostSource.UNKNOWN)``,
-        which is logged rather than recorded silently: an unnoticed $0 is
-        exactly the budget blind spot R6 tracks in
-        docs/model-selection-risk-assessment.md. ``compute_model_cost()``
-        checks both sides of the rate card pair, so a hypothetical future entry
-        priced on only one of input/output cannot be misclassified as fully
-        unpriced (or the reverse).
-
-        The warned-models set is scoped to this provider instance (not module
-        level), so it is naturally reset by constructing a new ``BatchProvider``
-        rather than needing an explicit reset hook.
+        A model the rate card does not recognize yields ``(0, CostSource.UNKNOWN)`` and is logged: an unnoticed $0 is a
+        budget blind spot (docs/model-selection-risk-assessment.md, R6).
         """
         resolved = resolve_model_alias(model)
         cost, cost_source = compute_model_cost(resolved, input_tokens, output_tokens)
