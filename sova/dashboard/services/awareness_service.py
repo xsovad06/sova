@@ -169,10 +169,9 @@ def _expiry_days(project_dir: Path | None) -> int:
 async def dismiss_item(project_dir: Path | None, item_id: str) -> None:
     """Hide an awareness item from this project's briefings for `awareness.dismiss_expiry_days`.
 
-    Writes the item's DismissedItem row (or moves an existing row's timestamps forward) and, in the same
-    transaction, deletes every expired row, so the table holds about one expiry window of dismissals. The write
-    goes to the project's own database, so a dismissal never hides the same id in another project. Raises
-    SQLAlchemyError, OSError or ProjectNotResolvedError when the write fails.
+    Writes or renews the item's DismissedItem row and deletes every expired one in the same transaction. In the
+    project's own database, so a dismissal never hides the same id in another project. Raises SQLAlchemyError, OSError
+    or ProjectNotResolvedError when the write fails.
     """
     key = _project_key(project_dir)
     known = _known_items.get(key, {})
@@ -238,11 +237,8 @@ def serialize_briefing(
 ) -> dict[str, Any]:
     """Serialize a briefing to JSON, omitting the items whose ids are in `dismissed`.
 
-    `display_names` maps a provider's config key to its human label so status
-    badges can render "Google Calendar" instead of the raw `gcal` key.
-    `ProviderStatus` carries only the key, so the mapping is supplied by the
-    caller, which still holds the provider instances. `dismissed` holds the
-    ids of the project's unexpired dismissals (`get_briefing()` reads them).
+    `display_names` maps a provider's config key to its label ("Google Calendar", not `gcal`); the caller supplies it
+    because `ProviderStatus` carries only the key.
     """
     names = display_names or {}
     return {

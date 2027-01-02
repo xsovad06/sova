@@ -1,10 +1,8 @@
 """MCP server configuration management for .mcp.json and .claude/settings.json.
 
-The Claude Code CLI reads project-scope MCP servers from ``<project>/.mcp.json``
-(an ``mcpServers`` map); an ``mcpServers`` key inside ``.claude/settings.json``
-is ignored.  Approval of ``.mcp.json`` servers is persisted in settings.json's
-``enabledMcpjsonServers`` list, which headless agents need since they never see
-the interactive approval prompt.
+The Claude Code CLI reads project-scope servers only from ``<project>/.mcp.json`` and ignores an ``mcpServers`` key in
+``.claude/settings.json``. Their approval is that file's ``enabledMcpjsonServers`` list, which headless agents need
+since they never see the approval prompt.
 """
 
 from __future__ import annotations
@@ -22,10 +20,9 @@ if TYPE_CHECKING:
     from sova.config.models import AtlassianMCPConfig
 
 log = get_logger(component="utils.mcp_config")
-# No warning in this module passes ``exc_info=True``: these frames hold the config being written
-# (``server_config``/``data``, which can inline an Atlassian token) or the raw file text (``json.loads``), and a
-# renderer that shows frame locals (rich's, outside the fallback configured in ``sova/utils/logging.py``) would
-# print them. The exception's own message names the cause without those values.
+# No warning in this module passes ``exc_info=True``: these frames hold the config being written, which can inline an
+# Atlassian token, and a renderer that shows frame locals would print it. The exception's own message names the cause
+# without it.
 
 MCP_JSON_FILENAME = ".mcp.json"
 ATLASSIAN_MCP_NAME = "atlassian-mcp"
@@ -35,11 +32,8 @@ ATLASSIAN_TOKEN_ENV = "SOVA_MCP_ATLASSIAN_TOKEN"
 class MCPWriteResult(str, Enum):
     """Outcome of an attempted write to a project's MCP server config.
 
-    Callers that gate a security-sensitive follow-up (like approving the
-    server in settings.json) on this result must treat CHANGED and UNCHANGED
-    as "a verified matching entry exists" and ERROR as "do not proceed":
-    collapsing all three into a bool previously let a malformed-JSON or
-    write-failure case still get approved.
+    CHANGED and UNCHANGED mean "a verified matching entry exists", ERROR "do not proceed". Never collapse them into a
+    bool: a failed write would then still get the server approved in settings.json.
     """
 
     CHANGED = "changed"
@@ -74,10 +68,8 @@ def _read_json_dict(path: Path) -> dict[str, Any] | None:
 def _write_json_dict(path: Path, data: dict[str, Any], *, private: bool = False) -> bool:
     """Write a JSON object, optionally restricting the file to owner-only (0600).
 
-    When private, content is written to a mode-0600 temp file in the same
-    directory and moved into place, so a credential-bearing entry is never
-    briefly readable at the destination path under the process umask (or the
-    file's prior, looser permissions) before ``chmod`` runs.
+    *private* writes a mode-0600 temp file and moves it into place: a ``chmod`` after the write would leave a credential
+    readable at the destination for a moment.
     """
     content = json.dumps(data, indent=2) + chr(10)
     try:
@@ -118,20 +110,12 @@ def inject_mcp_server(
     *,
     private: bool = False,
 ) -> MCPWriteResult:
-    """Add or update a server entry in ``<project_dir>/.mcp.json``.
+    """Add or update a server entry in ``<project_dir>/.mcp.json``, keeping every other one.
 
-    Uses read-modify-write so unrelated user entries survive.  An entry whose
-    config already matches is left alone; a changed config (rotated token, new
-    URL, different toolsets) is overwritten, so re-running ``sova install``
-    after a settings change actually propagates it.
+    A changed config (rotated token, new URL) overwrites the entry, so re-running ``sova install`` after a settings
+    change propagates it. Set *private* when the config embeds a credential: the file is then restricted to its owner.
 
-    Set ``private`` when the config embeds a credential: the file is then
-    restricted to owner read/write.
-
-    Returns CHANGED when the file was written, UNCHANGED when the entry
-    already matched, ERROR when the file could not be read or written (in
-    which case no verified entry exists, so the caller must not approve the
-    server in settings.json).
+    On ERROR no verified entry exists, so the caller must not approve the server in settings.json.
     """
     path = mcp_json_path(project_dir)
 
@@ -160,10 +144,7 @@ def inject_mcp_server(
 
 
 def remove_mcp_server(project_dir: Path, server_name: str) -> bool:
-    """Remove a server entry from ``<project_dir>/.mcp.json``.
-
-    Deletes the file when it is left with no servers and no other keys, so an
-    uninstall does not leave an empty ``.mcp.json`` behind.
+    """Remove a server entry from ``<project_dir>/.mcp.json``, and the file when nothing else is left in it.
 
     Returns True if a server was removed, False if not found or error.
     """
@@ -172,10 +153,7 @@ def remove_mcp_server(project_dir: Path, server_name: str) -> bool:
 
 
 def remove_settings_mcp_server(claude_dir: Path, server_name: str) -> bool:
-    """Remove a legacy ``mcpServers`` entry from ``.claude/settings.json``.
-
-    SOVA wrote MCP servers there before they were moved to ``.mcp.json`` (where
-    the Claude CLI actually reads them); this cleans up those stale entries.
+    """Remove a stale ``mcpServers`` entry from ``.claude/settings.json``, where SOVA once wrote them.
 
     Returns True if a server was removed, False if not found or error.
     """
@@ -213,14 +191,8 @@ def _remove_server_entry(path: Path, server_name: str, *, delete_when_empty: boo
 def set_project_mcp_approval(claude_dir: Path, server_name: str, *, approved: bool) -> MCPWriteResult:
     """Add or drop ``server_name`` in settings.json's ``enabledMcpjsonServers``.
 
-    Servers declared in ``.mcp.json`` stay pending until approved, and a headless
-    agent never sees the approval prompt, so the approval has to be persisted in
-    settings.json for the sidecar to be usable by agents.
-
-    Returns CHANGED when settings.json was written, UNCHANGED when the approval
-    state already matched, ERROR when settings.json could not be read or
-    written (in which case the sidecar may still be unusable by headless
-    agents even though its `.mcp.json` entry is in place).
+    A headless agent never sees the approval prompt, so the approval has to be stored. On ERROR the server may be
+    unusable by agents although its ``.mcp.json`` entry is in place.
     """
     settings_path = claude_dir / "settings.json"
 
@@ -254,10 +226,8 @@ def set_project_mcp_approval(claude_dir: Path, server_name: str, *, approved: bo
 def atlassian_token_inlined(cfg: AtlassianMCPConfig) -> bool:
     """Whether the built config embeds the literal token rather than a placeholder.
 
-    A token that came from ``SOVA_MCP_ATLASSIAN_TOKEN`` is already in the
-    environment, so it is referenced rather than copied onto disk.  ``cfg.token``
-    resolves from that same env var (Pydantic Settings prefix), which is why the
-    two are compared instead of just checking whether the config value is set.
+    ``cfg.token`` also resolves from ``SOVA_MCP_ATLASSIAN_TOKEN``, so the two are compared: a token already in the
+    environment is referenced, never copied onto disk.
     """
     if not cfg.token:
         return False
@@ -267,14 +237,11 @@ def atlassian_token_inlined(cfg: AtlassianMCPConfig) -> bool:
 def build_atlassian_mcp_server_config(cfg: AtlassianMCPConfig, *, inline_token: bool = True) -> dict[str, Any]:
     """Build the ``.mcp.json`` entry for the mcp-atlassian sidecar (Confluence + Jira).
 
-    Credentials are passed as env vars for the child process, not baked into the
-    command line. Only the URLs the caller configured get their matching auth
-    env vars, since mcp-atlassian treats an unset URL as "product disabled".
+    Credentials are env vars of the child, never on its command line. Only a configured URL gets its auth variables,
+    since mcp-atlassian treats an unset URL as "product disabled".
 
-    When the token is unset or supplied through the environment, a
-    ``${SOVA_MCP_ATLASSIAN_TOKEN}`` placeholder is emitted instead of a literal:
-    the Claude CLI expands it at launch, keeping the secret out of the on-disk
-    config entirely. *inline_token* False always emits the placeholder.
+    Without a literal token, or with *inline_token* False, the entry holds a ``${SOVA_MCP_ATLASSIAN_TOKEN}`` placeholder
+    the Claude CLI expands at launch, which keeps the secret off disk.
     """
     token = cfg.token if inline_token and atlassian_token_inlined(cfg) else f"${{{ATLASSIAN_TOKEN_ENV}}}"
     env: dict[str, str] = {"READ_ONLY_MODE": "true" if cfg.read_only else "false"}
@@ -296,13 +263,10 @@ def build_atlassian_mcp_server_config(cfg: AtlassianMCPConfig, *, inline_token: 
 
 
 def atlassian_config_problems(cfg: AtlassianMCPConfig) -> list[str]:
-    """Return human-readable reasons the Atlassian sidecar cannot be configured.
+    """Return human-readable reasons the Atlassian sidecar cannot be configured; empty when it can start.
 
-    An empty list means the config is complete enough to launch.  Writing an
-    entry that is missing a URL or credentials produces a sidecar that fails to
-    start with no SOVA-side signal, so the install path checks first.  Non-HTTPS
-    URLs are rejected too: the sidecar forwards the PAT or API token alongside
-    the URL, so a plain-HTTP endpoint would send credentials in cleartext.
+    Checked before the entry is written, since an incomplete one fails to start with no sign on SOVA's side. A URL must
+    be HTTPS: the sidecar sends the token with it.
     """
     problems: list[str] = []
 
@@ -322,10 +286,8 @@ def atlassian_config_problems(cfg: AtlassianMCPConfig) -> list[str]:
 def agent_mcp_config(cfg: AtlassianMCPConfig) -> tuple[str, dict[str, str]] | None:
     """The Atlassian sidecar for a spawned agent as (``--mcp-config`` JSON, environment it needs).
 
-    None when it is off or could not start.
-
-    The JSON goes on the agent's command line, which any process on the machine can read, so it names the token
-    only as a placeholder the Claude CLI expands. The token itself travels in the agent's environment.
+    None when it is off or could not start. The JSON goes on the command line, which any process on the machine can
+    read, so it names the token only as a placeholder; the token travels in the agent's environment.
     """
     if not cfg.enabled:
         return None

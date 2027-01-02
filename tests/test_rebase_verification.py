@@ -1,9 +1,7 @@
 """Tests for post-resolution conflict verification in sova/git/rebase.py.
 
-Covers issue #965: the single-model resolution path trusted the LLM's own
-report that it had resolved and staged every conflicted file. Git-level checks
-alone cannot catch a file that was staged with conflict markers still inside
-it, so a bad resolution could be committed and reported as a successful rebase.
+The resolution path trusted the model's own report that it had staged every conflicted file, and git alone cannot catch
+one staged with conflict markers still inside.
 """
 
 from __future__ import annotations

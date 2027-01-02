@@ -1,12 +1,6 @@
-"""Output persistence: write and read agent output via the database.
+"""Output persistence: write and read agent output via the database (the ``output_lines`` table).
 
-Each agent run's output lines are stored in the ``output_lines`` table,
-keyed by ``task_run_id``.  The ``OutputWriter`` buffers lines in memory
-and bulk-inserts them on flush (threshold, timer or explicit close).
-
-For live-streaming of active agents the dashboard uses the in-memory
-``AgentState.output_lines`` deque. This module handles only the
-durable persistence layer that survives process restarts.
+Only the durable layer that survives a restart; the dashboard streams a live agent from ``AgentState.output_lines``.
 """
 
 from __future__ import annotations
@@ -43,13 +37,9 @@ FULL_CHECK_LINE_PREFIX = "Full check: "
 class OutputWriter:
     """Buffered writer that persists output lines to the database.
 
-    A line's ``created_at`` is the moment ``write_line()`` received it, not the moment its batch was
-    flushed. Lines flush when the buffer reaches the threshold, ``flush_interval`` seconds after a line is
-    buffered while the writer is open, and on ``close()``.
-
-    The timed flush is a loop ``call_later`` handle, not a sleeping task: a task exists only while a timed
-    flush runs, so an idle or never-closed writer leaves no pending task behind for anything that drains
-    the loop's tasks (an agent exit, a test) to wait on.
+    A line's ``created_at`` is the moment ``write_line()`` received it. Lines flush at the threshold, ``flush_interval``
+    seconds after one is buffered, and on ``close()``. The timed flush is a loop ``call_later`` handle, not a sleeping
+    task, so an idle or never-closed writer leaves nothing for a caller that drains the loop's tasks to wait on.
     """
 
     def __init__(
@@ -176,18 +166,13 @@ class OutputWriter:
 
         insert_task = asyncio.ensure_future(self._insert(records))
         try:
-            # Shielded: cancellation must never abandon an in-flight transaction.
-            # An agent exit cancels this task, and a connection dropped between
-            # INSERT and COMMIT keeps SQLite's write lock forever, which bricks
-            # the whole project database for every other writer.
+            # Shielded: a connection dropped between INSERT and COMMIT keeps SQLite's write lock forever, which bricks
+            # the whole project database (docs/architecture/db-cancelled-transaction.md).
             await asyncio.shield(insert_task)
         except asyncio.CancelledError:
-            # Two different cancellations reach here and need opposite handling.
-            # If our own task was cancelled (an agent exiting), the shielded
-            # insert keeps running to completion, so re-buffering would
-            # duplicate the rows it is about to commit. If the insert itself
-            # was cancelled before writing, nothing landed and the lines must
-            # be kept. task.cancelling() tells the two apart.
+            # Our own task was cancelled: the shielded insert still commits, and keeping the lines would duplicate them.
+            # The insert itself was cancelled: nothing landed, so the lines are kept. task.cancelling() tells the two
+            # apart.
             task = asyncio.current_task()
             if task is None or task.cancelling() == 0:
                 self._buffer = lines_to_flush + self._buffer
@@ -210,11 +195,8 @@ class OutputWriter:
     ) -> Callable[[asyncio.Task], None]:
         """Build a done-callback that recovers a detached insert's failure.
 
-        Runs after this writer's own flush() has already returned (or raised)
-        following cancellation, so it must not assume the buffer is in the
-        same shape it left it in. Re-buffer the text only: line numbers are
-        allocated inside ``_insert()``'s locked transaction, so the retry takes
-        the next free number and neither duplicates nor leaves a gap.
+        It runs after flush() returned, so the buffer may have changed. Only the text goes back: ``_insert()`` allocates
+        the line numbers, so the retry neither duplicates one nor leaves a gap.
         """
 
         def _on_done(task: asyncio.Task) -> None:
@@ -236,12 +218,9 @@ class OutputWriter:
     async def _insert(self, records: list) -> None:
         """Persist *records* in one transaction (must run to completion).
 
-        A dashboard-spawned pipeline run has two writers on one ``task_run_id`` (the engine's, in the
-        ``sova run --run-id`` process, and the dashboard's), each counting line numbers from its own memory.
-        The run's write lock is taken first, then the stored maximum is read in the same transaction and the
-        batch is numbered from the next free number (the locked transaction is the only source of numbers), so
-        concurrent flushes from two processes can never store the same ``line_number`` and a failed batch
-        leaves no gap.
+        A dashboard-spawned run has two writers on one ``task_run_id``, the engine's and the dashboard's, in two
+        processes. So the run's write lock comes first and the numbers are taken from the stored maximum in the same
+        transaction: the two can never store the same ``line_number`` (docs/architecture/output-stream-json-lines.md).
         """
         from sqlalchemy import func, select, text
 
@@ -391,13 +370,11 @@ async def cleanup_old_step_executions(
 ) -> int | None:
     """Delete the step rows of finished runs that ended more than *retention_days* ago.
 
-    Walks the eligible runs that still have step rows in id order, *batch_size* runs per committed transaction, so
-    one sweep never holds a long SQLite write lock and no batch re-reads the runs an earlier one finished. Before a
-    run's rows go, the names of its completed steps are added to its ``assessment_json`` under
-    ``PRUNED_COMPLETED_STEPS_KEY``, which ``sova run --resume`` reads alongside the remaining rows.
+    Commits after every *batch_size* runs, so one sweep never holds a long SQLite write lock. The names of a run's
+    completed steps are first added to its ``assessment_json`` under ``PRUNED_COMPLETED_STEPS_KEY``, which
+    ``sova run --resume`` reads.
 
-    Returns the number of deleted rows, or None when the sweep failed (rows deleted by earlier batches stay
-    deleted).
+    Returns the number of deleted rows, or None when the sweep failed (what earlier batches deleted stays deleted).
     """
     from sqlalchemy import exists, select
 

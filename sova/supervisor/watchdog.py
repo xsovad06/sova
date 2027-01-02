@@ -1,12 +1,8 @@
 """Agent watchdog: detects stuck, zombie, and bypassed agent processes.
 
-Runs as a background asyncio task inside the dashboard lifespan.
-Periodically scans active TaskRun records, detects five anomaly types
-(pipeline not adopted, no output, step timeout, zombie process, memory
-pressure), and takes corrective action (warn via feed event, kill via stop_agent).
-
-A killed run is closed by _wait_and_finalize() (sova/runs/finalize.py); the
-watchdog never restarts one.
+A background task in the dashboard lifespan. It scans active TaskRun records for five anomalies (pipeline not adopted,
+no output, step timeout, zombie process, memory pressure) and warns or kills via stop_agent. It never restarts a run;
+_wait_and_finalize() closes a killed one.
 """
 
 from __future__ import annotations
@@ -458,12 +454,9 @@ class AgentWatchdog:
     def _check_memory_pressure(self, active_runs: list[TaskRun]) -> WatchdogFinding | None:
         """Check the shared memory verdict against ``[memory_guard]`` while agents run.
 
-        Runtime counterpart to the pre-spawn memory_pressure gate (see
-        ``sova.supervisor.gates.memory_pressure``): that gate only ever
-        evaluates a new spawn, so pressure that builds up while several
-        agents are already running goes unnoticed until something else acts
-        on it. Fails open (returns None) when available memory cannot be read
-        and the operating system reports no critical pressure.
+        The pre-spawn gate (``sova.supervisor.gates.memory_pressure``) only evaluates a new spawn, so pressure that
+        builds up while agents run would go unnoticed. Fails open when available memory cannot be read and the operating
+        system reports no critical pressure.
         """
         guard = self._memory_guard
         if not guard.enabled:

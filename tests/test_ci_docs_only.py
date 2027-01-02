@@ -1,48 +1,23 @@
-"""Tests for what CI runs on which event: the documentation-only skip (issues #857, #1005) and the selected
-tests of a pull request push against the whole suite a label starts (issue #1746).
+"""Tests for what CI runs on which event: the documentation-only skip, and selected tests against the whole suite.
 
-These tests guard the contract that keeps a documentation change from
-re-running the expensive CI suite while still satisfying the required status
-checks in the main-protection ruleset. They assert on the raw
-workflow/command/script text (no YAML dependency for the structural checks) so
-they run under the plain dev extras.
+Structural checks assert on the raw workflow, command and script text, so they run under the plain dev extras; the
+decision steps are executed against a stubbed `gh`.
 
-The optimization has two layers, and the second is what makes it useful:
-
-1. whole-pull-request: every file the PR touches is markdown. This alone never
-   fires on a code-carrying PR, because the PR diff still holds the code that
-   was pushed earlier.
-2. delta-since-last-green: every file changed since the most recent successful
-   run of this workflow on this branch is markdown. This is what makes a
-   documentation push on top of already-green code free.
-
-sonarcloud.yml no longer runs this detector itself (issue #1187): it triggers
-on ci.yml's own `workflow_run` completion and reuses the `coverage-xml`
-artifact ci.yml's `python-test` job already produced, rather than
-re-running the suite a second time just to get `sonar.python.coverage.reportPaths`
-input. Its own tests below guard that wiring: PR resolution from the head
-commit (not the empty-for-forks `workflow_run.pull_requests`), the explicit
-Checks API report against `workflow_run.head_sha` (not the job's own
-auto-status check, which would land on the wrong commit), and the single
-terminal reporter that completes that check for every outcome (coverage
-present, CI succeeded but skipped tests, CI did not succeed, or an
-unexpected failure in a step above).
+The skip has two layers: every file of the PR is markdown, or every file changed since the last successful run on this
+branch is. Only the second makes a documentation push on top of green code free. sonarcloud.yml does not run the
+detector: it starts on ci.yml's `workflow_run` and reuses its `coverage-xml` artifact.
 
 Invariants protected:
 
-* the required check "Python Tests" is reported only by a run of the whole suite, whatever the detector or the
-  test selector answers; every other pull request run is named "Python Tests (selected)"
+* the required check "Python Tests" is reported only by a run of the whole suite; every other pull request run is named
+  "Python Tests (selected)"
 * the detector classifies paths correctly and fails open on every bad input
-* ci.yml gates only its expensive steps on the detector, so required jobs
-  still run and report success, and python-test runs on push to main
-  too so sonarcloud.yml's workflow_run trigger always has an artifact to
-  consume
-* sonarcloud.yml never re-executes CI code, only consumes its artifact and
-  reports a check against the correct head SHA
-* `/integrate-pr` never pushes on its own account (a push there spends a CI
-  cycle on an otherwise-ready PR and delays the merge by the length of the suite)
-* `/address-pr` captures documentation and knowledge BEFORE its squash, so the
-  content rides the push that branch makes anyway
+* ci.yml gates only its expensive steps on the detector, so required jobs still report success, and python-test runs on
+  a push to main too, so sonarcloud.yml always has an artifact
+* sonarcloud.yml never re-executes CI code, resolves the PR from the head commit (`workflow_run.pull_requests` is empty
+  for forks) and completes one check on `workflow_run.head_sha` for every outcome
+* `/integrate-pr` never pushes on its own account: that spends a CI cycle on a ready PR
+* `/address-pr` captures documentation and knowledge BEFORE its squash, so it rides that push
 """
 
 from __future__ import annotations
@@ -202,12 +177,10 @@ def _between(text: str, start_marker: str, end_marker: str) -> str:
 
 
 def _job_block(workflow_text: str, job_key: str) -> str:
-    """Return the text of a single job block keyed by its YAML id.
+    """Return the text of a single job block keyed by its YAML id, up to the next 2-space-indented key.
 
-    A job block runs from `  <job_key>:` up to the next top-level job: any line
-    with a 2-space-indented YAML key. The terminator matches the key itself, not
-    a trailing colon, so `  python-test:  # gated` (a key with a trailing
-    comment) still ends the previous block instead of being absorbed into it.
+    The terminator matches the key, not a trailing colon, so a key with a trailing comment still ends the block before
+    it.
     """
     lines = workflow_text.splitlines()
     start = None
@@ -290,12 +263,9 @@ def _resolve_baseline_verdict(
 ) -> dict[str, str]:
     """Execute the baseline-verdict step against a stubbed `gh`, return its outputs.
 
-    `runs_json`/`check_runs_json` are the JSON bodies the stub prints for the
-    "ci.yml/runs" and "check-runs" calls respectively; pass the literal string
-    "FAIL" (the default) to make that call exit non-zero, modeling a GitHub
-    outage. The stub also records every invocation's argv so the test can
-    assert the runs lookup is a real GET, not a POST sent to a GET-only
-    endpoint (the defect that made this step inert, PR #1218/#1187 review).
+    `runs_json`/`check_runs_json` are what the stub prints for the "ci.yml/runs" and "check-runs" calls; "FAIL" (the
+    default) makes that call exit non-zero, a GitHub outage. The stub records every argv, so a test can assert that the
+    runs lookup is a GET: a POST made this step inert once.
     """
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
@@ -346,11 +316,8 @@ def _resolve_baseline_verdict(
 def _report_check_result(script: str, env_overrides: dict[str, str], tmp_path: Path) -> str | None:
     """Execute the terminal "Report check result" step against a stubbed `gh`.
 
-    Returns the `conclusion` value passed to the Checks API PATCH call, or
-    None if `gh` was never invoked. The stub always succeeds, so this pins the
-    if/elif ordering behaviourally: a reordered or inverted branch changes
-    which conclusion is recorded, unlike a substring assertion over the
-    surrounding text.
+    Returns the `conclusion` passed to the Checks API, or None when `gh` was never invoked, so the if/elif order is
+    pinned by behaviour.
     """
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
@@ -482,10 +449,7 @@ class TestDetectorScript:
     def test_pagination_failure_discards_partial_page_list(self, tmp_path: Path) -> None:
         """A page printed before pagination fails must not count as the full list.
 
-        `gh api --paginate` can print a complete first page and then fail on a
-        later one (rate limit, network blip). If that partial output survived,
-        a docs-only first page would mask a code-carrying page the failed
-        request never reached, wrongly granting a skip.
+        A docs-only first page would mask a code-carrying page the failed request never reached, and grant a skip.
         """
         fake_gh = tmp_path / "gh"
         fake_gh.write_text("#!/bin/sh\necho README.md\nexit 1\n")
@@ -506,11 +470,7 @@ class TestDetectorScript:
     def test_mode_only_change_is_not_identical(self, tmp_path: Path) -> None:
         """A permission-only change must not be masked by a matching blob sha.
 
-        A path whose content is byte-identical between the baseline and head
-        trees but whose file mode changed (e.g. `chmod +x` on a `.sh` file) is
-        a real change. Comparing on (path, blob sha) alone cannot see it, since
-        both trees report the same sha for that path; the mode has to be part
-        of the compared identity.
+        `chmod +x` leaves the sha of a path the same in both trees, so the mode has to be part of the compared identity.
         """
         script_path = ".github/scripts/detect-code-changes.sh"
         baseline_tree = json.dumps(
@@ -702,15 +662,10 @@ class TestDetectorScript:
         assert skipping == {"docs-only-pr", "docs-only-delta", "identical"}
 
     def test_delta_compares_trees_not_commit_topology(self) -> None:
-        """Documentation reaches a branch as an amend, which is a SIBLING.
+        """Documentation reaches a branch as an amend, which is a SIBLING of the tested commit, not a descendant.
 
-        `git commit --amend` plus a force-push produces a commit with the same
-        parent as the one that was tested, not a descendant. Every
-        commit-topology test therefore reports "diverged" on exactly the case
-        this optimization exists to catch, and the compare API (always
-        three-dot, so it walks back to the merge base) reports the whole
-        amended commit rather than what the amend changed. Only a tree
-        comparison answers the real question.
+        Every commit-topology test reports "diverged" on exactly that case, and the compare API walks back to the merge
+        base and reports the whole amended commit. Only a tree comparison answers the question.
         """
         text = DETECTOR.read_text()
         assert "git/trees/${sha}?recursive=1" in text
@@ -740,11 +695,8 @@ class TestDetectorScript:
     def test_uses_api_not_local_git(self) -> None:
         """The script must not read a working tree.
 
-        Its caller fetches just this one file from the base branch rather than
-        checking the repository out, which only works while every lookup goes
-        through the API. Reading the workspace would also make it unsafe to
-        reuse from a secret-holding workflow, where the checkout is
-        fork-controlled content.
+        Its caller fetches only this file from the base branch, and in a workflow that holds secrets the checkout would
+        be fork-controlled content.
         """
         text = DETECTOR.read_text()
         assert "git diff" not in text
@@ -1206,12 +1158,10 @@ class TestCIWorkflowGate:
         assert len({group(opened), group(labeled, run_id="1"), group(labeled, run_id="2")}) == 3
 
     def test_python_test_checks_out_the_pr_head_not_the_merge_commit(self, ci_text: str) -> None:
-        """Coverage must be measured on the revision SonarCloud analyzes.
+        """Coverage must be measured on the revision SonarCloud analyzes, the PR head.
 
-        sonarcloud.yml analyzes workflow_run.head_sha (the PR head), while the
-        default `pull_request` checkout is the synthetic merge commit.
-        Measuring on the merge tree and reporting against the head tree hands
-        Sonar line numbers from a revision it never analyzed.
+        The default `pull_request` checkout is the merge commit, whose line numbers belong to a revision Sonar never
+        sees.
         """
         block = _job_block(ci_text, "python-test")
         assert "ref: ${{ github.event.pull_request.head.sha || github.sha }}" in block
@@ -1219,11 +1169,8 @@ class TestCIWorkflowGate:
     def test_coverage_artifact_is_published_on_every_run(self, ci_text: str) -> None:
         """The docs-only path uploads a marker instead of skipping the upload.
 
-        sonarcloud.yml has to tell "CI deliberately produced no coverage" from
-        "the artifact could not be downloaded", and a missing artifact cannot
-        distinguish them. The upload is restricted to one matrix leg (so two
-        legs cannot race to publish the same artifact name), but that gate
-        must be the matrix leg, never the detector's verdict.
+        sonarcloud.yml has to tell "CI deliberately produced no coverage" from "the artifact could not be downloaded".
+        The upload is gated on one matrix leg, so two cannot publish the same name, never on the detector's verdict.
         """
         upload = _step(ci_text, "python-test", "Upload coverage report")
         assert upload["if"] == "matrix.coverage", "only the leg that measured coverage uploads it"
@@ -1716,10 +1663,8 @@ class TestSonarCloudWorkflowGate:
     def test_reports_via_checks_api_against_correct_head_sha(self, sonar_text: str) -> None:
         """The automatic job-status check would land on the wrong commit.
 
-        Because this runs as a different workflow than the PR's own checks,
-        the required "SonarCloud Analysis" check must be created and
-        completed explicitly via the Checks API, targeting
-        workflow_run.head_sha, not left to GitHub's automatic job check.
+        This runs as another workflow than the PR's checks, so the required "SonarCloud Analysis" check is created and
+        completed through the Checks API on workflow_run.head_sha.
         """
         assert "checks: write" in sonar_text
         assert 'repos/${REPO}/check-runs" -X POST' in sonar_text
@@ -1730,13 +1675,9 @@ class TestSonarCloudWorkflowGate:
     def test_pending_check_is_the_very_first_step(self, sonar_text: str) -> None:
         """Every outcome must complete the check; none may leave it unreported.
 
-        "Before any conditional step" is not enough. The terminal reporter is
-        gated on this step's output, so a step that ran AHEAD of it and failed
-        would abort the job with no check created at all, which blocks the PR
-        on "Expected: waiting for status" exactly as surely as a check left
-        pending. It therefore has to be the first step, not merely an early
-        one: the PR-resolution step it used to sit behind calls `gh api` and
-        can fail.
+        The terminal reporter is gated on this step's output: a step ahead of it that failed would end the job with no
+        check at all, which blocks the PR as surely as a pending one. So it has to be the first step, not merely an
+        early one.
         """
         steps = re.findall(r"^      - (?:name|uses): (.+)$", sonar_text, re.MULTILINE)
         assert steps[0] == "Create pending check run", f"first step is {steps[0]!r}"
@@ -1754,10 +1695,8 @@ class TestSonarCloudWorkflowGate:
     def test_job_name_does_not_shadow_the_required_check_name(self, sonar_text: str) -> None:
         """GitHub auto-creates a check run named after the job.
 
-        On a push to main that automatic check lands on the same commit as the
-        explicit one. Sharing the name would put two same-named checks on one
-        commit, and because the scan runs under continue-on-error the
-        automatic one reports success even when the quality gate failed.
+        On a push to main it lands on the same commit as the explicit one, and under continue-on-error it reports
+        success even when the quality gate failed.
         """
         job_name = re.search(r"^    name: (.+)$", sonar_text, re.MULTILINE)
         assert job_name is not None
@@ -1766,10 +1705,8 @@ class TestSonarCloudWorkflowGate:
     def test_scanner_host_is_pinned_not_read_from_the_workspace(self, sonar_text: str) -> None:
         """The workspace is fork content on a fork PR.
 
-        The scanner reads `sonar-project.properties` out of it, so a
-        `sonar.host.url` planted there would redirect the authenticated
-        analysis upload and hand SONAR_TOKEN to that host. The action puts an
-        explicit SONAR_HOST_URL on the scanner command line, which wins.
+        A `sonar.host.url` in its `sonar-project.properties` would send the authenticated upload, and SONAR_TOKEN, to
+        that host. An explicit SONAR_HOST_URL goes on the scanner's command line, which wins.
         """
         assert "SONAR_HOST_URL: https://sonarcloud.io" in sonar_text
 
@@ -1785,12 +1722,9 @@ class TestSonarCloudWorkflowGate:
     def test_push_triggered_scans_are_never_cancelled(self, sonar_text: str) -> None:
         """Two merges to main can have their CI runs finish out of order.
 
-        Cancelling the newer commit's scan because the older one's workflow_run
-        arrived late would leave main analyzed at the older tree and report a
-        non-success check for a commit that was never scanned. The pre-
-        workflow_run version exempted push for this reason; the exemption now
-        reads the ORIGINAL event off the workflow_run payload, since
-        github.event_name is always "workflow_run" here.
+        Cancelling the newer commit's scan because the older one's workflow_run arrived late would leave main analyzed
+        at the older tree. The exemption reads the original event off the payload, since github.event_name is always
+        "workflow_run" here.
         """
         assert "cancel-in-progress: ${{ github.event.workflow_run.event != 'push' }}" in sonar_text
         # cancel-in-progress alone still lets a newer pending run replace a pending one in the same group, so a
@@ -1802,11 +1736,8 @@ class TestSonarCloudWorkflowGate:
     def test_concurrency_group_is_keyed_on_the_head_repository_too(self, sonar_text: str) -> None:
         """head_branch is a bare branch name with no owner in it.
 
-        A fork PR from `someone/sova:main` would otherwise share a group with
-        this repo's own `main` push, and since every non-push run sets
-        cancel-in-progress, that fork's scan would cancel the push's. A
-        cancelled run reports the required check as `cancelled`, or leaves it
-        uncreated if it is cancelled before the first step runs.
+        A fork PR from `someone/sova:main` would share a group with this repository's own `main` push and cancel its
+        scan, which leaves the required check cancelled or uncreated.
         """
         group = re.search(r"^  group: (.+)$", sonar_text, re.MULTILINE)
         assert group is not None
@@ -1816,10 +1747,8 @@ class TestSonarCloudWorkflowGate:
     def test_pr_lookup_is_scoped_to_pull_request_runs(self, sonar_text: str) -> None:
         """commits/{sha}/pulls returns the MERGED PR for a default-branch commit.
 
-        Run unconditionally, every post-merge push to main resolved the PR
-        that had just been merged and was then analyzed with
-        -Dsonar.pullrequest.* parameters, decorating a closed PR instead of
-        updating main's own branch analysis.
+        Run unconditionally, a push to main was analyzed with -Dsonar.pullrequest.* parameters, decorating a closed PR
+        instead of updating main's own analysis.
         """
         block = _between(sonar_text, "- name: Resolve PR for this run's head commit", "- uses: actions/checkout@")
         assert (
@@ -2106,11 +2035,9 @@ class TestSonarCloudWorkflowGate:
     def test_undownloadable_artifact_is_reported_as_failure_not_success(self, sonar_text: str) -> None:
         """An unfetchable artifact is a scan that did not happen.
 
-        ci.yml publishes coverage-xml on EVERY run of python-test, carrying a
-        no-coverage.marker on the docs-only path, so a failed download can no
-        longer be the intended docs-only case: it is an expired, deleted or
-        unreachable artifact. Reporting it green passed the required check
-        with SonarCloud never having run.
+        ci.yml publishes coverage-xml on EVERY run of python-test (a no-coverage.marker on the docs-only path), so a
+        failed download is an expired, deleted or unreachable artifact. Reporting it green passed the required check
+        without SonarCloud having run.
         """
         block = _between(sonar_text, '"$ARTIFACT_OUTCOME" != "success"', 'elif [ "$COVERAGE_PRESENT"')
         assert "conclusion=failure" in block
@@ -2182,12 +2109,8 @@ class TestSonarCloudWorkflowGate:
     def test_docs_only_skip_is_justified_by_a_green_sonarcloud_run(self, sonar_text: str) -> None:
         """A SonarCloud skip must be justified by a green SonarCloud run, not a green CI run.
 
-        ci.yml's own baseline for the docs-only skip is the last successful
-        run of CI itself, which succeeds independently of the SonarCloud
-        quality gate. Without mirroring the baseline commit's own
-        "SonarCloud Analysis" check, a docs-only amend on top of a commit
-        whose quality gate failed would flip the required check green with
-        the scanner never consulted again.
+        CI succeeds independently of the quality gate, so a docs-only amend on top of a commit whose gate failed would
+        turn the required check green with the scanner never consulted.
         """
         assert "Resolve baseline verdict for docs-only skip" in sonar_text
         assert '[.check_runs[] | select(.name == "SonarCloud Analysis")]' in sonar_text
@@ -2272,12 +2195,9 @@ class TestSonarCloudWorkflowGate:
         expect_runs_get: bool,
         tmp_path: Path,
     ) -> None:
-        """Executed, not just pattern-matched (see the module docstring's rationale).
+        """Executed, not just pattern-matched: this step decides whether a documentation push can bypass a quality gate.
 
-        This is the step that decides whether a documentation-only push can
-        bypass a quality gate. Pinning only the substrings in the surrounding
-        text let both a `--jq --arg` syntax error and a GET-switched-to-POST
-        defect reach review with every test green (PR #1218 review).
+        Checks on substrings alone stayed green through a `--jq --arg` syntax error and a GET switched to a POST.
         """
         script = _step_script(sonar_text, "Resolve baseline verdict for docs-only skip")
         outputs = _resolve_baseline_verdict(script, tmp_path, runs_json=runs_json, check_runs_json=check_runs_json)
@@ -2342,15 +2262,7 @@ class TestSonarCloudWorkflowGate:
         expected: str,
         tmp_path: Path,
     ) -> None:
-        """Executed against the real branch ordering, not pattern-matched.
-
-        A substring assertion over a slice of the text (the prior approach)
-        cannot detect a reordered or inverted branch: moving the
-        COVERAGE_PRESENT branch above ARTIFACT_OUTCOME, for instance, still
-        contains every substring those tests look for. Running the step for
-        real against each point in the outcome matrix pins the ordering
-        behaviourally.
-        """
+        """Executed against the real branch ordering: a substring check cannot see a reordered or inverted branch."""
         script = _step_script(sonar_text, "Report check result")
         conclusion = _report_check_result(script, overrides, tmp_path)
         assert conclusion == expected, label
@@ -2408,14 +2320,8 @@ class TestIntegratePRDoesNotPush:
     ) -> None:
         """The documentation check must run BEFORE Phase 2's own push, not after it.
 
-        The first version of this fix put the fold-in in Phase 3, timed as
-        "before the Phase 2 push", but Phase 3 textually and procedurally
-        runs AFTER Phase 2, so that push has already gone out by the time
-        Phase 3 could act. Amending afterward only rewrote the local commit
-        and never reached the remote PR head that Phase 5 actually merges.
-        The fix moves the check into the Update subroutine's own step 7,
-        immediately before ITS push, so folding in is actually free rather
-        than impossible.
+        In Phase 3 that push has already gone out, so an amend there never reaches the PR head that Phase 5 merges. In
+        the Update subroutine's step 7, right before its push, folding in costs nothing.
         """
         text = request.getfixturevalue(fixture)
         step7 = text[text.index("7. **Before pushing") : text.index("### Phase 3:")]
@@ -2447,10 +2353,8 @@ class TestIntegratePRDoesNotPush:
     ) -> None:
         """The queue write must not assume CWD is the primary checkout.
 
-        Worktree isolation means CWD is usually a per-issue worktree, not the
-        primary checkout, and .claude/agent-control/ is not mirrored into
-        worktrees, so a bare relative path silently writes to (or reads from)
-        the wrong directory's queue file.
+        CWD is usually a per-issue worktree, into which .claude/agent-control/ is not mirrored, so a relative path names
+        another queue file.
         """
         text = request.getfixturevalue(fixture)
         assert "git rev-parse --git-common-dir" in text
@@ -2473,10 +2377,8 @@ class TestIntegratePRDoesNotPush:
     def test_state_file_path_is_absolute_everywhere(self, fixture: str, request: pytest.FixtureRequest) -> None:
         """No phase may read or write the state file with a bare relative path.
 
-        The Update subroutine can leave the agent's CWD in a per-issue
-        worktree, and .claude/agent-control/ is not mirrored into worktrees,
-        so any relative reference to integrate-pushed reads or writes a
-        different file than the one the other phases use.
+        The Update subroutine can leave CWD in a per-issue worktree, where integrate-pushed would be another file than
+        the one the other phases use.
         """
         text = request.getfixturevalue(fixture)
         assert "> .claude/agent-control/integrate-pushed" not in text
@@ -2511,16 +2413,9 @@ class TestIntegratePRDoesNotPush:
         assert "Never push unless GitHub refuses to merge the PR as it stands." in text
 
     def test_variants_stay_in_sync(self, integrate_sova_text: str, integrate_dist_text: str) -> None:
-        """Both copies must be byte-identical, matching the address-pr precedent.
+        """Both copies must be byte-identical: CodeRabbit reviews only commands/, so nobody sees drift in .claude/.
 
-        A substring-only check previously let real drift through: the SOVA
-        variant (the one that actually drives this repo's own pipeline) and
-        the distributable variant disagreed on CI-failure wording, JSON field
-        quoting, and the distributable variant was missing an entire
-        post-merge cleanup block (remote branch delete fallback, sova cleanup
-        --all). None of that is content that should differ between the two
-        copies. CodeRabbit reviews only commands/, so drift in the .claude/
-        variant goes undetected by human review too.
+        A substring check once let the two disagree on CI-failure wording and miss a whole cleanup block.
         """
         assert integrate_sova_text == integrate_dist_text
 
@@ -2569,11 +2464,7 @@ class TestAddressPRCapturesEarly:
     def test_step_cross_references_point_within_range(self, fixture: str, request: pytest.FixtureRequest) -> None:
         """A 'continue to Ne' cross-reference must name a step that exists.
 
-        Two stale references ("continue to 3e" and "Step 10 rebases
-        afterwards") shipped in the PR that added the own-PR guard, both
-        pointing one step short after a renumber, and both slipped past
-        `test_steps_are_numbered_contiguously`, which only checks the
-        numbering sequence itself, never what prose says about it.
+        Two pointed one step short after a renumber, which `test_steps_are_numbered_contiguously` cannot see.
         """
         text = request.getfixturevalue(fixture)
         max_step = len(re.findall(r"^(\d+)\. ", text, re.MULTILINE))
@@ -2591,12 +2482,8 @@ class TestAddressPRCapturesEarly:
     def test_variants_stay_in_sync(self, address_sova_text: str, address_dist_text: str, tmp_path: Path) -> None:
         """The rendered .claude/commands/ copy must match canonical once rendering is applied.
 
-        Byte-for-byte equality broke once address-pr.md started using the
-        provider-neutral {{ arguments }} placeholder and `name` workflow
-        cross-reference syntax (see sova.commands.templates): the installed
-        copy fills those in, canonical does not. Rendering canonical through
-        the real install_commands() path restores the actual invariant (no
-        drift beyond what rendering is expected to change).
+        Not byte for byte: canonical carries {{ arguments }} and workflow cross-references that install_commands() fills
+        in.
         """
         install_commands(get_canonical_dir(), tmp_path, self_config())
         rendered_dist = (tmp_path / "address-pr.md").read_text()
@@ -2702,12 +2589,8 @@ class TestCIFailureEvidenceHook:
     def test_project_hook_is_tried_before_falling_back(self, fixture: str, request: pytest.FixtureRequest) -> None:
         """GitHub Actions is not the only CI backend a project may run.
 
-        The project's own `.claude/scripts/ci-failures.sh` hook (mirroring
-        `prepush-check.sh`) is tried first. The GitHub Actions log read via
-        `gh run view --log-failed` is not removed: it stays as the second
-        tier, since GitHub Actions is still the common case and a project
-        with no hook must not lose it. `gh pr checks` name+link is the final,
-        last-resort tier.
+        The project's `.claude/scripts/ci-failures.sh` hook is tried first, then `gh run view --log-failed`, then the
+        name and link from `gh pr checks`.
         """
         text = request.getfixturevalue(fixture)
         hook_check = text.index(".claude/scripts/ci-failures.sh")

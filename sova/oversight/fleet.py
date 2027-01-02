@@ -1,10 +1,7 @@
 """Fleet insights service: cross-project aggregation from local SOVA databases.
 
-Reads ~/.config/sova/projects.json to discover registered projects, opens
-short-lived read-only async sessions to each project's SQLite database, runs
-aggregation queries, and merges results in Python. Entirely read-only: no
-writes, no migrations. The oversight agent reads it for slot accounting, and the
-dashboard's Fleet Insights page presents it.
+Opens short-lived read-only sessions to every registered project's SQLite database and merges the results in Python. The
+oversight agent reads it for slot accounting, the dashboard's Fleet Insights page presents it.
 """
 
 from __future__ import annotations
@@ -40,10 +37,8 @@ _NUMERIC_RE = re.compile(r"\b\d+\b")
 def _normalize_error(message: str) -> str:
     """Normalize an error message for failure clustering.
 
-    Replaces variable parts (UUIDs, hex IDs, file paths, numeric IDs) with
-    placeholders so semantically identical failures with different identifiers
-    cluster together. Takes only the first line to strip stack traces.
-    Regex order: UUID before generic hex to prevent partial UUID matches.
+    UUIDs, hex IDs, file paths and numbers become placeholders, so the same failure with other identifiers clusters
+    together. UUID goes before generic hex, or part of one would match first.
     """
     msg = message.split("\n")[0].strip()
     msg = _UUID_RE.sub("<UUID>", msg)

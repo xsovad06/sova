@@ -1,18 +1,10 @@
 """Guards against .claude/commands/ drifting from the canonical commands/ templates.
 
-This repository is both the canonical source of the distributable slash commands
-and a sync target for them. `commands/*.md` carry `{{ var }}` placeholders;
-`.claude/commands/` holds the rendered copy Claude Code loads, and Claude Code has
-no templating, so an unrendered `{{ check_cmd }}` reaches the agent verbatim.
-
-Before issue #1088 the rendered tree was hand-maintained: seven commands shipped a
-literal `{{ check_cmd }}`, and five had content that existed on only one side. A
-later `sova commands sync` overwrote that drift, leaving the primary checkout dirty;
-`ensure_claude_artifacts()` mirrored the dirt into every worktree, where
-`RearrangeCommitsStep`'s gate read it as the agent's own uncommitted work and paused
-the run. These tests fail with an instruction to run `make commands-render` rather
-than regenerating anything themselves: the rendered tree is a checked-in build
-artifact, and CI must not silently rewrite it.
+Canonical files carry `{{ var }}` placeholders and Claude Code has no templating, so an unrendered `{{ check_cmd }}`
+reaches the agent verbatim. A hand-maintained copy also drifted, a later sync overwrote it, and the dirty primary
+checkout was mirrored into every worktree, where `RearrangeCommitsStep` took it for the agent's own uncommitted work.
+These tests name `make commands-render` rather than rendering themselves: the rendered tree is checked in, and CI must
+not silently rewrite it.
 """
 
 from __future__ import annotations

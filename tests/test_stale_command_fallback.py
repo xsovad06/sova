@@ -1,17 +1,12 @@
-"""Stale managed-command detection and the current-recipe fallback (issues #1251, #1516).
+"""Stale managed-command detection and the current-recipe fallback.
 
-The #1251 incident ran a squash recipe whose fix had shipped in SOVA but never
-reached the project, because nothing noticed that the project's installed copy
-of `/address-pr` predated it. A safety-critical command (one that rewrites,
-pushes or merges a PR branch) whose copy is out of date now runs SOVA's current
-recipe, rendered with the project's config, instead of the copy: never the
-unfixed recipe, and never a block the operator has to sync, commit and rebase
-away. A sync that overwrites an installed command logs it, so the overwrite is
-traceable.
+A project's installed copy of `/address-pr` once predated a fix that SOVA had shipped, and nobody noticed. A
+safety-critical command (one that rewrites, pushes or merges a PR branch) whose copy is out of date now runs SOVA's
+current recipe, rendered with the project's config: never the unfixed one, and never a block the operator has to sync,
+commit and rebase away. A sync that overwrites an installed command logs it.
 
-Staleness is judged against the copy a run would actually execute
-(`_resolve_command_prompt()` prefers `.claude/commands/<name>.md`); when no
-copy is installed, the run receives the freshly rendered canonical recipe.
+Staleness is judged against the copy a run would actually execute (`_resolve_command_prompt()` prefers
+`.claude/commands/<name>.md`).
 """
 
 from __future__ import annotations
@@ -101,10 +96,9 @@ class TestFindStaleCommand:
 class TestBranchCopyStaleness:
     """A slash command resolves from the worktree, so its copy is judged there.
 
-    `ensure_claude_artifacts()` never overwrites a tracked file, so a branch
-    that commits `.claude/commands/` and was forked before a recipe fix keeps
-    the old copy even when the primary checkout is current. An untracked copy
-    is refreshed on reuse, so its message must not send the operator to rebase.
+    `ensure_claude_artifacts()` never overwrites a tracked file, so a branch that commits `.claude/commands/` and was
+    forked before a recipe fix keeps the old copy. An untracked copy is refreshed on reuse, so its message must not send
+    the operator to rebase.
     """
 
     @pytest.fixture
@@ -174,10 +168,8 @@ def _land_on_base(wt: Path, cfg: ProjectConfig, filename: str) -> None:
 class TestBranchTemplateExemption:
     """A branch that fixes a command template carries the fixed copy, which the primary's canonical lacks.
 
-    Comparing that copy with the primary checkout's canonical can only say
-    "stale", and rebasing never helps because the fix is the branch's own. The
-    copy is current when it matches the branch's own template and the base has
-    not changed that template since the fork point. Any doubt keeps it stale.
+    Compared with the primary's canonical it is always "stale", and rebasing never helps. It is current when it matches
+    the branch's own template and the base has not changed that template since the fork point. Any doubt keeps it stale.
     """
 
     @pytest.fixture

@@ -1,10 +1,4 @@
-"""Step: Fetch Task. Populate execution context with task data.
-
-Simple step that fetches the task from the adapter and stores it
-in the execution context for downstream steps. When the context
-carries allowed_input_states, validates the issue state as a
-precondition (replaces pre-engine checks that bypassed step tracking).
-"""
+"""Step: Fetch Task. Loads the task into the context, and checks its state when the context limits the input states."""
 
 from __future__ import annotations
 

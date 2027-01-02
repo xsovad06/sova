@@ -1,12 +1,10 @@
 """Captured GitHub review data replayed through every runtime entry point of the shared findings collector.
 
-``tests/fixtures/review_findings/`` holds sanitized captures of project-kessel/insights-rbac#3659 and #3688 (people's
-logins replaced, CodeRabbit walkthroughs cut; #3659 adds one synthetic unfamiliar reviewer). GitHub is stubbed at
-the ``gh`` boundary only, so ``sova finish-address --list`` (what the ``/address-pr`` command and skill read) and the
-native ``AddressReviewStep`` (the Codex and dashboard path) run their real collection code at the fixture's PR head and
-must agree. Both captures keep GitHub's author associations, and #3659 adds one synthetic member's open inline thread,
-so which findings the step acts on is replayed too. The dashboard's Address PR action reaches one of these two
-collectors per runtime (``TestDashboardRuntimeRoutes``).
+``tests/fixtures/review_findings/`` holds sanitized captures of project-kessel/insights-rbac#3659 and #3688, with
+GitHub's author associations kept; #3659 adds a synthetic unfamiliar reviewer and a synthetic member's open thread.
+GitHub is stubbed at the ``gh`` boundary only, so ``sova finish-address --list`` and the native ``AddressReviewStep``
+run their real collection code and must agree. The dashboard's Address PR action reaches one of the two per runtime
+(``TestDashboardRuntimeRoutes``).
 """
 
 from __future__ import annotations
@@ -569,14 +567,15 @@ async def _pipeline(
     attempt_results: list[tuple[StepResult, dict]] | None = None,
     between: Callable[[], None] | None = None,
 ) -> tuple[_Writes, ExecutionContext, StepResult]:
-    """The native address-review steps (``address_review``, then ``resolve_review_threads``) for ``runtime``, its
-    agent's reply closing with the scripted decisions (``script``, else the capture's). Nothing is pushed unless
-    ``pushed_head`` names the commit the cycle's fix was pushed as; ``operator`` runs it as a person's start, and
-    ``resolve_attempts`` runs the resolve step that many times (a retry of the same cycle). ``resumed_attempts``
-    then runs it that many more times on a fresh context restored from the persisted cycle record, as a resumed
-    run does, with the record written before the summary was marked posted: only GitHub can show it was.
-    ``attempt_results``, when given, collects each resolve attempt's result and a copy of its cycle outcome.
-    ``between`` runs before each resolve attempt after the first (a person acting on GitHub between retries)."""
+    """The native address-review steps (``address_review``, then ``resolve_review_threads``) for ``runtime``.
+
+    The agent's reply closes with the scripted decisions (``script``, else the capture's). ``pushed_head`` names the
+    commit the cycle's fix was pushed as, empty for none. ``operator`` runs it as a person's start. ``resolve_attempts``
+    repeats the resolve step on the same cycle; ``resumed_attempts`` then repeats it on a fresh context restored from
+    the persisted record, written before the summary was marked posted, so only GitHub can show it was.
+    ``attempt_results`` collects each attempt's result and a copy of its cycle outcome. ``between`` runs before each
+    attempt after the first (a person acting on GitHub).
+    """
     assert resolve_attempts >= 1
     writes = writes or _Writes(data)
     head = data["head"]

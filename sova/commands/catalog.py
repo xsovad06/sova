@@ -57,13 +57,8 @@ def discover(commands_dir: Path) -> list[CommandEntry]:
 def _packaged_data_dir(name: str) -> Path:
     """Resolve a canonical resource directory packaged under ``sova/commands/data/``.
 
-    Uses ``importlib.resources`` rather than a repo-root-relative ``Path(__file__)``
-    walk so this resolves correctly both in an editable checkout and in a wheel
-    install, where ``commands/``, ``guidelines/`` and ``skills/``
-    ship inside the installed package (under ``sova/commands/data/``) rather
-    than next to it. ``files()`` returns
-    a real ``pathlib.Path`` for both cases since neither pip nor setuptools
-    produces a zipped install for this project.
+    Via ``importlib.resources``, not a walk to the repository root, so it works in a wheel install as well as in an
+    editable checkout. ``files()`` is a real ``Path`` in both: this project has no zipped install.
     """
     return files("sova.commands") / "data" / name
 
@@ -137,15 +132,9 @@ def _parse_command_file(path: Path) -> CommandEntry | None:
 def _normalize_str_list(fields: dict[str, str | list[str]], key: str, path: Path) -> list[str]:
     """Normalize a frontmatter field meant to be a list of strings.
 
-    ``_parse_yaml_simple`` only produces a real list for block (``- item``)
-    syntax: a bare scalar (``runtimes: claude-code``) or an inline flow
-    sequence (``runtimes: [claude-code]``) is stored as a plain string. A
-    naive ``isinstance(..., list)`` guard treats either of those as "absent"
-    and silently falls back to an empty list, which for ``runtimes``
-    inverts the author's intent from "restricted" to "unrestricted" with no
-    warning. A non-empty scalar is wrapped as a single-element list instead.
-    Anything else (``None``, or an empty string from an ``- item``-less
-    ``key:`` line) has nothing to warn about: it's simply absent.
+    ``_parse_yaml_simple`` returns a list only for block syntax; a scalar (``runtimes: claude-code``) or an inline
+    ``[claude-code]`` comes back as a string. Reading that as "absent" would silently turn ``runtimes`` from restricted
+    into unrestricted, so a scalar becomes a one-element list and an inline list its items. Anything else is absent: [].
     """
     value = fields.get(key)
     if isinstance(value, list):

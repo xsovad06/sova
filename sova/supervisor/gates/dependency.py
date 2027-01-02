@@ -13,27 +13,12 @@ log = get_logger(component="supervisor.gates.dependency")
 def check_dependency_gate(issue: int, graph: DependencyGraph) -> BlockReason | None:
     """Check if all non-epic dependencies are DONE (no I/O: reads in-memory graph only).
 
-    Epic dependencies are skipped: epics are tracking containers, not real
-    blockers. Delegates the walk to `unsatisfied_dependencies()`
-    (`sova/supervisor/suitability.py`), the same one `assess_suitability()`
-    uses, so the epic-skip and missing-reference rules cannot drift between
-    this gate and the classifier.
+    `unsatisfied_dependencies()` does the walk for this gate and for the classifier, so their rules cannot drift. Its
+    `None` (the issue is not in `graph`) fails OPEN here, unlike in `assess_suitability()`: building the graph is the
+    caller's job, not a reason to withhold a spawn. It is handled apart from `[]` only so that it is logged.
 
-    `unsatisfied_dependencies()` is three-valued: `None` means dependency data
-    is unavailable (the issue is not in `graph`), `[]` means satisfied, and a
-    non-empty list means blocked. `assess_suitability()` fails CLOSED on
-    `None`; this gate deliberately fails OPEN on it instead (unchanged from
-    before this module existed), since a graph that does not contain `issue`
-    at all is this gate's caller's problem to have built, not a reason to
-    withhold a spawn. The two cases are handled separately, rather than both
-    falling into one `if not blocked_by` check, only so the fail-open case is
-    logged and not silently indistinguishable from "satisfied".
-
-    An issue whose native tracker relationships could not be read
-    (`DependencyGraph.relationships_unverified()`) is blocked even with no
-    known open dependency: its blockers are unknown, not absent. So is one
-    with an open native blocker in another repository
-    (`DependencyGraph.external_blockers()`), which no graph node stands for.
+    An issue whose native relationships could not be read is blocked, since its blockers are unknown, not absent. So is
+    one with an open blocker in another repository, which no graph node stands for.
     """
     blocked_by = unsatisfied_dependencies(issue, graph)
     if blocked_by is None:

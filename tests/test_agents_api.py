@@ -39,11 +39,8 @@ from sova.runs.pool import AgentState, CompletedAgent, ProjectAgents
 from sova.runs.progress import _detect_pipeline
 from tests.conftest import seed_project_settings
 
-# Uses the shared per-worker in-memory DB, emptied before each test
-# (see ``tests/conftest.py:reset_db_rows``). A test here that leaves a
-# background task touching the DB when its event loop closes (the real
-# ``start_agent()`` calls in ``TestDuplicateAgentPrevention``) can invalidate the
-# shared connection; the next test's sweep recreates the schema.
+# The shared in-memory DB, emptied before each test (tests/conftest.py:reset_db_rows). A background task that still
+# touches it when the test's event loop closes can lose the connection; the next sweep recreates the schema.
 pytestmark = pytest.mark.usefixtures("reset_db_rows")
 
 
@@ -247,12 +244,9 @@ class TestAgentsAPI:
     async def test_agents_active_zero_cost_same_precision_running_and_completed(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A zero-cost running agent and a zero-cost completed agent must serialize cost_usd
-        with the same precision. Before #1051's shared _format_cost_usd() helper, the running
-        branch's pool-tracked-float fallback produced "0" (via Decimal(str(0))) while the
-        completed branch produced the same "0", but either could drift independently of the
-        DB-column branch's "0.000000" (a Numeric(10,6) read via decimal_to_json()) since all
-        three were serialized by hand at each call site.
+        """A zero-cost running agent and a zero-cost completed agent must serialize cost_usd with the same precision.
+
+        The pool's float gives "0" and a Numeric(10,6) column "0.000000": all branches go through format_cost_usd().
         """
         mock_process = MagicMock()
         mock_process.pid = 88888
@@ -396,11 +390,8 @@ class TestAgentsAPI:
     async def test_run_command_rejects_invalid_input(self, client: AsyncClient, fake_runtime, body: dict) -> None:
         """An unknown command name or a non-allowlisted argument is a 400, and nothing starts.
 
-        _resolve_command_prompt falls back to sending a bare "/{command}" to the
-        headless agent for anything it cannot resolve to a real file, and the
-        same unvalidated string is also used to build a filesystem path, so an
-        unknown value is both a prompt-injection and a path-traversal vector.
-        start_command() validates both, so the route answers from its refusal.
+        _resolve_command_prompt sends a bare "/{command}" for anything it cannot resolve and builds a path from the same
+        string, so an unknown value is a prompt-injection and a path-traversal vector.
         """
         action_registry.reset_actions()
         resp = await client.post("/api/agents/command", json=body)

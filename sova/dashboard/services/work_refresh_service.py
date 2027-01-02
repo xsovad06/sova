@@ -1,20 +1,15 @@
 """What tells the Work board its sources changed (#1534): local run transitions and a GitHub probe.
 
-Both end in ``invalidate_work_item_caches()``, which drops the stale source caches and rebuilds the board and
-work-items snapshots in the background; a rebuilt payload that differs reaches the sockets as
-``work_items_changed``.
+Both end in ``invalidate_work_item_caches()``, which drops the stale caches and rebuilds the snapshots; a payload that
+differs reaches the sockets as ``work_items_changed``.
 
-* **Run transitions.** The status socket's producer reads the active runs every tick. ``board_transitions()``
-  compares two ticks and reports a run leaving the active set, a run gaining a ``pr_number``, or a run finishing
-  ``create_pr`` or ``monitor_ci``: the moments a PR list, a queue or a verdict can have changed locally. It covers
-  CLI runs and any exit the dashboard's own finalize never sees; an exit finalize already invalidated for is not
-  invalidated again.
-* **GitHub probe.** While a visible Work tab is connected, ``run_github_probe()`` asks GitHub every
-  ``interval`` seconds whether the PR list or the issue list changed, with ``If-None-Match``. A 304 costs no
-  rate limit and invalidates nothing; a 200 invalidates the caches of the list that changed. A changed PR page
-  drops only the verdicts of the PRs that moved on it (every verdict only when the change cannot be bounded: the
-  first page, an unreadable one, or a full page of new entries). The new ETags are committed only after that
-  invalidation, so a probe cancelled in between sees the same change again.
+* **Run transitions.** ``board_transitions()`` compares two ticks of the status producer: a run leaving the active set,
+  gaining a ``pr_number``, or finishing ``create_pr`` or ``monitor_ci``. That covers CLI runs and any exit the
+  dashboard's own finalize never sees; one finalize already invalidated for is not done twice.
+* **GitHub probe.** While a visible Work tab is connected, ``run_github_probe()`` asks with ``If-None-Match`` whether
+  the PR or the issue list changed. A 304 costs no rate limit. A changed PR page drops only the verdicts of the PRs that
+  moved on it, or every one when the change cannot be bounded. The new ETags are committed only after that invalidation,
+  so a probe cancelled in between sees the same change again.
 """
 
 from __future__ import annotations
@@ -41,16 +36,13 @@ def invalidate_work_item_caches(
 ) -> bool:
     """Drop the cached task, PR, verdict and merged-PR state a change made stale, then rebuild the snapshots.
 
-    The one helper for every local or GitHub-side change (#1534): an exiting agent, a finished dashboard action,
-    a run transition the status producer saw, and a changed GitHub probe answer. Without it the Work board and
-    the Tasks list keep serving pre-run labels, PR state and the superseded SOVA verdict until the caches expire
-    on their own TTLs (#1149, #1152). ``prs=False`` keeps the PR list and the merged-PR list (a change to the issues
-    alone, or a second pass after one that already dropped them); the verdicts of the given ``pr_numbers`` go
-    either way. ``every_verdict`` drops each cached verdict of the project when the changed PR is not known.
-    Best-effort: a failure only means the next refresh waits out the TTL as before.
+    The one helper for every local or GitHub-side change: without it the board keeps serving pre-run labels and a
+    superseded verdict until the caches expire. ``prs=False`` keeps the PR and merged-PR lists; the verdicts of
+    *pr_numbers* go either way, and ``every_verdict`` drops all of them when the changed PR is not known. Best effort: a
+    failure only means the next refresh waits out the TTL.
 
-    Returns whether a snapshot rebuild was requested (``refresh_work_snapshots()``), False when none was or the
-    request failed: a caller whose change no rebuild will report then tells the sockets itself.
+    Returns whether a snapshot rebuild was requested, so a caller whose change no rebuild will report tells the sockets
+    itself.
     """
     try:
         from sova.dashboard.services.queue_service import invalidate_queue_cache
@@ -97,11 +89,9 @@ _BOARD_STEPS = frozenset({"create_pr", "monitor_ci"})
 # After the probe itself was rate-limited, the next one waits this long instead of the usual interval.
 PROBE_RATE_LIMIT_BACKOFF_SECONDS = 300.0
 
-# Sorted by update time, newest first: any change to a PR or issue (opened, closed, merged, relabeled, edited,
-# commented) moves it to the top with a new ``updated_at``, so the page changes with it. ``state=all`` keeps a close
-# or merge visible, which the open-only list would not show once the item is no longer first.
-# A 200 costs one request whatever its size, so the page is long enough to name the PRs that moved and drop only
-# their verdicts, rather than every verdict of the project on each push, label or CI-driven update.
+# Sorted by update time, so any change to a PR or issue moves it to the top with a new ``updated_at`` and the page
+# changes with it; ``state=all`` keeps a close or merge visible. A 200 costs one request whatever its size, so the page
+# is long enough to name the PRs that moved and drop only their verdicts.
 _PULLS_PAGE_SIZE = 20
 _PULLS_ENDPOINT = "repos/{repo}/pulls?state=all&sort=updated&direction=desc&per_page=" + str(_PULLS_PAGE_SIZE)
 # The issues endpoint lists pull requests too (with a ``pull_request`` key), and bots, CI and pushes keep them on
@@ -142,10 +132,9 @@ def board_transitions(
 ) -> tuple[bool, set[int]]:
     """``(changed, pr_numbers)``: whether any run moved in a way the board's caches care about, and its PRs.
 
-    ``previous`` is ``None`` on the producer's first tick, which only records: a run already past ``create_pr``
-    when the server started is not a transition. A run that appears between ticks is recorded the same way.
-    Only the empty-to-set change of a ``pr_number`` counts. A run in ``finalized`` leaving the active set is not a
-    transition either: the dashboard's finalize already invalidated the caches for that exit.
+    ``previous`` is ``None`` on the producer's first tick, which only records: a run already past ``create_pr`` when the
+    server started is no transition, and neither is a run that appears between ticks. Nor is a run in ``finalized``
+    leaving the active set, for whose exit finalize already invalidated the caches.
     """
     if previous is None:
         return False, set()
@@ -175,12 +164,11 @@ def apply_run_changes(
 ) -> bool:
     """Act on what moved between two ticks: invalidate once for a transition, else just rebuild the snapshots.
 
-    A run that started, changed status or moved to another step changes the board's Running column but no source
-    cache, so the snapshots are rebuilt from the caches as they are. So is a dashboard run's exit, whose caches its
-    finalize already dropped (``finalized_run_ids()``): a second invalidation would refetch every PR again.
+    A run that started or moved to another step changes the Running column but no source cache, and a dashboard run's
+    exit has already dropped its own: invalidating again would refetch every PR.
 
-    Returns whether something moved that no snapshot rebuild will report (none was built yet, or every board key
-    lapsed): the caller then tells the sockets itself, so an open board refetches instead of going stale.
+    Returns whether something moved that no snapshot rebuild will report (every board key lapsed), so the caller tells
+    the sockets and an open board refetches instead of going stale.
     """
     from sova.dashboard.services.work_board_service import refresh_work_snapshots
     from sova.runs.finalize import finalized_run_ids

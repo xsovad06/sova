@@ -77,11 +77,8 @@ from sova.utils.logging import bind_log_scope, get_logger, project_scope
 from sova.work.feed import get_feed_service
 
 router = APIRouter(prefix="/agents", tags=["agents"])
-# require_same_origin_csrf (applied to `router` at include_router() time in app.py)
-# expects an HTTP Request, not a WebSocket connection: FastAPI cannot satisfy that
-# dependency for a websocket route, so the one here lives on its own router that
-# app.py registers without the CSRF dependency. ws_agent_status checks the handshake
-# Origin itself with validate_websocket_origin before accepting.
+# A router of its own, registered without the CSRF dependency, which needs an HTTP Request a websocket route does not
+# have. ws_agent_status checks the handshake Origin itself before accepting.
 ws_router = APIRouter(prefix="/ws/agents", tags=["agents"])
 log = get_logger(component="dashboard.agents")
 
@@ -102,11 +99,8 @@ _GITHUB_PROBE_INTERVAL = 15.0
 def _normalize_project_key(project_dir: Path | None) -> Path | None:
     """Resolve a project_dir to the canonical form used as a _ConnectionManager group key.
 
-    A broadcaster and a websocket subscriber can reach the same project through
-    different unresolved forms (an AgentState built from a caller-supplied path vs.
-    the single-project default set via set_project_dir()). Keying on the resolved
-    path ensures both land in the same group instead of silently landing in two
-    (one of which has no subscribers, so broadcast_event() drops the message).
+    A broadcaster and a subscriber can spell one project differently. Without this they land in two groups, and
+    broadcast_event() drops the message in the one without subscribers.
     """
     return project_dir.resolve() if project_dir is not None else None
 
@@ -114,20 +108,13 @@ def _normalize_project_key(project_dir: Path | None) -> Path | None:
 class _ConnectionManager:
     """Track active WebSocket connections per project and run a single producer per group.
 
-    Instead of each connection fetching statuses independently, one background
-    task per project_dir polls ``get_all_agent_statuses`` and broadcasts to all
-    subscribers in that group.  This keeps backend work constant regardless of
-    client count and correctly scopes data in multi-project mode.
+    One task per project polls and broadcasts, so the work does not grow with the number of clients. Besides the
+    ``status_update`` tick the socket carries ``feed`` (one activity event), ``activity`` (the running agents) and
+    ``handoff``; the last two are sent only when their payload changed. A client that just connected reads the current
+    values over HTTP.
 
-    Besides the ``status_update`` tick, the same socket carries what the sidebar and pages used to poll: ``feed``
-    (one activity-feed event, forwarded from the process-wide FeedService), ``activity`` (the unified running-agents
-    payload) and ``handoff`` (the ``/handoff`` payload). The last two are sent only when their serialized payload
-    differs from the previous one, so an idle project sends nothing. A client that has just connected asks for the
-    current values over HTTP (its ``onOpen`` catch-up).
-
-    The one per-connection state is whether the socket's tab shows the Work page (``work_visible``, which the page
-    reports on open and on every visibility change): while at least one such socket is connected, one GitHub probe
-    task per project runs (``work_refresh_service.run_github_probe``), and with none, nothing polls GitHub.
+    The one per-connection state is ``work_visible``, whether the tab shows the Work page: only while one such socket is
+    connected does a GitHub probe run for the project (``work_refresh_service.run_github_probe``).
     """
 
     def __init__(self) -> None:
@@ -227,10 +214,8 @@ class _ConnectionManager:
     async def broadcast_event(self, event_type: str, project_dir: Path | None, extra: dict | None = None) -> None:
         """Send a one-shot event to all subscribers for a project.
 
-        No-op when no connections exist for the project directory. *extra* merges
-        additional fields onto the ``{"type": event_type}`` payload (e.g. the
-        terminal status of an ``agent_finished`` run, which ``get_all_agent_statuses()``
-        can never report since it only selects non-terminal TaskRuns).
+        *extra* adds fields to the payload, such as the terminal status of an ``agent_finished`` run, which
+        ``get_all_agent_statuses()`` never reports because it selects only active runs.
         """
         project_dir = _normalize_project_key(project_dir)
         if not self._groups.get(project_dir):
@@ -298,10 +283,8 @@ class _ConnectionManager:
                     run_marks = await _invalidate_on_run_transitions(project_dir, run_marks, mark_runs(statuses))
                 except Exception:  # noqa: BLE001 (a status fetch failure must not tear down the WebSocket)
                     log.warning("Failed to fetch agent statuses for WebSocket broadcast", exc_info=True)
-                    # A distinct type, not {"type": "status_update", "runs": []}: the
-                    # client cannot otherwise tell a transient fetch failure apart
-                    # from "no runs are active", and would wrongly prune all of its
-                    # per-run tracking state on every outage.
+                    # A type of its own, not an empty "status_update": the client would take a failed fetch for "no runs
+                    # are active" and drop all its per-run state.
                     message = {"type": "status_unavailable"}
                 await self._broadcast(message, project_dir)
                 if self._work_viewers.get(project_dir):
@@ -393,13 +376,12 @@ async def _invalidate_on_run_transitions(
 ) -> dict[int, RunMark] | None:
     """Invalidate the board's caches when the active runs moved since the last tick; returns the marks to keep.
 
-    Runs before the tick's ``status_update`` goes out, so the rebuild it starts begins before any client reloads
-    on the changed set of runs. When something moved but no snapshot is being rebuilt to report it (none built
-    yet, or every board key lapsed), the sockets are told here, so an open Work tab refetches and re-registers its
-    board instead of keeping a stale Running column.
+    Runs before the tick's ``status_update`` goes out, so the rebuild starts before any client reloads. When no snapshot
+    is being rebuilt to report the change (none built yet, or every board key lapsed), the sockets are told here, or an
+    open Work tab would keep a stale Running column.
 
-    A failure is logged and never costs the tick its status update. It keeps *previous*, not *current*, so the
-    next tick sees the same transition and retries the invalidation rather than losing a CLI run's exit for good.
+    A failure never costs the tick its update. It keeps *previous*, so the next tick sees the same transition and
+    retries, rather than losing a CLI run's exit for good.
     """
     try:
         target = _resolve_group_project(project_dir)
@@ -452,14 +434,11 @@ def _refresh_snapshots_on_handoff_change(project_dir: Path | None) -> None:
 
 
 async def _run_probe(project_dir: Path | None, slug: str | None = None) -> None:
-    """The GitHub probe for one project's visible Work tabs (the project resolved here, never left ambient).
+    """The GitHub probe for one project's visible Work tabs.
 
-    Like the producer, it sets its group's project context in its own task: a websocket scope has none, and the
-    snapshot rebuilds a changed answer starts inherit this task's context.
-
-    Anything raised outside the probe loop's own handler (resolving the project, setting the context) is logged
-    here: an exception left on the task would only surface as "Task exception was never retrieved" at garbage
-    collection, and a probe that stopped silently looks just like one that keeps getting 304s.
+    Sets its group's project context in its own task, since a websocket scope has none and a rebuild it starts inherits
+    this one. Whatever the probe loop does not handle is logged here: a probe that stopped silently looks just like one
+    that keeps getting 304s.
     """
     try:
         if project_dir is not None:
@@ -610,12 +589,8 @@ class StartAgentRequest(BaseModel):
     def validate_model(cls, v: str | None) -> str | None:
         """Normalize a bare tier alias; any other ID is checked against runtime discovery at submit.
 
-        A bare alias (``sova.llm.backends.TIER_NAMES``) is accepted without discovery:
-        the auto-launch path and existing API callers send the complexity suggestion.
-
-        The launch modal's Model select offers the active runtime's own catalog
-        IDs (#1039), which this check alone cannot verify, so it hands them to
-        ``validate_runtime_model()`` in the endpoint instead of rejecting them.
+        An alias needs no discovery: the auto-launch path and API callers send the complexity suggestion. The launch
+        modal offers the active runtime's own catalog IDs, which ``validate_runtime_model()`` in the endpoint verifies.
         """
         if v is None:
             return v
@@ -1211,15 +1186,9 @@ async def ws_agent_status(websocket: WebSocket) -> None:
         return
 
     await websocket.accept()
-    # Capture project_dir at connection time so the producer loop uses the
-    # correct scope even in multi-project mode. The per-request contextvar is
-    # set by ProjectContextMiddleware only for HTTP requests under /p/; it is
-    # never set for a websocket scope, so a /p/{slug}/api socket resolves its
-    # slug itself (otherwise it would subscribe to the default project's runs),
-    # and an unprefixed one falls back to the default project dir rather than
-    # registering under None while broadcasters key on the real path. The cwd
-    # is deliberately not a further fallback: it would key the connection under
-    # a path no broadcaster uses.
+    # Captured at connection time. The per-request project is never set for a websocket scope, so a /p/{slug}/api socket
+    # resolves its slug itself, or it would get the default project's runs, and an unprefixed one takes the default
+    # project dir. Never the cwd: it would key the connection under a path no broadcaster uses.
     slug_project_dir = _ws_slug_project_dir(websocket)
     project_dir = slug_project_dir or resolve_project_dir_or_none(default_project_dir=get_default_project_dir())
     slug = websocket.path_params.get("slug") if slug_project_dir is not None else None

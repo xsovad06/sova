@@ -1,13 +1,8 @@
 """Daemon registries: which supervisor daemon runs for which project, the other background components, and the locks.
 
-Services import from here rather than from ``sova.dashboard.app`` or a router: ``app.py`` populates these in its
-lifespan and the services read them, so the dependency points one way. Holds the supervisor daemon registry and its
-lifecycle locks, the per-project component registry (watchdog, monitors, review request loop), the starter of that
-loop and the oversight agent holder.
-
-The registry is a plain ``dict`` keyed by the resolved project path. ``app.py``'s lifespan owns the dict it
-shares through ``set_daemon_registry()``, which REBINDS the module global, so every function here reads
-``_daemon_registry`` at call time and never holds a reference across calls.
+``app.py`` fills these in its lifespan and the services read them, so the dependency points one way.
+``set_daemon_registry()``, which the lifespan calls, REBINDS this module's global, so every function here reads
+``_daemon_registry`` at call time and never keeps a reference across calls.
 """
 
 from __future__ import annotations
@@ -124,19 +119,12 @@ async def start_daemon(project_dir: Path, cfg: ProjectConfig) -> SupervisorDaemo
 
 
 async def reload_daemon_config(project_dir: Path | None) -> None:
-    """Hot-reload supervisor daemon config after settings update.
+    """Hot-reload supervisor daemon config after a settings update; ``supervisor.enabled`` stops or starts it.
 
-    Lifecycle-aware: stops the daemon when ``supervisor.enabled`` becomes
-    False, starts a new one when it becomes True. Serialized per project
-    to prevent concurrent enable/disable races.
-
-    The project is resolved once (the argument, else the context var, else the single-project mode's startup
-    project) and that one key serves the lock and the registry reads and writes, so a stopped daemon is always
-    unregistered and a start never overwrites another project's entry. With no project in scope (a multi-project
-    request that names none) nothing is started or stopped, in either direction: the root config decides nothing
-    about a project's daemon. The ``/supervisor/start`` and ``/stop`` routes take the same lock.
-
-    Raises on lifecycle failure so the caller can report it to the UI.
+    Serialized per project, with the lock the ``/supervisor/start`` and ``/stop`` routes take. The project is resolved
+    once and that one key serves the lock and the registry, so a start never overwrites another project's entry. With no
+    project in scope nothing is started or stopped: the root config decides nothing about a project's daemon. Raises on
+    failure, so the caller can report it to the UI.
     """
     from sova.runs.pool import get_default_project_dir
 

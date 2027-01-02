@@ -1,9 +1,8 @@
 """The PR's review findings for every address route: the shared GitHub collector plus the PR's reviewer handoff.
 
-``sova finish-address`` (the ``/address-pr`` command and its skill) and the address-review pipeline's
-``AddressReviewStep`` both read a PR's findings here, so for the same PR, commit and handoff they get the same
-refs. The handoff is selected by PR, never by issue alone: a handoff naming another PR, or naming none, never
-feeds this PR's list.
+``sova finish-address`` and the pipeline's ``AddressReviewStep`` both read them here, so they get the same refs
+(docs/architecture/address-one-findings-list.md). The handoff is selected by PR, never by issue alone: one that names
+another PR, or none, never feeds this list.
 """
 
 from __future__ import annotations
@@ -42,10 +41,9 @@ def _names_pr(run_pr: int | None, data: object, pr_number: int) -> bool:
 async def _db_reviewer_findings(project_dir: Path, pr_number: int) -> list[dict]:
     """The pending findings of the most recent reviewer run recorded for ``pr_number``, or [] when none.
 
-    The fallback for a handoff file the auto-handoff cleared before it spawned the address run. A run recorded
-    before its PR number was known (``TaskRun.pr_number`` null) counts when its handoff names this PR; one whose
-    handoff names no PR is never read as this PR's. A failed read is logged and gives no entries: the handoff
-    only supplements GitHub, which still lists every claim it shows.
+    For a handoff file the auto-handoff cleared before it spawned the address run. A run recorded before its PR number
+    was known counts only when its handoff names this PR. A failed read is logged and gives no entries, since the
+    handoff only supplements GitHub.
     """
     from sqlalchemy import or_, select
 
@@ -81,10 +79,8 @@ async def _db_reviewer_findings(project_dir: Path, pr_number: int) -> list[dict]
 async def read_pr_handoff_entries(project_dir: Path | None, pr_number: int) -> list[dict]:
     """The reviewer handoff entries for ``pr_number``, each once (by :func:`handoff_ref`).
 
-    The newest handoff file a reviewer wrote naming this PR (:func:`read_pr_handoff`), else the newest reviewer
-    run recorded for it in the database: both sources read only the reviewer's handoff, so a newer developer
-    handoff for the same PR neither hides the reviewer's entries nor revives addressed ones. Without a project
-    directory there is no handoff.
+    The newest reviewer handoff file naming this PR, else the newest reviewer run in the database. Both read only the
+    reviewer's, so a newer developer handoff neither hides its entries nor revives addressed ones.
     """
     if project_dir is None:
         return []
@@ -101,13 +97,11 @@ async def read_address_snapshot(
     head_sha: str | None,
     project_dir: Path | None,
 ) -> ReviewSnapshot:
-    """The PR's findings: :func:`read_review_snapshot`, plus the PR's handoff entries GitHub does not show, each with
-    what the operator decided on it, if anything (``ReviewFinding.operator_answer``).
+    """The PR's findings (:func:`read_review_snapshot`) plus the handoff entries GitHub does not show.
 
-    ``head_sha`` is the commit this round verifies, whose own summary retires nothing; every route passes the
-    PR's current head, so they retire the same claims. A source that could not be read is named in
-    ``unreadable`` (never a partial list); any other exception is a bug and propagates to the caller's
-    internal-error handling rather than passing for a failed GitHub read.
+    Each comes with what the operator decided on it, if anything. ``head_sha`` is the commit this round verifies, whose
+    own summary retires nothing; every route passes the PR's current head, so they retire the same claims. A source that
+    could not be read is named in ``unreadable``, never returned in part; any other exception is a bug and propagates.
     """
     snapshot = await review_threads.read_review_snapshot(repo, pr_number, github_user=github_user, head_sha=head_sha)
     if snapshot.complete:

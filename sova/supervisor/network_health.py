@@ -1,17 +1,12 @@
 """Machine-wide network connectivity state tracker.
 
-Sibling of ``github_quota.py`` and deliberately the same shape: an in-memory
-singleton, no DB persistence, feed events on state transitions. Two differences
-from that module, both load-bearing:
+Like ``github_quota.py`` an in-memory singleton with feed events on transitions, with two differences that matter:
 
-* **Not identity-keyed.** A rate limit belongs to a GitHub account; reachability
-  belongs to the machine, so there is one tracker rather than one per identity.
-* **It answers "is the network up right now", never "was this run
-  network-caused."** The failures that motivated this module happened inside
-  agent *subprocesses*, whose own in-memory tracker dies with the child, so this
-  tracker never observes them. Retry eligibility must therefore be decided from
-  persisted error text via ``sova.utils.network.looks_like_network_outage``.
-  Using this tracker for that would silently under-detect.
+* **One tracker, not one per identity**: reachability belongs to the machine.
+* **It answers "is the network up right now", never "was this run network-caused."** Failures inside agent
+  *subprocesses* die with the child's own tracker, so this one never sees them. Retry eligibility is decided from
+  persisted error text, with ``sova.utils.network.looks_like_network_outage``
+  (docs/architecture/network-outage-condition.md).
 """
 
 from __future__ import annotations
@@ -127,15 +122,8 @@ class ConnectivityTracker:
         )
 
     def _emit(self, title: str, source: str, *, down: bool) -> None:
-        # No throttle here, unlike GitHubQuotaTracker's hit-event emitter: both
-        # call sites (record_failure/record_success) already guard on the
-        # is_down transition before calling this, so every call is already a
-        # genuine state change, never a repeat. A time-based throttle shared
-        # across both directions would silently drop whichever transition
-        # lands within the window of the other: a connection that
-        # recovers soon after going down would never emit "restored", leaving
-        # the feed showing a stale "lost" message while the tracker itself
-        # already reports healthy.
+        # No throttle: both callers only get here on a real transition. One shared across both directions would drop a
+        # quick recovery, and the feed would keep saying "lost".
         try:
             from sova.work.feed import FeedEventSeverity, emit_safe
 
@@ -178,16 +166,10 @@ def get_connectivity_status() -> ConnectivityStatus:
 
 
 def track_connectivity(result: object, source: str = "github") -> None:
-    """Record connectivity state from a ShellResult.
+    """Record connectivity state from a ShellResult (duck-typed, as in ``track_rate_limit``).
 
-    Accepts any object with ``is_network_unreachable`` and ``success``
-    attributes, avoiding an import from ``sova.utils.shell`` (same duck-typed
-    contract as ``track_rate_limit``).
-
-    A failed call that is *not* a transport failure is deliberately ignored
-    rather than counted as a success: a 404 or a permission denial proves the
-    request reached GitHub, but a malformed-argument failure that never left
-    the process proves nothing either way.
+    A failed call that is *not* a transport failure is ignored, not counted as a success: a 404 reached GitHub, but a
+    malformed argument never left the process.
     """
     if getattr(result, "is_network_unreachable", False):
         _tracker.record_failure(source)
@@ -198,10 +180,8 @@ def track_connectivity(result: object, source: str = "github") -> None:
 async def probe_connectivity() -> bool:
     """Resolve the probe hosts and update the tracker. Returns True if reachable.
 
-    DNS only: no authenticated request, so this costs no GitHub API quota and
-    works regardless of credential state. Resolving *any* host counts as
-    reachable; the network is reported down only when every host fails, which
-    is already conclusive enough to skip the failure threshold.
+    DNS only, so it costs no API quota and needs no credentials. *Any* host that resolves counts as reachable; every
+    host failing is conclusive enough to skip the failure threshold.
     """
     loop = asyncio.get_running_loop()
     for host in _PROBE_HOSTS:

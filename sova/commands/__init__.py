@@ -1,10 +1,6 @@
 """Command distribution and adaptation system for SOVA.
 
-Manages canonical command templates, adapts them to target project tech stacks,
-and tracks installed vs local commands via a manifest file.
-
-Not to be confused with ``sova.cli.commands``, which holds the ``sova`` CLI's own Typer subcommands
-(``sova run``, ``sova server``, ...); this package never registers CLI subcommands.
+Not ``sova.cli.commands``, which holds the ``sova`` CLI's own Typer subcommands.
 
 Allowed imports: sova.agents, sova.config, sova.git, sova.knowledge, sova.utils
 (not a layer; chains through it are checked).

@@ -184,13 +184,12 @@ class TestMaterializeCombinedSkillSources:
             )
 
     def test_missing_manifest_does_not_silently_drop_unchanged_managed_content(self, tmp_path: Path) -> None:
-        """A manifest lost to corruption or manual deletion must not be read as positive
-        evidence the on-disk content is foreign: that would silently and permanently
-        exclude a SOVA-managed skill from every future sync, with no way for even --force
-        to recover it, since the exclusion happens before update_skills() ever sees the
-        entry (issue #1136 finding). When the on-disk content still matches what would be
-        rendered today, there's nothing to distinguish it from SOVA's own prior output, so
-        it must flow through rather than being skipped."""
+        """A lost manifest must not be read as evidence that the on-disk content is foreign.
+
+        That would exclude a SOVA-managed skill from every future sync, out of reach of --force, since the exclusion
+        happens before update_skills() sees the entry. Content that still matches today's render is indistinguishable
+        from SOVA's own output, so it must flow through.
+        """
         standalone = tmp_path / "skills"
         skill_dir = standalone / "a-skill"
         skill_dir.mkdir(parents=True)

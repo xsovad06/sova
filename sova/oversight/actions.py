@@ -1,12 +1,7 @@
 """Oversight actions: create GitHub Issues from confirmed findings.
 
-Routes findings to the correct repository via the adapter pattern:
-- scope == "global" -> SOVA repo adapter
-- scope == "project" -> affected project's adapter
-
-Deduplication: skips findings that already have a github_issue_number
-pointing to an open issue. Confidence gating: only findings at or above
-the configured threshold are proposed.
+A finding with scope "global" goes to the SOVA repo's adapter, one with scope "project" to the affected project's.
+Skipped: a finding whose github_issue_number points to an open issue, and one below the confidence threshold.
 """
 
 from __future__ import annotations
@@ -99,18 +94,10 @@ async def propose_issues(
     confidence_threshold: float = _DEFAULT_CONFIDENCE_THRESHOLD,
     project_dir: Path | None = None,
 ) -> list[OversightFinding]:
-    """Create GitHub Issues for confirmed findings above the confidence threshold.
+    """Create GitHub Issues for confirmed findings above the confidence threshold; returns those that got one.
 
-    Args:
-        findings: OversightFinding records from the analysis phase.
-        config: OversightConfig with auto_create_issues / auto_triage flags.
-        sova_adapter: Adapter for the SOVA repository (global findings).
-        project_adapters: {project_slug: adapter} for local findings.
-        confidence_threshold: Minimum confidence to file an issue.
-        project_dir: Project whose database holds the findings; ``None`` keeps ``get_session()``'s default.
-
-    Returns:
-        List of findings that had issues created (github_issue_number populated).
+    *sova_adapter* files global findings, *project_adapters* ({project_slug: adapter}) local ones. *project_dir* is the
+    project whose database holds the findings; ``None`` keeps ``get_session()``'s default.
     """
     if not config.auto_create_issues:
         return []

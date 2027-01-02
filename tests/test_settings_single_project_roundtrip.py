@@ -1,9 +1,8 @@
-"""A save followed by a read in single-project mode returns the saved value (#1461).
+"""A save followed by a read in single-project mode returns the saved value.
 
-`sova dashboard --project X` started from another directory gives a request no project context. The config
-read used to fall back to the server's working directory while the save went to X's database, so a control's
-read-back after a save showed another project's value. This runs the real settings service against a file
-database for the startup project, with the working directory elsewhere: only the project fallback is faked.
+`sova dashboard --project X` started elsewhere gives a request no project context, and the config read used to fall back
+to the server's working directory while the save went to X's database. Runs the real settings service against a file
+database with the working directory elsewhere.
 """
 
 from __future__ import annotations

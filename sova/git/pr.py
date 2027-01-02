@@ -211,12 +211,10 @@ async def assign_pr(pr_number: int, *, assignee: str, repo: str, github_user: st
 
 
 class PRLookupError(RuntimeError):
-    """A GitHub PR lookup or listing that could not be confirmed.
+    """A GitHub PR lookup or listing that could not be confirmed: the call failed or its output was unreadable.
 
-    Distinct from an empty result ("no PR found", "no open PRs"): the call failed or its output was
-    unreadable, so the negative result is not trustworthy. Raised by :func:`find_pr_for_issue_checked`
-    (every underlying search failed, or a quota-forced skip) and by ``list_open_prs(raise_on_error=True)``,
-    and passed on by ``list_open_prs_with_state(raise_on_error=True)`` and ``/api/prs/open``.
+    Not an empty result, so "no PR" must not be read from it. Raised by :func:`find_pr_for_issue_checked` and by the
+    list functions with ``raise_on_error=True``.
     """
 
 
@@ -283,16 +281,11 @@ async def _find_pr_for_issue_cached(
 async def find_pr_for_issue(issue_id: str, *, repo: str, github_user: str = "") -> PRInfo | None:
     """Find an open PR linked to an issue via gh CLI search.
 
-    Searches for PRs whose body contains 'Closes #N' (or variants), whose
-    branch name matches, or whose body's own ``## Issue`` section contains
-    'Part of #N' (see :func:`_match_pr_results`), and verifies the match to
-    avoid false positives from free-text search. Falls back to branch name
-    search for JIRA issues where the body contains 'PROJ-N' instead of
-    '#N'.
+    A closing keyword in the body, the branch name, or a 'Part of #N' in the body's ``## Issue`` section links it (see
+    :func:`_match_pr_results`), checked on the results because the search is free text. For a JIRA issue the branch name
+    is searched next.
 
-    Returns ``None`` both when no PR is found and when the lookup itself
-    failed; use :func:`find_pr_for_issue_checked` when the caller must
-    distinguish the two.
+    ``None`` also when the lookup failed; :func:`find_pr_for_issue_checked` tells the two apart.
     """
     return await _find_pr_for_issue_cached(issue_id, repo=repo, github_user=github_user, raise_on_failure=False)
 
@@ -390,21 +383,10 @@ def _match_pr_results(stdout: str, issue_num: str) -> PRInfo | None | object:
         return _SEARCH_FAILED
 
     closing_pattern = closing_pattern_for(issue_num)
-    # "part of" is SOVA's own deterministic marker for a PR that only
-    # partially satisfies an issue's acceptance criteria
-    # (sova/core/steps/_pr_body.py); it still links the PR for dedup purposes,
-    # just without auto-closing the issue on merge. Ranked below the closing
-    # keywords and the branch name, not folded into one pattern with them:
-    # this repo also uses "Part of #N" for epic linkage, so a sub-issue's PR
-    # that merely mentions its epic that way must not be mistaken for the
-    # epic's own PR while a stronger signal (a closing keyword or this
-    # PR's branch name) is available on some other PR in the result set.
-    # The match is additionally required to be inside the PR body's own
-    # "## Issue" section, not anywhere in the body: that is the heading
-    # compose_body() always renders this PR's own closing decision under, so
-    # an epic merely mentioned elsewhere (e.g. "## Summary") never qualifies,
-    # which is what makes find_pr_for_issue(<epic>) safe to call for an
-    # epic that is only tracked, never itself implemented by any PR.
+    # A hand-written or older body links an issue it does not close this way. Ranked below the closing keywords and the
+    # branch name: this repo also writes "Part of #N" for an epic, so a sub-issue's PR must not be mistaken for the
+    # epic's own. For the same reason only the body's "## Issue" section counts, which makes find_pr_for_issue(<epic>)
+    # safe for an epic no PR implements.
     part_of_pattern = re.compile(rf"part of\s+#?{re.escape(issue_num)}\b", re.IGNORECASE)
     branch_pattern = f"issue-{issue_num}"
 
@@ -480,12 +462,9 @@ async def list_merged_prs_since(
 ) -> list[dict]:
     """PRs merged on or after the calendar day ``since`` (GitHub compares the day in UTC), newest first.
 
-    At most ``limit`` PRs come back (a result of exactly ``limit`` may be cut short), each with the ``--json``
-    ``fields``. A caller needing a deadline shorter than the shell default wraps the call in ``asyncio.timeout()``:
-    cancellation kills the ``gh`` process group.
-
-    The day is a coarse filter: callers cut at the exact instant with each PR's ``mergedAt``. A failed or
-    unparseable call raises :class:`PRLookupError`, never ``[]``, so an outage does not read as "nothing merged".
+    The day is a coarse filter: callers cut at the exact instant with each PR's ``mergedAt``. A result of exactly
+    ``limit`` may be cut short. A failed or unparseable call raises :class:`PRLookupError`, never ``[]``, so an outage
+    does not read as "nothing merged". For a shorter deadline wrap the call in ``asyncio.timeout()``.
     """
     env = await resolve_gh_env(github_user)
     result = await run(
@@ -522,50 +501,22 @@ async def list_merged_prs_since(
 class PRReviewData:
     """Per-PR review signals batched from a single GraphQL call.
 
-    ``unresolved_thread_ids`` are the GraphQL node ids of the threads still open, so a caller can tell which are open
-    and not only how many: one thread resolved and one raised since leave the counts as they were.
+    ``unresolved_thread_ids`` are the node ids of the open threads: one resolved and one raised since leave the counts
+    as they were.
 
-    ``bot_cr_commit_sha`` is the commit SHA of the most recently submitted bot
-    CHANGES_REQUESTED review with a known commit oid (empty if none). Kept for
-    backward compatibility / display purposes; it is NOT sufficient on its own
-    to decide supersession when multiple bots have outstanding CR reviews.
+    ``bot_cr_superseded`` decides whether a push superseded the bots' change requests: True only when every bot with an
+    outstanding one reviewed a known commit other than ``head_sha``. An unknown commit fails closed, since GitHub does
+    not dismiss bot reviews on push. ``bot_cr_commit_sha``, the newest one's commit, is for display only and NOT enough
+    with several bots.
 
-    ``bot_cr_superseded`` is the authoritative signal: True only when every
-    distinct bot with a currently-outstanding CHANGES_REQUESTED review has a
-    known (non-empty) commit oid that differs from ``head_sha``. If any bot's
-    latest CR review has an unknown/empty oid, this is False regardless of the
-    other bots (fail closed on the unknown one), since GitHub does not
-    auto-dismiss bot reviews on push and an unresolvable bot's status relative
-    to head cannot be determined.
+    ``standing_cr_reviews`` is every author's standing change request, authors without write access included, or None
+    when that window is truncated and holds none. ``latestReviews`` cannot replace it: a bot's later COMMENTED thread
+    reply hides the change request there.
 
-    ``standing_cr_reviews`` is every author's standing CHANGES_REQUESTED review
-    from ``latestOpinionatedReviews``, or None when that window is truncated and
-    holds none (a truncated non-empty list may be incomplete, but still blocks). It
-    includes authors without write access, whom ``reviewDecision`` ignores (the
-    query leaves ``writersOnly`` at its default, false). ``latestReviews`` cannot
-    replace it: a bot's later COMMENTED thread reply hides the change request there.
-
-    ``review_history`` is the last 100 reviews (any state, including DISMISSED
-    and COMMENT), each as ``{"state", "body", "submitted_at", "edited_at", "author"}``
-    (``edited_at`` is when its body was last rewritten, ``""`` for never, and
-    ``author`` the review's lowercased GitHub login, or ``""`` when GitHub
-    did not resolve one), for
-    ``sova.work.verdict.parse_review_history()`` to scan for
-    SOVA markers. Fetched in the same GraphQL call as the thread/bot-CR fields
-    above so a SOVA verdict costs no extra API round trip. The author is
-    required because a SOVA marker is otherwise forgeable by any reviewer who
-    can submit a COMMENT review; ``parse_review_history()`` filters on it.
-
-    ``review_history_truncated`` is True when the last-100 window (the
-    GraphQL connection maximum for a single page) does not cover the PR's
-    full review history (``hasPreviousPage``). A truncated window can drop
-    older ``sova-addressed`` markers out of the count, so
-    ``resolve_sova_verdict()`` must treat it the same as "could not be looked
-    up" rather than report an undercounted ``address_cycles``. Backward
-    pagination past this single page is a deliberately deferred follow-up
-    (see PR #1145 review discussion): it would add a per-PR GraphQL round
-    trip plus an unbounded page-count cap, and 100 reviews already covers
-    all but the longest-lived PRs.
+    ``review_history`` is the last 100 reviews in any state, for ``sova.work.verdict.parse_review_history()`` to scan
+    for SOVA markers. Each has its ``author``, because a marker is otherwise forgeable by anyone who can comment.
+    ``review_history_truncated`` says older ones were cut off: an address-cycle count from them would be too low, so
+    treat it as "could not be looked up" (docs/architecture/review-threads-three-valued.md).
     """
 
     thread_total: int
@@ -635,10 +586,8 @@ async def _fetch_pr_review_data(
             continue
         threads = pr_data.get("reviewThreads") or {}
         if (threads.get("pageInfo") or {}).get("hasNextPage", False):
-            # totalCount covers the full connection but nodes are capped at 100,
-            # so a resolved-count diffed against totalCount would silently
-            # miscount past that point. Fail closed: treat the whole PR as
-            # undetermined rather than report a number that may be wrong.
+            # totalCount covers every thread but nodes stop at 100, so a resolved count would silently be wrong past
+            # that. Fail closed: the whole PR is undetermined.
             log.warning("git.review_data.threads_truncated", pr_number=pr_num)
             out[pr_num] = None
             continue
@@ -685,21 +634,16 @@ async def _fetch_pr_review_data(
                 bot_cr_sha = sha
                 latest_ts = ts
 
-        # Superseded only if EVERY bot with an outstanding CR review has a
-        # known oid and it differs from head; any unknown oid fails closed.
-        # A truncated reviews window (hasPreviousPage) means an older bot CR
-        # review may have been pushed out of the last-10 slice while it is
-        # still outstanding, so supersession cannot be confirmed either.
+        # Superseded only if EVERY bot with an outstanding CR review has a known oid that differs from head. A truncated
+        # window may have cut off an older one that is still outstanding.
         all_known = bool(bot_cr_shas) and all(bool(sha) for sha in bot_cr_shas)
         bot_cr_superseded = not reviews_truncated and all_known and all(sha != head_sha for sha in bot_cr_shas)
 
         history_conn = pr_data.get("history") or {}
         history_truncated = bool((history_conn.get("pageInfo") or {}).get("hasPreviousPage", False))
         if history_truncated:
-            # A SOVA verdict/address cycle older than the last 100 reviews is
-            # dropped rather than guessed at; resolve_sova_verdict() treats
-            # this flag as "could not be looked up" so the address-cycle
-            # budget fails closed instead of under-counting.
+            # An address cycle older than the last 100 reviews is not seen; resolve_sova_verdict() reads this flag as
+            # "could not be looked up", so the budget fails closed instead of under-counting.
             log.warning("git.review_data.history_truncated", pr_number=pr_num)
         review_history = [
             {
@@ -930,10 +874,8 @@ def pr_open_state_from_list(pr_number: int, open_prs: Collection[int] | None) ->
 async def get_pr_open_state(pr_number: int, *, repo: str, github_user: str = "") -> PROpenState:
     """Look up whether a PR is open: one ``get_pr_status()`` call, cached for ``_PR_OPEN_CACHE_TTL``.
 
-    ``MERGED`` and ``CLOSED`` are ``NOT_OPEN``; drafts are still ``OPEN``. A merged result is cached
-    for ``_PR_MERGED_CACHE_TTL`` (it is terminal), the others for ``_PR_OPEN_CACHE_TTL``. A lookup
-    failure or an unrecognised state is ``UNKNOWN``, logged and never cached, so callers keep their
-    current behavior and the next call retries.
+    Drafts are ``OPEN``. A merged result is terminal and cached longer. A failed lookup or an unrecognised state is
+    ``UNKNOWN`` and never cached, so callers keep their current behavior and the next call retries.
     """
     cache_key = (repo, github_user, pr_number)
     now = time.monotonic()
@@ -1112,21 +1054,11 @@ async def get_pr_files(pr_number: int, *, repo: str, github_user: str = "") -> l
 
 
 async def get_ci_checks(pr_number: int, *, repo: str, github_user: str = "") -> list[CICheck] | None:
-    """Get CI check results for a pull request.
+    """Get CI check results for a pull request; ``None`` when GitHub could not be queried, ``[]`` for no checks.
 
-    Returns ``None`` on fetch failures (network, auth, CLI errors) so
-    callers can distinguish "no checks configured" (``[]``) from
-    "unable to query GitHub" (``None``). ``gh pr checks`` exits non-zero
-    with "no checks reported" on stderr when the PR genuinely has none;
-    that specific case returns ``[]`` rather than ``None``, since it is
-    a legitimate empty result, not a fetch failure.
-
-    An empty result is still ambiguous between "this PR has no CI" and
-    "the checks have not registered yet", because ``gh pr checks`` reads
-    the PR's head commit, the same commit a SHA-scoped lookup reads. A
-    caller that turns an empty list into a passing outcome must therefore
-    corroborate it with :func:`sha_has_workflow_runs` rather than trust
-    the empty list alone.
+    An empty list is ambiguous: no CI, or checks that have not registered yet, since ``gh pr checks`` reads the same
+    head commit as a SHA-scoped lookup. A caller that would pass on it must corroborate it with
+    :func:`sha_has_workflow_runs`.
     """
     env = await resolve_gh_env(github_user)
     result = await run(
@@ -1245,40 +1177,15 @@ def actions_unavailable(result: ShellResult) -> bool:
 async def sha_has_workflow_runs(sha: str, *, repo: str, github_user: str = "") -> bool | None:
     """Whether GitHub Actions has any workflow run recorded for *sha*.
 
-    Independent corroboration for an empty check list. A commit with no
-    check of any kind is ambiguous between "no CI was ever triggered for
-    it" (every workflow's path filters excluded the change) and "the
-    checks exist but have not registered yet", and neither the PR-level
-    nor the SHA-scoped check lookup can tell the two apart, since both
-    read the same (still empty) check rollup. A workflow run record is
-    created when a workflow is triggered, before and independently of the
-    check runs it later reports, so zero runs plus zero checks is the one
-    combination that confirms CI never started. A broken workflow file or
-    an exhausted Actions budget still creates a (failed) run, so this
-    never reports "no runs" for those.
+    Settles an empty check list: a run is recorded when a workflow is triggered, before its checks register, so no run
+    and no check is the one combination that confirms CI never started. A broken workflow file still creates a (failed)
+    run.
 
-    Returns ``None`` when the lookup itself fails (network, auth, CLI, or
-    unparseable output): an unreadable answer is not evidence either way,
-    and callers must not read it as "CI never triggered".
-
-    A 404 from the Actions endpoint is the one failure read as a real
-    answer (``False``) rather than as unknown. It means Actions is
-    unavailable for this repository (disabled, or never enabled on a
-    project whose CI is an external service posting commit statuses), and
-    on such a repository every call would fail the same way forever, so
-    returning ``None`` would leave a caller polling to its own timeout
-    with no outcome that can ever change. It cannot be a mistyped *repo*
-    either: callers reach this only after a PR-level lookup against the
-    same repository already succeeded.
-
-    ``HTTP 403`` is deliberately excluded from that carve-out: besides
-    GitHub's primary and secondary rate limits, a 403 also covers a
-    fine-grained token or GitHub App missing Actions scope, a SAML/SSO or
-    IP-allowlist restriction, or any other permission-denied response.
-    None of those mean "Actions is unavailable here", only "this call's
-    credentials could not read it", so a non-rate-limited 403 falls
-    through to the generic failed-lookup path and returns ``None`` rather
-    than a false "no runs".
+    ``None`` when the lookup fails, which is no evidence either way. A 404 is the exception and reads as ``False``:
+    Actions is unavailable for this repository, every call would fail the same way, and callers would poll to their
+    timeout for nothing. It cannot be a mistyped *repo*, since callers have already read a PR there. A 403 stays
+    ``None``: besides rate limits it covers a token without the Actions scope or an SSO restriction, so it only says
+    these credentials could not read it.
     """
     env = await resolve_gh_env(github_user)
     result = await run(
@@ -1351,16 +1258,9 @@ _MAX_CHECK_PAGES = 50  # 50 pages of 100 entries per endpoint; a hard stop again
 class UnknownCommitError(RuntimeError):
     """Raised when GitHub has no record of the requested commit SHA at all.
 
-    Distinguishes a permanently unresolvable SHA (never pushed, or the push
-    silently failed) from a transient fetch failure: :func:`get_ci_checks_for_sha`
-    signals the latter by returning ``None`` instead, which callers retry.
-    Retrying a SHA GitHub will never recognize can only burn the full
-    polling budget, so callers should treat this as terminal. Only raised
-    when *both* the check-runs and commit-status endpoints fail with a
-    404/422 "no such commit" response: either endpoint alone succeeding
-    proves the commit exists, so a single endpoint's 404 (a Checks/Status
-    API hiccup, or an endpoint-specific permission quirk) returns ``None``
-    instead and is retried like any other transient failure.
+    Terminal, unlike the ``None`` of :func:`get_ci_checks_for_sha`: a SHA that was never pushed never resolves, and
+    retrying only burns the polling budget. Only raised when *both* the check-runs and the commit-status endpoint answer
+    "no such commit": one alone may be an API hiccup, and the other's success proves the commit exists.
     """
 
 
@@ -1390,13 +1290,8 @@ async def _fetch_remaining_pages(
 ) -> list[dict] | None:
     """Fetch pages 2.. of a paginated commit sub-resource, appending to *items*.
 
-    Shared by the check-runs and commit-status loops in
-    :func:`get_ci_checks_for_sha`, which differ only in *endpoint* (``"check-runs"``
-    or ``"status"``) and *items_key* (``"check_runs"`` or ``"statuses"``). Returns
-    ``None`` (never a truncated list) on a failed page fetch, bad JSON, or when
-    the page cap (:data:`_MAX_CHECK_PAGES`) is hit, since a partial result could
-    silently report "all completed" while an unfetched check is still pending
-    or failing.
+    ``None``, never a truncated list, on a failed page, bad JSON or the page cap: a partial result could report "all
+    completed" while an unfetched check is still pending or failing.
     """
     page = 2
     while _has_more_pages(items, total_count):
@@ -1441,24 +1336,12 @@ async def _fetch_remaining_pages(
 async def get_ci_checks_for_sha(sha: str, *, repo: str, github_user: str = "") -> list[CICheck] | None:
     """Get CI check results reported against a specific commit SHA.
 
-    Unlike :func:`get_ci_checks`, which asks ``gh pr checks`` for whatever
-    the PR currently reports, this binds the lookup to *sha* via GitHub's
-    REST check-runs and commit-status endpoints, so a poll right after a
-    force-push can never see a prior commit's stale (and possibly green)
-    check results. Returns ``None`` on transient fetch failures (network,
-    auth, CLI errors) so callers can distinguish "no checks reported yet"
-    (``[]``) from "unable to query GitHub" (``None``); a SHA GitHub hasn't
-    registered checks for yet also returns ``[]``, which callers must treat
-    as pending. Raises :class:`UnknownCommitError` when GitHub reports the
-    SHA itself does not exist (404/422), since that can never resolve on
-    retry and callers should fail terminally rather than keep polling.
+    Bound to *sha* through GitHub's check-runs and commit-status endpoints, so a poll right after a force-push never
+    sees an earlier commit's checks.
 
-    GitHub caps ``per_page`` at 100, so a SHA with more than 100 check runs
-    or commit statuses needs follow-up pages fetched here, or a later
-    check's completion status goes unseen. Returns ``None`` (rather than a
-    truncated list) if a page cap is hit, since a partial result could
-    silently report "all completed" while an unfetched check is still
-    pending or failing.
+    ``None`` is a transient fetch failure, or a page cap that was hit, never a truncated list. ``[]`` is a SHA without
+    checks yet, which callers must treat as pending. Raises :class:`UnknownCommitError` when GitHub says the SHA does
+    not exist.
     """
     env = await resolve_gh_env(github_user)
     check_runs_result, status_result = await asyncio.gather(
@@ -1550,10 +1433,7 @@ async def get_ci_checks_for_sha(sha: str, *, repo: str, github_user: str = "") -
         conclusion_raw = item.get("conclusion") or ""
         conclusion = _CHECK_RUN_CONCLUSION_MAP.get(conclusion_raw)
         if status == CheckStatus.COMPLETED and conclusion_raw and conclusion is None:
-            # An unrecognized conclusion on a completed run must not look like a
-            # pass (conclusion=None, like a still-running check, reads as neither
-            # failed nor passed). Fail closed so an unknown value blocks instead
-            # of silently joining the non-blocking bucket.
+            # Fail closed: None would read as neither failed nor passed, so an unknown value would silently not block.
             log.warning(
                 "git.ci_checks_for_sha.unknown_conclusion",
                 check=item.get("name"),

@@ -1,10 +1,8 @@
 """CLI commands: sova checks should-skip, record, prose, turn.
 
-``should-skip`` and ``record`` let a command's full-check instruction (develop.md,
-simplify.md, review.md, pr.md) avoid re-running an identical check the autonomous
-pipeline already ran earlier in the same cycle (see sova.core.check_cache).
-``prose`` runs the comment and docstring length check (sova.core.local_prose_rules).
-``turn`` runs a full check in the machine-wide turn (sova.utils.check_turn).
+``should-skip`` and ``record`` let a command's full-check instruction avoid re-running a check the pipeline already ran
+in the same cycle (sova.core.check_cache), ``prose`` runs the comment and docstring length check
+(sova.core.local_prose_rules) and ``turn`` runs a full check in the machine-wide turn (sova.utils.check_turn).
 """
 
 from __future__ import annotations

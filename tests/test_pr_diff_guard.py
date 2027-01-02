@@ -153,12 +153,9 @@ class TestCheckSilentRevert:
             assert "branch deleted shared.py" in result.reason
 
     async def test_branch_editing_a_file_the_base_added_after_the_fork_is_not_a_revert(self) -> None:
-        """The path not existing at the pre-run fork point at all means the base added it
+        """A path absent at the pre-run fork point was added by the base, so content there is not a revert.
 
-        after the fork; the branch head having content there (typically after rebasing
-        onto the base's new file and then editing it, e.g. per a review request) has no
-        pre-sibling content to have reverted, so this must not be flagged at all, let
-        alone as a confirmed revert.
+        The branch typically rebased onto the base's new file and then edited it.
         """
         with patch("sova.core.pr_diff_guard.run_shell", new_callable=AsyncMock) as mock_run:
             await self._patch_calls(
@@ -459,13 +456,10 @@ class TestCheckPinDowngrades:
         assert downgrades[0].package == "requests"
 
     async def test_does_not_flag_lockfile_root_self_entry_version(self) -> None:
-        """A v2/v3 lockfile's root self-entry (`"packages": { "": { "version": ... } } `)
+        """A v2/v3 lockfile's root self-entry version is the project's own, not a dependency pin.
 
-        is the project's own version, not a dependency pin; the empty key never matches
-        `_LOCKFILE_KEY_OPEN_RE`, so without filtering the "packages" container key the
-        version line would still be reported as a downgrade of a nonexistent "packages"
-        package. A genuine dependency downgrade elsewhere in the same diff must still be
-        flagged.
+        Its empty key never matches `_LOCKFILE_KEY_OPEN_RE`, so without a filter the version line reads as a downgrade
+        of a "packages" package. A genuine downgrade elsewhere in the diff must still be flagged.
         """
 
         async def side_effect(*args: str, cwd: object = None, **kwargs: object) -> ShellResult:
@@ -566,14 +560,10 @@ class TestCheckPinDowngrades:
         assert inconclusive is True
 
     async def test_real_git_diff_does_not_mispair_a_replaced_lockfile_dependency(self, tmp_path: Path) -> None:
-        """An ordinary `npm install` swap of one dependency for another (package A's entire
+        """An `npm install` swap of one dependency for another is a replacement, not a downgrade of either.
 
-        lockfile entry removed, package B's entirely new entry added) must not be reported
-        as if B's version were a downgrade of A: that is a replacement, not a downgrade of
-        either package. A genuine same-package downgrade elsewhere in the same diff must
-        still be flagged. Uses a real git repo (not a hand-built diff string) because the
-        line-adjacency shape this guards against is exactly what git itself emits for this
-        case, which a synthetic fixture can hide.
+        A genuine same-package downgrade elsewhere in the diff must still be flagged. A real git repo, because the line
+        adjacency this guards against is what git itself emits.
         """
         import subprocess
 
@@ -583,10 +573,7 @@ class TestCheckPinDowngrades:
         git("init", "-q", "-b", "main")
         git("config", "user.email", "test@example.com")
         git("config", "user.name", "Test")
-        # Neutralize a developer's global git config (commit.gpgsign, hooks):
-        # without this, `git commit` fails on a machine with signing enabled
-        # (see tests/test_rebase_verification.py's fixture repo for the same
-        # guard).
+        # A developer's global git config (commit.gpgsign, hooks) would make `git commit` fail here.
         git("config", "commit.gpgsign", "false")
         git("config", "core.hooksPath", "/dev/null")
 
@@ -611,10 +598,8 @@ class TestCheckPinDowngrades:
             ["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True, capture_output=True, text=True
         ).stdout.strip()
 
-        # aaa is replaced by an unrelated new package zzz (an ordinary dependency swap,
-        # the same shape `npm install` produces): confirmed via a real `git diff` on this
-        # exact fixture that its "-version" line sits immediately before zzz's "+version"
-        # line, with nothing else between them. mmm is genuinely downgraded.
+        # aaa is replaced by an unrelated new package zzz: in the real `git diff` its "-version" line sits right before
+        # zzz's "+version" line. mmm is genuinely downgraded.
         lockfile_v2 = """{
   "name": "test-pkg",
   "packages": {

@@ -1,11 +1,6 @@
-"""Agent process lifecycle: start/stop/wait, status queries.
+"""Agent process lifecycle: start, stop, wait and status queries, for the concurrent agents of each project.
 
-Manages concurrent agent processes per project.
-Uses sova.ipc.runtime.AgentRuntime under the hood.
-Delegates DB persistence to agent_db, pool management to agent_pool,
-context resolution to agent_context, validation to agent_validation,
-pipeline progress to agent_progress, resource monitoring to agent_resource,
-completion handling to agent_finalize, and approval flow to agent_approval.
+Runs processes through sova.ipc.runtime.AgentRuntime and leaves the rest to its sibling modules (see ``sova.runs``).
 """
 
 from __future__ import annotations
@@ -251,12 +246,10 @@ async def _project_runtime_async(project_dir: Path | None) -> AgentRuntime:
     return await asyncio.to_thread(_project_runtime, project_dir)
 
 
-# Roles whose ``sova run --run-id`` process runs a WorkflowEngine and persists its own output rows to the run
-# (step markers, agent text). The dashboard buffers and streams that process's stdout for such a run but never
-# persists it, so the engine's rows are the run's one stored, ordered line sequence; its stderr is stored once at
-# finalization (``_persist_stderr_tail``). Reviewer and planner runs have no engine writer, so the dashboard's is
-# their only one. ``tests/test_agent_output.py`` pins this set to the roles that construct a WorkflowEngine, and
-# ``start_command()`` never consults it: a command run is ``claude -p /<command>``, never an engine process.
+# Roles whose ``sova run --run-id`` process persists its own output rows. The dashboard only buffers and streams that
+# process's stdout, so the engine's rows are the run's one ordered line sequence; its stderr is stored once at
+# finalization (``_persist_stderr_tail``). Every other run has no engine writer, so the dashboard's is its only one.
+# ``tests/test_agent_output.py`` pins this set.
 ENGINE_WRITER_ROLES = frozenset({"developer", "researcher"})
 
 
@@ -271,23 +264,17 @@ def make_output_writer(project_dir: Path, run_id: int, role: str | None) -> Outp
 # set scoped to the roles that previously offered it.
 LLM_MODEL_OVERRIDE_ROLES = _DIRECT_SPAWN_ROLES - {"triage"}
 
-# Direct-spawn roles whose launch-modal Model choice reaches a runtime: the
-# ``sova run`` child reads it from ``RUN_RUNTIME_MODEL_OVERRIDE_ENV`` and pins
-# every tool-using step to it (agent_dispatch, issue #1039). The same set the
-# config pin uses (sova.config.models.RUNTIME_MODEL_PIN_ROLES), since only
-# those roles have steps that reach the coding-agent runtime. Any other
-# direct-spawn role keeps ignoring the choice with a warning, and so does a
-# bare tier alias for any role: see _is_runtime_model_pin().
+# Direct-spawn roles whose launch-modal Model choice reaches a runtime: the ``sova run`` child reads it from
+# ``RUN_RUNTIME_MODEL_OVERRIDE_ENV`` and pins every tool-using step to it. The config pin's set
+# (sova.config.models.RUNTIME_MODEL_PIN_ROLES), since only those roles have such steps. Any other role, and a bare tier
+# alias for any role, ignores the choice with a warning.
 
 
 def _is_runtime_model_pin(role: str, model: str | None) -> bool:
     """Whether a start request's *model* becomes a runtime pin for *role*.
 
-    A bare tier alias (``sonnet``) is not a catalog ID: pinned, it would skip
-    the backend-aware ``resolve_alias()`` every routed model goes through, and
-    ``backend_can_serve()`` documents a bare tier name as unservable on Vertex
-    and Bedrock. The alias keeps the old behavior for a direct-spawn role: it
-    is ignored with a warning.
+    A bare tier alias (``sonnet``) is ignored with a warning: pinned, it would skip ``resolve_alias()``, and Vertex and
+    Bedrock cannot serve a bare tier name.
     """
     return bool(model) and role in RUNTIME_MODEL_PIN_ROLES and model not in TIER_NAMES
 
@@ -379,14 +366,12 @@ async def get_all_agents(slug: str | None = None) -> ActiveAgentsResponse:
 async def _live_external_runs(
     project_dir: Path, exclude_ids: set[int], *, limit: int, since: datetime | None
 ) -> tuple[list[TaskRun], bool]:
-    """Up to *limit* non-terminal runs outside *exclude_ids* whose recorded pid is alive, newest started first, and
-    whether more live runs were left out.
+    """Up to *limit* live runs outside *exclude_ids*, newest started first, and whether more were left out.
 
-    The limit applies to live runs, not to the rows read: a dead pid the liveness sweep has not repaired yet must
-    not hide an older live run, so candidates are read in pages until one live run past the limit is found (so a
-    cut list says so) or none remain. The page size is at least ``LIST_LIMIT_DEFAULT``, never the caller's limit
-    alone, so a small limit over many dead rows does not cost one query per row. Pages follow a ``(started_at, id)``
-    keyset, not an offset, so a run that turns terminal between two pages cannot shift a live run out of the scan.
+    Live means non-terminal with a recorded pid that is alive. The limit applies to those, not to rows read: a dead pid
+    the sweep has not repaired yet must not hide an older live run, so candidates are read in pages. The page size is at
+    least ``LIST_LIMIT_DEFAULT``, so a small limit over many dead rows does not cost a query per row. Pages follow a
+    ``(started_at, id)`` keyset, so a run that turns terminal between two pages cannot shift a live one out.
     """
     from sqlalchemy import and_, or_, select
 
@@ -511,12 +496,10 @@ def _ambiguous_pr_refusal(issue: str, exc: AmbiguousPRError) -> dict:
 async def _first_open_pr(candidates: list[int], project_dir: "Path") -> int | None:
     """Return the one candidate PR not confirmed closed, so a newer merged PR cannot mask an older open one.
 
-    A candidate is picked only when every other candidate is confirmed closed. Raises AmbiguousPRError when more
-    than one is open or unconfirmed: a recovered PR is a heuristic, not a selection, and picking the newest of two
-    open PRs can edit the wrong one (issue #1666). A lone candidate whose state could not be confirmed is still
-    picked. With no GitHub repo configured, or a config that cannot be loaded, no state can be confirmed: a lone
-    candidate is picked and several raise. Lookups stop at ``_RECOVER_PR_DEADLINE``: every candidate not yet
-    answered then counts as unconfirmed. Duplicates are dropped first, keeping newest-first order.
+    Raises AmbiguousPRError when more than one is open or unconfirmed: a recovered PR is a heuristic, and picking the
+    newest of two open ones can edit the wrong PR (#1666). A lone candidate whose state could not be confirmed is
+    picked. Lookups stop at ``_RECOVER_PR_DEADLINE``, and every candidate not yet answered counts as unconfirmed, as all
+    do without a repo or a config.
     """
     from sova.git.pr import PROpenState, get_pr_open_state
 
@@ -597,16 +580,15 @@ async def _developer_pr_number(
 ) -> int | None:
     """The PR a developer run on *issue* continues: *requested* unless GitHub confirms it closed, else a recovered one.
 
-    A Rerun button on an old run row sends that run's PR, which may have been merged since. Keeping it would
-    start the run in the merged branch's worktree and store the merged number on the new run.
+    A Rerun button on an old row sends that run's PR, which may be merged by now; keeping it would start the run in the
+    merged branch's worktree.
 
-    A resumed run keeps the checkpoint's branch, worktree and completed steps, which belong to its own PR. When
-    that PR is closed no other PR is substituted: the number is dropped so ``DeveloperRole`` resets the
-    checkpoint, and a recovered PR would otherwise be paired with the closed PR's worktree.
+    A resumed run keeps the checkpoint's branch, worktree and steps, which belong to its own PR. When that is closed the
+    number is dropped, so ``DeveloperRole`` resets the checkpoint: a recovered PR would be paired with the closed one's
+    worktree.
 
-    Raises AmbiguousPRError when the PR is recovered and more than one candidate is open or unconfirmed; a
-    requested open PR never raises. ``start_agent()`` is the only caller and turns it into a ``pr_ambiguous``
-    refusal.
+    Raises AmbiguousPRError when the PR is recovered and more than one is open or unconfirmed; ``start_agent()`` turns
+    it into a ``pr_ambiguous`` refusal.
     """
     if requested:
         if await _first_open_pr([requested], project_dir) is not None:
@@ -1243,27 +1225,21 @@ async def start_agent(
 ) -> dict:
     """Start an agent process for the given issue.
 
-    *autonomous* (the default, so a caller that does not choose fails closed) is a start no person asked for (the
-    supervisor, the auto-handoff chain, an automatic resume): it is refused on a PR or issue another login owns
-    (``check_write_ownership()``). A start a person asked for (a dashboard route, a confirmed
-    conversation action, an operator tool) passes ``autonomous=False`` and goes ahead as this install's
-    ``github_user``, whoever owns the item. Every ``sova/`` caller passes the flag explicitly
-    (``tests/test_ownership.py`` lists them).
+    *autonomous* (the default, so a caller that does not choose fails closed) is a start no person asked for: it is
+    refused on a PR or issue another login owns (``check_write_ownership()``). A person's start passes
+    ``autonomous=False`` and goes ahead whoever owns the item. Every ``sova/`` caller passes the flag explicitly
+    (docs/architecture/ownership-check.md).
 
-    *llm_model_override* is a per-run "Internal LLM model" choice. It is
-    passed only into this run's spawned child environment and is never
-    written to config or the DB. Callers validate the model ID against
-    discovery first (see the ``/agents/start`` router); the role check is
-    repeated here so no caller can launch a run whose override is ignored.
+    *llm_model_override* is a per-run "Internal LLM model", passed only in the child's environment, never written to
+    config or the DB. Callers validate the ID against discovery first; the role check is repeated here, so no run starts
+    whose override is ignored.
 
     *planner_goal* is what the operator wants a planner run to favor; with any other role the start is refused.
 
-    *enforce_suitability* is set by callers where a user picked the issue: an epic or human-only issue then
-    returns a ``suitability_blocked`` error unless *override_suitability* is set, or a person's start on the issue's
-    PR moved it to in review (``move_to_review_for_launch()``). The override is separate from *force*, which never
-    implies it. Autonomous and continuation callers leave it off. An override with no
-    *role* on a human-only issue launches as the configured default role, since the dispatcher has no role for
-    that state and the run would otherwise fail after being reported as started.
+    *enforce_suitability* is for a start where a user picked the issue: an epic or human-only issue is then a
+    ``suitability_blocked`` error, unless *override_suitability* is set or a person's start on its PR moved it to in
+    review. *force* never implies that override. An override with no *role* on a human-only issue launches the
+    configured default role, since the dispatcher has none for that state.
 
     *before_launch* is ``start_command()``'s argument of the same name.
     """
@@ -1348,12 +1324,9 @@ async def stop_agent(
 ) -> dict:
     """Stop a running agent process.
 
-    ``cause``/``requester`` are recorded on the process wrapper's
-    ``TerminationRecord`` (see ``sova.ipc.control``) before the signal is
-    sent, so ``_finalize_task_run()`` can later tell a deliberate stop
-    (status "stopped") apart from an external kill. Defaults describe a
-    human-initiated dashboard stop; callers like the watchdog pass their own
-    cause (e.g. the anomaly signal name) and requester ("watchdog").
+    ``cause`` and ``requester`` go on the process's ``TerminationRecord`` before the signal is sent, so
+    ``_finalize_task_run()`` can tell a deliberate stop ("stopped") from an external kill. The defaults describe a
+    person's stop; the watchdog passes its own.
     """
     pa = get_project_agents(slug)
 
@@ -1391,10 +1364,9 @@ async def stop_agent(
 def _command_request_rejection(command: object, args: dict | None, project_dir: Path) -> dict | None:
     """The refusal for a command name outside the catalog or a disallowed argument, else None.
 
-    Checked inside start_command() so every caller gets it: the HTTP route, the handoff action
-    route, auto-handoff and the supervisor. An unknown name is both a path (it names a command file)
-    and a prompt (``_resolve_command_prompt()`` falls back to a bare ``/{command}``), and each
-    argument is written into that prompt as ``key=value``.
+    Checked inside start_command(), so every caller gets it. An unknown name is both a path (it names a command file)
+    and a prompt (``_resolve_command_prompt()`` falls back to a bare ``/{command}``), and each argument is written into
+    that prompt as ``key=value``.
     """
     # A handoff file missing its command can hand over None or a non-string.
     shown = command[:100] if isinstance(command, str) else repr(command)[:100]
@@ -1437,10 +1409,9 @@ def _operator_env(env: dict[str, str] | None, *, grant: bool) -> dict[str, str] 
 def _command_spawn_env(command: str, env: dict[str, str] | None, *, autonomous: bool) -> dict[str, str] | None:
     """*env* for *command*'s child, with the operator variable for an ``address-pr`` a person started.
 
-    The command by itself stops on a PR its login did not author. The variable goes with every person's start,
-    not only one ``check_write_ownership()`` found on another login's PR: that lookup reads the issue's assignees
-    for an issue-only start, names no owner while ``supervisor.respect_ownership`` is off, and fails open on a
-    timeout, while the command reads the PR author itself. On the login's own PR it changes nothing.
+    The command by itself stops on a PR its login did not author. The variable goes with every person's start, not only
+    one ``check_write_ownership()`` found on another login's PR: that lookup can name no owner or fail open, while the
+    command reads the PR author itself. On the login's own PR it changes nothing.
     """
     return _operator_env(env, grant=command == "address-pr" and not autonomous)
 
@@ -1476,20 +1447,16 @@ async def start_command(
 ) -> dict:
     """Start a Claude Code command (e.g. /address-pr, /integrate-pr).
 
-    *autonomous* is ``start_agent()``'s flag of the same name, also failing closed by default. An ``address-pr``
-    a person started is told so (``OPERATOR_START_ENV`` in its environment), since the command by itself stops on a
-    PR its login did not author.
+    *autonomous* is ``start_agent()``'s flag, also failing closed by default. An ``address-pr`` a person started is told
+    so (``OPERATOR_START_ENV``), since the command by itself stops on a PR its login did not author.
 
-    *command* is a catalog name without the slash (``integrate-pr``) and *args* holds only
-    ``COMMAND_ARG_KEYS``; anything else is refused with ``UNKNOWN_COMMAND`` or
-    ``INVALID_COMMAND_ARGS`` before any gate, lookup or spawn.
+    *command* is a catalog name without the slash and *args* holds only ``COMMAND_ARG_KEYS``; anything else is refused
+    before any gate, lookup or spawn. *_skip_handoff_clear* leaves the issue's handoff for a caller that clears it
+    itself once the start succeeded.
 
-    *_skip_handoff_clear* leaves the issue's handoff in place for a caller that clears it itself once the start
-    succeeded, like ``start_agent()``'s flag of the same name.
-
-    *before_launch* is a write the run depends on (the operator's answer it is to act on). It runs once every check has
-    passed and before the run exists, under the project lock, so a refused start writes nothing; the reason it returns
-    refuses the start (``BEFORE_LAUNCH_FAILED``).
+    *before_launch* is a write the run depends on, such as the operator's answer it is to act on. It runs under the
+    project lock once every check has passed and before the run exists, so a refused start writes nothing; a reason it
+    returns refuses the start (``BEFORE_LAUNCH_FAILED``).
     """
     from sova.runs.gh_reads import _capture_pr_head_sha, _capture_worktree_head_sha
     from sova.runs.output import _buffer_line, _read_output, _read_stderr
@@ -1510,13 +1477,10 @@ async def start_command(
     safe_args = args or {}
     pr_number, issue = await _resolve_command_context(safe_args, command, pa.project_dir)
 
-    # The slash command asks the coding agent to fetch, rewrite and push Git
-    # history. Codex's workspace sandbox protects the shared .git directory,
-    # so use the host-owned address-review pipeline for this project. A
-    # multi-project dashboard has one shared runtime, which may belong to a
-    # different project, so routing must read this project's configuration.
-    # That pipeline has no PR-author identity check of its own (unlike the slash command's step 1c), so a person's
-    # start on another login's PR needs no operator token there: start_agent()'s own ownership gate decides.
+    # The command rewrites and pushes Git history, and Codex's workspace sandbox protects the shared .git directory, so
+    # a Codex project runs SOVA's own address-review pipeline instead. Read from this project's config: a hub's shared
+    # runtime may belong to another one. That pipeline has no PR-author check of its own, so start_agent()'s ownership
+    # gate decides.
     if command == "address-pr":
         if load_config(pa.project_dir).agent.runtime == "codex":
             if pr_number is None:

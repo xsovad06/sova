@@ -1,16 +1,12 @@
 """Activity feed service: in-memory event bus with SSE streaming + DB history.
 
-Captures significant operations (agent lifecycle, batch progress, handoff
-state changes, pipeline steps) and streams them to connected browser tabs via SSE.
+Streams significant operations (agent lifecycle, batch progress, handoffs, pipeline steps) to connected browser tabs.
+The in-memory ring buffer drives the SSE fan-out and the gap-fill after a reconnect; the ``feed_events`` table keeps the
+history that survives a restart and is paginated backward.
 
-The in-memory ring buffer drives SSE fan-out and fast reconnection gap-fill.
-Events are also persisted to the ``feed_events`` table so the chat-style
-cockpit timeline (issue #852) has durable history that survives page reloads
-and server restarts, and can be paginated backward (infinite scroll).
-
-Several processes (the server, each ``sova run``) write one project's table, so
-the stored id is settled at write time, and an event reaches the buffer and the
-subscribers after that write (issue #1748), or after ``_PUBLISH_WAIT_S`` when the write is slower.
+Several processes (the server, each ``sova run``) write one project's table, so the stored id is settled at write time,
+and an event reaches the buffer and the subscribers after that write, or after ``_PUBLISH_WAIT_S`` when the write is
+slower.
 """
 
 from __future__ import annotations
@@ -105,10 +101,8 @@ class FeedService:
         # Holds references to in-flight persistence tasks so they are not
         # garbage-collected before they finish (asyncio only holds weak refs).
         self._pending_persist: set[asyncio.Task[None]] = set()
-        # Serializes DB writes: concurrent AsyncSessions can share a single
-        # underlying DBAPI connection (e.g. SQLite's StaticPool for in-memory
-        # test databases), where interleaved transactions from unserialized
-        # concurrent commits can silently drop or reorder writes.
+        # Serializes DB writes: concurrent AsyncSessions can share one DBAPI connection (SQLite's StaticPool in tests),
+        # where interleaved commits can silently drop or reorder writes.
         self._persist_lock = asyncio.Lock()
 
     async def init_counter(self, project_dir: Path | None = None) -> None:
@@ -146,11 +140,10 @@ class FeedService:
     ) -> FeedEvent:
         """Record an event and return it.
 
-        *project_dir* names the project whose history keeps the event; a background task has no request context, so
-        without it a hub stores nothing. None means the active project.
-        With a running event loop the event is stored first and reaches the buffer and the subscribers after that,
-        so its ``id`` is provisional until ``_persist()`` has run. Without one it is published at once, unstored.
-        *on_unstored* is called when that write fails, for a caller that must report the event again.
+        *project_dir* names the project whose history keeps the event (None: the active one); a background task has no
+        request context, so without it a hub stores nothing. With a running event loop the event is stored first and
+        published after that, so its ``id`` is provisional until ``_persist()`` has run; without one it is published at
+        once, unstored. *on_unstored* is called when that write fails, for a caller that must report the event again.
         """
         event = FeedEvent(
             id=next(self._id_counter),
@@ -183,10 +176,8 @@ class FeedService:
     ) -> bool:
         """Persist, then publish, the event in a non-blocking background task. True when one was scheduled.
 
-        False when there is no running event loop (e.g. sync CLI contexts):
-        persistence is a best-effort side effect, never fatal to emit().
-        Without a project_dir the active one is captured now, because the
-        background task runs outside the request's contextvar scope.
+        False without a running event loop (sync CLI contexts): persistence is best effort. The active project_dir is
+        captured now, because the task runs outside the request's contextvar scope.
         """
         try:
             loop = asyncio.get_running_loop()
@@ -319,12 +310,9 @@ class FeedService:
         limit: int = 50,
         project_dir: Path | None = None,
     ) -> tuple[list[dict[str, Any]], bool]:
-        """Return a page of persisted events for backward pagination.
+        """Return a page of persisted events, oldest first (chat order), and whether more history exists.
 
-        Events are returned oldest-first (chat order). ``before_id`` is an
-        exclusive cursor: only events with a smaller id are returned, so the
-        client passes the id of its oldest loaded event to load older ones.
-        The second tuple element indicates whether more history exists.
+        ``before_id`` is an exclusive cursor: the client passes the id of its oldest loaded event.
         """
         limit = max(1, min(limit, 200))
         try:

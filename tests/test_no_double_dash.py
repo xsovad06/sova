@@ -1,10 +1,6 @@
-"""Tests for invariants/no-double-dash.sh.
+"""Tests for invariants/no-double-dash.sh, run against temporary git repositories in both modes.
 
-Exercises all code paths in the invariant script by creating temporary
-git repos with controlled diffs and running the script against them, in both
-modes: the default one that checks lines added against origin/<base>, and
-``--all``, which checks every tracked file. ``--all`` over this repository itself
-runs in ``make lint`` and CI's invariants job (``make lint-tree``), not here.
+``--all`` over this repository itself runs in ``make lint`` and CI's invariants job, not here.
 """
 
 from __future__ import annotations

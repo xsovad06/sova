@@ -1,9 +1,8 @@
-"""The display registry (#1279): `sova/work/display.py` is the one label and colour token for every value a page shows.
+"""The display registry: `sova/work/display.py` is the one label and colour token for every value a page shows.
 
-Checks that each table covers the enum it describes, that every token is one the client can draw, that `base.html`
-emits the registry once as `window.SOVA_DISPLAY`, that the client reader falls back to the value in gray, and that no
-retired per-page map comes back in a template or a script. The JS half runs under `node` (a missing `node` skips
-locally and fails under CI, as in the other dashboard script tests).
+Checks that each table covers its enum, every token is one the client can draw, `base.html` emits the registry once, the
+client reader falls back to the value in gray, and no retired per-page map comes back. The JS half runs under `node` (a
+missing one skips locally and fails under CI).
 """
 
 from __future__ import annotations
@@ -221,10 +220,9 @@ class TestTokens:
         assert not missing, missing
 
 
-# Labels drawn in more than one colour across the tables, each a different value on a different scale; any other label
-# shared by two tables must share its colour, so a new table cannot quietly recolour a word another page already shows.
-# The state tables (work item, tracker, stage, history) are settled by #1210, so aligning one of these means changing a
-# colour decision outside this registry move: each is listed for that decision, not endorsed.
+# Labels drawn in more than one colour across the tables, each a different value on a different scale. Any other label
+# two tables share must share its colour, so a new table cannot quietly recolour a word another page shows. Listed, not
+# endorsed: aligning one means changing a colour decision outside this registry.
 LABEL_COLOUR_EXCEPTIONS: dict[str, str] = {
     "blocked": "suitability mode (yellow graph badge), Work board column (gray-dim, a #1210 stage) and a plan's "
     "waiting kind (peach, the board's colour for what a card waits for)",

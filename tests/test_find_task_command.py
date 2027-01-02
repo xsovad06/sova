@@ -1,11 +1,8 @@
-"""Content checks for the canonical /find-task command's BLOCKED write-back (issue #1228).
+"""Content checks for the canonical /find-task command's BLOCKED write-back.
 
-The command is prose an agent follows, so the only mechanical guard on its
-recording rules is pinning the text: a dependency block records nothing for
-blocking (the graph reports a `## Dependencies` block live), a hold records `agent:on-hold`, and
-`agent:human-only` is reserved for work only a human can do. The rendered
-copies under `.claude/commands/` and `.agents/skills/` are guarded separately
-by `tests/test_skill_render_drift.py`.
+The command is prose an agent follows, so pinning its text is the only mechanical guard: a dependency block records
+nothing for blocking (the graph reports it live), a hold records `agent:on-hold`, and `agent:human-only` is for work
+only a human can do.
 """
 
 from __future__ import annotations

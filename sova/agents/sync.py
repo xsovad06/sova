@@ -1,15 +1,8 @@
-"""Syncs canonical skills into the currently-configured runtime's artifact
-directory, additively to the always-on Claude Code install path.
+"""Syncs canonical skills into the configured runtime's own directory, beside the always-on Claude Code install.
 
-``sova install``/``sova setup`` always renders commands/guidelines/skills
-into ``.claude/`` regardless of ``agent.runtime``, because that directory is
-read by the interactive Claude Code session too, not only by whichever
-backend ``agent.runtime`` tells SOVA to spawn for autonomous pipeline agents.
-This module only adds the extra mirror a non-Claude adapter needs (today,
-Codex's ``.agents/skills/``, which also gets one mechanically-rendered skill
-per canonical command via ``RuntimeAdapter.extra_skill_sources()``) and
-warns, never deletes, about a previously-configured runtime's directory left
-behind after a switch.
+``.claude/`` is always rendered, since the interactive session reads it too. This module adds the mirror a non-Claude
+adapter needs (Codex's ``.agents/skills/``) and warns, never deletes, about a previously configured runtime's directory
+left behind after a switch.
 """
 
 from __future__ import annotations
@@ -33,24 +26,16 @@ if TYPE_CHECKING:
 
 log = get_logger(component="agents.sync")
 
-# Directories a previous version of an adapter used before its skills_dir()
-# moved, kept so an upgrade from that version doesn't leave orphaned,
-# manifest-tracked content with nothing to detect it: warn_orphaned_runtime_
-# artifacts() only scans the *currently registered* adapters' resolved
-# directories, so a directory that is no longer any adapter's target is
-# otherwise invisible to it. CodexAdapter.skills_dir() moved from
-# `.codex/skills` to `.agents/skills` in #1123.
+# Directories an adapter used before its skills_dir() moved. warn_orphaned_runtime_artifacts() scans only the registered
+# adapters' current directories, so content left in an old one by an upgrade would go unnoticed.
 _LEGACY_SKILL_DIRS: dict[str, Path] = {"codex": Path(".codex") / "skills"}
 
 
 def _non_default_adapters(project_dir: Path) -> dict[str, type[RuntimeAdapter]]:
     """Adapters whose skills directory isn't the always-installed Claude Code one.
 
-    Computed from the live ``ADAPTERS`` registry on every call (rather than
-    once at import time) so a runtime registered after this module is first
-    imported is still covered, and compared by resolved directory (rather
-    than by subclassing ``ClaudeCodeAdapter``) so a future adapter that
-    shares Claude Code's directory by subclassing it is still excluded.
+    Read from ``ADAPTERS`` on every call, so a runtime registered later is covered, and compared by directory, so an
+    adapter that shares Claude Code's by subclassing is excluded.
     """
     claude_target = ClaudeCodeAdapter().skills_dir(project_dir)
     return {name: cls for name, cls in ADAPTERS.items() if cls().skills_dir(project_dir) != claude_target}
@@ -61,43 +46,17 @@ def sync_runtime_skills(
 ) -> UpdateResult | None:
     """Install or update skills in the configured runtime's own directory.
 
-    Returns ``None`` when the configured runtime's skills directory is the
-    same one the caller's existing ``.claude/skills/`` install step already
-    maintains, or when the runtime has no skills directory of its own.
+    ``None`` when that directory is the ``.claude/skills/`` the caller maintains already, or when the runtime has none.
+    Goes through ``update_skills()``, so hand-written content in the target is reported as a conflict even on the first
+    sync.
 
-    Always goes through ``update_skills()``, which is conflict-aware even on
-    a "cold" target with no manifest yet: a destination directory could in
-    principle already hold hand-authored content that must be reported as a
-    conflict rather than silently overwritten on the first sync. (Codex's
-    target, ``.agents/skills/``, installs every command-derived entry under
-    a ``sova-`` prefix for exactly this reason; see ``CodexAdapter``. A
-    standalone skill under ``skills_src_dir`` installs under its own bare
-    name instead, relying on ``materialize_combined_skill_sources()``'s
-    separate existing-content check rather than the prefix, since it is a
-    different artifact class from a command-derived skill; see that
-    function's docstring, issue #1136.)
+    The adapter's ``extra_skill_sources()`` and *skills_src_dir* are merged into a scratch directory first, so one call
+    writes one manifest for both; the entries are already named there as they must land, so no ``name_prefix`` is passed
+    on.
 
-    The adapter's ``extra_skill_sources()`` (Codex's command-derived skills)
-    are merged with ``skills_src_dir`` into a scratch directory first, so a
-    single ``update_skills()`` call produces one coherent manifest for both
-    source kinds. No further ``name_prefix`` is passed to ``update_skills()``
-    itself: ``materialize_combined_skill_sources()`` already named every
-    entry in the scratch directory exactly as it should land in ``target``.
-
-    ``prune_stale=True`` on that call removes any manifest-tracked entry
-    absent from the scratch tree entirely (when unmodified), not just ones
-    whose content changed: a prior install's ``sova-<name>`` standalone
-    skill (from before issue #1136 removed that prefix for standalone
-    skills) would otherwise sit on disk forever alongside the new bare-named
-    one, discoverable twice under the runtime's own skill lookup. It is only
-    passed when the canonical commands directory actually resolved to a real
-    directory: ``adapter.extra_skill_sources()`` fails open to ``{}`` when
-    ``get_canonical_dir()`` is missing or unreadable (a broken/partial
-    package-data install, or a future relocation of that resource), and the
-    standalone skills alone would still make the scratch tree non-empty, so
-    nothing else would catch a prune running against that silently-truncated
-    source and deleting every real command-derived entry. See
-    ``update_skills()``'s docstring for the general contract this upholds.
+    ``prune_stale`` removes unmodified manifest-tracked entries absent from the scratch tree, such as a skill SOVA
+    renamed. Only when the canonical commands directory exists: ``extra_skill_sources()`` fails open to ``{}`` without
+    it (a broken package install), and a prune against that truncated source would delete every command-derived entry.
     """
     adapter = create_runtime_adapter(cfg.agent.runtime)
     target = adapter.skills_dir(project_dir)
@@ -119,12 +78,8 @@ def report_runtime_skills_sync(
 ) -> None:
     """Print a runtime-skills sync result and any orphan warnings, one way, everywhere.
 
-    Shared by both the CLI's install path (``project.py``) and its
-    standalone sync commands (``commands.py``) so the two surfaces can't
-    independently drift on how they report conflicts: a prior version
-    printed only a bare updated-count and silently dropped
-    ``result.conflicts``, reporting success even when a locally-modified
-    runtime skill was left untouched.
+    Shared by the install path (``project.py``) and the sync commands (``commands.py``), so both report
+    ``result.conflicts``: a bare updated count would read as success when a locally modified skill was left untouched.
     """
     if result is not None:
         console.print(f"{indent}[green]Skills synced for runtime {cfg.agent.runtime!r}: {result.updated}[/green]")
@@ -142,35 +97,14 @@ def report_runtime_skills_sync(
 
 
 def warn_orphaned_runtime_artifacts(project_dir: Path, cfg: ProjectConfig) -> list[str]:
-    """Warn about SOVA-managed skill entries from a no-longer-configured runtime.
+    """Warn about SOVA-managed skill entries from a no-longer-configured runtime, never deleting anything.
 
-    Never deletes anything (cleanup is left to the operator), so a runtime
-    switch can't silently discard content a human may have edited in place.
-    Scoped to the manifest-tracked (``managed: true``) entries specifically,
-    never the whole directory: a runtime whose ``skill_name_prefix`` is
-    non-empty (e.g. Codex's ``.agents/skills``) shares that directory with
-    independently-maintained, hand-authored content under plain names (this
-    repo's own ``testing-patterns``, ``database-patterns``, etc.), and
-    advising "remove it manually" against the directory as a whole would
-    point an operator at deleting content SOVA never installed.
+    Names the manifest-tracked (``managed: true``) entries, never the directory: Codex's ``.agents/skills`` also holds
+    hand-written skills, and "remove it manually" would point at content SOVA never installed. Silent when the directory
+    holds anything SOVA did not install: this repository's own ``sova-*`` render sits beside hand-written skills and is
+    build output, no leftover. Only directories with a ``SKILL.md`` count, so a stray folder cannot widen that check.
 
-    Silent, rather than merely softened, when that shared directory also
-    holds anything SOVA didn't install (confirmed on this very repo: the
-    checked-in ``.agents/skills/sova-*`` self-render tree sits beside
-    hand-authored skills, and is permanent build output, not a leftover
-    mirror from a runtime no longer configured; see
-    ``test_no_warning_for_this_repos_own_self_rendered_skills`` and
-    ``test_no_warning_when_shared_directory_also_holds_unmanaged_content``,
-    which pin exactly this). A directory holding only manifest-tracked
-    entries is unambiguous, so that case still warns. ``on_disk`` is
-    restricted to directories actually containing a ``SKILL.md``, so an
-    unrelated stray subdirectory (an assets folder, a cache dir) can't widen
-    that ambiguity check.
-
-    Also reports a previous version of an adapter's skills directory (see
-    ``_LEGACY_SKILL_DIRS``) when it still holds a SOVA manifest: that
-    directory is no longer any adapter's resolved target at all, so the
-    live-registry scan below would otherwise never see it.
+    Also reports an adapter's previous skills directory (``_LEGACY_SKILL_DIRS``) that still holds a SOVA manifest.
     """
     active_name = create_runtime_adapter(cfg.agent.runtime).name
     warnings: list[str] = []

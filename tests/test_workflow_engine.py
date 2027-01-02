@@ -202,15 +202,9 @@ class TestWorkflowEngine:
     ) -> None:
         """WorkflowEngine DB session calls must route via ctx.project_dir, never the ambient contextvar.
 
-        Regression test for PR #1069 review: get_session() with no argument
-        falls back to sova.config.context.get_project_dir(), so a call site
-        that forgot to pass project_dir would silently write to whatever
-        project the contextvar happens to be scoped to (e.g. stale state in
-        multi-project dashboard mode). WorkflowEngine passes
-        self._ctx.project_dir explicitly at every DB call site instead. This
-        points the contextvar at a different project directory than
-        ctx.project_dir and confirms the TaskRun still lands in
-        ctx.project_dir's database, not the contextvar's.
+        get_session() without an argument falls back to sova.config.context.get_project_dir(), so a call site that
+        forgot project_dir would silently write to whatever project that names. Here it names another one, and the
+        TaskRun must still land in ctx.project_dir's database.
         """
         from sova.config.context import clear_project_context, set_project_context
         from sova.db.session import _engines, init_db_for_project
@@ -1170,10 +1164,8 @@ class TestRunWorkflowOutcome:
         # `.name` attribute, so it's assigned separately here.
         role = MagicMock()
         role.name = "researcher"
-        # A real ProjectConfig, not a bare MagicMock: _run_workflow reads numeric
-        # settings off it (server.log_max_bytes/log_backup_count feed
-        # rotation_kwargs()), and a MagicMock attribute would be silently truthy
-        # rather than a usable value.
+        # A real ProjectConfig: _run_workflow reads numeric settings off it (server.log_max_bytes, log_backup_count),
+        # and a MagicMock attribute would be truthy but no usable value.
         from sova.config.models import ProjectConfig
 
         with (

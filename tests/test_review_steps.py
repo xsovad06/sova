@@ -47,10 +47,8 @@ pytestmark = pytest.mark.usefixtures("reset_db_rows", "stub_pr_head")
 def _no_gh_lookups():
     """Answer the gh identity and review-thread lookups without spawning gh.
 
-    ``get_active_gh_user`` (``gh auth status``) reads as no account, ``resolve_gh_env`` (``gh auth token``)
-    as the ambient env, the step's best-effort thread lookup as "lookup failed" (None), and the review list
-    the address cycle reads for its summary as no reviews. A test that
-    exercises one of them patches it again inside its own ``with`` block.
+    No account, the ambient env, a failed thread lookup and no reviews. A test that exercises one of them patches it
+    again inside its own ``with`` block.
     """
     with (
         patch("sova.utils.gh.get_active_gh_user", new=AsyncMock(return_value=None)),

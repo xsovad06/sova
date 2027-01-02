@@ -82,10 +82,9 @@ class TestDurationBudget:
     ) -> None:
         result = _run(pytester, monkeypatch, "0.1")
 
-        # An over-budget test is reported as an error at teardown, the only point its whole cost is known.
-        # test_setup_counts fails on setup (0.08) plus call (0.05) though neither alone is over 0.1.
-        # test_teardown_counts is followed by a test in the same module, so its teardown is measured.
-        # The three over-budget calls pass (hence passed=6); only their teardown errors.
+        # An over-budget test errors at teardown, the only point its whole cost is known, so the three over-budget calls
+        # pass (passed=6). test_setup_counts is over on setup (0.08) plus call (0.05); test_teardown_counts is followed
+        # by a test in the same module, so its teardown is measured.
         result.assert_outcomes(passed=6, failed=1, errors=3)
         result.stdout.fnmatch_lines(
             [

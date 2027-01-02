@@ -1,10 +1,8 @@
 """The logging configuration a process has before ``setup_logging()`` runs.
 
-Only ``sova run`` and the dashboard call ``setup_logging()``, so ``sova install``,
-``sova uninstall`` and ``sova config get`` log through the fallback that importing
-``sova.utils.logging`` installs. Each test runs in a real subprocess: this suite's
-``configure_test_logging()`` deliberately replaces structlog's configuration, so an
-in-process check could not see the fallback.
+Only ``sova run`` and the dashboard call it, so ``sova install``, ``sova uninstall`` and ``sova config get`` log through
+the fallback that importing ``sova.utils.logging`` installs. Each test runs in a real subprocess, since
+``configure_test_logging()`` replaces structlog's configuration in this one.
 """
 
 from __future__ import annotations

@@ -1,12 +1,8 @@
 """Ratchet on the dashboard routes that still answer without a named response schema.
 
-See docs/api-contracts-guidelines.md, "Response Schemas".
-
-Every new route declares a named response schema, and typing an old one lowers the ceiling in the same change, so the
-count only goes down. A route counts as untyped when its response model is a bare or parametrized mapping
-(``dict``, ``dict[str, Any]``, ``Mapping[...]``), a list of them (``list[dict]``), or when it declares no response
-model at all (``response_model=None``, a raw ``JSONResponse``, no annotation) unless it answers a page, a redirect
-or a stream, which has no JSON schema to publish.
+Every new route declares one, and typing an old one lowers the ceiling in the same change
+(docs/api-contracts-guidelines.md, "Response Schemas"). Untyped means a mapping, a list of them, or no response model at
+all, unless the route answers a page, a redirect or a stream.
 """
 
 from __future__ import annotations

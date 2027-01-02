@@ -80,10 +80,8 @@ class TestMonitorCIStep:
             patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
             patch("sova.core.steps.monitor_ci.get_ci_checks", new_callable=AsyncMock) as mock_pr_checks,
             patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
-            # elapsed is now measured via time.monotonic() (#1175 finding 6), so a
-            # loop that never completes on its own needs a fake clock that actually
-            # advances past max_wait, or mocking out asyncio.sleep leaves real wall
-            # time nearly frozen and the test would spin until real 20s pass.
+            # elapsed comes from time.monotonic(), so with asyncio.sleep mocked the clock must advance past max_wait on
+            # its own, or the loop would spin for 20 real seconds.
             patch("sova.core.steps.monitor_ci.time.monotonic", side_effect=[0, 10, 20]),
         ):
             mock_checks.return_value = []
@@ -96,13 +94,11 @@ class TestMonitorCIStep:
         assert "timed out" in result.summary.lower()
 
     async def test_no_checks_reported_exit_passes_after_grace_period(self, tmp_path: Path) -> None:
-        """A PR whose workflows are all path-filtered away reports no checks
-        at all, which makes `gh pr checks` exit non-zero with "no checks
-        reported" on stderr. The PR-level cross-check must read that as a
-        confirmed empty list rather than a fetch failure, so the step
-        finishes right after the grace period instead of polling until
-        max_wait. Patches the shell call, not get_ci_checks, so the real
-        stderr mapping is exercised end to end (#1314)."""
+        """A PR whose workflows are all path-filtered away finishes right after the grace period, not at max_wait.
+
+        `gh pr checks` then exits non-zero with "no checks reported", which must read as a confirmed empty list. Patches
+        the shell call, not get_ci_checks, so the real stderr mapping is exercised.
+        """
         config = ProjectConfig()
         config.ci.no_checks_grace_period = 0
         config.ci.poll_interval = 10
@@ -140,13 +136,11 @@ class TestMonitorCIStep:
         mock_sleep.assert_not_awaited()
 
     async def test_workflow_run_without_checks_keeps_polling(self, tmp_path: Path) -> None:
-        """An empty check list is only "no CI" when GitHub also has no
-        workflow run for the commit. Both check lookups read the same head
-        commit, so during a registration race both are empty and the PR-level
-        half corroborates nothing; the run record, created when the workflow
-        is triggered, is what distinguishes "never triggered" from "not
-        registered yet". A run that exists with no check is an anomaly, not a
-        pass, so the step keeps polling (#1314 CodeRabbit review)."""
+        """An empty check list is only "no CI" when GitHub also has no workflow run for the commit.
+
+        Both check lookups read the same commit, so during a registration race both are empty; the run record is created
+        when the workflow is triggered. A run with no check is an anomaly, not a pass, so the step keeps polling.
+        """
         config = ProjectConfig()
         config.ci.no_checks_grace_period = 0
         config.ci.poll_interval = 10
@@ -199,17 +193,12 @@ class TestMonitorCIStep:
         assert "timed out" in result.summary.lower()
 
     async def test_exclude_checks_matching_everything_passes_after_grace_period(self, tmp_path: Path) -> None:
-        """When every check on both the SHA-scoped and PR-level lookups
-        matches ci.exclude_checks, the no-checks cross-check must apply the
-        same exclude patterns to the PR-level result, or a project whose
-        only checks are excluded polls until max_wait instead of passing
-        after the grace period (#1175 CodeRabbit review: finding 1). The
-        all-excluded short-circuit must still wait out the grace period
-        itself before passing, since an early poll cannot tell "every check
-        is excluded" from "only the excluded check has registered so far"
-        (#1314 CodeRabbit review on PR #1317, finding 1): a non-zero grace
-        period and an advancing clock confirm the pass is not returned on
-        the first poll."""
+        """With every check excluded on both lookups (ci.exclude_checks), the step passes after the grace period.
+
+        Without the patterns on the PR-level result it would poll until max_wait. An early poll cannot tell "every check
+        is excluded" from "only the excluded one has registered", so the clock here advances past a non-zero grace
+        period.
+        """
         config = ProjectConfig()
         config.ci.exclude_checks = ["Acme CI"]
         config.ci.no_checks_grace_period = 120
@@ -239,14 +228,11 @@ class TestMonitorCIStep:
         assert mock_sleep.await_count >= 1
 
     async def test_exclude_checks_pre_grace_poll_still_sees_later_failure(self, tmp_path: Path) -> None:
-        """A poll that sees only the excluded check must not short-circuit
-        to a pass before a later poll's real check has had a chance to
-        register: all_excluded is computed from a single poll, and the
-        first poll runs at elapsed=0, squarely inside the check-registration
-        window the grace period exists to cover. Regression for the
-        probe in #1314 CodeRabbit review on PR #1317, finding 1: poll 1
-        returns only the excluded check, poll 2 returns the excluded check
-        plus a failing one, and the step must still fail."""
+        """A poll that sees only the excluded check must not pass before a later poll's real check has registered.
+
+        all_excluded comes from a single poll, and the first one runs at elapsed=0, inside the registration window. Poll
+        1 returns the excluded check, poll 2 adds a failing one, and the step must still fail.
+        """
         config = ProjectConfig()
         config.ci.exclude_checks = ["CodeRabbit"]
         config.ci.poll_interval = 10
@@ -301,16 +287,10 @@ class TestMonitorCIStep:
         assert "timed out" in result.summary.lower()
 
     async def test_pr_level_checks_excluded_still_requires_run_corroboration(self, tmp_path: Path) -> None:
-        """When the SHA-scoped lookup is genuinely empty but the PR-level
-        lookup still reports a check that ci.exclude_checks filters away,
-        _pr_confirms_no_checks() must not treat the PR-level exclusion alone
-        as confirmation: that combination is the registration-race
-        signature (the SHA-scoped endpoint hasn't caught up with the
-        PR-level one), not the legitimate all-excluded case, which short-
-        circuits earlier in _poll_ci()'s own all_excluded branch (#1314
-        CodeRabbit review on PR #1317, Round 4 finding 1). A workflow run
-        existing for the commit must keep the step polling instead of
-        passing."""
+        """An empty SHA-scoped list plus an excluded PR-level check is a registration race, not the all-excluded case.
+
+        So the PR-level exclusion alone confirms nothing, and a workflow run for the commit must keep the step polling.
+        """
         config = ProjectConfig()
         config.ci.exclude_checks = ["CodeRabbit"]
         config.ci.no_checks_grace_period = 0
@@ -341,13 +321,10 @@ class TestMonitorCIStep:
         mock_runs.assert_awaited()
 
     async def test_no_checks_pr_level_fallback_reuses_fetch_for_cross_check(self, tmp_path: Path) -> None:
-        """On the PR-level fallback path (local HEAD unresolved), _poll_ci()
-        already fetched the PR-level check list to find it empty;
-        _pr_confirms_no_checks() must reuse that result instead of issuing
-        an identical get_ci_checks() call again, which would be a pure
-        redundant round trip with no new information (#1314 CodeRabbit
-        review on PR #1317, finding 4). The run lookup remains the only
-        independent half of the cross-check on this path."""
+        """On the PR-level fallback path (local HEAD unresolved) the fetched list is reused for the cross-check.
+
+        _poll_ci() already found it empty; only the run lookup is independent here.
+        """
         config = ProjectConfig()
         config.ci.no_checks_grace_period = 0
         ctx = _make_ctx(tmp_path, pr_number=10, config=config)
@@ -401,13 +378,11 @@ class TestMonitorCIStep:
         mock_pr_checks.assert_not_awaited()
 
     async def test_poll_ci_rebinds_when_pr_head_no_longer_matches(self, tmp_path: Path) -> None:
-        """If another actor updates the PR after this pipeline's push (a human
-        pushing a review fix, GitHub's 'Update branch' button, a concurrent
-        SOVA run), that is a benign event, not a failure of this pipeline's
-        own work. The step rebinds to the new head and keeps polling so it
-        reports CI for the commit that actually matters now, rather than
-        failing the whole run and feeding the repeated-failure gate over
-        someone else's push (#1175 CodeRabbit review: finding 5)."""
+        """Someone else's push to the PR after this pipeline's is benign, not a failure of its own work.
+
+        The step rebinds to the new head and keeps polling, so it reports CI for the commit that matters now and does
+        not feed the repeated-failure gate.
+        """
         config = ProjectConfig()
         config.ci.poll_interval = 10
         config.ci.max_wait = 30
@@ -438,16 +413,12 @@ class TestMonitorCIStep:
         mock_sleep.assert_not_awaited()
 
     async def test_rebind_resets_no_checks_grace_clock(self, tmp_path: Path) -> None:
-        """Rebinding to a new PR head must reset the no-checks grace clock,
-        not just the SHA: the overall ``elapsed`` clock can already exceed
-        ``no_checks_grace_period`` by the time a mismatch is confirmed (the
-        old SHA's checks took a while to complete), so without its own
-        baseline the very first empty, not-yet-registered result for the
-        freshly bound head would be immediately eligible for a false
-        'No CI checks found' pass (#1175 CodeRabbit review round 4, finding
-        2). The PR-level cross-check must never even be consulted here: with
-        the clock correctly reset, the empty result falls into the ordinary
-        'not yet registered, keep polling' branch instead."""
+        """Rebinding to a new PR head must reset the no-checks grace clock, not just the SHA.
+
+        The overall ``elapsed`` can already exceed ``no_checks_grace_period``, so the first not-yet-registered result
+        for the new head would be a false 'No CI checks found' pass. The PR-level cross-check must not even be
+        consulted.
+        """
         config = ProjectConfig()
         config.ci.poll_interval = 10
         config.ci.max_wait = 1000
@@ -471,10 +442,8 @@ class TestMonitorCIStep:
             ),
             patch("sova.core.steps.monitor_ci.get_ci_checks", new_callable=AsyncMock) as mock_pr_checks,
             patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
-            # start_time=0; rebind resets grace_start=60 and elapsed=60; the
-            # next empty-checks grace check reads 65-60=5s since reset (well
-            # under the 50s grace period) even though overall elapsed is 60s
-            # past start_time; final elapsed read is 70.
+            # start_time=0; the rebind resets grace_start to 60; the next grace check reads 65-60=5s, under the 50s
+            # grace period, although 60s have passed overall; the final elapsed read is 70.
             patch("sova.core.steps.monitor_ci.time.monotonic", side_effect=[0, 60, 60, 65, 70]),
         ):
             mock_pr_checks.return_value = []
@@ -1035,15 +1004,11 @@ class TestCheckExistingCI:
         assert result.success
 
     async def test_no_new_commits_no_checks(self, tmp_path: Path) -> None:
-        """An empty check list on the fast path is ambiguous between "no CI
-        configured" and "not registered yet" (#1316 CodeRabbit review:
-        finding 2), so the fast path defers to _poll_ci()'s grace period and
-        cross-check rather than passing immediately. The local HEAD SHA is
-        explicitly stubbed as unresolvable (rather than relying on tmp_path
-        not being inside a git repository, #1314 CodeRabbit review: finding
-        4) so _poll_ci() falls back to the PR-level lookup; that fallback
-        still corroborates against the PR's head SHA (finding 3) before
-        passing once the (zeroed) grace period elapses."""
+        """An empty check list on the fast path can mean "no CI" or "not registered yet", so it defers to _poll_ci().
+
+        The local HEAD SHA is stubbed as unresolvable, so _poll_ci() falls back to the PR-level lookup, which still
+        corroborates against the PR's head SHA before passing.
+        """
         config = ProjectConfig()
         config.ci.no_checks_grace_period = 0
         ctx = _make_ctx(tmp_path, pr_number=10, config=config)
@@ -1065,13 +1030,10 @@ class TestCheckExistingCI:
         assert "no ci checks" in result.summary.lower() or "No new commits" in result.summary
 
     async def test_no_new_commits_no_checks_does_not_false_pass_when_pr_has_checks(self, tmp_path: Path) -> None:
-        """Regression for the race the fast path used to miss: no_new_commits
-        is set right after a push, so an empty check list on this path can
-        mean the checks simply haven't registered yet. With a resolvable
-        head SHA, the fast path must defer to _poll_ci()'s cross-check
-        rather than passing immediately; a PR-level lookup that still
-        reports a check in flight must keep the step polling (#1316
-        CodeRabbit review: finding 2)."""
+        """The checks of a push made just before may not have registered, so the fast path must not pass at once.
+
+        A PR-level lookup that still reports a check in flight must keep the step polling.
+        """
         config = ProjectConfig()
         config.ci.no_checks_grace_period = 0
         config.ci.poll_interval = 10
@@ -1137,14 +1099,11 @@ class TestCheckExistingCI:
         assert "1" in result.summary
 
     async def test_no_new_commits_all_excluded_falls_through_to_poll(self, tmp_path: Path) -> None:
-        """The fast path's all-excluded result is the same registration-
-        window ambiguity as its empty-list case above: no_new_commits can be
-        set only seconds after a real push (CommitStep._handle_no_changes()
-        runs, then push, then this step), so it must defer to _poll_ci()
-        instead of passing immediately (#1314 CodeRabbit review on PR
-        #1317, finding 2). Regression: the PR-level lookup here sees only
-        the excluded check, but a genuinely failing check shows up on the
-        next SHA-scoped poll, and the step must still fail."""
+        """The fast path's all-excluded result is as ambiguous as its empty list, so it must defer to _poll_ci() too.
+
+        The PR-level lookup sees only the excluded check, a failing one shows up on the next poll, and the step must
+        fail.
+        """
         config = ProjectConfig()
         config.ci.exclude_checks = ["CodeRabbit"]
         config.ci.poll_interval = 10
@@ -1282,10 +1241,8 @@ class TestMonitorCIFixLoop:
                 patch("sova.core.steps.monitor_ci.dispatch_prompt", new_callable=AsyncMock) as mock_invoke,
                 patch("sova.utils.shell.run", new_callable=AsyncMock) as mock_run,
             ):
-                # routed_task_type_model simulates what the real
-                # dispatch_prompt() (mocked out here) would set on an attempt
-                # whose configured route survived the compatibility check
-                # (issue #780 review); attempt 2 never routes regardless.
+                # What the real dispatch_prompt() sets on an attempt whose configured route survived the compatibility
+                # check; attempt 2 never routes.
                 mock_invoke.return_value = LLMResult(
                     text="Fixed", model="opus", cost_usd=Decimal("0.50"), routed_task_type_model="haiku"
                 )
@@ -1334,11 +1291,8 @@ class TestMonitorCIFixLoop:
         assert "2 fix attempt" in result.summary
         assert "Tests" in result.summary
         assert mock_invoke.await_count == 2
-        # Issue #780 review: every fix attempt's cost must be carried on the
-        # final StepResult, or the CostRecord split in workflow.py's
-        # provider_cost = max(result.cost_usd - routed.cost_usd, 0) silently
-        # floors the dev-model attempt's spend to $0 on the most common
-        # failure exit (attempts exhausted).
+        # Every fix attempt's cost must be on the final StepResult, or workflow.py's provider_cost = max(result.cost_usd
+        # - routed.cost_usd, 0) silently floors the dev-model attempt's spend to $0.
         assert result.cost_usd == Decimal("1.00")
 
     async def test_llm_timeout_produces_distinct_marker(self, tmp_path: Path) -> None:

@@ -1,28 +1,13 @@
 """Local checks for the SonarCloud rules behind most of SOVA's new-code findings.
 
-SonarCloud reports on a pull request only after CI passed, so every finding it
-raises costs another push and another CI run. The rules here are the ones that
-need nothing but the file itself, picked by how many findings they raised on
-this repository's pull requests opened 2026-12-01 to 2026-12-11 (318 findings
-over 75 pull requests):
+SonarCloud reports on a pull request only after CI passed, so each finding costs another push and CI run. These four
+need nothing but the file itself: ``python:S3776`` (Cognitive Complexity over 15), ``python:S9073`` (composite
+``assert a and b``), ``python:S7632`` (malformed suppression comment) and ``python:S9154`` (nested ``with``). Rules that
+need SonarCloud's own analysis stay with ``address_sonarcloud_findings``.
 
-- ``python:S3776`` Cognitive Complexity over 15: 90 findings
-- ``python:S9073`` composite ``assert a and b``: 55 findings
-- ``python:S7632`` malformed suppression comment: 43 findings
-- ``python:S9154`` nested ``with`` statements: 29 findings
-
-Together 217 of the 318 (68%). Rules that need SonarCloud's own analysis
-(cross-file, taint, duplication) stay with ``address_sonarcloud_findings``.
-
-Each check reports a finding only where SonarCloud would call it new code: on
-an added line, or for S3776 on a function that is new or crossed the threshold
-in this change. SonarCloud judges test code by its own rule set, so S9073 runs
-on test modules only and the other three on code outside the tests. The
-Cognitive Complexity count follows SonarSource's published method (structural
-increments plus nesting, boolean operator sequences). On main at 2026-12-21
-the four checks found every one of SonarCloud's 379 open findings for these
-rules, with each S3776 score equal to SonarCloud's; it is still a pre-push
-hint, and SonarCloud stays the judge.
+A finding is reported only where SonarCloud would call it new code: on an added line, or for S3776 on a function that is
+new or crossed the threshold. SonarCloud judges test code by its own rule set, so S9073 runs on test modules only and
+the other three outside them. SonarCloud stays the judge (docs/architecture/sonarcloud-gate-before-push.md).
 """
 
 from __future__ import annotations
@@ -61,10 +46,9 @@ class RuleFinding:
 def check_file(path: str, text: str, added: set[int], base_text: str | None = None) -> list[RuleFinding]:
     """Run every local rule on *text*, keeping the findings that are new code.
 
-    *added* holds the line numbers this change added. *base_text* is the file
-    at the merge base (``None`` for a new file), used to tell a function that
-    crossed the complexity threshold from one that was already over it. A file
-    that does not parse is skipped: the linter reports a syntax error better.
+    *added* holds the line numbers this change added. *base_text* is the file at the merge base (``None`` for a new
+    file), which tells a function that crossed the complexity threshold from one already over it. A file that does not
+    parse is skipped: the linter reports that better.
     """
     if not added:
         return []
@@ -214,10 +198,7 @@ _FunctionNode = ast.FunctionDef | ast.AsyncFunctionDef
 def _outer_functions(tree: ast.AST) -> list[tuple[str, _FunctionNode]]:
     """Module-level functions and methods by qualified name, in source order; a nested function counts toward its own.
 
-    A list, not a mapping: a property's getter and setter, or ``@overload``
-    variants, share a name and are each a function of their own. Functions
-    under a module- or class-level ``if``, ``try`` or ``with`` (a
-    ``TYPE_CHECKING`` block, an import fallback) are walked too.
+    A list, not a mapping: a property's getter and setter, or ``@overload`` variants, share a name.
     """
     found: list[tuple[str, _FunctionNode]] = []
 
@@ -340,11 +321,8 @@ def _suppression_comment_findings(path: str, text: str, added: set[int]) -> list
 def _malformed_suppression(comment: str) -> str:
     """Why SonarCloud rejects *comment* as a suppression, or ``""`` when it accepts it (or it is none).
 
-    One comment token can hold several directives (``# noqa: RUF029  # NOSONAR(S7503)``),
-    and SonarCloud reads each ``#`` segment on its own. It reads ``noqa:`` as a
-    comma-separated list of rule codes, so a comma in the reason
-    (``# noqa: BLE001 (a, b)``) breaks the list: 97 of the 100 open S7632
-    findings on main had one. ``NOSONAR`` must open its segment and be followed
+    It reads each ``#`` segment of a comment on its own, and ``noqa:`` as a comma-separated list of rule codes, so a
+    comma in the reason (``# noqa: BLE001 (a, b)``) breaks the list. ``NOSONAR`` must open its segment and be followed
     by nothing, whitespace or a parenthesised rule list.
     """
     for segment in comment.split("#")[1:]:

@@ -1,16 +1,10 @@
 """Shared detection of network-outage text in failure messages.
 
-Leaf module: imports nothing from ``sova``, so the shell layer, the adapters,
-the dashboard services and the supervisor can all use it without any import
-cycle. Mirrors the dependency-free contract of ``sova/llm/errors.py``.
+Leaf module: imports nothing from ``sova``, so the shell layer, the adapters, the dashboard services and the supervisor
+can all use it without an import cycle.
 
-The contract is "does this text name a transport failure", never "did
-something fail": callers decide what to do with a positive answer. Three
-consumers today: ``ShellResult.is_network_unreachable``
-(``sova/utils/shell.py``), the ``network_unreachable`` bucket in
-``classify_failure_cause()`` (``sova/dashboard/services/reliability_service.py``),
-and network self-heal eligibility, which reads persisted
-``TaskRun.error_message``.
+It answers "does this text name a transport failure", never "did something fail". Network self-heal reads persisted
+``TaskRun.error_message`` through it, so a false positive resumes a run that failed for another reason.
 """
 
 from __future__ import annotations
@@ -34,19 +28,13 @@ _UNAMBIGUOUS_PATTERNS: tuple[str, ...] = (
     "cannot reach the api server",
 )
 
-# Node/libuv and getaddrinfo errno identifiers, which the Claude CLI surfaces
-# directly. Matched with word boundaries rather than as plain substrings:
-# Python's own FileNotFoundError lowercases to "fil-enotfound-error", so a bare
-# substring test reports a missing CLI binary (a local misconfiguration that
-# never self-heals on reconnect) as a network outage.
+# Node/libuv and getaddrinfo errno names, which the Claude CLI prints. With word boundaries: Python's own
+# FileNotFoundError lowercases to a text that contains "enotfound", so a plain substring test would report a missing CLI
+# binary as a network outage.
 _ERRNO_RE = re.compile(r"\b(?:enotfound|eai_again|econnrefused|econnreset|etimedout|ehostunreach)\b")
 
-# Phrases a network failure produces, but so do unrelated local failures: a lint
-# step reporting "operation timed out", a test asserting "connection refused"
-# against a local fixture. These count only when the same message independently
-# names a remote endpoint. Same corroboration discipline that
-# reliability_service.py applies to its _LLM_CONTEXT_MARKERS, for the same
-# reason: a category that fires on generic text is worse than no category.
+# Phrases that unrelated local failures produce too (a lint step's "operation timed out", a test's "connection refused"
+# against a local fixture). They count only when the same message also names a remote endpoint.
 _AMBIGUOUS_PATTERNS: tuple[str, ...] = (
     "operation timed out",
     "connection timed out",
@@ -57,16 +45,10 @@ _AMBIGUOUS_PATTERNS: tuple[str, ...] = (
     # Go's net/http text, which gh prints verbatim: 'Post "https://api.github.com/graphql": net/http: TLS
     # handshake timeout' (a reviewer run on 2026-11-26 lost its PR file list to one).
     "tls handshake timeout",
-    # Covers SOVA's own phrasing for a verification it could not complete
-    # ("GitHub was unreachable while checking PR #687"), which must round-trip
-    # through this predicate: the messages this codebase writes are re-read
-    # here to decide self-heal eligibility and address-cycle accounting. Not
-    # the bare word "unreachable": that alone, paired with a corroborator as
-    # generic as "github" or "https://", matches unrelated text too easily
-    # (a stack trace asserting a "code path unreachable" next to a
-    # github.com URL in a package path, for instance), and under this
-    # module's contract a false positive both resumes a non-outage failure
-    # and drops a real address cycle from the budget.
+    # SOVA's own words for a check it could not complete ("GitHub was unreachable while checking PR #687"), read again
+    # here to decide self-heal and address-cycle accounting. Not the bare "unreachable": next to a github.com URL in a
+    # package path, a "code path unreachable" assertion would match, and a false positive both resumes a non-outage
+    # failure and drops a real address cycle from the budget.
     "was unreachable while",
 )
 

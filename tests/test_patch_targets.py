@@ -1,27 +1,19 @@
-"""Tripwire for patch targets that name a module no longer owning the binding (issue #1213).
+"""Tripwire for patch targets that name a module no longer owning the binding.
 
-``load_config``, ``get_session`` and ``invalidate_config_cache`` are bound at module scope in the modules that use
-them, and the Codex runtime lives in ``sova.ipc.codex_runtime``. Patching one of those names on its source module,
-or a Codex name on ``sova.ipc.runtime``, then patches a name the code under test never reads, and the test
-silently runs against the real config, database or CLI. Patch the importing module (``sova.<module>.<name>``) or
-``sova.ipc.codex_runtime``.
+Modules bind ``load_config``, ``get_session`` and ``invalidate_config_cache`` at module scope, and the Codex runtime
+lives in ``sova.ipc.codex_runtime``. Patching the source module, or a Codex name on ``sova.ipc.runtime``, changes a name
+the code never reads, and the test silently runs against the real config, database or CLI. Patch the importing module
+(``sova.<module>.<name>``). This is the static half, a scan for string-literal targets; ``tests/patch_target_guard.py``
+is the runtime half.
 
-This file is the static half: it scans test source for string-literal targets. ``tests/patch_target_guard.py`` is
-the runtime half and catches a test that reaches a hoisted binding indirectly (a ``CliRunner``, the ASGI app, a
-scheduler fixture), which no scan of a file's imports can see.
+``SOURCE_PATCHES`` records the sites that patch a source module on purpose, with the reader that needs it.
+``test_every_pinned_reader_still_reads_the_name_through_the_source`` fails once that reader binds the name at module
+scope. Counts are exact, so a fixed patch fails until its entry is lowered and a new one until it is retargeted. A Codex
+name on ``sova.ipc.runtime`` has no allowance.
 
-``SOURCE_PATCHES`` records the sites that patch a source module on purpose, per file and per name, because the code
-under test reads the name through the source module. Each entry names that reader, and
-``test_every_pinned_reader_still_reads_the_name_through_the_source`` fails when the reader binds the name at module
-scope (the pin is then stale and the patch should be retargeted). Each count is pinned exactly, so a fixed patch
-fails the test until its entry is lowered or deleted, and a new one fails until it is retargeted. A Codex name
-patched on ``sova.ipc.runtime`` has no allowance anywhere.
-
-The shared spawn helpers stay in ``sova.ipc.runtime`` and are legitimate targets for the Claude Code and Aider
-runtimes, but ``CodexRuntime`` binds its own copies: a test whose class, function or file name mentions Codex must
-patch them on ``sova.ipc.codex_runtime``. ``_SHARED_HELPER_RE`` is the source of truth for which names that covers.
-That check reads string literals only; it does not see ``patch.object(module, "name")`` or ``monkeypatch.setattr``
-forms.
+The shared spawn helpers stay in ``sova.ipc.runtime`` for the Claude Code and Aider runtimes, but ``CodexRuntime`` binds
+its own copies: a test whose class, function or file name mentions Codex must patch those (``_SHARED_HELPER_RE`` lists
+them). That check does not see ``patch.object(module, "name")`` or ``monkeypatch.setattr``.
 """
 
 from __future__ import annotations
@@ -64,12 +56,10 @@ _SHARED_HELPER_RE = re.compile(
     r"^sova\.ipc\.runtime\.(?:_check_cli_available|_spawn_agent_process|_inject_agent_marker|_VERSION_CHECK_TIMEOUT)$"
 )
 
-# Files that patch a source module on purpose: {path relative to tests/: {name: (exact count, readers)}}, where
-# readers are the modules that read the name through the source and so need the source patched. sova.utils is the
-# bottom layer: its upward imports of config.loader stay function-local (baselined, #1274), so the source patch is the
-# effective one for sova.utils.env and sova.utils.diagnostics. The dependency-health service reads
-# ``loader.load_config`` off the module, and the setup router and fleet manager import ``invalidate_config_cache``
-# inside the function that calls it.
+# {path relative to tests/: {name: (exact count, readers)}}; the readers read the name through the source module.
+# sova.utils is the bottom layer, so its upward imports of config.loader stay function-local; the dependency-health
+# service reads ``loader.load_config`` off the module; the setup router and fleet manager import
+# ``invalidate_config_cache`` inside the calling function.
 SOURCE_PATCHES: dict[str, dict[str, tuple[int, tuple[str, ...]]]] = {
     "test_checks_cli.py": {"load_config": (1, ("sova.cli.commands.checks",))},  # _prose_limits() imports it lazily
     "test_setup_api.py": {

@@ -1,20 +1,10 @@
-"""Step: Spec. Generate structured specification before development.
+"""Step: Spec. Generate the structured specification (.claude/specs/{issue}-{slug}.md) before development.
 
-Produces a .claude/specs/{issue}-{slug}.md specification document
-that guides the developer with concrete implementation plans,
-design decisions, and scope boundaries.
+Sends a prompt through ``invoke()`` and writes the answer itself: the ``/spec`` command asks the user questions and
+fails silently in a headless pipeline.
 
-The step generates specs by sending a focused prompt to the LLM via
-``invoke()`` and writing the response to disk. This avoids the
-interactive ``/spec`` command which expects user input (Steps 5-8:
-"ask the user", "iterate on feedback", "pre-write checklist") and
-fails silently in headless pipeline mode.
-
-Behavior depends on complexity threshold, research findings, and open questions:
-- Issues whose Research section indicates already implemented: skip entirely
-- Tasks below spec.threshold skip this step entirely
-- Simple specs with no open questions: auto-approve, continue pipeline
-- Complex specs or open questions: write handoff, pause for dashboard approval
+Skipped when research found the issue already implemented, or below spec.threshold. A simple spec with no open questions
+is approved automatically; any other writes a handoff and pauses for approval.
 """
 
 from __future__ import annotations
@@ -77,10 +67,8 @@ def _complexity_rank(level: str) -> int:
 def _extract_complexity(body: str) -> str:
     """The issue body's tier for the spec threshold: research's rating, else the last explicit line, else moderate.
 
-    Research's rating is read as ``sova.core.issue_tier`` reads it, so when research rated the issue, triage's
-    earlier line never stands in for it. Without one, the last strict ``**Complexity**:`` line outside fenced blocks
-    counts (usually triage's), the line ``assess_complexity()`` reads too, and an unfilled ``{complexity}``
-    placeholder or a line quoted in a fenced example counts as none.
+    Research's rating is read as ``sova.core.issue_tier`` reads it, so triage's earlier line never stands in for it.
+    Fenced blocks are masked, and an unfilled ``{complexity}`` placeholder counts as none.
     """
     tier = research_tier(body) or extract_explicit_complexity(mask_fenced_blocks(body))
     return tier.value if tier is not None else ComplexityTier.MODERATE.value
@@ -95,12 +83,8 @@ def _spec_file_complexity(text: str) -> str:
 def _research_says_implemented(body: str) -> bool:
     """Return True if the Research section indicates the issue is already implemented.
 
-    Uses simple substring matching scoped to the Research section only.
-    Known limitation: a Research section that mentions partial implementation
-    (e.g., "Feature X is already implemented, but Feature Y is not") will
-    still match and cause a skip.  This is an acceptable trade-off because
-    the researcher agent uses specific phrasing for its verdicts, and the
-    worst case (skipping spec for a done issue) is low-impact.
+    Known limitation: a substring match, so "Feature X is already implemented, but Feature Y is not" matches too and
+    skips the spec. Accepted, because the researcher words its verdicts in fixed phrases.
     """
     research = _extract_section(body, "Research")
     if not research:
@@ -154,14 +138,9 @@ def _strip_attribution_footer(text: str) -> str:
 
 
 def _extract_spec_content(text: str) -> str:
-    """Extract spec markdown from an LLM response.
+    """Extract spec markdown from an LLM response: a fenced markdown block, else from ``# Spec:`` on, else all of it.
 
-    The LLM may return the spec in several formats:
-    1. Wrapped in a ```markdown or ```md fenced block
-    2. Starting directly with ``# Spec:`` heading
-    3. As plain text (fallback)
-
-    Whatever the format, a trailing Claude attribution footer is stripped.
+    A trailing Claude attribution footer is stripped.
     """
     if not text:
         return ""
@@ -193,22 +172,14 @@ def _strip_stamp_lines(content: str) -> str:
 
 
 def _stamp_issue_revision(content: str, title: str, body: str, base_commit: str | None = None) -> str:
-    """Insert a ``**Issue revision**: <hash>`` line so ``spec_is_current()`` can detect staleness.
+    """Insert an ``**Issue revision**: <hash>`` line so ``spec_is_current()`` can detect staleness.
 
-    When *base_commit* is given, a ``**Base commit**: <sha>`` line follows it (same anchor, same frontmatter
-    span) so ``check_spec_code_drift()`` can later tell which base-branch changes landed after the spec was written.
+    *base_commit* adds a ``**Base commit**: <sha>`` line, by which ``check_spec_code_drift()`` finds the base-branch
+    changes that landed later.
 
-    Inserted right after the ``**Complexity**`` line (the template's last
-    frontmatter line); falls back to right after the title heading for a
-    response that deviated from the template. Both anchors are searched only
-    within ``_frontmatter_span(content)`` (fence-masked, bounded to the text
-    before the first ``## `` heading): that is the exact region
-    ``spec_is_current()`` reads the marker from, so a complexity or title line
-    that lives inside a fenced example, or after the first ``## `` heading, is
-    never mistaken for the real anchor and the stamp is never written
-    somewhere the checker can't see it. When neither anchor is found in that
-    region the line is prepended instead of searching the rest of the
-    document, for the same reason.
+    Inserted after the ``**Complexity**`` line, else after the title, else prepended. Both anchors are searched only
+    within ``_frontmatter_span(content)``, the region the checker reads: one inside a fenced example or after the first
+    ``## `` would put the stamp where the checker cannot see it.
     """
     content = _strip_stamp_lines(content)
     revision_line = f"**Issue revision**: {compute_issue_revision_hash(title, body)}"

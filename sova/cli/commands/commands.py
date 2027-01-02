@@ -199,13 +199,8 @@ def _sync_across_projects(
 ) -> None:
     """Apply run_update to subdir in every registered project, printing a per-project and summary report.
 
-    ``after``, when given, runs once per project right after ``run_update``,
-    reusing the already-resolved ``project_dir``/``cfg`` from this same loop
-    rather than requiring a second pass that re-globs ``list_projects()`` and
-    re-calls the blocking ``load_config()`` per project.
-
-    ``conflict_note``, when given, maps a conflicting filename to a reason
-    printed beside it in the summary (empty string for none).
+    ``after`` runs once per project right after ``run_update``, with the ``project_dir`` and ``cfg`` already resolved.
+    ``conflict_note`` maps a conflicting filename to a reason printed beside it (empty for none).
     """
     projects = list_projects()
     if not projects:
@@ -253,11 +248,9 @@ def _sync_across_projects(
             try:
                 after(project_dir, cfg)
             except (OSError, UnicodeDecodeError, ValueError):
-                # update_skills() -> _update_files() reads canonical files with
-                # read_text(encoding="utf-8") (UnicodeDecodeError on a non-UTF-8
-                # file) and _write_rendered() raises ValueError on a containment
-                # violation, neither of which is an OSError. Catching only OSError
-                # let one bad file abort the sync for every remaining project.
+                # update_skills() can raise UnicodeDecodeError (a canonical file that is not UTF-8) and ValueError (a
+                # containment violation): catching only OSError let one bad file abort the sync for every remaining
+                # project.
                 log.warning("commands.sync_after_hook_failed", slug=slug, exc_info=True)
                 console.print(f"  [yellow]{slug}: runtime skills sync failed (see logs)[/yellow]")
 

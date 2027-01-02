@@ -1,17 +1,12 @@
 """Supervisor planner: LLM-based resource-aware reasoning before action dispatch.
 
-Assembles a resource snapshot and work state, loads the supervisor persona,
-calls the LLM via the provider abstraction, and returns a structured
-PlanResult. The deterministic engine then filters its decisions against the
-approved plan.
+Asks the LLM with a resource snapshot and the work state, and returns a structured PlanResult against which the
+deterministic engine filters its decisions.
 
-When the LLM provider is unavailable or any error occurs, ``plan()`` returns
-``None`` and the engine runs in current deterministic mode. Each such cycle
-counts as a failure in planner health, and the first of consecutive failures
-also reaches the activity feed, again on each later one until the feed stores it.
-A refusal no retry can change (no access to the model, an exhausted budget, a
-rejected key) pauses the calls for ``_REFUSAL_PAUSE_SECONDS``; the skipped cycles
-count as nothing.
+On any error ``plan()`` returns ``None`` and the engine runs on its own. Each such cycle counts as a failure in planner
+health, and the first of a row of failures also reaches the activity feed, again on each later one until the feed stores
+it. A refusal no retry can change (no access to the model, an exhausted budget, a rejected key) pauses the calls for
+``_REFUSAL_PAUSE_SECONDS``; the skipped cycles count as nothing.
 """
 
 from __future__ import annotations
@@ -317,13 +312,9 @@ class SupervisorPlanner:
             log.warning("planner.ci_budget_unavailable", exc_info=True)
             lines.append("- CI Budget: data unavailable")
 
-        # Agent slots. Report occupancy, not just the ceiling: given only
-        # "max=N" the model has no way to tell a busy fleet from an idle one,
-        # and infers it from whatever else is in the prompt (the in_progress
-        # issue-label count, which goes stale whenever an agent dies without
-        # rolling its issue back). That misread defers every candidate on
-        # "capacity" while nothing is actually running. get_alive_count is the
-        # same source the deterministic slot gate uses, so both agree.
+        # Occupancy, not just the ceiling: given only "max=N" the model infers it from the in_progress labels, which go
+        # stale when an agent dies, and defers every candidate on "capacity" while nothing runs. get_alive_count is the
+        # slot gate's source too.
         try:
             from sova.supervisor.gates.slots import get_alive_count
 
@@ -429,12 +420,9 @@ class SupervisorPlanner:
             return "## Recent Failures (24h)\nData unavailable"
 
     async def _get_issue_health(self) -> str:
-        """Get per-issue health data for issues in the task queue.
+        """Get per-issue health data (developer run outcomes, cost, last error, 30 days) for issues in the task queue.
 
-        Returns a summary of developer run outcomes, cost, and last error for
-        each queued issue that has at least one developer run in the last 30
-        days. This helps the planner identify consistently failing issues for
-        deprioritization.
+        Helps the planner to put consistently failing issues last.
         """
         queue = self._config.supervisor.task_queue
         if not queue:

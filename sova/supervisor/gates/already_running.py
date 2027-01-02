@@ -21,11 +21,9 @@ async def check_already_running(
 ) -> BlockReason | None:
     """Check if an agent is already running or being started for this issue.
 
-    A failed check returns None (no block) by default, as gates fail open. With ``fail_open=False`` it
-    returns a block instead, for a caller such as a manual reset where an unknown answer must refuse.
-
-    awaiting_approval runs (spec pending human review) block unconditionally: the researcher
-    completed its work and the issue should not be re-researched even though the process exited.
+    A failed check returns None (no block); with ``fail_open=False`` it blocks, for a caller, such as a manual reset,
+    where an unknown answer must refuse. An awaiting_approval run always blocks: the research is done and waits for a
+    person, although its process exited.
     """
     try:
         async with session_factory() as session:

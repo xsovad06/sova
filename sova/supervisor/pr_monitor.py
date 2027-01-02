@@ -1,12 +1,7 @@
 """PR monitor: background loop that polls open PRs for state changes.
 
-Detects state transitions (CI pass/fail, approval, changes requested, ready
-to merge), sends desktop notifications, and asks CodeRabbit again for a review
-it refused over its limit. Notifications cover every PR; the retry skips one
-another login opened (``supervisor.respect_ownership``).
-
-Integrated into the dashboard lifespan alongside the liveness sweep and
-review request loops.
+Sends notifications for every PR on a transition (CI, approval, changes requested, ready to merge), and asks CodeRabbit
+again for a review it refused over its limit, except on a PR another login opened (``supervisor.respect_ownership``).
 """
 
 from __future__ import annotations
@@ -58,12 +53,9 @@ _NOTIFY_STATES: dict[str, str] = {
     ComputedPRState.CI_FAILED: "notify_on_ci_failure",
 }
 
-# compute_pr_state() treats ci_status == "none" (no CI configured) as neutral rather than
-# blocking (issue #1109), so an approved + mergeable PR in a CI-less repo now computes to
-# APPROVED_CI_GREEN instead of APPROVED. This mapping is unchanged, but the condition that
-# selects an entry from it shifted: that PR now fires notify_on_ready_to_merge instead of
-# notify_on_approval. Pinned by test_ci_less_approved_pr_fires_ready_to_merge_not_approval
-# in tests/test_pr_monitor.py.
+# compute_pr_state() treats "no CI configured" as neutral (#1109), so an approved and mergeable PR in a repo without CI
+# is APPROVED_CI_GREEN and fires notify_on_ready_to_merge, not notify_on_approval. Pinned by
+# test_ci_less_approved_pr_fires_ready_to_merge_not_approval.
 
 # Validate that every config flag in _NOTIFY_STATES is a real PRMonitorConfig field
 for _flag in _NOTIFY_STATES.values():

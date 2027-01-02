@@ -1,11 +1,9 @@
 """Actions the user started from the dashboard: which are still running, and how each recent one ended.
 
-A route registers an action when it starts it (``begin()``) and records the outcome when it ends
-(``finish()``), or wraps the work in ``tracked_action()``. The registry lives in the dashboard process, not
-in a page module, so a card keeps showing "Rebasing..." through a board refresh and a page reload. A success
-is kept for ``SUCCESS_TTL_SECONDS`` so the card can show it briefly; a failure stays until the user dismisses
-it (``dismiss()``), so an error never disappears unread. Every change sends ``actions_changed`` to the
-project's sockets, so every open tab redraws at once.
+A route calls ``begin()`` and ``finish()``, or wraps the work in ``tracked_action()``. Kept in the dashboard process,
+not in a page, so a card still shows "Rebasing..." after a board refresh or a reload. A success is kept for
+``SUCCESS_TTL_SECONDS``; a failure stays until the user dismisses it, so an error never disappears unread. Every change
+sends ``actions_changed`` to the project's sockets.
 """
 
 from __future__ import annotations

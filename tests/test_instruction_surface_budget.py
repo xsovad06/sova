@@ -1,23 +1,14 @@
 """Enforces the "unconditionally-loaded instruction surface" character budget.
 
-Per issue #1131, the surface is defined as CLAUDE.md + AGENTS.md + every
-`.claude/rules/**/*.md` file (none of them path-scoped today, so every file in
-that directory tree counts, subfolders included). Each file also has a cap of its
-own, so one file cannot absorb the whole allowance. Issues #1338 and #1787 lowered
-both to just above the sizes they left behind. On-demand reference material (`docs/*.md`,
-`.claude/agent-memory/`) is excluded by construction: relocating narrative and
-incident history there is the intended mechanism for staying under budget,
-not a loophole for this test to flag. What stays behind is a short rule line
-with a `(full entry: docs/X.md, "Title")` pointer, and every such pointer must
-resolve to a real heading or entry in that doc.
+The surface is CLAUDE.md, AGENTS.md and every `.claude/rules/**/*.md` file. Each file also has a cap of its own, so one
+cannot absorb the whole allowance. On-demand reference (`docs/*.md`, `.claude/agent-memory/`) is excluded on purpose:
+moving narrative there is how to stay under budget. What stays is a rule line with a `(full entry: docs/X.md, "Title")`
+pointer, which must resolve to a real heading or entry.
 
-The architecture entries are one file each under `docs/architecture/` (issue #1883), so
-that two pull requests meet there only when they edit the same entry. No checked-in file
-lists them: the folder is the index, which is why its names and shape are checked here.
-
-The six distributable guideline templates in `sova/commands/data/guidelines/`
-are always loaded too, in every project SOVA installs into (they carry no
-`paths:` frontmatter), so they get caps of their own.
+The architecture entries are one file each under `docs/architecture/`, so two pull requests meet there only when they
+edit the same entry. No file lists them: the folder is the index, so its names and shape are checked here. The six
+guideline templates in `sova/commands/data/guidelines/` are always loaded in every installed project, so they get caps
+too.
 """
 
 from __future__ import annotations
@@ -282,10 +273,8 @@ def _check_pointers(root: Path) -> tuple[int, list[str]]:
 def test_every_surface_pointer_resolves_to_a_doc_entry() -> None:
     """Each "(full entry: docs/X.md[, "Title"])" pointer names a real heading or entry.
 
-    Issue #1338 moved about 50,000 characters out of the always-loaded files,
-    leaving one pointer per moved block. A pointer that no longer resolves
-    (the entry renamed, the doc moved) sends an agent looking for a rule's
-    detail to nothing, with no other signal that the text was lost.
+    One that no longer resolves sends an agent looking for a rule's detail to nothing, with no other signal that the
+    text was lost.
     """
     pointers, broken = _check_pointers(_REPO_ROOT)
     assert pointers, "no pointers found: _POINTER_RE no longer matches the surface files' pointer format"

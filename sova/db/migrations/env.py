@@ -1,9 +1,8 @@
 """Alembic environment for SOVA migrations.
 
-Supports two modes:
-1. Programmatic (from session.py): connection passed via config.attributes
-2. CLI (`alembic upgrade head`): creates its own async engine, on the database the caller named
-   (`-x db_url=...`, `SOVA_DATABASE_URL`, or a `sqlalchemy.url` set on the Config), never a guessed one
+1. Programmatic (session.py): the connection comes in through ``config.attributes``.
+2. CLI (``alembic upgrade head``): an engine of its own, on the database the caller named (``-x db_url=...``,
+   ``SOVA_DATABASE_URL``, or a ``sqlalchemy.url`` set on the Config), never a guessed one.
 """
 
 from __future__ import annotations

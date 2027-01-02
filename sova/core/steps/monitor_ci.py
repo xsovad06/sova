@@ -1,9 +1,6 @@
 """Step 8: Monitor CI. Poll CI checks until they complete.
 
-When CI fails, optionally invokes Claude to fix the issue and re-pushes,
-looping up to ``ci.max_fix_attempts`` times before giving up. Set
-``ci.max_fix_attempts = 0`` in SOVA config to disable auto-recovery (the
-pre-existing behaviour).
+A failed CI is fixed by an agent and pushed again, up to ``ci.max_fix_attempts`` times; 0 turns that off.
 """
 
 from __future__ import annotations
@@ -112,23 +109,14 @@ class MonitorCIStep(BaseStep):
     async def watch(self, ctx: ExecutionContext, *, fold_external: bool = False, expected_sha: str = "") -> StepResult:
         """Poll CI on *expected_sha* (the working tree's HEAD when empty) and run the fix loop when it fails.
 
-        The part of :meth:`execute` a later step reuses after it pushes a
-        commit of its own (``address_sonarcloud_findings``), without the
-        no-new-commits and resume shortcuts, which describe this step's own
-        push rather than the later one. That step passes the head its last
-        successful push put on the PR, which a later local commit whose push
-        failed can have left behind HEAD.
+        Also for ``address_sonarcloud_findings`` after a push of its own, without execute()'s shortcuts, which describe
+        this step's push. That step passes the head its last successful push put on the PR: a later local commit may
+        have failed to push.
 
-        With *fold_external* (the developer pipeline, where
-        ``address_external_findings`` left its findings for later), every fix
-        attempt until the first successful push also gets the external review
-        findings open on the PR, so the CI fix and the review fixes go out in
-        one push. Their threads are never resolved here: a fix led by the CI
-        failure proves nothing about a review finding, so they stay open and
-        ``address_sonarcloud_findings`` collects them again on the green head.
-        SonarCloud has not analysed a red head, so its findings still wait for
-        that step too. A failed collection only drops the findings from this
-        fix: the CI fix still runs.
+        *fold_external* gives every fix attempt until the first successful push the open external review findings too,
+        so both fixes go out together. Their threads are never resolved here: a fix led by the CI failure proves nothing
+        about them, so they wait for the green head. A failed collection only drops them from this fix
+        (docs/architecture/sonarcloud-gate-before-push.md).
         """
         result, failed = await self._poll_ci(ctx, expected_sha=expected_sha)
         if result.success or not failed:
@@ -152,13 +140,11 @@ class MonitorCIStep(BaseStep):
     async def validate_output(self, ctx: ExecutionContext) -> GateCheckResult:
         """Gate: no commit on the working tree is missing from the PR branch.
 
-        The CI this step judged is the CI of the pushed head, so a fix commit the loop made but never pushed would
-        leave a verdict about a commit other than the one the run hands on. A head another actor pushed on top is
-        fine: only commits the remote branch lacks count.
+        A fix the loop committed but never pushed would leave a verdict about another commit than the one the run hands
+        on. A head somebody else pushed on top is fine.
 
-        The branch is fetched into its remote-tracking ref first: a push does not create or update
-        ``origin/<branch>`` in a clone whose fetch refspec does not map it (a single-branch clone), and a
-        ref left from an earlier fetch can still hold HEAD after the remote branch was reset.
+        The branch is fetched into its remote-tracking ref first: a push does not update ``origin/<branch>`` in a
+        single-branch clone, and a ref left from an earlier fetch can still hold HEAD after the remote was reset.
         """
         from sova.utils.shell import run
 
@@ -213,12 +199,8 @@ class MonitorCIStep(BaseStep):
             return None
 
         if not checks:
-            # An empty list is ambiguous between "no CI configured" and "gh
-            # reported no checks because they haven't registered yet"
-            # (see get_ci_checks()'s docstring). Falling through to
-            # _poll_ci() applies the grace period and the two-source
-            # cross-check (_pr_confirms_no_checks) instead of passing on an
-            # uncorroborated empty result.
+            # "No CI configured" or "not registered yet": _poll_ci() tells them apart with its grace period and
+            # cross-check.
             log.info("step.monitor_ci.no_existing_checks")
             return None
 
@@ -227,12 +209,7 @@ class MonitorCIStep(BaseStep):
         if exclude:
             checks = [c for c in checks if not any(pat in c.name for pat in exclude)]
         if not checks:
-            # Same registration-window ambiguity as the empty-list branch
-            # above: this fast path can run seconds after a real push (see
-            # module docstring), so an all-excluded result here is not yet
-            # distinguishable from "the other checks haven't registered".
-            # Fall through to _poll_ci(), whose all_excluded handling waits
-            # out the grace period before passing.
+            # The same ambiguity: the other checks may not have registered yet, seconds after a push.
             log.info("step.monitor_ci.no_existing_checks_all_excluded", patterns=exclude)
             return None
 
@@ -296,43 +273,21 @@ class MonitorCIStep(BaseStep):
     ) -> tuple[StepResult, list[CICheck]]:
         """Poll CI checks until completion. Returns (result, failed_checks).
 
-        Checks are looked up for *expected_sha* (resolved from the local
-        working tree's HEAD when not passed in), so a poll right after a
-        push can never see a prior commit's stale, possibly-green checks.
-        A SHA GitHub hasn't registered checks for yet is treated as pending:
-        once the grace period elapses, an empty SHA-scoped result only
-        passes the step after the cross-check confirms the PR genuinely has
-        no CI configured: the PR-level lookup must also report no checks
-        (through the same ``ci.exclude_checks`` filter) *and* GitHub must
-        have no workflow run recorded for the commit, since the empty
-        SHA-scoped result is itself ambiguous between "no CI" and "not
-        registered yet" and the PR-level lookup reads the same head commit.
-        A fetch failure in either half of that cross-check is never read as
-        "confirmed no CI", so an outage there falls closed to continued
-        polling rather than a silent pass. A SHA GitHub has no record of at
-        all (both the check-runs and commit-status endpoints independently
-        return 404/422; either one succeeding proves the commit exists)
-        fails only when the PR's own head SHA is confirmed to be a different
-        commit; a head that still matches *expected_sha*, or one that could
-        not be read at all (transient gh/network failure), is not
-        corroboration of a failed push, so polling continues instead. If the
-        PR head moves to a different commit entirely (another actor pushed
-        after this pipeline's push), the step rebinds to the new head, resets the
-        no-checks grace clock (the freshly bound head has its own
-        registration window), and keeps polling rather than failing the run
-        over a benign event. A completed check set with nothing passing only
-        fails the step when it contains a CANCELLED conclusion (the normal
-        effect of a superseding push); an all-SKIPPED or all-NEUTRAL set is a
-        deliberate non-blocking outcome and still passes. Falls back to the
-        PR-level lookup only when the local HEAD SHA cannot be resolved; that
-        fallback is not exempt from the two-source cross-check either, which
-        then corroborates against the head the lookup reports with the checks.
-        Elapsed time is measured from a real monotonic clock, not by
-        counting polls, so extra API round trips per iteration never drift
-        the loop past ``max_wait``.
-        Green checks pass only when no workflow run of the same commit, read
-        before them, can still start a job (:meth:`_run_hold`); a failure
-        never waits for that.
+        Checks are looked up for *expected_sha* (default: the working tree's HEAD), so a poll right after a push never
+        sees an earlier commit's green checks. The rules an edit could break
+        (docs/architecture/ci-check-lookup-by-sha.md):
+
+        - No checks yet is pending. After the grace period it is a pass only when _pr_confirms_no_checks() agrees, and a
+          failed lookup is never "no CI".
+        - A SHA GitHub does not know fails the step only when the PR's head is confirmed to be another commit.
+        - When somebody else pushed on top, the step follows the new head and restarts the grace period.
+        - A finished set with nothing passing fails only when a check was CANCELLED (a superseding push); all SKIPPED or
+          all NEUTRAL passes.
+        - Green checks pass only when no workflow run of the commit, read before them, can still start a job
+          (:meth:`_run_hold`); a failure never waits for that.
+
+        Elapsed time comes from the monotonic clock, not from counted polls, so slow API calls never push the loop past
+        ``max_wait``.
         """
         poll_interval = ctx.config.ci.poll_interval
         max_wait = ctx.config.ci.max_wait
@@ -428,12 +383,8 @@ class MonitorCIStep(BaseStep):
                 grace_elapsed = time.monotonic() - grace_start >= grace_period
                 if all_excluded:
                     if grace_elapsed and not hold:
-                        # Every check on this lookup matched ci.exclude_checks: the
-                        # checks are registered, just excluded, so only the
-                        # sha_has_workflow_runs() lookup is skipped. The grace
-                        # period and the wait for unfinished runs still apply: a
-                        # poll could be seeing only the excluded check because the
-                        # rest haven't registered yet, not because it is alone.
+                        # The checks are registered, just excluded, so only the sha_has_workflow_runs() lookup is
+                        # skipped. The grace period still applies: the other checks may not have registered yet.
                         log.info("step.monitor_ci.all_checks_excluded", elapsed=elapsed, patterns=exclude)
                         return (
                             StepResult(
@@ -532,10 +483,8 @@ class MonitorCIStep(BaseStep):
                 if not any(c.is_passed for c in checks) and any(
                     c.conclusion == CheckConclusion.CANCELLED for c in checks
                 ):
-                    # A cancelled run from a superseded push is not evidence of
-                    # success. Scoped to CANCELLED specifically (not "nothing
-                    # passed" generally), since an all-SKIPPED or all-NEUTRAL
-                    # set is a deliberate non-blocking outcome, not a failure.
+                    # A run cancelled by a superseding push is no evidence of success. CANCELLED only: a set that was
+                    # all SKIPPED or NEUTRAL is a deliberate non-blocking outcome.
                     names = ", ".join(c.name for c in checks)
                     msg = f"CI checks completed without any passing: {names}"
                     self._write_heartbeat(ctx, msg)
@@ -627,11 +576,7 @@ class MonitorCIStep(BaseStep):
     async def _find_pr_head_mismatch(ctx: ExecutionContext, expected_sha: str) -> str | None:
         """Return the PR's current head SHA if it no longer matches *expected_sha*.
 
-        Fails open (returns None, i.e. "no mismatch") when the head SHA can't
-        be fetched: a transient gh/network failure must not block a result
-        forever. Only a confirmed mismatch (another actor updated the PR to a
-        different commit after this pipeline's push) returns the new SHA, so
-        the caller can fail fast instead of polling a stale commit forever.
+        None also when the head cannot be read: a transient failure must not block a result forever.
         """
         head_sha = await get_pr_head_sha(ctx.pr_number, repo=ctx.repo, github_user=ctx.config.github_user)
         if not head_sha:
@@ -643,51 +588,19 @@ class MonitorCIStep(BaseStep):
     async def _pr_confirms_no_checks(
         ctx: ExecutionContext, expected_sha: str, *, pr_checks: list[CICheck] | None = None
     ) -> tuple[bool, str]:
-        """Whether the PR genuinely has no CI, not just no checks registered yet.
+        """Whether the PR genuinely has no CI, not just no checks registered yet, as ``(confirmed, reason)``.
 
-        Used to disambiguate an empty SHA-scoped result, which is itself
-        ambiguous between "this PR has no CI" and "GitHub has not
-        registered this commit's checks yet". Two independent answers have
-        to agree before the caller may read it as the former.
+        Two independent answers have to agree. The PR-level lookup, filtered by ``ci.exclude_checks`` like the
+        SHA-scoped list, can know checks the SHA endpoints do not have yet. The workflow-run lookup settles a
+        registration race, in which both of those are empty: a run is recorded when the workflow is triggered, ahead of
+        its checks. A run without any check is an anomaly, not a pass.
 
-        The first is the PR-level lookup (``gh pr checks``), which may
-        report checks the SHA-scoped endpoints have not caught up with. Its
-        result is filtered through the same ``ci.exclude_checks`` patterns
-        as the SHA-scoped list, otherwise a project whose only checks are
-        excluded would see this cross-check report "the PR has checks"
-        forever and poll until ``max_wait``.
+        A failed lookup is never a confirmation, so the caller keeps polling until ``max_wait``. *reason* says why there
+        is none: ``"pr_reports_checks"``, ``"pr_lookup_failed"``, ``"run_without_checks"`` or
+        ``"run_lookup_unreadable"``, and is empty when confirmed.
 
-        The second is a workflow-run lookup for *expected_sha*. The
-        PR-level lookup reads the PR's head commit, the same commit the
-        SHA-scoped lookup reads, so on its own it corroborates nothing
-        during a registration race: both are empty for a commit whose
-        checks are seconds away from appearing. A workflow run record is
-        created when the workflow is triggered, ahead of the check runs it
-        reports, so "no check and no run" is the one combination that
-        confirms CI never started for this commit (the same corroboration
-        the ``/pr`` command's CI wait requires before it reports NO CI
-        TRIGGERED). A run that exists without any check is an anomaly, not
-        a pass, so the caller keeps polling.
-
-        Fails closed (returns ``(False, reason)``) whenever either lookup
-        fails, since reading an unverified fetch failure as "confirmed no
-        CI" is the same silent pass this cross-check exists to prevent, just
-        moved behind one failed API call; the caller keeps polling, with
-        ``max_wait`` as the fail-closed terminal outcome. *reason* is one of
-        ``"pr_reports_checks"``, ``"pr_lookup_failed"``,
-        ``"run_without_checks"``, or ``"run_lookup_unreadable"`` when the
-        verdict is ``False``, so a caller logging or reporting the
-        non-confirmation can say which of the four it was instead of
-        assuming the PR has checks. Empty when the verdict is ``True``.
-
-        *pr_checks*, when given, is used in place of a fresh PR-level
-        lookup: passed only by ``_poll_ci()``'s PR-level fallback path,
-        where the caller already read the same PR-level list and found it
-        empty, so reading it again would be a redundant round trip carrying no new
-        information. The workflow-run lookup below remains the only
-        independent half of the cross-check on that path. Always omitted
-        on the SHA-scoped path, where the PR-level lookup genuinely is
-        independent of the SHA-scoped one.
+        *pr_checks* replaces a fresh PR-level lookup, only where ``_poll_ci()`` has just read that list and found it
+        empty (docs/architecture/ci-check-lookup-by-sha.md).
         """
         if pr_checks is None:
             pr_checks = await get_ci_checks(ctx.pr_number, repo=ctx.repo, github_user=ctx.config.github_user)
@@ -736,12 +649,10 @@ class MonitorCIStep(BaseStep):
         *,
         batch: ExternalBatch | None = None,
     ) -> StepResult:
-        """Attempt to fix CI failures by invoking Claude, re-pushing, and re-polling.
+        """Attempt to fix CI failures by invoking the agent, re-pushing, and re-polling.
 
-        *batch* holds external review findings that every attempt until the
-        first successful push also fixes. Their threads stay open: the fix is
-        led by the CI failure, so address_sonarcloud_findings collects them
-        again on the green head and resolves them there.
+        *batch* is external review findings that every attempt until the first successful push also fixes. Their threads
+        stay open for address_sonarcloud_findings, since a fix led by the CI failure proves nothing about them.
         """
         import functools
         from decimal import Decimal
@@ -859,13 +770,10 @@ class MonitorCIStep(BaseStep):
         *,
         extra_prompt: str = "",
     ) -> tuple:
-        """Invoke Claude to fix CI failures. Returns (cost, error_or_None).
+        """Invoke the agent to fix CI failures. Returns (cost, error_or_None).
 
-        *extra_prompt* (batched external review findings) is appended to the CI fix prompt.
-
-        *attempt* selects the model through ``resolve_fix_attempt_route()``,
-        shared with ``ValidateStep``: attempt 1 routes by task type, every
-        later attempt escalates to the step's dev model.
+        *extra_prompt* (batched external review findings) is appended. *attempt* selects the model through
+        ``resolve_fix_attempt_route()``: the first may be routed by task type, later ones run on the step's dev model.
         """
         from decimal import Decimal
 

@@ -45,11 +45,8 @@ from sova.runs.pool import AgentState, ProjectAgents, _projects
 from sova.runs.validation import _check_pr_merged_on_failure
 from tests.process_fakes import FakeAgentProcess, FakeAgentRuntime, FakeGh, add_issue_worktree
 
-# Uses the shared per-worker in-memory DB, emptied before each test
-# (see ``tests/conftest.py:reset_db_rows``). A test here that leaves a
-# background task touching the DB when its event loop closes (the real
-# ``start_agent()`` calls in ``TestDuplicateAgentPrevention``) can invalidate the
-# shared connection; the next test's sweep recreates the schema.
+# The shared in-memory DB, emptied before each test (tests/conftest.py:reset_db_rows). A background task that still
+# touches it when the test's event loop closes can lose the connection; the next sweep recreates the schema.
 pytestmark = pytest.mark.usefixtures("reset_db_rows", "no_pr_head_gh")
 
 
@@ -553,10 +550,8 @@ class TestFinalizeTaskRunRuntimeSessionId:
     async def test_session_id_persisted_when_run_already_terminal(self) -> None:
         """The inner `sova run` usually finalizes the TaskRun before the wrapper exits.
 
-        _finalize_task_run() then takes the TASK_RUN_TERMINAL early return, so a
-        session id recorded after that branch would never reach the database. The
-        merge runs before the return precisely so this common path still keeps the
-        diagnostic id. Regression test for the gap CodeRabbit flagged on PR #1085.
+        _finalize_task_run() then returns early (TASK_RUN_TERMINAL), so the session id has to be merged before that
+        return or it never reaches the database.
         """
         run_id = await self._make_run(status="done")
         await _finalize_task_run(run_id, exit_code=0, agent=self._agent(runtime_session_id="thread-terminal"))
@@ -1273,12 +1268,9 @@ class TestLivenessSweepMergeCheck:
             assert (refreshed.status if refreshed is not None else None) == (None if change == "deleted" else "failed")
 
     async def test_sweep_write_retry_exhaustion_does_not_raise(self) -> None:
-        """Phase 3 write retries exhausting on a locked DB must log and move on.
+        """Phase 3 write retries exhausting on a locked DB must log and move on, leaving the run untouched.
 
-        Raising here would abandon every remaining project directory in the
-        same sweep pass, which is the exact bug this retry loop exists to
-        avoid. The run should be left untouched (still its original status)
-        rather than the sweep crashing.
+        Raising would abandon every remaining project directory in the same sweep pass.
         """
         async with await get_session() as session:
             async with session.begin():

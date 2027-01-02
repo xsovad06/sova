@@ -1,13 +1,9 @@
 """Local checks that keep added comments and function docstrings short, on Python files only.
 
-Two rules, both on new code only: a comment block (consecutive comment-only
-lines) over ``validation.max_comment_block_lines`` that this change added a line
-to, and a function docstring over ``validation.max_docstring_lines`` that is
-also longer than the function's body and was added or lengthened. Directive
-comments (``noqa``, ``NOSONAR``, ``type: ignore``, ``pragma``, ``fmt:``) are
-never counted, and ``# prose-budget: <reason>`` exempts the block or docstring
-it sits on. The check needs no LLM and backs ``check_new_code``,
-``check_new_code_rules``, ``sova checks prose`` and ``invariants/prose-budget.sh``.
+Two rules on new code: a comment block over ``validation.max_comment_block_lines`` that this change added a line to, and
+an added or lengthened function docstring over ``validation.max_docstring_lines`` that is also longer than the
+function's body. Directive comments never count, and ``# prose-budget: <reason>`` exempts the block or docstring it sits
+on (docs/architecture/prose-length-check.md).
 """
 
 from __future__ import annotations

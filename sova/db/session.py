@@ -44,10 +44,8 @@ _LOCK_TIMEOUT_S = 120.0
 def _get_init_lock(url: str) -> asyncio.Lock:
     """Lazily create a per-URL init lock (must be called inside a running event loop).
 
-    Per-URL rather than global: a project A migration holding the cross-process
-    flock for tens of seconds must not stall every concurrent
-    ``init_db_for_project()`` call for an unrelated project B behind this
-    asyncio-level guard too.
+    Per URL, not global: one project's migration can hold the cross-process flock for tens of seconds and must not stall
+    ``init_db_for_project()`` for another.
     """
     lock = _init_locks.get(url)
     if lock is None:
@@ -61,12 +59,10 @@ MEMORIES_EXPORT_DIR_ATTRIBUTE = "memories_export_dir"
 
 
 class ProjectNotResolvedError(RuntimeError):
-    """No project names the database to open.
+    """No project names the database to open: no argument, context, earlier ``init_db()`` or ``SOVA_DATABASE_URL``.
 
-    Raised by ``init_db()`` and ``get_session()`` when there is no explicit ``project_dir``, no ambient
-    project context, no database an earlier ``init_db(project_dir)`` bound, and no ``SOVA_DATABASE_URL``.
-    Opening the home-directory default (``~/.config/sova/sova.db``) instead would silently mix rows of
-    unrelated projects into one file. A dashboard route turns this into a 404 for an unknown project.
+    Opening the home-directory default (``~/.config/sova/sova.db``) instead would silently mix rows of unrelated
+    projects in one file. A dashboard route turns this into a 404.
     """
 
 
@@ -88,17 +84,11 @@ class UnknownRevisionError(RuntimeError):
 
 
 def _get_database_url(project_dir: Path | None = None, *, create_dirs: bool = True) -> str:
-    """Resolve the database URL.
+    """Resolve the database URL: ``SOVA_DATABASE_URL``, the project's ``.claude`` file, then the default location.
 
-    Priority:
-    1. SOVA_DATABASE_URL env var (for PostgreSQL team deployments)
-    2. SQLite file in project's .claude directory
-    3. SQLite file in default location, named here for read-only diagnostics only: ``init_db()`` and
-       ``get_session()`` refuse to open it (``ProjectNotResolvedError``)
-
-    ``create_dirs=False`` skips the mkdir side effect, for a read-only caller
-    (``sova db status``/``backup``) that must not create ``.claude/`` on a
-    directory merely because the user pointed a diagnostic command at it.
+    The default location is named for read-only diagnostics only: ``init_db()`` and ``get_session()`` refuse to open it
+    (``ProjectNotResolvedError``). ``create_dirs=False`` is for a read-only caller (``sova db status``, ``backup``),
+    which must not create ``.claude/`` in a directory it only looks at.
     """
     env_url = os.environ.get("SOVA_DATABASE_URL")
     if env_url:
@@ -179,24 +169,12 @@ _SQLITE_SIDECAR_SUFFIXES = ("-wal", "-shm")
 
 
 def _secure_db_file(db_path: Path) -> None:
-    """Restrict a SQLite database file, and any active WAL/SHM sidecar, to
-    owner read/write only.
+    """Restrict a SQLite database file, and any active WAL/SHM sidecar, to owner read/write only.
 
-    The file holds secrets (provider API keys, Jira/webhook tokens, etc. in
-    `project_settings`), so group/world access must be denied regardless of
-    the process umask. Called once per file creation (startup, and once per
-    backup copy), mirroring the existing one-time `mkdir(parents=True,
-    exist_ok=True)` pattern in `_get_database_url`, never on every
-    `get_session()` call.
-
-    A WAL-mode database under an open connection keeps committed rows in a
-    `-wal` sidecar (and a `-shm` index) rather than the main file, created
-    with the main file's permissions at the time SQLite first opened it; a
-    main file secured after the fact leaves a stale, more permissive sidecar
-    behind, so both are chmod'd here alongside the main path. A chmod failure
-    is propagated rather than logged-and-ignored: silently continuing past it
-    would leave a secrets-bearing file at its prior, possibly world-readable
-    permissions while callers proceed as though it were secured.
+    It holds secrets (``project_settings``), so access must not depend on the umask. SQLite gives a sidecar the main
+    file's permissions at the time it creates it, so one older than this call can still be readable by others. Called
+    once per file creation, never per ``get_session()``. A failed chmod is raised, not logged and ignored: the callers
+    would go on as if the file were secured.
     """
     paths = (db_path, *(db_path.with_name(db_path.name + suffix) for suffix in _SQLITE_SIDECAR_SUFFIXES))
     for path in paths:
@@ -212,14 +190,9 @@ def _secure_db_file(db_path: Path) -> None:
 def _ensure_db_file_secured_before_open(db_path: Path) -> None:
     """Secure a SQLite database file before any engine connects to it.
 
-    SQLite creates a new file honoring the process umask (typically world- or
-    group-readable), and the file sits at that permissive mode for however
-    long migrations take to run before the post-migration `_secure_db_file()`
-    call. For an existing file, chmod it now rather than after connecting.
-    For a missing one, pre-create it at 0600 so SQLite's own open() reuses
-    that file instead of creating a new, more permissive one, closing the
-    exposure window instead of merely narrowing it. A concurrent creator
-    racing this process is handled the same as an existing file.
+    SQLite creates a file with the umask's permissions, and it would keep them until the migrations are done. A missing
+    file is pre-created at 0600, so SQLite's own open() reuses it and there is no exposed moment; one created
+    concurrently is treated as an existing file.
     """
     if db_path.exists():
         _secure_db_file(db_path)
@@ -234,16 +207,10 @@ def _ensure_db_file_secured_before_open(db_path: Path) -> None:
 def _backup_db_sync(db_path: Path, *, backup_suffix: str = PRE_MIGRATION_BACKUP_SUFFIX) -> Path:
     """Write a WAL-consistent backup, keeping one prior generation.
 
-    Uses ``sqlite3.Connection.backup()`` (the SQLite Online Backup API) rather
-    than copying file bytes: a plain copy of the main file can miss pages still
-    sitting in the ``-wal`` file, producing a backup that silently predates the
-    last committed transactions. Rotates any existing backup at
-    ``<backup_suffix>`` to ``<backup_suffix>.1`` (overwriting a prior ``.1``)
-    first, so at least two generations survive a crash during the write.
-    ``backup_suffix`` defaults to the pre-migration restore point
-    (``.db.bak``); callers with a different restore point to protect (e.g. the
-    orphan-edge cleanup sweep) pass a distinct suffix so they rotate their own
-    slots instead of demoting the pre-migration backup.
+    Goes through the SQLite Online Backup API: a plain copy of the main file can miss pages still in the ``-wal`` file.
+    An existing backup first moves to ``<backup_suffix>.1``, so a complete one survives a crash during the write. A
+    caller with another backup to keep (``sova db backup``) passes its own suffix, or it would push out the
+    pre-migration one.
     """
     backup = db_path.with_suffix(backup_suffix)
     previous = db_path.with_suffix(f"{backup_suffix}.1")
@@ -256,13 +223,9 @@ def _backup_db_sync(db_path: Path, *, backup_suffix: str = PRE_MIGRATION_BACKUP_
 def _write_backup_sync(db_path: Path, dest_path: Path, *, read_only_source: bool = False) -> None:
     """Copy *db_path* into *dest_path* through the SQLite Online Backup API, the destination at 0600.
 
-    *read_only_source* opens the source with ``mode=ro``, so copying a backup file (a restore) never
-    checkpoints a stray ``-wal`` into it or otherwise writes to it.
-
-    The destination is pre-created at 0600 before SQLite opens it, so the backup's secret-bearing content is
-    never written through a umask-derived, possibly world-readable mode. A destination that already exists
-    (a caller's rotation normally moved it aside; a concurrent creator may race it) is chmod'ed instead and
-    overwritten by the backup.
+    *read_only_source* opens the source with ``mode=ro``, so copying a backup file never checkpoints a stray ``-wal``
+    into it. The destination is created at 0600 before SQLite opens it, so its secrets are never in a file others can
+    read; one that already exists is chmod'ed and overwritten.
     """
     try:
         os.close(os.open(dest_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
@@ -288,10 +251,7 @@ async def _backup_db(url: str, *, backup_suffix: str = PRE_MIGRATION_BACKUP_SUFF
     db_path = _get_db_path_from_url(url)
     if db_path is None or not db_path.exists() or db_path.stat().st_size == 0:
         return None
-    # _backup_db_sync writes a WAL-consistent copy via SQLite's Online Backup
-    # API (a plain file copy can miss pages still in the -wal sidecar). The
-    # backup holds the same secrets as the live DB, so secure it afterwards:
-    # sqlite3 creates the destination honoring the process umask.
+    # The copy holds the same secrets as the live database.
     backup = await asyncio.to_thread(_backup_db_sync, db_path, backup_suffix=backup_suffix)
     _secure_db_file(backup)
     return backup
@@ -381,19 +341,14 @@ def _clear_migration_pending(url: str) -> None:
 async def _pre_migration_backup(url: str, revision: str | None) -> Path | None:
     """Back up before migrations run, unless this is a retry of a failed migration from *revision*.
 
-    A start that fails mid-upgrade rolls back to the revision it started from, so the next start would otherwise
-    rotate the clean copy to ``.bak.1`` and then out, two failed starts later, replacing it with copies of
-    whatever the failed attempts left behind. While ``sova.db.migrate.pending`` records that unfinished attempt's
-    starting revision and a pre-migration slot holds a copy at it, retries write nothing, even when the failed
-    attempt applied some of its steps and the database now stands at a later revision (the clean copy is the one
-    taken before the first attempt, not one of the partly migrated states after it). The record is removed once the
-    database runs at this code's head, and is bound to the database file it was written for and removed by ``sova db
-    restore``, so a database that comes back to *revision* later (a restore, or a rollback to the older release) is
-    backed up afresh instead of trusting a copy that predates everything written since. A release older than the
-    record cannot remove it, so rows that release writes at *revision* before the next upgrade are not in the reused
-    copy. A start at a different revision rotates the earlier copy to ``.bak.1`` rather than overwriting it. An
-    unversioned (pre-Alembic) database is always backed up before its stamp. None for a non-SQLite database or
-    an empty file.
+    Retries would otherwise rotate the clean copy out and keep copies of what the failed attempts left behind. While
+    ``sova.db.migrate.pending`` names the revision the unfinished attempt started from and a slot holds a copy at it,
+    nothing is written, even when the database now stands at a later revision. The record is bound to its database file
+    and removed at head and by ``sova db restore``, so a database that returns to *revision* later is backed up afresh.
+    A release older than the record cannot remove it: rows it writes at *revision* are then missing from the reused
+    copy.
+
+    An unversioned database (*revision* None) is always backed up. None for a non-SQLite database or an empty file.
     """
     db_path = _get_db_path_from_url(url)
     if db_path is None:
@@ -417,10 +372,9 @@ async def _pre_migration_backup(url: str, revision: str | None) -> Path | None:
 def _refuse_unknown_revision(url: str, revision: str, head: str | None, project_dir: Path | None = None) -> None:
     """Raise ``UnknownRevisionError`` when this code's migrations do not know *revision*.
 
-    Upgrading from it would fail inside Alembic with a bare "Can't locate revision", after a backup had already
-    rotated a pre-migration slot, so the check runs first and names both revisions and the way back. The restore
-    command names the project it restores into (*project_dir*, else the project whose ``.claude/`` holds the
-    database), since ``sova db restore`` otherwise picks the database of the directory it is run from.
+    Alembic would fail with a bare "Can't locate revision", after a backup had already rotated a slot, so this runs
+    first and names both revisions and the way back. The restore command names its project, since ``sova db restore``
+    otherwise picks the database of the directory it is run from.
     """
     import shlex
 
@@ -475,11 +429,9 @@ def _get_alembic_head(alembic_cfg) -> str | None:
 def _find_missing_columns(sync_conn) -> list[str]:
     """Return "table.column" entries the ORM declares but the database lacks.
 
-    Alembic tracks only which revisions ran, so a column added to a model without
-    a migration leaves the database permanently stamped at head yet missing that
-    column. Nothing in the revision number can reveal that; only the live schema
-    can. Compares names only (not types or nullability) to stay cheap enough for
-    the already-at-head startup path.
+    Alembic tracks only which revisions ran, so a column added to a model without a migration shows only in the live
+    schema. Compares names only (not types or nullability), cheap enough for the startup path of a database already at
+    head.
     """
     inspector = inspect(sync_conn)
     live_tables = set(inspector.get_table_names())
@@ -497,11 +449,9 @@ def _find_missing_columns(sync_conn) -> list[str]:
 class SchemaInspection:
     """Read-only snapshot of one project database's migration state.
 
-    ``state`` separates "nothing to inspect" from "inspected": ``no_file`` is a
-    project whose database file does not exist yet, ``no_tables`` is a file with
-    no tables in it. Only ``ready`` carries meaningful ``current``/``head``/
-    ``missing`` values, so a caller never reads the defaults of the other two as
-    "at head with no drift".
+    ``no_file``: the database file does not exist yet. ``no_tables``: it holds no tables. Only ``ready`` carries
+    meaningful ``current``, ``head`` and ``missing``: the defaults of the other two must not be read as "at head with no
+    drift".
     """
 
     state: Literal["no_file", "no_tables", "ready"]
@@ -518,10 +468,8 @@ class SchemaInspection:
 async def inspect_schema(project_dir: Path) -> SchemaInspection:
     """Report where a project's database sits relative to the migration head.
 
-    Strictly read-only: it never creates the project's ``.claude/`` directory,
-    runs a migration, or stamps a revision, so ``sova db status`` and ``sova
-    doctor`` can both call it against any path. A database that cannot be read
-    raises; each caller decides whether that is fatal for itself.
+    Strictly read-only (no ``.claude/`` created, no migration, no stamp), so ``sova db status`` and ``sova doctor`` can
+    call it on any path. A database that cannot be read raises; each caller decides whether that is fatal.
     """
     from alembic.config import Config
 
@@ -558,10 +506,9 @@ async def inspect_schema(project_dir: Path) -> SchemaInspection:
 async def _read_alembic_version(engine, table_names: list[str]) -> str | None:
     """Return the stored Alembic revision, or None when the database has none.
 
-    A present but corrupt ``alembic_version`` (no row, or a NULL/empty/whitespace
-    version_num) is dropped and reported as None, so the caller falls through to
-    case 1 (fresh DB) instead of handing Alembic's own MigrationContext an
-    unparseable revision that crashes with a bare AssertionError.
+    A corrupt ``alembic_version`` (no row, or an empty version_num) is dropped and reported as None, so the caller
+    handles the database as unversioned (stamped at head when it has tables, else built from scratch): Alembic itself
+    crashes on one with a bare AssertionError.
     """
     if "alembic_version" not in table_names:
         return None
@@ -577,13 +524,9 @@ async def _read_alembic_version(engine, table_names: list[str]) -> str | None:
 async def _report_schema_drift(engine, head: str) -> None:
     """Log any ORM column missing from a database already at migration head.
 
-    Being at head proves every revision ran, not that the schema matches the
-    ORM: a model column added without a migration is invisible to Alembic and
-    cannot be repaired by it either (upgrade is a no-op at head, and create_all
-    never alters an existing table). Verify and report so the cause is named
-    here rather than surfacing later as OperationalError on an unrelated query.
-    Purely diagnostic, so it fails open: a database this cannot inspect must
-    still start the server, exactly as it did before the check existed.
+    Being at head proves every revision ran, not that the schema matches the ORM, and no upgrade repairs it. Reporting
+    it here names the cause before an unrelated query fails with OperationalError. Fails open: a database this cannot
+    inspect must still start the server.
     """
     try:
         async with engine.connect() as conn:
@@ -607,10 +550,8 @@ async def _report_schema_drift(engine, head: str) -> None:
 async def _upgrade_or_create(engine, alembic_cfg, *, has_tables: bool, has_alembic: bool) -> None:
     """Stamp a pre-Alembic DB, else upgrade to head; self-heal only an empty DB.
 
-    A failure on a database that already has tables propagates: stamping it at
-    head here would hide a partially-applied (or entirely unapplied) migration
-    as if it had succeeded. Only a database with no tables falls back to
-    create_all + stamp.
+    A failure on a database that has tables propagates: stamping it at head would hide a partly applied migration. Only
+    one with no tables falls back to create_all + stamp.
     """
     from alembic import command
 
@@ -640,29 +581,19 @@ async def _upgrade_or_create(engine, alembic_cfg, *, has_tables: bool, has_alemb
 
 
 async def _run_migrations(engine, project_dir: Path | None = None) -> bool:
-    """Run Alembic migrations programmatically.
+    """Run Alembic migrations programmatically; True when DDL was executed, False when the DB was at head.
 
-    Handles four cases:
-    1. Fresh DB (no tables): run all migrations from scratch
-    2. Existing DB without alembic_version: stamp at current head (pre-Alembic DB)
-    3. Existing DB with alembic_version at head: verify no ORM column is missing,
-       then skip the upgrade (fast path)
-    4. Existing DB with alembic_version behind head: upgrade to head
+    1. Fresh DB (no tables): run all migrations, falling back to create_all + stamp
+    2. Tables but no alembic_version (pre-Alembic DB): stamp at current head
+    3. At head: verify no ORM column is missing, then skip the upgrade
+    4. Behind head: upgrade to head
 
-    Falls back to create_all + stamp only for case 1 (a database with no tables
-    at all): that is the one case where stamping over whatever create_all
-    produces cannot silently mask missing DDL on real data. Any failure on a
-    database that already has tables (cases 2 and 4) propagates instead of
-    being swallowed, so init_db() fails loudly rather than leaving
-    alembic_version stamped past a migration that never actually ran. A SQLite
-    backup is taken (consistent under WAL) immediately before DDL executes.
+    Only case 1 has the fallback: on a database with tables it would stamp past a migration that never ran, so a failure
+    there propagates. A SQLite backup is taken right before any DDL.
 
-    ``project_dir`` tells a migration that writes a file where the project's ``.claude/`` is
-    (migration 044 exports the removed memory tables there before dropping them).
-
-    Returns True if DDL was executed, False if the DB was already at head.
-    Callers that go on to call _enable_sqlite_wal() must dispose the pool
-    first regardless of this return value: see that function's docstring.
+    ``project_dir`` tells a migration that writes a file where the project's ``.claude/`` is (044 exports the removed
+    memory tables before dropping them). A caller that goes on to ``_enable_sqlite_wal()`` disposes the pool first,
+    whatever this returns (see there).
     """
     from alembic.config import Config
 
@@ -676,10 +607,7 @@ async def _run_migrations(engine, project_dir: Path | None = None) -> bool:
     current_version = await _read_alembic_version(engine, table_names)
     has_alembic = current_version is not None
 
-    # Counts only real tables, never alembic_version itself: a database whose only
-    # table is alembic_version (case 5, dropped by _read_alembic_version) must be
-    # treated as "no tables at all" so it falls into the self-healing path instead
-    # of propagating a real-data failure in _upgrade_or_create.
+    # Without alembic_version: a database holding only that table counts as empty and takes the self-healing path.
     has_tables = bool(set(table_names) - {"alembic_version"})
 
     # Fast path: DB is already at migration head, skip the upgrade entirely.
@@ -707,16 +635,10 @@ async def _run_migrations(engine, project_dir: Path | None = None) -> bool:
 def _register_sqlite_pragmas(engine) -> None:
     """Apply per-connection SQLite PRAGMAs to every new connection.
 
-    ``journal_mode`` persists in the database file, but ``synchronous`` and
-    ``foreign_keys`` are per-connection, so they have to be set on each connect
-    rather than once at startup. NORMAL is the correct setting under WAL: it
-    never risks corruption (only the most recent transactions on an OS crash or
-    power loss) and avoids an fsync on every commit. With FULL, a machine
-    running several agents spends long enough inside each commit that other
-    writers exhaust the 30 s busy timeout and fail with "database is locked".
-    SQLite ignores foreign key constraints unless ``PRAGMA foreign_keys=ON`` is
-    set on the connection; without it, ``ondelete="CASCADE"`` foreign keys
-    never actually cascade.
+    ``synchronous`` and ``foreign_keys`` are per connection, unlike ``journal_mode``. NORMAL never risks corruption
+    under WAL (only the latest transactions on an OS crash or power loss) and avoids an fsync per commit: with FULL,
+    several agents spend so long in commits that other writers exhaust the 30 s busy timeout ("database is locked").
+    Without ``foreign_keys=ON``, ``ondelete="CASCADE"`` never cascades.
     """
     from typing import Any
 
@@ -737,19 +659,12 @@ def _register_sqlite_pragmas(engine) -> None:
 async def _enable_sqlite_wal(engine) -> None:
     """Enable WAL journal mode and register per-connection pragmas.
 
-    Must be called only after ``_run_migrations()`` has completed on this
-    engine, never before: Alembic's SQLite batch mode (``move-and-copy``,
-    required for any ``ALTER``/``DROP COLUMN``) does CREATE tmp / INSERT /
-    DROP TABLE <orig> / RENAME, and ``PRAGMA foreign_keys=ON`` turns that DROP
-    of a table other populated tables reference into an ``IntegrityError``.
-    The caller is responsible for disposing the engine between
-    ``_run_migrations()`` and this call, so that any connection opened during
-    migration (before the pragma listener below existed) is evicted from the
-    pool rather than reused pragma-less for the rest of the engine's
-    lifetime. WAL mode persists in the database file after the first set.
-    Subsequent connections automatically use WAL without re-running the
-    PRAGMA. The busy timeout is handled per-connection via
-    connect_args={"timeout": 30}.
+    Only after ``_run_migrations()`` has completed on this engine: Alembic's SQLite batch mode drops and renames the
+    original table, and ``PRAGMA foreign_keys=ON`` turns that DROP into an ``IntegrityError`` when other populated
+    tables reference it. The caller disposes the engine in between, so a connection opened during the migration is not
+    reused without the pragmas.
+
+    WAL mode persists in the database file. The busy timeout comes from ``connect_args={"timeout": 30}``.
     """
     _register_sqlite_pragmas(engine)
     try:
@@ -762,11 +677,8 @@ async def _enable_sqlite_wal(engine) -> None:
 def _acquire_migration_lock_sync(lock_path: Path) -> IO[str]:
     """Open and flock() the migration lock file.
 
-    Polls with a non-blocking LOCK_EX rather than blocking indefinitely, so a
-    hung holder (as opposed to a crashed one, which flock already releases
-    automatically) is diagnosable: a warning names the lock path after
-    ``_LOCK_WARN_AFTER_S``, and acquisition gives up with a clear error after
-    ``_LOCK_TIMEOUT_S`` instead of wedging the caller forever.
+    Polls instead of blocking, so a hung holder (a crashed one releases its flock) is diagnosable: a warning names the
+    lock path after ``_LOCK_WARN_AFTER_S``, and acquisition fails with a clear error after ``_LOCK_TIMEOUT_S``.
     """
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = open(lock_path, "w")
@@ -801,13 +713,9 @@ def _release_migration_lock_sync(fd: IO[str]) -> None:
 async def _migration_lock(url: str) -> AsyncIterator[None]:
     """Serialize the migration-and-backup section across processes.
 
-    asyncio.Lock (_get_init_lock) only protects coroutines within this
-    process; the CLI, the dashboard/scheduler server, and every `sova run`
-    subprocess are separate processes that can all call init_db()/
-    init_db_for_project() against the same .claude/sova.db at once, with only
-    SQLite's busy timeout between them. flock() is released automatically if
-    the holding process crashes, so there is no separate staleness timeout to
-    implement. A no-op for non-file databases (in-memory tests, Postgres).
+    ``_get_init_lock()`` covers only this process, while the CLI, the server and every `sova run` subprocess can
+    initialize the same .claude/sova.db at once. flock() is released when its holder crashes, so no staleness timeout is
+    needed. A no-op for a non-file database.
     """
     db_path = _get_db_path_from_url(url)
     if db_path is None:
@@ -828,10 +736,8 @@ async def _migration_lock(url: str) -> AsyncIterator[None]:
 def _ambient_project_owning(url: str) -> Path | None:
     """The ambient project context's directory when ``url`` is that project's own SQLite database, else None.
 
-    Migration 044 writes a file into the project's ``.claude/``; a bare ``init_db()`` (one naming its database
-    through ``SOVA_DATABASE_URL``) may only send it there when the database belongs to that project. A
-    database outside the project and a shared PostgreSQL one hold rows of every project, so they export next
-    to the database file or into the state directory instead, never into one project's working tree.
+    Migration 044 writes a file into the project's ``.claude/``. A database outside the project, or a shared PostgreSQL
+    one, holds rows of other projects too, so their export never goes into one project's working tree.
     """
     from sova.config.context import get_project_dir
 
@@ -860,22 +766,12 @@ def _prepare_connect_args(url: str, db_path: Path | None) -> dict:
 async def init_db(project_dir: Path | None = None, *, run_migrations: bool = True) -> None:
     """Initialize the database engine and ensure schema is current.
 
-    The whole body runs under the same per-url ``_get_init_lock()`` guard
-    ``init_db_for_project()`` uses: two concurrent callers for the same url
-    (e.g. two requests racing ``get_session()`` right after startup, both
-    finding ``_session_factory`` still None) would otherwise each create and
-    install their own engine, with the second disposing the first's engine
-    while it could still be mid-migration. There is no deadlock risk since
-    this function never calls ``init_db_for_project()``.
+    The whole body runs under ``_get_init_lock()``, as ``init_db_for_project()`` does: two concurrent callers would
+    otherwise each install an engine, the second disposing the first's while it may still be migrating. This function
+    never calls ``init_db_for_project()``, so it cannot deadlock.
 
-    Args:
-        project_dir: Project directory for DB path resolution. Required unless
-            ``SOVA_DATABASE_URL`` names the database.
-        run_migrations: If True, run Alembic migrations. If False, use
-            create_all (for tests with in-memory DBs).
-
-    Raises:
-        ProjectNotResolvedError: neither ``project_dir`` nor ``SOVA_DATABASE_URL`` names a database.
+    ``run_migrations=False`` uses create_all, for tests with in-memory databases. Raises ``ProjectNotResolvedError``
+    when neither ``project_dir`` nor ``SOVA_DATABASE_URL`` names a database.
     """
     global _engine, _session_factory
 
@@ -896,16 +792,9 @@ async def init_db(project_dir: Path | None = None, *, run_migrations: bool = Tru
             and _get_db_path_from_url(url) is not None
             and not any(e is previous_engine for e, _ in _engines.values())
         ):
-            # Only dispose when genuinely unreachable AND file-backed: if
-            # previous_engine is still a value in _engines (a different
-            # project's url), get_session(project_dir=...) and
-            # get_session_factory() still hold a factory bound to it, so
-            # disposing here would pull the pool out from under them. An
-            # in-memory SQLite engine's connection pool *is* the database
-            # (see tests/conftest.py), so disposing it would destroy data a
-            # concurrent caller may still be using rather than merely close a
-            # reclaimable pool; only a file-backed engine has a pool worth
-            # reclaiming this way.
+            # Only an engine that is unreachable and file-backed is disposed. One still in _engines (another project's
+            # url) has factories bound to it. An in-memory SQLite engine's pool *is* the database (see
+            # tests/conftest.py), so disposing it would destroy data a concurrent caller may still be using.
             await previous_engine.dispose()
 
         if run_migrations:
@@ -915,12 +804,8 @@ async def init_db(project_dir: Path | None = None, *, run_migrations: bool = Tru
             async with _migration_lock(url):
                 await _run_migrations(_engine, migration_project_dir)
                 if is_sqlite_file:
-                    # Pragmas (foreign_keys in particular) must not be registered
-                    # until migrations are done: see _enable_sqlite_wal's docstring.
-                    # Dispose first so any connection migrations opened pre-registration
-                    # is evicted rather than reused pragma-less for this engine's
-                    # lifetime; this also covers the old "stale schema cache after DDL"
-                    # concern, so it is unconditional rather than gated on DDL having run.
+                    # Pragmas only once migrations are done: see _enable_sqlite_wal(). Dispose first, so no connection
+                    # opened without them is reused and no stale schema cache survives the DDL.
                     await _engine.dispose()
                     await _enable_sqlite_wal(_engine)
 
@@ -962,11 +847,8 @@ async def init_db_for_project(project_dir: Path) -> None:
 async def get_session(project_dir: Path | None = None) -> AsyncSession:
     """Get an async database session.
 
-    Resolution order: the explicit ``project_dir``, the ambient project context, the database an earlier
-    ``init_db()`` bound, then ``SOVA_DATABASE_URL``.
-
-    Raises:
-        ProjectNotResolvedError: none of those names a database.
+    Resolution order: the explicit ``project_dir``, the ambient project context, the database an earlier ``init_db()``
+    bound, then ``SOVA_DATABASE_URL``; ``ProjectNotResolvedError`` when none names one.
     """
     if project_dir is not None:
         url = _get_database_url(project_dir)

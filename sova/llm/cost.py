@@ -22,16 +22,8 @@ async def record_cost(
 ) -> CostRecord:
     """Persist an LLM invocation cost to the database.
 
-    Args:
-        result: The LLMResult from a Claude invocation.
-        phase: Workflow phase (e.g., "develop", "review", "triage").
-        issue: Issue number/identifier.
-        task_run_id: Optional FK to the TaskRun this belongs to.
-        model_selection_reason: Why this model was selected (e.g., "role:triage->haiku").
-        project_dir: Project whose database receives the record; the ambient default when omitted.
-
-    Returns:
-        The created CostRecord.
+    *phase* is the workflow phase ("develop"), *model_selection_reason* why this model ran ("role:triage->haiku").
+    *project_dir* names the project whose database receives the record; the ambient default when omitted.
     """
     record = CostRecord(
         task_run_id=task_run_id,

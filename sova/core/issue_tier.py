@@ -1,9 +1,8 @@
 """One answer to how hard an issue is: the tier a developer run routes its model, timeout and budget by.
 
-The spec's rating wins, then the research section's: both come from an agent that read the code. The keyword
-heuristic (``assess_complexity()``) answers only for an issue that has neither, since it reads words and length
-and rates nearly every long issue complex. AssessStep, the Work board's spec card and the launch modal all ask
-here, and the spec page reads the same ``spec_complexity()`` line, so none of them can name a different tier.
+The spec's rating wins, then the research section's, since both come from an agent that read the code; the keyword
+heuristic rates nearly every long issue complex and answers only without them. AssessStep, the Work board and the launch
+modal all ask here, so none can name a different tier (docs/architecture/tier-one-per-issue.md).
 """
 
 from __future__ import annotations
@@ -59,12 +58,9 @@ def spec_tier(issue_number: str, project_dir: Path | None) -> ComplexityTier | N
 def research_tier(body: str | None, *, issue: str | None = None, warn: bool = True) -> ComplexityTier | None:
     """The tier on the last ``## Research`` section's ``**Complexity**:`` line, or None.
 
-    The last section wins because a re-research appends a newer one. Only that section counts (it ends at the next
-    ``## `` heading), so triage's earlier line and anything appended after the section are never read as research's
-    rating. Within the section the last rating line counts (``rated_complexity()``: a reason after the tier word is
-    fine), and a value that is not a tier (a placeholder, a typo) is no rating: a warning names the issue and the
-    value, since the heuristic then answers in research's place. A read-only caller that runs on every page refresh
-    passes ``warn=False``, which logs at debug level instead.
+    The last section wins because a re-research appends a newer one, and only that section counts, so triage's earlier
+    line is never read as research's. A value that is no tier (a placeholder, a typo) is no rating and logs a warning; a
+    caller that runs on every page refresh passes ``warn=False``, which logs at debug level.
     """
     # Masked fenced blocks: a ``## Research`` heading or rating quoted in an example is never read.
     text = mask_fenced_blocks(body or "")
@@ -93,14 +89,12 @@ def resolve_issue_tier(
 ) -> IssueTier:
     """The issue's tier and its source: the spec's, else the research section's, else the keyword heuristic's.
 
-    A rating from the spec or research replaces the heuristic outright (it is not a floor under it), so a
-    stray keyword such as "no migration" cannot lift a researched moderate issue to complex. A spec wins whatever
-    its age, even over a ``## Research`` section a re-research appended after it: a re-research is followed by a new
-    spec, and until a person writes or approves that one the spec is what the developer is told to build.
+    A rating replaces the heuristic outright, so a stray keyword ("no migration") cannot lift a moderate issue. A spec
+    wins whatever its age, even over a newer re-research: until a new one is written, it is what the developer is told
+    to build.
 
-    *spec_text* is the spec file's text when the caller has already read it (the Work board's spec card), so the
-    file is not read twice; None reads it here. *log_unrated* makes an unrated research section a warning (AssessStep,
-    once per run); the board and the launch modal ask on every refresh and leave it at debug level.
+    *spec_text* saves reading the spec file again. *log_unrated* makes an unrated research section a warning, for
+    AssessStep, which asks once per run.
     """
     from_spec = spec_complexity(spec_text) if spec_text is not None else spec_tier(issue_number, project_dir)
     if from_spec is not None:

@@ -44,29 +44,17 @@ class PushStep(BaseStep):
         if not ctx.branch_name:
             return StepResult(success=False, summary="Push failed", error="Cannot push: branch_name is empty")
 
-        # Dollar budget only, not the composite resource_remaining_fraction:
-        # wall-clock or LLM-call pressure alone must never disable the
-        # pre-push hook, since that would push code that failed validation
-        # for a reason unrelated to actual spend. Matches CommitStep's
-        # no_verify threshold so both hook-skip decisions agree.
+        # The dollar budget only: wall-clock or call-count pressure must never skip the pre-push hook and push code that
+        # failed validation. The same threshold as CommitStep's.
         no_verify = ctx.budget_remaining_fraction < BUDGET_SKIP_HOOKS_THRESHOLD
         if no_verify:
             log.warning("step.push.budget_skip_hooks", fraction=ctx.budget_remaining_fraction)
 
-        # A rejected push is re-evaluated once with a freshly-read divergence
-        # check rather than repeating the identical, doomed command, but
-        # only when this attempt already intended to force (the original
-        # decision was DIVERGED) AND the fresh lease still matches what the
-        # first attempt observed. An unchanged lease means the rejection was
-        # transient (e.g. a client/network hiccup unrelated to the lease
-        # itself), and retrying with that same lease is safe. A lease that
-        # has moved means a concurrent writer landed a real commit in the
-        # race window between our check and our push: re-deriving force from
-        # that new state would produce a lease trivially satisfied by the
-        # very commit that caused the rejection, silently discarding it, so
-        # that must surface as a clear error instead of a second attempt. A
-        # plain push (ANCESTOR) that gets rejected is never retried into a
-        # force for the same reason.
+        # A rejected push is tried again only when it was a forced one and the fresh lease is still the one the first
+        # attempt saw: then the rejection was transient. A lease that moved means somebody landed a commit in between,
+        # and a new force would be satisfied by that very commit and discard it, so it must surface as an error. For the
+        # same reason a rejected plain push never becomes a forced one
+        # (docs/architecture/branch-force-push-reachability.md).
         leases: list[str | None] = []  # the lease each attempt observed, the first one included
         forced = False
 
@@ -108,13 +96,8 @@ class PushStep(BaseStep):
     async def _resolve_force(self, ctx: ExecutionContext) -> tuple[bool, str | None, DivergenceCheck | None]:
         """Decide whether this push needs --force-with-lease.
 
-        Only a confirmed divergence (local HEAD is not a descendant of
-        origin's fetched tip) forces the push, and always with a lease SHA
-        so a concurrent writer refuses the push rather than being silently
-        overwritten. An absent remote ref or a failed check (unreachable
-        git, shallow clone) both fall through to a plain push rather than
-        guessing. Purely a decision: does not log or emit anything, since
-        that must wait until the push this decision feeds has actually
+        Only a confirmed divergence forces, and always with a lease SHA, so a concurrent writer is never overwritten. An
+        absent remote ref or a failed check means a plain push. Logs nothing: that must wait until the push has
         succeeded.
         """
         divergence = await git_ops.check_branch_divergence(ctx.branch_name, cwd=ctx.working_dir)

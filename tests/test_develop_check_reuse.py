@@ -1,10 +1,7 @@
 """DevelopStep's inner check loop reuses the develop agent's own recorded full check.
 
-The develop agent runs the full check command and records a pass in the check
-cache (``develop.md``). The step then ran the same command again on the same
-files. Its first run is now skipped when a pass is recorded for the identical
-worktree content and command; a run after a fix cycle always happens, since
-the fix changed what the recorded pass verified.
+Its first run is skipped when the check cache holds a pass for the identical worktree content and command
+(``develop.md`` records it). A run after a fix cycle always happens, since the fix changed what that pass verified.
 """
 
 from __future__ import annotations

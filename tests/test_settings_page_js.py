@@ -1,13 +1,9 @@
-"""Behavior of the Settings page's row module (static/js/pages/settings/rows.js, #1463).
+"""Behavior of the Settings page's row module (static/js/pages/settings/rows.js).
 
-Saving one setting re-renders only the rows bound to that key (its row in a section or in the results, and its
-Overview copy), never the page and never a status widget; a save answered with an HTTP error shows the server's
-message on the row; Reset to default deletes the stored value and re-renders the row from the answer.
-
-The tests run the shipped core scripts (static/js/core/) and the shipped page modules under node, against a small
-fake DOM: an element is found by its attributes (data-key, data-setting-key, ...), and a row's parts (info, control,
-meta, msg) are child elements whose innerHTML is recorded rather than parsed. Every fetch is logged, so a widget
-reload would show.
+Saving one setting re-renders only the rows bound to that key, never the page or a status widget; a failed save shows
+the server's message on the row; Reset to default re-renders the row from the answer. The shipped scripts run under node
+against a small fake DOM that finds elements by attribute and records innerHTML rather than parsing it. Every fetch is
+logged, so a widget reload would show.
 """
 
 from __future__ import annotations

@@ -1,13 +1,8 @@
-"""LDAP directory client for issue routing and reviewer suggestions.
+"""LDAP directory client for issue routing and reviewer suggestions; a query service, not a task adapter.
 
-Standalone query service, not a task adapter (LDAP is not a task source).
-The directory is opt-in and has no default server: ``ldap.server`` and
-``ldap.base_dn`` must be set before an enabled config produces a client
-(anonymous bind). ``ldap3`` is an optional dependency (``pip install sova[ldap]``);
-all imports are guarded so the rest of SOVA works without it installed.
-
-All ``ldap3`` calls are synchronous and wrapped in ``asyncio.to_thread()``
-for use from async pipeline code (triage, PR creation).
+Opt-in with no default server: ``ldap.server`` and ``ldap.base_dn`` must be set. ``ldap3`` is an optional dependency
+(``pip install sova[ldap]``), so its imports are guarded, and its calls are synchronous, so they run in
+``asyncio.to_thread()``.
 """
 
 from __future__ import annotations
@@ -41,10 +36,8 @@ log = get_logger(component="adapters.ldap")
 _DEFAULT_LDAP_PORT = 389
 _DEFAULT_LDAPS_PORT = 636
 
-# Attributes every person search requests. The uid attribute name is directory-specific
-# (LdapConfig.uid_attribute) and the profile attributes come from LdapConfig.attribute_map;
-# LdapClient._person_attributes() adds both. A directory without an attribute simply
-# returns no value for it.
+# What every person search requests. LdapClient._person_attributes() adds the uid attribute and
+# LdapConfig.attribute_map. A directory without an attribute returns no value for it.
 _PERSON_ATTRIBUTES_BASE = [
     "cn",
     "displayName",
@@ -230,11 +223,8 @@ class LdapClient:
     async def get_group_members(self, group_cn: str) -> list[str]:
         """Enumerate uids belonging to a group entry.
 
-        Returns ``[]`` (and logs ``ldap.group_base_dn_not_set``, at warning level once per
-        directory) when ``group_base_dn`` is empty:
-        searching from an empty base would span the whole directory. The caller (triage's
-        team-mapping lookup) treats ``[]`` as no unambiguous owner and moves on to its other
-        resolution paths.
+        ``[]``, with a warning once per directory, when ``group_base_dn`` is empty: searching from there would span the
+        whole directory. Triage's team lookup reads it as "no unambiguous owner".
         """
         if not self._config.group_base_dn:
             _warn_once(
@@ -364,13 +354,10 @@ class LdapClient:
 
 
 def create_ldap_client(config: LdapConfig, scope: str = "") -> LdapClient | None:
-    """Return an ``LdapClient`` if LDAP routing is enabled and available.
+    """Return an ``LdapClient`` if LDAP routing is enabled and available, else ``None`` with a log entry.
 
-    Returns ``None`` (with a log entry) on any unmet precondition so callers
-    can fall back to ``github_user`` without special-casing failure modes.
-    ``scope`` names the project (its directory) so the ``ldap.not_configured`` warning
-    is logged once per project, not once per process: the multi-project hub serves
-    several projects from one process.
+    ``scope`` names the project, so the ``ldap.not_configured`` warning comes once per project, not once per process: a
+    hub serves several.
     """
     if not config.enabled:
         return None

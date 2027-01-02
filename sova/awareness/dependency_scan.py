@@ -1,12 +1,8 @@
 """Dependency health scanning: manifest detection, registry lookups, urgency scoring.
 
-Scans a target project's package manifests (npm, Python), queries the
-relevant registries for the latest version/deprecation/publish data, and
-scores each package's urgency (0-100) from version lag, deprecation,
-vulnerability (OSV.dev) and staleness. Results are cached in-memory per
-project with a configurable TTL since registry calls are slow and this data
-changes infrequently. The awareness briefing provider and the dashboard's dependency health page
-both read it.
+Scans a project's package manifests (npm, Python), queries the registries, and scores each package's urgency (0-100)
+from version lag, deprecation, vulnerability (OSV.dev) and staleness. Results are cached in memory per project, since
+registry calls are slow. The awareness briefing provider and the dashboard's dependency health page both read it.
 """
 
 from __future__ import annotations
@@ -192,10 +188,7 @@ def _compute_urgency(lag_category: str, deprecated: bool, vulnerable: bool, stal
 def _exact_version(spec: str) -> str | None:
     """Return `spec` unchanged only if it is an exact pin, or None if it is a range.
 
-    A range like `^1.2.3`, `~1.2.3`, or `>=1.2.3` names an allowed range, not the
-    installed version: reporting the stripped boundary (e.g. "1.2.3" for "^1.2.3")
-    would misreport what is actually installed. Only a manifest entry with no
-    range-operator prefix is treated as identifying a specific version.
+    Reporting a range's boundary ("1.2.3" for "^1.2.3") would misstate what is installed.
     """
     cleaned = spec.strip()
     if not cleaned or _NPM_RANGE_PREFIX_RE.match(cleaned):
@@ -206,14 +199,8 @@ def _exact_version(spec: str) -> str | None:
 def _parse_requirement(line: str) -> tuple[str, str | None] | None:
     """Parse a PEP 508 requirement line into (name, pinned_version), or None if it has no name.
 
-    Only `==` identifies an exact installed version; `>=`, `<=`, and `~=` define a
-    range, so the version boundary is discarded (kept as None) for those operators
-    to avoid misreporting a range bound as the installed version.
-
-    Parsed with a direct index scan rather than a single regex: a name/extras/operator/
-    version shape chained through multiple quantifiers reads as a backtracking DoS risk
-    to static analysis even when every quantifier is atomic, and a scan over disjoint
-    character classes has no ambiguity to begin with.
+    Only `==` identifies an installed version; the boundary of `>=`, `<=` or `~=` is discarded (None). An index scan
+    rather than a regex: chained quantifiers read as a backtracking DoS risk to static analysis.
     """
     n = len(line)
     i = 0
@@ -252,10 +239,8 @@ def _parse_requirement(line: str) -> tuple[str, str | None] | None:
 class ManifestUnreadableError(Exception):
     """A package manifest is not valid UTF-8, so the project's dependencies cannot be listed.
 
-    Raised instead of reading the manifest as empty: an undecodable manifest degrading to "no
-    dependencies" would cache a 100% health snapshot for a project nothing was checked on. It
-    propagates out of ``scan_manifests()`` so ``get_snapshot()`` caches nothing, and carries the
-    manifest's path so the router can name the file the user has to fix.
+    Reading it as empty would cache a 100% health snapshot for a project nothing was checked on. This propagates out of
+    ``scan_manifests()``, so nothing is cached, and its path lets the router name the file to fix.
     """
 
     def __init__(self, path: Path) -> None:
@@ -360,10 +345,8 @@ def _scan_pyproject(path: Path) -> dict[str, str | None]:
         return {}
     result: dict[str, str | None] = {}
 
-    # A valid TOML document can still declare `project` or `tool.poetry.*` as a
-    # non-table value (e.g. `project = []`); validate each container before
-    # chaining `.get()`/iterating so a malformed section degrades to "nothing
-    # found here" instead of raising and failing the whole scan.
+    # Valid TOML can still declare `project` or `tool.poetry.*` as a non-table value, so each container is checked
+    # before `.get()`: a malformed section degrades to "nothing found here" instead of failing the whole scan.
     project = data.get("project")
     deps_list = project.get("dependencies") if isinstance(project, dict) else None
     if isinstance(deps_list, list):
@@ -616,11 +599,9 @@ def _build_snapshot(
     deprecated = sum(1 for p in packages if p.deprecated)
     vulnerable = sum(1 for p in packages if p.vulnerable)
     stale = sum(1 for p in packages if _is_stale(p.last_published))
-    # Healthy means no lag, deprecation or vulnerability finding, not just "on the latest
-    # version": an up-to-date-but-vulnerable package must not count as healthy. Staleness
-    # is left out only for a package known to be on its latest release: current but quiet
-    # for a year is a maintenance-risk signal (its own card and urgency points) that no
-    # update can clear. Any other lag category, `unknown` included, keeps the stale penalty.
+    # Healthy means no lag, deprecation or vulnerability finding. Staleness is left out only for a package known to be
+    # on its latest release: quiet for a year is a maintenance risk with its own card, which no update can clear. Any
+    # other lag category, `unknown` included, keeps the stale penalty.
     healthy = sum(
         1
         for p in packages
@@ -667,11 +648,8 @@ async def _scan_lock_for(project_dir: Path) -> asyncio.Lock:
         lock = asyncio.Lock()
         _scan_locks[project_dir] = lock
         _scan_locks.move_to_end(project_dir)
-        # Evict the oldest *idle* lock past the cap. A lock a scan is currently
-        # holding or waiting on must never be evicted: a later caller for that
-        # same project would then create a second lock, and both would permit a
-        # scan for the same project concurrently. If every cached lock besides
-        # the one just inserted is busy, exceed the cap temporarily instead.
+        # Evict the oldest *idle* lock past the cap. Evicting a busy one would let a later caller create a second lock
+        # and scan the same project concurrently, so the cap is exceeded for a while instead when all others are busy.
         while len(_scan_locks) > _MAX_CACHED_PROJECTS:
             for key in _scan_locks:
                 if key != project_dir and not _scan_locks[key].locked():
@@ -693,10 +671,8 @@ async def get_snapshot(
 ) -> DependencyHealthSnapshot:
     """Return the cached dependency health snapshot, scanning if stale or absent.
 
-    `cache_only` returns an empty snapshot rather than scanning on a cache miss, for
-    callers (the awareness briefing) that must not fan out to package registries.
-    `cache_only` always wins over `force_refresh`: a caller that must never trigger a
-    scan is never allowed to, even if `force_refresh` is also set.
+    `cache_only` returns an empty snapshot on a cache miss, for callers (the awareness briefing) that must not fan out
+    to package registries. It wins over `force_refresh`.
     """
     if not enabled:
         return _build_snapshot({}, [], enabled=False)

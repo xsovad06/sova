@@ -1,10 +1,9 @@
 """CodeRabbit review requests that wait for a free review slot.
 
-A run stores its request here and goes on: neither the pull request nor the run waits for CodeRabbit. The server's
-``ReviewRequestLoop`` (``sova/supervisor/review_requests.py``) posts the stored requests, one per free slot.
-
-A request is a ``coderabbit_events`` row: ``REQUEST_PENDING`` until it is posted, ``REQUEST_POSTED`` after, when it
-counts as a used slot until the review arrives.
+A run stores its request and goes on; the server's ``ReviewRequestLoop`` (``sova/supervisor/review_requests.py``) posts
+one per free slot. A request is a ``coderabbit_events`` row: ``REQUEST_PENDING`` until it is posted, then
+``REQUEST_POSTED``, which counts as a used slot until the review arrives
+(docs/architecture/coderabbit-never-blocks-pr.md).
 """
 
 from __future__ import annotations

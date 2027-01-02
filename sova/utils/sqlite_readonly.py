@@ -42,10 +42,10 @@ async def _close_and_join(db: aiosqlite.Connection, *, db_path: Path, join_worke
     await db.close()
     if not join_worker:
         return
-    # After a failed open, close() is a no-op and aiosqlite has already stopped the worker without awaiting it.
-    # A second stop() would never resolve, so join the thread, off the loop it still has to post to.
-    # Up to aiosqlite 0.21 the connection is that thread; 0.22 keeps it in the private ``_thread``. A release with
-    # neither loses the wait, which is logged apart from a failed close.
+    # After a failed open, close() is a no-op and aiosqlite has stopped the worker without awaiting it. A second stop()
+    # would never resolve, so join the thread, off the loop it still has to post to. Up to aiosqlite 0.21 the connection
+    # is that thread; 0.22 keeps it in the private ``_thread``. A release with neither loses the wait, which is logged
+    # apart from a failed close.
     try:
         await asyncio.to_thread(getattr(db, "_thread", db).join)
     except Exception:  # noqa: BLE001 (a failed join must not replace the error or cancellation in flight)
@@ -56,11 +56,10 @@ async def _close_and_join(db: aiosqlite.Connection, *, db_path: Path, join_worke
 async def read_only_db(db_path: Path, *, lock_wait_seconds: float = 5) -> AsyncIterator[aiosqlite.Connection]:
     """Open *db_path* read-only, and close its raw connection and worker thread under cancellation too.
 
-    A caller's timeout can cancel it at any await. Cancelled inside ``aiosqlite.connect()``, the worker thread
-    still opens a raw connection nobody closes; cancelled inside ``close()``, the thread outlives the event loop
-    and fails posting its result to it. Both the open and the close therefore run to the end before the
-    cancellation propagates, so a caller's timeout can be late by as long as the worker needs. A failed open waits
-    for the worker thread too (#1708). *lock_wait_seconds* is how long SQLite waits for a lock.
+    Cancelled inside ``aiosqlite.connect()``, the worker thread still opens a raw connection nobody closes; cancelled
+    inside ``close()``, it outlives the event loop and fails posting its result. Both therefore run to the end before
+    the cancellation propagates, so a caller's timeout can be late (docs/architecture/sova-utils-sqlite-readonly.md).
+    *lock_wait_seconds* is how long SQLite waits for a lock.
     """
     db = aiosqlite.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=lock_wait_seconds)
     opened = False

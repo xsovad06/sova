@@ -1,10 +1,7 @@
-"""Local suitability assessments (task_assessments): set/get/clear a manually-recorded
-triage verdict for a ticket, used as a fallback when no `agent:` label is present.
+"""Local suitability assessments (task_assessments): a ticket's recorded triage verdict, used without an `agent:` label.
 
-Unlike a tracker label, this record is written even for a ticket the account
-does not own: `/find-task` writes it for every triaged ticket (self-assigned or
-unassigned), but only self-assigned tickets also get the tracker label. A label
-always takes precedence over this record when both exist.
+Written even for a ticket the account does not own: `/find-task` records every triaged ticket, but labels only
+self-assigned ones. A label always takes precedence.
 """
 
 from __future__ import annotations
@@ -47,11 +44,8 @@ async def set_assessment(
 ) -> TaskAssessmentRecord:
     """Record a new local suitability assessment. Append-only: the latest row wins.
 
-    `estimated_complexity` is deliberately written empty rather than left to the
-    model's `"moderate"` default: this row carries a suitability verdict only, and
-    the launch modal falls back to the latest non-empty `estimated_complexity` when
-    it cannot read the issue. A default-valued column here would pin every ticket
-    `/find-task` triaged to the moderate tier.
+    `estimated_complexity` is written empty, not left to the model's `"moderate"` default: the launch modal falls back
+    to the latest non-empty value, so a default would pin every ticket `/find-task` triaged to the moderate tier.
     """
     record = TaskAssessmentRecord(
         issue_number=issue_number,
@@ -76,10 +70,7 @@ async def get_latest_assessment(
 ) -> TaskAssessmentRecord | None:
     """Return the most recently assessed row for this issue/project, or None.
 
-    Ties on ``assessed_at`` (two rows written within the same timestamp
-    tick) break on ``id`` descending: the table is append-only, so a higher
-    id is always the later insert, making "latest wins" total rather than
-    dependent on timestamp resolution.
+    Ties on ``assessed_at`` break on ``id`` descending: the table is append-only, so a higher id is the later insert.
     """
     stmt = (
         select(TaskAssessmentRecord)
@@ -102,14 +93,8 @@ async def get_latest_assessments(
 ) -> dict[str, TaskAssessmentRecord]:
     """Return the latest assessment row per issue number, for every id in `issue_numbers` that has one.
 
-    Two queries instead of one `get_latest_assessment()` call per issue, and
-    bounded to exactly one row per issue: `task_assessments` is append-only, so
-    `id` is monotonic and `max(id)` per `issue_number` is always the latest
-    row, the same row `get_latest_assessment()`'s `assessed_at desc, id desc`
-    tiebreak would pick. Selecting every historical row and reducing in
-    Python (the first-draft approach) materializes unbounded history per poll
-    cycle on a project where `/find-task` has retriaged the same backlog many
-    times, which defeats the point of batching.
+    `max(id)` per issue is the row `get_latest_assessment()` would pick, since the table is append-only. Reducing every
+    historical row in Python would read unbounded history per poll on a backlog triaged many times.
     """
     if not issue_numbers:
         return {}

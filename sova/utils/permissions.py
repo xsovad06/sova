@@ -9,11 +9,9 @@ from pathlib import Path
 from sova.utils.logging import get_logger
 
 log = get_logger(component="utils.permissions")
-# No warning in this module passes ``exc_info=True``: settings.json can hold an ``env`` block with credentials, and
-# these frames hold its raw text (``json.loads``) or parsed content (``data``), which a renderer that shows frame
-# locals (rich's, outside the fallback configured in ``sova/utils/logging.py``) would print. A
-# ``UnicodeDecodeError`` also carries the whole undecodable file in ``.object``. ``str(exc)`` names the cause
-# (the OS error, or the byte and position) without those values.
+# No warning in this module passes ``exc_info=True``: settings.json can hold an ``env`` block with credentials, and a
+# renderer that shows frame locals would print the raw text these frames hold. A ``UnicodeDecodeError`` also carries the
+# whole file in ``.object``. ``str(exc)`` names the cause without those values (docs/error-handling-guidelines.md).
 
 _REQUIRED_PERMISSIONS = ["Bash(*)", "Read(*)", "Edit(*)", "Write(*)"]
 _SETTINGS_FILENAME = "settings.json"
@@ -35,14 +33,10 @@ class PermissionRemovalResult(str, Enum):
 
 
 def inject_agent_permissions(claude_dir: Path) -> bool:
-    """Add agent permission entries to .claude/settings.json.
+    """Add agent permission entries to .claude/settings.json, keeping the user's own.
 
-    Uses read-modify-write with dedup to avoid destroying user config. Also
-    records exactly which entries were newly added (not already present) in
-    a sidecar marker file, so remove_agent_permissions can later remove only
-    the entries SOVA itself introduced and leave an identical entry that
-    predates SOVA untouched.
-    Returns True if permissions were added, False if skipped (already present or error).
+    The entries that were new are recorded in a marker file, so remove_agent_permissions() leaves an identical one that
+    predates SOVA. Returns True if permissions were added, False if already present or on error.
     """
     settings_path = claude_dir / _SETTINGS_FILENAME
 
@@ -162,19 +156,9 @@ def check_agent_permissions(claude_dir: Path) -> tuple[bool, list[str]]:
 def remove_agent_permissions(claude_dir: Path) -> PermissionRemovalResult:
     """Remove the agent permission entries SOVA itself added to .claude/settings.json.
 
-    Only entries recorded by inject_agent_permissions's marker file are removed,
-    so a Bash(*)/Read(*)/Edit(*)/Write(*) entry that predates SOVA, or that
-    some other tool added, survives uninstall untouched. Without that record
-    (no marker file, e.g. nothing was ever injected) this is a no-op rather
-    than a guess at what to remove.
-
-    This is deliberately a permanent no-op for any project installed before
-    the marker file existed: inject_agent_permissions short-circuits without
-    writing a marker whenever the four permissions are already present, which
-    is exactly the state of every pre-existing install, and re-running
-    install adds nothing new to record either. There is no retroactive
-    migration, so uninstall on such a project returns UNCHANGED and leaves
-    the permissions in settings.json, with no separate message to the user.
+    Only what inject_agent_permissions() recorded in its marker file goes; without a record this is a no-op rather than
+    a guess. That is deliberately permanent for a project installed before the marker existed: its permissions are
+    already present, so no later install records them, and uninstall leaves them in place.
     """
     marker_path = claude_dir / _ADDED_MARKER_FILENAME
     added = _read_added_permissions(marker_path)

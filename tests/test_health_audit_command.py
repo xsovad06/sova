@@ -1,26 +1,9 @@
-"""Tests for the health-audit command's disclosure gate, board membership, and
-claim verification (issue #1223).
+"""Tests for the health-audit command's disclosure gate, board membership, and claim verification.
 
-The 2026-10-14 health-audit run (issues #1204-#1213) exposed five gaps: no
-disclosure check before filing issues on a public repo, nothing added created
-issues to the project board, Step 6 spot-checked only 5-10 findings instead of
-re-deriving every one, Phase C's issue body template scored low under
-`compute_quality_score()`, and existence/duplicate checks truncated at a
-default `--limit`. A follow-up review (same issue) found the withheld
-carry-over loop was never closed, the report's gitignore status was never
-verified before writing exploit detail into it, the canonical issue template
-was unreachable from any branch, the `SECURITY.md` check looked in the wrong
-places and had no effect, the board-scope remedy didn't distinguish `project`
-from `read:org` failures, and `gh project list` truncated at the default
-limit. Issue #1363 cut the command to a size cap: the report path check, the visibility and
-policy lookup and the board add moved into deterministic `sova audit` and `sova board`
-subcommands (tested in `test_audit_cli.py` and `test_board_cli.py`), and the command
-now carries one instruction per verdict they print. These tests assert on the raw
-command text (no LLM execution) that each gate is still present in both the canonical
-`commands/` copy and the rendered `.claude/commands/` copy, following the content-assertion pattern in
-`tests/test_ci_docs_only.py`. Assertions that could straddle a markdown line
-wrap use the whitespace-normalized fixtures (`*_norm`) so a rewrap alone
-cannot break the test.
+They assert on the raw command text (no LLM execution) that each gate is present in the canonical `commands/` copy and
+the rendered `.claude/commands/` copy. The deterministic parts are `sova audit` and `sova board` (`test_audit_cli.py`,
+`test_board_cli.py`). An assertion that could straddle a markdown line wrap uses the whitespace-normalized fixtures
+(`*_norm`).
 """
 
 from __future__ import annotations
@@ -525,12 +508,10 @@ class TestClaimsLedger:
 
 
 class TestNoTruncatedLimits:
-    """`TestNoTruncatedLimits` is about duplicate-check truncation specifically, not a ban on
-    any bounded `--limit` anywhere in the file: a whole-file negative regex for `--limit 50`/
-    `--limit 100` would also fail on a legitimately bounded limit for something unrelated (a
-    `gh run list --limit 50` for CI history, say), making this class a tripwire on unrelated
-    edits rather than coverage of the fix it is named for. Scope the negative check to the
-    three `gh issue list`/`gh label list`/`gh project list` calls the fix actually touched.
+    """Duplicate checks must not truncate; other bounded `--limit`s are fine.
+
+    So the negative check covers only the `gh issue list`, `gh label list` and `gh project list` calls, not the whole
+    file.
     """
 
     @pytest.mark.parametrize("fixture", HEALTH_FIXTURES)
@@ -588,10 +569,8 @@ class TestIssueBodyTemplate:
     def test_canonical_structure_is_the_step_three_default(self, fixture: str, request: pytest.FixtureRequest) -> None:
         """Step 3 of the resolution order must bind directly to the canonical structure.
 
-        A prior revision offered a separate, low-scoring 'fallback template' as
-        step 3 and left the scorer-matching structure attached to no branch at
-        all, so it was unreachable for exactly the portable project it exists
-        for. There must be no second, lower-scoring template left to fall into.
+        A separate, low-scoring 'fallback template' once left the scorer-matching structure unreachable for the portable
+        project it exists for.
         """
         text = request.getfixturevalue(fixture)
         assert "3. **The canonical structure below**" in text
@@ -600,10 +579,5 @@ class TestIssueBodyTemplate:
         assert "## Estimated Effort" not in text
 
 
-# Whether `.claude/commands/health-audit.md` is a byte-identical render of
-# `commands/health-audit.md` is already enforced, for all 28 canonical
-# commands including this one, by
-# `tests/test_command_render_drift.py::TestNoDrift.test_rendered_command_matches_canonical`,
-# which renders through the same `render_self()` this repo's `make
-# commands-render` uses. A second, independently-defined "rendered" check
-# here would risk disagreeing with that one about what rendering means.
+# That the rendered copy is a byte-identical render is enforced for every command by tests/test_command_render_drift.py;
+# a second check here could disagree with it about what rendering means.

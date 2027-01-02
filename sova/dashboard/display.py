@@ -1,10 +1,7 @@
-"""The dashboard's entry point to the display registry: what `base.html` emits once per page as `window.SOVA_DISPLAY`.
+"""The dashboard's entry point to the display registry, `sova.work.display`: what `base.html` emits once per page.
 
-The registry's tables are defined one layer down, in `sova.work.display`: `sova.work.state` reads the state tables
-from it to attach `state_label`/`state_color` to each API row, and a dashboard module there would be an upward import
-in the layers contract (pyproject.toml). This module is the registry's dashboard-facing name. It re-exports every
-table and `display_payload()`, and owns `display_json()`, the Jinja global that serialises the payload into
-`base.html`'s inline script. Read the tables from either module; add or change an entry in `sova.work.display`.
+Re-exports the tables and owns `display_json()`, the Jinja global for `window.SOVA_DISPLAY`. The tables live one layer
+down because `sova.work.state` reads them too, which would be an upward import from here. Add or change an entry there.
 """
 
 from __future__ import annotations

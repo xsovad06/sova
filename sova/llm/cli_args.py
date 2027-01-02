@@ -1,12 +1,7 @@
-"""Shared Claude CLI argument builder.
+"""Shared Claude CLI argument builder, for ``sova.ipc.runtime`` and ``sova.llm.providers.claude_code``.
 
-Imported by both the IPC runtime spawn path (``sova.ipc.runtime``) and the
-LLM provider invoke/stream paths (``sova.llm.providers.claude_code``). It
-imports only ``sova.utils`` and ``sova.llm.agent_sandbox`` (standard library
-only) at runtime, so it can never be the module that closes an import cycle
-between those two layers. Note this does not make the import free:
-``import sova.llm.cli_args`` still executes ``sova/llm/__init__``, which
-pulls in ``client`` and ``provider``.
+Imports only ``sova.utils`` and ``sova.llm.agent_sandbox`` at runtime, so it cannot close an import cycle between those
+two layers. Importing it still runs ``sova/llm/__init__``, which pulls in ``client`` and ``provider``.
 """
 
 from __future__ import annotations
@@ -62,16 +57,13 @@ def tool_turn_start(
 ) -> ToolTurnStart:
     """Resolve what a Claude turn with tools loads, so it starts with only what it uses.
 
-    Every such turn starts without the operator's MCP servers (unless ``agent.inherit_mcp_servers``) and without
-    their auto memory. *pipeline_step* also removes skills and slash commands, since SOVA writes a step's prompt out
-    in full, and leaves only ``PIPELINE_STEP_TOOLS``. A ``/command`` prompt must not pass it.
+    Every such turn starts without the operator's MCP servers (unless ``agent.inherit_mcp_servers``) and without their
+    auto memory. *pipeline_step* also removes skills and slash commands and leaves only ``PIPELINE_STEP_TOOLS``, so a
+    ``/command`` prompt must not pass it. With inherited servers that tool limit is dropped: it removes the tool search
+    tool, and without that every MCP tool definition loads in full.
 
-    With the operator's servers inherited the tool limit is dropped too: it removes the tool search tool, and
-    without that every MCP tool definition loads in full.
-
-    *sandboxable* says this agent can work inside Claude Code's sandbox; ``agent.sandbox`` decides whether it does.
-
-    A *config* of None (it could not be loaded) gets the defaults, never the operator's whole setup.
+    *sandboxable* says this agent can work inside Claude Code's sandbox; ``agent.sandbox`` decides whether it does. A
+    *config* of None gets the defaults, never the operator's whole setup.
     """
     args: list[str] = []
     env = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
@@ -105,33 +97,16 @@ def build_claude_cli_args(
 ) -> list[str]:
     """Build the ``claude -p`` argv shared by every CLI invocation path.
 
-    Neither prompt is ever on this argv, which every local process can read
-    and ``pkill -f`` can match: ``-p`` takes no value here, so the caller
-    writes the user prompt to stdin, and a system prompt goes in a file (see
-    ``write_system_prompt_file()``) named by ``--system-prompt-file``.
+    Neither prompt is ever on this argv, which every local process can read and ``pkill -f`` can match: the user prompt
+    goes to stdin, a system prompt in a file (``write_system_prompt_file()``).
 
-    ``--verbose`` is added for ``"stream-json"``, which the CLI requires
-    alongside ``-p``.
+    ``isolated=True`` is for a tool-free turn (a model probe, a review chunk) and adds ``--safe-mode --tools ""``:
+    without both, ``bypassPermissions`` would let it execute commands merely by running in an untrusted cwd. Without a
+    *system_prompt_file* it also gets ``ISOLATED_SYSTEM_PROMPT``: the CLI's default prompt describes tools, and with an
+    empty tool list it made the model write tool calls as plain text until the output limit.
 
-    ``isolated=True`` adds ``--safe-mode --tools ""`` for a tool-free,
-    advisory-only turn (a model-availability probe, a review chunk):
-    no CLAUDE.md, hooks, MCP servers, custom commands or built-in tools.
-    Without both, ``bypassPermissions`` would let that turn execute commands
-    with the user's privileges merely by running in an untrusted cwd.
-
-    An isolated turn without a *system_prompt_file* also gets
-    ``ISOLATED_SYSTEM_PROMPT`` in place of the CLI's default agent prompt:
-    that one describes file and shell tools, and sent with an empty tool list
-    it made the model write tool calls as plain text until the output limit
-    (issue #1547). The constant holds no user text.
-
-    *start* is what a turn with tools loads (``tool_turn_start()``); its ``env``
-    is the caller's to apply. An isolated turn has no tools, so it takes none.
-
-    Every variant carries exactly one ``--settings``: a fixed attribution
-    override, plus *start*'s settings (the sandbox's: paths, no user text).
-    Whether ``--safe-mode`` honours ``--settings`` is unverified, so isolated
-    turns are not guaranteed to be covered.
+    *start* is what a turn with tools loads (``tool_turn_start()``); its ``env`` is the caller's to apply. Every variant
+    carries exactly one ``--settings``. Whether ``--safe-mode`` honours it is unverified.
     """
     if isolated and start is not None:
         raise ValueError("an isolated turn has no tools, so it takes no tool turn start")
@@ -178,13 +153,9 @@ def build_claude_cli_args(
 
 
 def write_system_prompt_file(system_prompt: str) -> Path:
-    """Write *system_prompt* to a private temp file and return its path.
+    """Write *system_prompt* to a private (0600) temp file and return its path; the caller deletes it.
 
-    The Claude CLI has no stdin channel for ``--system-prompt`` (stdin is
-    reserved for the user prompt), so a private, caller-owned file is the
-    argv-avoiding equivalent: ``tempfile.mkstemp`` creates it mode 0600, and
-    the caller is responsible for deleting it once the subprocess that reads
-    it has exited (e.g. in a ``finally`` block).
+    The CLI reserves stdin for the user prompt, so a file is the only other way to keep this one off argv.
     """
     fd, path_str = tempfile.mkstemp(prefix="sova-system-prompt-", suffix=".txt")
     try:
@@ -207,19 +178,14 @@ def build_claude_conversation_args(
 ) -> list[str]:
     """Build the ``claude -p`` argv of a read-only conversation turn (the feed panel's conversation tabs).
 
-    Unlike ``build_claude_cli_args()`` this never passes ``bypassPermissions``: ``--permission-mode default`` pins
-    the mode whatever the operator's settings say, and it denies, in a non-interactive call, every tool that is not
-    pre-approved. ``--tools ""`` removes every built-in
-    tool (no shell, no edit, no write, no file read), ``--strict-mcp-config`` ignores every MCP server but the one
-    in *mcp_config* (a read-only ``sova mcp serve`` registration), ``--allowedTools`` pre-approves exactly
-    *allowed_tools*, and ``--settings`` (``CONVERSATION_SETTINGS``) disables every hook. *mcp_config* is a fixed JSON
-    document holding no user text, and the prompt stays on stdin.
+    Never ``bypassPermissions``: ``--permission-mode default`` pins the mode whatever the operator's settings say and
+    denies every tool that is not pre-approved. ``--tools ""`` removes every built-in tool, ``--strict-mcp-config``
+    every MCP server but the one in *mcp_config*, ``--allowedTools`` pre-approves exactly *allowed_tools*, and
+    ``CONVERSATION_SETTINGS`` disables every hook. *mcp_config* holds no user text, and the prompt stays on stdin.
 
-    ``--setting-sources ""`` (no user, project or local settings, commands, skills or instruction files) and
-    ``--disable-slash-commands`` keep the turn's context small; the caller applies ``CONVERSATION_ENV`` for the rest.
-    The restrictions above are all on this argv, so none of them depends on a source that is skipped.
-    *sign_in_settings* (``claude_sign_in()``) is what the skipped user settings said about signing in; it can add
-    keys but never replace one of ``CONVERSATION_SETTINGS``.
+    ``--setting-sources ""`` and ``--disable-slash-commands`` keep the turn's context small; the caller applies
+    ``CONVERSATION_ENV`` for the rest. Every restriction is on this argv, so none depends on a source that is skipped.
+    *sign_in_settings* (``claude_sign_in()``) can add keys but never replace one of ``CONVERSATION_SETTINGS``.
     """
     settings = CONVERSATION_SETTINGS
     if sign_in_settings:

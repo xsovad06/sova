@@ -236,10 +236,9 @@ async def _create_issues(
 ) -> list[dict]:
     """Create one tracker issue per task and return one result per task, in order.
 
-    A created item is ``{"ok": True, "number", "url", "title", "dropped_labels", "board_warning"}``; a failed one is
-    ``{"ok": False, "title", "error": "Issue creation failed"}`` (a fixed reason: the cause is logged, never
-    returned). ``title`` is always the title the task was submitted with (neither the cleaned one nor the tracker's
-    echo of it), so a caller can match a result to its proposal. One failure never aborts the batch.
+    A failed item is ``{"ok": False, "title", "error": "Issue creation failed"}``: the cause is logged, never returned.
+    ``title`` is always the one the task was submitted with, so a caller can match a result to its proposal. One failure
+    never aborts the batch.
     """
     from sova.adapters import create_adapter
 

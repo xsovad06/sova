@@ -46,10 +46,8 @@ __all__ = [
     "mark_run_failed",
 ]
 
-# Window matching the banner's own copy ("interrupted when the dashboard was
-# restarted"): bounds both queries so an old interrupted run cannot pin the
-# banner open forever. Dismiss still only clears the ids currently displayed
-# (at most `limit`), so a `total` above `limit` needs repeated clicks to clear.
+# Matches the banner's own words ("interrupted when the dashboard was restarted"), so an old run cannot pin it open
+# forever. Dismiss clears only the ids shown, so a `total` above `limit` needs repeated clicks.
 _INTERRUPTED_RUN_WINDOW = timedelta(hours=24)
 
 
@@ -71,10 +69,8 @@ async def get_interrupted_runs_and_total(
 ) -> tuple[list[RunListEntry], int]:
     """Get task runs interrupted within `_INTERRUPTED_RUN_WINDOW`, plus the total count.
 
-    The total (independent of `limit`) lets the banner distinguish "these are
-    all of them" from "there are more than the five shown". Both queries run
-    in one session since every poll of the banner needs both. ``since`` only
-    narrows the window: both the runs and the total count from the later bound.
+    The total is independent of `limit`, so the banner can say that there are more than it shows. ``since`` only narrows
+    the window, for both.
     """
     cutoff = datetime.now(timezone.utc) - _INTERRUPTED_RUN_WINDOW
     if since is not None:

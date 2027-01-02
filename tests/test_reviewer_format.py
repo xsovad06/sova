@@ -48,8 +48,8 @@ class TestPostReviewReturnsBool:
     async def test_post_review_returns_false_on_non_runtime_adapter_error(self) -> None:
         """The adapter layer raises AdapterError and json ValueError, not just RuntimeError.
 
-        _post_review must never raise, or _write_handoff never runs and the null
-        handoff is misread as a "revise" verdict (see architecture.md, PR #502).
+        _post_review must never raise, or _write_handoff never runs and the null handoff reads as a "revise" verdict
+        (docs/architecture/review-post-never-raises.md).
         """
         role = ReviewerRole()
         mock_ctx = MagicMock()

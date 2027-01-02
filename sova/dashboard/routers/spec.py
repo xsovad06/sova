@@ -39,10 +39,9 @@ def _tracker(event: str, project_dir: Path) -> TaskAdapter:
 async def _transition_issue(issue_number: str, state: TaskState, *, project_dir: Path) -> None:
     """Move the issue to *state* on the tracker before an agent starts on it.
 
-    /approve and /skip move it to RESEARCHED so the developer Gate 3 check passes; /revise moves it back to
-    TRIAGED, the only state the researcher accepts. A config that cannot be loaded answers by its one mapping
-    (``load_config_or_http()``). A failed tracker write is a 502 with a fixed detail, so no agent is started on an
-    issue the tracker shows in the wrong state.
+    /approve and /skip move it to RESEARCHED, which the developer's state gate needs; /revise moves it back to TRIAGED,
+    the only state the researcher accepts. A failed write is a 502, so no agent starts on an issue the tracker shows in
+    the wrong state.
     """
     try:
         await _tracker("spec.transition_config_error", project_dir).transition_state(issue_number, state)

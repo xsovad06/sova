@@ -1,13 +1,8 @@
 """Reviewer role: review PRs and provide feedback.
 
-Reads IN_REVIEW issues with linked PRs, reviews the code changes
-via LLM, and posts scored review findings on the PR. Writes a handoff
-with actionable findings for the Developer to address.
-
-The review itself (prompts, model calls, parsing, markdown) lives in
-``sova.core.review``, shared with the developer pipeline's ``review`` step.
-This module re-exports some of its names for backward compatibility and
-contains the ``ReviewerRole`` orchestration class.
+Reads IN_REVIEW issues with linked PRs, posts scored findings on the PR and writes a handoff with the actionable ones
+for the Developer. The review itself (prompts, model calls, parsing, markdown) lives in ``sova.core.review``, shared
+with the developer pipeline's ``review`` step; some of its names are re-exported here for backward compatibility.
 """
 
 from __future__ import annotations
@@ -124,19 +119,11 @@ log = get_logger(component="role.reviewer")
 # constant rather than a setting: no operator needs to tune it, and tests patch it to zero.
 _POST_RETRY_DELAY_SECONDS = 5.0
 
-# Explicit allowlist for the optional repo-context sub-call's environment
-# (see ReviewerRole._gather_repo_context). Built up from scratch rather than
-# derived from the reviewer's own trusted ``gh_env`` (which carries a GitHub
-# token and DB connection string, precisely because the reviewer process
-# itself is trusted): a denylist over gh_env would silently re-admit a future
-# gh_env field nobody remembered to strip. This sub-call only reads files
-# under a read-only Codex sandbox, so it never needs either. CODEX_HOME and
-# XDG_CONFIG_HOME are included because a project that relocates Codex's
-# config/credential directory needs them to authenticate; the proxy/TLS
-# names let the sub-call reach Codex's API from behind a corporate proxy or
-# custom CA bundle, same requirement a Claude Code spawn covers via
-# ``agent.env_passthrough``. None of these carry a GitHub token or DB URL,
-# so the allowlist's safety property is unaffected by any of them.
+# Environment of the optional repo-context sub-call (ReviewerRole._gather_repo_context), an allowlist built from
+# scratch: the reviewer's own ``gh_env`` carries a GitHub token and a DB URL, and a denylist over it would silently
+# re-admit a future field nobody remembered to strip. CODEX_HOME and XDG_CONFIG_HOME let a project that relocates
+# Codex's config authenticate; the proxy and TLS names let it reach Codex's API from behind a corporate proxy. None of
+# them carries a GitHub token or DB URL.
 _REPO_CONTEXT_ENV_ALLOWLIST = (
     "PATH",
     "HOME",
@@ -375,13 +362,11 @@ class ReviewerRole(AgentRole):
     async def _advance_to_review(self, ctx: ExecutionContext, task: Task) -> bool:
         """Move an issue that has an open PR but reads as not yet in review to IN_REVIEW.
 
-        A PR opened outside the pipeline (an interactive ``/pr``, a hand-opened PR) leaves its issue in
-        BACKLOG, TRIAGED, RESEARCHED or IN_PROGRESS, and a review of that PR is the next step, so the reviewer
-        moves the issue instead of failing its own state gate. Only a state in ``IN_REVIEW_FROM`` moves:
-        HUMAN_ONLY and NEEDS_SPEC are a person's call, ON_QA and DONE are past review. The PR must be open
-        and its body must close or be part of this issue (``parse_issue_links()``, as
-        ``mark_pr_issues_in_review()`` reads it), so a mistyped ``--pr`` cannot relabel an unrelated issue.
-        Any failed lookup leaves the gate to refuse the run. Returns True once the issue is IN_REVIEW.
+        A PR opened outside the pipeline leaves its issue in an earlier state, and the review is the next step, so the
+        reviewer moves the issue instead of failing its own state gate. Only a state in ``IN_REVIEW_FROM`` moves:
+        HUMAN_ONLY and NEEDS_SPEC are a person's call, ON_QA and DONE are past review. The PR must be open and its body
+        must close or be part of this issue (``parse_issue_links()``), so a mistyped ``--pr`` cannot relabel an
+        unrelated one. Any failed lookup leaves the gate to refuse the run. True once the issue is IN_REVIEW.
         """
         if task.state not in IN_REVIEW_FROM:
             return False
@@ -435,12 +420,10 @@ class ReviewerRole(AgentRole):
         return Task(id="", title=title, body=body, state=TaskState.IN_REVIEW)
 
     async def _discover_pr(self, ctx: ExecutionContext) -> tuple[str | None, str]:
-        """Discover PR number and branch for the issue.
+        """Discover PR number and branch for the issue, as (error_msg, head_sha); error_msg is None on success.
 
-        Returns (error_msg, head_sha). error_msg is ``None`` on success (PR
-        number and branch populated on *ctx*). head_sha is populated only when
-        branch discovery incidentally fetched it (combined API call), sparing
-        the caller a duplicate ``gh pr view`` round-trip; otherwise empty.
+        head_sha is filled only when the branch lookup fetched it anyway, which spares the caller a ``gh pr view``; else
+        empty.
         """
         if not ctx.pr_number:
             log.info("reviewer.discovering_pr", issue=ctx.issue_number)
@@ -475,13 +458,10 @@ class ReviewerRole(AgentRole):
     async def _load_addressed_findings(self, ctx: ExecutionContext) -> list[dict]:
         """Load addressed external findings from the developer's handoff.
 
-        Three sources (tried in order):
-        1. File-based handoff for this issue (for an issue-less run, the newest
-           handoff file whose ``pr_number`` is this PR)
-        2. Resume run's DB handoff (when spawned with --resume)
-        3. Recent developer TaskRuns for this issue (DB fallback, loops
-           through up to 10 runs to skip address-review cycles that don't
-           populate addressed_findings)
+        1. File-based handoff for this issue (issue-less run: the newest handoff file whose ``pr_number`` is this PR)
+        2. The resumed run's DB handoff
+        3. Up to 10 recent developer TaskRuns of this issue, since an address-review cycle may hold no
+           addressed_findings
         """
         try:
             if ctx.has_issue:
@@ -573,12 +553,10 @@ class ReviewerRole(AgentRole):
             ctx.add_cost(partial.total_cost - spent_before)
 
     async def _record_review_costs(self, ctx: ExecutionContext, review: ReviewResult) -> None:
-        """Write a CostRecord per review call, labelled with the model that served it (issue #1403).
+        """Write a CostRecord per review call, labelled with the model that served it.
 
-        ReviewerRole bypasses WorkflowEngine, whose step records are the only other writer, so without
-        this a review's model, tokens and cost appeared nowhere but the log. Linked to ``ctx.task_run_id``
-        (the dashboard's row, or the one dispatch() opens for a terminal run). Non-fatal: a failed write
-        must not lose the review itself.
+        ReviewerRole bypasses WorkflowEngine, whose step records are the only other writer. Linked to
+        ``ctx.task_run_id``. Non-fatal: a failed write must not lose the review itself.
         """
         for llm_result in review.llm_results:
             await self._record_call_cost(ctx, llm_result)
@@ -664,14 +642,14 @@ class ReviewerRole(AgentRole):
         return None if read is None else parse_review_history(read[0], trusted_login=read[1])
 
     async def _load_settled_or_waiting_findings(self, ctx: ExecutionContext, head_sha: str) -> list[dict]:
-        """The findings a re-review must not raise again: those SOVA's earlier address cycles on this PR declined
-        (``declined_findings()``), and those the newest one left for the operator (``waiting_findings``).
+        """The findings a re-review must not raise again: those declined on this PR, and those left for the operator.
 
-        A declined entry is marked ``declined`` and carries ``closes_issue`` (:meth:`_pr_closes_issue`), which decides
-        whether a declined acceptance criterion may still be reported; one left for the operator is marked
-        ``waiting``, its ``reason`` being the question asked. One with no review thread is left out once the PR has
-        moved off the commit its summary names: nothing else holds the PR for it then, so silence would let it merge
-        undecided. [] for a PR with no number or an unreadable history, so the review runs as it did before.
+        Declined ones come from every earlier address cycle on this PR (``declined_findings()``), those left for the
+        operator only from the newest (``waiting_findings``). A declined entry is marked ``declined`` and carries
+        ``closes_issue`` (:meth:`_pr_closes_issue`), which decides whether a declined acceptance criterion may still be
+        reported. One left for the operator is marked ``waiting``, its ``reason`` being the question asked. One with no
+        review thread is left out once the PR has moved off the commit its summary names: nothing else holds the PR for
+        it then, so silence would let it merge undecided. [] for a PR with no number or an unreadable history.
         """
         if not ctx.pr_number:
             return []
@@ -809,16 +787,11 @@ class ReviewerRole(AgentRole):
     async def _post_review_once(
         self, ctx: ExecutionContext, review: ReviewResult, diff: str, *, sha: str | None = None
     ) -> bool:
-        """Post review findings as inline PR review comments, with fallback.
+        """Post review findings as inline PR review comments, with fallback; True when any method posted them.
 
-        ``sha`` is the reviewed PR head commit, embedded in the machine-readable
-        marker so the verdict can be anchored to the commit it reviewed.
-
-        Returns True if the review was posted successfully via any method,
-        False if all posting attempts failed. Never raises: callers must check
-        the return value and set ``review.post_failed`` accordingly so the
-        handoff can signal the failure without triggering spurious address-review
-        pipeline cycles.
+        ``sha`` is the reviewed head, embedded in the marker that anchors the verdict. Never raises: a caller must set
+        ``review.post_failed`` from the result, so the handoff signals the failure without starting an address-review
+        cycle.
         """
         revise_at = ctx.config.review.revise_severity
         block_at = ctx.config.review.block_severity
@@ -836,10 +809,8 @@ class ReviewerRole(AgentRole):
             inline_comment_keys=inline_comment_keys,
             rerun_pending=review.rerun_pending,
         )
-        # Rebuild without the inline-comment collapse: the adapter retries body-only
-        # internally (without raising) when GitHub rejects the inline comments, so
-        # the uncollapsed text must be threaded down rather than relying on an
-        # exception from post_pr_review to trigger a second, separate attempt here.
+        # The adapter retries body-only internally when GitHub rejects the inline comments, so the text without the
+        # inline-comment collapse has to be passed down: no exception reaches this code.
         fallback_body = _format_review_body(
             review.findings,
             review.summary,
@@ -904,45 +875,22 @@ class ReviewerRole(AgentRole):
             return False
 
     async def _gather_repo_context(self, ctx: ExecutionContext, files: list[str]) -> str:
-        """Optionally gather extra repository context via a read-only Codex sub-call.
+        """Optionally gather extra repository context via a read-only Codex sub-call (``review.repo_context_agent``).
 
-        Gated by ``review.repo_context_agent`` (default off). This never
-        replaces the diff-based analysis: its output is untrusted context
-        folded into the existing review prompt, not a source of findings or
-        a verdict on its own. The sub-call gets no GitHub token and no
-        database access: its environment is built from
-        ``_REPO_CONTEXT_ENV_ALLOWLIST``, not by stripping entries out of the
-        reviewer's own trusted ``gh_env``.
+        Its output is untrusted context for the review prompt, never a source of findings or a verdict. It gets no
+        GitHub token and no database access: the environment is built from ``_REPO_CONTEXT_ENV_ALLOWLIST``, not by
+        stripping the reviewer's own ``gh_env``.
 
-        The returned text is capped at ``review.repo_context_max_chars``
-        (default 8000), passed to a dedicated ``CodexStreamParser`` instance
-        so this feature's budget cannot be silently shrunk by a future
-        tightening of ``codex.py``'s unrelated terminal-display cap
-        (``_MAX_CONTENT_CHARS``, 2000, still the default for every other
-        parser instance). A ``"... [context truncated]"`` marker is appended
-        whenever ``llm_result.truncated`` reports the cap was actually hit.
-        That flag is derived from the *raw* agent-message length the parser
-        saw, not from ``len(text)`` against the cap: redaction can shrink the
-        rendered text below the cap even when the original message was
-        truncated (a secret-dense or whitespace-free message), which a
-        length check on the rendered text would miss.
+        The text is capped at ``review.repo_context_max_chars`` through its own ``CodexStreamParser`` and marked when
+        cut. ``llm_result.truncated`` says so, not ``len(text)``: redaction can shrink a truncated message below the
+        cap.
 
-        Returns "" (review proceeds diff-only) when the feature is
-        disabled, the ``codex`` binary is unavailable, the run's budget is
-        already exhausted, or the sub-call fails,
-        times out, errors, or produces no text.
+        Deliberately not gated on ``codex.allow_unenforced_budget``: that flag is about ``CodexRuntime.spawn()``
+        accepting a requested cap, while this sub-call bypasses spawn() and requests none. A gate here once disabled an
+        explicitly enabled feature (docs/architecture/sova-ipc.md).
 
-        Deliberately not gated on ``codex.allow_unenforced_budget``: that flag
-        governs whether ``CodexRuntime.spawn()`` accepts a *requested but
-        unenforceable* budget cap (``max_budget_usd is not None``). This
-        sub-call bypasses ``CodexRuntime.spawn()`` entirely (a direct
-        ``run_shell()`` call below) and requests no cap at all, so by
-        ``CodexRuntime``'s own rule it needs no opt-in, matching an ordinary
-        unbudgeted spawn. Gating it on that flag anyway previously disabled an
-        explicitly-enabled feature (``review.repo_context_agent = true``) for
-        any project that had no reason to ever touch a pipeline-only setting.
-        The ``cost_source == UNKNOWN`` warning below remains the traceability
-        mechanism for this sub-call's spend when its model has no price entry.
+        Returns "" (review proceeds diff-only) when disabled, without a ``codex`` binary, with the run's budget
+        exhausted, or when the sub-call fails, times out or produces no text.
         """
         if not ctx.config.review.repo_context_agent:
             return ""
@@ -955,15 +903,10 @@ class ReviewerRole(AgentRole):
             log.info("reviewer.repo_context_budget_exhausted", cost_usd=str(ctx.cost_usd))
             return ""
 
-        # Deliberately does NOT union in ``ctx.config.agent.env_passthrough``:
-        # that list is a user-editable config field whose documented purpose
-        # is Claude-routing variables (CLAUDE_CODE_USE_VERTEX etc), none of
-        # which Codex reads. Unioning it in would let a project that lists
-        # GH_TOKEN/SOVA_DATABASE_URL there (nothing stops that; the field
-        # has no allowed-name restriction) hand a write-capable GitHub token
-        # or DB connection string to this sub-call's untrusted, potentially
-        # attacker-authored (fork-PR) read-only sandbox, which is exactly
-        # the hole _REPO_CONTEXT_ENV_ALLOWLIST exists to close.
+        # Deliberately without ``agent.env_passthrough``: that setting is for Claude-routing variables Codex does not
+        # read, and nothing stops a project from listing GH_TOKEN or SOVA_DATABASE_URL in it. This sandbox reads
+        # potentially attacker-authored (fork PR) code, so neither may reach it: the hole _REPO_CONTEXT_ENV_ALLOWLIST
+        # closes.
         env = {name: os.environ[name] for name in _REPO_CONTEXT_ENV_ALLOWLIST if name in os.environ}
         codex_api_key = _resolve_codex_api_key()
         if codex_api_key:
@@ -1007,20 +950,10 @@ class ReviewerRole(AgentRole):
                     llm_result = None
                 else:
                     text = event.text
-                    # Accumulate rather than replace: CodexStreamParser lifts
-                    # its terminal latch between turns (_reset_for_turn), so
-                    # a multi-turn stream reports each turn's own usage, and
-                    # a later turn's result must add to the running total
-                    # instead of discarding an earlier turn's tokens. Mirrors
-                    # the same hazard's fix in agent_dispatch._run_agent_process
-                    # and _parse_runtime_stream_line's running totals.
+                    # Accumulate, not replace: a multi-turn stream reports each turn's own usage.
                     llm_result = accumulate_llm_result(llm_result, event.result)
 
-        # Attributed before the empty-text check below: a turn can complete
-        # successfully (and be billed) while producing an empty or
-        # fully-redacted-away agent message, and those tokens must not be
-        # silently dropped from the run's accounting just because the text
-        # ended up unusable.
+        # Before the empty-text check below: a turn can be billed and still produce an empty or fully redacted message.
         if llm_result is not None and (llm_result.input_tokens or llm_result.output_tokens):
             ctx.add_usage(llm_result)
             # The run total already counts it through ctx; this record puts it in the per-model and
@@ -1031,15 +964,9 @@ class ReviewerRole(AgentRole):
                 input_tokens=llm_result.input_tokens,
                 output_tokens=llm_result.output_tokens,
             )
-            # A metered spawn's result carries an ESTIMATED dollar cost
-            # (CodexStreamParser prices it from LiteLLM's table), which
-            # add_usage() above adds to ctx.cost_usd, so both budget guards
-            # (agent.max_budget, the per-issue spend gate) see it. A declared
-            # codex.billing_mode = "subscription" run has no incremental
-            # dollar cost to hide. Only a metered run on a model with no price
-            # entry is UNKNOWN: its $0 is invisible to every dollar guard, so
-            # it is logged distinctly, keeping an unbudgeted run traceable
-            # from the run log rather than silently unbounded.
+            # A metered spawn's ESTIMATED cost went into ctx.cost_usd above, so both budget guards see it, and a
+            # declared subscription has no cost to hide. Only a metered run on a model with no price entry is UNKNOWN:
+            # its $0 is invisible to every dollar guard, so it is logged.
             if llm_result.cost_source == CostSource.UNKNOWN:
                 log.warning(
                     "reviewer.repo_context_cost_unbudgeted",
@@ -1089,23 +1016,13 @@ class ReviewerRole(AgentRole):
     async def _write_verdict_label(self, ctx: ExecutionContext, review: ReviewResult) -> None:
         """Write a sova:{verdict} label to the issue for cross-machine visibility.
 
-        Adds the current verdict, then removes any other sova:* verdict label
-        (idempotent). Added first so a failed add (both adapters raise) leaves
-        the previous verdict in place rather than no verdict label at all.
-        Non-fatal: if the label write fails, the GitHub review marker
-        resolve_sova_verdict() reads remains the source of truth.
+        Added before the other sova:* verdict labels are removed, so a failed add leaves the previous verdict rather
+        than none. Non-fatal: the GitHub review marker stays the source of truth.
 
-        Derives the verdict from ``review.verdict_findings`` (excluding
-        protected-path) rather than from ``review.blocking()``: both
-        ``verdict_from_severities()`` and ``blocking()`` already apply the
-        same ``revise_severity`` threshold with the same clamping, so
-        pre-filtering to blocking findings here would just re-apply the
-        threshold a second time for no behavioral difference. Protected-path
-        or advisory-only reviews (every actionable finding below
-        ``revise_severity``) write ``sova:approved`` instead of
-        ``sova:revise``, preventing spurious address-review routing. The
-        incomplete-review cap is the one non-actionable finding that does
-        count: a partly reviewed diff must never read ``sova:approved``.
+        Derived from ``review.verdict_findings`` (without protected-path findings), to which the label helper applies
+        the ``revise_severity`` threshold itself. A review with only protected-path or advisory findings writes
+        ``sova:approved``, so no address-review starts. The incomplete-review cap does count: a partly reviewed diff
+        must never read ``sova:approved``.
         """
         label = _sova_verdict_label_name(
             review.verdict_findings,
@@ -1164,17 +1081,9 @@ class ReviewerRole(AgentRole):
     ) -> None:
         """Write both DB-backed and file-based handoffs.
 
-        When ``review.post_failed`` is True (all posting attempts failed), the
-        handoff uses ``next_action="review_post_failed"`` and surfaces a manual
-        Re-run Review action with ``auto_execute=False``. This prevents
-        ``_process_auto_handoff()`` from spawning a spurious address-review
-        cycle: no ``sova-review`` marker was ever posted, so
-        ``resolve_sova_verdict()`` correctly reports no review at all rather
-        than inventing one.
-
-        ``review_head_sha`` is the PR head commit this review was performed
-        against, recorded in handoff metadata so the verdict can be anchored
-        to the reviewed commit rather than a timestamp.
+        With ``review.post_failed`` the handoff is ``next_action="review_post_failed"`` with a manual Re-run Review
+        action (``auto_execute=False``): no ``sova-review`` marker was posted, so ``_process_auto_handoff()`` must not
+        spawn an address-review cycle. ``review_head_sha`` anchors the verdict to the reviewed commit.
         """
         findings_data = review.actionable_dicts()
         # Derived from the full verdict_findings list rather than the revise_severity-filtered `blocking`:

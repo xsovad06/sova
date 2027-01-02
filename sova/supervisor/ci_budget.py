@@ -1,12 +1,7 @@
-"""CI minutes budget tracking via GitHub Actions billing API.
+"""CI minutes budget tracking via the GitHub Actions billing API, cached in memory with a configurable TTL.
 
-Queries the GitHub Actions billing endpoint and caches results in-memory
-with a configurable TTL. Consumed by the supervisor progression engine
-(gate check) and the dashboard (stat tile).
-
-Supports both the legacy ``/settings/billing/actions`` endpoint and the
-new ``/settings/billing/usage`` endpoint (GitHub deprecated the legacy
-endpoint with HTTP 410 in mid-2026).
+For the supervisor's gate and the dashboard's tile. Supports the legacy ``/settings/billing/actions`` endpoint, which
+answers HTTP 410 where GitHub retired it, and the newer ``/settings/billing/usage``.
 """
 
 from __future__ import annotations

@@ -1,13 +1,9 @@
 """Panel review: focused dimension reviewers over a shared diff.
 
-By default every dimension resolving to the same model is reviewed in a single
-combined LLM call per diff chunk (``review.panel.combined``), so a five
-dimension panel costs one call per chunk instead of five. A group holding a
-single dimension keeps the focused single-dimension prompt, which costs the
-same one call. Setting ``combined`` to false restores one call per dimension;
-that path is also the automatic fallback when a combined response cannot be
-parsed. Findings are deduplicated by (file, line proximity, category) and
-aggregated into the same ReviewResult shape used by the single-reviewer path.
+By default the dimensions that resolve to one model share a single combined call per diff chunk
+(``review.panel.combined``). One call per dimension is what ``combined = false`` gives, and the fallback when a combined
+response cannot be parsed. Findings are deduplicated by (file, line proximity, category) into the single reviewer's
+ReviewResult.
 """
 
 from __future__ import annotations
@@ -80,10 +76,8 @@ _DIMENSION_PRIORITY: dict[str, int] = {
 
 _NOT_SECURITY = "Ignore style, docs, performance, and security; other reviewers handle those."
 
-# (role intro, focus bullets, exclusion note) per dimension. The intro and the
-# exclusion note only make sense for a single-dimension call; the combined
-# prompt reuses the focus bullets alone, since one reviewer covers every
-# dimension there.
+# (role intro, focus bullets, exclusion note) per dimension. The combined prompt uses the bullets alone: there one
+# reviewer covers every dimension.
 _DIMENSION_SPECS: dict[str, tuple[str, str, str]] = {
     "correctness": (
         "You are a senior engineer reviewing code ONLY for correctness.",
@@ -161,11 +155,8 @@ def _context_block(
     addressed_block = _format_addressed_findings(addressed_findings)
     issue_criteria_block = _extract_issue_criteria_block(task.body or "")
 
-    # Mirrors _build_review_prompt(): quoted the same way as the
-    # issue-criteria block (nonce-delimited, backtick-collapsed) since this is
-    # untrusted issue-body text, and omitted whenever the criteria block is
-    # already present, since that block already extracts exactly what a
-    # reviewer needs and the raw body would just duplicate it.
+    # As in _build_review_prompt(): untrusted issue text, so quoted, and left out when the criteria block is there,
+    # which already holds what a reviewer needs.
     description_block = ""
     if not spec_sections and not issue_criteria_block and task.body:
         nonce, quoted_block = _quote_untrusted("issue_description", task.body)
@@ -330,11 +321,9 @@ class _CombinedResponse:
 def _parse_multi_dimension_findings(text: str) -> _CombinedResponse:
     """Parse a combined response into findings plus per-dimension summaries.
 
-    ``parsed`` is False when no complete review payload could be recovered
-    (``findings`` may still hold the usable entries): that triggers the
-    per-dimension fallback. A parsed response with zero findings is a
-    genuinely clean review, but an object carrying none of ``_RESPONSE_KEYS``
-    is not a review at all and must not be read as clean.
+    ``parsed`` is False when no complete review payload could be recovered, which triggers the per-dimension fallback
+    (``findings`` may still hold usable entries). Zero findings is a clean review, but an object with none of
+    ``_RESPONSE_KEYS`` is no review at all and must not read as clean.
     """
     data = _load_findings_json(text)
     if data is None or not _RESPONSE_KEYS & data.keys():
@@ -368,10 +357,8 @@ def _parse_multi_dimension_findings(text: str) -> _CombinedResponse:
 def _unreported_dimensions(active: list[str], response: _CombinedResponse) -> list[str]:
     """Return the active dimensions a combined response gave no usable summary for, when it named any.
 
-    A response whose ``summaries`` object covers some dimensions but not others skipped the rest, so a clean
-    result for them would be a review that did not happen. A dimension whose summary is null or empty counts
-    as skipped too. A response with no ``summaries`` object at all carries no per-dimension signal and is
-    read as one review of the whole group.
+    A clean result for a skipped dimension would be a review that did not happen. A response with no ``summaries``
+    object at all gives no such signal and is read as one review of the whole group.
     """
     if not response.summaries_named:
         return []
@@ -440,10 +427,8 @@ def deduplicate_findings(
 def _estimate_call_cost(model: str) -> Decimal:
     """Estimate the minimum cost of one review call based on model tier.
 
-    Keyed on the model *family*, not the exact string: both ``dimension_models``
-    pins and the resolved ``default_model`` may carry a pinned version
-    (``"claude-opus-4-6"``), which would otherwise fall through to the sonnet
-    price and under-estimate an opus call by 5x in the budget gate.
+    By model *family*: a pinned ID such as ``"claude-opus-4-6"`` would otherwise get the sonnet price, a fifth of what
+    an opus call costs, in the budget gate.
     """
     return {
         "opus": Decimal("0.05"),
@@ -546,11 +531,8 @@ class _ChunkRequest:
 def _group_cost(model: str, dimensions: list[str]) -> Decimal:
     """Estimated cost of one call reviewing *dimensions* together on *model*.
 
-    The per-model floor is scaled by group size: a combined call bundling
-    several dimensions' focus sections produces proportionally more output
-    (findings + summaries per dimension) than a single-dimension call, so the
-    floor must grow with the group or the guard silently gets weaker as
-    ``dimension_models`` grouping changes how many dimensions share a call.
+    Scaled by group size, since a combined call writes findings and a summary per dimension; otherwise the budget guard
+    would get weaker the more dimensions share a call.
     """
     return _estimate_call_cost(model) * max(1, len(dimensions))
 
@@ -647,17 +629,14 @@ async def _review_call(
 ) -> _Parsed | None:
     """Run one panel call over *request*'s chunk and parse it, retrying once.
 
-    A transient failure or a response *parse* rejects (returns None for) is retried once. Every attempt
-    is capped at the panel budget still left (``max_budget_usd``), and the retry runs only while that
-    budget covers *estimated_cost*; a failed attempt reports no cost, so its estimate is charged instead.
-    A ``PromptInjectionError`` is not retried: the guard is deterministic. Nor is a content-filter block,
-    on any hop of the model chain (``was_content_filtered()``), which has already offered the prompt to each
-    model in ``agent.fallback_models`` (issue #1531).
+    Every attempt is capped at the panel budget still left, and the retry runs only while that covers *estimated_cost*;
+    a failed attempt reports no cost, so its estimate is charged instead. A ``PromptInjectionError`` is not retried (the
+    guard is deterministic), nor is a content-filter block on any hop of the model chain (``was_content_filtered()``,
+    #1531).
 
-    The call is tool-free (``tools=False``), which is what lets the guard score the embedded diff as
-    data. Returns None when no attempt produced a parseable review, and the caller then reports the chunk
-    unreviewed: an unparseable response is a review that did not happen, never a clean one. Before
-    returning None it records why on ``state.last_call_failure``.
+    ``tools=False`` is what lets the guard score the embedded diff as data. None means no attempt gave a parseable
+    review: the caller reports the chunk as unreviewed, never as clean, and the reason is on
+    ``state.last_call_failure``.
     """
     cause = CAUSE_UNPARSEABLE
     # Cleared up front so a caller never reads a previous call's failure as this one's.
@@ -753,13 +732,9 @@ async def _review_dimensions(state: _PanelState, dimensions: list[str], request:
 async def _review_groups(state: _PanelState, groups: list[tuple[str, list[str]]], request: _ChunkRequest) -> None:
     """Review a chunk with one combined LLM call per model group.
 
-    A group holding a single dimension costs one call either way, so it takes
-    the focused single-dimension prompt instead of the weaker panel framing.
-    This is a deliberate deviation from a "no special-casing" combined path:
-    a lone dimension gets the stronger single-dimension role framing (intro
-    plus the "other reviewers handle those" exclusion) and its own
-    ``review_{dim}`` task_type for ``llm.routing`` purposes, at the cost of
-    an ``llm.routing.review_panel`` override never applying to it.
+    A group of one dimension deliberately takes the focused single-dimension prompt: it costs the same one call and has
+    the stronger framing. Its task type is then ``review_{dim}``, so an ``llm.routing.review_panel`` override never
+    applies to it.
     """
     for model, group in groups:
         if state.stops_before_next():
@@ -845,24 +820,11 @@ async def run_panel_review(
 ) -> ReviewResult:
     """Run the dimension reviewers and aggregate their results.
 
-    In combined mode (the default) every dimension sharing a model is reviewed
-    in a single call per diff chunk; otherwise each dimension gets its own call
-    in priority order (correctness > security > ...). Findings are deduplicated
-    and merged into a single ReviewResult.
-
-    ``default_model`` is the model used for dimensions without an explicit
-    ``panel_config.dimension_models`` pin, and therefore also decides how
-    dimensions are grouped. Callers resolve it from config; the literal default
-    keeps this module free of a config-load path.
-
-    ``revise_at`` is the severity threshold below which a finding is advisory
-    rather than blocking; threaded into every dimension/combined prompt so the
-    panel's own reporting language matches ``review.revise_severity``.
-
-    ``result`` is the accumulator the calls and findings are recorded on; a caller passes its own to keep those
-    already made when the panel is cancelled part-way.
-
-    ``rules_block`` is ``load_rules_block()``'s text, which every call gets, on every chunk.
+    ``default_model`` is for dimensions without a ``panel_config.dimension_models`` pin and so decides the grouping too;
+    callers resolve it from config, which keeps this module free of a config load. ``revise_at`` goes into every prompt,
+    so the panel's wording matches ``review.revise_severity``. ``result`` is the accumulator, so a caller that passes
+    its own keeps what was done when the panel is cancelled part-way. ``rules_block`` is ``load_rules_block()``'s text,
+    which every call gets.
     """
     state = _PanelState(result=result if result is not None else ReviewResult(), budget_remaining=budget_remaining)
     dimensions = sorted(panel_config.dimensions, key=lambda d: _DIMENSION_PRIORITY.get(d, 99))

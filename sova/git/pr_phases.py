@@ -388,13 +388,12 @@ async def wait_ci(
 ) -> Verdict:
     """Poll the checks of the PR's head SHA until they decide, or until *budget* seconds are nearly used.
 
-    Every required check name of the base branch must register with bucket pass or skipping. The names
-    `gh pr checks --required` reports join the deciding set only when the rulesets name at least one check
-    (#1321 as corrected by #1434); otherwise every check decides, and a pass waits until no workflow run of the head
-    can start another job.
+    Every required check name of the base branch must register and pass or be skipped. What `gh pr checks --required`
+    reports counts only when the rulesets name at least one check; otherwise every check decides, and a pass waits until
+    no workflow run of the head can start another job.
 
-    With a *full_suite* label, a PR without it gets it and only what ran since then decides (issue #1703), unless
-    path filters keep the label from starting anything (issue #1792).
+    With a *full_suite* label, a PR without it gets it and only what ran since then decides (#1703), unless path filters
+    keep the label from starting anything (#1792).
     """
     state: dict[str, str] = {}
     try:
@@ -718,10 +717,10 @@ async def change_requests(
 ) -> Verdict:
     """Phase 4 after CI passed: is a change request still in force, and is each one a stale bot review?
 
-    A stale bot review blocks the merge forever, since a bot that never re-reviews never clears it: dismiss those
-    when nothing else blocks and CI on *head* passed (or never ran). Any review that still holds (a person's, a
-    bot's on *head*, or one with an open finding) stops the merge and dismisses nothing. Only a complete read of
-    the PR's feedback decides.
+    A bot that never re-reviews never clears its review, so a stale one would block the merge forever: those are
+    dismissed when nothing else blocks and CI on *head* passed (or never ran). Any review that still holds (a person's,
+    a bot's on *head*, or one with an open finding) stops the merge and dismisses nothing. Only a complete read of the
+    PR's feedback decides.
     """
     data = await pr_view(pr, "headRefOid", repo=repo, env=env)
     if str(data.get("headRefOid", "")) != head:
@@ -836,16 +835,15 @@ async def merge(
 ) -> Verdict:
     """Merge *pr* only at *match_head* with the configured method, or enqueue it (*use_queue*).
 
-    Under ``auto`` a direct merge takes the repository's one allowed method; several allowed methods are
-    MERGE_FAILED without a merge, and unreadable ones a :class:`PhaseError`, never a guessed method.
+    Under ``auto`` a direct merge takes the repository's one allowed method; several are MERGE_FAILED, and unreadable
+    ones a :class:`PhaseError`, never a guess.
 
-    A PR into a red main is held (MAIN_RED) while the main-red-alert issue is open (#1679): the ruleset is
-    non-strict (#1188), so merging more onto a broken main only buries the break. *allow_red_main* is the person's
-    override, for the PR that fixes main; an automatic run never passes it.
+    A PR into a red main is held (MAIN_RED) while the main-red-alert issue is open (#1679), since the non-strict ruleset
+    (#1188) would let more land on a broken main. *allow_red_main* is the person's override, for the PR that fixes main;
+    an automatic run never passes it.
 
-    *title_checked* is False when the caller skipped the squash title check because it could not resolve ``auto``.
-    A squash that resolves here then is MERGE_FAILED rather than a merge with no checked subject: a lookup that
-    failed once may succeed now, and the title was never judged.
+    *title_checked* is False when the caller could not resolve ``auto`` and so skipped the squash title check. A squash
+    that resolves here then is MERGE_FAILED: the title was never judged.
     """
     data = await pr_view(pr, "headRefOid,baseRefName,headRefName", repo=repo, env=env)
     if str(data.get("headRefOid", "")) != match_head:
@@ -978,10 +976,9 @@ def _normalized_body(body: str) -> str:
 async def set_body(pr: int, body_file: Path, *, repo: str, env: dict[str, str] | None, github_user: str) -> Verdict:
     """Write *body_file* as PR *pr*'s body, then read it back (#1724).
 
-    Refuses before any write when the file is missing, unreadable, empty or holds a NUL character (no process
-    argument can carry one), or when the new body drops a closing reference the current body has, in any repository.
-    An unreadable current body raises :class:`PhaseError`, never reads as "": an empty current body would disable the
-    closing check, the hole PR #1715 lost its issue link through.
+    Refuses before any write when the file is missing, unreadable, empty or holds a NUL character, or when the new body
+    drops a closing reference the current one has. An unreadable current body raises :class:`PhaseError`: read as "", it
+    would disable that check, which is how PR #1715 lost its issue link.
     """
     body = read_text_or_none(body_file)
     if body is None:

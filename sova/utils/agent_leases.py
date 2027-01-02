@@ -1,21 +1,14 @@
 """Machine-wide leases that count the pipeline runs active right now.
 
-Every pipeline run holds one lease file in ``~/.config/sova/leases/`` (beside the project registry) for
-its lifetime, so any process on the machine can count the agents running across every project without
-reading a project database. ``decide_pytest_workers()`` in ``sova/utils/env.py`` divides the cores
-and memory by that count when it caps a check's pytest-xdist workers.
+One file per pipeline in ``~/.config/sova/leases/``, so any process can count the agents of every project without
+reading a project database; ``decide_pytest_workers()`` divides the machine by that count. ``{pid}-{uuid}.json`` is a
+process's own pipeline, ``{pid}-{uuid}.supervised.json`` one taken on a child's behalf.
 
-A lease is ``{pid}-{uuid}.json`` holding the holder's pid, process create time and process name: one file per
-pipeline, not per process, so a process that runs several pipelines in-process (``sova parallel``) holds one
-lease for each and counts as that many agents. A supervisor that spawns an agent it does not run the pipeline
-in (the dashboard's command agents) leases on the child's behalf with ``acquire_lease_for()``, which writes
-``{pid}-{uuid}.supervised.json`` for the child's pid and releases it when it reaps the child. A lease is live
-while that pid exists and both its create time and its name still match (a reused pid fails the check); a dead
-or mismatched lease, and a corrupt one, is stale and is deleted by the next count. A lease that cannot be
-read, or whose process cannot be inspected, is unknown rather than stale: the count keeps the file, counts it
-as one live agent and logs it at DEBUG, so one uninspectable lease (a pid reused by another user's process)
-does not degrade every spawn. Only an unreadable lease directory raises ``OSError``. The count is an estimate
-by design: two agents starting in the same instant may each miss the other."""
+A lease is live while its pid exists with the same create time and name. A dead or corrupt one is stale and the next
+count deletes it; one that cannot be read or inspected is unknown, so it stays and counts as one live agent. Only an
+unreadable lease directory raises ``OSError``. The count is an estimate by design: two agents starting in the same
+instant may each miss the other (docs/testing-guidelines.md, "Running Tests").
+"""
 
 from __future__ import annotations
 
@@ -38,13 +31,10 @@ log = get_logger(component="utils.agent_leases")
 
 _LEASE_DIR = Path.home() / ".config" / "sova" / "leases"
 
-# Set in the environment of a process that leases one pipeline at a time (`sova run`, `sova watch`), to its
-# own pid. A nested `sova` subprocess sees it and skips acquiring, so an agent and the checks it runs count
-# once; the count reads it to know whether the process asking is already covered by an ancestor's lease.
-# Every descendant inherits it, including one that outlives the run (a dashboard server an agent restarted),
-# so it is honoured only while the pid it names is one of this process's ancestors. A process that runs
-# pipelines concurrently (`sova parallel`, the server) does not set it: the independent agents it spawns
-# must lease for themselves.
+# Names the pid of a process that leases one pipeline at a time (`sova run`, `sova watch`), so a nested `sova` skips its
+# own lease. Honoured only while that pid is an ancestor: a dashboard server an agent restarted inherits it and outlives
+# the run. A process that runs pipelines concurrently (`sova parallel`, the server) does not set it, since the
+# independent agents it spawns must lease for themselves.
 LEASE_ENV_KEY = "SOVA_AGENT_LEASE_PID"
 
 # The leases this process holds, mapped to whether each one set LEASE_ENV_KEY. In-process state: it decides
@@ -53,11 +43,9 @@ LEASE_ENV_KEY = "SOVA_AGENT_LEASE_PID"
 _held: dict[Path, bool] = {}
 _held_lock = threading.Lock()
 
-# The lease of the pipeline the current task or thread belongs to. A process that runs several pipelines at
-# once (`sova parallel`) also serves callers that belong to none of them (a dashboard
-# request spawning an independent agent), so "this process holds a lease" cannot say whether a caller is
-# counted. asyncio tasks and `asyncio.to_thread` copy the context, so a check inside a pipeline sees its
-# lease and a request handler does not.
+# The lease of the pipeline the current task or thread belongs to. "This process holds a lease" cannot say whether a
+# caller is counted: a `sova parallel` process also serves requests that belong to none of its pipelines. asyncio tasks
+# and `asyncio.to_thread` copy the context, so a check inside a pipeline sees its lease and a request handler does not.
 _current_lease: ContextVar[Path | None] = ContextVar("sova_current_lease", default=None)
 
 # Filename suffix of a lease taken on behalf of a child process (`acquire_lease_for()`).
@@ -177,10 +165,8 @@ def _live_lease_pid(path: Path) -> int | None:
 def _live_leases() -> dict[Path, int | None]:
     """Every live lease file mapped to the pid that holds it, deleting every stale lease found on the way.
 
-    A missing lease directory is zero leases. An unreadable directory raises ``OSError``: the caller decides
-    what an unknown count means. A lease file or leased process that cannot be read is unknown, not stale:
-    it is kept, counted as live (its pid is None) and logged at DEBUG. A lease released while the count runs
-    is skipped. Pruning is best effort, so a failed delete is logged and the count still returns.
+    A lease that cannot be read, or whose process cannot, is kept with None as its pid. Pruning is best effort. An
+    unreadable directory raises ``OSError``: the caller decides what an unknown count means.
     """
     try:
         # iterdir(), not glob(): glob() swallows a permission error and reports an unreadable directory as empty.
@@ -243,27 +229,21 @@ def _caller_is_counted(live: dict[Path, int | None]) -> bool:
 def active_agent_count() -> int:
     """Live leases plus the caller when nothing already covers it: the agents sharing the machine, at least 1.
 
-    One agent per live lease file. A caller is covered when its own pipeline's lease is live (it runs inside
-    one), or the process is a single pipeline, or an ancestor's lease is live (it is a nested subprocess of
-    one); a spawn from an uncovered caller (the dashboard server, or a request handler) is one more agent
-    than the leases show.
-    Raises ``OSError`` when the lease directory cannot be read.
+    A caller is covered by its own pipeline's lease, by the one of a process that is a single pipeline, or by an
+    ancestor's. Raises ``OSError`` when the lease directory cannot be read.
     """
     live = _live_leases()
     return len(live) + (0 if _caller_is_counted(live) else 1)
 
 
 def acquire_lease(*, inherit: bool = True) -> Path | None:
-    """Write a lease for one pipeline of this process; None when none was taken.
+    """Write a lease for one pipeline of this process and return the handle for ``release_lease()``.
 
-    The returned path is the handle for ``release_lease()``. With *inherit* the environment is marked so a
-    nested `sova` subprocess skips its own lease; pass False from a process that runs several pipelines at
-    once, whose independent children must lease for themselves.
+    *inherit* marks the environment so a nested `sova` skips its own lease; pass False from a process that runs several
+    pipelines at once, whose independent children must lease for themselves.
 
-    None when an ancestor already holds the lease for this process's work (the environment marks it), so a
-    nested `sova` subprocess counts once with the run it belongs to. A read-only home directory or any write
-    failure is logged and the run continues without a lease: the count then falls back to counting the
-    spawn alone.
+    None when an ancestor's lease already covers this process, or when the write failed: that is logged, and the run
+    continues uncounted.
     """
     if enclosing_marker_pid(LEASE_ENV_KEY) is not None or _under_a_supervised_lease():
         return None
@@ -298,12 +278,10 @@ def _under_a_supervised_lease() -> bool:
 def acquire_lease_for(pid: int) -> Path | None:
     """Write a lease for the child process *pid* on its supervisor's behalf; None when none was taken.
 
-    For an agent the caller spawned but does not run the pipeline in (a dashboard command agent: `claude -p`
-    running the project's own checks). It records the child's pid, create time and name, so the lease is
-    live as long as the child is and a crash is pruned like any dead lease. The child's own `sova` and check
-    processes find it by walking their ancestors, so they count once with it. Release it with
-    ``release_lease()`` when the child is reaped. Nothing is marked in this process: the caller stays an
-    uncounted supervisor. A write failure is logged and the child runs without a lease.
+    For an agent the caller spawned but does not run the pipeline in (a dashboard command agent, `claude -p`). The
+    child's own `sova` and check processes find the lease by walking their ancestors, so they count once with it.
+    Release it with ``release_lease()`` when the child is reaped; nothing is marked in this process. A child that cannot
+    be inspected, or a failed write, is logged and the child runs without a lease.
     """
     record = process_record(pid)
     if record is None:

@@ -1,14 +1,9 @@
-"""Structure of the Settings page (#1463) and source-level guards for its scripts.
+"""Structure of the Settings page and source-level guards for its scripts.
 
-settings.html renders the section list, every group's shell, the Overview and the widget slots; the rows are built
-by static/js/pages/settings/ (rows.js, page.js, widgets.js), whose save and reset behavior runs under node in
-tests/test_settings_page_js.py. The guards here check what is plain in the source: which value types stay
-editable, how the fallback list editor works, and the sets mirrored from Python.
-
-Why lists must stay editable: the dashboard and `sova config set` are the supported ways to edit configuration, so
-a setting must never need a hand edit of sova.toml or .claude/sova.db. While list-typed settings were read-only, every
-registered list setting (awareness.providers, pipelines.developer and agent.fallback_models among them) could only be
-changed by hand-editing .claude/sova.db with sqlite3.
+The rows are built by static/js/pages/settings/, whose save and reset behavior is in tests/test_settings_page_js.py. The
+guards here check what is plain in the source: which value types stay editable, how the fallback list editor works, and
+the sets mirrored from Python. Lists must stay editable: while they were read-only, every registered list setting could
+only be changed by hand-editing .claude/sova.db with sqlite3.
 """
 
 from __future__ import annotations

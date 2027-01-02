@@ -1,9 +1,7 @@
-"""Tests for model fallback layer 2: the client-owned fallback loop.
+"""Tests for model fallback layer 2: the client-owned fallback loop in sova/llm/client.py.
 
-Layer 1 (passing ``--fallback-model`` to the Claude CLI) is covered by
-tests/test_model_fallback_cli.py. This file covers the SOVA-owned chain walk in
-sova/llm/client.py: chain construction, the shared deadline, the process-local
-availability cache, and the wiring into invoke()/invoke_command().
+Chain construction, the shared deadline, the process-local availability cache, and the wiring into
+invoke()/invoke_command(). Layer 1 (``--fallback-model`` on the Claude CLI) is in tests/test_model_fallback_cli.py.
 """
 
 from __future__ import annotations
@@ -38,12 +36,8 @@ def _reset_state():
 
 
 def _cfg(*fallbacks: str) -> ProjectConfig:
-    # resolve_tier_aliases=False: this file tests chain-walking mechanics
-    # (dedup, budget, availability caching), not tier-alias resolution (that's
-    # tests/test_model_aliases.py and tests/test_llm_backends.py), so "opus"/
-    # "sonnet"/"haiku" here are meant to be opaque example model names rather
-    # than real generic tiers resolve_alias() now actively resolves on
-    # firstParty (issue #1033).
+    # resolve_tier_aliases=False: "opus", "sonnet" and "haiku" are opaque example names here, not the generic tiers
+    # resolve_alias() would resolve on firstParty (tests/test_model_aliases.py covers those).
     return ProjectConfig(
         llm=LLMConfig(resolve_tier_aliases=False), agent=AgentConfig(model="opus", fallback_models=list(fallbacks))
     )

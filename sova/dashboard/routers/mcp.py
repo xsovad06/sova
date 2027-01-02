@@ -76,11 +76,8 @@ def _detectable_id(body: object) -> int | str | None:
 def _filter_tool_arguments(tool_func: Callable[..., Any], arguments: dict) -> dict:
     """Keep only the keys `tool_func`'s own signature declares as client-facing.
 
-    Built per tool from `inspect.signature` rather than one global "safe keys"
-    list, so a tool whose signature legitimately differs (an optional parameter
-    another tool doesn't have) is never broken by a list sized for a different
-    tool, while a key the function's signature does not declare at all (most
-    importantly `project_dir`, injected by the server) is always dropped.
+    Per tool rather than from one global list, so an optional parameter only one tool has survives, while an undeclared
+    key is always dropped, above all `project_dir`, which the server injects.
     """
     allowed = set(inspect.signature(tool_func).parameters) - _CONTEXT_ONLY_PARAMS
     return {k: v for k, v in arguments.items() if k in allowed}
@@ -95,14 +92,11 @@ async def _validate_mcp_auth(
     request: Request,
     authorization: Annotated[str | None, Header()] = None,
 ) -> int:
-    """FastAPI dependency: validate MCP token and return authenticated run_id.
+    """FastAPI dependency: validate MCP token and return authenticated run_id, or raise 401.
 
-    The header is checked before the project is resolved, so a request with no token is a 401 whatever the server's
-    state. The secret is the request's project's (``resolve_active_project``), the same project
-    ``sova.runs.context._resolve_mcp_env`` mints the run's token with.
-
-    Raises:
-        HTTPException: 401 if token is missing or invalid
+    The header is checked before the project is resolved, so a request without a token is a 401 whatever the server's
+    state. The secret is the one of the request's project, for which ``sova.runs.context._resolve_mcp_env`` minted the
+    token.
     """
     if not authorization:
         raise HTTPException(status_code=401, detail="Missing Authorization header")

@@ -80,11 +80,9 @@ async def _turn_cost(session: AsyncSession, since: datetime | None = None) -> De
 async def get_summary(session: AsyncSession, zone: tzinfo = timezone.utc) -> dict:
     """Aggregate cost summary. "Today" starts at midnight in ``zone`` (UTC unless the caller passes one).
 
-    Uses TaskRun.total_cost_usd for totals (always written, even for paused runs)
-    and TaskRun count for invocations.  CostRecord is used for per-model/phase breakdowns.
-    Conversation turn cost is added to every total (``conversation_cost_usd`` shows its share), and
-    ``estimated_cost_usd`` (``today_estimated_cost_usd``, ``rolling_7d_estimated_usd`` for the windows) is the
-    share of recorded spend SOVA estimated from token counts.
+    Totals come from TaskRun.total_cost_usd, which is always written, even for paused runs; CostRecord only feeds the
+    breakdowns. Conversation turns are in every total (``conversation_cost_usd`` shows their share), and the
+    ``*estimated*`` fields are the share SOVA estimated from token counts.
     """
     conversation_total = await _turn_cost(session)
     total = Decimal(await session.scalar(select(func.sum(TaskRun.total_cost_usd))) or 0) + conversation_total
@@ -189,10 +187,8 @@ async def get_daily(session: AsyncSession, days: int = 14) -> list[dict]:
 async def get_monthly_projection(session: AsyncSession, days: int = 30) -> dict:
     """Project monthly LLM cost from the trailing window of usage.
 
-    Sums ``TaskRun.total_cost_usd`` over the last ``days`` days, derives a daily
-    average from the observed activity span, and scales it to a 30-day month.
-    Returns ``insufficient_data=True`` (rather than zero/NaN) when there is no
-    cost recorded in the window.
+    The daily average over the observed activity span, scaled to 30 days; ``insufficient_data=True``, never zero, when
+    the window has no cost.
     """
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(days=days)

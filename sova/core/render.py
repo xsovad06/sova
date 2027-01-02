@@ -1,10 +1,8 @@
-"""Regenerate a project's checked-in generated files after a sandboxed agent call (``render_cmd``, issue #1800).
+"""Regenerate a project's checked-in generated files after a sandboxed agent call (``render_cmd``, #1800).
 
 Claude Code refuses writes to ``.claude/commands/`` and ``.claude/skills/`` from inside its sandbox, whatever the
-sandbox settings allow, so an agent that edits a source of those files cannot render them. SOVA's own process does it
-instead, in the run's worktree, before the check, the review stamp and the commit read the files.
-
-A failed render decides nothing: it is logged, and the project's check (its drift tests) judges what is on disk.
+settings allow. So SOVA's own process renders them in the run's worktree, before the check, the review stamp and the
+commit read them. A failed render is only logged: the project's check judges what is on disk.
 """
 
 from __future__ import annotations

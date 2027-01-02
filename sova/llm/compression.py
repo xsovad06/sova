@@ -1,10 +1,7 @@
 """Optional Headroom-based prompt compression.
 
-Wraps the optional ``headroom-ai`` package behind an import guard. When the
-package is not installed or ``[compression] enabled = false``, ``compress()`` is
-an exact identity passthrough. This mirrors the RTK optional-dependency pattern
-in ``sova/utils/rtk.py``. ``compress()`` is wired into the live LLM path via
-``sova.llm.client.maybe_compress()`` (gated on ``compression.enabled``, default off).
+Without the ``headroom-ai`` package, or with ``compression.enabled`` off (the default), ``compress()`` is an identity
+passthrough. Live calls reach it through ``sova.llm.client.maybe_compress()``.
 """
 
 from __future__ import annotations
@@ -29,20 +26,11 @@ _DEFAULT_STRATEGY = "text"
 
 
 def compress(text: str, content_type: str = "text", cwd: str | None = None) -> str:
-    """Compress ``text`` via Headroom when enabled, available, and large enough.
+    """Compress ``text`` via Headroom when enabled, available, and large enough (``min_chars``).
 
-    Returns the input unchanged when the package is missing, compression is
-    disabled, the payload is below ``min_chars``, or Headroom raises. Compression
-    must never break a caller: all failure paths degrade to an identity passthrough.
-
-    Args:
-        text: Input text to compress.
-        content_type: Strategy hint, one of "text", "json", "code", "log", "diff".
-                      Unknown types fall back to the "text" strategy.
-        cwd: Optional working directory to resolve config from. Uses process cwd if None.
-
-    Returns:
-        The compressed text on the happy path, otherwise ``text`` unchanged.
+    Returns the input unchanged otherwise, and when Headroom raises: compression must never break a caller.
+    *content_type* is "text", "json", "code", "log" or "diff"; an unknown one counts as "text". *cwd* is where config is
+    resolved from.
     """
     if not _HEADROOM_AVAILABLE:
         return text

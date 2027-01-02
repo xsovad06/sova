@@ -736,14 +736,11 @@ class TestGetPrStatusForIssue:
         assert result["ci_status"] == "unknown"
 
     async def test_empty_checks_with_workflow_run_reports_pending_not_none(self) -> None:
-        """An empty check list is ambiguous between "no CI configured" and
-        "checks have not registered yet" (get_ci_checks()'s own docstring).
-        work_state._unmet_merge_conditions() treats "none" as satisfying the
-        CI merge gate, so an uncorroborated "none" here would let a PR whose
-        checks are seconds from appearing pass the gate (#1314 CodeRabbit
-        review on PR #1317, Round 4 finding: fan-out gap in
-        _summarize_ci_checks()). A workflow run existing for the head SHA
-        must report "pending" instead."""
+        """An empty check list with a workflow run on the head SHA is "pending", never "none".
+
+        It can mean "no CI configured" or "checks have not registered yet", and "none" satisfies the CI merge gate, so a
+        PR whose checks are seconds from appearing would pass it.
+        """
         mock_pr = MagicMock(number=10)
         mock_status = MagicMock(
             number=10,

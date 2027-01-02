@@ -1,8 +1,4 @@
-"""Workflow step registry.
-
-Provides the built-in ordered step lists for each pipeline variant, a
-name-to-class registry (STEP_REGISTRY), and builders that turn user-configured
-step name lists into instantiated pipelines.
+"""Workflow step registry: each pipeline variant's built-in steps, and builders for user-configured step lists.
 
 Allowed imports: sova.core, sova.work, sova.llm, sova.git, sova.ipc, sova.adapters, sova.db, sova.config, sova.utils.
 Outside the layers contract (import-linter does not check these): sova.commands.
@@ -78,14 +74,11 @@ def get_developer_steps() -> list[BaseStep]:
 
 
 def get_address_review_steps() -> list[BaseStep]:
-    """Return the step list for a Developer respawned to address review findings.
+    """The steps of a Developer respawned to address review findings.
 
-    Picks up from the review findings, fixes them, pushes, and hands off
-    to the Reviewer for a re-review of the new head, so the loop reaches an
-    approving verdict (which the sova_reviewed integration gate requires)
-    without a human click. The reviewer -> developer direction is bounded by
-    pipeline.max_address_review_cycles; a project that wants the old manual
-    stop can set [pipelines] address_review to end with handoff_to_user.
+    They end with a re-review, so the loop can reach the approving verdict a merge needs without a click, within
+    pipeline.max_address_review_cycles rounds. A project that wants a person there ends [pipelines] address_review with
+    handoff_to_user.
     """
     return [
         EnsureWorktreeStep(),
@@ -259,12 +252,12 @@ def resumed_steps(
 ) -> frozenset[str]:
     """The *completed* steps a resumed run may skip in the pipeline *step_names*, given where it stopped.
 
-    A run stopped at a removed step that edited the code runs again from the step after the one it followed, since
-    what came next may have been checked before those edits. A run that completed ``push`` skips the pre-push review
-    with its fixes and second validation: the code it would review is on the PR's branch already. An attempted push
-    proves nothing. Before that push, a completed review whose record was lost (*review_recorded* is False: the run
-    was killed between storing the step and its findings) runs again, with the steps that depend on it. So does a
-    completed ``address_review`` whose decisions were lost the same way (*fixes_recorded* is False).
+    A run stopped at a removed step that edited the code runs again from the step after the one it followed, since later
+    steps may have checked the code before those edits. A run that completed ``push`` skips the pre-push review, its
+    fixes and the second validation, since that code is on the PR's branch already; an attempted push proves nothing.
+    Before that push, a completed review whose record was lost (*review_recorded* False: killed between storing the step
+    and its findings) runs again with the steps that depend on it, and so does an ``address_review`` whose decisions
+    were lost (*fixes_recorded* False).
     """
     anchor = RETIRED_STEPS.get(resume_step)
     if anchor in step_names:

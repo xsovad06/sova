@@ -1,9 +1,7 @@
 """CLI commands: sova audit report-path, disclosure.
 
-Deterministic verdicts for the health-audit command's two mechanical gates, so
-the command carries one instruction per verdict instead of the shell snippets
-and the decision tree around them. Both fail closed: anything unexpected maps
-to the conservative verdict (unsafe path, public repo).
+The health-audit command's two mechanical gates. Both fail closed: anything unexpected maps to the conservative verdict
+(unsafe path, public repo).
 """
 
 from __future__ import annotations

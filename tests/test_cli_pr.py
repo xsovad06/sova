@@ -1,11 +1,9 @@
 """Behavioural tests for the `sova` PR commands (`sova.cli.commands.pr`), driven through `CliRunner`.
 
-Each test runs the real command against a real temporary git project and the shared test database, and fakes only
-the process boundary: a scripted `gh` on PATH (`fake_gh`) and the LLM provider (`fake_provider`). The
-`no_cli_provider_init` fixture keeps the root callback from starting a real provider, and `quiet_logs` keeps log
-lines out of stdout, which is the contract of `linked-issues` and `pr-verdict` (stderr carries the diagnostics).
-Nothing inside `sova/cli/commands/` is patched. Configuration comes from `SOVA_*` environment variables, which
-`monkeypatch` scopes to the test.
+Each runs the real command against a real temporary git project and the shared test database; only a scripted `gh` on
+PATH (`fake_gh`) and the LLM provider (`fake_provider`) are faked, nothing inside `sova/cli/commands/`.
+`no_cli_provider_init` keeps the root callback from starting a real provider, `quiet_logs` keeps log lines out of
+stdout, which is the contract of `linked-issues` and `pr-verdict`.
 """
 
 from __future__ import annotations

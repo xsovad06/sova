@@ -158,13 +158,11 @@ class TestCheckPushPermission:
 
     @patch("sova.utils.gh.run", new_callable=AsyncMock)
     async def test_does_not_cache_ambient_result(self, mock_run: AsyncMock) -> None:
-        """CodeRabbit: when checked_as is None (no user configured, or a
-        configured user whose token couldn't be resolved), the API call runs
-        under whatever gh account is ambient-active. That account can change
-        between calls (a human running `gh auth switch`, a different CI job
-        on a shared runner), so a confirmed result must never be cached
-        under an unresolved identity: doing so risks a later check silently
-        reusing a different account's verdict."""
+        """A result checked under the ambient gh account (checked_as is None) must never be cached.
+
+        That account can change between calls (`gh auth switch`, another CI job on a shared runner), and a later check
+        would silently reuse a different account's verdict.
+        """
         mock_run.return_value = ShellResult(returncode=0, stdout="false\n", stderr="")
 
         first = await check_push_permission("owner/repo")

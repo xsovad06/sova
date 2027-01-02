@@ -224,11 +224,11 @@ def unfinished_runs(
 ) -> dict[str, str]:
     """Those of *runs* that can still register a job, by run id, with the name to show for each.
 
-    A job registers only once the jobs it needs are done, so a run can be going with no check pending. The runs must
-    have been read before the checks they are held against: one that ends in between then stays unfinished.
+    A job registers only once the jobs it needs are done, so a run can be going with no check pending. Read the runs
+    before the checks: one that ends in between then stays unfinished.
 
-    With *exclude* patterns, a run that waits only for *checks* they match is left out. One with no unfinished check
-    is not: nothing says that the job it has yet to register is an excluded one.
+    With *exclude* patterns, a run that waits only for *checks* they match is left out. One with no unfinished check is
+    not: the job it has yet to register need not be an excluded one.
     """
     going = {run_id: run_label(run_id, info) for run_id, info in runs.items() if info.status != "completed"}
     if not going or not exclude:
@@ -369,11 +369,9 @@ def _epoch(iso: str) -> float | None:
 class RequiredChecks:
     """What the base branch of one PR requires, for every read of its head's checks in one wait.
 
-    Classic branch protection counts too: the caller weighs every check, so its names only add ones to wait for.
-    The base branch and its rules are looked up once, until :meth:`expire`. A lookup that fails is not kept, so the next
-    read tries again.
-    A PR without ``ci.full_suite_label`` is judged as `sova pr wait-ci --push-checks` judges it, until it carries
-    the label: from then on only the workflow runs created after the label count, as `sova pr wait-ci` counts them.
+    Classic branch protection counts too: its names only add checks to wait for. The rules are looked up once, until
+    :meth:`expire`; a failed lookup is not kept. A PR without ``ci.full_suite_label`` is judged as by
+    `sova pr wait-ci --push-checks`; once it carries the label, only the workflow runs created after it count.
     """
 
     pr: int

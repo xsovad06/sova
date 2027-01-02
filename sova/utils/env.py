@@ -1,15 +1,8 @@
 """Environment sanitization for LLM subprocesses and project check commands.
 
-SOVA launches the Claude Code CLI from two places: as a long-lived agent
-process (``sova/ipc/runtime.py``) and as a per-step LLM invocation
-(``sova/llm/providers/claude_code.py``). Both inherited the server's
-environment verbatim, so any third-party provider routing variable present
-when the server started silently redirected every child away from the
-provider configured in ``llm.provider``.
-
-Scrubbing at the spawn boundary is the only authoritative fix. Cleaning shell
-profiles cannot help a server that has already inherited them, because the
-agent inherits from the server rather than from the user's login shell.
+A third-party provider routing variable in the server's environment silently redirects every child away from
+``llm.provider``. Only scrubbing where the child is spawned fixes that: an agent inherits from the server, not from the
+user's shell profile (docs/architecture/subprocess-env-scrubbing.md).
 """
 
 from __future__ import annotations
@@ -30,17 +23,10 @@ if TYPE_CHECKING:
 log = get_logger(component="utils.env")
 
 
-# Select the orchestrator's own database. A project's checks and a coding agent that
-# runs them create their own, and inheriting the URL points every explicit project
-# path at the orchestrator's database instead: SOVA's own suite fails sixteen writer
-# tests that way. A nested `sova run` still needs it, so it is never in SCRUBBED_VARS.
-# Only CodexRuntime scrubs it from its agent, a deliberate trade: the Codex agent runs the
-# project's suite itself, and that suite must not open the orchestrator's database. The cost
-# is that its `sova config get` / `sova checks record` calls (the rendered skills make them
-# too) resolve the project's default database instead. Settings still agree for the
-# SOVA_<SECTION>_<FIELD> overrides, which stay in its environment, and for a pilot copy of
-# the project database; a `sova checks record` from Codex lands in the default database.
-# Claude Code and Aider agents keep the URL so those calls resolve the orchestrator's database.
+# Select the orchestrator's own database. A project's checks, and a coding agent that runs them, must not inherit it:
+# their own databases would turn into the orchestrator's. A nested `sova run` still needs it, so it is never in
+# SCRUBBED_VARS. Of the agents only Codex loses it, a deliberate trade: it runs the suite itself, and in return its
+# `sova config get` and `sova checks record` calls resolve the project's default database (docs/openai-only-runbook.md).
 ORCHESTRATOR_ONLY_VARS: frozenset[str] = frozenset({"SOVA_DATABASE_URL"})
 
 
@@ -64,26 +50,21 @@ def scrub_check_env(
 ) -> dict[str, str]:
     """Return scrub_orchestrator_env() plus the pytest worker cap, for a call that may run the project's suite.
 
-    A copy. The cap is read from *config*, else from the config of *project_dir*, else from that of the current
-    folder, which in a server may be another project: pass one wherever it is in hand. *quiet* logs the decision
-    at DEBUG, for a git helper that is here only so a hook that runs the suite is capped. *solo* gives a check
-    that holds the machine-wide turn (``sova.utils.check_turn``) the share of one running check. A call that runs
-    no suite should use scrub_orchestrator_env().
+    The cap is read from *config*, else the config of *project_dir*, else that of the current folder, which in a server
+    may be another project: pass one wherever it is in hand. *quiet* logs the decision at DEBUG, for a git helper that
+    only needs a hook capped. *solo* gives a check that holds the machine-wide turn (``sova.utils.check_turn``) the
+    share of one running check.
     """
     return with_pytest_worker_cap(scrub_orchestrator_env(env), config, project_dir, quiet=quiet, solo=solo)
 
 
-# pytest-xdist reads this for `-n auto`. `make check` runs `-n auto` so it stays the exact CI
-# invocation (issue #1209), which on its own starts one worker per core for every concurrent
-# check: four agents on a 14-core machine started about 56. Setting it in the environment of
-# every check SOVA runs and every agent it dispatches caps the workers without touching the
-# command, and CI, which never sets it, keeps every core.
+# pytest-xdist reads this for `-n auto`, which alone starts one worker per core for every concurrent check. Set in the
+# environment of every check and agent, it caps the workers without touching the command, so `make check` stays the
+# exact CI invocation (#1209) and CI, which never sets it, keeps every core.
 PYTEST_WORKERS_ENV_KEY = "PYTEST_XDIST_AUTO_NUM_WORKERS"
-# Exported beside PYTEST_WORKERS_ENV_KEY whenever SOVA (not an operator) sets it, so a nested SOVA process that
-# inherits the value can tell what kind it is. A value from `testing.check_workers` is marked CONFIG and holds for
-# the subtree (unless a nested project sets its own). A value from the machine split is marked COMPUTED: it was
-# sized for the agents running when the process was spawned, so every check recomputes it from the live count.
-# A value with no marker is the operator's.
+# Exported beside PYTEST_WORKERS_ENV_KEY when SOVA sets it, so a nested SOVA process can tell what it inherited. CONFIG
+# (`testing.check_workers`) holds for the subtree unless a nested project sets its own. COMPUTED was sized for the
+# agents running when the process was spawned, so every check recomputes it. No marker: the operator's value.
 WORKER_CAP_SOURCE_ENV_KEY = "SOVA_WORKER_CAP_SOURCE"
 WORKER_CAP_SOURCE_CONFIG = "config"
 WORKER_CAP_SOURCE_COMPUTED = "computed"
@@ -144,11 +125,8 @@ def _log_cap(quiet: bool, **fields: object) -> None:
 def _auto_pytest_workers(max_parallel_agents: int, *, quiet: bool = False, solo: bool = False) -> int:
     """``max(2, min(cpu share, memory share))`` for the agents active now, or the static split when unreadable.
 
-    With *solo* the divisor is 1: no other full check runs, so the leases of waiting agents do not count.
-
-    Logs every decision as ``env.worker_cap``. A lease directory or memory reading that fails returns
-    ``pytest_worker_count(0, max_parallel_agents)`` and says why, so a degraded value is told apart from
-    a computed one in the log.
+    With *solo* the divisor is 1: no other full check runs, so the leases of waiting agents do not count. Every decision
+    is logged as ``env.worker_cap``, a degraded one with its reason.
     """
     cpus = os.cpu_count() or 1
     if solo:
@@ -216,11 +194,8 @@ def decide_pytest_workers(
 ) -> tuple[int | str, str]:
     """The (workers, marker) for one check: ``testing.check_workers``, else *inherited*, else the machine split.
 
-    Reads *config*, or the config loaded for *project_dir* (cwd when None). The project's own explicit
-    ``testing.check_workers`` wins over *inherited*, a value a parent SOVA process set from its config, which
-    in turn wins over the split. The marker is WORKER_CAP_SOURCE_CONFIG for the first two and
-    WORKER_CAP_SOURCE_COMPUTED for the split, which a nested process recomputes rather than keeps. *solo* sizes
-    the split for one running check.
+    Reads *config*, or the config loaded for *project_dir* (cwd when None). *inherited* is a value a parent SOVA process
+    set from its config. *solo* sizes the split for one running check.
     """
     cfg = _cap_config(config, project_dir)
     if cfg is not None and cfg.testing.check_workers > 0:
@@ -243,10 +218,8 @@ def with_pytest_worker_cap(
 ) -> dict[str, str]:
     """Set PYTEST_WORKERS_ENV_KEY in *env* (in place, and returned) unless the operator already set it.
 
-    A blank value counts as unset, as in pytest-xdist. A value without a WORKER_CAP_SOURCE_ENV_KEY marker is the
-    operator's and wins as it is. One marked ``config`` (a parent's ``testing.check_workers``) is kept unless this
-    project sets its own. One marked ``computed`` is replaced by a split of the agents active now, since it was
-    sized for those active when its process was spawned; with *solo*, by the share of one running check.
+    A blank value counts as unset, as in pytest-xdist. What an inherited value is worth depends on its marker (see
+    WORKER_CAP_SOURCE_ENV_KEY).
     """
     existing = env.get(PYTEST_WORKERS_ENV_KEY, "").strip()
     marker = env.get(WORKER_CAP_SOURCE_ENV_KEY)
@@ -260,10 +233,8 @@ def with_pytest_worker_cap(
     return env
 
 
-# Third-party provider routing and model pinning. When present, these make the
-# Claude Code CLI talk to Vertex AI or Bedrock, or pin a model, regardless of
-# what SOVA configured. SOVA owns provider and model selection, so inheriting
-# any of them is always a misconfiguration.
+# Third-party provider routing and model pinning. SOVA owns both, so inheriting one of these is always a
+# misconfiguration: the Claude CLI would talk to Vertex AI or Bedrock whatever SOVA configured.
 PROVIDER_ROUTING_VARS: frozenset[str] = frozenset(
     {
         "ANTHROPIC_BASE_URL",
@@ -298,11 +269,10 @@ PARENT_SESSION_VARS: frozenset[str] = frozenset(
     }
 )
 
-# The server's own service-manager environment (systemd notify/watchdog, the log paths a launchd plist
-# exports). An agent that inherits them and starts a nested ``sova server`` or ``sova dashboard`` would
-# believe it runs under the service: it would leave its own agents running at shutdown, take over SIGHUP,
-# reopen the outer server's log files, and send READY=1 to the outer unit's notify socket.
-# Keep in sync with the names read in ``sova/scheduler/service.py``.
+# The server's own service-manager environment. An agent that inherits it and starts a nested ``sova server`` would
+# believe it runs under the service: it would leave its agents running at shutdown, take over SIGHUP, reopen the outer
+# server's log files, and send READY=1 to the outer unit. Keep in sync with the names read in
+# ``sova/scheduler/service.py``.
 SERVICE_MANAGER_VARS: frozenset[str] = frozenset(
     {
         "NOTIFY_SOCKET",
@@ -313,51 +283,27 @@ SERVICE_MANAGER_VARS: frozenset[str] = frozenset(
     }
 )
 
-# Codex credential. Folded into SCRUBBED_VARS so a CODEX_API_KEY set in
-# the SOVA server's own environment (e.g. for someone else's automation
-# script) is stripped from every spawned child by default, not just Codex's.
-# Deliberately NOT reused via agent.env_passthrough, since that list is global
-# across runtimes and would re-leak the key into ClaudeCodeRuntime/AiderRuntime
-# children too; CodexRuntime re-injects it explicitly, scoped to its own spawn.
+# Scrubbed from every spawned child. CodexRuntime re-injects it for its own spawn; agent.env_passthrough is no way to do
+# that, since it is global and would hand the key to Claude Code and Aider children too
+# (docs/architecture/codex-credential-ownership.md).
 CODEX_CREDENTIAL_VARS: frozenset[str] = frozenset({"CODEX_API_KEY"})
 
-# OpenAI credential. No agent runtime in this repo authenticates with
-# OPENAI_API_KEY directly, so it is scrubbed from every spawned child by
-# default. The one scoped exception is sova/ipc/runtime.py's spawn_direct(),
-# the launcher for the developer/researcher/planner pipeline roles: that
-# child runs a full WorkflowEngine which may read OPENAI_API_KEY in-process
-# (sova/llm/litellm_provider.py) if the project configures an OpenAI-backed
-# litellm model, so spawn_direct() re-admits it via extra_env
-# (_openai_extra_env(), mirroring _codex_extra_env()), scoped to that one
-# call site only. ClaudeCodeRuntime/CodexRuntime spawns never see it.
-#
-# AiderRuntime is deliberately NOT given the same carve-out: it forwards an
-# arbitrary caller-supplied model string straight to Aider's --model flag,
-# and today's only caller resolves that string from agent.model, documented
-# as "Claude model to use for agent work". An OpenAI-backed Aider model is
-# out of scope until that changes; if it ever does, scope the exception to
-# AiderRuntime's own spawn() rather than widening agent.env_passthrough.
-# Not reused via agent.env_passthrough for the same reason CODEX_CREDENTIAL_VARS
-# isn't: that escape hatch is global across runtimes, and would leak the key
-# into ClaudeCodeRuntime/AiderRuntime/CodexRuntime children too.
+# Scrubbed from every spawned child, since no agent runtime signs in with it. The one exception is spawn_direct()
+# (sova/ipc/runtime.py): its pipeline child may read the key in-process for an OpenAI-backed litellm model. AiderRuntime
+# deliberately gets no such exception, because its model comes from agent.model, which names a Claude model; if that
+# changes, scope one to its own spawn() (docs/architecture/openai-key-scrubbing.md).
 OPENAI_CREDENTIAL_VARS: frozenset[str] = frozenset({"OPENAI_API_KEY"})
 
 SCRUBBED_VARS: frozenset[str] = (
     PROVIDER_ROUTING_VARS | PARENT_SESSION_VARS | SERVICE_MANAGER_VARS | CODEX_CREDENTIAL_VARS | OPENAI_CREDENTIAL_VARS
 )
 
-# Credential vars can never be re-admitted via agent.env_passthrough, even if
-# a deployment's passthrough list names them explicitly: that escape hatch
-# exists for provider-routing vars (Vertex/Bedrock), not for leaking a
-# runtime-specific credential into every spawned child.
+# Never re-admitted, even when agent.env_passthrough names one: that list is for provider routing (Vertex, Bedrock), not
+# for handing a credential to every spawned child.
 _PASSTHROUGH_INELIGIBLE: frozenset[str] = CODEX_CREDENTIAL_VARS | OPENAI_CREDENTIAL_VARS | SERVICE_MANAGER_VARS
 
-# Credential variables are deliberately NOT scrubbed by default: the anthropic
-# provider reads ANTHROPIC_API_KEY from the environment, and removing it here
-# would break that path. However, an unrelated provider's child (e.g. Codex)
-# must never receive it just because it happened to be set in the server's own
-# environment; ``scrub_agent_env()``'s ``extra_scrub`` parameter lets a caller
-# remove these on a per-spawn basis without touching the shared default.
+# Deliberately not in SCRUBBED_VARS: the anthropic provider reads ANTHROPIC_API_KEY from the environment. A caller whose
+# child belongs to another provider (Codex) passes these as scrub_agent_env()'s ``extra_scrub``.
 ANTHROPIC_CREDENTIAL_VARS: frozenset[str] = frozenset({"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"})
 
 # Variables that make git read a repository other than the one at ``cwd`` (a git hook exports GIT_DIR). Not in
@@ -378,14 +324,9 @@ GIT_LOCATION_VARS: frozenset[str] = frozenset(
 
 
 def configured_passthrough() -> tuple[str, ...]:
-    """Read ``agent.env_passthrough`` without making config load fatal.
+    """Read ``agent.env_passthrough``; any config failure means nothing is passed through.
 
-    Spawning must keep working when config is unavailable (bare worktree,
-    uninstalled project), so any failure degrades to scrubbing everything.
-    Shared by every ``scrub_agent_env()`` call site so the escape hatch
-    applies uniformly, whether the caller spawns a pipeline agent
-    (``sova/ipc/runtime.py``) or invokes the CLI directly for a single step
-    (``sova/llm/providers/claude_code.py``).
+    Spawning must keep working without a config (a bare worktree, an uninstalled project).
     """
     try:
         # Lazy on purpose: baselined upward edge from the bottom layer (see _cap_config).
@@ -403,29 +344,12 @@ def scrub_agent_env(
     passthrough: Iterable[str] = (),
     extra_scrub: Iterable[str] = (),
 ) -> dict[str, str]:
-    """Return a copy of ``env`` with inherited provider overrides removed.
+    """Return a copy of ``env`` (None: this process's) with inherited provider overrides removed.
 
-    Args:
-        env: Source environment. ``None`` reads the current process env.
-        passthrough: Variable names to preserve despite being scrubbed by
-            default. Set via ``agent.env_passthrough`` for deployments that
-            intentionally route the Claude CLI through Vertex AI or Bedrock.
-            A name in ``_PASSTHROUGH_INELIGIBLE`` (a credential, e.g.
-            ``CODEX_API_KEY``/``OPENAI_API_KEY``) is stripped from this set
-            unconditionally: that escape hatch is for provider-routing vars,
-            not for re-leaking a credential into every spawned child.
-        extra_scrub: Variable names to remove in addition to ``SCRUBBED_VARS``,
-            for a single spawn rather than every one. Applied unconditionally,
-            after the ``passthrough`` keep-set: a name here is removed even if
-            it was also named in ``passthrough``, since ``env_passthrough`` is
-            a global escape hatch and must not be able to re-admit a
-            credential a specific caller has deliberately excluded (e.g.
-            ``CodexRuntime`` scrubbing ``ANTHROPIC_API_KEY`` from its own
-            children regardless of what a Vertex/Bedrock deployment opted
-            back in for Claude Code).
-
-    Returns:
-        A new dict safe to hand to a spawned subprocess.
+    *passthrough* (``agent.env_passthrough``) keeps variables scrubbed by default, for a deployment that routes the
+    Claude CLI through Vertex AI or Bedrock on purpose; a name in ``_PASSTHROUGH_INELIGIBLE`` is scrubbed anyway.
+    *extra_scrub* removes more for this one spawn and wins over *passthrough*: that list is global, and must not bring
+    back a credential a caller excluded.
     """
     source = os.environ if env is None else env
     keep = {name.strip() for name in passthrough if name and name.strip()} - _PASSTHROUGH_INELIGIBLE

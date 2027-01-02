@@ -172,10 +172,7 @@ def _write_command(tmp_path: Path, name: str, body: str) -> None:
 def _stub_preflight(model: str | None = None, timeout: float | None = None):
     """Patch the shared pre-flight so a test asserts on dispatch, not on config.
 
-    ``prepare_invocation()`` resolves the model through ``llm.routing`` and
-    ``llm.model_aliases`` against whatever config the cwd resolves to, which
-    is the repo's own when a tmp_path has none. Stubbing it keeps these tests
-    about the dispatch boundary.
+    ``prepare_invocation()`` resolves the model against whatever config the cwd resolves to.
     """
     return patch(
         "sova.core.agent_dispatch.client.prepare_invocation",
@@ -530,16 +527,10 @@ class TestRuntimeFailureHandling:
 
 
 class TestRuntimeFailureAttribution:
-    """A failed turn's spend is billed with the same runtime-attribution
-    predicate a successful one gets (``_dispatch_to_runtime()``'s
-    ``not runtime.honours_model_override`` branch and
-    ``_attribute_pinned_result()``'s pinned branch), not unconditionally.
+    """A failed turn's spend is billed with the same runtime attribution a successful one gets, not unconditionally.
 
-    Before this, every failed dispatch was tagged ``result.runtime_name``
-    regardless of runtime, so an unpinned model-honouring runtime's failure
-    (e.g. Claude Code with no role-level pin) landed in the step's runtime
-    CostRecord bucket, unlike how an otherwise-identical successful turn
-    bills (PR #1305 review).
+    Tagging every failure with ``result.runtime_name`` put an unpinned, model-honouring runtime's failure (Claude Code
+    with no pin) into another CostRecord bucket than an identical successful turn.
     """
 
     async def test_model_ignoring_runtime_failure_is_tagged(self, tmp_path: Path) -> None:
@@ -703,12 +694,8 @@ class TestRuntimeBudgetCap:
 class TestRequiresToolsOptIn:
     """Locks the per-step opt-in the whole dispatch boundary depends on.
 
-    Each migrated step's own test patches ``dispatch_command``/
-    ``dispatch_prompt`` to assert the call happens, but none of those asserted
-    ``requires_tools`` itself: a future change that quietly set it back to
-    ``False`` (or dropped it) would keep every one of those tests green while
-    silently returning the step to the text-only LLMProvider, which is the
-    exact regression this dispatch boundary exists to prevent.
+    The steps' own tests patch ``dispatch_command``/``dispatch_prompt`` and would stay green if ``requires_tools`` went
+    back to ``False``, while the step silently returned to the text-only LLMProvider.
     """
 
     @pytest.mark.parametrize(
@@ -810,15 +797,11 @@ class TestHonoursModelOverrideSkipsChainWalk:
     per fallback candidate for a model that never actually changes."""
 
     async def test_ctx_runtime_model_is_set_without_touching_resolved_model(self, tmp_path: Path) -> None:
-        """ctx.resolved_model is set from agent.model (a Claude alias) long before a
-        runtime is chosen, and every later text-only LLMProvider step (create_pr, spec,
-        research) reads it to pick the model THEY ask for, with no relationship to what
-        this step's runtime happened to run. So for a runtime that ignores
-        spawn(model=...) entirely, the runtime's own report goes on the step-scoped
-        ctx.runtime_model instead, leaving ctx.resolved_model untouched. Without this,
-        a Codex-executed step's CostRecord attributes spend to the Claude id instead,
-        and the Claude id leaks into a later step's Claude-CLI invocation (issue #1128
-        review)."""
+        """A runtime that ignores spawn(model=...) reports into ctx.runtime_model, not ctx.resolved_model.
+
+        resolved_model comes from agent.model, and every later text-only step (create_pr, spec, research) asks for that
+        one. Without runtime_model, a Codex step's CostRecord names the Claude id.
+        """
         _write_command(tmp_path, "develop", "Do the thing")
         step = _ToolStep()
         runtime = _ModelIgnoringRuntime(_StubProcess(stdout=["__RESULT__"]))

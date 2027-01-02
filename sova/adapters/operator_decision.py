@@ -1,15 +1,13 @@
 """The operator's decision on a finding an address cycle left for them, written to the PR.
 
-A finding waits while SOVA's newest address summary, on the PR's current head, names its row in the ``sova-waiting``
-marker. Two decisions settle it: accepting the code as it is (each of its threads gets the reason and is resolved, and
-the row becomes a decline by the operator), or an answer (posted on the thread, which stays open, and added to the row,
-which waits for the address run that acts on it).
+Accepting settles it: each of its threads gets the reason and is resolved, and the row becomes a decline by the
+operator. An answer is posted on the thread, which stays open, and added to the row, which waits for the address run
+that acts on it. A claim with no thread takes its decision in the row alone.
 
-Only the one row changes. ``apply_dispositions()`` is not used here: it rebuilds the whole summary from the findings
-open now, which would drop the rows of finished fixes and stop every other waiting finding from waiting.
-
-A claim with no review thread takes its decision in the row alone. Every write follows the thread writes of
-``review_threads``: a failed one leaves the finding waiting, and a retry repeats nothing that already landed.
+Only that one row changes. ``apply_dispositions()`` is not used: it rebuilds the summary from the findings open now,
+which would drop the rows of finished fixes and stop every other waiting finding from waiting
+(docs/architecture/address-findings-wait-for-operator.md). A failed write leaves the finding waiting, and a retry
+repeats nothing that already landed.
 """
 
 from __future__ import annotations

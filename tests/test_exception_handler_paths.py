@@ -1,10 +1,7 @@
-"""Coverage for the narrowed exception handlers audited in issue #643.
+"""Coverage for narrowed exception handlers: one failure branch each that the happy-path suites never reach.
 
-Every test here drives one failure branch that the happy-path suites never
-reach: a DB session that refuses to open, a `gh` call that returns garbage, a
-psutil probe that raises. The assertions check the documented fallback (return
-`None`, return `{}`, mark the item failed, re-raise) rather than the log call,
-so they stay valid if the logging detail changes.
+The assertions check the documented fallback (`None`, `{}`, the item marked failed, a re-raise) rather than the log
+call.
 """
 
 from __future__ import annotations

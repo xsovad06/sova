@@ -1,9 +1,7 @@
 """Mid-pipeline prompt injection guard for LLM calls.
 
-Scans assembled prompts for injection patterns before sending them to the
-LLM provider. Defense-in-depth, not a guarantee. Residual risks include
-novel attack patterns, heavily obfuscated payloads that bypass normalization,
-and semantic-level injections that require LLM-level understanding.
+Defense-in-depth, not a guarantee: novel attack patterns, heavily obfuscated payloads and semantic-level injections can
+pass.
 """
 
 from __future__ import annotations
@@ -306,18 +304,13 @@ def scan_prompt(text: str, *, custom_deny_patterns: list[str] | None = None) -> 
 def guard_prompt(prompt: str, *, config: ProjectConfig | None, untrusted_segments: Sequence[str] = ()) -> None:
     """Check a prompt and raise PromptInjectionError if it exceeds the threshold.
 
-    *config* is the calling project's config, as the invoke path loaded it for its ``cwd``: the guard reads no
-    config of its own, so on a hub a project is screened with its own ``security`` settings, never the process
-    working directory's. ``None`` means that load failed, and the built-in ``SecurityConfig`` defaults apply
-    with a warning: a broken config never turns the guard off. A project that disables the guard
-    (``security.prompt_guard = false``) makes this a no-op.
+    *config* is the calling project's, so a hub screens each project with its own ``security`` settings. ``None`` means
+    that load failed: the built-in defaults apply with a warning, since a broken config never turns the guard off.
 
-    ``untrusted_segments`` are data blocks embedded verbatim in *prompt* (a reviewed diff, for
-    example). Each is removed by exact text before the scan, so a fixture string inside reviewed
-    code does not reject the whole prompt, and is scanned on its own: a score at or above the
-    threshold logs ``guard.data_segment_flagged`` instead of raising. A segment that does not occur
-    verbatim removes nothing, so the whole prompt stays guarded (fail closed). The caller must only
-    pass a segment for a call that reaches no tools (see ``invoke(tools=False)``).
+    ``untrusted_segments`` are data blocks embedded verbatim in *prompt* (a reviewed diff). Each is removed by exact
+    text and scanned on its own, where a high score only logs ``guard.data_segment_flagged``, so a fixture string inside
+    reviewed code does not reject the whole prompt. One that does not occur verbatim removes nothing, so the whole
+    prompt stays guarded (fail closed). Only a call that reaches no tools may pass them (``invoke(tools=False)``).
     """
     if config is None:
         log.warning("guard.config_unavailable", fallback="built-in security defaults")

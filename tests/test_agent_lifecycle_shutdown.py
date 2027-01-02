@@ -22,11 +22,8 @@ from sova.runs.pool import AgentState, ProjectAgents
 from sova.runs.resource import cancel_background_tasks
 from sova.utils.logging import _log_scope
 
-# Uses the shared per-worker in-memory DB, emptied before each test
-# (see ``tests/conftest.py:reset_db_rows``). A test here that leaves a
-# background task touching the DB when its event loop closes (the real
-# ``start_agent()`` calls in ``TestDuplicateAgentPrevention``) can invalidate the
-# shared connection; the next test's sweep recreates the schema.
+# The shared in-memory DB, emptied before each test (tests/conftest.py:reset_db_rows). A background task that still
+# touches it when the test's event loop closes can lose the connection; the next sweep recreates the schema.
 pytestmark = pytest.mark.usefixtures("reset_db_rows")
 
 

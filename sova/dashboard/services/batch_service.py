@@ -374,10 +374,9 @@ async def _run_batch_harden(
                             role = TriageRole()
                             triage_cfg = config.triage
                             assessment = role.heuristic_assess(enriched_task, triage_cfg)
-                            # `task` was snapshotted before the 300s LLM call above, so one fresh read is
-                            # taken here, BEFORE the verdict label is written: a `needs_spec` or
-                            # `human_only` label outranks RESEARCHED and IN_PROGRESS in the adapter's
-                            # state derivation and would defeat the transition guard if read after.
+                            # A fresh read, since `task` is from before the 300s LLM call, and BEFORE the verdict label
+                            # is written: `needs_spec` and `human_only` outrank RESEARCHED and IN_PROGRESS in the
+                            # adapter's state, so a later read would defeat the transition guard.
                             fresh = await adapter.get_task(task.id)
                             if triage_cfg.auto_label:
                                 await role.apply_suitability_label(

@@ -1,11 +1,8 @@
 """Structured logging setup for SOVA using structlog.
 
-Importing this module installs a fallback configuration (stderr, WARNING and above,
-plain tracebacks without frame locals; see ``_configure_fallback()``) unless structlog
-is already configured. ``setup_logging()`` replaces it for ``sova run`` and the dashboard.
-
-A server's terminal is the readable console (``sova.utils.log_console``); ``.claude/sova.log`` keeps every event as one
-JSON object per line, library messages included.
+Importing this module installs a fallback (see ``_configure_fallback()``) unless structlog is already configured;
+``setup_logging()`` replaces it for ``sova run`` and the dashboard. A server's terminal is the readable console
+(``sova.utils.log_console``), and ``.claude/sova.log`` keeps every event as one JSON object per line.
 """
 
 from __future__ import annotations
@@ -110,26 +107,17 @@ def _stderr_logger_factory(*_args: object) -> structlog.PrintLogger:
 
 
 def _configure_fallback() -> None:
-    """Install the default configuration used until ``setup_logging()`` replaces it.
+    """Install the configuration every CLI command uses that never calls ``setup_logging()``.
 
-    Only ``sova run`` and the dashboard call ``setup_logging()``, so every other CLI
-    command (``sova install``, ``sova uninstall``, ``sova config get``) logs through
-    this. It reproduces what ``logging.lastResort`` gave the stdlib loggers these
-    modules used before the move to structlog, in three respects:
+    Three departures from structlog's defaults (docs/architecture/sova-utils.md):
 
-    - stderr, not structlog's default stdout: a warning raised while loading config
-      (``sova config get``'s "Skipping setting ...") must not land on the stdout a
-      script reads a value from.
-    - WARNING and above, not structlog's default of every level: debug and info
-      events are for a process that opted into a level through ``setup_logging()``.
-    - a plain traceback, never frame locals: structlog's default ``ConsoleRenderer``
-      renders ``exc_info`` through rich with ``show_locals=True``, which prints every
-      local in every frame, so a failed ``settings.json`` write in
-      ``inject_agent_permissions()`` would put the file's ``env`` tokens on stderr.
-      ``lastResort`` never rendered locals; neither may this.
+    - stderr, not stdout: a warning raised while loading config must not land on the stdout a script reads
+      ``sova config get``'s value from.
+    - WARNING and above, not every level.
+    - a plain traceback, never frame locals: the default renderer prints every local of every frame, so a failed
+      ``settings.json`` write would put the file's ``env`` tokens on stderr.
 
-    ``cache_logger_on_first_use`` stays off so a logger created before
-    ``setup_logging()`` runs still picks up the configuration it installs.
+    ``cache_logger_on_first_use`` stays off, or a logger created earlier would miss what ``setup_logging()`` installs.
     """
     structlog.configure(
         processors=[
@@ -158,19 +146,9 @@ if not structlog.is_configured():
 def rotation_kwargs(max_bytes: int, backup_count: int) -> dict[str, int]:
     """Build ``setup_logging()``'s rotation kwargs from configured values.
 
-    ``ServerConfig`` already defaults these to ``10_485_760`` and ``5``, so a
-    non-positive value only ever arrives as an explicit operator setting, and
-    neither one can be honoured: ``RotatingFileHandler(maxBytes=0)`` never
-    rolls over at all, and a negative ``maxBytes`` rolls over on every single
-    record. Both are dropped so ``setup_logging()``'s own matching default
-    applies, which keeps the file bounded (the point of configuring it).
-    Overriding an explicit operator value is logged rather than done in
-    silence, so "I set 0 and it still rotates" is answerable from the log.
-
-    The server owns a project's ``.claude/sova.log`` rotation; every other
-    writer opens it with ``rotate=False`` and uses these only to roll an
-    oversized file over at its start when no server owns it (see
-    ``setup_logging()``).
+    A non-positive value is always an operator's own, and cannot be honoured: ``maxBytes=0`` never rolls over, and a
+    negative one rolls over on every record. It is dropped for the default, which keeps the file bounded, and logged, so
+    "I set 0 and it still rotates" has an answer.
     """
     kwargs: dict[str, int] = {}
     if max_bytes > 0:
@@ -230,13 +208,12 @@ def _release_rotation_locks() -> None:
 class _OwnedRotatingFileHandler(logging.handlers.RotatingFileHandler):
     """A ``RotatingFileHandler`` that rolls the file over only while this process holds its rotation lock.
 
-    Until it holds the lock it appends like a ``WatchedFileHandler``, reopening the file once another process
-    renamed it, and retries the lock without waiting at most every ``_OWNER_RETRY_S`` on a record. So the server
-    takes over rotation as soon as the previous holder (the old server during a restart handover, or a ``sova run``
-    rolling the file over at its start) releases it, and two processes never rotate one file.
+    Until then it appends like a ``WatchedFileHandler`` and retries the lock at most every ``_OWNER_RETRY_S``, so the
+    server takes over once the previous holder (the old server during a restart, a ``sova run`` rolling the file over)
+    releases it, and two processes never rotate one file.
 
-    Without ``fcntl``, or when ``flock`` fails for a reason other than contention, there is no lock to hold, and
-    this handler rotates as the single owner: only the server opens one, and every other writer then never rotates.
+    Without ``fcntl``, or when ``flock`` fails for another reason than contention, it rotates as the single owner: only
+    the server opens one, and every other writer then never rotates.
     """
 
     def __init__(self, filename: Path, *, max_bytes: int, backup_count: int) -> None:
@@ -307,12 +284,9 @@ def _roll_over(log_file: Path, backup_count: int) -> None:
 def _rotate_unowned_log(log_file: Path, max_bytes: int, backup_count: int) -> OSError | None:
     """Roll *log_file* over once when it passed *max_bytes* and no process owns its rotation; the error, if any.
 
-    For a non-rotating writer (``sova run``) of a project no server is running for: nothing else would ever bound
-    the file. Only under the rotation lock, taken without waiting, so a running server (which holds it) stays the
-    one rotation owner and two runs never rename the file under one another; the other writers' handlers reopen
-    the new file on their next record. The size is read under the lock, so a run that lost a race finds it small.
-    A non-positive limit never rolls over, as in ``RotatingFileHandler``, and without ``fcntl`` (no lock) a
-    non-rotating writer never rotates: the server is then the single owner.
+    For a ``sova run`` of a project no server is running for: nothing else would bound the file. It takes the rotation
+    lock without waiting and reads the size under it, so a running server stays the one owner and a run that lost a race
+    finds the file small. A non-positive limit never rolls over, and without ``fcntl`` only the server rotates.
     """
     if max_bytes <= 0 or backup_count <= 0 or fcntl is None:
         return None
@@ -355,24 +329,17 @@ def setup_logging(
     """Configure structlog for SOVA.
 
     Args:
-        json_output: If True, output JSON lines (for dashboard streaming).
-                     If False, output human-readable colored logs.
+        json_output: JSON lines for dashboard streaming, instead of human-readable colored logs.
         level: Minimum log level (DEBUG, INFO, WARNING, ERROR).
         log_file: Optional path to a JSON-per-line log file (e.g. .claude/sova.log).
-        max_bytes: Maximum size of log file before rotation (default 10 MB).
-        backup_count: Number of rotated log files to keep (default 5).
-        rotate: True only for the SOVA server, the rotation owner of ``.claude/sova.log`` (opt-in, guarded by a
-            test). Several processes each rolling one shared file over rename it under one another and lose lines,
-            so the server alone rotates it, and only while it holds ``<log>.rotate.lock``: it takes the lock
-            without waiting, and while another process still holds it (the previous server during a restart,
-            or a run rolling the file over) appends and retries on later records, taking over once it is free
-            (``_OwnedRotatingFileHandler``). Every other writer (the default) appends and reopens the file when
-            it was rotated (``WatchedFileHandler``), and rolls an oversized file over once at its start, by
-            ``max_bytes`` and ``backup_count``, only while no process holds that lock (no server runs for the
-            project). Without ``fcntl`` (non-POSIX) there is no lock: the server rotates as the single owner
-            and the other writers never rotate.
-        console: How a server's terminal reads (one plain sentence per thing that happened). None keeps structlog's
-            own key=value line, which the run page parses in the captured output of a ``sova run``.
+        max_bytes: Size the log file is rotated at.
+        backup_count: Number of rotated log files to keep.
+        rotate: True only for the SOVA server, the rotation owner of ``.claude/sova.log`` (guarded by a test): several
+            processes rolling over one shared file lose lines. Every other writer appends, reopens the file once it was
+            rotated, and rolls an oversized one over at its start only while no server runs (docs/server-operations.md,
+            "Log rotation").
+        console: How a server's terminal reads (one plain sentence per thing that happened). None keeps structlog's own
+            key=value line, which the run page parses in the captured output of a ``sova run``.
     """
     global _log_file_handle, _readable_handler
 

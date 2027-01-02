@@ -1,28 +1,24 @@
 """``sova finish-address``: the only writer of an /address-pr round's replies, resolutions, summary and dismissals.
 
-The agent lists the PR's findings (``--list``), verifies each at the current head and writes a dispositions file.
-``--list`` also records each finding's claim and follow-up fingerprints in this checkout's git dir, and phase 1
-applies a disposition only while its claim and thread still match that listing (``check_listed_claims()``, the
-same rule the pipeline's ``verify_decisions()`` applies): a claim edited, or a thread followed up, between the
-listing and the dispositions call stays open for re-assessment, as does a ``fixed`` or ``already_fixed``
-disposition whose evidence names no file, test or commit.
-The listing is the shared collector's (``review_threads.read_review_snapshot``, what the address-review pipeline
-reads too): every page of the threads, reviews and conversation comments, plus the reviewer handoff's entries
-GitHub does not show. A source that cannot be read in full fails the call, never a shorter list.
-Phase 1 (the default) applies it once the remote head is verified, whatever the CI state: replies to and
-resolves the verified threads and posts the ``sova-addressed`` summary (a rerun on the same head rewrites that
-summary; ``--amend-round``, after a CI fix pushed a new head, moves this round's summary to it rather than
-counting another round). Phase 2 (``--wait-ci``) is a separate call that waits on the head's checks.
-Dismissing a bot's formal review needs ``--allow-dismiss <review id>``, passing CI on the verified head and every
-finding of that review verified: an open one by its disposition, a resolved thread by a SOVA reply on it (phase 1
-posts one on a resolved thread it verifies) or its reviewer's own resolution.
+The agent lists the PR's findings (``--list``), verifies each at the current head and writes a dispositions file. The
+listing is the shared collector's (``review_threads.read_review_snapshot``) plus the reviewer handoff's entries GitHub
+does not show; a source that cannot be read in full fails the call, never a shorter list. ``--list`` also records each
+finding's claim and follow-up fingerprints in this checkout's git dir, and a disposition applies only while both still
+match (``check_listed_claims()``), so a claim edited or a thread followed up in between stays open. So does a ``fixed``
+or ``already_fixed`` disposition whose evidence names no file, test or commit.
 
-``--allow-dismiss`` only narrows the pipeline's own policy, never widens it: whoever passes it (the /address-pr
-agent chooses the ids), the command itself refuses a human review, a red or pending head, a moved head, and any
-review with a declined, unverified or person-closed finding, the same gate ``ResolveExternalReviewsStep`` applies.
+Phase 1 (the default) applies the file once the remote head is verified, whatever the CI state: it replies to and
+resolves the verified threads and posts the ``sova-addressed`` summary. A rerun on the same head rewrites that summary;
+``--amend-round``, after a CI fix pushed a new head, moves it there rather than counting another round. Phase 2
+(``--wait-ci``) waits on the head's checks.
 
-Exit codes: 0 done, 1 a write failed, the head is stale or unpushed, CI failed, or an internal error, 2 a usage
-error (a malformed file). Stdout carries one JSON object, even for an internal error; diagnostics go to stderr.
+``--allow-dismiss <review id>`` dismisses a bot's formal review. It only narrows the pipeline's own policy
+(``ResolveExternalReviewsStep``): whatever ids the agent passes, the command refuses a human review, a red, pending or
+moved head, and any review with a declined, unverified or person-closed finding. A resolved thread counts as verified by
+a SOVA reply on it (phase 1 posts one) or its reviewer's own resolution.
+
+Exit codes: 0 done, 1 a write failed, the head is stale or unpushed, CI failed, or an internal error, 2 a usage error (a
+malformed file). Stdout carries one JSON object, even for an internal error; diagnostics go to stderr.
 """
 
 from __future__ import annotations
@@ -259,10 +255,9 @@ async def _unpushed(head: str, pr_branch: str = "") -> bool:
     """True when this checkout holds a version of the PR that its remote head does not.
 
     A fix that exists only locally must not be reported as addressed at the remote head. On the PR's own branch
-    (``pr_branch``), any HEAD other than the remote head is that case unless HEAD is merely behind it: the
-    rebase before the push rewrites the branch, so after a failed force push the remote head is no ancestor of
-    HEAD, yet the fixes still exist only here. Off that branch (a detached HEAD), local commits stacked on the
-    remote head are the case. Another branch's checkout, or one that cannot be read, is not.
+    (``pr_branch``) any other HEAD counts, unless it is merely behind: after a failed force push the rebased fixes exist
+    only here, although the remote head is no ancestor of HEAD. On a detached HEAD, local commits stacked on the remote
+    head count. Another branch's checkout, or one that cannot be read, does not.
     """
     from sova.utils.shell import run
 

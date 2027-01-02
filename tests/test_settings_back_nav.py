@@ -1,10 +1,9 @@
-"""The Settings page's Back control and its browser history (#1566), run under node.
+"""The Settings page's Back control and its browser history, run under node.
 
-`back-nav.js` takes `history`, `location` and the page's `route()` as arguments, so these tests drive it against a
-small simulation of the browser's session history: `pushState` adds an entry and fires no `hashchange`, a traversal
-(Back or Forward) restores the entry's state and fires `hashchange` when the hash differs, and assigning
-`location.hash` adds an entry and fires `hashchange`. The view is what the page's own `state.layoutView()` returns
-for the hash `route()` sees, so a missing `route()` call after `pushState` shows as a stale view.
+`back-nav.js` takes `history`, `location` and the page's `route()` as arguments, so the tests drive it against a small
+simulation of session history: `pushState` adds an entry and fires no `hashchange`, a traversal restores the entry's
+state and fires `hashchange` when the hash differs, and assigning `location.hash` adds an entry and fires `hashchange`.
+A missing `route()` call after `pushState` shows as a stale view.
 """
 
 from __future__ import annotations

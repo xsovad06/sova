@@ -34,14 +34,10 @@ class ExitClassification(enum.StrEnum):
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class TerminationRecord:
-    """Provenance for a deliberate ``stop()`` call, attached to the process wrapper.
+    """Why a deliberate ``stop()`` happened, recorded when the signal is sent: at exit the sender is gone.
 
-    Recorded at the point the signal is sent (not observed at exit), since by
-    the time the exit is noticed the sender is gone. ``cause`` identifies why
-    (e.g. "manual_stop", "memory_pressure", a watchdog anomaly signal name),
-    ``requester`` identifies who asked for it (e.g. "dashboard", "watchdog"),
-    and ``signal`` is the POSIX signal number actually sent. ``detail`` carries
-    free-form context, e.g. a note that the stop escalated to SIGKILL.
+    ``cause`` is the reason ("manual_stop", "memory_pressure", a watchdog anomaly signal name), ``requester`` who asked
+    ("dashboard", "watchdog"), ``detail`` free-form context such as an escalation to SIGKILL.
     """
 
     cause: str
@@ -51,13 +47,9 @@ class TerminationRecord:
 
 
 def normalize_signal_exit(returncode: int) -> int | None:
-    """Return the signal number if *returncode* represents a signal-terminated exit.
+    """The signal number if *returncode* is a signal-terminated exit, else ``None``.
 
-    Handles both forms a caller may observe: asyncio's own convention (negative
-    return code, e.g. ``-15`` for SIGTERM) and the shell convention some wrapper
-    layers report instead (``128 + signal``, e.g. ``143`` for SIGTERM). Returns
-    ``None`` for an ordinary exit code (0 or a ``1``-``127`` application error),
-    which must never be misread as a signal.
+    Handles asyncio's form (``-15`` for SIGTERM) and the shell's (``128 + signal``, ``143``).
     """
     if returncode < 0:
         return -returncode
@@ -79,10 +71,9 @@ _ADOPTED_POLL_INTERVAL = 1.0
 class AdoptedProcess:
     """Stand-in for ``asyncio.subprocess.Process`` for a live process this server did not spawn.
 
-    A restarted server adopts an agent the previous server launched. That process is not our child, so
-    its exit code cannot be waited on: ``wait()`` polls *is_alive* and, once the process is gone, takes
-    the code from *resolve_exit_code* (derived from signals the agent left behind, not from the kernel).
-    *is_alive* must be identity-aware, so a recycled PID reads as an exit and is never signalled.
+    It is not our child, so its exit code cannot be waited on: ``wait()`` polls *is_alive*, then takes the code from
+    *resolve_exit_code* (derived from what the agent left behind). *is_alive* must be identity-aware, so a recycled PID
+    reads as an exit and is never signalled.
     """
 
     def __init__(
@@ -148,11 +139,8 @@ class _BaseAgentProcess:
     async def stop(self, timeout: float = 10.0, *, cause: str = "manual_stop", requester: str = "") -> None:
         """Terminate the process, recording why before the signal is sent.
 
-        ``cause``/``requester`` become a ``TerminationRecord`` on this wrapper
-        that ``_wait_and_finalize()`` reads once the process exits, so a
-        deliberate stop can be told apart from an external kill (OOM, `pkill`,
-        etc.) after the fact. Returns immediately with no record attached when
-        the process is already not running: there is nothing to attribute.
+        The ``TerminationRecord`` lets ``_wait_and_finalize()`` tell a deliberate stop from an external kill (OOM,
+        `pkill`). None is attached when the process is already gone.
         """
         if not self.is_running:
             return

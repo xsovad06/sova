@@ -1,10 +1,6 @@
-"""Database-backed configuration persistence for SOVA.
+"""Database-backed configuration persistence: key-value project settings with JSON values and dotted keys.
 
-Provides async CRUD functions for storing project settings in the DB
-(key-value with JSON-serialized values and dot-notation keys), plus a
-sync bridge for use inside the synchronous ``load_config()`` path.
-
-Priority chain: env vars > DB > defaults.
+Async CRUD functions, plus a sync bridge for the synchronous ``load_config()``. Priority: env vars > DB > defaults.
 """
 
 from __future__ import annotations
@@ -184,12 +180,11 @@ def merge_task_queue(stored: Sequence[Any], based_on: Sequence[Any], queue: Sequ
 async def _swap_task_queue(project_dir: Path | None, rebuild: Callable[[Any], list[Any] | None]) -> list[Any] | None:
     """Save ``rebuild(stored)`` over the stored queue only if nobody wrote it since it was read; retry otherwise.
 
-    The write is a conditional UPDATE matching the exact stored text (or an INSERT that the unique key rejects
-    when another writer created the row first), so a writer in another process (the CLI's post-merge prune, the
-    daemon, a second dashboard) can never be overwritten from a stale read: the losing writer re-reads and
-    rebuilds. ``rebuild`` gets the decoded stored value (``None`` when unset, the raw text when it is not JSON) and
-    returns the new queue, or ``None`` to write nothing. Returns what was saved, or ``None`` when nothing was. Raises
-    ``TaskQueueConflictError`` after ``_QUEUE_SWAP_ATTEMPTS`` lost rounds, and on a persistence failure.
+    The UPDATE matches the exact stored text; with no row yet it is an INSERT, which the unique key rejects when another
+    writer created the row first. So a writer in another process (the CLI's post-merge prune, the daemon, a second
+    dashboard) is never overwritten from a stale read. ``rebuild`` gets the decoded value (``None`` when unset, the raw
+    text when it is not JSON) and returns the new queue, or ``None`` to write nothing. Returns what was saved, or
+    ``None``. Raises ``TaskQueueConflictError`` after ``_QUEUE_SWAP_ATTEMPTS`` lost rounds and on a persistence failure.
     """
     from datetime import datetime, timezone
 
@@ -258,13 +253,11 @@ async def save_task_queue(
 ) -> list[int]:
     """Persist the supervisor task_queue to the DB and return what was saved.
 
-    Without ``based_on`` the stored queue is replaced outright (a deliberate full replace, such as the
-    dashboard's reorder or clear). With ``based_on``, the queue the caller read before computing ``queue``,
-    the write is rebased onto whatever is stored now (``merge_task_queue()``) and saved by compare-and-swap,
-    so a concurrent writer's change, in this process or another, is kept rather than overwritten. With
-    ``expected``, a stored queue that is not exactly that one raises ``TaskQueueConflictError`` instead. Shared by
-    the dashboard API and the daemon's queue maintenance. Raises on failure so callers can handle rollback or
-    HTTP errors.
+    Without ``based_on`` the stored queue is replaced outright (the dashboard's reorder or clear). With it, the queue
+    the caller read before computing ``queue``, the change is rebased onto what is stored now (``merge_task_queue()``)
+    and saved by compare-and-swap, so a concurrent writer's change is kept. With ``expected``, a stored queue that is
+    not exactly that one raises ``TaskQueueConflictError``. Raises on failure, so callers can roll back or answer with
+    an HTTP error.
     """
     if based_on is not None or expected is not None:
         rebuild = functools.partial(_rebuild_task_queue, queue=queue, based_on=based_on, expected=expected)
@@ -294,21 +287,19 @@ def _usable_queue(queue: Any) -> list[int]:
     return queue
 
 
-# Serializes the supervisor routes' read-modify-write of `supervisor.task_queue` in this process, so two route
-# calls do not race each other. Writers that can run in another process (the CLI's post-merge prune, the
-# daemon's maintenance) do not rely on it: they save through the compare-and-swap path (`_swap_task_queue()`),
-# which needs no lock, so it is safe to call while holding this one.
+# Serializes the supervisor routes' read-modify-write of `supervisor.task_queue` in this process. Writers that can run
+# in another one (the CLI's post-merge prune, the daemon's maintenance) save through `_swap_task_queue()` instead, which
+# needs no lock and is safe to call while holding this one.
 task_queue_lock = asyncio.Lock()
 _hidden_issues_lock = asyncio.Lock()
 
 
 async def remove_from_task_queue(project_dir: Path | None, issue_ids: Collection[int]) -> list[int]:
-    """Drop `issue_ids` from the stored `supervisor.task_queue`, keeping the order of the rest.
+    """Drop `issue_ids` from the stored `supervisor.task_queue`, keeping the order of the rest; returns those removed.
 
-    Rebuilt from the stored queue and saved by compare-and-swap (``_swap_task_queue()``), so a caller with a
-    stale view, in this process or another, can neither re-add an entry nor overwrite a concurrent edit, and
-    a read that removes nothing never writes. An entry that is not an int is left alone rather than failing
-    the prune. Returns the ids removed. Raises on a persistence failure.
+    Saved by compare-and-swap (``_swap_task_queue()``), so a caller with a stale view can neither re-add an entry nor
+    overwrite a concurrent edit. An entry that is not an int is left alone rather than failing the prune. Raises on a
+    persistence failure.
     """
     wanted = {i for i in issue_ids if type(i) is int}
     if not wanted:
@@ -370,14 +361,10 @@ async def set_issue_hidden(project_dir: Path | None, issue_number: int, *, hidde
 
 
 async def save_config_to_db(session: AsyncSession, config: dict[str, Any]) -> None:
-    """Bulk-save a flat config dict to the DB as ProjectSetting rows.
+    """Save a config dict to the DB as ProjectSetting rows under dotted keys (e.g. ``task_source.type``).
 
-    Keys use dot-notation (e.g. ``task_source.type``).  Values are
-    JSON-serialized.  Uses ``save_setting`` (upsert) so existing rows
-    are updated and new rows are inserted.
-
-    Stale keys under replaced sections are deleted: switching from Jira
-    to GitHub removes orphaned ``task_source.jira_*`` rows.
+    Stale keys of a section being saved are deleted: switching from Jira to GitHub removes the ``task_source.jira_*``
+    rows.
     """
     flat = _flatten_config_dict(config)
     section_prefixes = [f"{k}." for k, v in config.items() if isinstance(v, dict)]
@@ -495,15 +482,9 @@ def _save_within_transaction(
 
 
 def _save_config_to_db_sync(project_dir: Path, config: dict[str, Any], *, insert_only: bool = False) -> None:
-    """Sync bridge: save config dict to DB using a sync engine.
+    """Save a config dict to the DB through a sync engine, so a CLI caller needs no ``asyncio.run()``.
 
-    Follows the same pattern as ``_try_load_from_db`` to avoid
-    forcing ``asyncio.run()`` into CLI callers.
-
-    Args:
-        project_dir: Project directory containing the DB.
-        config: Nested config dict to flatten and save.
-        insert_only: When True, a key that already has a row is not overwritten (checked in the same transaction).
+    With *insert_only*, a key that already has a row is not overwritten (checked in the same transaction).
     """
     try:
         url = _sync_url_for(project_dir)
@@ -572,20 +553,16 @@ _SYNC_DRIVERNAMES = {
 # within this window (docs/database-guidelines.md, "Config Cache").
 PG_CONFIG_CACHE_TTL_S = 5.0
 
-# A SQLite database is stamped by a small settings stamp file (see ``touch_settings_stamp``), which
-# only a settings writer touches, so run output, TaskRun and cost writes to the same WAL database do
-# not invalidate the cache. A writer that never touches it (the ``sqlite3`` shell) is picked up
-# by this TTL instead.
+# A SQLite database is stamped by its settings stamp file (see ``touch_settings_stamp``), which run output and cost
+# writes leave alone. This TTL picks up a writer that never touches it (the ``sqlite3`` shell).
 SQLITE_CONFIG_CACHE_TTL_S = 60.0
 
 # Suffix of the stamp file kept beside a SQLite database (``sova.db.settings-stamp``).
 SETTINGS_STAMP_SUFFIX = ".settings-stamp"
 
-# After a failed database read, the config served in its place is reused for a window before
-# the next read attempt (one failed read per window, not one per call, during an outage). The
-# window starts at the base, doubles with each consecutive failure up to the maximum, and
-# resets on the first successful read. The base is longer than the sync connect timeout, so
-# the event loop is blocked for a small fraction of the outage rather than about half of it.
+# After a failed database read, the config served in its place is reused for a window, which doubles with each
+# consecutive failure up to the maximum. The base is longer than the sync connect timeout, so an outage blocks the event
+# loop for a small fraction of the time (docs/database-guidelines.md).
 DB_FAILURE_BACKOFF_S = 15.0
 DB_FAILURE_BACKOFF_MAX_S = 120.0
 PG_CONNECT_TIMEOUT_S = 2
@@ -759,13 +736,10 @@ def touch_settings_stamp(project_dir: Path | None) -> None:
 def config_fingerprint(project_dir: Path) -> tuple[tuple[Any, ...], float | None]:
     """A cheap staleness stamp for ``load_config(project_dir)``, plus a cache TTL (None for no limit).
 
-    Covers every input of the load that can change without this process knowing:
-    the ``SOVA_*`` environment and the settings. A SQLite database is
-    stamped by its inode (a replaced file) and its settings stamp file, never by the
-    database or its ``-wal`` sidecar: in WAL mode every run-output, TaskRun or cost write
-    changes those, which would make nearly every call on a busy server a cache miss.
-    A remote database has no file to stamp, so it returns a short TTL instead; a SQLite
-    database gets a long one as a backstop for a writer that does not touch the stamp.
+    Covers every input that can change without this process knowing: the ``SOVA_*`` environment and the settings. A
+    SQLite database is stamped by its inode (a replaced file) and its settings stamp file, never by itself or its
+    ``-wal``: every run-output or cost write changes those, so nearly every call would miss. A remote database has no
+    file to stamp and gets a short TTL; a SQLite one a long TTL, for a writer that does not touch the stamp.
     """
     env = hash(tuple(sorted((key, val) for key, val in os.environ.items() if key.upper().startswith("SOVA_"))))
     try:
@@ -895,15 +869,11 @@ def _read_setting_rows(project_dir: Path | str | None, *, flag_failure: bool) ->
 
 
 def _try_load_from_db(project_dir: Path | str | None) -> dict[str, Any] | None:
-    """Sync bridge: load config from DB if possible.
+    """Load the stored settings through the sync bridge; None when the non-DB layers must do.
 
-    Reads the database ``get_session()`` writes to (``SOVA_DATABASE_URL`` first).
-    Returns None (fallback to the non-DB layers) when:
-    - The DB file does not exist on disk
-    - The table does not exist (pre-migration DB)
-    - The DB dialect or sync driver is unsupported (logged once as an error)
-    - The DB is unreachable (flagged via ``db_read_failed()``)
-    - Any other error
+    Reads the database ``get_session()`` writes to (``SOVA_DATABASE_URL`` first). None covers a missing file or table,
+    an unsupported dialect or driver (logged once), an unreachable database (flagged through ``db_read_failed()``) and
+    any other error.
     """
     rows = _read_setting_rows(project_dir, flag_failure=True)
     if not rows:

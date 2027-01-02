@@ -1355,12 +1355,10 @@ def _codex_parser_for_api_key(rt: AgentRuntime, api_key: str | None) -> StreamPa
 
 
 class TestNoModelProbeOnSpawnHotPath:
-    """Enumeration must never run at spawn time (issue #1038 acceptance criterion).
+    """Enumeration must never run at spawn time.
 
-    ``_probe_models()`` spawns subprocesses (and for Aider reaches the layer-2
-    provider), so a probe on the spawn path would add latency and a hang
-    surface to every agent launch. The probe is patched to raise rather than
-    merely counted, so a regression fails loudly instead of silently.
+    ``_probe_models()`` spawns subprocesses, so a probe there would add latency and a hang surface to every agent
+    launch. It is patched to raise rather than counted, so a regression fails loudly.
     """
 
     @staticmethod
@@ -1388,10 +1386,8 @@ class TestNoModelProbeOnSpawnHotPath:
         spy.assert_not_called()
 
 
-# CodexRuntime spawns through the shared _spawn_agent_process() and _check_cli_available() in sova.ipc.runtime, and
-# codex_runtime.py itself imports neither shutil nor create_subprocess_exec. The process-spawning and
-# ``shutil.which`` patches in the Codex classes below therefore target sova.ipc.runtime, the module that makes
-# the call; the probes and builders that moved are patched on sova.ipc.codex_runtime.
+# CodexRuntime spawns through _spawn_agent_process() and _check_cli_available() in sova.ipc.runtime, so the process and
+# ``shutil.which`` patches below target that module; the probes and builders are patched on sova.ipc.codex_runtime.
 class TestCodexRuntime:
     @pytest.fixture(autouse=True)
     def _default_no_stdin_probe(self):
@@ -1662,15 +1658,9 @@ class TestCodexRuntime:
             await rt.spawn("secret prompt text", tmp_path, max_budget_usd=Decimal("5.00"))
 
         mock_exec.assert_not_called()
-        # Pin the workflow-boundary classification: a step catches this as a
-        # bare RuntimeError and stringifies it into StepResult.error, so
-        # whatever string classify_error()/is_configuration_failure() scans
-        # is this message, not the ConfigurationError type. Without a
-        # configuration-pattern token in it, it would silently reclassify as
-        # the generic LLMInvocationError. Must also NOT be a billing failure:
-        # no retry or fallback-model hop changes whether Codex can enforce a
-        # budget cap, so it must never walk agent.fallback_models the way an
-        # actual billing error does (issue #1128 review).
+        # A step catches this as a bare RuntimeError and classifies its text, so the message must carry a
+        # configuration-pattern token. It must not read as a billing failure: no retry or fallback model changes whether
+        # Codex can enforce a budget cap.
         from sova.llm.errors import LLMInvocationError, classify_error, is_billing_failure, is_configuration_failure
 
         detail = str(exc_info.value)

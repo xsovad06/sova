@@ -1,10 +1,6 @@
-"""Step: Rearrange commits. Reorganize branch history into clean, logical commits.
+"""Step: Rearrange commits. Folds the review fixes into logical commits, in place of CommitStep for address-review.
 
-For Claude, invokes /rearrange-commits in the working directory so review fixes
-are folded into logical commits. For Codex, SOVA amends the PR tip from its host
-process because the coding agent cannot write shared Git metadata.
-
-Used in the address-review pipeline in place of CommitStep.
+Claude runs /rearrange-commits. For Codex, whose agent cannot write shared Git metadata, SOVA amends the PR tip itself.
 """
 
 from __future__ import annotations
@@ -256,10 +252,9 @@ class RearrangeCommitsStep(BaseStep):
     ) -> tuple[bool | None, tuple[str, ...] | None, bool]:
         """Abort an am, rebase, merge, cherry-pick or revert the agent left running.
 
-        Returns ``(aborted, failed_command, edits_unsaved)``: aborted is None when nothing was running and
-        False on a failure, failed_command is the abort that failed or was refused, and edits_unsaved is
-        True when the abort was refused because the tracked edits it would discard could not be saved to
-        *edits_ref* (an abort that cannot be undone never runs without a copy of what it resets).
+        Returns ``(aborted, failed_command, edits_unsaved)``; aborted is None when nothing was running. An abort that
+        cannot be undone never runs without a copy of what it resets: when the tracked edits could not be saved to
+        *edits_ref* it is refused, and edits_unsaved is True.
         """
         running = await cls._operations_in_progress(cwd)
         if not running:
@@ -315,22 +310,17 @@ class RearrangeCommitsStep(BaseStep):
     async def _restore_head(cls, cwd: Path, start: _Position, base_branch: str) -> _Restore:
         """Move the branch back to where it was before /rearrange-commits died part way.
 
-        The command commits a WIP snapshot and soft-resets to the fork point before
-        recommitting, so an agent that dies in between (a network error, a timeout, a
-        cancellation) leaves the branch on a base commit with all the PR's work
-        uncommitted, and every later run sees a branch that diverged from its remote.
-        A rebase, merge, cherry-pick, revert or am session the agent left running is aborted first:
-        that resets tracked files to the commit the operation started from (the WIP snapshot), so an
-        edit made mid-operation is first saved to ``<_RECOVERY_REF_PREFIX>/<tag>/edits``, and the abort is
-        refused when that save fails. A branch that
-        is intact (no operation was running, still on its ref, with commits ahead of the base) is left
-        alone, since the rearranged history is worth keeping. Otherwise the agent's HEAD is saved to
-        ``<_RECOVERY_REF_PREFIX>/<tag>/attempt``, and when HEAD is no longer on the recorded branch (the agent
-        checked out the backup branch, or detached) that branch is moved back and re-attached explicitly,
-        so the reset never moves the backup branch. Only the abort touches working tree files;
-        re-attaching and the final mixed reset leave them alone, and the backup branch is kept.
+        The command makes a WIP snapshot and soft-resets to the fork point before recommitting, so an agent that dies in
+        between leaves the branch on a base commit with all the PR's work uncommitted. An operation it left running is
+        aborted first, after saving edits made during it to ``<_RECOVERY_REF_PREFIX>/<tag>/edits``; without that copy
+        the abort is refused.
 
-        Fails closed: an OSError from git (an unusable worktree) is a failed restore, never raised.
+        An intact branch (nothing running, still on its ref, commits ahead of the base) is left alone. Otherwise the
+        agent's HEAD is saved to ``.../<tag>/attempt``, and a HEAD on another branch is re-attached to the recorded one
+        first, so the reset never moves the backup branch. Only the abort touches working tree files.
+
+        Fails closed: an OSError from git is a failed restore, never raised
+        (docs/architecture/command-rearrange-commits-recovery.md).
         """
         try:
             return await cls._restore_head_unguarded(cwd, start, base_branch)
@@ -342,11 +332,9 @@ class RearrangeCommitsStep(BaseStep):
     async def _save_operation_edits(cwd: Path, edits_ref: str) -> bool:
         """Save tracked-file edits to *edits_ref* before an abort hard-resets them.
 
-        An agent that edited a file after an interactive rebase stopped (splitting a commit, say) would lose
-        that edit to `rebase --abort`. The snapshot is built in a throwaway copy of the index (`add -u`, then
-        `write-tree` and `commit-tree`), so it touches neither the real index nor the stash stack every
-        worktree shares, and it works while the index holds unresolved conflicts, where `git stash create`
-        refuses. Returns True when the edits are saved or there are none, False when saving failed.
+        An edit made after an interactive rebase stopped would be lost to `rebase --abort`. The snapshot is built in a
+        throwaway copy of the index, so it touches neither the real one nor the stash every worktree shares, and it
+        works with unresolved conflicts, where `git stash create` refuses. True also when there was nothing to save.
         """
         index = await run("git", "rev-parse", "--git-path", "index", cwd=cwd)
         head_tree = await run("git", "rev-parse", "HEAD^{tree}", cwd=cwd)
@@ -482,10 +470,8 @@ class RearrangeCommitsStep(BaseStep):
         if has_uncommitted:
             return GateCheckResult(passed=False, reason="Uncommitted changes remain after rearranging")
 
-        # --untracked-files=all forces one line per untracked file rather than
-        # collapsing a wholly-untracked directory (e.g. a fresh `.agents/skills/`
-        # mirror in a project that doesn't track it) into a single parent-level
-        # line that _IGNORABLE_UNTRACKED_RE's per-directory prefixes can't match.
+        # One line per untracked file: a wholly untracked directory would collapse into a parent-level line that
+        # _IGNORABLE_UNTRACKED_RE's per-directory prefixes cannot match.
         status_result = await run("git", "status", "--porcelain", "--untracked-files=all", cwd=ctx.working_dir)
         if not status_result.success:
             return GateCheckResult(passed=False, reason="git status failed")

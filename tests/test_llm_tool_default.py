@@ -1,9 +1,7 @@
 """A model call is tool-free unless its caller opts in with ``tools=True``.
 
-``invoke()`` used to default to a tool-enabled turn, so every new caller had to remember to ask for
-isolation. The default is now the safe one, and the only caller that needs tools, the default
-``invoke_command()`` (slash commands, which run in the checkout with the project's commands loaded),
-opts in explicitly.
+The default was the other way round, so every new caller had to remember isolation. Only the default
+``invoke_command()`` (slash commands, which run in the checkout) needs tools and opts in.
 """
 
 from __future__ import annotations

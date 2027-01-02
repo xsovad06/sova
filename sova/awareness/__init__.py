@@ -43,13 +43,8 @@ def create_providers(config: AwarenessConfig) -> list[AwarenessProvider]:
 
 def _auto_register() -> None:
     """Register built-in providers. Called on first import."""
-    # Providers self-register when their modules are imported.
-    # Import them here so the registry is populated by the time
-    # create_providers() is called.  Each provider module calls
-    # register_provider() at module scope.
-    #
-    # Providers that depend on optional dependencies (e.g., google-api-python-client)
-    # catch ImportError and skip registration, so the base package always imports cleanly.
+    # Providers self-register when their module is imported, so they are imported here, before create_providers() needs
+    # the registry. One with a missing optional dependency skips its registration.
     import importlib
 
     _BUILTIN_PROVIDERS = (

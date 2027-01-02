@@ -1,10 +1,7 @@
 """Guards against .agents/skills/ drifting from commands/*.md and skills/*.
 
-Mirrors tests/test_command_render_drift.py for .claude/commands/: the
-rendered tree under .agents/skills/ is a checked-in build artifact
-(mechanically derived from commands/*.md and skills/*, per issue #1123), and
-a later `sova commands sync` would overwrite drift silently and leave the
-checkout dirty. These tests fail with an instruction to run
+Like tests/test_command_render_drift.py for .claude/commands/: the rendered tree is a checked-in build artifact, and a
+later `sova commands sync` would overwrite drift silently and leave the checkout dirty. These tests name
 `make skills-render` rather than regenerating anything themselves.
 """
 
@@ -33,23 +30,14 @@ assert _RENDERED_DIR is not None
 
 _RERUN = "Run `make skills-render` and commit the result."
 
-# Pre-existing, independently-maintained content under plain names (e.g.
-# testing-patterns, database-patterns) is deliberately not SOVA-managed and
-# must not be touched by this guard. A command-derived entry is always
-# prefixed; a standalone one (e.g. design-taste, issue-template) is managed
-# too but installs bare, so "managed" can no longer be read off the name
-# alone (issue #1136) and must come from the manifest instead.
+# Hand-authored content under plain names is not SOVA-managed and must not be touched here. A command-derived entry is
+# always prefixed; a standalone one (design-taste, issue-template) is managed too but installs bare, so "managed" comes
+# from the manifest, not from the name.
 _MANAGED_PREFIX = SKILL_NAME_PREFIX
 
-# Hand-authored content that predates this renderer and is never produced by
-# it. dashboard-design/database-patterns/visual-audit have no skills/
-# counterpart at all; testing-patterns does, but materialize_combined_skill_
-# sources() deliberately skips the generic standalone render in favor of
-# this repo's own more specific hand-authored copy already occupying that
-# bare name (see that function's docstring and _SKIPPED_STANDALONE below).
-# Pinned explicitly, rather than inferred from the manifest or the on-disk
-# tree, so a directory that is neither rendered nor explicitly listed here
-# fails this guard instead of being silently accepted either way.
+# Hand-authored content this renderer never produces. Only testing-patterns has a skills/ counterpart, which
+# materialize_combined_skill_sources() skips in favor of this more specific copy (_SKIPPED_STANDALONE below). Pinned
+# explicitly, so a directory that is neither rendered nor listed here fails instead of being silently accepted.
 _HAND_AUTHORED = frozenset({"dashboard-design", "database-patterns", "testing-patterns", "visual-audit"})
 # Standalone skills (from skills/) whose generic render is skipped at this
 # repo's own target because a _HAND_AUTHORED entry already occupies that bare
@@ -60,12 +48,9 @@ _SKIPPED_STANDALONE = frozenset({"testing-patterns"})
 def _checked_in_managed_names() -> set[str]:
     """Directory names the checked-in manifest marks as SOVA-managed, bare or prefixed alike.
 
-    Used only to scope *which* files a content-level check (placeholders,
-    duplicate names, ...) should look at, never to define what "managed"
-    itself means: that must come from an independent source (see
-    ``_expected_managed_names()``), or a manifest entry a rendering bug
-    silently drops would change both the render output and the expectation
-    together, and this guard would never notice (issue #1136 finding).
+    Only scopes *which* files a content-level check looks at. What "managed" means comes from
+    ``_expected_managed_names()``: an entry a rendering bug drops would otherwise change the output and the expectation
+    together.
     """
     manifest = json.loads((_RENDERED_DIR / MANIFEST_FILENAME).read_text(encoding="utf-8"))
     return {name.removesuffix("/SKILL.md") for name in manifest["commands"]}
@@ -74,12 +59,8 @@ def _checked_in_managed_names() -> set[str]:
 def _expected_managed_names() -> set[str]:
     """The managed name set, derived independently of the rendered manifest under test.
 
-    Prefixed names come from re-rendering the canonical commands directly
-    (the same call ``render_self_skills()`` makes internally); bare names
-    come from listing ``skills/`` and excluding the entries known to be
-    skipped in favor of this repo's own hand-authored content. Neither
-    source reads the checked-in manifest, so a manifest entry dropped by a
-    rendering bug fails this guard instead of silently redefining it.
+    Prefixed names come from re-rendering the canonical commands, bare ones from listing ``skills/`` without the entries
+    skipped in favor of hand-authored content. So an entry dropped by a rendering bug fails this guard.
     """
     prefixed = {
         f"{SKILL_NAME_PREFIX}{name}"
@@ -138,12 +119,8 @@ class TestNoDrift:
 class TestNoUnrenderedPlaceholders:
     """A placeholder that survives into the rendered tree reaches agents verbatim.
 
-    Mirrors ``tests/test_command_render_drift.py``'s ``TestNoUnrenderedPlaceholders``
-    for ``commands/``: the ``skills/`` source tree render_self_skills() also
-    renders (via ``materialize_combined_skill_sources()``) had no equivalent
-    guard, so a placeholder like ``{{ project_name }}`` could resolve to a
-    silently-wrong fallback (or, for a genuinely new placeholder, ship
-    unrendered) with nothing to catch it.
+    The ``skills/`` source tree is rendered too, so a ``{{ project_name }}`` there could resolve to a silently wrong
+    fallback or ship unrendered.
     """
 
     def test_no_rendered_skill_has_a_placeholder(self) -> None:
@@ -192,13 +169,10 @@ class TestRenderedTreeShape:
         assert not links, f"rendered skills must be regular files, found symlinks: {links}"
 
     def test_frontmatter_name_matches_directory_name(self) -> None:
-        """A dir/frontmatter mismatch is exactly the collision the sova- prefix (or, for a
-        standalone skill, the bare name itself) exists to prevent.
+        """A dir/frontmatter mismatch is exactly the collision the sova- prefix or the bare name exists to prevent.
 
-        A runtime that keys skills by the declared ``name:`` rather than the
-        directory would otherwise see two differently-named-on-disk packages
-        (e.g. a command-derived ``sova-foo`` and a pre-existing hand-authored
-        ``foo``) collapse onto the same identity.
+        A runtime that keys skills by the declared ``name:`` would see two packages on disk (a command-derived
+        ``sova-foo`` and a hand-authored ``foo``) as one.
         """
         mismatches = []
         for skill_md in sorted(_RENDERED_DIR.glob("*/SKILL.md")):
@@ -224,13 +198,9 @@ class TestRenderedTreeShape:
         assert not duplicates, duplicates
 
 
-# .claude/skills/ has no render step of its own (make skills-render only regenerates
-# .agents/skills/, per the Makefile), so a distributable skill with no SOVA-specific
-# override must stay byte-identical to skills/ by hand. issue-template and
-# testing-patterns are deliberate SOVA-specific variants (see
-# tests/test_issue_template_skill.py and .claude/rules/workflow.md) and are excluded
-# here on purpose, not because they're hand-authored like dashboard-design/
-# database-patterns/visual-audit above.
+# .claude/skills/ has no render step, so a distributable skill with no SOVA-specific override must stay byte-identical
+# to skills/ by hand. issue-template and testing-patterns are deliberate variants (.claude/rules/workflow.md) and left
+# out on purpose.
 _CLAUDE_SKILLS_DIR = _ROOT / ".claude" / "skills"
 _IDENTICAL_CLAUDE_SKILLS = frozenset({"design-taste"})
 
@@ -238,10 +208,8 @@ _IDENTICAL_CLAUDE_SKILLS = frozenset({"design-taste"})
 class TestClaudeSkillsNoDrift:
     """.claude/skills/ entries with no SOVA-specific override must mirror skills/ exactly.
 
-    Unlike .agents/skills/, there is no manifest and no render step here, so this is the
-    only thing standing between skills/<name>/SKILL.md and silent drift in the Claude Code
-    copy (issue #1136 finding; CodeRabbit never reviews .claude/** either, so nothing else
-    would catch it).
+    There is no manifest or render step here and CodeRabbit never reviews .claude/, so nothing else catches silent
+    drift.
     """
 
     @pytest.mark.parametrize("name", sorted(_IDENTICAL_CLAUDE_SKILLS))

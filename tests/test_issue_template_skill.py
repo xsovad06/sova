@@ -1,14 +1,8 @@
-"""Tests for the issue-template skill.
+"""Tests for the issue-template skill: the bodies it tells an agent to write must clear the triage quality gate.
 
-The skill's only job is to emit an issue body that clears the triage quality
-gate without enrichment, so these tests score the templates the skill ships
-with the real ``compute_quality_score()`` and parse them with the real
-``parse_dependencies()``. If either function's contract changes, the templates
-fail here rather than silently degrading every issue written with the skill.
-
-Convention: every fenced ``markdown`` block in a SKILL.md is treated as a body
-the skill tells the agent to produce, so all of them must score 8/8. Blocks
-that deliberately show a wrong body must use a different fence tag.
+The templates are scored with the real ``compute_quality_score()`` and parsed with the real ``parse_dependencies()``.
+Every fenced ``markdown`` block in a SKILL.md counts as such a body and must score 8/8; a block that shows a wrong one
+must use a different fence tag.
 """
 
 from __future__ import annotations

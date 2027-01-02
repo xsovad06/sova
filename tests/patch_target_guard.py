@@ -1,26 +1,21 @@
-"""Runtime guard for stale patch targets (issue #1213), the dynamic half of ``tests/test_patch_targets.py``.
+"""Runtime guard for stale patch targets, the dynamic half of ``tests/test_patch_targets.py``.
 
-``load_config``, ``get_session`` and ``invalidate_config_cache`` are bound at module scope in the modules that use
-them. Patching the name on its source module (``sova.config.loader``, ``sova.db.session``) then replaces a name
-those modules no longer read, and the code under test silently runs the real function. A static scan of a test
-file's imports cannot see this when the test reaches the module indirectly (a ``CliRunner`` on the CLI app, the ASGI
-app, a scheduler fixture), so this plugin checks it while the tests run.
+Modules bind ``load_config``, ``get_session`` and ``invalidate_config_cache`` at module scope, so patching the name on
+its source module replaces a name they no longer read, and the code under test silently runs the real function. A static
+scan cannot see this when the test reaches the module indirectly (a ``CliRunner``, the ASGI app, a scheduler fixture).
 
-Every ``sova`` module is imported once per session, before the first test, and every module-scope binding of a
-guarded name is wrapped, so the coverage does not depend on which test happens to import a module first (under
-xdist that order depends on the sharding). A call through a wrapper is an offence when:
+Every ``sova`` module is imported once before the first test and every module-scope binding of a guarded name is
+wrapped, so the coverage does not depend on the order of tests. A call through a wrapper is an offence when:
 
-- the *source* attribute is replaced (by a mock or any other object): the test patched the source, but the code under
-  test read its own binding. A test that does this on purpose, because the code under test imports the name lazily,
-  opts out with ``@pytest.mark.source_patch("<name>", "<reason>")``;
-- for ``load_config``, another module's binding is replaced at that moment: the test stubbed the config for one
-  module on the path and the next one read the real config. Before the hoist one source patch covered every caller;
-  a test that migrated it must patch each binding the path reaches. A test that stubs one module and wants the real
-  config for the rest opts out with ``@pytest.mark.partial_patch("load_config", "<reason>")``.
+- the *source* attribute is replaced: the test patched the source, but the code read its own binding. A test that does
+  this on purpose, because the code imports the name lazily, opts out with
+  ``@pytest.mark.source_patch("<name>", "<reason>")``;
+- for ``load_config``, another module's binding is replaced at that moment: the config was stubbed for one module on the
+  path and the next one read the real one. Patch each binding the path reaches; a test that wants the real config for
+  the rest opts out with ``@pytest.mark.partial_patch("load_config", "<reason>")``.
 
-The offence is recorded and the test fails in teardown, so a broad ``except`` in the code under test cannot swallow
-it. After every fixture has torn down, a binding still holding a mock (a module first imported, or re-imported, while
-the source was patched binds the mock for good) fails the test and is restored, so it cannot leak into later tests.
+The test then fails in teardown, so a broad ``except`` in the code under test cannot swallow it. A binding still holding
+a mock after every fixture has torn down fails the test too and is restored, so it cannot leak into later tests.
 """
 
 from __future__ import annotations

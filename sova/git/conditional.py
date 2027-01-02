@@ -1,19 +1,17 @@
 """Conditional GitHub REST reads: has this list changed since the last look?
 
-``ConditionalProbe`` keeps the ETag of each endpoint it has read and asks again with ``If-None-Match``. GitHub
-answers an unchanged list with 304 Not Modified, which does not count against the rate limit, so a short probe
-interval costs nothing while nothing changes.
+``ConditionalProbe`` asks with the ETag of its last read. An unchanged list answers 304, which does not count against
+the rate limit, so a short interval costs nothing.
 
-The answer has four states, never a boolean: a failed probe must not look like "unchanged" (it would hide a
-change) or like "changed" (it would refetch every list on an outage). A failed probe keeps the stored ETag, so
-the next one asks the same question again.
+The answer has four states, never a boolean: a failed probe must not look like "unchanged" (it would hide a change) or
+like "changed" (it would refetch every list on an outage). It keeps the stored ETag, so the next probe asks the same
+question.
 
-A 200's new ETag stays pending until the caller ``commit()``s it, once it has acted on the change (invalidated the
-caches). A caller cancelled or failing in between never commits, so the next probe answers CHANGED again instead
-of a 304 that would hide the change for good.
+A new ETag stays pending until the caller ``commit()``s it, once it has acted on the change. A caller cancelled in
+between never commits, so the next probe answers CHANGED again instead of a 304 that would hide the change for good.
 
-``gh api`` exits non-zero on a 304 (``gh: HTTP 304``), so the outcome is read from the HTTP status line that
-``--include`` prints, never from the exit code alone.
+``gh api`` exits non-zero on a 304, so the outcome is read from the status line ``--include`` prints, never from the
+exit code alone.
 """
 
 from __future__ import annotations

@@ -56,10 +56,7 @@ log = get_logger(component="ipc.runtime")
 _VERSION_CHECK_TIMEOUT = 5.0
 _SUBPROCESS_LINE_LIMIT = 10 * 1024 * 1024  # 10 MB: agent JSON lines can exceed 64 KB default
 
-# Provider-neutral guardrails shared by every headless runtime: pipeline
-# boundary, quoted text as data, literal execution of SOVA's own commands,
-# worktree conflict recovery, the no-background-waiting contract, the pytest
-# worker rule, and output discipline. None of this text assumes a specific CLI.
+# Guardrails shared by every headless runtime; nothing here may assume a specific CLI.
 _HEADLESS_PREAMBLE_CORE = (
     "[HEADLESS MODE] You are running as an autonomous agent with no "
     "human operator. Do not ask for confirmation or pose questions. "
@@ -120,10 +117,9 @@ _HEADLESS_PREAMBLE_EXECUTE_SUFFIX = "Execute the following instruction exactly a
 # ClaudeCodeRuntime's preamble: the shared core plus the Claude Code-only tail.
 _HEADLESS_PREAMBLE = _HEADLESS_PREAMBLE_CORE + _HEADLESS_PREAMBLE_CLAUDE_TAIL + _HEADLESS_PREAMBLE_EXECUTE_SUFFIX
 
-# Intra-package API for sova.ipc.codex_runtime (underscore-prefixed on purpose, not public):
-# _HEADLESS_PREAMBLE_CORE, _HEADLESS_PREAMBLE_EXECUTE_SUFFIX, _VERSION_CHECK_TIMEOUT, _check_cli_available,
-# _inject_agent_marker and _spawn_agent_process. Rename or change one and update codex_runtime.py in the same
-# change. The Codex preamble itself (core plus suffix, no Claude-specific tail) lives in codex_runtime.py.
+# Intra-package API for sova.ipc.codex_runtime, underscore-prefixed on purpose: _HEADLESS_PREAMBLE_CORE,
+# _HEADLESS_PREAMBLE_EXECUTE_SUFFIX, _VERSION_CHECK_TIMEOUT, _check_cli_available, _inject_agent_marker and
+# _spawn_agent_process. Change one and update codex_runtime.py in the same change.
 
 
 _SOVA_AGENT_ENV_KEY = "SOVA_AGENT_RUN"
@@ -135,17 +131,10 @@ def _inject_agent_marker(
     extra_scrub: Iterable[str] = (),
     extra_env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """Build the child environment for a spawned agent.
+    """Build the child environment for a spawned agent; every spawn path in this module goes through here.
 
-    Scrubs inherited provider-routing and parent-session variables (see
-    ``sova.utils.env``) and sets SOVA_AGENT_RUN=1 so benchmark hooks skip
-    logging. Every spawn path in this module routes through here.
-
-    ``extra_scrub`` removes additional variables for this spawn only (e.g. a
-    cross-provider credential that must never reach this particular runtime).
-    ``extra_env`` is merged in after scrubbing, so it can re-admit a variable
-    this spawn explicitly wants (e.g. ``CodexRuntime`` re-injecting
-    ``CODEX_API_KEY``, which ``SCRUBBED_VARS`` strips by default) without
+    SOVA_AGENT_RUN=1 makes benchmark hooks skip logging. ``extra_scrub`` removes more variables for this spawn only.
+    ``extra_env`` is merged in after scrubbing, so it re-admits a variable (``CODEX_API_KEY`` for Codex) without
     reopening it for every other runtime.
     """
     merged = scrub_agent_env(env, passthrough=configured_passthrough(), extra_scrub=extra_scrub)
@@ -208,25 +197,11 @@ async def _spawn_agent_process(
     extra_env: Mapping[str, str] | None = None,
     stdin_payload: str | None = None,
 ) -> AgentProcess | FileAgentProcess:
-    """Spawn ``args`` in the scrubbed agent environment.
+    """Spawn ``args`` in the scrubbed agent environment, with output to files under ``output_dir`` or to pipes.
 
-    Redirects stdout/stderr to files when ``output_dir`` is set, otherwise
-    pipes them for streaming. Every runtime spawn path funnels through here,
-    so ``start_new_session=True`` (see the subprocess isolation note in
-    ``.claude/rules/architecture.md``) cannot be omitted by one of them.
-
-    ``extra_scrub``/``extra_env`` are per-spawn overrides layered on top of
-    the shared scrub; see ``_inject_agent_marker()``.
-
-    ``stdin_payload``, when set, is written to the child's stdin and the
-    pipe is then closed (EOF), instead of the default of inheriting this
-    process's stdin. ``ClaudeCodeRuntime.spawn()`` always sets it (the
-    prompt, since the Claude CLI reads it from stdin rather than argv);
-    ``CodexRuntime.spawn()`` sets it only when
-    ``_probe_codex_stdin_prompt_support()`` confirms the installed CLI reads
-    an omitted PROMPT from stdin, and otherwise leaves it ``None`` to keep
-    the prompt on argv. Every other caller leaves it ``None`` and keeps
-    inheriting stdin unchanged.
+    Every runtime spawn path goes through here, so none can omit ``start_new_session=True``
+    (docs/architecture/subprocess-own-session.md). ``extra_scrub`` and ``extra_env`` are ``_inject_agent_marker()``'s.
+    ``stdin_payload`` is written to the child's stdin, which is then closed; ``None`` inherits this process's stdin.
     """
     agent_env = _inject_agent_marker(env, extra_scrub=extra_scrub, extra_env=extra_env)
 
@@ -329,31 +304,17 @@ def claude_managed_hook_files(
 # something that needs reactive-TTL treatment the way a negative probe does.
 _RUNTIME_MODEL_CACHE_TTL = 1800.0
 
-# Matches _UNAVAILABLE_TTL_SECONDS in sova/llm/client.py, and for the same
-# reason: "unavailable" is a reactive negative, not a stable fact about the
-# deployment, so it has to expire fast enough that a `claude login` or a CLI
-# install done mid-session is picked up without restarting the process.
-# There is no clear_enumeration() equivalent for this per-instance cache, so
-# a negative pinned for the positive TTL would be unfixable for half an hour.
+# Matches _UNAVAILABLE_TTL_SECONDS in sova/llm/client.py: "unavailable" must expire fast enough that a `claude login` or
+# a CLI install done mid-session is picked up. Nothing else clears this per-instance cache.
 _RUNTIME_MODEL_UNAVAILABLE_TTL = 300.0
 
 
 class _RuntimeModelCache:
     """Per-instance, single-flighted cache for ``AgentRuntime.list_available_models()``.
 
-    Mirrors ``sova.llm.client.cached_enumeration()``'s check-cache /
-    take-lock / re-check / compute / store sequence, scoped to one runtime
-    instance rather than a module-level identity map: every ``AgentRuntime``
-    concrete class is already a process-wide singleton via ``get_runtime()``,
-    so caching on ``self`` gives the same effect as keying a shared cache by
-    runtime identity, without introducing a second global registry.
-
-    Caches ``None`` (unavailable) too, not just a real answer, so a missing
-    or unauthenticated CLI is not re-probed on every call, but only for the
-    much shorter ``_RUNTIME_MODEL_UNAVAILABLE_TTL``: pinning it for the full
-    positive TTL would reproduce exactly what ``cached_enumeration()``
-    refuses to do when its own ``compute`` returns ``None`` (serve the
-    fallback without caching it, so the next call retries).
+    Works like ``sova.llm.client.cached_enumeration()``, on the instance because every runtime is a process-wide
+    singleton. ``None`` (unavailable) is cached too, so a missing CLI is not probed on every call, but only for the much
+    shorter ``_RUNTIME_MODEL_UNAVAILABLE_TTL``.
     """
 
     def __init__(self) -> None:
@@ -363,13 +324,7 @@ class _RuntimeModelCache:
         self._lock = asyncio.Lock()
 
     def peek(self) -> list[str] | None:
-        """Return the live cached catalog, or ``None`` for a miss, an expired entry, or a cached unavailable answer.
-
-        The read-only, never-computing view ``AgentRuntime.cached_models()``
-        needs. Public so that caller does not reach into ``_cached()``: a
-        ``# noqa`` for the private access there was itself rejected by
-        SonarCloud's suppression-comment syntax rule (S7632).
-        """
+        """The live cached catalog; ``None`` for a miss, an expired entry, or a cached unavailable answer."""
         _hit, value = self._cached()
         return value
 
@@ -401,13 +356,9 @@ class _RuntimeModelCache:
 
 
 class StreamParser(Protocol):
-    """A stateful parser scoped to one spawned process's output stream.
+    """A stateful parser scoped to one spawned process's output stream (``CodexStreamParser`` is one).
 
-    Matches ``CodexStreamParser.parse_line``'s shape exactly, so that class
-    satisfies this protocol without any adapter. A runtime whose output
-    format needs per-process state (a thread/session id, a terminal-event
-    latch) implements ``AgentRuntime.create_stream_parser()`` to hand the
-    caller a fresh instance instead of parsing through a shared one.
+    A runtime whose output needs per-process state returns a fresh one from ``AgentRuntime.create_stream_parser()``.
     """
 
     def parse_line(self, line: str) -> StreamEvent | None: ...
@@ -416,10 +367,8 @@ class StreamParser(Protocol):
 class AgentRuntime(ABC):
     """Abstract interface for coding agent backends.
 
-    Each runtime knows how to spawn a coding agent process that reads files,
-    edits code, runs tests, and creates commits. Different from the LLM
-    provider layer (which handles prompt -> response), this is a full
-    autonomous coding agent.
+    Unlike the LLM provider layer (prompt to response), a runtime spawns a full autonomous agent that edits files, runs
+    tests and creates commits.
     """
 
     def __init__(self) -> None:
@@ -428,12 +377,8 @@ class AgentRuntime(ABC):
     def _models_cache(self) -> _RuntimeModelCache:
         """Return this instance's model cache, creating it on first use.
 
-        Lazy rather than relying on ``__init__`` alone: this ABC had no
-        ``__init__`` before model enumeration existed, so a subclass that
-        defines its own without calling ``super().__init__()`` (every
-        in-repo one had to be amended for exactly this, and ``set_runtime()``
-        accepts out-of-tree runtimes) would otherwise raise
-        ``AttributeError`` the first time anything asked it for models.
+        Lazy, because ``set_runtime()`` accepts out-of-tree runtimes: one whose ``__init__`` does not call
+        ``super().__init__()`` would raise ``AttributeError`` when asked for models.
         """
         cache = getattr(self, "_model_cache", None)
         if cache is None:
@@ -451,25 +396,12 @@ class AgentRuntime(ABC):
     def enforces_budget_cap(self) -> bool:
         """Whether this runtime's CLI enforces ``spawn(max_budget_usd=...)`` itself.
 
-        The runtime-side counterpart of
-        ``ProviderCapabilities.supports_budget_cap``: a caller that passes a
-        remaining-budget figure (every pipeline step passes ``max_budget -
-        ctx.cost_usd``) needs to know whether the spawned process will honour
-        it or merely log that it cannot. Defaults to False, the conservative
-        answer, so a new runtime is treated as unable to cap until it proves
-        otherwise; ``sova.core.agent_dispatch`` refuses to spawn such a
-        runtime once the remaining budget is non-positive, which is the only
-        enforcement point left for it.
+        False by default, so a new runtime counts as unable to cap until it proves otherwise;
+        ``sova.core.agent_dispatch`` then refuses to spawn it once the remaining budget is non-positive.
 
-        ``CodexRuntime`` layers a second, stricter gate on top of this one
-        rather than through it: it rejects *any* non-``None``
-        ``max_budget_usd`` (not just an already-exhausted one) unless
-        ``codex.allow_unenforced_budget`` is explicitly set, inside its own
-        ``spawn()``. That extra gate and this property's False default must
-        not drift apart: if a future runtime needs the same "opt in or
-        refuse" behavior, prefer adding it here (and to
-        ``_raise_if_budget_cap_unsupported()``) rather than duplicating
-        another one-off check inside that runtime's own ``spawn()``.
+        ``CodexRuntime`` is stricter in its own ``spawn()``: it refuses any budget unless
+        ``codex.allow_unenforced_budget`` is set. A second runtime that needs the same should get it here and in
+        ``_raise_if_budget_cap_unsupported()``, not as another one-off check.
         """
         return False
 
@@ -487,13 +419,8 @@ class AgentRuntime(ABC):
     def honours_model_override(self) -> bool:
         """Whether ``spawn(model=...)`` actually selects the model used.
 
-        Defaults to True. ``CodexRuntime`` overrides this to False: its model
-        comes from ``CodexConfig`` alone and the caller-supplied ``model``
-        argument is never forwarded to ``codex exec`` (see its class
-        docstring). ``sova.core.agent_dispatch`` uses this to skip walking
-        ``agent.fallback_models`` for such a runtime: every hop would spawn a
-        byte-identical agent invocation for a model that never changes,
-        paying a full agent run per candidate for no benefit.
+        False for ``CodexRuntime``, whose model comes from ``CodexConfig`` alone. ``sova.core.agent_dispatch`` then
+        skips ``agent.fallback_models``: every hop would pay for an identical agent run.
         """
         return True
 
@@ -518,42 +445,19 @@ class AgentRuntime(ABC):
         """Spawn a coding agent process.
 
         Args:
-            prompt: The task prompt.
-            cwd: Working directory.
-            env: Environment variables (None inherits parent).
-            model: Optional model override.
-            fallback_model: Optional fallback model for billing/rate-limit resilience.
-            max_budget_usd: Optional budget cap.
-            output_dir: When set, redirect stdout/stderr to files in this
-                directory and return a FileAgentProcess. When None, use
-                pipes and return AgentProcess (backward compat).
-            run_label: Filename prefix for output files (e.g., the run ID).
-                Required when output_dir is set.
-            read_only: When True, the runtime must prevent the process from
-                modifying the working directory, if it has a mechanism to do
-                so. ClaudeCodeRuntime and AiderRuntime no-op (*sandboxable* is
-                separate): the caller's prompt is the only enforcement there.
-                CodexRuntime maps it onto ``codex exec --sandbox read-only``,
-                which denies every write and the network to the whole process
-                tree: a prompt that runs ``sova run`` under it cannot write
-                ``.claude/sova.db`` or a handoff file, or reach the GitHub
-                API. Pass True only for a prompt that needs nothing but reads.
-            network_access: Whether this run needs external services. Codex
-                enables network within its workspace-write sandbox only for
-                these runs; pipeline roles leave it disabled by default.
-            config: The project's config, which decides what the agent loads at
-                start. Passed in because the process may serve several
-                projects. Claude Code only; the others ignore it.
-            pipeline_step: Whether a pipeline step starts this agent, with a
-                prompt SOVA wrote out in full. Claude Code then starts it
-                without skills, slash commands or the tools no step uses
-                (``tool_turn_start()``); the others ignore it.
-            sandboxable: Whether this agent can work without the network and
-                without committing. ``agent.sandbox`` then starts it in
-                Claude Code's sandbox; the others ignore it.
-
-        Returns:
-            An AgentProcess (pipe-based) or FileAgentProcess (file-based).
+            fallback_model: Used on a billing or rate-limit failure.
+            output_dir: Redirect stdout/stderr to files there and return a FileAgentProcess. Needs run_label, the files'
+                name prefix.
+            read_only: The runtime must keep the process from modifying the working directory, if it can. Claude Code
+                and Aider cannot: the caller's prompt is the only enforcement there. Codex runs ``--sandbox read-only``,
+                which also denies the network and SOVA's own writes (``.claude/sova.db``, a handoff file), so pass it
+                only for a prompt that needs nothing but reads.
+            network_access: Codex enables the network within its workspace-write sandbox only for these runs.
+            config: The project's config, since one process may serve several projects. Claude Code only.
+            pipeline_step: SOVA wrote the prompt out in full, so Claude Code starts without skills, slash commands or
+                the tools no step uses (``tool_turn_start()``).
+            sandboxable: This agent can work without the network and without committing, so ``agent.sandbox`` starts it
+                in Claude Code's sandbox.
         """
         ...
 
@@ -578,65 +482,43 @@ class AgentRuntime(ABC):
     ) -> AgentProcess | FileAgentProcess:
         """Spawn one read-only conversation turn with *mcp_command* as its only MCP server.
 
-        Read-only must be enforced by the runtime itself (a tool allowlist, a sandbox), never by the advisory
-        ``spawn(read_only=True)``. A runtime without such a mechanism raises, so a turn never falls back to a
-        runtime that could write. *resume_session* is ignored unless ``continues_sessions`` is True.
+        The runtime itself must enforce read-only (a tool allowlist, a sandbox), never the advisory
+        ``spawn(read_only=True)``; one without such a mechanism raises. *resume_session* is ignored unless
+        ``continues_sessions`` is True.
 
-        The turn's stream must end with a terminal ``result`` event (``StreamEvent.result``): the conversation
-        service records a turn whose process exits without one as failed, whatever answer text it streamed, since
-        a stream can stop part-way through an answer (``conversation_service._judge()``).
+        The stream must end with a terminal ``result`` event: the conversation service records a turn without one as
+        failed, whatever text it streamed, since a stream can stop part-way through an answer.
         """
         raise ConversationTurnUnsupportedError(f"The {self.name} runtime has no enforced read-only conversation mode")
 
     @abstractmethod
     def parse_output(self, line: str) -> StreamEvent | None:
-        """Parse a line of agent stdout into a StreamEvent.
+        """Parse a line of agent stdout into a StreamEvent, or None for a line that carries nothing worth surfacing.
 
-        Returns None for any line that carries nothing worth surfacing:
-        always for empty/whitespace lines, and for whatever else a given
-        runtime treats as internal (Codex, for instance, drops reasoning
-        items, no-op lifecycle events and duplicate terminal events).
-        Callers must skip a None rather than read it as end-of-stream.
+        None is not end-of-stream: Codex, for instance, drops reasoning items and duplicate terminal events.
         """
         ...
 
     def create_stream_parser(self) -> StreamParser | None:
-        """Create a fresh stateful parser scoped to one spawned process.
+        """Create a fresh stateful parser for one spawned process, never shared with another agent.
 
-        The caller (the dashboard's output reader) invokes this once per
-        spawn and keeps the returned parser on that process's own state,
-        never sharing it with another concurrent agent. Returning ``None``
-        (the default) means this runtime's output format carries no
-        per-process state, so a caller falls back to ``parse_output()``
-        (or its own inline parsing) for every runtime that does not
-        override this.
+        ``None`` (the default) means the output carries no per-process state, so the caller uses ``parse_output()``.
         """
         return None
 
     def stream_reader_drain_timeout(self) -> float | None:
-        """Seconds to wait for the output reader to drain a per-process parser.
+        """Seconds to wait for the output reader to drain a per-process parser; None leaves it to the caller's default.
 
-        Only meaningful for a runtime that overrides ``create_stream_parser()``:
-        such a runtime's terminal failure may arrive as a stream event rather
-        than an exit code, so the caller needs to know how long to wait for
-        that event to be read before giving up. Returning ``None`` (the
-        default) means this runtime has no tuning of its own and the caller
-        should fall back to its own default. Resolved once at spawn time and
-        cached on the caller's process state, not re-read on every finalize.
+        For a runtime that overrides ``create_stream_parser()``: its terminal failure may arrive as a stream event, not
+        an exit code. Resolved once at spawn time.
         """
         return None
 
     def transform_prompt(self, prompt: str) -> str:
-        """Rewrite a caller-supplied prompt into the form this runtime needs.
+        """Rewrite a caller-supplied prompt into the form this runtime needs (``CodexRuntime`` prepends its preamble).
 
-        The default implementation returns the prompt unchanged. The one
-        current override, ``CodexRuntime``, prepends its provider-neutral
-        headless guardrail preamble.
-
-        Each runtime's own ``spawn()`` is the only caller: a prompt reaching
-        ``spawn()`` is always the untransformed one. Never call this and then
-        pass the result to ``spawn()``, or a transformation that prepends
-        (``CodexRuntime``) is applied twice.
+        Only the runtime's own ``spawn()`` calls it. Never pass the result to ``spawn()``: the preamble would be added
+        twice.
         """
         return prompt
 
@@ -658,76 +540,35 @@ class AgentRuntime(ABC):
         return False
 
     async def list_available_models(self) -> list[str] | None:
-        """Return the model IDs this runtime's CLI can reach, or ``None`` if unavailable.
+        """The model IDs this runtime's CLI can reach; ``None`` if unavailable, ``[]`` if it knows of none.
 
-        Layer-1 (runtime) counterpart of ``LLMProvider.list_available_models()``
-        (layer-2): ``None`` is the "unavailable" sentinel (CLI not installed,
-        not authenticated, or probe failure), kept distinct from ``[]``
-        (available, but this runtime knows of zero reachable models), the
-        same shape ``get_model_capabilities()`` in ``sova.llm.provider``
-        composes (not to be confused with ``LLMProvider.capabilities``, the
-        unrelated budget/cost capability declaration).
-
-        Cached per instance and single-flighted (``_RuntimeModelCache``), so
-        a caller polling ``get_model_capabilities()`` repeatedly, or multiple
-        concurrent callers, never re-run the underlying probe more than once
-        per TTL window: ``_RUNTIME_MODEL_CACHE_TTL`` for a real answer, the
-        much shorter ``_RUNTIME_MODEL_UNAVAILABLE_TTL`` for ``None``. Never
-        raises: subclasses override ``_probe_models()``, not this method, and
-        must keep that same fail-open contract.
+        Cached per instance and single-flighted (``_RuntimeModelCache``), so polling does not repeat the probe. Never
+        raises: subclasses override ``_probe_models()``, not this method.
         """
         return await self._models_cache().get_or_compute(self._enumerate_models)
 
     def cached_models(self) -> list[str] | None:
-        """Return this runtime's model catalog without probing, or ``None`` if unknown.
+        """This runtime's model catalog without probing, or ``None`` if unknown, for the caller to fail open.
 
-        Unlike ``list_available_models()``, never calls ``_enumerate_models()``:
-        a caller that must not pay a probe's cost on this path
-        (``sova.core.agent_dispatch``'s task-type model compatibility check,
-        see ``tests/test_ipc.py::TestNoModelProbeOnSpawnHotPath``) gets the
-        warm cache entry when there is one, else whatever the runtime can
-        state statically (``declared_models()``), else ``None`` so the caller
-        fails open. A confirmed-unavailable cache entry (``None``) falls
-        through to the static declaration on purpose, rather than reporting
-        "no catalog" until that negative entry expires: the question this
-        check asks is which model dialect the runtime's CLI parses, which an
-        uninstalled or unauthenticated CLI does not change. An empty list (a
-        reachable runtime with no catalog of its own) is returned as-is,
-        since that is a confirmed answer and the caller fails open on it too.
+        The warm cache entry, else ``declared_models()``. A cached "unavailable" falls through to the declaration too:
+        the question here is which model ids the CLI parses, which a missing login does not change.
         """
         cached = self._models_cache().peek()
         return cached if cached is not None else self.declared_models()
 
     def declared_models(self) -> list[str] | None:
-        """Return the model IDs this runtime's CLI accepts, known without any probe.
+        """The model IDs this runtime's CLI accepts, known without any probe; ``None`` when it declares nothing.
 
-        The fallback behind ``cached_models()``, and the only source of a
-        catalog inside a ``sova run`` pipeline process: nothing there ever
-        calls ``list_available_models()`` (the dashboard's own enumeration
-        builds a separate project-scoped instance via ``create_runtime()``),
-        so the per-instance cache is permanently cold and a compatibility
-        check keyed to it alone would never fire.
-
-        ``None`` (the default) means this runtime declares nothing statically,
-        so such a check must fail open. Only a runtime whose accepted model
-        dialect is a fixed, locally-known set overrides this; it is a
-        statement about dialect, not about availability, so it stays correct
-        for an uninstalled or unauthenticated CLI (which ``check_available()``
-        and the spawn itself report) and needs no I/O.
+        The only catalog inside a ``sova run`` process, where nothing fills the enumeration cache. It states which ids
+        the CLI parses, not what is available, so it holds for an uninstalled or logged-out CLI too.
         """
         return None
 
     async def _enumerate_models(self) -> list[str] | None:
         """Apply the availability gate once for every runtime, then delegate to ``_probe_models()``.
 
-        Kept here rather than in each ``_probe_models()`` override so no
-        subclass has to repeat (or can forget) the "CLI missing or
-        unauthenticated means ``None``" half of the contract.
-
-        Also the one place the "never raises" half is actually enforced:
-        ``check_available()`` has no such contract of its own (it shells out
-        to a CLI), and an override that lets a probe error escape would
-        otherwise break every caller of ``list_available_models()``.
+        Here, so no subclass can forget that a missing or logged-out CLI means ``None``, and so that nothing raises:
+        ``check_available()`` makes no such promise.
         """
         try:
             available, _ = await self.check_available()
@@ -739,12 +580,9 @@ class AgentRuntime(ABC):
             return None
 
     async def _probe_models(self) -> list[str] | None:
-        """Return this runtime's own model catalog, its CLI already known to be usable.
+        """This runtime's own model catalog, its CLI already known to be usable; ``[]`` when it has none.
 
-        Called only once ``_enumerate_models()``'s availability gate passes.
-        Default implementation: available, but with no catalog of its own
-        (``[]``). Overrides must never raise; any probe exception, timeout,
-        or auth failure must be caught and translated to ``None``.
+        Overrides must never raise: any probe failure becomes ``None``.
         """
         return []
 
@@ -752,11 +590,7 @@ class AgentRuntime(ABC):
 def _claude_result_stop_reason(data: dict) -> str:
     """Return ``"error"`` when a Claude CLI result event reports a failed turn.
 
-    The CLI marks a failed turn with ``is_error: true`` and a ``subtype`` of
-    ``error_during_execution``/``error_max_turns``; a successful one carries
-    ``subtype: "success"``. A missing subtype is not treated as a failure:
-    older/partial payloads omit it, and inventing an error from an absent field
-    would fail a turn that actually succeeded.
+    A missing subtype is not a failure: partial payloads omit it, and the turn may have succeeded.
     """
     subtype = str(data.get("subtype", "") or "")
     if data.get("is_error") or (subtype and subtype != "success"):
@@ -929,17 +763,9 @@ class ClaudeCodeRuntime(AgentRuntime):
             )
 
         if event_type == "result":
-            # build_claude_cli_result() is the shared parser with
-            # _parse_result() in sova/llm/providers/claude_code.py, so the
-            # two field-name sets (cache_read_input_tokens, modelUsage) and
-            # cost_source cannot drift apart again. stop_reason is computed
-            # here, not by the shared helper: a terminal result event carries
-            # the turn's own verdict (``is_error``, or a ``subtype`` other
-            # than "success"), and mapping it onto stop_reason="error" is
-            # what makes the failure visible to a caller holding only the
-            # LLMResult (``LLMResult.is_error``, which the Codex parser
-            # already sets the same way); dropping it made a failed turn
-            # indistinguishable from a successful one.
+            # Shared with _parse_result() in sova/llm/providers/claude_code.py, so the field names and cost_source
+            # cannot drift apart. stop_reason carries the turn's own verdict: without it a failed turn looks like a
+            # successful one (``LLMResult.is_error``).
             llm_result = build_claude_cli_result(data, stop_reason=_claude_result_stop_reason(data))
             if data.get("startup_failure_reason") == "sandbox_required_unavailable":
                 llm_result.text = _sandbox_start_failure(llm_result.text)
@@ -983,41 +809,20 @@ class ClaudeCodeRuntime(AgentRuntime):
         return None
 
     async def _probe_models(self) -> list[str] | None:
-        """Report the curated Anthropic model IDs.
-
-        Reuses ``CURATED_MODELS`` (the same static list layer-2's
-        ``LLMProvider`` default returns) rather than hand-rolling a second
-        catalog: Claude Code runs whatever Anthropic model it is passed, so
-        the reachable set is the same one SOVA already curates.
-        """
+        """The curated Anthropic model IDs: Claude Code runs whatever Anthropic model it is passed."""
         return self.declared_models()
 
     def declared_models(self) -> list[str]:
-        """The curated Anthropic IDs, the one catalog knowable without a probe.
-
-        ``claude --model`` accepts exactly this dialect whether or not the CLI
-        is installed or authenticated, which is what lets the task-type
-        compatibility check in ``sova.core.agent_dispatch`` work inside a
-        pipeline process with a cold enumeration cache.
-        """
+        """The curated Anthropic IDs: ``claude --model`` accepts this dialect, installed and logged in or not."""
         return [m.id for m in CURATED_MODELS]
 
 
 class AiderRuntime(AgentRuntime):
-    """Runtime that spawns Aider CLI processes.
+    """Runtime that spawns Aider (https://aider.chat) CLI processes.
 
-    Aider (https://aider.chat) is an open-source AI pair programming tool.
-    It supports multiple LLM backends and edits code via git commits.
-
-    Deliberately keeps ``AgentRuntime._probe_models()``'s default (``[]``,
-    "reachable, no catalog of its own") rather than overriding it: Aider's
-    ``--model`` is an arbitrary litellm-style string and the CLI has no
-    discovery endpoint, so there is nothing to enumerate. Delegating to the
-    configured layer-2 provider instead would fuse the two axes that
-    ``get_model_capabilities()`` exists to keep apart: the same catalog would
-    be reported under both ``layer1`` and ``layer2``, and a layer-2
-    credential failure would report layer 1 unavailable even though the
-    Aider CLI itself is installed and usable. Issue #1038.
+    Keeps ``_probe_models()``'s default ("reachable, no catalog"): Aider's ``--model`` is an arbitrary litellm-style
+    string, with nothing to enumerate. Asking the layer-2 provider instead would report one catalog under both layers,
+    and a layer-2 credential failure as an unavailable Aider.
     """
 
     @property
@@ -1083,16 +888,8 @@ class AiderRuntime(AgentRuntime):
 def _openai_extra_env(env: Mapping[str, str] | None = None) -> dict[str, str] | None:
     """Build the ``extra_env`` override that re-admits ``OPENAI_API_KEY`` for ``spawn_direct()``.
 
-    ``OPENAI_API_KEY`` is in ``SCRUBBED_VARS`` by default (see
-    ``sova.utils.env``), so it is otherwise absent from every spawned child.
-    ``spawn_direct()`` is the one caller that needs it back: it launches the
-    ``sova run N`` subprocess for the developer/researcher/planner pipeline
-    roles, and that subprocess's own ``WorkflowEngine`` may read
-    ``OPENAI_API_KEY`` in-process (``sova/llm/litellm_provider.py``) when the
-    project's ``llm.provider`` is an OpenAI-backed litellm model. Mirrors
-    ``_codex_extra_env()``: scoped to this one call site, so
-    ``ClaudeCodeRuntime``/``AiderRuntime``/``CodexRuntime`` spawns never
-    receive it.
+    ``SCRUBBED_VARS`` strips it from every child. The ``sova run`` subprocess needs it back, since its own in-process
+    LiteLLM calls may use it; an AgentRuntime spawn never receives it.
     """
     source = os.environ if env is None else env
     api_key = source.get("OPENAI_API_KEY", "").strip()
@@ -1122,23 +919,11 @@ async def spawn_direct(
 ) -> AgentProcess | FileAgentProcess:
     """Spawn a CLI command directly as a subprocess (approved ``shell.py`` exception).
 
-    Used for pipeline roles (developer, researcher, planner) where the
-    dashboard previously spawned Claude Code as an intermediary just to
-    run ``sova run``. Direct spawning eliminates the 600s Bash tool
-    timeout and saves the ~$0.50 wrapper agent cost.
+    Running ``sova run`` through a Claude Code intermediary would cost a wrapper agent and hit its 600s Bash timeout
+    (docs/architecture/subprocess-direct-role-spawn.md). It bypasses ``sova/utils/shell.py`` because it returns a live
+    process handle; ``_wait_and_finalize()`` in ``sova/runs/lifecycle.py`` manages timeout and lifecycle.
 
-    This intentionally bypasses ``sova/utils/shell.py`` because it returns
-    a live process handle for streaming output, which the shared runner's
-    fire-and-wait model cannot support. Timeout and lifecycle management
-    are handled by ``_wait_and_finalize()`` in ``sova/runs/lifecycle.py``.
-
-    ``extra_env`` re-admits variables the shared scrub strips by default
-    (see ``_inject_agent_marker()``), e.g. ``_codex_extra_env()`` for the
-    reviewer role's optional read-only Codex repo-context sub-call.
-    ``OPENAI_API_KEY`` is always re-admitted on top of that (see
-    ``_openai_extra_env()``): the spawned ``sova run N`` subprocess is the
-    one trusted pipeline child whose own in-process litellm calls may need
-    it, unlike the AgentRuntime spawns below which never receive it.
+    ``extra_env`` re-admits variables the shared scrub strips; ``OPENAI_API_KEY`` always is (``_openai_extra_env()``).
     """
     log.info("process.spawn_direct", cwd=str(cwd), cmd=cmd_parts[0:3])
 
@@ -1160,16 +945,9 @@ async def _spawn_with_file_output(
     *,
     stdin_payload: str | None = None,
 ) -> FileAgentProcess:
-    """Spawn a subprocess with stdout/stderr redirected to files.
+    """Spawn a subprocess with stdout/stderr redirected to ``{output_dir}/{run_label}.stdout`` and ``.stderr``.
 
-    Creates ``{output_dir}/{run_label}.stdout`` and ``.stderr``, opens them
-    for writing, and passes the file descriptors to the subprocess. Returns
-    a ``FileAgentProcess`` that tails these files for streaming.
-
-    ``stdin_payload``, when set, is written after the process is created and
-    the stdout/stderr file descriptors are already closed (the ``with``
-    block above only guards those two files; ``proc.stdin`` stays valid
-    afterwards).
+    The returned ``FileAgentProcess`` tails these files for streaming.
     """
     if not run_label:
         raise ValueError("run_label is required when output_dir is set")
@@ -1216,18 +994,9 @@ _RUNTIMES: dict[str, Callable[[CodexConfig | None], AgentRuntime]] = {
 
 
 def create_runtime(runtime_type: str = "claude-code", *, codex: CodexConfig | None = None) -> AgentRuntime:
-    """Create an AgentRuntime instance by type name.
+    """Create an AgentRuntime by type name (e.g., "claude-code", "aider", "codex"); *codex* applies to "codex" only.
 
-    Args:
-        runtime_type: Runtime identifier (e.g., "claude-code", "aider", "codex").
-        codex: Codex-specific config, forwarded to ``CodexRuntime`` when
-            ``runtime_type == "codex"``. Ignored for every other runtime type.
-
-    Returns:
-        An AgentRuntime instance.
-
-    Raises:
-        ValueError: If the runtime type is unknown.
+    Raises ``ComponentMisconfiguredError`` (a ``ValueError``) if the runtime type is unknown.
     """
     if runtime_type == "mock":
         from sova.ipc.testing import MockRuntime
@@ -1246,21 +1015,17 @@ def create_runtime(runtime_type: str = "claude-code", *, codex: CodexConfig | No
 # Runtime-model pin (issue #1039)
 # ---------------------------------------------------------------------------
 
-# The launch modal's per-run Model choice for a pipeline role. Like
-# sova.llm.client.RUN_MODEL_OVERRIDE_ENV, the dashboard sets it only in the
-# spawned `sova run` child's own env, never in config, so concurrent runs
-# cannot see each other's choice and nothing is persisted.
+# The launch modal's per-run Model choice for a pipeline role. Like sova.llm.client.RUN_MODEL_OVERRIDE_ENV, set only in
+# the spawned `sova run` child's own env, so concurrent runs cannot see it and nothing is persisted.
 RUN_RUNTIME_MODEL_OVERRIDE_ENV = "SOVA_RUNTIME_MODEL_OVERRIDE"
 
 
 def resolve_runtime_model_pin(runtime: AgentRuntime, cfg: ProjectConfig | None, role: str) -> tuple[str, str] | None:
     """Return ``(model, reason)`` pinning *runtime*'s model for *role*, or None.
 
-    The per-run override wins over ``roles.<role>_runtime_model``. Either one
-    replaces the routed model for a tool-using step, and only for a role in
-    ``RUNTIME_MODEL_PIN_ROLES``. None when neither is set
-    or when *runtime* ignores a caller-supplied model (Codex): pinning it
-    there would change nothing the agent runs, only what the step reports.
+    The per-run override wins over ``roles.<role>_runtime_model``; either replaces the routed model of a tool-using
+    step, for a role in ``RUNTIME_MODEL_PIN_ROLES``. None for a runtime that ignores the model (Codex): pinning would
+    change only what the step reports.
     """
     if not runtime.honours_model_override:
         return None
@@ -1294,10 +1059,9 @@ def set_runtime(runtime: AgentRuntime) -> None:
     _runtime = runtime
 
 
-# Multi-project server: one runtime per project, from that project's ``agent.runtime`` and ``codex`` sections.
-# The global runtime above belongs to the project the server started in, so a command started for a project
-# on Codex spawned Claude Code (with the Codex project's model names) when the server's own project used it.
-# Off by default, like ``sova.llm.client.enable_project_scoped_providers()``.
+# Multi-project server: one runtime per project, from its own ``agent.runtime`` and ``codex`` sections, since the global
+# runtime above belongs to the project the server started in. Off by default, like
+# ``sova.llm.client.enable_project_scoped_providers()``.
 _project_scoped_runtimes = False
 _project_runtimes: dict[Path, tuple[str, AgentRuntime]] = {}
 # runtime_for() runs in worker threads (runtime_for_async(), adoption), so the cache is guarded.
@@ -1331,11 +1095,8 @@ def project_scoped_runtimes_enabled() -> bool:
 def runtime_for(project_dir: Path | None, cfg: ProjectConfig | None = None) -> AgentRuntime:
     """Return the runtime *project_dir* is configured for, or the global runtime when project scoping is off.
 
-    *cfg* is the project's config when the caller already holds it; otherwise it is loaded here, and only
-    when scoping is on. Rebuilt when the project's runtime settings change, so switching ``agent.runtime``
-    needs no restart. That check reads the project's config on every call: ``load_config()``'s cache makes a
-    hit a file-stamp check, but a miss (first use, or after a settings save) reads the database,
-    so an event-loop caller goes through ``runtime_for_async()`` instead.
+    Rebuilt when the project's runtime settings change, so switching ``agent.runtime`` needs no restart. Reading them
+    can hit the database (a ``load_config()`` cache miss), so an event-loop caller goes through ``runtime_for_async()``.
     """
     if not _project_scoped_runtimes or project_dir is None:
         return get_runtime()

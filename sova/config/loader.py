@@ -65,10 +65,9 @@ class _CacheEntry:
         return self.fingerprint == fingerprint and (ttl is None or age < ttl)
 
 
-# Process-wide, keyed by resolved project_dir. Invalidation bumps a generation so a rebuild
-# that started before it cannot store its stale result: `_generation` (every project) for a
-# no-argument invalidation, `_project_generation` for one project, so invalidating project A
-# does not discard a concurrent rebuild of project B.
+# Process-wide, keyed by resolved project_dir. Invalidation bumps a generation, so a rebuild that started before it
+# cannot store its stale result: `_generation` for every project, `_project_generation` for one, so invalidating project
+# A does not discard a concurrent rebuild of project B.
 _cache: dict[Path, _CacheEntry] = {}
 _cache_lock = threading.Lock()
 _generation = 0
@@ -106,10 +105,9 @@ def invalidate_config_cache(project_dir: Path | None = None) -> None:
             _cache.pop(key, None)
 
 
-# How long a config whose keychain marker did not resolve is served before the next lookup. The keychain cannot tell
-# a locked store from a missing entry, so an empty result may be temporary: a long-lived entry would keep the empty
-# password after the keychain unlocks. A short window, not none, because an entry that is gone for good (a database
-# copied to another machine) would otherwise cost a database read and a keychain read on every call.
+# How long a config whose keychain marker did not resolve is served. The keychain cannot tell a locked store from a
+# missing entry: a long-lived entry would keep the empty password after an unlock, and none at all would cost a database
+# and a keychain read per call when the entry is gone for good.
 _UNRESOLVED_SECRET_RETRY_SECONDS = 10.0
 
 # Per thread, like the database read failure flag: set by the build that just ran, read by load_config().
@@ -124,10 +122,8 @@ def _keychain_marker_unresolved() -> bool:
 def load_config(project_dir: Path | None = None) -> ProjectConfig:
     """Load project configuration with priority: env > DB > defaults.
 
-    Cached per project and validated against a cheap staleness fingerprint, so a
-    request path pays for the sync DB read only after a write. Every call returns
-    its own copy: mutating it never changes what the next caller sees. Raises
-    ``LegacyConfigError`` when the project's old config file could not be imported.
+    Cached per project against a cheap fingerprint, so a request pays for the sync DB read only after a write. Every
+    call returns its own copy. Raises ``LegacyConfigError`` when the old config file could not be imported.
     """
     if project_dir is None:
         project_dir = Path.cwd()
@@ -157,11 +153,10 @@ def load_config(project_dir: Path | None = None) -> ProjectConfig:
     _keychain_state.unresolved = False
     config = _build_config(project_dir)
     if db_read_failed():
-        # Back off: serve the last good config, or with none the environment and defaults, for one window before the
-        # next read attempt, so an outage does not block every caller on a connect timeout and log per call. A config
-        # from before the environment (first in the fingerprint) moved is not one: a SOVA_* override must not wait
-        # out the window. Neither is a degraded entry with no DB layer: serving it would log that stored settings
-        # are applied when they are not.
+        # Back off: serve the last good config, or with none the environment and defaults, for one window, so an outage
+        # does not cost every caller a connect timeout and a log line. Not a config from before the environment (first
+        # in the fingerprint) changed: a SOVA_* override must not wait out the window. Nor a degraded entry with no DB
+        # layer: serving it would log that stored settings are applied when they are not.
         has_db_layer = False
         if entry is not None and entry.has_db_layer and entry.fingerprint[0] == fingerprint[0]:
             log.warning("loader.db_unreachable_serving_last_good_config", project_dir=str(project_dir))
@@ -193,10 +188,9 @@ def load_config(project_dir: Path | None = None) -> ProjectConfig:
 def stored_settings_unavailable(project_dir: Path | None = None) -> bool:
     """Whether the config ``load_config()`` last served for *project_dir* lacks the stored (database) settings.
 
-    ``load_config()`` returns normally when the database cannot be read: it serves the last good config, or with
-    none, the non-database layers, so a stored override (``base_branch="develop"``) silently reads as its default.
-    A caller that must not act on a default for such a setting asks right after loading. ``False`` when the load
-    cached nothing to judge by.
+    With the database unreadable and no earlier config, a stored override (``base_branch="develop"``) silently reads as
+    its default. A caller that must not act on such a default asks right after loading. ``False`` when the load cached
+    nothing to judge by.
     """
     key = owning_config_dir(project_dir if project_dir is not None else Path.cwd())
     with _cache_lock:
@@ -394,13 +388,11 @@ _NOT_PERSISTED_SOURCES = ("sova", "empty", "fallback", "unresolved")
 def persist_commit_lists(project_dir: Path) -> dict[Kind, ResolvedList]:
     """Store the resolved commit lists no layer sets, so Settings shows and edits them; return what was stored.
 
-    A key already set anywhere (database row, env) is never touched, even when it equals SOVA's
-    default. A list that is SOVA's own, whose git history could not be read, or whose history has too little
-    conventional evidence (no commits, or none or too few ``type(scope):`` subjects) stays unstored, so a later
-    run tries again. The rows are written insert-only, in one transaction with the existence check, so a value
-    saved after the unset check above (Settings, another shell) is never overwritten. Nothing is
-    written when the database could not be read (a locked database would make every stored key look unset), and
-    the result names only the keys a re-read confirms stored, since the database save is best-effort.
+    A key set anywhere (database row, env) is never touched. A list that is SOVA's own or a guess without evidence
+    (history unreadable or too little of it) stays unstored, so a later run tries again. Written insert-only, with the
+    existence check in the same transaction, so a value saved after the unset check is never overwritten. Nothing is
+    written when the database could not be read: every stored key would look unset. The result names only the keys a
+    re-read confirms, since the save is best-effort.
     """
     project_dir = owning_config_dir(project_dir)
     from sova.config.db_loader import _save_config_to_db_sync, db_read_failed, reset_db_read_failure
@@ -438,12 +430,10 @@ _MISSING_KEYCHAIN_ENTRY_EVENTS = {"task_source.jira_api_token": "loader.jira_tok
 def _resolve_keychain_markers(merged: dict, project_dir: Path) -> None:
     """Replace each keyring sentinel in *merged* with the secret it stands for, in place.
 
-    The database stores only a marker for a keychain-backed secret. The Jira adapter, diagnostics and command
-    scripts read ``cfg.task_source.jira_api_token`` directly, and the SMTP notifier reads
-    ``cfg.notification.email_smtp_password``, so both resolve here rather than at each consumer. A marker whose
-    keychain entry is missing logs a warning and resolves to an empty value, never the marker itself, and flags
-    the build so ``load_config()`` caches it only for ``_UNRESOLVED_SECRET_RETRY_SECONDS``. An environment
-    override has already replaced the marker by now, so it wins without a keychain lookup.
+    Here, because consumers (the Jira adapter, diagnostics, command scripts, the SMTP notifier) read the config fields
+    directly. A marker whose keychain entry is missing logs a warning and resolves to an empty value, never to the
+    marker itself, and the build is cached only for ``_UNRESOLVED_SECRET_RETRY_SECONDS``. An environment override has
+    already replaced the marker by now, so it wins without a keychain lookup.
     """
     from sova.llm import keyring_store
 
@@ -483,10 +473,9 @@ def _build_config(project_dir: Path) -> ProjectConfig:
 
 
 _BOUND_ERRORS = frozenset({"greater_than", "greater_than_equal", "less_than", "less_than_equal"})
-# A spending limit or a retention window never falls back to its default: the default would turn a refused load
-# into permission to spend (``agent.max_issue_budget``) or to delete history nothing restores
-# (``output.step_retention_days``). Matched on the field name, so a new budget or retention setting is covered
-# without a list to keep in sync.
+# A spending limit or a retention window never falls back to its default: that would turn a refused load into permission
+# to spend (``agent.max_issue_budget``) or to delete history (``output.step_retention_days``). Matched on the field
+# name, so a new budget or retention setting is covered.
 _NO_DEFAULT_FALLBACK = ("budget", "retention")
 _BOUND_SYMBOLS = (("ge", ">="), ("gt", ">"), ("le", "<="), ("lt", "<"))
 
@@ -494,10 +483,9 @@ _BOUND_SYMBOLS = (("ge", ">="), ("gt", ">"), ("le", "<="), ("lt", "<"))
 def _drop_out_of_range(merged: dict[str, Any], exc: ValidationError) -> bool:
     """Drop each stored value *exc* rejects only for a numeric bound, so its default applies; True when it did.
 
-    A bound added after a value was stored (``ci.max_fix_attempts`` at most 3) would otherwise make every load
-    raise, while ``sova config set`` and the settings page reject the value at save. Each dropped value logs a
-    warning naming the key and its allowed range. Any other error, or a bound error on a value no stored layer
-    holds (an environment override, read by the section model itself), drops nothing, so the load still fails.
+    A bound added after a value was stored would otherwise make every load raise. Each dropped value logs a warning
+    naming the key and its range. Any other error, or a bound error on a value no stored layer holds (an environment
+    override, read by the section model itself), drops nothing, so the load still fails.
     """
     errors = exc.errors()
     paths = _droppable_paths(merged, errors)
@@ -563,10 +551,8 @@ def _allowed_range(path: tuple[str, ...]) -> str:
 def _format_config_error(exc: ValidationError) -> str:
     """Render a pydantic.ValidationError as a human-readable message.
 
-    Callers (dashboard startup, roles, CLI, `sova doctor`) all treat
-    RuntimeError as the typed failure contract for config problems (see
-    docs/model-selection-architecture.md Q6), so a raw ValidationError must
-    never escape load_config().
+    Callers (dashboard startup, roles, CLI, `sova doctor`) treat RuntimeError as the failure contract for config
+    problems, so a raw ValidationError must never escape load_config() (docs/model-selection-architecture.md).
     """
     lines = [f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}" for error in exc.errors()]
     return "Invalid configuration:\n" + "\n".join(lines)
@@ -575,16 +561,10 @@ def _format_config_error(exc: ValidationError) -> str:
 def _apply_env_overrides(merged: dict[str, Any]) -> None:
     """Make env vars beat stored values, for top-level fields and every section.
 
-    A top-level ``SOVA_<FIELD>`` replaces the merged value. A nested
-    ``SOVA_<SECTION>_<FIELD>`` (the section model's own ``env_prefix``) instead
-    drops that field from the merged section dict, so the section's Pydantic
-    Settings reads it from the environment with its native parsing (JSON for list
-    and dict fields). Left in the dict, the stored value would reach the section
-    as an init kwarg and win over the env var: that is how ``SOVA_AGENT_MODEL``
-    and ``SOVA_LLM_ROUTING`` were silently ignored whenever the database held a
-    value for the same field. Nested sub-sections (``review.panel`` via
-    ``SOVA_REVIEW_PANEL_*``, ``mcp.atlassian`` via ``SOVA_MCP_ATLASSIAN_*``) are
-    handled the same way, each with its own ``env_prefix``.
+    A top-level ``SOVA_<FIELD>`` replaces the merged value. A nested ``SOVA_<SECTION>_<FIELD>`` (the section model's own
+    ``env_prefix``, sub-sections like ``review.panel`` included) drops that field from the merged dict instead, so the
+    section reads it from the environment with its native parsing. Left in the dict, the stored value would reach the
+    section as an init kwarg, which wins over the env var.
     """
     prefix = "SOVA_"
     known_fields = ProjectConfig.model_fields
@@ -602,11 +582,10 @@ def _apply_env_overrides(merged: dict[str, Any]) -> None:
 def env_override_var(key: str, environ: dict[str, str] | None = None) -> str | None:
     """Name the ``SOVA_`` variable that overrides the dotted setting *key*, or None when none does.
 
-    Mirrors ``_apply_env_overrides()``: a top-level field, a whole section included, is replaced by
-    ``SOVA_<FIELD>`` whenever that variable exists, and a section field (at any depth of nested settings
-    sections) by a non-empty ``<section env_prefix><FIELD>``. A variable naming a whole sub-object
-    (``SOVA_EXTERNAL_REVIEWS_CODERABBIT``) overrides every key under it. *environ* is an upper-cased snapshot
-    of the environment, for a caller asking about many keys; by default it is taken here.
+    Mirrors ``_apply_env_overrides()``: ``SOVA_<FIELD>`` replaces a top-level field or whole section whenever it exists,
+    a non-empty ``<section env_prefix><FIELD>`` a section field at any depth. A variable naming a sub-object
+    (``SOVA_EXTERNAL_REVIEWS_CODERABBIT``) overrides every key under it. *environ* is an upper-cased snapshot of the
+    environment, for a caller asking about many keys.
     """
     if environ is None:
         environ = {name.upper(): value for name, value in os.environ.items()}

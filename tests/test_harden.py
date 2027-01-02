@@ -300,10 +300,8 @@ class TestRetriageTask:
     async def test_does_not_pass_known_labels(self) -> None:
         """A re-triage snapshot taken before the 300s LLM call must be refetched.
 
-        Round-4 finding: passing `known_labels=task.labels` here violates
-        `apply_suitability_label()`'s own documented contract (no known_labels
-        across an LLM round trip), making a label change made during the
-        enrichment call invisible to the stale-label strip.
+        Passing `known_labels=task.labels` would hide a label changed during the call from the stale-label strip (see
+        `apply_suitability_label()`).
         """
         task = Task(id="42", title="Test", body="old body", state=TaskState.BACKLOG, labels=["agent:ready"])
         adapter = AsyncMock()

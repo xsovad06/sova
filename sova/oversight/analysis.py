@@ -1,14 +1,8 @@
 """Oversight analysis: send snapshot to LLM, parse findings, persist to DB.
 
-The ``analyze_snapshot()`` function serializes a snapshot summary, sends it to
-the LLM with the operations persona, parses a JSON array of structured
-findings, deduplicates against the last 14 days of DB history, and persists
-new findings as ``OversightFinding`` rows linked to the current
-``OversightRun``.
-
-The entire LLM call is wrapped in non-fatal error handling so a failure sets
-ERROR status with a "partial:" error message prefix rather than aborting the
-wake cycle.
+``analyze_snapshot()`` deduplicates the parsed findings against the last 14 days of history and stores new ones as
+``OversightFinding`` rows of the current ``OversightRun``. A failed LLM call sets ERROR status with a "partial:" message
+rather than aborting the wake cycle.
 """
 
 from __future__ import annotations
@@ -274,21 +268,10 @@ async def analyze_snapshot(
     analysis_timeout: int = _DEFAULT_ANALYSIS_TIMEOUT,
     project_dir: Path | None = None,
 ) -> tuple[list[OversightFinding], str | None]:
-    """Analyze a snapshot via LLM and persist deduplicated findings.
+    """Analyze a snapshot via LLM and persist deduplicated findings: (findings, None), or ([], error message).
 
-    Args:
-        snapshot: The OversightSnapshot (or dict) from the observation phase.
-        run_id: The OversightRun.id for this wake cycle.
-        persona: The operations persona text (already loaded by caller).
-        provider: An LLMProvider instance for the LLM call.
-        model: Model identifier to use for analysis.
-        project_dir: The database the dedup query and the findings write use, passed by the caller
-            so background work never resolves it from an ambient contextvar. ``None`` keeps
-            ``get_session()``'s default resolution.
-
-    Returns:
-        Tuple of (list of persisted OversightFinding instances, error message or None).
-        On success: (findings, None). On failure: ([], error_message).
+    *project_dir* names the database of the dedup query and the findings write, passed in so background work never
+    resolves it from an ambient contextvar; ``None`` keeps ``get_session()``'s default.
     """
     try:
         snapshot_text = _serialize_snapshot(snapshot)

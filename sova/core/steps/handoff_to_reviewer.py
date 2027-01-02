@@ -1,14 +1,11 @@
 """Step: Handoff to Reviewer: write handoff for the Reviewer role to pick up.
 
-Terminal step of both the developer pipeline (first review of a new PR) and
-the address-review pipeline (re-review of the head that carries the fixes).
-The re-review closes the loop autonomously: the sova_reviewed integration gate
-needs an approving verdict on the current head, and an address cycle alone
-only ever yields "addressed". The Reviewer -> Developer direction is bounded
-by pipeline.max_address_review_cycles in _process_auto_handoff().
+Terminal step of the developer pipeline and of the address-review pipeline, whose re-review gives the approving verdict
+a merge needs: an address cycle alone only yields "addressed". _process_auto_handoff() bounds the cycles
+(docs/architecture/role-chaining.md).
 
-The one exception is a small final fix pass (review.final_fix_pass, #1736): the cycle that followed an
-approval and changed at most review.final_fix_pass_max_lines lines hands off to Integrate, not to a re-review.
+The exception is a small final fix pass (review.final_fix_pass, #1736): a cycle that followed an approval and changed at
+most review.final_fix_pass_max_lines lines hands off to Integrate.
 """
 
 from __future__ import annotations
@@ -57,10 +54,9 @@ class HandoffToReviewerStep(BaseStep):
                 auto = False
                 note = ": below review threshold, human input needed"
             elif score >= confidence.auto_merge_threshold:
-                # The human picks between review and the fast path, so the
-                # review action must not stay on auto: _process_auto_handoff()
-                # spawns it and clears the handoff file immediately, and the
-                # integrate action below would never reach the dashboard.
+                # A person picks between review and the fast path, so review must not stay on auto:
+                # _process_auto_handoff() would spawn it at once and the integrate action below would never reach the
+                # dashboard.
                 auto = False
                 note = ": high-confidence change, review or integrate"
                 actions.append(

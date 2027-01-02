@@ -1,11 +1,9 @@
-"""The activity feed panel and the shared side panel it sits on (#1563).
+"""The activity feed panel and the shared side panel it sits on (`static/js/components/side-panel.js`).
 
-The feed is an overlay that never pushes the page and resizes by drag; like the Work ticket detail it is a shared
-side panel (`static/js/components/side-panel.js`): one open at a time, closed by Escape, its close button or a click
-outside, focus returned, a wheel over it never scrolling the page, motion in CSS. There is no browser here, so the
-behavior tests run the modules under node against `tests/fixtures/fake_dom.cjs` (the panel) and `js/core/feed.js`
-against a stub (toasts and the gap fill); the markup and CSS rules are asserted on the shipped source. A
-missing `node` skips locally but fails under CI (the same rule as `test_dashboard_agents_modules.py`).
+One panel open at a time, closed by Escape, its close button or a click outside, focus returned, a wheel over it never
+scrolling the page, motion in CSS. The behavior tests run under node: the panel against `tests/fixtures/fake_dom.cjs`,
+`js/core/feed.js` against a stub. Markup and CSS rules are asserted on the shipped source. A missing `node` skips
+locally but fails under CI.
 """
 
 from __future__ import annotations

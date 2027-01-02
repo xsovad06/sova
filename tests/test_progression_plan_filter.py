@@ -140,10 +140,7 @@ class TestPlanFiltering:
     async def test_plan_about_other_issues_does_not_stall_the_fleet(self) -> None:
         """A plan naming only issues the engine never offered must not veto everything.
 
-        Observed in production: the engine had #777 spawn_developer ready while
-        the planner approved address_review on #935, an issue outside the
-        evaluated set. Every ready action was filtered to WAIT and the project
-        idled through every cycle.
+        Seen in production: every ready action was filtered to WAIT and the project idled through every cycle.
         """
         decisions = [
             _decision(777, ProgressionAction.SPAWN_DEVELOPER, "ready"),

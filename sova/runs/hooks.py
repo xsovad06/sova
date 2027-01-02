@@ -1,13 +1,9 @@
 """Callbacks the process hosting the runs registers, so run code reaches the dashboard without importing it.
 
-Run management announces what it did (an activity feed line, a status socket event, stale work-item caches, a
-changed handoff) and reads SOVA review verdicts, but the code that does those things lives in ``sova.dashboard``,
-a layer above this package. The dashboard registers one ``RunHooks`` at startup (``create_app()``, and the CLI
-callback for processes without an app) and run code calls the module functions below.
-
-Hooks are process-global and registration replaces the previous set, so calling it again (every ``create_app()``
-in tests or hub mode) is harmless. With nothing registered the announcements are silent no-ops; a verdict read
-raises, as an unreachable verdict source did before.
+The feed, the status socket, the work-item caches and the verdict reader live in ``sova.dashboard``, a layer above this
+package. The dashboard registers one ``RunHooks`` at startup (``create_app()``, and the CLI callback for a process
+without an app). Hooks are process-global, and a new registration replaces the previous one. With nothing registered the
+announcements are silent no-ops, and a verdict read raises.
 """
 
 from __future__ import annotations
@@ -26,13 +22,12 @@ log = get_logger(component="runs.hooks")
 class RunHooks:
     """What the hosting process does when run code announces something; ``None`` skips that announcement.
 
-    ``emit_feed(title, *, severity, detail, category, metadata)`` writes an activity feed line (``severity`` is
-    ``"info"``, ``"success"``, ``"warning"`` or ``"error"``). ``broadcast_event(event_type, project_dir, *,
-    extra)`` pushes one status socket event to the project's dashboards. ``work_items_changed(project_dir,
-    *pr_numbers, prs, every_verdict)`` drops the work-item caches a change made stale and returns whether a
-    snapshot rebuild was requested. ``handoff_changed()`` drops the project-wide handoff snapshot.
-    ``verdicts()`` returns the SOVA verdict reader (``resolve_verdict_for_pr``, ``resolve_sova_verdict``,
-    ``invalidate_verdict``, ``TRUNCATED_KEY``, ``UNRESOLVED_KEY``).
+    ``emit_feed(title, *, severity, detail, category, metadata)`` takes a severity of ``"info"``, ``"success"``,
+    ``"warning"`` or ``"error"``. ``broadcast_event(event_type, project_dir, *, extra)`` pushes one status socket event.
+    ``work_items_changed(project_dir, *pr_numbers, prs, every_verdict)`` returns whether a snapshot rebuild was
+    requested. ``handoff_changed()`` drops the project-wide handoff snapshot. ``verdicts()`` returns the SOVA verdict
+    reader (``resolve_verdict_for_pr``, ``resolve_sova_verdict``, ``invalidate_verdict``, ``TRUNCATED_KEY``,
+    ``UNRESOLVED_KEY``).
     """
 
     emit_feed: Callable[..., None] | None = None

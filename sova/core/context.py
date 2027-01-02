@@ -71,14 +71,10 @@ def state_accepted(
 
 
 def _delta_saved(after: int | None, before: int | None, compressed_calls: int) -> int | None:
-    """Compression saving attributable to one window.
+    """Compression saving attributable to one window; None when no call in it ran compression.
 
-    ``None`` means no invocation in the window ran compression, which is a
-    different fact from running and saving nothing (``0``), and the CostRecord
-    column carries that same distinction. Cumulative totals cannot express it
-    alone: a window where compression never ran leaves the running total
-    untouched, which subtracts to 0 and reads as a real saving of nothing.
-    Hence the separate count of compressed invocations.
+    None is not 0 ("ran and saved nothing"), and CostRecord keeps them apart too. The cumulative totals cannot tell: a
+    window without compression subtracts to 0 as well, hence the count of compressed calls.
     """
     if compressed_calls <= 0:
         return None
@@ -99,17 +95,10 @@ class TokenUsage:
     cache_write_tokens: int = 0
     tokens_saved: int | None = None
     compressed_calls: int = 0
-    # Count of accumulated LLMResults that reported an explicit cache-write
-    # figure (cache_creation_tokens is not None). Zero means every call in
-    # this window left the field unset (e.g. a Codex-only step), so
-    # cache_write_tokens's running total of 0 is not a confirmed zero and
-    # must not be written to CostRecord as one. Mirrors compressed_calls'
-    # role in disambiguating tokens_saved.
+    # How many calls reported a cache-write figure. Zero means none did (a Codex-only step), so cache_write_tokens'
+    # total of 0 is not a confirmed zero and must not be stored as one.
     cache_write_reported_calls: int = 0
-    # Codex-only reasoning-token total and how many calls reported it. Kept
-    # separate from output_tokens (which already includes it, per the
-    # OpenAI Responses API convention LLMResult.reasoning_output_tokens
-    # documents) to avoid double counting.
+    # Codex-only. Kept apart from output_tokens, which already includes them (LLMResult.reasoning_output_tokens).
     reasoning_tokens: int = 0
     reasoning_reported_calls: int = 0
     # Agent-session turns (LLMResult.num_turns) and how many calls reported
@@ -268,11 +257,8 @@ class ExecutionContext:
     # The step the resumed run stopped at, which may be one this version no longer has (``resumed_steps()``).
     resume_step: str = ""
 
-    # Which step pipeline this run executes ("developer", "address_review",
-    # "researcher"). Set by the role before the WorkflowEngine
-    # starts; completed_steps is only populated on --resume, so a step that
-    # behaves differently per pipeline (HandoffToReviewerStep) cannot infer
-    # the variant from step history on a fresh run.
+    # The pipeline this run executes ("developer", "address_review", "researcher"), set by the role. A step that behaves
+    # differently per pipeline cannot infer it from completed_steps, which only a resume fills.
     pipeline_variant: str = "developer"
     # The step names of the pipeline this run executes, in order, set by WorkflowEngine. A step whose work a later
     # step can take over (address_external_findings, batched into address_sonarcloud_findings) checks it, so a
@@ -317,11 +303,9 @@ class ExecutionContext:
     # to the head that fix started from. address_sonarcloud_findings settles those threads from the files the fix
     # changed instead of handing the same findings to the agent again.
     ci_folded_external: dict[str, str] = field(default_factory=dict)
-    # coverage.xml's stamp (new_code_coverage.report_stamp) right after develop's own check run wrote it, so
-    # check_new_code measures that report and not one a later targeted test run rewrote. Empty when develop ran no
-    # check, or reused a recorded pass that stored none: no known provenance, so check_new_code reports the
-    # coverage as unverified, never a figure from whatever report is on disk. A reused pass carries the stamp stored
-    # with it, so a report a later targeted run rewrote is reported as replaced.
+    # coverage.xml's stamp (new_code_coverage.report_stamp) right after develop's own check run wrote it, or the one
+    # stored with a reused pass, so check_new_code measures that report and not one a later targeted test run rewrote.
+    # Empty means no known provenance: the coverage is then reported as unverified, never as a figure.
     coverage_report_stamp: str = ""
     # Set when SOVA's render after the last agent call (render_cmd, sova.core.render) changed the worktree or may have:
     # a check pass that agent recorded then says nothing about the files on disk. Reset before every agent call.
@@ -334,11 +318,9 @@ class ExecutionContext:
     # read by ResolveReviewThreadsStep to post the address summary on the PR
     # after the push, and by the handoff step to record what was addressed.
     addressed_review_findings: list[dict] = field(default_factory=list)
-    # The rest of an address cycle's record, set by AddressReviewStep alongside the findings:
-    # the GraphQL ids of the review threads whose findings the LLM was given, the HEAD the
-    # cycle started from, and whether a cycle ran at all (a findings-free pending-docs drain
-    # still counts). WorkflowEngine persists all of it so a resumed run, which skips
-    # address_review, still knows what to reply to and resolve after the push.
+    # The rest of an address cycle's record, set by AddressReviewStep: the threads the LLM was given, the HEAD the cycle
+    # started from, and whether a cycle ran at all (a findings-free pending-docs drain counts). Persisted, so a resumed
+    # run, which skips address_review, still knows what to reply to and resolve.
     addressed_review_thread_ids: list[str] = field(default_factory=list)
     address_cycle_base_head: str = ""
     address_cycle_recorded: bool = False
@@ -349,10 +331,9 @@ class ExecutionContext:
     # it in a hidden marker, so a retried or resumed ResolveReviewThreadsStep finds the summary it already posted
     # on GitHub and rewrites it instead of posting a second round marker.
     address_cycle_id: str = ""
-    # The refs of the untrusted reviewers' findings a person's start admitted to assessment (sova.core.ownership.
-    # operator_started()), fixed by the first address_review attempt that saw them. None until then. A later
-    # attempt of the same process (a retry, a fix round) admits only these: a comment an unfamiliar reviewer posts
-    # after the person started the run is set aside for assessment, as in an unattended run.
+    # The untrusted reviewers' findings a person's start admitted to assessment
+    # (sova.core.ownership.operator_started()), fixed by the first address_review attempt. A later attempt admits only
+    # these: what an unfamiliar reviewer posts after that start is set aside for assessment, as in an unattended run.
     operator_assessed_refs: list[str] | None = None
     # Set by AddressReviewStep when the cycle drained the pending-docs queue, so the summary states a push that
     # carried deferred documentation only when it knows that.
@@ -360,21 +341,19 @@ class ExecutionContext:
     # Set once the address cycle's own fix step finished: a developer run also completes an ``address_review`` step
     # before its first push, and a resume must tell the two apart.
     address_fix_done: bool = False
-    # The agent's decision on each finding it was given ({ref, status, evidence, reply, fingerprint, followup,
-    # checked_head, checked_tree}), validated by AddressReviewStep, and the entries it rejected (an unknown or
-    # repeated ref, a bad status). ``checked_tree`` is the tree the agent's checked worktree became, so a later
-    # change to the code invalidates the decision. Persisted with the cycle record, so a resumed or retried
-    # ResolveReviewThreadsStep re-applies the same decisions.
+    # The agent's validated decision on each finding it was given ({ref, status, evidence, reply, fingerprint, followup,
+    # checked_head, checked_tree}), and the entries AddressReviewStep rejected. ``checked_tree`` is the tree the agent's
+    # checked worktree became, so a later code change invalidates the decision. Persisted, so a resumed
+    # ResolveReviewThreadsStep applies the same ones.
     address_decisions: list[dict] = field(default_factory=list)
     address_decision_errors: list[str] = field(default_factory=list)
     # The tree a later step of the cycle (rearrange_commits, validate) left HEAD at when it differs from the tree the
     # decisions were checked at, mapped to that step's name, so a decision a commit hook, an autofix or a pre-push
     # fix invalidated is reported as such rather than as an unexplained code change.
     address_tree_changes: dict[str, str] = field(default_factory=dict)
-    # Set by ResolveReviewThreadsStep: the code result (``pushed`` or ``unchanged``) apart from the GitHub write
-    # result (``ok`` or ``failed``, with the failed writes and the findings left open), so a fix that landed is
-    # never reported as a failed fix, nor a failed write as success. ``pushed_head`` (with the ``cycle_id`` it
-    # belongs to) keeps the head this cycle pushed, so a rerun after the branch moved on still reports the push.
+    # Set by ResolveReviewThreadsStep: the code result (``pushed`` or ``unchanged``) apart from the GitHub write result
+    # (``ok`` or ``failed``), so a fix that landed is never reported as failed, nor a failed write as success.
+    # ``pushed_head`` with its ``cycle_id`` lets a rerun after the branch moved on still report the push.
     address_outcome: dict = field(default_factory=dict)
 
     # Set by ConfidenceScoreStep, read by HandoffToReviewerStep for score-based routing.
@@ -389,130 +368,70 @@ class ExecutionContext:
     # Advisory set by DevelopStep when its diff scores two or more tiers above ``complexity``; written into the
     # reviewer handoff's details. In memory only, so a resumed run starts without it.
     diff_size_warning: str | None = None
-    # Only WorkflowEngine._advance_fallback (llm.engine_owned_fallback=True) ever
-    # writes a fallback winner back here. With the default client-owned fallback
-    # loop (sova/llm/client.py:_invoke_with_fallback), a step that recovers via a
-    # fallback candidate does NOT update this field: LLMResult.model echoes the
-    # provider's own response, which is alias-consistent for claude-code but a
-    # concrete API model ID for anthropic_api/litellm, so writing it back here
-    # unconditionally would silently break alias-based comparisons elsewhere
-    # (_advance_fallback, route_model, _ROLE_MODEL_FIELDS) for those providers.
-    # Consequence: later steps keep retrying the original (possibly still-dead)
-    # model until ModelAvailabilityCache's TTL skips it again, or forever if the
-    # step interval exceeds the TTL. See docs/model-selection-architecture.md Q5.
+    # A fallback winner is written back only by WorkflowEngine._advance_fallback (llm.engine_owned_fallback=True). With
+    # the default client-owned fallback it is not, because LLMResult.model is a concrete API model ID for some
+    # providers, which would break the alias comparisons elsewhere. So later steps ask for the original model again
+    # until ModelAvailabilityCache skips it (docs/model-selection-architecture.md, Q5).
     resolved_model: str | None = None
     model_selection_reason: str | None = None
 
-    # Step-scoped override for model_selection_reason, for a step that made
-    # its own per-attempt routing decision (today only the validate and
-    # monitor_ci fix loops' escalation off llm.routing[task_type], issue
-    # #780). model_selection_reason itself is run-wide: AssessStep writes it
-    # once and every later step's CostRecord reads it, so a step writing its
-    # own reason there would relabel every subsequent step's record too.
-    # WorkflowEngine resets this before every step attempt and prefers it
-    # over model_selection_reason when writing the provider CostRecord, the
-    # same split runtime_model/runtime_model_reason use below.
+    # Step-scoped override for model_selection_reason, for a step that routed one attempt itself (the validate and
+    # monitor_ci fix loops). model_selection_reason is run-wide, so a reason written there would relabel every later
+    # step's CostRecord. Reset before every step attempt.
     step_model_selection_reason: str | None = None
 
-    # Step-scoped provider spend a step deliberately routed to a model other
-    # than resolved_model, keyed by the model that actually ran (today only
-    # the validate and monitor_ci fix loops' attempt-1 llm.routing[task_type]
-    # route, issue #780). Mirrors the runtime_usage split: without it, a cheap
-    # routed attempt and the dev-model attempt that escalated past it land in
-    # one CostRecord labelled with resolved_model, so per-model spend (the
-    # whole point of measuring a cheap route) is unattributable, and the
-    # escalation reason describes a record holding both models' tokens.
-    # WorkflowEngine writes one CostRecord per entry, subtracting each from
-    # the step's provider record, and resets this before every step attempt.
+    # Step-scoped spend of calls routed to another model than resolved_model, by the model that ran. WorkflowEngine
+    # writes one CostRecord per entry and subtracts it from the step's provider record, or a cheap routed attempt and
+    # the dev-model attempt that followed would share one label. Reset before every step attempt
+    # (docs/architecture/fix-loop-one-cheap-try.md).
     routed_spend: dict[str, RoutedSpend] = field(default_factory=dict)
 
-    # Step-scoped: what the AgentRuntime itself reported running, for a
-    # runtime whose honours_model_override is False (today only Codex),
-    # whose spawn() ignores the model override entirely so resolved_model
-    # (a Claude alias from agent.model, set once in AssessStep) would simply
-    # be wrong for it. Kept separate from resolved_model rather than
-    # overwriting it: resolved_model is read by every later text-only
-    # LLMProvider step (create_pr, spec, research) to pick the model THEY
-    # ask for, and those steps have no relationship to what a prior step's
-    # AgentRuntime happened to run. WorkflowEngine resets both fields to None
-    # before every step attempt (_run_step_with_timeout), so a stale value
-    # from one step's runtime dispatch can never leak into a later step's
-    # CostRecord attribution. Only the CostRecord writer in
-    # WorkflowEngine._update_step_execution reads this, preferring it over
-    # resolved_model. Issue #1128.
+    # Step-scoped: what the AgentRuntime itself reported running, for a runtime that ignores the model override (Codex).
+    # Only the CostRecord writer reads it, in preference to resolved_model. Kept apart from that, which later text-only
+    # steps read to pick the model THEY ask for. Reset before every step attempt, so it never labels another step's
+    # record (#1128).
     runtime_model: str | None = None
     runtime_model_reason: str | None = None
 
-    # Step-scoped: the model that carries most of this attempt's provider-path spend,
-    # set by add_usage() from provider_model_spend. The CostRecord writer labels the
-    # provider share with it before resolved_model: a step with no resolved model (the
-    # researcher's spec call, a routed commit subject) used to be stored as a literal
-    # "claude" whatever served it. Reset before every step attempt, like runtime_model.
-    # Issue #1396.
+    # Step-scoped: the model with most of this attempt's provider-path spend, the largest entry of provider_model_spend.
+    # Labels the provider share of the CostRecord before resolved_model, which a step may not have. Reset before every
+    # step attempt.
     provider_model: str | None = None
-    # Step-scoped: cost and output tokens of the provider-path results per reported
-    # model, in first-seen order. provider_model is the largest entry, so a small
-    # helper call after the agent session (DevelopStep's implementation notes on the
-    # extraction route) no longer relabels the whole record with its own model.
-    # Reset together with provider_model. Issue #1735.
+    # Step-scoped: cost and output tokens of the provider-path results per reported model, in first-seen order, so a
+    # small helper call after the agent session does not relabel the whole record. Reset with provider_model.
     provider_model_spend: dict[str, tuple[Decimal, int]] = field(default_factory=dict)
 
-    # Provenance of the dollars behind this step's spend, mirroring
-    # runtime_model/resolved_model's split. add_usage() writes both: a result
-    # tagged with LLMResult.runtime_name (a model-ignoring runtime's dispatch,
-    # today Codex) feeds runtime_cost_source, every other result feeds
-    # cost_source. Each is combined with combine_cost_sources(), never
-    # overwritten, so the label cannot depend on call order: DevelopStep on
-    # Codex adds a dispatch, then a priced implementation-notes call, then a
-    # fix-loop dispatch, and the provider record must still read "priced".
-    # Both reset to None before every step attempt, same as runtime_model.
-    # Issue #1128.
+    # Where the dollars of this step's spend come from, split like the models: a result tagged with
+    # LLMResult.runtime_name feeds runtime_cost_source, every other one cost_source. Combined with
+    # combine_cost_sources(), never overwritten, so the label cannot depend on call order. Reset before every step
+    # attempt.
     runtime_cost_source: CostSource | None = None
     cost_source: CostSource | None = None
 
-    # Usage and cost of every runtime-tagged result add_usage() saw in this
-    # step attempt, kept apart from the provider path's share. None means no
-    # model-ignoring runtime dispatch happened. The step totals (cost_usd and
-    # the token counters) still include it; WorkflowEngine._update_step_execution
-    # writes it as the runtime's own CostRecord and subtracts it from the step
-    # delta, so a step that dispatches to an unpriced runtime and also makes a
-    # priced provider call never merges the runtime's tokens into a record
-    # labelled with the provider's model. Reset before every step attempt.
-    # Issue #1128.
+    # Usage and cost of the runtime-tagged results of this step attempt; None when there were none. The step totals
+    # still include them: the engine writes them as the runtime's own CostRecord and subtracts them from the step delta,
+    # so an unpriced runtime's tokens never land in a record with the provider's model. Reset before every step attempt.
     runtime_usage: TokenUsage | None = None
     runtime_cost_usd: Decimal = Decimal("0")
 
     # Model fallback chain (index into fallback_chain: the role's own fallbacks, else agent.fallback_models)
     fallback_model_index: int = 0
 
-    # Wall-clock start of the current run (time.monotonic()), mirrored from
-    # WorkflowEngine._run_started_at. 0.0 means "not set" (e.g. no
-    # WorkflowEngine involved, such as the reviewer role), in which case
-    # the wall-clock component of resource_remaining_fraction contributes no
-    # constraint.
+    # time.monotonic() at the start of the run, mirrored from WorkflowEngine. 0.0 means not set (the reviewer role has
+    # no engine), and then the wall clock puts no limit on resource_remaining_fraction.
     run_started_at: float = 0.0
 
     # Name of the step being executed, set by WorkflowEngine before each attempt. "" means no engine step has run.
     current_step: str = ""
 
-    # Wall-clock start of the current step attempt and its own effective hard
-    # timeout in seconds, both mirrored by WorkflowEngine._run_step_with_timeout
-    # immediately before step.execute() runs (from the same
-    # _effective_step_timeout() value that bounds the step's asyncio.timeout).
-    # 0.0 / None mean "not set" (no WorkflowEngine involved, or a fresh
-    # dataclass in a unit test), matching run_started_at's convention.
+    # Start of the current step attempt and its hard timeout in seconds, mirrored by WorkflowEngine right before
+    # step.execute(). 0.0 and None mean not set.
     step_started_at: float = 0.0
     step_deadline_seconds: int | None = None
 
-    # True when step_deadline_seconds was capped by the run-wide
-    # runaway.max_run_wall_clock_seconds guard rather than the step's own
-    # configured timeout (mirrors _effective_step_timeout's capped_by_runaway
-    # return value). A caller that preemptively bails out of a retry loop
-    # based on step_time_remaining must not do so while this is True: the
-    # outer asyncio.timeout is expected to fire and route the failure through
-    # WorkflowEngine's runaway_triggered/_pause_for_runaway (resumable PAUSED)
-    # path, not a plain failed StepResult, which would silently drop the
-    # runaway guard's pause/resume semantics.
+    # True when the run-wide runaway.max_run_wall_clock_seconds capped step_deadline_seconds. A retry loop must then not
+    # bail out early on step_time_remaining: the engine's own timeout has to fire, which pauses the run so it can be
+    # resumed, where a failed StepResult would end it.
     step_deadline_is_runaway: bool = False
 
     # The asyncio.timeout() that bounds the current step's execute() or verify_output(), set by WorkflowEngine for
@@ -541,25 +460,13 @@ class ExecutionContext:
     def add_usage(self, result: LLMResult, *, routed_reason: str | None = None) -> None:
         """Accumulate cost and token usage from one LLM invocation.
 
-        Prefer this over add_cost() wherever an LLMResult is in hand. Recording
-        cost alone leaves every CostRecord token column empty, which is what
-        made pipeline spend unattributable to tokens. A result tagged with
-        ``runtime_name`` also accumulates into the step's runtime share
-        (``runtime_usage``, ``runtime_cost_usd``, ``runtime_cost_source``);
-        any other result's provenance goes to ``cost_source``.
+        Use it over add_cost() wherever an LLMResult is in hand, or the CostRecord's token columns stay empty. A result
+        tagged with ``runtime_name`` also counts into the step's runtime share.
 
-        *routed_reason* is passed by a step that asked for a model other than
-        ``resolved_model`` for this one call (the fix loops' task-type route).
-        Its share goes to ``routed_spend`` only when ``result`` itself carries
-        ``routed_task_type_model`` (set by ``sova.core.agent_dispatch`` only
-        when a configured route actually survived the runtime-compatibility
-        check and any role-level runtime pin), so the step's own CostRecord
-        keeps only what ran on ``resolved_model``. Gating on that dispatch-side
-        flag rather than on "did ``result.model`` differ from
-        ``resolved_model``" avoids a false split: the reported id can differ
-        from ``resolved_model`` in spelling alone (an undated alias vs. a
-        dated id, a ``vertex_ai/`` prefix) even when the route was never
-        actually honoured.
+        *routed_reason* comes from a fix loop that asked for a task-type route. The share goes to ``routed_spend`` only
+        when ``result`` carries ``routed_task_type_model``, which dispatch sets when the route really took effect:
+        comparing ``result.model`` with ``resolved_model`` would split on spelling alone (an undated alias, a
+        ``vertex_ai/`` prefix).
         """
         runtime_before = self.usage_snapshot() if result.runtime_name is not None else None
         self.cost_usd += result.cost_usd
@@ -661,12 +568,10 @@ class ExecutionContext:
 
     @property
     def budget_remaining_fraction(self) -> float:
-        """Remaining budget as a fraction of max_budget, clamped to [0.0, 1.0].
+        """Remaining budget as a fraction of max_budget, clamped to [0.0, 1.0]; 1.0 when no budget is set.
 
-        Used for graceful degradation (skip optional steps, stop retrying,
-        skip hooks) as the budget runs low, rather than the binary
-        is_budget_exceeded cutoff. Falls back to 1.0 (no degradation) if
-        max_budget is not meaningfully set.
+        For graceful degradation as the budget runs low (skip optional steps, stop retrying), before is_budget_exceeded
+        ends it.
         """
         max_budget = self.config.agent.max_budget
         if not max_budget:
@@ -676,14 +581,10 @@ class ExecutionContext:
 
     @property
     def _wall_clock_remaining_fraction(self) -> float:
-        """Remaining wall-clock budget as a fraction, scaled by task complexity.
+        """Remaining wall-clock budget as a fraction; 1.0 when the guard is off or no run has started.
 
-        Falls back to 1.0 (no constraint) when the guard is disabled (limit 0)
-        or when no run has started (``run_started_at`` unset, e.g. outside
-        WorkflowEngine). Uses the same complexity multiplier as the wall-clock
-        runaway guard (WorkflowEngine._check_runaway_guard) so a legitimate
-        COMPLEX/EPIC run does not read as more resource-constrained than a run
-        sized for it actually is.
+        Scaled by the multiplier WorkflowEngine._check_runaway_guard uses, so a complex run does not read as more
+        constrained than it is.
         """
         from sova.llm.complexity import complexity_multiplier
 
@@ -713,13 +614,9 @@ class ExecutionContext:
 
     @property
     def resource_remaining_fraction(self) -> float:
-        """Composite remaining-resource signal: budget, wall clock, and LLM call count.
+        """The most constrained of budget, wall clock and LLM call count, for graceful degradation.
 
-        The minimum (most-constrained) of the three, so graceful-degradation
-        call sites (skip optional steps, stop retrying, skip hooks) react to
-        whichever resource is closest to exhausted, not just dollar spend.
-        Backstops the dollar-based budget_remaining_fraction, which reads as
-        1.0 forever against a provider that always reports cost_usd=0
+        Not the budget alone, which reads as 1.0 forever with a provider that always reports cost_usd=0
         (docs/model-selection-risk-assessment.md, R6).
         """
         return min(
@@ -730,15 +627,9 @@ class ExecutionContext:
 
     @property
     def step_time_remaining(self) -> float | None:
-        """Seconds left before the current step's own hard timeout fires.
+        """Seconds left before the current step's own hard timeout fires; None when no WorkflowEngine set one.
 
-        None when no WorkflowEngine is driving this context (step_deadline_seconds
-        unset), matching run_started_at's "0.0 means not set" convention. A
-        caller should then treat the step deadline as unconstrained.
-        Lets an inner fix loop (e.g. DevelopStep._check_loop_budget) stop
-        itself cleanly before WorkflowEngine._run_step_with_timeout's outer
-        asyncio.timeout kills the step mid-cycle and reports step_hard_timeout
-        instead of the loop's own diagnostic summary.
+        Lets an inner fix loop stop cleanly with its own summary, before the engine's timeout kills the step mid-cycle.
         """
         if self.step_deadline_seconds is None or not self.step_started_at:
             return None
@@ -750,10 +641,9 @@ class ExecutionContext:
     def step_clock_paused(self) -> Iterator[None]:
         """Leave the time spent in the block out of the step's deadline and the run's wall-clock limits.
 
-        For time that is not the step's own work and has its own bound: another run's full check (issue #1749), or
-        SOVA's render after an agent call (``sova.core.render``).
-        The engine's timeout cannot fire inside the block, and afterwards the step has as much time left as it had
-        before it. The added-back time is counted once per block, also when the block is cancelled.
+        For time that is not the step's own work and has its own bound: another run's full check (#1749), or SOVA's
+        render after an agent call. The engine's timeout cannot fire inside the block. The time is added back once per
+        block, also when it is cancelled.
         """
         start = time.monotonic()
         try:
@@ -891,11 +781,8 @@ class ExecutionContext:
     def routing_task_type(self, task_type: str) -> str | None:
         """Return *task_type* for an ``llm.routing`` lookup, or None to skip routing.
 
-        A configured route outranks the model a step passes, so once a fallback
-        is in flight the route would pin the step straight back to the model
-        that just failed on every retry. Suppressing it there lets the engine's
-        fallback winner survive. An untagged step (empty *task_type*) never
-        routes.
+        A route outranks the model a step passes, so with a fallback in flight it would pin every retry back to the
+        model that just failed.
         """
         if self.fallback_model_index > 0:
             return None

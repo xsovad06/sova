@@ -49,10 +49,8 @@ def _validate_github_config(cfg: ProjectConfig) -> None:
 class ConfigUpdateRequest(BaseModel):
     key: str
     value: str | bool | int | float
-    # Scopes a keyring-backed secret write (e.g. llm.api_key) to the
-    # provider the key is *for*, e.g. the Connections page's per-provider
-    # card. Empty falls back to the currently-active provider (the
-    # settings page's generic secret edit, with no per-card context).
+    # The provider a keyring-backed secret (llm.api_key) is for, such as the one of a Connections card. Empty means the
+    # active provider: the settings page's generic edit has no card.
     provider: str = ""
 
 
@@ -114,14 +112,11 @@ async def _check_component_availability(
 ) -> dict:
     """Shared body for the LLM-provider and agent-runtime connection tests.
 
-    Both load the project config, build a component from it, and report that
-    component's ``check_available()`` result. A component that reports itself
-    unavailable is a normal answer (``{ok: false, <result_key>: ..., detail: ...}``).
-    A failure to run the check is reported by category, each with a fixed detail except a misconfiguration (the
-    real exception is logged). An unloadable project config is answered as ``config_errors.config_http_error()``
-    does (422 naming the fields, 400, or 503). A component the config cannot build is a 400 carrying the
-    ``ComponentMisconfiguredError`` message (author-written, such as an unknown provider), or a 502 for any other
-    build failure. A probe that fails is a 502 naming the component unreachable.
+    A component that reports itself unavailable is a normal answer (``{ok: false, <result_key>: ..., detail: ...}``). A
+    failure to run the check is reported by category: an unloadable config as ``config_errors.config_http_error()``
+    does, a component the config cannot build as a 400 with its author-written message
+    (``ComponentMisconfiguredError``), any other build or probe failure as a 502 with a fixed detail, its exception only
+    logged (docs/error-handling-guidelines.md, "Dashboard Route Failures").
     """
     cfg = load_config_or_http(lambda: load_config(project_dir), event=f"{log_prefix}.config_error")
 

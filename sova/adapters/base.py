@@ -66,10 +66,8 @@ class TaskState(StrEnum):
     HUMAN_ONLY = "human_only"
 
 
-# States from which an open PR moves its issue forward to IN_REVIEW (mark_pr_issues_in_review() for ``/pr``, and the
-# reviewer).
-# HUMAN_ONLY and NEEDS_SPEC are a person's call and ON_QA and DONE are past review;
-# transition_state() replaces every state label, so moving those would erase that call.
+# States from which an open PR moves its issue forward to IN_REVIEW. HUMAN_ONLY and NEEDS_SPEC are a person's call, and
+# ON_QA and DONE are past review: transition_state() replaces every state label, so moving those would erase that.
 IN_REVIEW_FROM = frozenset({TaskState.BACKLOG, TaskState.TRIAGED, TaskState.RESEARCHED, TaskState.IN_PROGRESS})
 
 # The states a person sets to keep SOVA from starting on an issue, the one that decides first.
@@ -162,11 +160,10 @@ class Milestone:
 class NativeRelationships:
     """A tracker's own blocking relationships, read for a batch of issues.
 
-    ``blockers`` maps every issue whose read succeeded to the open issues blocking it (open ``blocked_by``
-    issues and open sub-issues); an empty set there is the only "no native blockers" answer. ``unverified``
-    names the issues whose read failed, was skipped or was truncated: their blockers are unknown, not absent.
-    ``external`` maps an issue whose read succeeded to the open blockers it has in another repository
-    (``owner/repo#N``): no graph node can stand for them, but they still hold the issue.
+    ``blockers`` maps every issue whose read succeeded to its open blockers and open sub-issues; an empty set is the
+    only "no native blockers". ``unverified`` names the issues whose read failed, was skipped or truncated: their
+    blockers are unknown, not absent. ``external`` are open blockers in another repository (``owner/repo#N``), which no
+    graph node can stand for but which still hold the issue.
     """
 
     blockers: dict[int, frozenset[int]] = field(default_factory=dict)
@@ -184,15 +181,10 @@ def _get_egress_mode() -> EgressMode:
 
 
 class TaskAdapter(ABC):
-    """Abstract base for task source adapters.
+    """Abstract base for task source adapters (GitHub, Jira Cloud): read access and state management.
 
-    Each adapter connects to a tracker (GitHub, Jira Cloud) and provides
-    both read access and state management. Agents own the issue lifecycle
-    on the tracker: every state transition is visible to humans.
-
-    Outbound text methods use the Template Method pattern: the public method
-    runs the egress filter, then delegates to the ``_do_*`` abstract method.
-    Subclasses implement ``_do_*`` instead of the public method.
+    The public method of an outbound text runs the egress filter and then calls ``_do_*``. Subclasses implement only
+    ``_do_*``, never the public method, or the text goes out unfiltered.
     """
 
     # True when ``edit_body(get_task(...).body)`` returns the body unchanged in substance. Jira is not: its
@@ -244,10 +236,7 @@ class TaskAdapter(ABC):
     async def list_tasks(self, filters: TaskFilters | None = None) -> list[Task]:
         """List open tasks, optionally filtered.
 
-        Raises:
-            AdapterError: on API failure (network, rate limit, auth).
-                Returns empty list only when the tracker genuinely has
-                no matching issues.
+        Raises AdapterError on an API failure: an empty list means the tracker genuinely has no matching issues.
         """
 
     @abstractmethod
@@ -268,10 +257,10 @@ class TaskAdapter(ABC):
     ) -> tuple[Task, bool]:
         """Move a task only when *eligible* accepts it as read for this write; returns that read and whether it moved.
 
-        For a caller whose own check of the task may be out of date by the time it writes. An adapter whose write
-        is built from a read of its own overrides this to check that read, and may fill only the task's id, state
-        and labels. *read_deadline* (event loop time) bounds what precedes the write, raising TimeoutError with
-        nothing written; the write itself is never cancelled by it.
+        For a caller whose own check may be out of date by the time it writes. An adapter whose write is built from a
+        read of its own overrides this to check that one, and may fill only the task's id, state and labels.
+        *read_deadline* (event loop time) bounds what precedes the write, raising TimeoutError with nothing written; it
+        never cancels the write.
         """
         async with asyncio.timeout_at(read_deadline):
             task = await self.get_task(task_id)
@@ -313,10 +302,9 @@ class TaskAdapter(ABC):
     async def change_labels(self, task_id: str, *, add: Sequence[str] = (), remove: Sequence[str] = ()) -> None:
         """Add the labels in *add*, then remove those in *remove*, for a person editing the task.
 
-        Every other label stays, one in *remove* the task does not carry is no error, and unlike ``remove_label`` a
-        write the tracker does not do raises: ``LabelUnavailableError`` for a label it cannot give the task. Only a
-        label SOVA owns is ever created on the tracker for it, except on Jira, whose free-text labels come into
-        being on first use.
+        Unlike ``remove_label``, a write the tracker does not do raises: ``LabelUnavailableError`` for a label it cannot
+        give the task. A label in *remove* the task does not carry is no error. Only a label SOVA owns is ever created
+        for it, except on Jira, whose free-text labels come into being on first use.
         """
 
     # Egress-filtered methods (Template Method pattern) -------------------
@@ -354,14 +342,10 @@ class TaskAdapter(ABC):
         comments: list[dict],
         fallback_body: str | None = None,
     ) -> bool:
-        """Post a review on a pull request with optional inline comments (egress-filtered).
+        """Post a review on a pull request with optional inline comments; False when the egress filter blocked it.
 
-        Returns False when the egress filter blocked the post (nothing was sent), True once it was posted.
-
-        ``fallback_body`` is used instead of ``body`` if the implementation needs to
-        retry without inline comments (e.g. GitHub rejecting a comment's line/position):
-        ``body`` may have collapsed finding text into "see inline comment above" stubs
-        that only make sense when the inline comments are actually posted alongside it.
+        ``fallback_body`` replaces ``body`` when the implementation has to retry without the inline comments (GitHub
+        rejects a comment's line): ``body`` may say "see inline comment above", which then means nothing.
         """
         mode = _get_egress_mode()
         filtered_body = filter_egress(body, mode=mode, destination="post_pr_review.body")
@@ -436,18 +420,8 @@ class TaskAdapter(ABC):
     ) -> Task:
         """Create a new issue/task on the tracker (egress-filtered).
 
-        Args:
-            title: Issue title/summary.
-            body: Issue body/description (markdown for GitHub, plain text for Jira ADF).
-            labels: Labels to apply to the new issue.
-            issue_type: Issue type name (e.g. "Task", "Bug", "Sub-task"). Adapter-specific.
-            parent_key: Parent issue key for sub-task creation (Jira only).
-            priority: Priority for the tracker's native priority field (Jira only; GitHub carries
-                priority as a label, so the caller passes it in ``labels``). UNDEFINED leaves the
-                tracker's default.
-
-        Returns:
-            The created Task with populated fields.
+        *body* is markdown for GitHub, plain text for Jira. *issue_type*, *parent_key* (sub-tasks) and *priority* (the
+        native field; UNDEFINED leaves the tracker's default) are for Jira; GitHub's priority is a label in *labels*.
         """
         mode = _get_egress_mode()
         filtered_title = filter_egress(title, mode=mode, destination="create_issue.title")

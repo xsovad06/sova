@@ -1,9 +1,7 @@
 """Look up the Jira tickets that PR rows link to but the work queue does not carry.
 
-The queue's JQL (``task_source.jira_jql_filter``) deliberately excludes some tickets, so a PR linked to one
-of them has no queue task to take its priority and status from. This fetches those tickets by key in one
-bounded request per refresh, cached per Jira project. The result feeds display and ranking only, never what
-SOVA picks up for work.
+The queue's JQL deliberately excludes some tickets, so a PR linked to one has no priority and status to show. They are
+fetched by key in one bounded request per refresh, for display and ranking only, never for what SOVA picks up.
 """
 
 from __future__ import annotations
@@ -46,11 +44,9 @@ def clear_jira_ticket_cache() -> None:
 async def lookup_jira_tickets(cfg: ProjectConfig, keys: Collection[str]) -> dict[str, Task]:
     """Return the tickets for ``keys`` by upper-cased key; a missing, hidden or failed one is simply absent.
 
-    Makes no call when there is nothing to look up or the project is not Jira-backed. Past
-    ``MAX_BULK_FETCH_KEYS`` keys the rest are skipped (logged once), and their rows keep their label-derived
-    values. A failed request is logged (rate limited) and returns no tickets, so every row falls back the same
-    way, and is not cached. Any failure, an unexpected one included, ends the same way: this lookup only
-    decorates rows, so it must never fail the work items it feeds.
+    Past ``MAX_BULK_FETCH_KEYS`` keys the rest are skipped (logged once), and their rows keep their label-derived
+    values. Any failure is logged, returns no tickets and is not cached: this lookup only decorates rows, so it must
+    never fail the work items it feeds.
     """
     ts = cfg.task_source
     wanted = frozenset(k.strip().upper() for k in keys if k and k.strip())

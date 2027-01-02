@@ -1,9 +1,8 @@
 """Live system metrics: CPU, memory, load and each running agent's usage, read from psutil and the agent pool.
 
-No database reads. ``get_system_metrics()`` caches its answer for three seconds per project slug, and every project
-shares one psutil reading per three seconds, which is what the five-minute history records. The dashboard's resource
-endpoints and the cross-project snapshot writer both read it. The database-backed resource history stays in the
-dashboard's ``resource_service``.
+No database reads. Answers are cached for three seconds per project slug, and every project shares one psutil reading
+per three seconds, which is what the five-minute history records. The dashboard's resource endpoints and the
+cross-project snapshot writer read it; the stored history stays in the dashboard's ``resource_service``.
 """
 
 from __future__ import annotations
@@ -165,14 +164,11 @@ def _read_or_none(field: str, read: Callable[[], _T]) -> _T | None:  # noqa: UP0
 def _sample_machine() -> dict | None:
     """The machine-wide reading every project's answer shares, or None when nothing in it could be read.
 
-    Each part fails on its own: the memory guard refuses a start on the kernel's level alone, so a failed psutil
-    read must not hide the reason.
-
-    Taken at most once per TTL however many projects poll (a hub serves several), and only a fresh reading
-    appends to the history: so N open project tabs neither fill the sparkline history N times faster nor
-    shorten ``cpu_percent(interval=None)``'s measuring window. Cached in ``_metrics_cache`` under
-    ``_MACHINE_CACHE_KEY`` so clearing that cache forces a fresh reading too. The lock is held while sampling
-    (``interval=None`` does not block), so concurrent pollers take one reading between them.
+    Each part fails on its own: the memory guard refuses a start on the kernel's level alone, so a failed psutil read
+    must not hide the reason. Taken at most once per TTL however many projects poll, and only a fresh reading appends to
+    the history, so open tabs neither fill the sparkline faster nor shorten ``cpu_percent(interval=None)``'s measuring
+    window. Cached in ``_metrics_cache``, so clearing that forces a fresh one. The lock is held while sampling, which
+    does not block.
     """
     with _metrics_cache_lock:
         entry = _metrics_cache.get(_MACHINE_CACHE_KEY)
@@ -210,13 +206,7 @@ def _sample_machine() -> dict | None:
 
 
 def get_system_metrics(slug: str | None = None) -> SystemMetricsResponse:
-    """Get real-time system metrics and per-agent resource data.
-
-    No DB queries: reads from psutil and the in-memory agent pool.
-    Results are cached for 3 seconds per project to avoid redundant work
-    when multiple pollers hit this endpoint concurrently; the psutil reading
-    itself is shared by every project (``_sample_machine()``).
-    """
+    """Get real-time system metrics and per-agent resource data, cached for 3 seconds per project."""
     # Keyed by the project the answer is for: with no slug, a hub request reads its own project's pool.
     cache_key = slug if slug is not None else get_project_slug()
     with _metrics_cache_lock:

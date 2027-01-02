@@ -88,13 +88,10 @@ class TestMemorySnapshotText:
 
 
 class TestEmitFinalizeEventSeverity:
-    """_emit_finalize_event() (issue #978): severity must reflect the real outcome.
+    """_emit_finalize_event(): severity must reflect the real outcome.
 
-    Before "stopped" existed, only "failed" mapped to error and everything else
-    (including "interrupted") mapped to success, which already mislabeled a
-    crashed/externally-killed run as a success feed event. Adding "stopped"
-    without updating this mapping would have compounded it for the exact new
-    case this PR introduces.
+    Only "failed" used to map to error, so an interrupted run became a success feed event; "stopped" must not repeat
+    that.
     """
 
     def _capture_severity(self, monkeypatch: pytest.MonkeyPatch, status: str) -> object:

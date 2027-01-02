@@ -1,9 +1,8 @@
 """The dashboard's shared classic scripts (`static/js/core/`), for the tests that read or run them.
 
-`templates/_core_scripts.html` is the one list of these files and their load order. A browser runs them in one
-global scope, so a test that runs "the core" under node runs their concatenation in that order: `core_js_bundle()`
-for a harness that loads it from a path, `core_js_source()` for a test that reads or slices the text. A test about
-one file reads that file alone with `core_js()`.
+`templates/_core_scripts.html` is the one list of these files and their load order. A browser runs them in one global
+scope, so "the core" under node is their concatenation: `core_js_bundle()` as a path, `core_js_source()` as text,
+`core_js()` for one file alone.
 """
 
 import hashlib

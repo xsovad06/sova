@@ -100,28 +100,11 @@ _EXPLICIT_COMPLEXITY_RE = re.compile(
 
 
 def extract_explicit_complexity(text: str) -> ComplexityTier | None:
-    """Extract an explicit ``**Complexity**:`` override from *text*, if present.
+    """Extract an explicit ``**Complexity**:`` override from *text*, or ``None`` (also for a value that is no tier).
 
-    Returns ``None`` when no such line is present, or when the last one's
-    value isn't a real :class:`ComplexityTier` (e.g. a typo), so the caller
-    falls back to the keyword/label/length/file-count heuristic vote. A
-    triage- or spec-written ``**Complexity**:`` line is a stronger signal
-    than that heuristic vote (see :func:`assess_complexity`, which combines
-    the two as a floor rather than a flat override).
-
-    The value must terminate the line (trailing whitespace aside): every real
-    producer writes exactly ``f"**Complexity**: {value}"`` with nothing after
-    it, so this rejects an unfilled template placeholder copied verbatim into
-    an issue body, e.g. ``**Complexity**: simple | moderate | complex`` or
-    ``**Complexity**: {complexity rating}``, which would otherwise capture
-    the first word and be read as a real assessment.
-
-    An issue body can carry more than one such line: triage appends a
-    ``## Triage Assessment`` section first, and the researcher pipeline
-    appends ``## Research`` and then ``## Spec`` sections after it, each a
-    deeper look than the last. The *last* line in the text wins rather than
-    the first, so a later, more informed assessment overrides an earlier
-    guess instead of being shadowed by it.
+    The value must end the line, so an unfilled template placeholder (``**Complexity**: simple | moderate | complex``)
+    is not read as an assessment. The *last* such line wins: triage, research and the spec append their sections in that
+    order, each a deeper look than the last.
     """
     matches = list(_EXPLICIT_COMPLEXITY_RE.finditer(text))
     if not matches:
@@ -147,10 +130,9 @@ _RATED_VALUE_RE = re.compile(r"([A-Za-z]+)(?=[ \t]*$|[ \t]*[(:,;.]|[ \t]*[-\u201
 def rated_complexity(text: str) -> tuple[ComplexityTier | None, str | None]:
     """The tier on the last ``**Complexity**:`` line of *text* and that line's raw value, as ``(tier, value)``.
 
-    More tolerant than :func:`extract_explicit_complexity`, for text an agent wrote after reading the code (a spec,
-    a research section): a list marker, the colon inside the bold and a reason after the tier word are accepted.
-    ``tier`` is None when there is no such line or its value does not start with a tier (a placeholder, a typo);
-    ``value`` is None only when there is no line, so a caller can name what it rejected.
+    More tolerant than :func:`extract_explicit_complexity`, for text an agent wrote: a list marker, the colon inside the
+    bold and a reason after the tier word are accepted. ``value`` is None only when there is no such line, so a caller
+    can name what it rejected.
     """
     matches = list(_RATED_COMPLEXITY_RE.finditer(text))
     if not matches:
@@ -250,11 +232,8 @@ def tier_gap(observed: ComplexityTier, assessed: ComplexityTier) -> int:
     return _tier_index(observed) - _tier_index(assessed)
 
 
-# Timeout/budget scaling by complexity tier, used by the wall-clock runaway
-# guard (WorkflowEngine._check_runaway_guard) so a legitimate COMPLEX/EPIC run
-# is never paused by a limit sized for the default tier. Per-step hard timeouts
-# no longer use this: WorkflowEngine._step_timeout selects an explicit per-tier
-# base instead (see docs/performance-guidelines.md).
+# For the wall-clock runaway guard, so a legitimate COMPLEX/EPIC run is not paused by a limit sized for the default
+# tier. Per-step timeouts use WorkflowEngine._step_timeout's per-tier base instead (docs/performance-guidelines.md).
 _COMPLEXITY_MULTIPLIERS: dict[ComplexityTier, float] = {
     ComplexityTier.COMPLEX: 1.5,
     ComplexityTier.EPIC: 2.0,
@@ -268,13 +247,10 @@ _COMPLEX_TIMEOUT_TIERS = frozenset({ComplexityTier.COMPLEX, ComplexityTier.EPIC}
 
 
 def tier_timeout(tier: ComplexityTier | None, normal: int, complex_tier: int) -> int:
-    """Select the per-tier step timeout base for *tier*.
+    """Select the per-tier step timeout base for *tier*; an unassessed ``None`` counts as normal.
 
-    COMPLEX and EPIC resolve to *complex_tier*; every other tier, plus an
-    unassessed ``None``, resolves to *normal*. Used by
-    WorkflowEngine._step_timeout for each step's outer hard timeout.
-    DevelopStep's inner ``/develop`` invocation deliberately does not use
-    this dispatch; it is capped by the flat legacy ``develop.step_timeout``.
+    For WorkflowEngine._step_timeout's outer hard timeout. DevelopStep's inner ``/develop`` call is capped by the flat
+    ``develop.step_timeout`` instead.
     """
     return complex_tier if tier in _COMPLEX_TIMEOUT_TIERS else normal
 
@@ -296,26 +272,14 @@ def assess_complexity(
     labels: list[str] | None = None,
     file_count_estimate: int | None = None,
 ) -> ComplexityTier:
-    """Score task complexity from metadata.
+    """Score task complexity from metadata; ``MODERATE`` when no signals are available.
 
-    Uses a weighted voting system across four signals: keyword matches in the
-    combined title+description, label-based hints, description length, and
-    estimated file count. Labels carry the highest weight (4.0), followed by
-    file count (3.0), keywords (2.0), and description length (1.0). This
-    ensures multiple strong signals (labels + file count) can override a
+    A weighted vote: labels 4.0, file count 3.0, keywords 2.0, description length 1.0, so strong signals outweigh a
     single misleading keyword.
 
-    An explicit ``**Complexity**:`` line in the title or description (written
-    by triage or a spec) acts as a floor on this vote rather than replacing
-    it outright: the final tier is whichever of the explicit value and the
-    heuristic vote is higher (see extract_explicit_complexity()). A real,
-    stronger-signal assessment can still raise an underestimated issue, but a
-    coarse or fallback-default explicit line (triage's heuristic can never
-    emit EPIC, and falls back to a hardcoded "moderate" whenever its own LLM
-    call fails or is skipped) can no longer silently downgrade one the
-    keyword/label/length/file-count vote scored higher.
-
-    Returns ``ComplexityTier.MODERATE`` when no signals are available.
+    An explicit ``**Complexity**:`` line is a floor, not a replacement: the higher of it and the vote wins. It can raise
+    an underestimated issue, but a coarse one (triage never emits EPIC and falls back to "moderate") cannot silently
+    downgrade one.
     """
     combined_text = f"{title}\n{description}".strip()
     if not combined_text:

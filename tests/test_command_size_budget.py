@@ -1,19 +1,13 @@
-"""Shrink-only size caps for the distributable commands and skills (issue #1363).
+"""Shrink-only size caps for the distributable commands and skills.
 
-A command or skill is loaded whole into an agent's context when it runs, so a
-file that grows without a limit costs every run. Each file over the default
-limit holds a cap in `_COMMAND_CAPS` (or `_SKILL_CAPS`). A file over its cap
-fails, and so does a capped file more than `_SLACK_CHARS` under its cap: every
-cut must lower its cap in the same diff, so the cap ratchets down and a later
-PR cannot quietly re-grow the file into the room the cut freed.
+A command or skill is loaded whole into an agent's context, so one that grows without a limit costs every run. A file
+over the default limit holds a cap in `_COMMAND_CAPS` or `_SKILL_CAPS`. It fails over its cap, and also more than
+`_SLACK_CHARS` under it: every cut must lower the cap in the same diff, or a later PR could fill the freed room
+unnoticed.
 
-A PR that adds text to a capped file has to offset the text within the cap or
-raise the cap with a stated reason in the same diff; the test enforces the first
-half and review enforces the reason. This module does not re-measure rules,
-guidelines or `CLAUDE.md`: `test_instruction_surface_budget.py` owns those.
-
-Size is characters (`len()` of the UTF-8 decoded text), not bytes, so a
-non-ASCII character is not overcounted.
+A PR that adds text to a capped file offsets it within the cap or raises the cap with a stated reason in the same diff;
+review enforces the reason. `test_instruction_surface_budget.py` owns rules, guidelines and `CLAUDE.md`. Size is
+characters of the decoded text, not bytes.
 """
 
 from __future__ import annotations
@@ -34,55 +28,31 @@ _SLACK_CHARS = 1_000
 # Command file name -> cap. Only files over _DEFAULT_COMMAND_CAP belong here. Lower an entry in
 # the same diff as any cut, and delete it once the file is at or under the default.
 _COMMAND_CAPS: dict[str, int] = {
-    # Carries the closing summary, the `SOVA_OPERATOR_START` identity exception (an env test that text read from
-    # GitHub cannot imitate), dependency-bot and CI-fix rules (#1322, #1176), declined-thread replies (#1669),
-    # `sova pr set-body` (#1724: a raw PATCH dropped a closing link), the CI wait's exit 1 that also means
-    # unreadable or a moved head (#1777), the guarded fast check (#1862) and, as the latest raise, the per-call
-    # token line that replaced switching the machine's GitHub account (#1867).
+    # Raised for the closing summary, the `SOVA_OPERATOR_START` identity exception, dependency-bot and CI-fix rules
+    # (#1322, #1176), declined-thread replies (#1669), `sova pr set-body` (#1724), the CI wait's exit 1 (#1777), the
+    # guarded fast check (#1862) and the per-call token line (#1867).
     "address-pr.md": 42_850,
     "find-task.md": 15_500,
     # Raised from the #1363 target of 24,000 by 2,500 for folding open issues before filing: the fold search,
     # the fold comment posted only after confirmation, and the separate `folded=` and `deferred=` tracker
     # fields that keep fold targets and cap deferrals out of the created-issue and disclosure paths.
     "health-audit.md": 26_500,
-    # Issue #1337 moved the mechanical phases (mergeability, the revert gate and audit, the dropped-file check,
-    # the CI wait, the merge and the cleanup) into `sova pr` subcommands, lowering this from 69,500.
-    # Issue #1703 raised this by 250: Phase 4 says that the wait may add `ci.full_suite_label` and start a full run,
-    # and allows 4 calls while checks are pending, since a full run and its scan can outlast two.
-    # PR #1870 raised this by 150: Phase 6 names the one FAILED line that stops the other cleanup actions
-    # (SOVA could not start again on the pulled code) and says to run the command again.
+    # Raised for the full-suite label and 4 CI-wait calls (#1703), and for the one FAILED line that stops the cleanup
+    # (#1870).
     "integrate-pr.md": 30_400,
-    # Issue #1337 moved the base lookup, the step 9 text checks and the step 15 CI wait into `sova pr`
-    # subcommands, lowering this from 37,800.
-    # Issue #1703 raised this by 150 for `--push-checks`, which keeps `/pr` from starting the full suite.
-    # Issue #1867 raised this by 300 for the per-call token that replaced switching the machine's GitHub account.
+    # Raised for `--push-checks` (#1703) and the per-call token (#1867).
     "pr.md": 23_400,
-    # Issue #1383 took this over the default with the Test Coverage check that flags a diff adding far more
-    # test lines than production lines, the main source of test-suite growth.
-    # Issue #1361 added the most-repeated-rules pass, paid for by cutting the "Read related files as needed"
-    # line, the "missing tests" bullet, and the "These lists exist" sentence, and by shortening Step 9.
-    # Issue #1455 raised this by 100 for the sentence naming both the full and the fast check, which lets the
-    # agent tell from the rendered text whether to run the fast check alone.
-    # The review-convergence change raised this by 150 for the scope bullet that checks a passed
-    # Issue Acceptance Criteria block, which the self-review step now sends so it grades like the reviewer.
-    # Issue #1716 raised this by 150 for the scope bullet on the Autonomous Run Limits block the self-review
-    # step sends, which keeps a timed review from running a full browser suite.
+    # Raised for the Test Coverage check (#1383), the most-repeated-rules pass (#1361), the full and the fast check
+    # (#1455), the Issue Acceptance Criteria bullet and the Autonomous Run Limits bullet (#1716).
     "review.md": 13_400,  # raised: #1742 +200 (comments), #1816 +300 (tests), #1787 +100 (no public vulnerability)
-    # Issue #1361 raised this by 500 for the review-summary clause on the most-repeated-rules pass and the
-    # double-dash check that runs before the review is posted.
-    # Issue #1418 raised this by 1,200 for the per-criterion acceptance check that replaced the PR body's
-    # closing verdicts.
-    # Issue #1439 raised this by 1,200 for reading the diff, findings and body with errors="replace", for the
-    # guards that post nothing when build_payload fails, the inline strip fails or the helper is importable,
-    # and for the double-dash check on the helper-unavailable fallback's body.
+    # Raised for the most-repeated-rules pass and the double-dash check (#1361), the per-criterion acceptance check
+    # (#1418), and the decoding and post guards (#1439).
     "review-pr.md": 25_300,  # #1816 raised this by 450 for the two-sided rule on tests (missing and redundant)
 }
 # Skill directory name -> cap for its SKILL.md. Only skills over _DEFAULT_SKILL_CAP belong here.
 _SKILL_CAPS: dict[str, int] = {
-    # Raised by 1,000 for "Before Filing a New Issue": search the open issues for the files a new
-    # issue would touch and fold into a match instead of filing, the main source of issue inflow.
-    # Issue #1361 raised this by 100 for the rule that triage, not the filer, adds `agent:*` labels.
-    # Issue #1787 raised this by 50 for what happens when the offer to fix on the branch is declined.
+    # Raised for "Before Filing a New Issue", the rule that triage adds `agent:*` labels (#1361) and the declined offer
+    # to fix on the branch (#1787).
     "issue-template": 9_150,
 }
 

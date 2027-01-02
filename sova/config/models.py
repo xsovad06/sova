@@ -23,10 +23,9 @@ _BARE_CLAUDE_ALIASES = frozenset({"opus", "sonnet", "haiku"})
 # ``llm.routing`` keys of pipeline steps SOVA no longer has: a stored one is dropped, not an error.
 _RETIRED_ROUTES = frozenset({"simplify", "self_review", "generate_tasks"})
 
-# Shipped model defaults are explicit IDs, never one of the aliases above: an alias resolves to whatever the CLI
-# picks next, which a backend such as Vertex may not serve (.claude/rules/architecture.md, "Model Selection System").
-# The role fallbacks (reviewer, planner, review panel) use them too. sova/llm/backends.py:_SHIPPED_DEFAULT_TIERS
-# maps each to the tier it replaced, so a project that never set the key keeps its Vertex or Bedrock candidate.
+# Explicit IDs, never one of the aliases above: an alias resolves to whatever the CLI picks next, which a backend such
+# as Vertex may not serve. sova/llm/backends.py:_SHIPPED_DEFAULT_TIERS maps each to the tier it replaced, so a project
+# that never set the key keeps its Vertex or Bedrock candidate.
 DEFAULT_OPUS_MODEL = "claude-opus-5-6"
 DEFAULT_SONNET_MODEL = "claude-sonnet-5-6"
 
@@ -136,29 +135,18 @@ class LLMConfig(BaseSettings):
     api_base: str = ""
     api_key: str = Field("", repr=False)
     routing: dict[str, str] = Field(default_factory=dict)
-    # Client-side alias map: generic tier names (opus/sonnet/fast/smart) to the
-    # model IDs a given deployment actually serves. Resolved by
-    # sova/llm/client.py:select_model (per-call) and sova/llm/provider.py:
-    # create_provider (this field and fallback_model at construction time),
-    # never inside a provider's own normalize_model_name. Empty default
-    # reproduces today's resolution exactly.
+    # Generic tier names (opus/sonnet/fast/smart) mapped to the model IDs a deployment serves. Resolved by
+    # sova/llm/client.py:select_model per call and by create_provider() at construction, never inside a provider's own
+    # normalize_model_name.
     model_aliases: dict[str, str] = Field(default_factory=dict)
-    # Backend-aware safety net for the six generic tier names (opus/sonnet/
-    # haiku/fast/smart/cheap), and for a pinned candidate ID reached directly:
-    # when the resolved value can't be served by the detected backend (e.g. a
-    # bare tier name sent to Vertex/Bedrock via CLAUDE_CODE_USE_VERTEX/
-    # CLAUDE_CODE_USE_BEDROCK, or a stale pinned ID left over from a backend
-    # switch), it is corrected to a servable one: sova/llm/backends.py's
-    # built-in candidate table on Vertex/Bedrock, or sova/llm/models.py's
-    # subscription-valid mapping on firstParty (so SOVA resolves a bare tier
-    # name itself rather than leaving it for the Claude CLI). Set False to
-    # restore byte-identical passthrough resolution.
+    # Corrects a generic tier name (opus/sonnet/haiku/fast/smart/cheap), or a pinned candidate ID, that the detected
+    # backend cannot serve (a bare tier name sent to Vertex or Bedrock, an ID left over from a backend switch) to one it
+    # can: sova/llm/backends.py's candidate table, or sova/llm/models.py's mapping on firstParty. False restores
+    # byte-identical passthrough (docs/model-selection-architecture.md).
     resolve_tier_aliases: bool = True
-    # Per-deployment override of the built-in Vertex/Bedrock tier candidate
-    # table. Keyed "{backend}:{tier}" (backend one of firstparty/vertex/
-    # bedrock/litellm, tier one of the six generic names); value a JSON array
-    # or comma-separated ordered list of model IDs. Empty default uses the
-    # built-in table.
+    # Override of the built-in Vertex/Bedrock candidate table, keyed "{backend}:{tier}"
+    # (firstparty/vertex/bedrock/litellm, and one of the six tier names). The value is a JSON array or comma-separated
+    # ordered list of model IDs.
     tier_candidates: dict[str, str] = Field(default_factory=dict)
     batch_eligible_tasks: list[str] = Field(default_factory=lambda: ["triage", "triage_enrich"])
     batch_gcs_bucket: str = ""
@@ -186,10 +174,8 @@ class LLMConfig(BaseSettings):
         if self.provider in ("litellm", "hybrid") and not self.model:
             self.model = "claude-sonnet-4-6"
         elif self.provider in _VENDOR_MODEL_EXAMPLES and not self.model:
-            # Unlike litellm/hybrid (an Anthropic-first default makes sense),
-            # these vendor-specific provider types have no shared default
-            # model: guessing one would silently route to an unexpected paid
-            # model instead of failing fast at config-validation time.
+            # No shared default model exists for a vendor provider: guessing one would silently route to an unexpected
+            # paid model.
             raise ValueError(
                 f"llm.provider={self.provider!r} requires an explicit llm.model "
                 f"(e.g. {_VENDOR_MODEL_EXAMPLES[self.provider]!r})"
@@ -207,18 +193,12 @@ class AgentConfig(BaseSettings):
     fallback_models: list[str] = Field(default_factory=list)
     max_budget: Decimal = Field(Decimal("10.00"), gt=0)
     max_issue_budget: Decimal = Field(Decimal("50.00"), gt=0)
-    # Legacy flat timeout. No longer read by WorkflowEngine._step_timeout (see
-    # step_timeout_normal/_complex below); still read directly by steps that
-    # invoke the LLM outside the engine's hard timeout (research, spec,
-    # rearrange_commits, confidence_score, address_review) and by
-    # sova/mcp/tools.py.
+    # Not read by WorkflowEngine._step_timeout() (see the two fields below), only by steps that call the LLM outside the
+    # engine's hard timeout (research, spec, rearrange_commits, confidence_score, address_review,
+    # address_external_findings) and by sova/mcp/tools.py.
     step_timeout: int = Field(1800, gt=0)
-    # Per-tier bases read by WorkflowEngine._step_timeout() for every step
-    # except develop (see DevelopConfig.step_timeout_normal/_complex) and
-    # monitor_ci (ci.max_wait + 120, unaffected by tier). Defaults match the
-    # old step_timeout base and its COMPLEX multiplier. A project that had
-    # customized the legacy step_timeout does not have that customization
-    # carried over automatically; it must also set these fields explicitly.
+    # Per-tier bases of WorkflowEngine._step_timeout() for every step except develop (DevelopConfig has its own) and
+    # monitor_ci (ci.max_wait + 120). A customized step_timeout is not carried over: such a project sets these too.
     step_timeout_normal: int = Field(1800, gt=0)
     step_timeout_complex: int = Field(2700, gt=0)
     env_passthrough: list[str] = Field(default_factory=list)
@@ -231,64 +211,33 @@ class AgentConfig(BaseSettings):
 
 
 class CodexConfig(BaseSettings):
-    """Codex CLI runtime configuration.
+    """Codex CLI runtime configuration: the model and sandbox policy per project.
 
-    Applies when ``agent.runtime = "codex"`` (the pipeline roles spawn through
-    ``CodexRuntime``), and also when ``review.repo_context_agent`` is enabled
-    (the reviewer's optional read-only repo-context sub-call reads ``model``
-    regardless of ``agent.runtime``, since the reviewer never goes through
-    any ``AgentRuntime`` at all; see ``ReviewerRole._gather_repo_context()``).
-
-    Deliberately minimal: user-level Codex configuration (profiles, MCP
-    servers, approval policy, reasoning effort) remains owned by Codex's own
-    ``config.toml``. This section only covers what SOVA's spawn boundary
-    needs to select a model and a sandbox policy per project.
+    Applies to the pipeline roles when ``agent.runtime = "codex"``, and, for ``model``, to the reviewer's optional
+    repo-context sub-call (``review.repo_context_agent``) whatever the runtime. Everything else (profiles, MCP servers,
+    approval policy, reasoning effort) stays in Codex's own ``config.toml``.
     """
 
-    # Empty means the Codex CLI's own configured default model is used.
-    # CodexRuntime.spawn() never forwards the caller-supplied model (a Claude
-    # model id resolved from agent.model) to `codex exec --model`; the
-    # reviewer's repo-context sub-call honours this field the same way.
+    # Empty means the Codex CLI's own default. CodexRuntime.spawn() never forwards the caller's model (a Claude id
+    # resolved from agent.model); the repo-context sub-call honours this field the same way.
     model: str = ""
-    # "danger-full-access" is deliberately not a valid value: the default
-    # spawn surface must never grant Codex unrestricted filesystem/network
-    # access. Deliberately NOT honoured by the repo-context sub-call, which
-    # always hardcodes "read-only" regardless of this setting: do not "fix"
-    # that inconsistency without re-checking the sub-call's threat model.
+    # "danger-full-access" is deliberately not a valid value. The repo-context sub-call always runs "read-only",
+    # whatever is set here: do not "fix" that without re-checking its threat model.
     sandbox: Literal["read-only", "workspace-write"] = "workspace-write"
-    # Upper bound (seconds) on how long dashboard finalization waits for the
-    # output reader to drain a Codex process's terminal JSONL event after
-    # exit, before falling back to the exit code alone. See
-    # sova/runs/finalize.py:_drain_stream_reader.
+    # Upper bound (seconds) on waiting for the output reader to drain the process's terminal JSONL event after exit,
+    # before falling back to the exit code (sova/runs/finalize.py:_drain_stream_reader).
     reader_drain_timeout: float = Field(10.0, gt=0)
-    # Codex CLI has no mechanism to enforce a dollar cap (CodexRuntime.spawn()
-    # cannot pass max_budget_usd to `codex exec` the way ClaudeCodeRuntime
-    # passes --max-budget-usd). Defaulting to False means spawn() rejects any
-    # caller-supplied max_budget_usd outright rather than silently proceeding
-    # with an unenforced cap that looks protective but is not: every pipeline
-    # step passes agent.max_budget - ctx.cost_usd, so a project that sets
-    # agent.runtime = "codex" must set this to True to run the pipeline at
-    # all, a deliberate choice rather than a default that could be missed.
-    # Set True to proceed anyway, accepting unbounded cost within one spawn
-    # (logged at warning level on every such spawn). A metered spawn's
-    # estimated cost still lands in ctx.cost_usd, so agent.max_budget and the
-    # per-issue gate stop the run between steps. Issues #1128, #1394.
+    # Codex CLI cannot enforce a dollar cap. False makes spawn() reject a caller's max_budget_usd instead of going on
+    # with a cap that looks protective and is not. Every pipeline step passes one, so a project on agent.runtime =
+    # "codex" has to set True to run at all: a deliberate choice, accepting unbounded cost within one spawn (logged at
+    # warning level). A metered spawn's estimated cost still lands in ctx.cost_usd, so agent.max_budget and the
+    # per-issue gate stop the run between steps.
     allow_unenforced_budget: bool = False
-    # Whether an authenticated Codex CLI session is billed against a flat-rate
-    # ChatGPT subscription (no incremental per-call cost) or metered per token.
-    # Defaults to "unknown" deliberately: neither the presence/absence of
-    # CODEX_API_KEY nor `codex login status`'s logged-in/logged-out signal is
-    # positive evidence of billing mode (an API key can also live in Codex's
-    # own keyring via `codex login --api-key`, invisible to both checks), and
-    # inferring SUBSCRIPTION from an unset env var risks the "treat unknown
-    # cost as free" failure CostSource.SUBSCRIPTION exists to be distinct
-    # from. Only an explicit operator declaration here promotes a spawn's
-    # cost_source to SUBSCRIPTION; a CODEX_API_KEY env var, if set, still
-    # always wins (confirmed metered), overriding this setting. "unknown" is
-    # priced as metered (CostSource.ESTIMATED, from LiteLLM's price table),
-    # so no separate "api" value: declaring metered billing explicitly would
-    # change nothing, and offering it would let an operator believe they
-    # recorded a fact that is actually discarded. Issues #1128, #1394.
+    # Whether the logged-in Codex CLI is billed to a flat-rate ChatGPT subscription or per token. Only this explicit
+    # declaration promotes a spawn's cost_source to SUBSCRIPTION: neither an unset CODEX_API_KEY nor
+    # `codex login status` is evidence of it (an API key can live in Codex's own keyring). A CODEX_API_KEY env var
+    # always wins, as confirmed metered. "unknown" is priced as metered (CostSource.ESTIMATED), so there is no "api"
+    # value: it would change nothing.
     billing_mode: Literal["unknown", "subscription"] = "unknown"
 
     model_config = SettingsConfigDict(extra="ignore", env_prefix="SOVA_CODEX_")
@@ -334,37 +283,27 @@ class ReviewConfig(BaseSettings):
     """Automated review configuration."""
 
     enabled: bool = True
-    # Findings at or above this severity block the verdict and start a fix
-    # round; findings below it are advisory (recorded, never discarded, but
-    # do not block approval). Default matches the existing _SEVERITY_MEDIUM
-    # boundary in core/review/formatting.py, so only LOW (1-2) becomes advisory.
+    # Findings at or above this severity block the verdict and start a fix round; the ones below are recorded as
+    # advisory.
     revise_severity: int = Field(3, ge=1, le=10)
     # Findings at or above this severity verdict as BLOCK rather than REVISE.
     # Default matches the existing _SEVERITY_CRITICAL boundary.
     block_severity: int = Field(7, ge=1, le=10)
-    # The revise threshold for a re-review (a round after a fix cycle). A
-    # re-review is never stricter than the first round: the higher of this and
-    # revise_severity applies. Default 5 (HIGH): later rounds kept raising new
-    # medium findings, few of them worth another full cycle, so they become
-    # advisory there and the loop converges.
+    # The revise threshold of a review after a fix cycle: the higher of this and revise_severity applies, so a re-review
+    # is never stricter than the first round. Default 5 (HIGH): later rounds kept raising new medium findings, few of
+    # them worth another full cycle.
     rereview_revise_severity: int = Field(_DEFAULT_REREVIEW_REVISE_SEVERITY, ge=1, le=10)
     panel: ReviewPanelConfig = Field(default_factory=ReviewPanelConfig)
     protected_paths: list[str] = Field(default_factory=list)
-    # Optional, narrowly-scoped sub-call: asks a read-only Codex sandbox for
-    # extra repository context (beyond the diff) to fold into the existing
-    # LLM-driven review prompt. Off by default so an OpenAI/Anthropic-backed
-    # reviewer is not forced to have Codex installed. The sub-call never gets
-    # a GitHub token or database access; see
-    # ReviewerRole._gather_repo_context().
+    # Optional sub-call: a read-only Codex sandbox adds repository context beyond the diff to the review prompt. Off by
+    # default, so a reviewer does not need Codex installed. It never gets a GitHub token or database access
+    # (ReviewerRole._gather_repo_context()).
     repo_context_agent: bool = False
     # Upper bound (seconds) the repo-context sub-call is allowed to run before
     # being treated as a failure (review proceeds diff-only).
     repo_context_timeout: float = Field(120.0, gt=0)
-    # Upper bound (characters) kept from the sub-call's last agent message.
-    # Deliberately a dedicated budget rather than reusing codex.py's
-    # _MAX_CONTENT_CHARS (2000): that constant is a display cap for a
-    # terminal stream, and tying this feature's usefulness to a future
-    # tightening of that unrelated cap would silently shrink it.
+    # Characters kept from the sub-call's last message. Not codex.py's _MAX_CONTENT_CHARS: that is a display cap for a
+    # terminal stream, and tightening it would silently shrink this context.
     repo_context_max_chars: int = Field(8000, gt=0)
     # An approving review that recorded advisory findings resolves to one address cycle that fixes them (#1736);
     # a pass that changes at most final_fix_pass_max_lines lines of the PR's patch then goes to Integrate without
@@ -405,19 +344,9 @@ class ReviewConfig(BaseSettings):
 class DevelopConfig(BaseSettings):
     """Inner check loop configuration for the develop step.
 
-    Most timeout defaults are sized from measured step durations rather than
-    guessed: across two production projects the p90 of *successful* develop
-    steps was 1172s and 1365s, p95 ~1500s, max 2344s. The previous 1200s
-    step_timeout therefore sat at the p90 of work that would otherwise have
-    succeeded, killing roughly the slowest tenth of viable develop steps.
-    fix_timeout's 600s bump is directly evidenced by observed
-    "Command timed out after 180s" failures, and max_fix_time's 1800s is a
-    clean arithmetic fit for two fix_timeout-bounded cycles. check_timeout's
-    300->600 bump is not backed by an equivalent measurement of check-phase
-    (e.g. ``make check``) duration alone; it was raised for consistency with
-    the other budgets since a longer timeout is strictly safer. Revisit with
-    real check-phase duration data if this proves too conservative or too
-    loose.
+    Most timeout defaults come from measured step durations: across two production projects successful develop steps
+    took 1172 and 1365 seconds at p90, about 1500 at p95 and 2344 at most, so the earlier 1200 s limit killed the
+    slowest tenth of viable steps. ``check_timeout`` has no such measurement behind it.
     """
 
     max_fix_cycles: int = Field(3, ge=0)
@@ -428,24 +357,15 @@ class DevelopConfig(BaseSettings):
     guard_test_weakening: bool = True
     max_fix_time: int = Field(1800, gt=0)
     fix_timeout: int = Field(600, gt=0)
-    # Legacy flat timeout. DevelopStep's ceiling for its own /develop
-    # invocation, which is further shortened to leave one worst-case fix
-    # cycle of the step's outer deadline (deliberately not tier-aware: the
-    # widened complex-tier headroom on step_timeout_complex below must reach
-    # the inner check/fix loop, not just the LLM call itself).
+    # Ceiling of DevelopStep's own /develop invocation, shortened further to leave one worst-case fix cycle of the
+    # step's outer deadline. Not tier-aware on purpose: the complex tier's extra time must reach the check/fix loop.
     step_timeout: int = Field(2400, gt=0)
-    # Per-tier bases for the develop step's outer hard timeout, read by
-    # WorkflowEngine._step_timeout(). Deliberately NOT clamped by
-    # agent.step_timeout_normal/_complex: the step-specific knob is more
-    # specific and must win (see the regression documented on
-    # WorkflowEngine._step_timeout).
+    # Per-tier bases of the develop step's outer hard timeout (WorkflowEngine._step_timeout()). Deliberately not clamped
+    # by agent.step_timeout_normal/_complex: the step-specific setting must win.
     step_timeout_normal: int = Field(2400, gt=0)
     step_timeout_complex: int = Field(3600, gt=0)
-    # Bounds the tracker round-trip DevelopStep falls back to when an earlier
-    # step (SyncStep/FetchTaskStep) was skipped from the pipeline and
-    # ctx.task is still None at spec-freshness-check time. DevelopStep
-    # otherwise does no network I/O of its own, so a hanging tracker call
-    # must not be able to silently eat into the step's own timeout budget.
+    # Bounds the tracker call DevelopStep makes when an earlier step that sets ctx.task was skipped: it does no other
+    # network I/O, so a hanging tracker must not eat into the step's own timeout.
     task_fetch_timeout: int = Field(15, gt=0)
 
     model_config = SettingsConfigDict(extra="ignore", env_prefix="SOVA_DEVELOP_")
@@ -538,26 +458,15 @@ class WorktreeConfig(BaseSettings):
     model_config = SettingsConfigDict(extra="ignore", env_prefix="SOVA_WORKTREE_")
 
 
-# Conventional-commit types/scopes accepted from an LLM-proposed commit subject
-# or PR title (sova/core/steps/commit_convention.py). SOVA's own convention
-# (AGENTS.md "Commit Messages", invariants/commit-format.sh). They are not the
-# CommitConfig field defaults: the loader resolves an unset list per project
-# (sova/config/commit_lists.py) and yields these lists only for the SOVA
-# repository itself.
-# The shape every configured commit.types entry must match: a
-# conventional-commit type segment, never capitalized or hyphenated, matching
-# sova/core/steps/commit_convention.py's _LINE_RE type group exactly, so a
+# A commit.types entry must match the type group of sova/core/steps/commit_convention.py's _LINE_RE exactly, so a
 # configured type can always validate a line built from it.
 _TYPE_RE = re.compile(r"^[a-z][a-z0-9]*$")
 
-# Scopes have no such parsing constraint (commit_convention._LINE_RE's scope
-# group is "[^)]+", matching anything but a closing paren), so this is
-# deliberately wider than _TYPE_RE: a project's real convention routinely
-# uses hyphenated or underscored scopes (e.g. "api-gateway", "health_score"),
-# and rejecting those would leave it stuck on SOVA's own scope list, the
-# exact drift this configuration exists to stop.
+# Deliberately wider than _TYPE_RE: a real convention often has hyphenated or underscored scopes ("api-gateway"), and
+# commit_convention._LINE_RE's scope group accepts anything but a closing paren.
 _SCOPE_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
 
+# SOVA's own lists, not the CommitConfig field defaults: the loader yields them only for the SOVA repository itself.
 DEFAULT_COMMIT_TYPES: tuple[str, ...] = ("feat", "fix", "refactor", "test", "docs", "chore", "ci")
 
 # What a project with no commit convention of its own gets: the conventional set without "ci" (which needs a
@@ -612,15 +521,9 @@ class CommitConfig(BaseSettings):
     def _validate_type_scope_entries(cls, value: list[str], info: ValidationInfo) -> list[str]:
         """Reject an empty types list or an entry a conventional-commit line could never carry.
 
-        ``sova/core/steps/commit_convention.py``'s ``is_valid_commit_line()``
-        rejects any type/scope outside this list, and its fallback builder
-        (``resolve_default_scope``/``resolve_default_type``) has nothing safe
-        to fall back to once the list is empty or holds a value its own regex
-        can't match (capitalized, hyphenated, ...): both ends of that pipeline
-        would then produce a commit line that can never validate, raising out
-        of ``CommitStep``. Catching the typo here, at config-set time, with a
-        message naming the exact bad entry, is cheaper than discovering it
-        mid-pipeline on an autonomous run.
+        ``is_valid_commit_line()`` rejects any type or scope outside these lists, and with an empty list or an entry its
+        regex cannot match the fallback builder has nothing valid either, so ``CommitStep`` would raise in the middle of
+        a run. The message names the exact bad entry.
         """
         pattern = _TYPE_RE if info.field_name == "types" else _SCOPE_RE
         shape = (
@@ -723,10 +626,9 @@ class NotificationConfig(BaseSettings):
     def _split_ntfy_events(cls, v: object) -> list[str]:
         """Normalize to a list of lowercase, stripped kind strings; never raise and never return a non-list.
 
-        Accepts comma-separated text, a JSON array string (an env override arrives as text), or a real list
-        (database). Malformed text such as ``[needs_human`` falls back to comma splitting, non-string
-        elements are coerced with ``str()``, and empty entries are dropped. An unknown kind is not rejected
-        here: notify() ignores it with a warning (a stored value must never make load_config() raise).
+        Takes comma-separated text, a JSON array string (an env override arrives as text) or a real list (database).
+        Malformed text such as ``[needs_human`` falls back to comma splitting. An unknown kind is not rejected here:
+        notify() ignores it with a warning, since a stored value must never make load_config() raise.
         """
         items: list[object]
         if isinstance(v, str):
@@ -757,9 +659,8 @@ class RolesConfig(BaseSettings):
     """Agent roles configuration."""
 
     default: str = "developer"
-    # Empty by design, like developer_model below: a non-empty default would
-    # silently retarget every research/spec run away from the operator's
-    # pinned agent.model (see .claude/rules/architecture.md and #619/#702).
+    # Empty by design, like developer_model below: a non-empty default would silently retarget every research and spec
+    # run away from the operator's pinned agent.model (#619, #702).
     researcher_model: str = ""
     triage_model: str = DEFAULT_SONNET_MODEL
     reviewer_model: str = DEFAULT_SONNET_MODEL
@@ -767,14 +668,10 @@ class RolesConfig(BaseSettings):
     # routing for every developer run, since role config outranks it.
     developer_model: str = ""
     planner_model: str = DEFAULT_SONNET_MODEL
-    # Pins the model the coding-agent runtime runs for this role's tool-using
-    # pipeline steps, ahead of the routed model above (issue #1039). Sourced
-    # from the runtime's own catalog (layer 1), unlike the *_model fields,
-    # which also drive text-only LLM calls (layer 2). Empty means no pin.
-    # Only developer has a field: it is the only role whose steps reach the
-    # runtime (requires_tools), so a reviewer/researcher/planner/triage pin
-    # would silently do nothing. A role gaining such steps adds its field
-    # here and to _RUNTIME_MODEL_FIELDS.
+    # Pins the model of this role's tool-using pipeline steps, ahead of the routed model above. From the runtime's own
+    # catalog, unlike the *_model fields, which also drive text-only LLM calls. Empty means no pin. Only developer has
+    # one: no other role's steps reach the runtime (requires_tools), so a pin would silently do nothing. A role gaining
+    # such steps adds its field here and to _RUNTIME_MODEL_FIELDS.
     developer_runtime_model: str = ""
     # Models tried in order when the role's model hits a billing or rate-limit error (#1463). None (the
     # default) uses agent.fallback_models; an empty list means the role has no fallbacks.
@@ -810,10 +707,8 @@ ROLE_FALLBACK_FIELDS: dict[str, str] = {
     "planner": "planner_fallback_models",
 }
 
-# The roles a runtime-model pin applies to, from either source (the config
-# field above or the launch modal's per-run override). One set, read by
-# sova.ipc.runtime.resolve_runtime_model_pin() and the dashboard's start path,
-# so the sources cannot disagree about which roles can be pinned.
+# The roles a runtime-model pin applies to, from the config field or the launch modal. One set for
+# resolve_runtime_model_pin() and the dashboard's start path, so the two cannot disagree.
 RUNTIME_MODEL_PIN_ROLES: frozenset[str] = frozenset(_RUNTIME_MODEL_FIELDS)
 
 
@@ -839,20 +734,13 @@ class PipelineConfig(BaseSettings):
 class PipelineDefinitions(BaseSettings):
     """User-overridable step pipeline definitions.
 
-    Step names must match sova.core.steps.STEP_REGISTRY keys; a step an older
-    version had (RETIRED_STEPS) is dropped with a warning. An empty list
-    falls back to the built-in hardcoded pipeline (defaults below mirror
-    sova/core/steps/__init__.py; this module cannot import from sova.core to
-    avoid a circular import, since sova.core.context imports this module).
+    Step names are sova.core.steps.STEP_REGISTRY keys; one an older version had (RETIRED_STEPS) is dropped with a
+    warning. An empty list means the built-in pipeline. The defaults below mirror sova/core/steps/__init__.py, which
+    this module cannot import (sova.core.context imports this one).
 
-    validate_pipeline() only checks explicit ordering constraints (e.g.
-    'commit' before 'push') and build_pipeline() only rejects unknown or
-    duplicated step names. Neither models implicit dependencies between
-    steps: removing a step whose output a later step relies on (e.g.
-    dropping 'create_worktree' while keeping 'develop', which needs a
-    worktree to edit) is not caught at config-load time and will fail at
-    runtime instead, inside whichever downstream step first needs the
-    missing state.
+    Only some orderings and unknown or duplicated names are checked. Removing a step whose output a later one needs
+    ('create_worktree' while 'develop' stays) is not caught at load time: the run fails in the first step that misses
+    it.
     """
 
     developer: list[str] = Field(
@@ -966,12 +854,9 @@ DEFAULT_LDAP_ATTRIBUTE_MAP: dict[str, str] = {
 class LdapConfig(BaseSettings):
     """LDAP directory configuration for issue routing and reviewer suggestions.
 
-    Opt-in and organization-specific: ``server``, ``base_dn`` and ``group_base_dn``
-    have no default. Enabling LDAP while ``server`` or ``base_dn`` is empty is a no-op
-    that logs ``ldap.not_configured`` instead of querying a directory nobody chose
-    (``group_base_dn`` is only needed for team mappings). Queries may require VPN
-    connectivity; callers must degrade gracefully to ``github_user`` when the
-    directory is unreachable.
+    Opt-in: ``server``, ``base_dn`` and ``group_base_dn`` (team mappings only) have no default, and enabling LDAP
+    without the first two only logs ``ldap.not_configured`` instead of querying a directory nobody chose. Queries may
+    need a VPN, so callers fall back to ``github_user`` when the directory is unreachable.
     """
 
     enabled: bool = False
@@ -980,10 +865,8 @@ class LdapConfig(BaseSettings):
     group_base_dn: str = ""
     timeout_seconds: int = Field(5, gt=0)
     cache_ttl_seconds: int = Field(300, ge=0)
-    # Directory-specific naming attribute for a person's unique id. Most OpenLDAP-derived
-    # directories use "uid"; Active Directory-derived servers commonly use "sAMAccountName"
-    # instead. Used for person-search filters, requested attributes, and parsing uids out of
-    # group-member DNs.
+    # Naming attribute for a person's unique id: "uid" in most OpenLDAP-derived directories, commonly "sAMAccountName"
+    # in Active Directory. Used in filters, requested attributes and for parsing group-member DNs.
     uid_attribute: str = "uid"
     # Cleartext (non-ldaps://) servers are rejected by default (CWE-319). Set True only for a
     # local development directory that has no TLS listener.
@@ -999,10 +882,8 @@ class LdapConfig(BaseSettings):
     # different (e.g. GitHub username vs. Kerberos id). Unmapped users fall back to using
     # github_user as the LDAP uid directly (a best-effort assumption, not a guarantee).
     uid_mapping: dict[str, str] = Field(default_factory=dict)
-    # Maps a Person profile field to the directory attribute that holds it. The defaults are
-    # standard inetOrgPerson attributes; entries you set are merged over them, so a directory
-    # with its own schema overrides only the fields it names. An empty attribute name turns a
-    # field off, and a field with no attribute stays empty.
+    # Maps a Person profile field to the directory attribute that holds it. Your entries are merged over the defaults
+    # (standard inetOrgPerson attributes). An empty attribute name turns a field off.
     attribute_map: dict[str, str] = Field(default_factory=lambda: dict(DEFAULT_LDAP_ATTRIBUTE_MAP))
 
     model_config = SettingsConfigDict(extra="ignore", env_prefix="SOVA_LDAP_")
@@ -1071,10 +952,9 @@ class DashboardConfig(BaseSettings):
                 raise ValueError(msg)
         return v
 
-    # HTTPS origins of a reverse proxy in front of the loopback bind (Tailscale Serve), stored
-    # normalized as `https://host` or `https://host:port`. Each one is trusted as a Host and an
-    # Origin, and a request addressed to it must carry an allowed `Tailscale-User-Login`
-    # (`sova/dashboard/security.py`, `ProxyIdentityMiddleware`). The bind itself stays loopback.
+    # HTTPS origins of a reverse proxy in front of the loopback bind (Tailscale Serve), stored as `https://host[:port]`.
+    # Each is trusted as a Host and an Origin, and a request addressed to it must carry an allowed
+    # `Tailscale-User-Login` (`ProxyIdentityMiddleware`). The bind itself stays loopback.
     proxy_origins: list[str] = Field(default_factory=list)
     proxy_allowed_logins: list[str] = Field(default_factory=list)
 
@@ -1085,13 +965,11 @@ class DashboardConfig(BaseSettings):
     def _normalize_proxy_origins(cls, value: list[str]) -> list[str]:
         """Normalize each entry to the exact `Origin` a browser sends, or reject it.
 
-        Only `https` is accepted: Tailscale Serve terminates TLS, and the identity header it
-        sets means nothing on a plain-HTTP hop. A path, query, fragment or userinfo is
-        refused rather than dropped, since it signals a URL was pasted where an origin was
-        meant. A loopback or wildcard host is refused, and so is a `*` in the host (Starlette's
-        trusted-host check treats it as a glob, which would let any Host through): either would
-        put the identity check in front of the loopback dashboard itself, which has no proxy to
-        set the header.
+        Only `https`: the identity header Tailscale Serve sets means nothing on a plain-HTTP hop. A path, query,
+        fragment or userinfo is refused, not dropped: a URL was pasted where an origin was meant. A loopback or wildcard
+        host is refused, and so is a `*` in it (Starlette's trusted-host check reads a glob, which would let any Host
+        through): either would put the identity check in front of the loopback dashboard, which has no proxy to set the
+        header.
         """
         normalized: list[str] = []
         for raw in value:
@@ -1220,11 +1098,9 @@ class TestingConfig(BaseSettings):
 
     baseline_enabled: bool = True
     baseline_timeout: int = Field(300, gt=0)
-    # pytest-xdist workers a SOVA-run check command (and a dispatched agent's own check) gets
-    # through PYTEST_XDIST_AUTO_NUM_WORKERS: 0 splits the cores and available memory between the agents
-    # running now (sova.utils.env.decide_pytest_workers; max_parallel_agents only sizes the fallback
-    # when leases or memory cannot be read), any other value is a fixed count. An operator's own
-    # PYTEST_XDIST_AUTO_NUM_WORKERS still wins over both.
+    # pytest-xdist workers of a check SOVA or a dispatched agent runs. 0 splits the cores and available memory between
+    # the agents running now (sova.utils.env.decide_pytest_workers); any other value is a fixed count. An operator's own
+    # PYTEST_XDIST_AUTO_NUM_WORKERS wins over both.
     check_workers: int = Field(0, ge=0)
 
     model_config = SettingsConfigDict(extra="ignore", env_prefix="SOVA_TESTING_")
@@ -1317,11 +1193,9 @@ class MemoryGuardConfig(BaseSettings):
     enabled: bool = True
     warn_threshold_gb: float = Field(3.0, ge=1.0)
     block_threshold_gb: float = Field(1.5, ge=0.5)
-    # Checked by the AgentWatchdog against agents already running, which the
-    # pre-spawn gate never sees. "stop_newest" stops the most recently started
-    # agent on low available memory only, with cause "memory_pressure" so the
-    # reason is recorded rather than inferred. Killing an agent discards paid
-    # work, so the default is "warn" (a feed event only).
+    # What the AgentWatchdog does about agents already running, which the pre-spawn gate never sees. "stop_newest" stops
+    # the most recently started one on low available memory, with cause "memory_pressure". Killing an agent discards
+    # paid work, so the default only warns.
     runtime_action: Literal["warn", "stop_newest"] = "warn"
 
     model_config = SettingsConfigDict(extra="ignore", env_prefix="SOVA_MEMORY_GUARD_")
@@ -1341,11 +1215,8 @@ class NetworkGuardConfig(BaseSettings):
     """Network reachability gate and outage self-heal."""
 
     enabled: bool = True
-    # Refuse new spawns while the network is confirmed down. An agent spawned
-    # during an outage dies within seconds having accomplished nothing, so the
-    # block saves a slot and a wall of misleading failures rather than
-    # withholding useful work. force=True still bypasses it, matching the
-    # memory guard.
+    # Refuse new spawns while the network is confirmed down: an agent spawned then dies within seconds, so the block
+    # saves a slot and a wall of misleading failures. force=True bypasses it, as with the memory guard.
     block_spawns: bool = True
     # Resume runs that failed because of the outage once it clears. Only runs
     # whose persisted error text positively identifies a transport failure are
@@ -1408,20 +1279,10 @@ class WatchdogConfig(BaseSettings):
 class RunawayConfig(BaseSettings):
     """Cost-independent runaway guards (docs/model-selection-risk-assessment.md, R6).
 
-    Backstops the dollar-based agent.max_budget/max_issue_budget checks, which
-    go blind against a provider that always reports cost_usd=0. Each limit
-    disables independently at 0, unlike the budget fields (gt=0), because a
-    deployment that never enables a non-Anthropic provider should see no
-    behavior change. Wall clock is scaled by task complexity (via
-    sova.llm.complexity.complexity_multiplier, applied in
-    WorkflowEngine._check_runaway_guard) so a legitimate EPIC-complexity
-    run is not paused by the flat default ceiling. max_llm_calls backstops
-    retry/fix loops that burn LLM calls inside a single step's execute()
-    without incrementing steps_completed (MonitorCIStep's CI-fix loop,
-    AddressReviewStep's consensus loop). max_step_attempts caps total attempts
-    at a single step across fallback-model switches, since each switch resets
-    the inner per-model retry counter and could otherwise multiply attempts
-    unbounded. See WorkflowEngine._check_runaway_guard.
+    They back up the dollar budgets, which are blind to a provider that always reports cost_usd=0. Each limit is off at
+    0, unlike the budget fields. Wall clock is scaled by task complexity. ``max_llm_calls`` stops a fix loop that burns
+    calls inside one step; ``max_step_attempts`` caps attempts at one step across fallback-model switches, each of which
+    resets the per-model retry counter. See WorkflowEngine._check_runaway_guard.
     """
 
     max_run_wall_clock_seconds: int = Field(14400, ge=0)

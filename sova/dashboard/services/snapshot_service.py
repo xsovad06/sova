@@ -1,18 +1,13 @@
 """Last-result snapshots for the dashboard's slow, tracker-backed payloads (work items, handoff).
 
-A request for a snapshotted payload is answered at once from the last good result. A result older than its TTL is
-rebuilt in the background (one build in flight per kind and project, shared by every caller) and the old one keeps
-answering until the build lands. Only a payload that has never been built waits for the build, and a failed first
-build raises: an empty or default payload is never returned in place of a failure.
+A request is answered at once from the last good result; one older than its TTL is rebuilt in the background, one build
+per kind and project. Only a payload that was never built waits, and a failed first build raises: an empty payload is
+never returned in place of a failure. A failed rebuild keeps the previous result and says so (``Snapshot.meta()``). A
+changed payload notifies the listener, which makes the status socket send ``work_items_changed``.
 
-A failed rebuild keeps the previous result and records the failed attempt, so the response can say its data is
-older than the refresh interval (``Snapshot.meta()``). A rebuild whose payload differs from the previous one
-notifies the registered change listener, which is how the status socket learns to send ``work_items_changed``.
-
-``request_refresh()`` is for a caller that learned the sources changed (a local transition, a GitHub probe): it
-rebuilds in the background, and one that arrives while a build is in flight runs another build after it, so a build
-that may have read the pre-change sources never stands as the latest result. The previous snapshot keeps answering
-meanwhile; a client whose own write requested the refresh awaits it with ``wait_for_refresh()``.
+``request_refresh()`` is for a caller that knows the sources changed: one that arrives during a build runs another after
+it, so a build that may have read the old sources never stands as the latest. A client whose own write requested it
+awaits ``wait_for_refresh()``.
 """
 
 from __future__ import annotations
@@ -243,11 +238,9 @@ def is_building(kind: str, project_dir: Path | None) -> bool:
 async def wait_for_refresh(kind: str, project_dir: Path | None) -> None:
     """Wait for the build in flight and the rerun queued behind it, if any: the refreshes requested so far.
 
-    For the client whose write requested the refresh (a hide, a queue edit): it reloads right after its request
-    returns, and must be answered from a build that read the write. Every other client keeps answering from the
-    previous snapshot meanwhile. A failed build ends the wait too (the previous snapshot then still answers, marked
-    as failed), and the wait follows at most ``_FIRST_READ_BUILD_ATTEMPTS`` builds, so refreshes that keep arriving
-    cannot hold the caller for ever.
+    For the client whose write requested the refresh, whose reload must be answered from a build that read the write. A
+    failed build ends the wait too, and it follows at most ``_FIRST_READ_BUILD_ATTEMPTS`` builds, so refreshes that keep
+    arriving cannot hold the caller for ever.
     """
     key = _key(kind, project_dir)
     for _attempt in range(_FIRST_READ_BUILD_ATTEMPTS):

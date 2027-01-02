@@ -28,14 +28,7 @@ from tests.process_fakes import tree_snapshot
 
 
 def _import_migration(migration_number: str) -> types.ModuleType:
-    """Import a migration module by revision number.
-
-    Args:
-        migration_number: Revision number (e.g., "011", "027")
-
-    Returns:
-        The imported migration module
-    """
+    """Import a migration module by revision number (e.g. "011")."""
     import importlib.util
     from pathlib import Path
 
@@ -51,11 +44,9 @@ def _import_migration(migration_number: str) -> types.ModuleType:
     return mod
 
 
-# Uses the shared per-worker in-memory DB, emptied before each test
-# (see ``tests/conftest.py:reset_db_rows``). Several tests here call
-# ``init_db()``/``close_db()``/``init_db_for_project()`` themselves as the thing
-# under test; ``close_db()`` disposes the shared engine too, and the next test's
-# ``reset_db_rows`` sweep recreates its schema.
+# The shared in-memory DB, emptied before each test (tests/conftest.py:reset_db_rows). Several tests here call
+# ``init_db()`` and ``close_db()`` as the thing under test. ``close_db()`` disposes the shared engine too; the next
+# sweep recreates its schema.
 pytestmark = pytest.mark.usefixtures("reset_db_rows")
 
 # Copies the database ``command.upgrade`` builds from an empty file at a revision to the given path.
@@ -90,11 +81,9 @@ print(json.dumps({"built": [revision for revision, _ in builds]}))
 class RevisionTemplates:
     """Databases ``command.upgrade`` built from an empty file at each of ``TEMPLATE_REVISIONS``, once per worker.
 
-    A migration test starts from a copy instead of replaying the whole chain up to the revision it is about; the
-    migration under test still runs for real on that copy. All of them are built before the first test that asks
-    for one runs, in a subprocess under ``TEMPLATE_BUILD_ENV`` with a private HOME, so which test asks first
-    cannot shape them. A template is only ever copied, never opened, and ``assert_unchanged()`` at session end
-    fails if a test wrote into one.
+    A migration test starts from a copy instead of replaying the whole chain; the migration under test still runs for
+    real. All are built before the first test that asks for one, in a subprocess under ``TEMPLATE_BUILD_ENV`` with a
+    private HOME, so that test cannot shape them. ``assert_unchanged()`` at session end fails if a test wrote into one.
     """
 
     def __init__(self, tmp_path_factory: pytest.TempPathFactory) -> None:
@@ -1225,12 +1214,8 @@ async def test_migration_044_drops_the_tables_on_postgresql(tmp_path: Path) -> N
 async def test_register_sqlite_pragmas_swallows_exception(tmp_path) -> None:
     """A failure setting PRAGMAs on connect must be logged and swallowed, not raised.
 
-    Invokes the registered "connect" listener directly with a fake DBAPI
-    connection whose cursor() raises: going through a real engine.connect()
-    is not viable here, since the dialect's own "connect" listener (registered
-    before ours) already calls cursor() first for get_isolation_level(), so a
-    generically flaky cursor breaks dialect initialization instead of
-    exercising our pragma listener's except branch.
+    Calls the registered listener with a fake DBAPI connection: the dialect's own "connect" listener calls cursor()
+    first, so a flaky cursor on a real connect breaks dialect initialization instead.
     """
     from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -1597,10 +1582,8 @@ class TestGetDbPathFromUrl:
     def test_url_without_a_file_returns_none(self, url: str) -> None:
         """``:memory:`` must be treated like the bare in-memory form.
 
-        Disposal of an in-memory engine destroys the database, not just its
-        connections, so every file-vs-memory gate in session.py (the
-        migration lock, the previous-engine dispose guard, the post-migration
-        dispose-and-reopen step) depends on this returning None here too.
+        Disposing an in-memory engine destroys the database, so every file-vs-memory gate in session.py depends on None
+        here too.
         """
         from sova.db.session import _get_db_path_from_url
 
@@ -1840,14 +1823,9 @@ class TestSqliteForeignKeys:
     ) -> None:
         """A real batch-recreate migration must not fail under foreign_keys=ON.
 
-        Regression test for issue #1205: Alembic's SQLite batch mode (required for
-        any ALTER/DROP COLUMN) does CREATE tmp / INSERT / DROP TABLE <orig> / RENAME,
-        and PRAGMA foreign_keys=ON turns the DROP of a table other populated tables
-        reference into an IntegrityError. Builds a DB at revision 019 (one migration
-        before 020's `batch_alter_table("task_runs").drop_column(...)`) with a
-        task_runs row and a child output_lines row referencing it, then drives the
-        upgrade to head through the real init_db_for_project() path, the same one
-        the dashboard/CLI/scheduler use.
+        Alembic's SQLite batch mode drops and renames the original table, which foreign_keys=ON turns into an
+        IntegrityError when other populated tables reference it. Starts at revision 019, before 020's drop_column, with
+        a task_runs row and a child output_lines row, and upgrades through the real init_db_for_project().
         """
         import sqlite3
 
@@ -1889,14 +1867,10 @@ class TestSqliteForeignKeys:
     async def test_migration_040_handles_unnamed_fk_from_create_all(self, tmp_path) -> None:
         """Migration 040 must not assume the FK it drops carries a specific name.
 
-        Regression test for issue #1205 review: `Base.metadata` has no
-        naming_convention, so a `task_runs` table built the way the pre-#1205
-        self-healing fallback built it (raw DDL, no ORM `ondelete`) has an
-        *unnamed* FK on `workflow_definition_id`. The original migration 040
-        assumed the name `fk_task_runs_workflow_definition` and crashed with
-        "No such constraint" on exactly this shape. Builds that shape by hand
-        (not via `Base.metadata.create_all`, which already carries the fixed
-        model's `ondelete="SET NULL"`), stamps at 039, then upgrades to 040 (052 drops the column).
+        `Base.metadata` has no naming_convention, so a `task_runs` table the old self-healing fallback built has an
+        *unnamed* FK on `workflow_definition_id`, and the migration crashed with "No such constraint". That shape is
+        built by hand: `create_all` already carries the fixed model's `ondelete="SET NULL"`. Stops at 040, not head: 052
+        drops the column.
         """
         import sqlite3
         from pathlib import Path
@@ -2161,12 +2135,8 @@ async def test_init_db_disposes_regardless_of_ddl(
 ) -> None:
     """init_db always disposes a file-SQLite engine after migrations, DDL or not.
 
-    Pragmas (foreign_keys in particular, see _enable_sqlite_wal's docstring) must
-    not be registered until migrations finish, so any connection migrations opened
-    beforehand has to be evicted from the pool before _enable_sqlite_wal() runs.
-    That dispose is unconditional: it no longer depends on whether DDL actually
-    executed (the "already at head" fast path still opens connections of its own
-    during the version/drift checks).
+    A connection opened before the pragmas are registered must be evicted (see _enable_sqlite_wal), and the "already at
+    head" path opens some too.
     """
     from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -2191,14 +2161,8 @@ async def test_init_db_disposes_regardless_of_ddl(
 async def test_init_db_skips_dispose_for_in_memory_previous_engine(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A previous in-memory engine must never be disposed: its pool *is* the database.
 
-    Regression test for issue #1205 review: unlike a file-backed SQLite engine
-    (whose pool is just a reclaimable connection cache), an in-memory SQLite
-    engine's pool holds the only copy of its data (see tests/conftest.py's
-    close_db() warning). The old same-url dispose check didn't distinguish the
-    two, so a second init_db() call resolving to the same in-memory url (e.g.
-    SOVA_DATABASE_URL="sqlite+aiosqlite://", the shared worker url reset_db_rows
-    pins before every test) silently destroyed data a concurrent caller might
-    still be using.
+    A second init_db() call for the same in-memory url (the shared worker url reset_db_rows pins) would destroy data a
+    concurrent caller may still be using.
     """
     from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -2229,18 +2193,8 @@ async def test_init_db_skips_dispose_for_in_memory_previous_engine(tmp_path, mon
 async def test_init_db_serializes_concurrent_calls_for_the_same_url(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Two concurrent init_db() calls for the same url must not interleave.
 
-    Regression test for issue #1205 review: unlike init_db_for_project(),
-    init_db() took no per-url asyncio lock, so two concurrent callers (e.g.
-    two requests both hitting get_session() right after startup, both finding
-    _session_factory still None) could each create an engine, each overwrite
-    _engines[url], and the second one's reachability check would then find
-    the first one's engine orphaned and dispose it while the first coroutine
-    was still inside _run_migrations() on it. Wrapping the body in
-    _get_init_lock(url), the same per-url guard init_db_for_project() already
-    uses, forces the second call to wait for the first to finish entirely
-    (migrations included) before it starts its own prologue: a fake
-    _run_migrations that sleeps makes any interleaving observable as
-    "enter, enter, exit, exit" instead of "enter, exit, enter, exit".
+    Without the per-url lock the second caller replaced _engines[url] and disposed the first one's engine while it was
+    still migrating. The fake _run_migrations sleeps, so an interleaving shows as "enter, enter, exit, exit".
     """
     import asyncio
     from unittest.mock import AsyncMock, MagicMock, patch
@@ -3118,13 +3072,9 @@ def _copy_of_orm_metadata():
 class TestSchemaDriftGuard:
     """The migration chain must produce exactly the schema the ORM declares.
 
-    Columns added to a model without a migration are invisible to Alembic: the DB
-    stays stamped at head while every query naming that column fails. That is how
-    the whole memory subsystem broke. Tests build their schema with create_all, so
-    only a migration-replayed database can catch it. Every real install is built by
-    the chain, so a constraint that exists only in the ORM is exercised in CI and
-    never enforced in production (issue #1678): each aspect below is compared in
-    both directions.
+    Tests build their schema with create_all and every real install by the chain, so only a migration-replayed database
+    shows a column added to a model without a migration, or a constraint CI enforces and production does not. Each
+    aspect is compared in both directions.
     """
 
     @pytest.mark.parametrize("aspect", [a for a in _SCHEMA_ASPECTS if a != "server_defaults"])

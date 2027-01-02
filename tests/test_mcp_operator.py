@@ -809,11 +809,9 @@ def served_app(
 ) -> Any:
     """The shared dashboard app, serving ``project`` as its single project, with no ambient project state.
 
-    A single-project server installs no ``ProjectContextMiddleware`` and may never have run ``init_db()``, so a route
-    must reach the database through the project it resolved. Clearing every ambient source (the project context, the
-    factory an earlier ``init_db()`` bound, and a worker-wide ``SOVA_DATABASE_URL``) makes a route that falls back to a
-    bare ``get_session()`` fail here with ``ProjectNotResolvedError``. The engine a route opens on ``project`` is
-    disposed after the test (``_dispose_project_engines``), so no connection leaks into a later one.
+    A single-project server installs no ``ProjectContextMiddleware`` and may never have run ``init_db()``. With every
+    ambient source cleared, a route that falls back to a bare ``get_session()`` fails here with
+    ``ProjectNotResolvedError``. ``_dispose_project_engines`` closes the engine a route opens.
     """
     # Record the module-level project dirs first, so monkeypatch puts them back after the test.
     monkeypatch.setattr(agent_pool, "_default_project_dir", agent_pool._default_project_dir)

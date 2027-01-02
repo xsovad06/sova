@@ -11,11 +11,8 @@ __all__ = ["__version__"]
 def __getattr__(name: str) -> Any:
     """Resolve ``sova.__version__`` lazily (PEP 562).
 
-    Importing ``sova.utils.version`` eagerly here would make every ``import
-    sova`` execute ``sova/utils/__init__.py``, which pulls in structlog, rich
-    and pygments (~65ms) that the package root itself needs for nothing. It
-    would also make any future module-level ``import sova`` inside that
-    subtree a circular-import failure rather than a working import.
+    An eager import of ``sova.utils.version`` would make every ``import sova`` load structlog, rich and pygments (about
+    65 ms), and any future ``import sova`` inside that subtree a circular import.
     """
     if name == "__version__":
         from sova.utils.version import get_version

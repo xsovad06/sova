@@ -102,10 +102,9 @@ def withholds_launch(mode: str | None, role: str | None) -> bool:
 def _actions_for_mode(actions: list[dict], mode: SuitabilityMode, issue_id: int) -> list[dict]:
     """Filter a node's drawer actions by its suitability mode, so the API is the one place that decides.
 
-    `human`/`epic`/`blocked` drop every researcher and developer launch (triage stays, it only classifies).
-    `interactive` swaps them for one
-    `copy` action carrying a command to run in an interactive session, which starts no agent run.
-    Other actions (triage, PR actions, the spec link) and the remaining modes are left as they are.
+    `human`, `epic` and `blocked` drop every researcher and developer launch (triage stays, it only classifies).
+    `interactive` swaps them for one `copy` action with a command for an interactive session. Everything else is left as
+    it is.
     """
     kept = [a for a in actions if not withholds_launch(mode, _launch_role(a))]
     launch_roles = [role for a in actions if (role := _launch_role(a)) is not None]
@@ -164,14 +163,12 @@ class ParallelGroup:
 class DependencyGraph:
     """DAG of issue dependencies with readiness checks and traversal.
 
-    Built from issue bodies via the adapter layer, plus the tracker's native blocking relationships
-    (*native_blockers*) where the tracker has them. Graphs share a cache per repository and issue listing
-    scope. An agent spawn or epic close invalidates the repository. Milestone-filtered builds bypass the cache.
+    Built from issue bodies plus the tracker's native blocking relationships. Cached per repository and issue listing
+    scope; an agent spawn or epic close invalidates the repository, and milestone-filtered builds bypass the cache.
 
-    *unverified* names the issues whose native relationships could not be read: their blockers are
-    unknown, so `assess_suitability()` and `check_dependency_gate()` hold them as blocked.
-    *external_blockers* maps an issue to its open native blockers in another repository (``owner/repo#N``):
-    no node stands for them, yet they hold the issue the same way.
+    *unverified* names the issues whose native relationships could not be read: their blockers are unknown, so the
+    classifier and the dependency gate hold them as blocked. *external_blockers* are open blockers in another repository
+    (``owner/repo#N``): no node stands for them, yet they hold the issue the same way.
     """
 
     def __init__(
@@ -218,10 +215,9 @@ class DependencyGraph:
     def requested_issues(self) -> list[int]:
         """The issues this graph was built for, ascending.
 
-        Every node, except for a milestone-filtered build: there it is the issues the milestone
-        fetch returned, not the dependencies outside it that were fetched one by one. The adapter
-        decides what the milestone value matches (a number or a title, in any case), so callers
-        read this instead of comparing a task's ``milestone`` against the value they passed.
+        Every node, except for a milestone-filtered build: there the dependencies outside the milestone, fetched one by
+        one, are left out. The adapter decides what a milestone value matches, so callers read this instead of comparing
+        a task's ``milestone``.
         """
         if self._requested is None:
             return self.nodes
@@ -285,19 +281,10 @@ class DependencyGraph:
         )
 
     def get_ready_tasks(self, suitabilities: dict[int, Suitability] | None = None) -> list[int]:
-        """Issues classified `autonomous` or `unclassified` by `assess_suitability`.
+        """Issues classified `autonomous` or `unclassified` by `assess_suitability`, without those excluded by state.
 
-        Missing deps are treated as blocking (fail-closed).
-        Issues already in progress, in review, on QA, done, or human-only are excluded
-        by state; epics, human-only/interactive-recommended/on-hold labels, and open
-        non-epic dependencies are excluded via the suitability classifier.
-
-        *suitabilities*, when given, is a precomputed `{issue_id: Suitability}`
-        map (`to_dict()` passes its own per-node classification through here
-        rather than re-running `assess_suitability()` a second time per node).
-        A missing entry for a given node falls back to computing it fresh, so
-        a partial map is safe to pass: it is treated as "not precomputed" for
-        the ids it omits rather than raising `KeyError`.
+        Missing deps block (fail-closed). *suitabilities* is an optional precomputed map, which may be partial: an id it
+        lacks is classified here.
         """
         ready: list[int] = []
         for tid, task in sorted(self._tasks.items()):
@@ -396,52 +383,22 @@ class DependencyGraph:
     ) -> dict:
         """Serialize the graph for API responses.
 
-        *pr_map* maps issue IDs to PR info dicts (pr_number, pr_url, pr_state,
-        pr_state_label, pr_state_color).  When provided, nodes are enriched with PR fields and
-        IN_REVIEW nodes get PR-state-aware available_actions via *pr_state_actions*.
+        The maps are keyed by issue ID: *pr_map* adds PR fields, and gives IN_REVIEW nodes their actions from
+        *pr_state_actions*; *agent_map*, *handoff_map* and *last_run_map* add the running agent, the pending handoff and
+        the last terminal run. *project_dir* is where RESEARCHED nodes read their spec.
 
-        *agent_map* maps issue IDs to running agent info (run_id, role, status, elapsed_seconds).
-        *handoff_map* maps issue IDs to pending handoff info (next_action).
-        *last_run_map* maps issue IDs to last terminal run info (run_id, status).
-        *project_dir* is forwarded to ``_get_spec_meta`` so RESEARCHED nodes can
-        be enriched with spec metadata and spec-aware action buttons.  When None,
-        the spec service falls back to the contextvar-based project directory.
+        ``suitability`` is the classifier's verdict from labels and dependencies alone, so a DONE node can still carry
+        ``mode="autonomous"``. Whether an issue may be scheduled is ``suitability.eligible``, never the bare ``mode``:
+        it also applies ``_EXCLUDED_FROM_READY``, as ``get_ready_tasks()`` does
+        (docs/architecture/suitability-mode-not-schedulable.md). ``is_human_only`` and ``is_interactive_recommended``
+        are legacy, read labels only, and can disagree with it.
 
-        Each node carries both ``is_human_only``/``is_interactive_recommended``
-        (label-only, legacy) and ``suitability`` (the classifier verdict, where
-        ``blocked`` outranks ``interactive`` but not ``human``). The two can
-        disagree: an interactive-recommended issue with an open dependency has
-        ``is_interactive_recommended=True`` but ``suitability.mode="blocked"``.
+        ``available_actions`` follow ``suitability.mode`` (``_actions_for_mode``). A node on hold that also waits on
+        dependencies gets a reason per open blocker, so the drawer shows both. ``lane`` comes from ``issue_lane()``,
+        which leaves dependencies out, so a ``blocked`` node can have one.
 
-        ``suitability.mode``/``reasons``/``blocked_by`` reflect labels and
-        dependency state alone: `assess_suitability()` never looks at
-        ``task.state`` (state exclusion is this method's own
-        ``_EXCLUDED_FROM_READY`` filter, applied separately in
-        ``get_ready_tasks()``) or at the local ``task_assessments`` record
-        (only `queue_maintenance` resolves that fallback; building this graph
-        has no DB access), so a DONE or IN_PROGRESS node can still carry
-        ``mode="autonomous"``. ``suitability.eligible`` folds in the one of
-        those two gaps this module can answer on its own: it is
-        ``mode in AGENT_ELIGIBLE_MODES and task.state not in
-        _EXCLUDED_FROM_READY``, matching ``get_ready_tasks()``'s own combined
-        filter. A consumer deciding whether an issue is schedulable should
-        read ``suitability.eligible``, never the bare ``mode``.
-
-        ``available_actions`` follow ``suitability.mode`` (see ``_actions_for_mode``): ``human``,
-        ``epic`` and ``blocked`` drop every researcher and developer launch (the spec actions included; triage and
-        PR actions stay), and ``interactive`` swaps them for a ``copy`` action carrying a command for an
-        interactive session.
-
-        A ``blocked`` node held by ``agent:on-hold`` that also waits on open dependencies gets a
-        ``{source: "dependency", value: N}`` reason per open blocker appended to the serialized
-        ``suitability.reasons`` (the classifier reports only the hold), so the drawer shows both.
-
-        ``lane`` and ``lane_label`` come from ``issue_lane()``, which leaves dependencies out: a ``blocked`` node can
-        have a lane, and both are ``None`` on a node without one.
-
-        Recomputes validate(), get_ready_tasks(), and get_parallel_groups()
-        on every call.  Avoid calling repeatedly on the same graph instance;
-        cache the result if multiple reads are needed.
+        Recomputes validate(), get_ready_tasks() and get_parallel_groups() on every call: cache the result for several
+        reads.
         """
         effective_pr_map = pr_map or {}
         effective_agent_map = agent_map or {}
@@ -616,13 +573,10 @@ def invalidate_graph_cache(repo: str = "") -> None:
 async def _with_every_open_issue(adapter: TaskAdapter, window: list[Task], milestone: str) -> list[Task]:
     """*window* plus every open issue it left out.
 
-    The window is cut by recency and by whatever cap the adapter applies (Jira's unpaginated
-    listing returns at most 50 whatever limit is asked for), so a short window is no proof it is
-    complete: an older open issue would otherwise be no node at all, could not be ranked, and
-    would have its work item classified as if the graph were broken. The open issues are
-    therefore always listed on their own, without that cap, and merged in. The failure of that
-    second fetch propagates. An empty open listing that contradicts an open issue in the window
-    also fails the build, so the cache cannot record that there are no open issues.
+    The window is cut by recency and by whatever cap the adapter applies, so a short one is no proof it is complete. An
+    older open issue would be no node at all: it could not be ranked, and its work item would be classified as if the
+    graph were broken. So the open issues are always listed on their own. That fetch's failure propagates, and so does
+    an empty answer that contradicts an open issue in the window, so the cache never records that there are none.
     """
     open_tasks = await adapter.list_tasks(TaskFilters(milestone=milestone, state="open", paginate=True))
     if not open_tasks and any(t.state != TaskState.DONE for t in window):
@@ -694,25 +648,13 @@ async def build_dependency_graph(
 ) -> DependencyGraph:
     """Build a dependency graph from the adapter's task list.
 
-    Fetches the most recent ``_GRAPH_ISSUE_LIMIT`` issues (open + closed), plus every open
-    issue on its own listing (the window can be cut shorter than the limit by the adapter), so that:
-    - open issues are always included, however old
-    - closed issues within a milestone that still has open issues are included
-      (shows completed sub-tasks of an in-progress feature)
-    - milestones where every issue is closed are excluded (feature is done)
+    The most recent ``_GRAPH_ISSUE_LIMIT`` issues, open and closed, plus every open one, however old. Closed issues stay
+    only in a milestone that still has open ones, as context. With *milestone* only its issues are fetched, dependencies
+    outside it one by one, and ``requested_issues`` names only the former.
 
-    When *milestone* is provided, only tasks in that milestone are fetched.
-    Dependencies outside the filtered set are fetched individually, and the graph's
-    ``requested_issues`` names only the ones the milestone fetch returned.
-
-    The tracker's native blocking relationships (GitHub ``blocked_by`` and sub-issues) of the open
-    issues are read once per build and added as edges; a blocker they name outside the fetched set is
-    fetched individually like a body dependency. An issue whose relationships could not be read is
-    marked unverified on the graph. Only the listed open issues are read: every open issue is listed
-    unless *milestone* narrows the build, and a closed issue is never a candidate to hold.
-
-    Results are cached per repository and issue listing scope for ``_GRAPH_CACHE_TTL`` seconds.
-    Invalidating a repository or Jira project drops every scope. Milestone-filtered builds bypass the cache.
+    The open issues' native relationships are read once per build and added as edges; one whose relationships could not
+    be read is marked unverified. Cached per repository and listing scope for ``_GRAPH_CACHE_TTL`` seconds, except for a
+    milestone-filtered build (docs/architecture/supervisor-api-cache.md).
     """
     repo_key = getattr(adapter, "repo", "") or getattr(adapter, "project_key", "") or ""
     scope = getattr(adapter, "graph_cache_scope", "")

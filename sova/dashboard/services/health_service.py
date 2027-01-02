@@ -1,10 +1,7 @@
 """Health service: dashboard wrapper around sova.utils.diagnostics's checks.
 
-Mirrors setup_service.py's get_auth_status() caching pattern (#933): a
-module-level cache keyed by project dir with a matching per-project
-asyncio.Lock for single-flight de-duplication, so concurrent requests for the
-same project within the TTL share one probe instead of each spawning
-duplicate `claude --version`/`gh auth status`/etc. subprocess calls.
+Cached per project with one lock each, so concurrent requests share one probe instead of each spawning
+`claude --version`, `gh auth status` and the rest.
 """
 
 from __future__ import annotations
@@ -30,10 +27,7 @@ _health_checks_locks: dict[str, asyncio.Lock] = {}
 async def get_health_checks(project_dir: Path) -> dict:
     """Run every diagnostic check and return a JSON-serializable summary.
 
-    Never raises: run_all_checks() already guards each individual check, so
-    this is a backstop for a batch-level failure (something outside any one
-    check), converted into a single failed DiagnosticCheck row rather than
-    propagating, so the panel never blanks and the endpoint never 500s.
+    Never raises: a failure outside any one check becomes a single failed row, so the panel never blanks.
     """
     cache_key = str(project_dir.resolve())
     now = time.monotonic()

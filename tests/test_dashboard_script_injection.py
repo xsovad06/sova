@@ -1,19 +1,12 @@
 """Untrusted text must reach the dashboard's pages as text, never as markup or code.
 
-Markdown first. marked passes raw inline HTML through untouched, so its output is only
-safe to assign to innerHTML after DOMPurify sanitizes it. `core/markdown.js` owns that rule in
-two shared helpers, `renderMarkdown()` and `renderMarkdownInline()`, both of which fall
-back to escaping the text when either library failed to load from its CDN.
+marked passes raw inline HTML through, so its output is safe for innerHTML only after DOMPurify. `core/markdown.js` owns
+that rule in `renderMarkdown()` and `renderMarkdownInline()`, which escape the text when either library failed to load.
+The spec page once called `marked.parseInline()` itself, so an `<img onerror>` in an LLM-written question reached
+innerHTML: a source guard keeps every marked call inside the helpers.
 
-The spec page once called `marked.parseInline()` itself for open-question text, which
-comes from an LLM-written spec built from issue content, so a question carrying an
-`<img onerror>` reached innerHTML unsanitized. These tests run the real helpers and the
-real `renderQuestions()` under node with stand-in libraries, plus a source guard that
-keeps every marked call inside the shared helpers.
-
-Then the spec page's issue number, a free-form path segment written into its script.
-Quoting it by hand left a backslash free to escape the closing quote; `tojson` emits a
-string literal that holds exactly the path value.
+The spec page's issue number, a free-form path segment, is written into its script: quoted by hand, a backslash could
+escape the closing quote, while `tojson` emits a literal that holds exactly the value.
 """
 
 from __future__ import annotations
@@ -214,10 +207,9 @@ class TestSpecIssueNumberLiteral:
         assert "<" not in block.group(1)
 
 
-# A Jinja value written into a JS string by hand: autoescaping is for HTML, so a backslash or a
-# quote in the value ends the literal early, and inside a template literal a `${...}` in the value
-# runs as code. `|tojson` emits the whole literal instead, so it must stand outside any quotes too:
-# `"{{ x|tojson }}"` nests the value's own quotes inside the author's.
+# A Jinja value written into a JS string by hand: autoescaping is for HTML, so a backslash or quote ends the literal
+# early, and `${...}` runs inside a template literal. `|tojson` emits the whole literal, so it must stand outside any
+# quotes: `"{{ x|tojson }}"` nests one literal in another.
 _SCRIPT_BLOCK_RE = re.compile(r"<script\b[^>]*>(.*?)</script>", re.DOTALL)
 _JINJA_TAGS = {"{{": "}}", "{%": "%}", "{#": "#}"}
 # A `/` after one of these (or at the start) opens a regex literal, not a division. A heuristic, not a
@@ -358,21 +350,11 @@ class TestScriptBlockJinjaLiterals:
         assert _quoted_jinja_in_scripts(source) == expected
 
 
-# ---------------------------------------------------------------------------
-# innerHTML ratchet
-#
-# Third-party strings (directory names on disk, Jira status names) reach the DOM through
-# innerHTML on the setup page, so those sites escape with esc(). The remaining pages render
-# server-owned or already-escaped values and are not rewritten here; the ratchet only
-# stops the count of unescaped interpolations from growing.
-#
-# An "interpolation" is a `${...}` group, or an operand of a `+` concatenation, inside an
-# `innerHTML =` / `innerHTML +=` statement (its line through the terminating `;`). It counts
-# as unescaped unless it starts with an escape helper call, or is provably inert: a number,
-# a `.length`, or a ternary between two string literals. The count is per interpolation, so
-# adding one raw value to a statement that already escapes another still moves it.
-# Scope: every template and every non-minified static script.
-# ---------------------------------------------------------------------------
+# innerHTML ratchet: third-party strings (directory names, Jira status names) reach the DOM through innerHTML on the
+# setup page and escape with esc(); for the other pages the count of unescaped interpolations may not grow.
+# An interpolation is a `${...}` group or an operand of a `+` concatenation inside an `innerHTML =` or `+=` statement.
+# It counts unless it starts with an escape helper call or is inert: a number, a `.length`, or a ternary between two
+# string literals. Counted per interpolation, in every template and non-minified script.
 
 _INNERHTML_ASSIGN_RE = re.compile(r"\.innerHTML\s*\+?=")
 # The component builders (core/components.js) escape every text argument themselves, so a call to one is as safe as
@@ -647,10 +629,9 @@ def _method_chain_rest(rest: str) -> tuple[list[str], str]:
 def _unescaped_in_expression(expr: str) -> list[str]:
     """Unescaped values in one interpolated expression.
 
-    An expression that builds markup (it holds template literals, e.g. `rows.map(r => `<td>${r}</td>`)`)
-    is judged by the interpolations of those literals. Anything else is a raw value unless it is an
-    escape call or inert. A call that builds markup with `+` inside a function body is not analyzed
-    and counts as one raw value.
+    An expression with template literals is judged by the interpolations of those literals; anything else is one raw
+    value unless it is an escape call or inert. Markup built with `+` inside a function body is not analyzed and counts
+    as one raw value.
     """
     if _INERT_RE.match(expr) or _is_literal_ternary(expr):
         return []

@@ -47,20 +47,7 @@ class ExplainRequestError(ValueError):
 
 
 async def get_run_status(run_id: int, project_dir: Path | None = None) -> dict:
-    """MCP tool: get_run_status (current step, status, elapsed time, pipeline variant).
-
-    Args:
-        run_id: TaskRun ID
-
-    Returns:
-        {
-            status: str,
-            current_step: str | None,
-            started_at: str,
-            elapsed_seconds: float,
-            pipeline_variant: str
-        }
-    """
+    """MCP tool: get_run_status (current step, status, elapsed time, pipeline variant)."""
     async with await get_session(project_dir) as session:
         result = await session.execute(select(TaskRun).where(TaskRun.id == run_id))
         run = result.scalar_one_or_none()
@@ -93,20 +80,7 @@ async def get_run_status(run_id: int, project_dir: Path | None = None) -> dict:
 
 
 async def get_budget(run_id: int, project_dir: Path | None = None) -> dict:
-    """MCP tool: get_budget (spent, limit, and remaining budget for run and issue).
-
-    Args:
-        run_id: TaskRun ID
-
-    Returns:
-        {
-            spent_usd: Decimal,
-            run_limit_usd: Decimal,
-            remaining_usd: Decimal,
-            issue_total_usd: Decimal,
-            issue_limit_usd: Decimal
-        }
-    """
+    """MCP tool: get_budget (spent, limit, and remaining budget for run and issue, as Decimal dollars)."""
     async with await get_session(project_dir) as session:
         result = await session.execute(select(TaskRun).where(TaskRun.id == run_id))
         run = result.scalar_one_or_none()
@@ -137,22 +111,7 @@ async def get_budget(run_id: int, project_dir: Path | None = None) -> dict:
 
 
 async def get_gate_results(run_id: int, project_dir: Path | None = None) -> list[dict]:
-    """MCP tool: get_gate_results (step execution history with gate check results).
-
-    Args:
-        run_id: TaskRun ID
-
-    Returns:
-        [
-            {
-                step_name: str,
-                status: str,
-                duration_ms: int | None,
-                gate_check_result: dict | None
-            },
-            ...
-        ]
-    """
+    """MCP tool: get_gate_results (step execution history with gate check results)."""
     async with await get_session(project_dir) as session:
         result = await session.execute(
             select(StepExecution).where(StepExecution.task_run_id == run_id).order_by(StepExecution.started_at)
@@ -171,22 +130,7 @@ async def get_gate_results(run_id: int, project_dir: Path | None = None) -> list
 
 
 async def get_pr_status(run_id: int, project_dir: Path | None = None) -> dict:
-    """MCP tool: get_pr_status (PR state, CI checks, review decision).
-
-    Args:
-        run_id: TaskRun ID
-
-    Returns:
-        {
-            pr_number: int | None,
-            pr_state: str | None,
-            ci_checks: [
-                {name: str, status: str, conclusion: str},
-                ...
-            ],
-            review_decision: str | None
-        }
-    """
+    """MCP tool: get_pr_status (PR state, CI checks, review decision; all empty for a run without a PR)."""
     async with await get_session(project_dir) as session:
         result = await session.execute(select(TaskRun).where(TaskRun.id == run_id))
         run = result.scalar_one_or_none()
@@ -218,23 +162,7 @@ async def get_pr_status(run_id: int, project_dir: Path | None = None) -> dict:
 
 
 async def get_issue_context(run_id: int, project_dir: Path | None = None) -> dict:
-    """MCP tool: get_issue_context (issue body, labels, comments).
-
-    Args:
-        run_id: TaskRun ID
-
-    Returns:
-        {
-            issue_number: str,
-            title: str,
-            body: str,
-            labels: [str, ...],
-            comments: [
-                {body: str, author: str},
-                ...
-            ]
-        }
-    """
+    """MCP tool: get_issue_context (issue body, labels, comments; all empty for a run without an issue)."""
     async with await get_session(project_dir) as session:
         result = await session.execute(select(TaskRun).where(TaskRun.id == run_id))
         run = result.scalar_one_or_none()
@@ -266,24 +194,7 @@ async def get_issue_context(run_id: int, project_dir: Path | None = None) -> dic
 
 
 async def list_run_history(run_id: int, project_dir: Path | None = None) -> list[dict]:
-    """MCP tool: list_run_history (all runs for the same issue, ordered newest first).
-
-    Args:
-        run_id: TaskRun ID (to resolve the issue number)
-
-    Returns:
-        [
-            {
-                run_id: int,
-                role: str,
-                status: str,
-                started_at: str,
-                ended_at: str | None,
-                cost_usd: Decimal
-            },
-            ...
-        ]
-    """
+    """MCP tool: list_run_history (all runs for the same issue as *run_id*, newest first)."""
     async with await get_session(project_dir) as session:
         result = await session.execute(select(TaskRun).where(TaskRun.id == run_id))
         run = result.scalar_one_or_none()
@@ -598,15 +509,13 @@ async def explain_issue(
 ) -> dict:
     """MCP tool sova_explain_issue: what SOVA knows about one issue, given its number or one of its run ids.
 
-    Sections: ``issue`` (title, state label, body, recent comments), ``runs`` (each run with its result line),
-    ``failed_step`` (the newest failed run's step and error), ``last_output_lines`` (of the newest run), ``pr``
-    (state, verdict and ``work_state``: its Work board state, why, and the findings left for the operator),
-    ``handoff`` (the active one) and ``worktree`` (path, exists, dirty, branch_exists). An issue with no runs has an
-    empty ``runs`` list (a real result) and its run-derived sections not applicable.
+    Sections: ``issue``, ``runs`` (each with its result line), ``failed_step`` (of the newest failed run),
+    ``last_output_lines`` (of the newest run), ``pr`` (with ``work_state``: its Work board state, why, and the findings
+    left for the operator), ``handoff`` and ``worktree``. An issue with no runs has an empty ``runs`` list, which is a
+    real result, and its run-derived sections not applicable.
 
-    Raises:
-        RunNotFoundError: *run_id* names no run.
-        ExplainRequestError: neither or both of *issue_number* and *run_id* were given, or the run has no issue.
+    Raises RunNotFoundError when *run_id* names no run, and ExplainRequestError unless exactly one of the two was given
+    and the run has an issue.
     """
     if (issue_number is None) == (run_id is None):
         raise ExplainRequestError("Give exactly one of issue or run_id")

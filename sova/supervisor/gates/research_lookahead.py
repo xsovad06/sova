@@ -97,11 +97,10 @@ async def collect_lookahead_holders(
 ) -> list[LookaheadHolder] | None:
     """List the queued issues sitting ahead of development, in queue order, each issue once.
 
-    An issue holds a place when it is RESEARCHED, or TRIAGED with a live researcher run, unless a
-    gate would hold it back from development anyway (otherwise it would hold the budget forever).
+    One is RESEARCHED, or TRIAGED with a live researcher run, unless a gate would hold it back from development anyway:
+    that one would hold the budget forever.
 
-    Returns ``None`` when the holders cannot be determined, so callers pick their own fail-open
-    policy instead of reading a failure as an empty queue.
+    ``None`` when the holders cannot be determined, so callers pick their own fail-open policy.
     """
     try:
         queue = list(dict.fromkeys(queue))  # the queue accepts duplicates; count each issue once

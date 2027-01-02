@@ -1,17 +1,11 @@
 """Step: address SonarCloud findings once CI has passed.
 
-SonarCloud analyses a pull request only after its CI passes, since its scan
-reuses the coverage report CI produces. ``address_external_findings`` runs
-before ``monitor_ci``, so on a PR whose first push is red it finds no
-SonarCloud issues at all, and the issues SonarCloud raises once CI is fixed
-reached no agent (PR #1526 shipped 15 of them that way).
+SonarCloud analyses a pull request only after its CI passes, since it reuses the coverage report, so
+``address_external_findings`` (before ``monitor_ci``) finds nothing of it on a red first push.
 
-This step runs after ``monitor_ci``. It waits for SonarCloud's check on the
-head commit, fetches the PR's open SonarCloud issues, gives the agent the ones
-no run on this PR has handed over already, pushes the fix, and watches CI
-again. It skips itself unless SonarCloud is set up for the project
-(``external_reviews.sonarcloud_configured``), and when SonarCloud never
-reports on the head commit it proceeds without waiting out the full timeout.
+This step waits for SonarCloud's check on the head commit, gives the agent the open issues no run on this PR handed over
+already, pushes the fix and watches CI again. It skips itself unless SonarCloud is set up, and goes on without the full
+timeout when SonarCloud never reports (docs/architecture/sonarcloud-findings-after-ci.md).
 """
 
 from __future__ import annotations
@@ -74,13 +68,11 @@ class SonarAnalysis(StrEnum):
 class _FixOutcome:
     """What one fix pass did: pushed, only partly (the agent failed, its edits pushed), changed anything.
 
-    ``failure`` is the StepResult the step returns when the pass failed; ``dispatch_failed`` marks the agent call
-    itself failing with nothing pushed, the one failure a per-source retry can still help with. ``handled`` marks
-    SonarCloud's findings as given to a pass that completed, so they are recorded as handed over. A fallback whose
-    one source failed while the other pushed carries both ``failure`` and ``pushed``: the push is still watched on
-    CI before the step fails. ``pushed_sha`` is the head the last push that succeeded put on the PR, read right
-    after it: the CI watch and the unverified-head marker use it, never the local HEAD, which a later pass's
-    commit whose push failed has moved past what the remote has.
+    ``failure`` is the StepResult the step returns when the pass failed. ``dispatch_failed`` is the agent call failing
+    with nothing pushed, the one failure a per-source retry can help with. ``handled`` marks SonarCloud's findings as
+    given to a pass that completed. A fallback whose one source failed while the other pushed carries both ``failure``
+    and ``pushed``: CI is still watched before the step fails. ``pushed_sha`` is the head the last successful push put
+    on the PR; never use the local HEAD instead, which a commit whose push failed has moved on.
     """
 
     pushed: bool = False
@@ -102,12 +94,9 @@ def _handed_over(findings: list[ExternalFinding]) -> list[ExternalFindingDict]:
 
 
 def merge_findings(sonar: list[ExternalFinding], external: list[ExternalFinding]) -> list[ExternalFinding]:
-    """Combine SonarCloud's and the other tools' findings for one prompt.
+    """Combine SonarCloud's and the other tools' findings for one prompt, each keeping its own source and text.
 
-    Every finding keeps its own source and text, so the prompt frames each
-    tool's text under that tool's own heading and untrusted-text quoting. An
-    external finding on a line a SonarCloud finding also flags gets a short
-    cross-reference, so the agent fixes the line once.
+    An external finding on a line SonarCloud also flags gets a cross-reference, so the agent fixes the line once.
     """
     flagged = {(f.file_path, f.line) for f in sonar if f.line is not None}
     merged = list(sonar)
@@ -144,11 +133,9 @@ class AddressSonarCloudFindingsStep(AddressExternalFindingsStep):
         cost_before = ctx.cost_usd
         unverified = ctx.sonarcloud_unverified_head
         if unverified and unverified == (await _pr_head(ctx) or await _head_sha(ctx)):
-            # A retry after this step pushed a fix whose CI watch did not pass. SonarCloud
-            # never analyses a red head, so waiting for it would read "did not report" and
-            # turn red CI into a success: watch CI on that head again instead. The marker is
-            # compared with the PR's head, not the local one, which a commit whose push
-            # failed has moved past anything CI will ever run on.
+            # A retry after a pushed fix whose CI watch did not pass. SonarCloud never analyses a red head, so waiting
+            # for it would turn red CI into a success: watch CI on that head instead. Compared with the PR's head, since
+            # a commit whose push failed has moved the local one.
             log.info("step.address_sonarcloud_findings.rewatch_unverified_head", pr=ctx.pr_number)
             return await self._watch_ci(ctx, "Fix pushed earlier", cost_before, expected_sha=unverified)
 
@@ -192,10 +179,8 @@ class AddressSonarCloudFindingsStep(AddressExternalFindingsStep):
         else:
             verb = "Addressed" if fix.pushed else "Reviewed (no changes pushed)"
             summary = f"{verb} the batched external review findings; no new SonarCloud findings{withheld_note}"
-        # A pushed fix needs CI and SonarCloud to pass again on the new head, and a failed
-        # SonarCloud check (a quality gate that reported after monitor_ci finished) needs
-        # monitor_ci's fix loop, whose CI poll sees SonarCloud's check unless the operator
-        # listed it in ci.exclude_checks.
+        # A pushed fix needs CI and SonarCloud to pass again, and a failed SonarCloud check needs monitor_ci's fix loop,
+        # whose poll sees that check unless the operator put it in ci.exclude_checks.
         if fix.failure:
             summary = fix.failure.summary
         if fix.pushed or analysis == SonarAnalysis.FAILED:
@@ -216,10 +201,8 @@ class AddressSonarCloudFindingsStep(AddressExternalFindingsStep):
     ) -> tuple[list[ExternalFinding], bool] | str:
         """SonarCloud's findings no run handed over yet and whether reading them failed, or why there are none.
 
-        A string is the summary of a head SonarCloud gave nothing to act on: no
-        analysis, or an unreadable issue list on a passing gate. A failed gate
-        whose issues cannot be read still returns ``([], True)``: it is a known
-        red check, which the step re-watches CI for.
+        A string is the summary of a head with nothing to act on. A failed gate whose issues cannot be read is
+        ``([], True)``: a known red check, which the step re-watches CI for.
         """
         if analysis in _NO_ANALYSIS_SUMMARY:
             log.warning("step.address_sonarcloud_findings.no_analysis", pr=ctx.pr_number, analysis=str(analysis))
@@ -277,12 +260,9 @@ class AddressSonarCloudFindingsStep(AddressExternalFindingsStep):
     async def _settle_folded(self, ctx: ExecutionContext, batch: ExternalBatch) -> ExternalBatch:
         """Take out of *batch* the findings a monitor_ci fix already carried, resolving the threads it addressed.
 
-        monitor_ci put them in a CI fix it pushed and left their threads open
-        (a fix led by a CI failure proves nothing about a review finding). Giving
-        the same findings to the agent again would spend a pass on code that is
-        already fixed, so the threads are settled here by the files that fix
-        changed, the same evidence the combined pass resolves on. A folded
-        thread on a file that fix left alone stays open for a person.
+        monitor_ci left those threads open, and handing the same findings over again would pay for code already fixed.
+        So they are settled by the files that fix changed, as in the combined pass; one on a file it left alone stays
+        open for a person.
         """
         folded = {t: ctx.ci_folded_external[t] for t in batch.thread_ids if t in ctx.ci_folded_external}
         if not folded:
@@ -416,10 +396,8 @@ class AddressSonarCloudFindingsStep(AddressExternalFindingsStep):
     ) -> _FixOutcome:
         """Fix the external findings the way address_external_findings does, then SonarCloud's on their own.
 
-        SonarCloud's pass runs even when the external one failed: a failure on
-        an unrelated review finding must not block the fixes only SonarCloud
-        can see. Whatever succeeded is recorded and pushed, and the step still
-        fails, its summary leading with the source that failed.
+        SonarCloud's pass runs even when the external one failed: an unrelated review finding must not block it.
+        Whatever succeeded is pushed, and the step still fails, its summary led by the source that failed.
         """
         external, _ = await self._external_fix(ctx, cost_before)
         if not actionable:
@@ -491,13 +469,9 @@ class AddressSonarCloudFindingsStep(AddressExternalFindingsStep):
     async def _wait_for_analysis(self, ctx: ExecutionContext, head: str | None = None) -> SonarAnalysis:
         """Wait for SonarCloud's check on *head* (the working tree's HEAD when not given) to complete.
 
-        SonarCloud posts its check only when its own analysis finishes, which
-        can be after every other check on the commit is done, so a missing
-        check is only read as "SonarCloud does not run here" once the rest of
-        the commit's checks have all been complete for
-        ``ci.no_checks_grace_period`` seconds. A check that appeared waits up
-        to ``external_reviews.timeout`` minutes. A failed lookup is retried
-        until that same deadline.
+        Its check can appear after every other one is done, so a missing check means "SonarCloud does not run here" only
+        once the others have all been complete for ``ci.no_checks_grace_period`` seconds. A check that appeared waits up
+        to ``external_reviews.timeout`` minutes, and a failed lookup is retried until then.
         """
         if head is None:
             head = await _head_sha(ctx)
@@ -536,15 +510,10 @@ class AddressSonarCloudFindingsStep(AddressExternalFindingsStep):
             )
 
     async def _handled_tool_ids(self, ctx: ExecutionContext) -> set[str]:
-        """SonarCloud issue keys an agent was already given on this PR.
+        """SonarCloud issue keys an agent was already given on this PR, by this run or an earlier one.
 
-        Covers this run (``address_external_findings`` may have handed some
-        over before CI) and every earlier run on the PR, from the
-        ``addressed_findings`` each one wrote to its handoff. An issue still
-        open after that was judged a false positive or left on purpose, so
-        handing it over again on every address-review cycle only spends
-        money. A failed lookup falls back to this run's own findings and is
-        logged: the cost is a repeated finding, not a lost one.
+        An issue still open after that was judged a false positive or left on purpose, so handing it over on every cycle
+        only spends money. After a failed lookup only this run's count: the cost is a repeated finding, not a lost one.
         """
         ids = _sonar_ids(ctx.addressed_external_findings)
         try:

@@ -1,9 +1,6 @@
 """SOVA dashboard web UI.
 
-Due to circular import constraints with sova.core, symbols are not re-exported
-at the package root. Import from submodules directly::
-
-    from sova.dashboard.app import create_app
+Nothing is re-exported here, because of circular imports with sova.core: import from the submodules.
 
 Allowed imports: sova.supervisor, sova.runs and every layer below them (sova.roles, sova.core, sova.work,
   sova.settings, sova.llm, sova.git, sova.ipc, sova.adapters, sova.db, sova.config, sova.utils).

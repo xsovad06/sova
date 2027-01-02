@@ -36,15 +36,9 @@ _MIN_HISTORY_RUNS = 2
 class AgentStatus:
     """Rich status snapshot for a single agent run.
 
-    ``current_step``/``issue``/``pid``/``elapsed_seconds``/``cost_usd``/
-    ``pr_number``/``output_lines``/``cpu_percent``/``memory_rss_bytes``/
-    ``source`` make this a strict superset of a single agent dict from
-    ``get_unified_agents()`` (the ``/agents/active`` REST shape): each is
-    populated with the same value and the same normalization (e.g.
-    ``current_step`` defaulting to ``"agent"`` rather than ``None``, and
-    ``cost_usd`` always the ``format_cost_usd()`` string form) so the
-    WebSocket broadcast and the REST poll never disagree on what a field
-    means.
+    A strict superset of an agent dict from ``get_unified_agents()``, with the same values and normalization
+    (``current_step`` defaults to ``"agent"``, ``cost_usd`` is the ``format_cost_usd()`` string), so the WebSocket
+    broadcast and the REST poll never disagree.
     """
 
     run_id: int
@@ -79,10 +73,9 @@ class AgentStatus:
 def _newest_output_time_stmt(run_ids: list[int]) -> Select[Any]:
     """Select ``(run id, created_at of the run's highest-numbered stored line)`` for each run.
 
-    A correlated ``ORDER BY line_number DESC LIMIT 1`` walks ``ix_output_lines_run_lineno`` straight to each run's
-    last row, so the cost is one index probe per active run rather than a scan of every line the run has stored
-    (a develop run stores tens of thousands, and this runs on every status push). ``OutputWriter`` numbers lines in
-    write order, so the highest line number is the newest line.
+    The correlated ``ORDER BY line_number DESC LIMIT 1`` is one index probe per active run, not a scan of its tens of
+    thousands of lines, on every status push. ``OutputWriter`` numbers lines in write order, so the highest is the
+    newest.
     """
     from sova.db.models import OutputLine, TaskRun
 
@@ -209,14 +202,10 @@ async def get_all_agent_statuses(
 
 
 def _resolve_live_pool_agents(project_dir: Path | None) -> dict[int, "AgentState"]:
-    """Map run_id -> in-memory AgentState for the pool matching *project_dir*.
+    """Map run_id -> in-memory AgentState for the pool matching *project_dir*; {} when no pool matches.
 
-    Matched by resolved project_dir rather than the request-scoped project
-    slug/contextvar: this runs from the WS producer's background task, which
-    captures project_dir explicitly at connect time precisely because the
-    ambient contextvar is not reliably scoped inside a background task in
-    multi-project mode. Returns {} when no pool matches (e.g. a project with
-    no dashboard-spawned agent yet).
+    Matched by resolved directory, never the request's slug: this runs in the WebSocket producer's background task,
+    where the contextvar is not reliably scoped.
     """
     from sova.runs.pool import get_default_project_dir, list_all_pools
 
@@ -230,11 +219,8 @@ def _resolve_live_pool_agents(project_dir: Path | None) -> dict[int, "AgentState
 def _compute_live_fields(run: TaskRun, live_agents: dict[int, "AgentState"]) -> dict:
     """Resource and source fields, mirroring get_unified_agents()'s two sources.
 
-    A run tracked in the in-memory dashboard pool reports its latest resource
-    sample and is "dashboard"-sourced; a run with a live PID the pool doesn't
-    know about is a CLI/externally-spawned agent; anything else (no live
-    process found at all) defaults to "dashboard" per get_unified_agents()'s
-    own default, with no resource sample to report.
+    A run in the dashboard's pool reports its latest resource sample; one with a live PID the pool does not know is a
+    CLI agent; anything else defaults to "dashboard", without a sample.
     """
     from sova.utils.process import is_process_alive
 
@@ -288,14 +274,11 @@ def _compute_progress_pct(step_index: int, total_steps: int, completed_count: in
 
 
 def _compute_time_in_step(task_run: TaskRun, steps: list[StepExecution]) -> tuple[int, bool]:
-    """Compute (milliseconds the run has been in its current step, whether that figure is a
-    genuine in-step measurement).
+    """Milliseconds the run has been in its current step, and whether that is a genuine in-step measurement.
 
-    The second element is True only when derived from an in-progress StepExecution's own
-    started_at. A command-role run (e.g. ``command:integrate-pr``) never creates StepExecution
-    rows at all, and any run has a window before its first one exists, so the TaskRun.started_at
-    fallback below duplicates the adjacent run-elapsed value rather than measuring time in a
-    step; callers must not present it as a "time in current step" figure.
+    True only when it comes from an in-progress StepExecution. A command run never has one, and any run has a window
+    before its first: the TaskRun.started_at fallback is then just the run's elapsed time, which a caller must not
+    present as time in the step.
     """
     now = datetime.now(timezone.utc)
 

@@ -60,16 +60,10 @@ def cleanup_logging():
     # A rotate=True setup_logging() holds its log's rotation lock for the process's lifetime.
     _release_rotation_locks()
 
-    # Every test here calls production setup_logging() unpatched, which
-    # reconfigures structlog process-wide: filtering at INFO, plus a
-    # _FileLogProcessor bound to the handler just closed above. The session
-    # fixture in conftest.py cannot reinstate its own configuration, so
-    # without this every test ordered after this module (on this xdist
-    # worker) would silently drop debug events. The restore only reaches
-    # loggers that re-read the config on each call: production setup_logging()
-    # sets cache_logger_on_first_use, so a logger whose very first use lands
-    # inside one of these tests stays frozen at INFO for the rest of the
-    # process. The one test here that logs uses fresh loggers it never reuses.
+    # Every test here calls production setup_logging() unpatched, which reconfigures structlog process-wide (INFO, a
+    # processor bound to the handler just closed above), so every later test on this worker would silently drop debug
+    # events. The restore only reaches loggers that read the config on each call: one whose first use lands inside these
+    # tests stays frozen at INFO, which is why the one test that logs uses fresh loggers.
     configure_test_logging()
 
 
@@ -79,12 +73,8 @@ class TestTestLoggingConfiguration:
     def test_capture_logs_sees_an_already_used_logger_after_a_reconfigure(self) -> None:
         """A re-applied config must reach loggers that were already used once.
 
-        ``configure_test_logging()`` is re-applied by this module's teardown and
-        installs a fresh processor list each time. With
-        ``cache_logger_on_first_use`` on, a logger that has been used once is
-        frozen against the list it saw then, so neither the restore nor
-        ``capture_logs()`` (which swaps the *configured* list in place) reaches
-        it again, and the loss is silent: no error, just no events.
+        With ``cache_logger_on_first_use`` on, a used logger keeps the processor list it saw then, so neither the
+        restore nor ``capture_logs()`` reaches it, and the loss is silent.
         """
         configure_test_logging()
         log = structlog.get_logger(component="reconfigure-probe")

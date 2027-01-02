@@ -41,11 +41,9 @@ _COL_TODO = "to do"  # with space; "todo" (no space) is a separate board column 
 _COL_BACKLOG = "backlog"
 _COL_READY = "ready"
 
-# Labels the not-found retry in `_do_create_issue()`, and a person's
-# `change_labels()`, is permitted to mint on the repo: SOVA's own priority levels plus the settings page's required
-# taxonomy. Anything else (e.g. the planner's free-text `area: <component>`)
-# is dropped from the retry instead of being created, since the repo's label
-# set must never be mutated by unvalidated caller-supplied text.
+# Labels the not-found retry in `_do_create_issue()` and a person's `change_labels()` may create on the repo: SOVA's
+# own. Anything else (the planner's free-text `area: <component>`) is dropped from the retry, since unvalidated text
+# must never change the repo's label set.
 _AUTO_CREATABLE_LABELS: frozenset[str] = frozenset(
     {p.github_label for p in Priority} | {label["name"] for label in REQUIRED_LABELS}
 )
@@ -111,11 +109,9 @@ _NATIVE_RELATIONSHIP_CONCURRENCY = 4
 # The issue's own relationship lists the query reads: the issues blocking it, and its sub-issues (an open
 # child blocks its parent).
 _NATIVE_RELATIONSHIP_FIELDS = ("blockedBy", "subIssues")
-# An epic is a tracking container whose children list it under `## Dependencies` (child depends on epic), so
-# its sub-issues are not blockers: the reverse edge would form a cycle. Its `blockedBy` edges are kept.
-# A deliberate departure from the #1347 spec, which kept epic sub-issue edges for `validate()` to report.
-# Mirrors `is_epic()` in sova/supervisor/labels.py, which this layer cannot import; `_is_epic_label()` uses
-# the same matching rule, and tests/test_adapters.py pins the two together.
+# An epic's sub-issues are not blockers: its children list it under `## Dependencies`, so the reverse edge would form a
+# cycle. Its `blockedBy` edges are kept. A deliberate departure from the #1347 spec. Mirrors `is_epic()` in
+# sova/supervisor/labels.py, which this layer cannot import; tests/test_adapters.py pins the two together.
 _EPIC_LABEL = "type: epic"
 _NATIVE_LABEL_PAGE = 100
 # One issue's open native blockers: those in this repository by number, those elsewhere as `owner/repo#N`.
@@ -182,21 +178,10 @@ class GitHubAdapter(TaskAdapter):
     def _label_lock(self, task_id: str) -> asyncio.Lock:
         """Per-issue lock serializing this instance's label read-modify-write calls.
 
-        ``_set_state_label`` reads the full label list, then PATCHes a
-        replacement array computed from that snapshot; a concurrent
-        ``_add_label`` call landing between the read and the PATCH is
-        invisible to the snapshot, so the PATCH silently drops it. The same
-        applies in reverse to ``remove_label``: a removal that completes
-        inside that window is reversed when the PATCH writes back the
-        stale, pre-removal label from its snapshot. GitHub's REST API has no
-        conditional/If-Match support for this endpoint (unsafe methods do not
-        support conditional requests), so the read-then-write window cannot be
-        closed by a single API call. Serializing all three methods on this
-        lock closes it for calls made through this adapter instance; it does
-        not protect against another process, another SOVA instance, or a
-        human editing labels in the GitHub UI concurrently. Never evicted,
-        matching the identity-keyed tracker pattern used elsewhere (e.g.
-        ``github_quota.py``) since the memory cost per issue is negligible.
+        ``_set_state_label`` PATCHes a whole label list computed from a read, and GitHub has no conditional request for
+        it: a label added between the two is dropped, and one removed comes back. The lock closes that window for this
+        adapter instance only, not for another process or a person in the GitHub UI. Never evicted, since an entry costs
+        next to nothing.
         """
         return self._label_locks.setdefault(task_id, asyncio.Lock())
 
@@ -289,12 +274,10 @@ class GitHubAdapter(TaskAdapter):
         return self.repo.split("/", 1) if "/" in self.repo else (self.github_user, self.repo)
 
     async def check_origin(self, task: Task, *, accept_label: str) -> OriginCheck:
-        """Trusted when the author is ``github_user`` or an OWNER, MEMBER or COLLABORATOR, or a maintainer applied
-        *accept_label*.
+        """Trusted when the author is ``github_user`` or a maintainer role, or such an account applied *accept_label*.
 
-        Only an account with triage access or higher can label an existing issue, except through an issue
-        template, which applies its labels in the author's name: so the label counts only when its latest
-        ``labeled`` event was made by ``github_user`` or by an account that holds such a role. Anything that
+        The label alone is not enough: an issue template applies its labels in the author's name. So it counts only when
+        its latest ``labeled`` event was made by ``github_user`` or an OWNER, MEMBER or COLLABORATOR. Anything that
         cannot be read is untrusted.
         """
         if task.author and self.github_user and same_login(task.author, self.github_user):
@@ -670,13 +653,7 @@ class GitHubAdapter(TaskAdapter):
         await self._add_label(task_id, label)
 
     async def remove_label(self, task_id: str, label: str) -> None:
-        """Remove a label from an issue.
-
-        Serialized on the same per-issue lock as ``_set_state_label`` so a
-        removal that completes inside that method's read-then-PATCH window is
-        never reversed by the PATCH restoring the label from its now-stale
-        ``final_labels`` snapshot (see ``_label_lock``).
-        """
+        """Remove a label from an issue, under ``_label_lock``, or ``_set_state_label``'s PATCH could restore it."""
         log.info("remove_label", issue=task_id, label=label, repo=self.repo)
         async with self._label_lock(task_id):
             await self._gh(
@@ -934,10 +911,8 @@ class GitHubAdapter(TaskAdapter):
         if body:
             args.extend(["--body", body])
         for label in labels:
-            # One --label flag per label, never a comma-joined value: gh's
-            # StringSlice flag re-splits a joined value on commas, so a label
-            # containing a comma (e.g. the planner's free-text component)
-            # would silently become two labels gh never received as written.
+            # One flag per label. gh reads each value as CSV, so a label that contains a comma is still split
+            # (_add_label() quotes it).
             args.extend(["--label", label])
         return args
 
@@ -956,23 +931,13 @@ class GitHubAdapter(TaskAdapter):
         dropped: list[str] = []
         args = self._build_create_issue_args(title, body, applied)
         result = await self._gh(*args)
-        # A failed create whose stdout already carries an issue URL means gh
-        # created the issue and only failed resolving a label afterwards (the
-        # "could not add label" stderr reads like a post-creation failure,
-        # not a create-time abort). Retrying in that case would create a
-        # second, orphaned issue and return the wrong one, so the retry loop
-        # below only runs when there is no URL to fall through to.
+        # A failed create whose stdout has an issue URL did create the issue and only failed on a label afterwards.
+        # Retrying would create a second one.
         already_created = result.stdout.strip().startswith("https://github.com/")
         if not result.success and applied and not already_created:
-            # gh issue create resolves every label before creating and aborts
-            # the whole creation on the first one the repo doesn't already have
-            # (e.g. a caller-supplied 'priority: blocker' label that predates
-            # this repo's label set). Auto-create the missing label and retry
-            # if it's one SOVA owns; otherwise drop it from the retry rather
-            # than minting unvalidated caller-supplied text (e.g. the
-            # planner's free-text component) as a permanent repo label.
-            # Bounded by len(labels) so a persistent unrelated failure cannot
-            # loop forever.
+            # gh aborts the whole creation on the first label the repo does not have. A label SOVA owns is created and
+            # retried, any other dropped: unvalidated text must not become a permanent repo label. Bounded by the number
+            # of labels, so an unrelated failure cannot loop.
             attempted: set[str] = set()
             for _ in labels:
                 match = _LABEL_NOT_FOUND_RE.search(result.stderr)
@@ -1013,14 +978,8 @@ class GitHubAdapter(TaskAdapter):
             raise RuntimeError(f"Failed to parse issue number from URL: {url!r}")
 
         if not Priority.has_label(applied):
-            # Checked against `applied` (the labels the issue actually ended up
-            # with), not the originally requested `labels`: the retry loop above
-            # can drop a priority-prefixed label that was never recognized or
-            # was removed as unknown, in which case a default must still apply.
-            # Applied after creation, through the tolerant _add_label path (which
-            # auto-creates the label if the repo doesn't have it yet), rather than
-            # passed to `gh issue create --label`, which aborts the whole creation
-            # on any label the repo doesn't already have.
+            # `applied`, not the requested `labels`: the retry may have dropped a priority label. Added after creation
+            # through _add_label, which creates a missing label, where `gh issue create` would abort.
             try:
                 await self._add_label(issue_number, Priority.UNDEFINED.github_label)
             except Exception:  # noqa: BLE001 (the issue already exists; a label failure must not lose it)
@@ -1122,17 +1081,12 @@ class GitHubAdapter(TaskAdapter):
     async def set_priority(self, task_id: str, priority: Priority) -> None:
         """Leave the issue with exactly one ``priority:`` label, the one for ``priority``.
 
-        Every priority label other than the target (any spacing or case, recognized or not) is dropped and the
-        target added, by label rather than by replacing the whole set: the target is added first
-        (``_add_label``), then each stale label is deleted on its own (``_delete_label``). A full-array PATCH
-        computed from a read would restore any label another writer changed after the read (another adapter
-        instance, another process, a human), such as a workflow state label, and no lock can cover writers in
-        other processes. Adding before deleting means a reader never sees the issue without a priority label;
-        between the two it can see both, which ``Priority.from_labels()`` resolves to the more urgent. An issue
-        that already carries only the target is untouched. The whole read, add and delete runs under one lock per
-        repository and issue shared by every adapter instance in the process (the dashboard builds one per
-        request), so two requests cannot interleave and delete each other's target; a writer in another process
-        is not covered.
+        Label by label, never by replacing the whole set: a PATCH computed from a read would restore or drop what
+        another writer changed meanwhile, such as a state label. The target is added first, so a reader never sees an
+        issue without a priority; in between it may see both, of which ``Priority.from_labels()`` takes the more urgent.
+
+        One lock per repository and issue is shared by every adapter instance in the process, so two requests cannot
+        delete each other's target; a writer in another process is not covered (docs/architecture/work-board-stages.md).
         """
         async with _priority_lock(self.repo, task_id):
             await self._set_priority_locked(task_id, priority)
@@ -1177,10 +1131,7 @@ class GitHubAdapter(TaskAdapter):
     async def _add_label(self, task_id: str, label: str, *, create_missing: bool = True) -> None:
         """Add a label to an issue, creating the label on the repo if it doesn't exist (``create_missing``).
 
-        Serialized on the same per-issue lock as ``_set_state_label`` so this
-        add can never land inside that method's read-then-PATCH window (see
-        ``_label_lock`` for why the window exists and what the lock does and
-        does not protect).
+        Under ``_label_lock``, so it never lands inside ``_set_state_label``'s read-then-PATCH window.
         """
         # gh reads --add-label as a CSV list, and a label name may hold a comma.
         quoted = label.replace('"', '""')
@@ -1223,20 +1174,11 @@ class GitHubAdapter(TaskAdapter):
     async def _create_label(self, label: str) -> None:
         """Create a label on the repo, used as a not-found retry fallback.
 
-        Treats "already exists" as success rather than raising: a concurrent
-        transition_state() call for the same issue can race this same
-        not-found-retry path and create the label first. Since the caller only
-        needs the label to exist before its own retry, that outcome is
-        equivalent to this call having created it. ``--force`` is deliberately
-        not used, since it would overwrite the color/description a concurrent
-        creator (or a human) set.
+        "Already exists" is success: a concurrent call may have created it first. Not ``--force``, which would overwrite
+        the color and description somebody else set.
         """
         log.info("label.auto_create", label=label, repo=self.repo)
-        # Minted labels reuse the catalog's own color/description when this is
-        # a catalog-owned name, so a label this path auto-creates (e.g. the
-        # first time the planner picks a priority or area not yet on the
-        # repo) looks identical to one created via the settings page, rather
-        # than permanently grey with no description.
+        # A catalog label gets its own color and description, as if created from the settings page.
         catalog_entry = LABEL_CATALOG.get(label, {})
         create = await self._gh(
             "label",
@@ -1258,18 +1200,9 @@ class GitHubAdapter(TaskAdapter):
     async def _set_state_label(self, task_id: str, new_label: str) -> None:
         """Atomically swap the issue's state label via a single full-array PATCH.
 
-        ``gh issue edit --add-label/--remove-label`` issues two separate
-        GraphQL mutations under the hood, even when both flags are passed to
-        one invocation, leaving a window where a concurrent reader observes
-        zero state labels (or, if two transitions interleave, two conflicting
-        ones). GitHub's REST ``PATCH .../issues/{n}`` endpoint replaces the
-        entire label set in a single HTTP request, closing that window.
-
-        Serialized on the per-issue lock shared with ``_add_label`` (see
-        ``_label_lock``): the read and the PATCH below are computed from one
-        snapshot, so a non-state label added by a concurrent ``_add_label``
-        call between them would otherwise be silently dropped from the
-        replacement array.
+        ``gh issue edit`` with both flags still sends two mutations, so a reader could see no state label, or two when
+        transitions interleave. Under ``_label_lock``: a label added between the read and the PATCH would be dropped
+        (docs/architecture/label-state-swap-one-call.md).
         """
         async with self._label_lock(task_id):
             data = await self._read_for_label_write(task_id, "labels")

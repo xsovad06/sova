@@ -44,13 +44,12 @@ _cache_lock = threading.RLock()
 
 
 def _check_issue_cache(issue_number: str) -> tuple[bool, int | None, list[dict] | None]:
-    """Check issue-level and synthesis caches.
+    """Check issue-level and synthesis caches, as (fully_resolved, pr_number, result).
 
-    Returns (fully_resolved, pr_number_or_None, result).
-    - fully_resolved=True, pr=None, result=None: no PR exists (sentinel cached)
-    - fully_resolved=True, pr=N, result=actions: synthesis cache hit
-    - fully_resolved=False, pr=N, result=None: PR known but synthesis not cached
-    - fully_resolved=False, pr=None, result=None: issue cache miss entirely
+    - True, None, None: no PR exists (sentinel cached)
+    - True, N, actions: synthesis cache hit
+    - False, N, None: PR known but synthesis not cached
+    - False, None, None: issue cache miss entirely
     """
     with _cache_lock:
         try:
@@ -123,10 +122,9 @@ _RECOVERY_TOTAL_TIMEOUT = 20.0  # hard cap on the entire recover_stale_runs() ca
 
 _ZOMBIE_RECENCY_HOURS = 24
 
-# An agent process is spawned moments after its TaskRun row is created, so a process whose creation time is
-# further than this from started_at is not the run's own agent: created later, it inherited a recycled PID;
-# created earlier, it is a long-lived host (``sova watch``, ``sova server``) that ran the run in-process and
-# recorded its own PID (``_is_in_process_host``).
+# An agent process starts moments after its TaskRun row, so one created further than this from started_at is not the
+# run's own: created later, it inherited a recycled PID; created earlier, it is a long-lived host (``sova watch``,
+# ``sova server``) that ran the run in-process (``_is_in_process_host``).
 _PID_IDENTITY_TOLERANCE = timedelta(minutes=5)
 
 
@@ -161,10 +159,9 @@ def _is_zombie_process(pid: int, started_at: datetime | None) -> bool:
 def _is_in_process_host(pid: int, started_at: datetime | None) -> bool:
     """True when *pid* is alive and was created well before *started_at*.
 
-    Such a process cannot be a recycled PID (reuse only ever happens after the run's process exited), so
-    it is the long-lived host that ran the pipeline in-process and wrote its own PID to the run
-    (``WorkflowEngine._create_task_run``, the role dispatcher). Its run is live: never adopted, killed, or
-    marked interrupted. Any probe failure answers False.
+    That cannot be a recycled PID, which only appears after the run's process exited, so it is the long-lived host that
+    ran the pipeline in-process and recorded its own PID. Its run is live: never adopted, killed or marked interrupted.
+    Any probe failure answers False.
     """
     if started_at is None:
         return False
@@ -195,15 +192,11 @@ def _is_sova_cmdline(cmdline: list[str]) -> bool:
 def _is_orphaned_process(pid: int) -> bool:
     """True when a live agent process this dashboard launched has lost its launcher.
 
-    Only a process carrying the ``SOVA_AGENT_RUN=1`` marker that ``_inject_agent_marker()``
-    sets on every agent spawn can be an orphan: anything else (a terminal ``sova run``,
-    ``sova watch`` or ``sova parallel`` sharing the database, a ``sova server`` running its
-    watch loop in-process, a ``nohup``'d run reparented to init) is someone else's run and is
-    never signalled. This dashboard never signals itself. A marked process is an orphan when
-    its parent is init (ppid 0 or 1), this dashboard (an untracked child), or anything that is
-    not itself a SOVA process (a ``systemd --user`` or container subreaper adopts an orphan on
-    Linux); a marked agent under a live ``sova`` parent belongs to that other run. A probe
-    failure answers False: an unverifiable process is left alone rather than killed.
+    Only a process with the ``SOVA_AGENT_RUN=1`` marker every agent spawn sets can be one: anything else (a terminal
+    ``sova run``, ``sova watch``, a ``nohup``'d run reparented to init) is someone else's and is never signalled. It is
+    an orphan when its parent is init, this dashboard, or anything that is no SOVA process (a subreaper adopts orphans
+    on Linux); under a live ``sova`` parent it belongs to that other run. A probe failure answers False: an unverifiable
+    process is left alone rather than killed.
     """
     if pid == os.getpid():
         return False
@@ -255,10 +248,9 @@ def _find_completion_handoff(project_dir: Path | None, issue: str | None, starte
 async def _derive_finished_outcome(run: TaskRun, project_dir: Path | None) -> bool | None:
     """How a run whose process is gone ended, from what it left behind: True ok, False error, None unknown.
 
-    Agents outlive a stopped server, so one that finished while no server ran is the common case at the next
-    start. Its exit code is gone, but a PR-scoped handoff (for a run with no issue) or, for a command run,
-    the final ``result`` event in ``.claude/agent-output/<run_id>.stdout`` still say how it ended. Only a
-    command run's stdout is stream-json; a pipeline run's holds CLI output, which proves nothing here.
+    Agents outlive a stopped server, so this is the common case at the next start. The exit code is gone, but a
+    PR-scoped handoff or, for a command run, the final ``result`` event in its ``.stdout`` file still tells. Only a
+    command run's stdout is stream-json; a pipeline run's is CLI output, which proves nothing here.
     """
     import asyncio
 
@@ -307,15 +299,10 @@ def _get_managed_run_ids() -> tuple[set[int], bool]:
 
 
 async def _kill_terminal_zombies(project_dir: Path | None = None) -> int:
-    """Kill processes attached to terminal TaskRuns that are still alive.
+    """Kill processes attached to terminal TaskRuns that are still alive; returns how many.
 
-    When the inner subprocess (sova run) finalizes a TaskRun to terminal status
-    but the outer claude -p process never exits, and the dashboard restarts,
-    the process becomes invisible to all recovery mechanisms (they only query
-    non-terminal runs). This function scans recent terminal runs with PIDs and
-    kills any that are still alive and match the expected process identity.
-
-    Returns the number of zombie processes killed.
+    When the inner ``sova run`` finalized the run but the outer ``claude -p`` never exits and the dashboard restarts,
+    nothing else sees that process: every other recovery looks at non-terminal runs only.
     """
     import asyncio
 
@@ -410,32 +397,20 @@ async def _retry_codex_recovery(project_dir: Path | None, finalized_ids: list[in
 async def recover_stale_runs(project_dir: Path | None = None) -> list[dict] | None:
     """Detect and mark stale non-terminal TaskRuns, on dashboard startup and in the periodic sweep.
 
-    A live run this dashboard instance does not manage is adopted (``adopt_orphaned_run``) and left
-    running when ``_is_orphaned_process`` confirms it is an orphaned agent this dashboard launched
-    (it carries the agent marker and has lost its launcher). With ``recovery.kill_orphans`` on it is
-    killed and marked interrupted instead. A live PID created after the run started (PID reuse) is
-    marked interrupted without any signal. A dead PID is recorded from what the run left behind (a completion
-    handoff, a PR handoff, or a command run's final ``result`` line: done or failed) and is interrupted only
-    when the outcome is unknown; nothing is signalled. Any other live unmanaged run belongs
-    to another process sharing the database (a terminal or service ``sova run``, ``sova watch``,
-    ``sova parallel`` or ``sova server``, including one created before the run that recorded its own
-    PID for an in-process run) and is left running, at startup and in the sweep alike.
+    Returns the interrupted runs, None when the recovery itself failed. What happens to a run this dashboard does not
+    manage:
 
-    Phased so every network call stays outside the single status-write transaction. Only the concurrent merge
-    checks are bounded as a whole; the work after the write (Codex spend, queue entries, rollbacks) runs in sequence
-    and grows with the number of recovered runs:
-      1. Read-only query + handoff checks (synchronous, fast).
-      2. Merge checks for crashed merge-role runs: run concurrently, total
-         budget capped at ``_RECOVERY_TOTAL_TIMEOUT`` seconds. Previously these
-         ran sequentially inside a write transaction, causing N×15s freezes.
-      3. Single write transaction to persist all status updates.
-      3b. After that transaction: the spend of Codex spawns the dead process never reported
-          (``_retry_codex_recovery``).
-      4. Also outside it, each with its own writes: an attempt to register a MergeQueueEntry for each recovered
-         run whose PR is still queued (best effort: a failed write is logged, and the run, already terminal, is not
-         swept again), then the issue-state rollback for every interrupted run except triage.
+    - A confirmed orphaned agent (``_is_orphaned_process``) is adopted and left running, or killed and marked
+      interrupted with ``recovery.kill_orphans``.
+    - A live PID created after the run started (PID reuse) is marked interrupted without any signal.
+    - A dead PID is recorded from what the run left behind, and interrupted only when its outcome is unknown.
+    - Any other live run belongs to another process sharing the database and is left running.
 
-    Returns the interrupted runs, None when the recovery itself failed (logged).
+    Every network call stays outside the single status-write transaction: first a read-only query with the handoff
+    checks, then the merge checks of crashed merge-role runs, concurrently and capped at ``_RECOVERY_TOTAL_TIMEOUT``,
+    then the write. After it, in sequence, come the spend of Codex spawns the dead process never reported, a
+    MergeQueueEntry for each run whose PR is still queued, and the issue-state rollback for every interrupted run except
+    triage (docs/architecture/run-stale-recovery.md).
     """
     import asyncio
 
@@ -454,10 +429,7 @@ async def recover_stale_runs(project_dir: Path | None = None) -> list[dict] | No
             result = await session.execute(stmt)
             all_stale = result.scalars().all()
 
-        # Collect dead runs with their snapshot data for writing back later.
-        # We deliberately work outside a session here so the write lock is free.
-        # Build set of run_ids managed by the current dashboard instance so we
-        # can distinguish "alive and managed" from "alive but orphaned".
+        # Outside a session, so the write lock is free.
         managed_run_ids, _managed_loaded = _get_managed_run_ids()
 
         kill_orphans = _recovery_kill_orphans(project_dir)
@@ -817,10 +789,9 @@ def _developer_rollback_target(
 
     if pr_number:
         return TaskState.IN_REVIEW
-    # Undo only the in-progress state this run set, by restoring the state recorded before the
-    # transition. Nothing recorded means the run never moved the issue (a Gate 3 refusal, a Resume on
-    # an issue already in progress): "restoring" researched would promote a triaged issue past
-    # research it never had.
+    # Undo only the in-progress state this run set. Nothing recorded means the run never moved the issue (a Gate 3
+    # refusal, a Resume of one already in progress): "restoring" researched would promote a triaged issue past research
+    # it never had.
     prior_state = _parse_task_state(prior_state_raw)
     if prior_state is TaskState.IN_PROGRESS:
         log.info("rollback.skipped_already_in_progress", run_id=run_id, issue=issue_number)
@@ -919,35 +890,23 @@ async def _write_rollback_state(
 
 
 async def rollback_issue_state(run_id: int, project_dir: Path | None = None) -> bool:
-    """Roll back issue state on agent failure.
+    """Roll back issue state on agent failure, to the state the failed role should leave it in.
 
-    Maps the failed agent's role to the appropriate prior state and calls
-    adapter.transition_state_if(). Skips rollback when:
-    - issue_number is missing (logs and returns)
-    - Another non-terminal run exists for the same issue (concurrent work)
-    - The issue is human_only, needs_spec, on_qa or done, whatever the role: a person's call, or work past review,
-      that a failed run must not undo (transition_state() replaces every state label)
-    - The issue is in review and also carries a needs-spec label, which its state hides
-    - The issue's state cannot be read (two bounded reads, logged as a warning)
-    - The tracker API fails (logs a warning, non-fatal)
-    - The needs-spec label changes between the read and the write
+    Nothing is moved when:
 
-    A failed or refused write on an issue still read as in progress is also surfaced as a feed event.
+    - another non-terminal run exists for the issue, or it cannot be read
+    - the issue is human_only, needs_spec, on_qa or done: a person's call, or work past review, that a failed run must
+      not undo (transition_state() replaces every state label)
+    - it is in review and also carries a needs-spec label, which its state hides
+    - its needs-spec label changes between the read and the write; one beside in progress is kept when the issue moves
 
-    Special cases:
-    - Triage role: removes all agent: labels instead of transitioning
-    - Command roles: extracts base role from command:X format
-    - Developer with PR: rolls back to in_review (not in_progress)
-    - Developer without PR: restores the state the issue had before this run moved it to in progress
-      (``PRIOR_STATE_KEY``), and only while the tracker still shows in progress. A run that recorded no prior
-      state (a Resume on an issue already in progress, a refused or force-started run that never moved it)
-      leaves the issue alone. An unreadable state after a recorded move is also surfaced as a feed event, since
-      the in-progress label may be left with no agent.
-    - A needs-spec label beside in progress: a rollback that moves the issue drops in progress and keeps that label
+    Triage removes all agent: labels instead. A developer with a PR goes back to in_review. One without a PR restores
+    the recorded ``PRIOR_STATE_KEY``, and only while the tracker still shows in progress; a run that recorded none
+    leaves the issue alone. A failed write, or an unreadable state after a recorded move, is surfaced as a feed event,
+    since the in-progress label may be left with no agent.
 
-    Returns True only when it fully moved the issue (a state transition, or triage's removal of every agent label);
-    every skip, a triage run with no label to remove, and every failure returns False, including a triage removal
-    that failed partway (some labels removed, one left), so a caller never reports a rollback that did not finish.
+    Returns True only when it fully moved the issue, so a caller never reports a rollback that did not finish
+    (docs/architecture/start-developer-state-check.md).
     """
     try:
         from sova.adapters import create_adapter
@@ -1004,20 +963,14 @@ async def rollback_issue_state(run_id: int, project_dir: Path | None = None) -> 
 
 
 async def dismiss_interrupted_runs(run_ids: list[int], *, preserve_diagnostic: bool = False) -> int:
-    """Mark the given interrupted runs as failed. Returns count of dismissed runs, or
-    -1 on a database error (distinct from the legitimate "0 matched" case, so a
-    swallowed failure is never reported as a no-op success).
+    """Mark the given interrupted runs as failed; how many, or -1 on a database error, which is not "0 matched".
 
-    Scoped to `run_ids` (the runs actually shown in the banner) rather than
-    every interrupted run, since the banner's `get_interrupted_runs_and_total()` caps its
-    result at `limit` and a run the user never saw must not be dismissed.
+    Scoped to `run_ids`, the runs the banner showed: one the user never saw must not be dismissed.
 
-    An explicit dismissal writes "Dismissed by user", except on a run whose outcome could not be verified
-    (``OUTCOME_UNVERIFIED_KEY``): its validation reason is what the run failed of, and the dismissal must not
-    erase it. Any other reason (a restart's stale-run sweep) is replaced, as before, so the run is recorded as
-    one the user dismissed; so is a blank one, which would leave neither. `preserve_diagnostic=True` leaves
-    `error_message` untouched altogether: used when the dismissal is a side effect of relaunching the run
-    rather than an explicit user dismissal.
+    The reason becomes "Dismissed by user", except on a run whose outcome could not be verified
+    (``OUTCOME_UNVERIFIED_KEY``) and that has one: that validation reason is what the run failed of.
+    `preserve_diagnostic=True` leaves `error_message` untouched, for a dismissal that is a side effect of relaunching
+    the run.
     """
     from sqlalchemy import select, update
 
@@ -1054,16 +1007,9 @@ async def dismiss_interrupted_runs(run_ids: list[int], *, preserve_diagnostic: b
 def _summarize_ci_checks(checks: list | None) -> str:
     """Summarize CI check results into a single status string.
 
-    Delegates to CICheck.is_failed/is_completed rather than comparing
-    conclusions directly, so this classifier cannot drift from
-    MonitorCIStep's (e.g. both must treat ACTION_REQUIRED and TIMED_OUT as
-    blocking). A check that completed with neither a pass nor a blocking
-    failure (NEUTRAL/SKIPPED) falls through to "passed", matching how
-    work/pr_state.py and pr_status.py classify those same conclusions as
-    non-blocking. A CANCELLED conclusion is the exception: it is the normal
-    effect of a superseding push, so a set with no passing check at all and
-    at least one CANCELLED is reported as "failed", mirroring
-    MonitorCIStep._poll_ci's identical carve-out.
+    Uses CICheck.is_failed and is_completed, so it cannot drift from MonitorCIStep. NEUTRAL and SKIPPED do not block.
+    CANCELLED is the normal effect of a superseding push, so a set with no passing check and a CANCELLED one is
+    "failed", as in MonitorCIStep._poll_ci.
     """
     if checks is None:
         return "unknown"
@@ -1121,12 +1067,8 @@ async def get_pr_status_for_issue(issue_number: str) -> dict:
         checks = await get_ci_checks(pr_info.number, repo=repo, github_user=gh_user)
         ci_summary = _summarize_ci_checks(checks)
         if ci_summary == "none":
-            # An empty check list is ambiguous between "no CI configured"
-            # and "checks have not registered yet" (see get_ci_checks()'s
-            # docstring). Corroborate with a workflow-run lookup before
-            # letting the merge gate in work/state.py treat "none" as
-            # satisfied: a run with no checks yet means "pending", and an
-            # unreadable lookup means "unknown", not a confirmed absence.
+            # "No CI configured" or "not registered yet": a workflow run without checks means "pending", an unreadable
+            # lookup "unknown". Only a confirmed absence may satisfy the merge gate in work/state.py.
             from sova.git.operations import get_pr_head_sha, sha_has_workflow_runs
 
             head_sha = await get_pr_head_sha(pr_info.number, repo=repo, github_user=gh_user)
@@ -1378,34 +1320,21 @@ async def get_synthesized_handoff() -> dict | None:
 
 # Network outage self-heal -----------------------------------------------------
 
-# Roles with no checkpoint to resume from: a `command:*` run is a fresh
-# `claude -p` slash-command conversation, and the supervisor's next poll
-# re-proposes the action anyway, so retrying one here is redundant mechanism.
-# `reviewer` is excluded too: it is a non-pipeline role with no `--resume`
-# checkpoint of its own, and auto-resuming a failed review risks posting a
-# stale verdict rather than a fresh one against the PR's current head.
+# Roles with a checkpoint to resume from. A `command:*` run is a fresh conversation, and the supervisor proposes that
+# action again anyway. `reviewer` has no checkpoint either, and resuming a failed review risks a stale verdict.
 _SELF_HEAL_ROLES = frozenset({"developer", "researcher", "planner"})
 _SELF_HEAL_STATUSES = frozenset({TaskStatus.FAILED, TaskStatus.INTERRUPTED})
 
 
 async def attempt_network_self_heal(project_dir: Path | None = None) -> list[dict] | None:
-    """Resume runs that failed because of a network outage, once it has cleared.
+    """Resume runs that failed because of a network outage, once it has cleared; None when the attempt itself failed.
 
-    Deliberately narrow. The general-purpose auto-retry this codebase used to
-    have was removed for being unpredictable (migration
-    ``020_drop_task_run_retry_columns``); the difference here is that
-    eligibility requires the persisted error text to *positively* identify a
-    transport failure. Overlapping the outage window is only a filter, never
-    evidence, so an unrelated bug that happened to fail during an outage is
-    never resumed.
+    Deliberately narrow, since the general auto-retry SOVA once had was removed for being unpredictable: the stored
+    error text must *positively* identify a transport failure. Overlapping the outage window is only a filter, never
+    evidence.
 
-    Resume rather than respawn: ``sova run --resume`` skips already-completed
-    steps, which is the whole point (the incident that motivated this lost a
-    14-minute, $5.65 developer run that failed at its final ``git push``). A run
-    that completed no steps degenerates to a fresh spawn on its own, so there is
-    one code path and no classifier deciding between them.
-
-    Returns the resumes it started, None when the attempt itself failed (logged).
+    ``sova run --resume`` skips completed steps, so a run that failed at its final push loses nothing; one that
+    completed none amounts to a fresh start, so there is one code path (docs/architecture/network-self-heal.md).
     """
     try:
         from sova.supervisor.network_health import get_connectivity_tracker
@@ -1481,13 +1410,8 @@ async def _find_self_heal_candidates(project_dir: Path | None, window_minutes: i
 
             seen_issues: set[str] = set()
             for run in runs:
-                # Marked before any eligibility check, not after: `runs` is
-                # ordered newest-first across all issues, so the first row
-                # seen for an issue is always its newest matching run. If that
-                # newest run is ineligible (not an outage, or itself a resume),
-                # the issue must be skipped entirely rather than falling
-                # through to an older run, which would resume stale work out
-                # from under a more recent attempt.
+                # Before any eligibility check: `runs` is newest first, and when an issue's newest run is ineligible the
+                # issue is skipped, or an older run would resume stale work under a more recent attempt.
                 issue = run.issue_number or ""
                 if not issue or issue in seen_issues:
                     continue
@@ -1495,13 +1419,8 @@ async def _find_self_heal_candidates(project_dir: Path | None, window_minutes: i
 
                 if not looks_like_network_outage(run.error_message):
                     continue
-                # A run that is itself a resume is never resumed again. This
-                # caps every chain at one automatic follow-up without needing a
-                # column to tell automatic resumes from human ones: if the
-                # retry also died, a flapping connection would otherwise keep
-                # spending the budget, and handing back to a human at that
-                # point is the safer default given this codebase removed its
-                # general auto-retry for being unpredictable.
+                # A resume is never resumed again, which caps every chain at one automatic follow-up: on a flapping
+                # connection more would only spend the budget, so hand back to a person.
                 if run.resumed_from_id is not None:
                     continue
 
@@ -1537,15 +1456,8 @@ async def _find_self_heal_candidates(project_dir: Path | None, window_minutes: i
 def _newer_run_count(run: TaskRun) -> Select:
     """Count of this issue's later runs, regardless of status; nonzero means skip the candidate.
 
-    This is what stops a resume from duplicating work the system already redid
-    on its own: in the motivating incident the supervisor respawned both issues
-    four minutes later, which makes every earlier candidate for those issues
-    pure waste (and a potential duplicate PR). Deliberately unfiltered by
-    status: `seen_issues` already ensures only the single newest run matching
-    the outer query's SQL filters reaches this check, so a hit here can only
-    come from a newer row the outer query excluded for an unrelated reason
-    (role, time window, termination_reason, or a status outside
-    `_SELF_HEAL_STATUSES`), a case this function must still catch.
+    Stops a resume from duplicating work that was already redone. Deliberately not filtered by status: a hit is a newer
+    row the outer query left out for another reason (role, time window, status), which must still count.
     """
     from sqlalchemy import func, select
 
@@ -1557,11 +1469,8 @@ def _newer_run_count(run: TaskRun) -> Select:
 def _resume_count(run_id: int) -> Select:
     """Count of runs that already resumed this one; nonzero means skip the candidate.
 
-    ``resumed_from_id`` is written by WorkflowEngine for every ``--resume``
-    spawn, so it marks "already handled" with no new column (the retry-tracking
-    columns a previous design used were dropped in migration 020 and are
-    deliberately not being re-added). A human-initiated resume sets it too,
-    which is correct: it also means this run has been dealt with.
+    WorkflowEngine writes ``resumed_from_id`` for every ``--resume``, so it marks "already handled" without a column of
+    its own. A person's resume counts too.
     """
     from sqlalchemy import func, select
 
@@ -1596,18 +1505,9 @@ async def _count_recent_resumes(project_dir: Path | None) -> int:
 async def _resume_one(candidate: dict, project_dir: Path | None) -> list[dict]:
     """Resume a single candidate through the normal spawn path.
 
-    ``attempt_network_self_heal()`` runs from the background
-    ``_periodic_recovery_loop``, not a request context, so the per-request
-    ``get_project_slug()`` contextvar ``start_agent()`` would otherwise fall
-    back to is never set there. In multi-project mode that left every resume
-    landing on the unpopulated ``_DEFAULT_SLUG`` pool regardless of which
-    project ``candidate`` actually came from. Resolving the slug from
-    ``project_dir`` explicitly mirrors ``progression.py:execute_decision()``,
-    which resolves the same way for the same reason. A ``None`` result (no
-    ``project_dir``, or a single-project-mode directory that was never
-    registered) falls through to ``start_agent()``'s existing default
-    resolution, which is correct there since that pool's project_dir is
-    pre-seeded by ``set_project_dir()``.
+    The slug is resolved from ``project_dir``, because this runs from the background loop, where the per-request slug is
+    never set and every resume would land in the default pool. ``None`` (an unregistered single project) keeps
+    start_agent()'s default, which is right there.
     """
     from sova.config.registry import find_slug_for_path
     from sova.runs.lifecycle import start_agent

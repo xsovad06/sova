@@ -117,12 +117,8 @@ app.add_typer(pr_phases_app)
 console = Console(stderr=True)
 
 
-# Commands that must still run when the project config is unloadable. `sova
-# doctor` exists to diagnose exactly that state and already reports config
-# failures as failed checks rather than crashing; `sova config set` is how the
-# operator repairs the offending key, so it must not be aborted by it either.
-# `sova audit`, `sova board` and `sova pr` back the distributed health-audit command's gates
-# and never use the LLM provider, so a broken provider setting must not block them.
+# Commands that must still run when the project config is unloadable: `sova doctor` diagnoses that state and
+# `sova config set` repairs it.
 _CONFIG_TOLERANT_COMMANDS = frozenset({"doctor", "config"})
 
 # Commands that never use the LLM provider, so the callback skips provider setup for them entirely. Catching the
@@ -170,10 +166,8 @@ def main(
     try:
         _init_llm_provider()
     except (RuntimeError, ValueError, ImportError) as exc:
-        # RuntimeError: load_config() rejected the merged config. ValueError:
-        # unknown provider or runtime type. ImportError: the provider's
-        # optional extra (litellm, anthropic) is not installed. All three are
-        # configuration problems, so none of them should surface a traceback.
+        # Each of the three is a configuration problem (a rejected config, an unknown provider or runtime type, a
+        # missing optional extra), so none may surface a traceback.
         typer.echo(f"Configuration error: {exc}", err=True)
         if ctx.invoked_subcommand in _CONFIG_TOLERANT_COMMANDS:
             typer.echo(f"Continuing: 'sova {ctx.invoked_subcommand}' runs without an LLM provider.", err=True)

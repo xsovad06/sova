@@ -1,12 +1,8 @@
-"""Behavior of the shared setting controls (core/setting-controls.js): settingSwitch() and settingStepper() (#1461).
+"""Behavior of the shared setting controls (core/setting-controls.js): settingSwitch() and settingStepper().
 
-Both controls save one key through POST /settings/config, show a pending state while the
-request runs, read the stored value back afterwards, and on failure return to the stored
-value and surface the server's message. The Agents, Supervisor, Oversight, Dependencies and
-Costs pages use them, and the Settings redesign (#1463) reuses them for the same keys.
-
-The tests run the real core scripts (`static/js/core/`) under node in a `vm` sandbox with a small fake DOM,
-so they exercise the shipped controls rather than a copy of their logic.
+Both save one key through POST /settings/config, show a pending state, read the stored value back, and on failure return
+to it and surface the server's message. The tests run the real core scripts under node in a `vm` sandbox with a small
+fake DOM.
 """
 
 from __future__ import annotations
@@ -20,10 +16,9 @@ import pytest
 
 from tests.core_js import core_js_bundle
 
-# Loads the core scripts into a sandbox. document.createElement returns small fake elements that keep
-# attributes, classes, children and listeners; any other DOM access is absorbed. fetch answers
-# POST /settings/config with scenario.post and GET /settings/config with scenario.config, and
-# runs scenario.onPost (a snapshot of the control while the save is in flight).
+# Loads the core scripts into a sandbox with fake elements that keep attributes, classes, children and listeners. fetch
+# answers POST /settings/config with scenario.post and GET with scenario.config, and runs scenario.onPost while the save
+# is in flight.
 _HARNESS = r"""
 const fs = require('fs');
 const vm = require('vm');

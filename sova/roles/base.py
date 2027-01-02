@@ -45,10 +45,8 @@ class RoleResult:
 class AgentRole(ABC):
     """Abstract base for all agent roles.
 
-    Each role specifies which tracker states it can pick up issues from
-    (allowed_input_states) and what state it moves them to on success
-    (output_state). The validate_preconditions method enforces these
-    constraints before execution begins.
+    A role picks up issues in ``allowed_input_states`` and moves them to ``output_state``; validate_preconditions()
+    enforces this before execution.
     """
 
     name: str = ""
@@ -79,17 +77,10 @@ class AgentRole(ABC):
         )
 
     def get_steps(self) -> list[BaseStep]:
-        """Return role-specific step pipeline for the WorkflowEngine.
+        """The role's step pipeline for the WorkflowEngine; empty for a role that does not use the engine.
 
-        Override in roles that use the WorkflowEngine. Roles with
-        simpler workflows can implement execute() directly.
-
-        Note: this method takes no ExecutionContext, so it cannot honour a
-        project's [pipelines] config override. Roles that support
-        configurable pipelines (e.g. DeveloperRole, ResearcherRole) resolve
-        their actual step list from ctx.config.pipelines inside execute()
-        via build_configured_pipeline(), and get_steps() there returns only
-        the hardcoded default for callers (tests, introspection) that need a
-        pipeline shape without an ExecutionContext.
+        It takes no ExecutionContext, so it cannot honour a project's [pipelines] override: a role with a configurable
+        pipeline resolves its steps inside execute() (build_configured_pipeline()) and returns only the default here,
+        for callers without a context.
         """
         return []

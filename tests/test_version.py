@@ -1,10 +1,7 @@
-"""Tests for sova.utils.version (package version and git provenance).
+"""Tests for sova.utils.version: ``get_version()`` and ``get_git_sha()``.
 
-``get_version()`` single-sources the version from installed distribution
-metadata, and ``get_git_sha()`` reports build provenance on a best-effort
-basis. Both must degrade to a harmless value rather than raise: one backs
-``sova.__version__`` (resolved lazily by ``sova/__init__.py``'s PEP 562
-``__getattr__``) and the other feeds ``sova --version`` and ``/api/health``.
+Both must degrade to a harmless value rather than raise: one backs ``sova.__version__``, the other ``sova --version``
+and ``/api/health``.
 """
 
 from __future__ import annotations

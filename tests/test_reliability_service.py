@@ -98,8 +98,8 @@ class TestClassifyFailureCause:
             pytest.param(
                 "Process exited with code 1 (step=develop); last output: boom", "process_exit", id="process-exit-shape"
             ),
-            # asyncio reports a signal-terminated process as a negative exit code (e.g. -9 for SIGKILL/OOM, -15
-            # for SIGTERM), per the termination provenance work documented in .claude/rules/architecture.md.
+            # asyncio reports a signal-terminated process as a negative exit code, e.g. -9 for SIGKILL/OOM, -15 for
+            # SIGTERM (docs/architecture/run-termination-provenance.md).
             pytest.param(
                 "Process exited with code -9 (step=develop); last output: oom-killed",
                 "process_exit",

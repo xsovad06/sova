@@ -1,11 +1,8 @@
-"""Source-level guards for the Agents page ES modules and the shared state display (#1210).
+"""Source-level guards for the Agents page ES modules and the shared state display.
 
-There is no browser or JS test harness here, so these assert on the shipped source: that every
-dashboard script parses, that the Agents page wires its modules and delegated actions without
-inline handlers, that its timers go through visibilityAwarePoll at their original cadence, and
-that state labels and colors come from `sova/work/state.py` instead of per-page tables. A missing
-`node` skips locally but fails under CI, so a runner image without it cannot turn a JS syntax
-error into a green build.
+No browser or JS harness here, so these assert on the shipped source: every script parses, the page wires its modules
+and delegated actions without inline handlers, its timers go through visibilityAwarePoll, and state labels and colors
+come from `sova/work/state.py`. A missing `node` skips locally but fails under CI, or a JS syntax error could pass.
 """
 
 from __future__ import annotations

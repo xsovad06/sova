@@ -23,10 +23,8 @@ log = get_logger(component="role.researcher")
 class ResearcherRole(AgentRole):
     """Investigate triaged issues via interactive codebase exploration.
 
-    Delegates research to the /research command via invoke_command(),
-    which spawns a Claude Code session with full tool access (file reading,
-    grep, code exploration). The command writes a structured research
-    assessment back to the issue tracker.
+    Delegates to the /research command, a session with full tool access that writes a structured assessment back to the
+    issue tracker.
     """
 
     name = "researcher"

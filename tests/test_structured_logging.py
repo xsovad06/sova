@@ -1,10 +1,7 @@
 """Tests for ``invariants/structured-logging.sh``.
 
-SOVA logs with structlog (``get_logger(component=...)``) and passes context as
-keyword arguments. A stdlib ``logging.getLogger`` logger accepts the same call
-shape at a glance but raises ``TypeError`` on those keywords at runtime, so new
-code must not create one. Only lines a branch adds are checked: the modules that
-already use a stdlib logger keep passing until someone migrates them.
+SOVA passes log context as keyword arguments, on which a stdlib ``logging.getLogger`` logger raises ``TypeError`` at
+runtime, so new code must not create one. Only lines a branch adds are checked.
 """
 
 from __future__ import annotations

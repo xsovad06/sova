@@ -63,11 +63,8 @@ from sova.runs.outcome import (
 from sova.runs.pool import AgentState, ProjectAgents
 from sova.utils.shell import ShellResult
 
-# Uses the shared per-worker in-memory DB, emptied before each test
-# (see ``tests/conftest.py:reset_db_rows``). A test here that leaves a
-# background task touching the DB when its event loop closes (the real
-# ``start_agent()`` calls in ``TestDuplicateAgentPrevention``) can invalidate the
-# shared connection; the next test's sweep recreates the schema.
+# The shared in-memory DB, emptied before each test (tests/conftest.py:reset_db_rows). A background task that still
+# touches it when the test's event loop closes can lose the connection; the next sweep recreates the schema.
 pytestmark = pytest.mark.usefixtures("reset_db_rows")
 
 
@@ -83,10 +80,8 @@ class TestCommandOutcomeValidation:
     async def test_squash_command_dispatches_to_diff_guard(self, command: str) -> None:
         """rearrange-commits and pr both rewrite history by soft-resetting and recommitting.
 
-        Neither has an address-pr-style push tier to confirm first (rearrange-commits
-        never pushes, and pr may be creating the PR), so _COMMAND_VALIDATORS must route
-        each straight to _check_pr_diff_guard rather than leaving it unguarded like an
-        unknown command (issue #1251).
+        Neither has a push to confirm first, as address-pr does, so each must go straight to _check_pr_diff_guard
+        instead of passing unguarded like an unknown command.
         """
         agent = MagicMock(spec=AgentState)
         agent.role = f"command:{command}"
@@ -1054,11 +1049,10 @@ class TestCheckPrDiffGuard:
     async def test_failed_revert_check_is_network_blocked_only_when_inconclusive(
         self, tmp_path: Path, reason: str, files: frozenset[str], inconclusive: bool
     ) -> None:
-        """An unresolvable merge-base/diff is 'could not verify', never 'verified bad' (see
+        """An unresolvable merge-base or diff is 'could not verify', never 'verified bad'.
 
-        architecture.md "A network outage is a first-class condition"): it must not consume
-        the address-review budget or report a false revert, so it is surfaced via
-        network_blocked rather than a bare failure_reason.
+        It must not consume the address-review budget or report a false revert, so it surfaces as network_blocked, not
+        as a bare failure_reason (docs/architecture/network-outage-condition.md).
         """
         agent = MagicMock(spec=AgentState)
         agent.pr_number = 42

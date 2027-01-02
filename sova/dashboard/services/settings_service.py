@@ -111,27 +111,14 @@ def _build_category_diffs(
 ) -> list[FileDiff]:
     """Merge a forward DiffResult and reverse ReverseDiffResult into FileDiff entries.
 
-    Each filename appears at most once in the result, in priority order:
-    reverse.modified (conflict/local_modified/removed) > diff.changed
-    (upstream_only) > diff.new (new, or conflict on a name collision) >
-    diff.removed (removed) > reverse.unmanaged (local_only) >
-    reverse.deleted (local_only). The forward diff and reverse diff are
-    computed independently and can name the same file for unrelated reasons
-    (an unmanaged local file sharing a name with a newly-added canonical
-    file; a tracked file the upstream changed that the user also deleted
-    locally; a file both removed upstream and deleted locally), so later
-    branches skip any filename already handled. Without this, the same
-    filename could appear twice with conflicting statuses, and a name
-    collision between a brand-new canonical file and a pre-existing
-    unmanaged local file would be reported as a safe "new" install
-    (``local_content=None``, checked by default) even though applying it
-    would silently overwrite the local file.
+    Each filename appears once, by priority: reverse.modified (conflict, local_modified or removed), diff.changed
+    (upstream_only), diff.new (new, or a conflict on a name collision), diff.removed, reverse.unmanaged and
+    reverse.deleted (local_only). The two diffs are computed independently and can name one file for unrelated reasons.
+    Above all, a new canonical file that collides with an unmanaged local one must not read as a safe "new" install,
+    which would silently overwrite it.
 
-    A reverse.modified entry whose canonical file was removed upstream
-    (``canonical_removed=True``) is classified as "removed", not "conflict":
-    the file no longer exists in ``source_files``, so ``_update_files()``'s
-    allow-list filter would silently no-op if it were presented as a
-    checkable, syncable conflict.
+    A file removed upstream is "removed", not "conflict", even when it was changed locally: ``_update_files()`` would
+    silently skip it, so a syncable conflict would do nothing.
     """
     entries: list[FileDiff] = []
     handled: set[str] = set()
@@ -152,13 +139,8 @@ def _build_category_diffs(
     for drift in reverse.modified:
         handled.add(drift.filename)
         if drift.canonical_removed:
-            # The canonical file was removed upstream (not just changed), so it is
-            # no longer present in source_files: presenting this as a syncable
-            # "conflict" would be a silent no-op if the user applied it. Match the
-            # diff.removed shape instead (informational, canonical_content=None).
-            # Checked before the equal-content shortcut below: an empty local file
-            # and the placeholder canonical_content="" both compare equal, which
-            # would otherwise mask a real upstream removal as "clean".
+            # Removed upstream, so a syncable "conflict" would be a silent no-op. Before the equal-content check below:
+            # an empty local file equals the placeholder canonical_content="" and would mask the removal as clean.
             status = "removed"
             canonical_content = None
         elif drift.local_content == drift.canonical_content:
@@ -172,10 +154,7 @@ def _build_category_diffs(
         _add(drift.filename, status, canonical_content, drift.local_content)
 
     def _rendered_content(filename: str) -> str | None:
-        # diff.rendered is populated by _diff_files() as a byproduct of the hash
-        # comparison it already performs, so this avoids a second read+render of
-        # the canonical file. Fall back to a direct read for callers (tests, or a
-        # DiffResult built by hand) that don't populate it.
+        # _diff_files() rendered it already for its hash comparison. A DiffResult built by hand may lack it.
         cached = diff.rendered.get(filename)
         if cached is not None:
             return cached
@@ -195,13 +174,8 @@ def _build_category_diffs(
         if filename in handled:
             continue
         if filename in unmanaged_local or (target_dir / filename).is_file():
-            # A local file with this name already exists but was never
-            # installed by SOVA: syncing it would silently overwrite the
-            # local file, so this is a conflict, not a clean "new" install.
-            # The direct is_file() check covers the no-manifest case, where
-            # reverse.unmanaged is always empty (_reverse_diff_files() returns
-            # early without a manifest) but a same-named local file can still
-            # exist on disk.
+            # A local file SOVA never installed has this name: syncing would overwrite it, so this is a conflict, not a
+            # "new" install. is_file() covers a project without a manifest, where reverse.unmanaged is always empty.
             rendered_canonical = _rendered_content(filename)
             local_content = read_text_or_none(target_dir / filename)
             if rendered_canonical is not None and rendered_canonical == local_content:
@@ -233,12 +207,10 @@ def _build_category_diffs(
 
 
 def build_installation_diff(project_dir: Path, cfg: ProjectConfig) -> InstallationDiff:
-    """Build a per-file diff merging upstream changes and local drift.
+    """Build a per-file diff merging upstream changes and local drift, without writing anything.
 
-    Read-only: computes status for every non-clean command and guideline file
-    without writing anything. Returns ``source_available=False`` when the
-    canonical commands source directory doesn't exist (e.g. a non-editable
-    pip install), since every file would otherwise misleadingly look drifted.
+    ``source_available=False`` when the canonical commands directory does not exist (a non-editable install), since
+    every file would otherwise look drifted.
     """
     from sova.agents.claude_code import ClaudeCodeAdapter
     from sova.commands.catalog import get_canonical_dir, get_guidelines_dir

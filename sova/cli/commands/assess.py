@@ -41,20 +41,9 @@ def _expected_tracker_prefix(task_source, github_repo: str) -> str:
 def _normalize_issue_number(raw: str, *, expected_prefix: str = "") -> str:
     """Strip a leading '#' and any tracker key prefix (e.g. 'PROJ-1234' -> '1234').
 
-    Handles any project prefix, not just one tracker's convention: everything
-    up to and including the last '-' before the numeric suffix is dropped.
-    When ``expected_prefix`` is given, a present prefix is additionally
-    validated against it, so a foreign ticket key (e.g. 'ABC-1234' pasted
-    into a project configured for 'PROJ') is never silently misattributed
-    to a local issue of the same number.
-
-    Raises:
-        typer.Exit: when the result is not a bare issue number, or when a
-            tracker prefix does not match the configured project. The
-            supervisor gate looks the record up by the issue's integer id, so
-            a row keyed by anything else can never be read: accepting it
-            would store a write that silently does nothing (or, worse,
-            attributes a foreign ticket's verdict to a local one).
+    Exits when the result is not a bare issue number: the supervisor gate looks the record up by the issue's integer id,
+    so a row under any other key would never be read. Exits too when a prefix does not match ``expected_prefix`` (if
+    given), so a foreign ticket key is never attributed to the local issue of the same number.
     """
     stripped = raw.strip().lstrip("#")
     prefix, _, suffix = stripped.rpartition("-")
@@ -76,10 +65,8 @@ def _normalize_issue_number(raw: str, *, expected_prefix: str = "") -> str:
 async def _resolve_target(project_dir: Path | None, issue: str) -> tuple[Path, str, str]:
     """Initialize the project DB and return (project_dir, project_slug, issue_number).
 
-    With no explicit ``--project``, resolves the primary worktree root rather
-    than the bare cwd: ``.claude/sova.db`` lives in the primary checkout, so a
-    command run from a linked worktree would otherwise create and write to a
-    throwaway DB the supervisor never reads.
+    Without ``--project`` this is the primary worktree root, not the cwd: from a linked worktree the record would go
+    into a throwaway DB the supervisor never reads.
     """
     from sova.db.session import init_db
     from sova.git.worktree import get_primary_worktree_root

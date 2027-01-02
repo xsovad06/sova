@@ -1,23 +1,17 @@
 """The dashboard's display registry: the one label and colour token for every value a page shows.
 
-Each table maps a value as the API or the database carries it to a `Display` (a label and a colour token). Colour
-tokens are names, not CSS: the client turns a token into classes or a hex (`js/core/colors.js`), so the palette stays
-in the theme and the value-to-token decision is made once, here.
+Each table maps a value as the API or the database carries it to a `Display`. Colour tokens are names, not CSS: the
+client turns a token into classes or a hex (`js/core/colors.js`), so the palette stays in the theme and the
+value-to-token decision is made once, here. `sova.work.state` reads the work, PR, tracker, stage and history tables and
+attaches label and token to each API row; `display_payload()` is what `base.html` emits as `window.SOVA_DISPLAY`, for
+the values a page script labels itself.
 
-Two ways out of this module:
-- the work, PR, tracker, stage and history state tables are read by `sova.work.state` (`state_label()`,
-  `state_color()`, `stage_label()`, ...), which attaches the label and token to each API row;
-- `display_payload()` is what `base.html` emits once per page as `window.SOVA_DISPLAY`, for the values a page
-  script labels or colours itself (run and step status, steps, lifecycle phases, complexity, spec status, queue actions,
-  issue types, suitability modes, Settings sync statuses, supervisor decision log entries, a plan's waiting kinds,
-  priorities, kinds of run).
+Every value table, priorities included, has the entry shape `{label, color}`, read on the client by
+`displayEntry(table, value)`; an entry may add a `tag`, and a priority adds its `rank` and `icon`. Steps (a short and a
+running name, no colour) and the run action table have shapes of their own.
 
-Every value table, priorities included, has the one entry shape `{label, color}`, read on the client by
-`displayEntry(table, value)`; an entry may add a `tag` (`Display`), and a priority adds its `rank` and `icon`. Steps
-(a short and a running name, no colour) and the run action table have shapes of their own.
-
-Keys are plain strings, the value an API row carries, so this module imports no enum it describes and
-`sova.work.state` can read it without a cycle; tests/test_display_registry.py checks each table covers its enum.
+Keys are plain strings, so this module imports no enum it describes and `sova.work.state` can read it without a cycle;
+tests/test_display_registry.py checks each table covers its enum.
 """
 
 from __future__ import annotations
@@ -165,11 +159,9 @@ class RunAction:
 
 
 # One name per kind of run, shown by the run history, agent cards, kanban, log viewer and run detail page
-# (sova.work.state.run_action() resolves a stored role to one). The colours are the role colours the agent cards
-# always used, split so that every kind that can run at the same time reads differently: developer blue, address
-# review pink, reviewer green, integrate teal, researcher purple, planner lavender, triage yellow.
-# Planner lavender and developer blue are the closest pair of hues, so the badge text, not the hue alone, tells them
-# apart; issue #1648 fixes the choice.
+# (sova.work.state.run_action() resolves a stored role to one). Kinds that can run at the same time have different
+# colours. Planner lavender and developer blue are the closest pair, so the badge text, not the hue alone, tells them
+# apart; #1648 fixes the choice.
 RUN_ACTIONS: dict[str, RunAction] = {
     a.key: a
     for a in (
@@ -210,10 +202,9 @@ VARIANT_ACTIONS: dict[str, dict[str, str]] = {"developer": {"address_review": "a
 
 _IN_PROGRESS = "In progress"
 
-# A run's status: TaskStatus values (sova.core.state), interrupted and stopped included, and an oversight cycle's
-# error (OversightRunStatus). Active statuses are green, the three that wait on something outside
-# the run peach. Every run status pill and badge reads this table, the Work board's last run and the Oversight runs
-# included.
+# A run's status: TaskStatus values (sova.core.state), plus an oversight cycle's error (OversightRunStatus). Active
+# statuses are green, the three that wait on something outside the run peach. Every run status pill and badge reads this
+# table.
 RUN_STATUSES: dict[str, Display] = {
     "pending": Display("Pending", "gray"),
     "running": Display("Running", "green"),
@@ -289,10 +280,9 @@ STEP_STATUSES: dict[str, Display] = {
     "skipped": Display("Skipped", "gray-dim"),
 }
 
-# LifecyclePhase values (sova.core.state) plus the terminal current_phase values done and abandoned
-# (sova/runs/issue_lifecycle.py), and failed, which the lifecycle page shows as a phase. Only the label is read: the
-# lifecycle page colours a phase by its status (PHASE_STATUSES), so the gray here is just the entry's required token
-# and recolouring a phase here changes nothing on screen.
+# LifecyclePhase values (sova.core.state), the terminal current_phase values done and abandoned
+# (sova/runs/issue_lifecycle.py), and failed. Only the label is read: the lifecycle page colours a phase by its status
+# (PHASE_STATUSES), so recolouring one here changes nothing on screen.
 LIFECYCLE_PHASES: dict[str, Display] = {
     "development": Display("Development", "gray"),
     "post_pr": Display("Post-PR", "gray"),

@@ -1,16 +1,12 @@
-"""Hold automatic starts while the server runs older code than its checkout, and say so once (issue #1675).
+"""Hold automatic starts while the server runs older code than its checkout, and say so once (#1675).
 
-``get_code_staleness().restart_required`` turns true when the checkout's HEAD has moved since the server started
-(a ``git pull`` under a running server). New agents spawned then run the new code against a server, and an
-in-process watch loop, still on the old one, so the server holds every start no person asked for until it is
-restarted, and sends one ``NEEDS_HUMAN`` notification asking for that restart. A person's start (a resume they
-asked for included) still goes ahead; an automatic start is held even when forced, and an automatic resume (network
-self-healing) is held like any other automatic start. Health ``status`` is never changed: an external probe must not
-restart a working server because of a pull.
+After a ``git pull`` under a running server, new agents would run the new code against a server still on the old one. So
+every start no person asked for is held until a restart, even a forced one or an automatic resume, and one
+``NEEDS_HUMAN`` notification asks for it. A person's start still goes ahead. Health ``status`` is never changed: an
+external probe must not restart a working server because of a pull (docs/server-operations.md).
 
-The notification latch is process-wide, so the multi-project hub sends one notification for all its projects, and
-it is never reset: a checkout that moves back and forth still notifies once per server process. A project whose
-configuration enables no channel for the event does not use the latch up, so a later project's channel still sends.
+The notification latch is process-wide and never reset: one notification per server process, for all projects of a hub.
+A project with no channel for the event does not use it up.
 """
 
 from __future__ import annotations

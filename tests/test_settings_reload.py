@@ -42,10 +42,8 @@ _WAKE_TIMEOUT = 5.0
 async def _assert_wakes_early(sleep: Coroutine[Any, Any, _T], trigger: Callable[[], object]) -> _T:
     """Start *sleep*, let it suspend on its wait, fire *trigger*, and require it to return promptly.
 
-    The single ``asyncio.sleep(0)`` yield runs the sleeper task up to its first
-    suspension point, so the trigger fires while the sleeper is genuinely waiting
-    rather than before it starts. The bounded ``wait_for`` is the assertion that
-    the trigger woke it: an unwoken sleep of ``_LONG_SLEEP`` raises TimeoutError.
+    The ``asyncio.sleep(0)`` runs the sleeper up to its first suspension point, so the trigger fires while it is really
+    waiting. An unwoken sleep of ``_LONG_SLEEP`` raises TimeoutError in the bounded ``wait_for``.
     """
     sleeper = asyncio.create_task(sleep)
     try:
@@ -445,10 +443,8 @@ class TestReloadAllConfigs:
     ) -> None:
         """Real config load and a real project database: the write and the reload must read the same store.
 
-        The write has no project argument and lands in the database `init_db(resolved)` opened at startup;
-        the reload reads the project the default names. The app project and the working directory differ
-        on purpose: a reload that fell back to `load_config(project_dir)` would read the working
-        directory's store, find `enabled=False`, and start no loop.
+        The app project and the working directory differ on purpose: a reload that fell back to
+        `load_config(project_dir)` would read the working directory's store, find `enabled=False`, and start no loop.
         """
         app_project = tmp_path / "app-project"
         app_project.mkdir()

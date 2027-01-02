@@ -66,13 +66,9 @@ def watchdog_ping_interval() -> float | None:
 async def watchdog_loop(interval: float, is_healthy: Callable[[], Awaitable[bool]]) -> None:
     """Ping systemd every *interval* seconds while *is_healthy* holds; a stalled server stops pinging.
 
-    Ticks fall on a fixed monotonic schedule, so the time a probe takes is not added to the gap between
-    pings. A ping is withheld only after ``_WATCHDOG_FAILURES_BEFORE_WITHHOLD`` consecutive failed
-    probes, so a single stalled probe cannot make systemd restart the server.
-
-    The probe is an extension point: the shipped one (``SOVAServer._is_live``) is constant-true, so today
-    liveness is detected only by this task failing to run on a wedged event loop, and the failure counter
-    is not reached in production.
+    Ticks fall on a fixed monotonic schedule, so a probe's duration is not added to the gap. A ping is withheld only
+    after ``_WATCHDOG_FAILURES_BEFORE_WITHHOLD`` consecutive failed probes. The shipped probe (``SOVAServer._is_live``)
+    is constant-true, so today only a wedged event loop, on which this task does not run, stops the pings.
     """
     failures = 0
     next_tick = time.monotonic()

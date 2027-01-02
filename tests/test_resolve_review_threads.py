@@ -1,10 +1,9 @@
 """ResolveReviewThreadsStep applies the cycle's per-finding decisions and posts the address summary.
 
-The step runs straight after ``push``, before CI. It re-reads the PR's findings and head, keeps each decision the
-agent recorded only while the head it was made for is still the PR's head and its claim is unchanged, and hands
-the rest to the shared ``apply_dispositions()`` writer ``sova finish-address`` uses: a verified thread gets one
-reply and its resolution (pushed or not), every other finding stays open with its reason in the summary. The
-``sova-addressed`` marker is posted for every cycle because it is what the address-review budget counts (#1265).
+It runs right after ``push``, before CI. It keeps a decision only while the head it was made for is still the PR's head
+and its claim is unchanged, and hands the rest to the ``apply_dispositions()`` writer ``sova finish-address`` uses: a
+verified thread gets one reply and its resolution, every other finding stays open with its reason in the summary. The
+``sova-addressed`` marker is posted for every cycle, because the address-review budget counts it.
 """
 
 from __future__ import annotations

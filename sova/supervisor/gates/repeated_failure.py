@@ -18,17 +18,7 @@ async def check_repeated_failures_gate(
     session_factory: async_sessionmaker,
     role: str = "researcher",
 ) -> BlockReason | None:
-    """Block agent spawn after too many failures since the last success. Fail-open.
-
-    Args:
-        issue: Issue number.
-        max_failures: Maximum allowed consecutive failures.
-        session_factory: Database session factory.
-        role: Agent role to check (default: "researcher").
-
-    Returns:
-        BlockReason if threshold exceeded, None otherwise.
-    """
+    """Block agent spawn after *max_failures* failures of *role* since its last success (0: never). Fail-open."""
     if max_failures == 0:
         return None
     try:

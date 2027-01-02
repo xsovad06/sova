@@ -1,10 +1,8 @@
 """Entry point for the dashboard's Authorize Google control: runs the interactive consent flow in a child process.
 
-``authenticate_google()`` blocks on a local consent server that a thread cannot cancel, so the dashboard runs
-this module as a subprocess it can terminate. It is not a second authorization implementation: it loads the
-project config and calls ``authenticate_google()``, which writes the token where it always does.
-Exit code 0 means a usable token exists; anything else is a failure. The parent discards this process's
-stdout and stderr, so the only diagnostics are the log entries written to the project's ``.claude/sova.log``.
+``authenticate_google()`` blocks on a local consent server that a thread cannot cancel, so the dashboard runs this
+module as a subprocess it can terminate. Exit code 0 means a usable token exists. The parent discards stdout and stderr,
+so the only diagnostics are the log entries in the project's ``.claude/sova.log``.
 """
 
 from __future__ import annotations

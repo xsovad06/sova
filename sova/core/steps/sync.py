@@ -40,11 +40,8 @@ class SyncStep(BaseStep):
         if ctx.repo:
             check = await check_push_permission(ctx.repo, github_user=ctx.config.github_user, cwd=ctx.project_dir)
             if check.permission is PushPermission.DENIED:
-                # check.checked_as is only set when resolve_gh_env actually resolved a
-                # token for the configured user, i.e. the identity the API call really
-                # ran under. If token resolution failed (or no user is configured), the
-                # call ran under whatever gh account is ambient-active instead, so name
-                # that account rather than blaming an identity that was never used.
+                # checked_as is set only when the API call ran with the configured user's token. Otherwise it ran as the
+                # active gh account, so name that one.
                 account = check.checked_as or await get_active_gh_user() or "(unknown account)"
                 return StepResult(
                     success=False,

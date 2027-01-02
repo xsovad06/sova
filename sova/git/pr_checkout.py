@@ -1,10 +1,9 @@
 """Whether a worktree is checked out on a PR's head branch with commits of its own.
 
-A worktree is picked by its directory name (``.claude/worktrees/<issue>``) or by the branch it holds. With two
-PRs on one issue the issue-named directory can hold the other PR's branch, and a checkout reset to the base
-commit carries none of the PR's work, and one behind or diverged from the pushed PR head edits code the PR has
-moved past: editing any of them changes the wrong code (issue #1666). Callers run this check before any rebase or
-edit, and an answer other than ``READY`` means the worktree must not be used.
+A worktree found by its directory name can hold the other PR's branch when an issue has two, sit on the base commit, or
+be behind the pushed head; editing any of those changes the wrong code (#1666). Run this check before any rebase or
+edit; an answer other than ``READY`` means the worktree must not be used
+(docs/architecture/worktree-on-pr-branch-only.md).
 """
 
 from __future__ import annotations
@@ -66,15 +65,12 @@ async def check_pr_checkout(
 ) -> PRCheckoutCheck:
     """Check that *worktree* holds *branch* and, when *base_branch* is given, is not sitting on ``origin/<base>``.
 
-    With *pr_head* the PR's pushed head is fetched into ``origin/<branch>`` (skipped when *fetch* is False) and
-    compared with the checkout: equal or with local commits on top is ``READY``, strictly behind it is
-    ``BEHIND_HEAD`` (``fast_forward()`` can catch a clean checkout up), and diverged from it is ``READY`` only when
-    the local branch once held that pushed head (a local amend or rebase of it, as ``RearrangeCommitsStep`` does) or
-    still holds each of its commits by patch. Otherwise the pushed head has work the checkout never had:
-    ``DIVERGED``. Nothing in the worktree is reset to catch it up.
+    With *pr_head* the PR's pushed head is fetched (unless *fetch* is False) and compared. Equal, or with local commits
+    on top, is ``READY``; strictly behind is ``BEHIND_HEAD``, which ``fast_forward()`` can catch up. Diverged is
+    ``READY`` only when the local branch once held that head (a local amend or rebase of it) or still holds each of its
+    commits by patch; otherwise the pushed head has work the checkout never had: ``DIVERGED``. Nothing is reset here.
 
-    Anything git cannot answer (a detached HEAD, a failed ``git`` call, a missing ``origin/<base>``, a PR head that
-    cannot be fetched) is ``UNKNOWN``, never ``READY``.
+    Anything git cannot answer is ``UNKNOWN``, never ``READY``.
     """
     checked_out = await current_branch(worktree)
     if checked_out is None:

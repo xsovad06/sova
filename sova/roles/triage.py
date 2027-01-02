@@ -1,10 +1,7 @@
 """Triage role: assess issues and classify them for the pipeline.
 
-Reads BACKLOG issues, evaluates them for agent suitability, applies
-labels, appends assessment to the issue body, and moves them to TRIAGED.
-
-Uses heuristic pre-checks, deterministic quality scoring, optional
-LLM-based enrichment, and optional Claude-based deep assessment.
+Evaluates BACKLOG issues for agent suitability (heuristics, a deterministic quality score, optional LLM enrichment and
+deep assessment), applies labels, appends the assessment to the issue body and moves them to TRIAGED.
 """
 
 from __future__ import annotations
@@ -65,16 +62,10 @@ class EnrichedAssessment:
 
 @dataclass(frozen=True, slots=True)
 class QualityScore:
-    """Deterministic quality assessment of an issue body.
+    """Deterministic quality score of an issue body: one point per dimension below, two for acceptance criteria.
 
-    Evaluates 7 structural dimensions (max 8 points):
-      1. has_objective (1 pt): ## Objective section present
-      2. has_description (1 pt): ## Detailed Description present
-      3. has_acceptance_criteria (2 pts): ## Acceptance Criteria with checkboxes
-      4. has_files_to_change (1 pt): ## Files / Modules to Change present
-      5. has_scope_boundaries (1 pt): ## Out of Scope section present
-      6. has_references (1 pt): links or code paths referenced
-      7. no_llm_leaks (1 pt): no LLM preamble/postamble detected
+    Acceptance criteria need checkboxes, references are links or code paths, and ``no_llm_leaks`` means no LLM preamble
+    or postamble.
     """
 
     has_objective: bool
@@ -307,11 +298,8 @@ def build_assess_and_enrich_prompt(task: Task, missing: list[str]) -> str:
     )
 
 
-# A config title-prefix/label match, or an existing suitability label already
-# on the issue (the "sticky" checks in heuristic_assess()), are both
-# deterministic verdicts, so these two outcomes short-circuit the batch LLM
-# call: sending the ticket anyway would only let the model override what the
-# operator (or a prior triage/`/find-task` run) already decided.
+# Deterministic verdicts (a config title-prefix or label match, or a suitability label already on the issue), so these
+# two skip the batch LLM call: the model could only override what the operator or an earlier triage decided.
 _LLM_SHORT_CIRCUIT_SUITABILITIES = frozenset({"human_only", "interactive"})
 
 
@@ -333,11 +321,8 @@ class TriageRole(AgentRole):
     # and are left untouched when one of these three is applied.
     _EXCLUSIVE_SUITABILITY_KEYS: tuple[str, ...] = tuple(EXCLUSIVE_LABELS_BY_KEY)
 
-    # Conservatism ranking among the exclusive keys above, least to most
-    # blocking. Used to decide which stale labels an opted-out outcome may
-    # still clear: it may remove a less conservative stale label (that label
-    # is simply wrong now) but never a more conservative one (an unlabelled
-    # outcome is never the authority for erasing a stronger block).
+    # From least to most blocking. An opted-out outcome may still clear a less conservative stale label (that one is
+    # simply wrong now), never a more conservative one.
     _CONSERVATISM_RANK: dict[str, int] = {"ready": 0, "interactive": 1, "human_only": 2}
 
     # Verdicts whose label is also a tracker state label. Transitioning to TRIAGED
@@ -369,13 +354,11 @@ class TriageRole(AgentRole):
     ) -> bool:
         """Move a hardened issue to the state its fresh verdict maps to; True when a transition was written.
 
-        Shared by the CLI and dashboard harden paths so they cannot drift. Honors `triage.write_transition`
-        and guards on `fresh_task`, which the caller must fetch AFTER the enrichment call (its earlier snapshot
-        predates the 300s call, and a run dispatched in that window must not be moved back to a not-started
-        state, since the transition strips its in-flight label) but BEFORE `apply_suitability_label()` writes
-        the verdict label. A `needs_spec` or `human_only` label is also a tracker state label that outranks
-        RESEARCHED and IN_PROGRESS when the adapter derives state, so a refetch taken after the label write
-        would report the verdict's own state instead of the state the issue was really in.
+        Shared by the CLI and dashboard harden paths. Honors `triage.write_transition`. The caller fetches `fresh_task`
+        AFTER the enrichment call (up to 300 s; a run dispatched in that window must not be moved back to a not-started
+        state, which would strip its in-flight label) but BEFORE `apply_suitability_label()`: a `needs_spec` or
+        `human_only` label outranks RESEARCHED and IN_PROGRESS when the adapter derives state, so a later fetch would
+        report the verdict's own state.
         """
         if not triage_cfg.write_transition:
             return False
@@ -408,33 +391,16 @@ class TriageRole(AgentRole):
     ) -> None:
         """Apply the label for `suitability`, then strip the other stale ready/interactive/human_only labels.
 
-        Re-triage can change the outcome between these three mutually exclusive
-        labels; without stripping, a previous run's label survives alongside
-        the new one, leaving the issue with contradictory suitability labels.
+        The new label is added first: if that raises, the issue keeps its previous label instead of having none. A
+        failed removal is logged and swallowed; the next retriage corrects the duplicate.
 
-        The new label is added before the stale ones are removed: if `add_label`
-        raises, the issue keeps its previous (more conservative) label instead of
-        being left with no suitability label at all. A failed removal is logged and
-        swallowed, since the duplicate it leaves behind is corrected by the next
-        retriage.
+        `known_labels` are the labels of a task the caller has just fetched. Pass None when an LLM call or quality-gate
+        enrichment lies between that snapshot and this call: a label changed in that window would be missed.
 
-        `known_labels` lets a caller that just fetched the task pass its labels
-        straight through instead of paying for another tracker round trip. Pass
-        None (the default) when a round trip (an LLM call, a quality-gate
-        enrichment) separates the caller's own snapshot from this call: the
-        quality gate alone can take tens of seconds, and a label change made
-        during that window would otherwise be invisible.
-
-        Regardless of whether `suitability` resolves to a label, stale labels
-        for outcomes strictly more conservative than `suitability` (ranked
-        `ready`/`needs_spec`/`needs_research` < `interactive` < `human_only`)
-        are never stripped: a verdict can only ever clear a label at or below
-        its own conservatism. This is what makes `interactive` and
-        `human_only` sticky across re-triage (an outcome weaker than the
-        existing block is never the authority for erasing a stronger one),
-        and it applies whether `suitability` resolved to a real label or was
-        opted out of labelling entirely via an empty-string `triage.labels`
-        override.
+        A label more conservative than `suitability` (`ready`/`needs_spec`/`needs_research` < `interactive` <
+        `human_only`) is never stripped, also when `suitability` is opted out of labelling by an empty `triage.labels`
+        entry: a weaker verdict is no authority for erasing a stronger block, which keeps `interactive` and `human_only`
+        sticky across re-triage.
         """
         label = self.resolve_label(suitability, triage_cfg)
         if label:
@@ -490,18 +456,10 @@ class TriageRole(AgentRole):
     def heuristic_assess(self, task: Task, triage_cfg: TriageConfig) -> TaskAssessment:
         """Config-aware heuristic assessment with skip and interactive pattern support.
 
-        Checks the issue's own human-only label first (resolved through
-        `triage.labels`, so a renamed label is still honoured, plus the
-        hardcoded `agent:human-only` helper as defence in depth for a
-        partially-overridden map): a human's hard block must never lose to a
-        config pattern match (e.g. an `interactive_title_prefixes` entry),
-        since human_only is the more conservative of the two outcomes. Then
-        checks title prefixes and labels against the configured skip
-        patterns, then the interactive patterns. An issue already carrying
-        the resolved interactive label is preserved as `interactive` rather
-        than falling through to the content heuristic, since that label is a
-        human/`/find-task` signal the content heuristic cannot see and would
-        otherwise be silently downgraded to `ready` on the next re-triage.
+        The issue's own human-only label comes first (as `triage.labels` names it, plus the hardcoded
+        `agent:human-only`): a human's hard block must never lose to a config pattern. Then the configured skip
+        patterns, then the interactive ones. An issue that carries the interactive label stays `interactive`: that label
+        is a signal the content heuristic cannot see and would silently downgrade to `ready`.
         """
         label_lower = {lbl.lower() for lbl in task.labels}
         human_label = self.resolve_label("human_only", triage_cfg)
@@ -711,11 +669,8 @@ class TriageRole(AgentRole):
             )
         except Exception as exc:  # noqa: BLE001 (batch API falls back to sequential invocation on any failure)
             log.warning("triage.batch_fallback", error=str(exc), exc_info=True)
-            # Only the LLM-bound subset falls back; heuristic_results was
-            # already short-circuited out of the batch for a deterministic
-            # reason (a config pattern or a sticky existing label), and
-            # handing those tasks to the LLM here would let it override that
-            # verdict, including erasing a human_only/interactive label.
+            # Only the LLM-bound subset falls back: the others were short-circuited for a deterministic reason, which
+            # the LLM must not override (it could erase a human_only or interactive label).
             fallback_results = await self._sequential_fallback([t for _, t in llm_bound], ctx)
             llm_fallback_results = [(idx, t, a) for (idx, _), (t, a) in zip(llm_bound, fallback_results)]
             all_fallback_results = heuristic_results + llm_fallback_results
@@ -773,11 +728,8 @@ class TriageRole(AgentRole):
     ) -> list[tuple[Task, TaskAssessment]]:
         """Fall back to sequential LLM assessment for each task.
 
-        Re-checks the same deterministic short-circuit `assess_tasks_batch()`
-        applies before ever handing a task to the LLM here, as defense in
-        depth for any caller that passes in a task the LLM must not
-        re-litigate (a config pattern match, or an existing human_only/
-        interactive label).
+        Checks the deterministic short-circuit of `assess_tasks_batch()` again, in case a caller passes a task the LLM
+        must not decide.
         """
         triage_cfg = ctx.config.triage
         results: list[tuple[Task, TaskAssessment]] = []
@@ -891,11 +843,8 @@ class TriageRole(AgentRole):
     def _assessment_from_dict(data: dict, *, strict: bool = True) -> TaskAssessment:
         """Build a TaskAssessment from a parsed LLM response dict.
 
-        Args:
-            data: Parsed LLM response.
-            strict: When True, missing core fields (suitability, confidence,
-                reasoning) raise KeyError. When False, defaults are used
-                with lowered confidence.
+        With *strict*, a missing core field (suitability, confidence, reasoning) raises KeyError; without it, defaults
+        are used with lowered confidence.
         """
         _CORE_REQUIRED = ("suitability", "confidence", "reasoning")
 
@@ -1046,15 +995,9 @@ class TriageRole(AgentRole):
             if enriched_body is not None:
                 effective_body = enriched_body
 
-        # The enrichment write (post_comment/edit_body) happens before the
-        # label write: apply_suitability_label() deliberately propagates an
-        # add_label failure (see test_apply_suitability_label_add_failure_
-        # preserves_previous_label), and when _apply_quality_gate() deferred
-        # its own write to avoid writing the enriched body twice, that
-        # failure must not be the thing that discards a successful, paid
-        # enrichment. Labels are the cheaper side effect to lose: a dropped
-        # label is corrected by the next re-triage, a dropped enrichment is
-        # an LLM call paid for and thrown away.
+        # Before the label write: apply_suitability_label() deliberately propagates an add_label failure, which must not
+        # discard an enrichment that _apply_quality_gate() left for this write. A dropped label is corrected by the next
+        # re-triage; a dropped enrichment is a paid LLM call thrown away.
         suggested_assignee = await self._resolve_assignee_suggestion(ctx, task, assessment)
 
         assessment_section = self._build_assessment_comment(
@@ -1096,21 +1039,12 @@ class TriageRole(AgentRole):
     ) -> tuple[TaskAssessment, str | None, QualityScore]:
         """Apply quality gate: attempt enrichment, re-score, or downgrade to needs_spec.
 
-        Returns the resulting assessment, and, when enrichment wrote a new
-        body, that body plus the `QualityScore` re-scored against it (the
-        original `quality` otherwise): callers must build any further body
-        edit (e.g. the assessment-comment append in `execute()`), and any
-        quality figure they report, on top of this pair rather than the
-        stale pre-enrichment snapshot, or the enrichment is overwritten, and
-        its score misreported, in the same run that produced it.
+        Returns the assessment, the enriched body when one was made, and the `QualityScore` that belongs to it. A caller
+        must build any further body edit and any reported figure on those, or it overwrites the enrichment or misreports
+        its score.
 
-        When `execute()` is going to append the assessment section itself
-        (`triage_cfg.mode != "comment" and triage_cfg.write_body`), the
-        enrichment write here is skipped: that append already writes the
-        enriched body, and writing it twice in a row is a redundant tracker
-        call. For `mode == "comment"` or `write_body == False`, `execute()`
-        never writes the body itself, so this is the only write that
-        persists the enrichment and it must happen here.
+        The body is written here only when `execute()` will not do it (`mode == "comment"` or `write_body == False`):
+        otherwise its append already writes the enriched body, and a second write would be a redundant tracker call.
         """
         llm_assessment: TaskAssessment | None = None
         defer_write = triage_cfg.mode != "comment" and triage_cfg.write_body
@@ -1130,11 +1064,8 @@ class TriageRole(AgentRole):
                         )
                         if not defer_write:
                             await ctx.adapter.edit_body(ctx.issue_number, result.enriched_body)
-                        # A non-ready verdict here means the LLM identified the issue as
-                        # needing a human or an interactive session, not just a better-written
-                        # body; enrichment fixing the body's structure does not change that,
-                        # so this wins ahead of the enrichment-success path, but the body it
-                        # wrote is kept either way.
+                        # The LLM found that the issue needs a human or an interactive session, not just a better body,
+                        # so its verdict wins over the enrichment success. The body is kept either way.
                         if llm_assessment.suitability in ("interactive", "human_only"):
                             return llm_assessment, result.enriched_body, new_quality
                         return original_assessment, result.enriched_body, new_quality
@@ -1258,12 +1189,8 @@ class TriageRole(AgentRole):
     ) -> Person | None:
         """LDAP-based assignee suggestion; auto-assigns only on an unambiguous match.
 
-        Returns the candidate (for display in the assessment comment) regardless of
-        whether it was confirmed. Only a confirmed candidate is actually assigned.
-
-        The assignment call is best-effort, like the rest of this LDAP path:
-        a failed `assign_to_user` is logged and swallowed rather than raised,
-        so it can never abort the caller's still-pending enrichment write.
+        Returns the candidate for the assessment comment, confirmed or not. A failed `assign_to_user` is logged and
+        swallowed, so it can never abort the caller's pending enrichment write.
         """
         if assessment.suitability != "ready" or not ctx.config.ldap.enabled:
             return None
@@ -1276,16 +1203,11 @@ class TriageRole(AgentRole):
         return candidate
 
     async def _suggest_assignee(self, ctx: ExecutionContext, task: Task) -> tuple[Person | None, bool]:
-        """Query LDAP for a candidate assignee based on the issue's declared component.
+        """Query LDAP for a candidate assignee based on the issue's declared component, as ``(candidate, confirmed)``.
 
-        Returns ``(candidate, confirmed)``. ``confirmed`` is only True when the
-        component/area label resolves through ``ldap.team_mapping`` to exactly one
-        group member: a fuzzy name/uid/email match is never auto-assigned, since
-        result ordering does not establish component or cost-center ownership.
-
-        Best-effort: any missing precondition (LDAP disabled, unavailable, no
-        VPN, no component to search on) returns ``(None, False)`` so triage
-        proceeds without an assignee suggestion.
+        ``confirmed`` only when the component or area label resolves through ``ldap.team_mapping`` to exactly one group
+        member: a fuzzy name match is never auto-assigned, since result order does not establish ownership. Best-effort:
+        any missing precondition returns ``(None, False)``.
         """
         from sova.adapters.ldap_client import create_ldap_client
 

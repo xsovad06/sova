@@ -1,10 +1,7 @@
 """Typed error hierarchy for LLM invocation failures.
 
-Every class subclasses RuntimeError so existing `except RuntimeError` catches
-in the step layer (e.g. sova/core/steps/create_pr.py) keep working once
-providers start raising these types.
-
-This module is a leaf: it imports nothing from sova so any layer can use it.
+Every class subclasses RuntimeError, so the step layer's `except RuntimeError` keeps catching them. A leaf module: it
+imports nothing from sova.
 """
 
 from __future__ import annotations
@@ -21,12 +18,8 @@ class BillingError(LLMError):
 class ConfigurationError(LLMError):
     """Raised when a static, operator-fixable configuration fact blocks the invocation.
 
-    Distinct from ``BillingError``: nothing about a configuration fault (e.g.
-    a runtime with no budget-enforcement capability and no explicit opt-in)
-    changes between retries or across a model fallback hop, so classifying it
-    as billing or rate-limit would misdirect both the retry loop (which would
-    burn attempts re-raising the identical error) and reliability reporting
-    (which would log an operator misconfiguration as a billing incident).
+    Not ``BillingError``: no retry or fallback model changes it, and reliability reporting would log an operator
+    misconfiguration as a billing incident.
     """
 
 
@@ -53,10 +46,8 @@ class CredentialRejectedError(ConfigurationError):
 class ComponentMisconfiguredError(ValueError):
     """A provider or runtime factory refused its config; the message is author-written and safe to show a user.
 
-    A ``ValueError`` subclass, so existing ``except ValueError`` callers still catch it. The dashboard's Test
-    connection buttons pass ``user_message`` through as a 400 detail (what to fix), where any other ``ValueError`` is
-    not assumed to be written for a client. Construct it only from author-written text, never from a wrapped
-    exception's message: ``user_message`` is the one attribute a route may return.
+    A ``ValueError`` subclass for existing ``except ValueError`` callers. A route may return ``user_message`` to a
+    client, so construct this only from author-written text, never from a wrapped exception's message.
     """
 
     def __init__(self, message: str) -> None:
@@ -83,11 +74,8 @@ class LLMTimeoutError(LLMError):
 class ContentFilteredError(LLMError):
     """Raised when the provider's safety classifier refuses the prompt or the response.
 
-    A block is a verdict of one model's classifier on one prompt, not a fault
-    of the prompt itself: the classifiers produce false positives on ordinary
-    code (the Claude CLI's own message says so), and another model's
-    classifier can accept the same text. That makes it fallback-eligible, but
-    resending the identical prompt to the same model is not worth a retry.
+    It is one model's verdict on one prompt, with false positives on ordinary code. Another model can accept the same
+    text, so it is fallback-eligible, but the same model is not worth a retry.
     """
 
 
@@ -101,23 +89,14 @@ _BILLING_PATTERNS: tuple[str, ...] = (
     "insufficient_quota",
 )
 
-# Scanned before every other category (see _CATEGORIES below): a configuration
-# fault message must never be re-classified as billing just because it also
-# explains a budget cap by name. Namespaced ("sova_", not a bare
-# "configuration_error") because classify_error() is also pointed at arbitrary
-# StepResult.error text that can carry a target project's own captured
-# test/lint output, and "configuration_error" alone is a generic enough token
-# (OAuth/OIDC and various service error codes use it) to appear there and
-# falsely cancel every remaining retry for an otherwise-transient failure.
-# Only SOVA itself raises this exact token (see CodexRuntime.spawn()).
+# Scanned before every other category: a configuration fault that names a budget cap must not read as billing. The
+# "sova_" prefix matters, because classify_error() also reads StepResult.error text with a project's own output, where a
+# bare "configuration_error" would cancel the retries of an unrelated failure. Only SOVA raises this token.
 _CONFIGURATION_PATTERNS: tuple[str, ...] = ("sova_configuration_error",)
 
-# "is not available" covers Vertex AI rejections where the requested model
-# version is not enabled on the deployment (e.g. "claude-opus-5 is not
-# available on your vertex deployment"). It is deliberately narrower than
-# "not available" to avoid false positives on generic unavailability messages
-# such as "feature not available in free tier". "not_available" also covers
-# the "model_not_available" error code by substring.
+# "is not available" is Vertex AI's rejection of a model version not enabled on the deployment. Narrower than "not
+# available", which also matches "feature not available in free tier". "not_available" also covers the
+# "model_not_available" code.
 _MODEL_UNAVAILABLE_PATTERNS: tuple[str, ...] = (
     "is not available",
     "not_available",
@@ -133,11 +112,8 @@ _RATE_LIMIT_PATTERNS: tuple[str, ...] = (
     " 429",
 )
 
-# "no such file or directory" is the errno-2 text a failed exec of a missing
-# provider binary produces (FileNotFoundError: [Errno 2] No such file or
-# directory: 'claude'). It is scoped to invocation-failure details, not
-# arbitrary step errors: nothing here feeds is_billing_failure, so a step
-# error carrying that text still classifies as non-billing exactly as before.
+# "no such file or directory" is the errno-2 text of a missing provider binary. A step error that carries it still
+# classifies as non-billing.
 _PROVIDER_UNAVAILABLE_PATTERNS: tuple[str, ...] = (
     "connection refused",
     "connection error",
@@ -152,10 +128,9 @@ _TIMEOUT_PATTERNS: tuple[str, ...] = (
 )
 
 # Provider wording for a safety-classifier block, kept to the exact error text: classify_error() also reads a coding
-# agent's failure detail, which can quote the target project's own code, so a bare "usage policy", "safeguards" or
-# "content_filter" would misfile an unrelated failure. The first two are the Claude CLI's ("Opus 5.5's safeguards
-# flagged this message", "Haiku 5.5 can't help with this. Start a new session to continue."), the third is OpenAI
-# moderation's. LiteLLM's own block is matched by class name in _EXCEPTION_NAMES.
+# agent's failure detail, which can quote the project's own code, so a bare "usage policy" or "safeguards" would misfile
+# it. The first two are the Claude CLI's, the third is OpenAI moderation's. LiteLLM's own block is matched by class name
+# in _EXCEPTION_NAMES.
 _CONTENT_FILTER_PATTERNS: tuple[str, ...] = (
     "safeguards flagged",
     "help with this. start a new session to continue",
@@ -195,10 +170,8 @@ _BILLING_FAILURE_CATEGORIES: tuple[type[LLMError], ...] = (
     RateLimitError,
 )
 
-# SDK exception class names mapped onto the hierarchy. Matched by name rather
-# than isinstance because anthropic and litellm are optional extras: importing
-# their exception classes here would break partial installs, and LiteLLM
-# re-raises upstream provider exceptions that are not anthropic classes at all.
+# By name, not isinstance: anthropic and litellm are optional extras, and LiteLLM re-raises upstream exceptions that are
+# not anthropic classes at all.
 _EXCEPTION_NAMES: dict[str, type[LLMError]] = {
     "APIConnectionError": ProviderUnavailableError,
     "APITimeoutError": LLMTimeoutError,
@@ -252,13 +225,9 @@ _STATUS_CODES: dict[int, type[LLMError]] = {
 
 
 def classify_error(detail: str | None) -> type[LLMError]:
-    """Return the error class matching a failure detail string.
+    """Return the error class matching a failure detail string, by case-insensitive substring, terminal-first.
 
-    Matching is case-insensitive substring containment, scanned terminal-first
-    (configuration, then billing, model availability, rate limit, provider
-    availability, timeout). Falls back to LLMInvocationError for missing,
-    empty, or unmatched input: the contract is "name this failure's category",
-    never "was there a failure".
+    LLMInvocationError for missing or unmatched input: this names a failure's category, never whether there was one.
     """
     if not detail:
         return LLMInvocationError
@@ -368,11 +337,9 @@ def _is_sdk_exception(exc: BaseException) -> bool:
 def resolve_error_category(exc: object) -> type[LLMError]:
     """Return the category *exc* belongs to.
 
-    A typed error reports its own class, except that a ``CredentialRejectedError`` and a ``SandboxUnavailableError``
-    report ``ConfigurationError``.
-    Any other exception is classified from its message, since providers still raise a bare RuntimeError
-    (sova/llm/providers/*) and type-only matching would silently disable the fallback chain. A non-exception stays
-    uncategorized.
+    A typed error reports its own class, except that a rejected credential or an unavailable sandbox is a
+    ``ConfigurationError``. Any other exception is classified from its message: providers still raise a bare
+    RuntimeError, and type-only matching would silently disable the fallback chain.
     """
     if isinstance(exc, (CredentialRejectedError, SandboxUnavailableError)):
         return ConfigurationError
@@ -425,17 +392,10 @@ def is_fallback_eligible(exc: object) -> bool:
 
 
 def format_fix_llm_failure(exc: BaseException, cycle: int) -> str:
-    """Format a fix-loop LLM invocation failure with a distinguishable marker.
+    """Format a fix-loop LLM failure with a marker: "fix_llm_timeout" for a timeout, else "fix_llm_failed".
 
-    Every step-layer fix loop (develop, validate, monitor_ci) catches its LLM
-    invocation with a bare ``except RuntimeError`` and re-stringifies it,
-    discarding the exception's type, even though the provider boundary
-    already classifies it via classify_exception(). Prefixing "fix_llm_timeout"
-    for an LLMTimeoutError keeps a timed-out fix invocation distinguishable
-    from a non-timeout fix-LLM failure ("fix_llm_failed") and from the
-    unrelated "step_hard_timeout" string produced by the outer step deadline
-    (sova/core/workflow.py), so failure-taxonomy consumers can bucket them
-    without regex-guessing over free text.
+    Every fix loop catches a bare ``RuntimeError`` and turns it into text, which loses the type. The marker also tells
+    it from the outer deadline's "step_hard_timeout".
     """
     marker = "fix_llm_timeout" if isinstance(exc, LLMTimeoutError) else "fix_llm_failed"
     return f"{marker} on cycle {cycle}: {exc}"
@@ -444,10 +404,8 @@ def format_fix_llm_failure(exc: BaseException, cycle: int) -> str:
 def format_develop_llm_timeout(exc: BaseException, timeout: int) -> str:
     """Format a timed-out initial /develop call with a stable "develop_llm_timeout" marker.
 
-    The develop-step counterpart of format_fix_llm_failure(): the initial call's timeout is sized to end
-    before the outer step deadline (issue #1064), and the marker keeps that failure distinguishable from a
-    fix-loop timeout and from "step_hard_timeout" without regex-guessing over free text. The number is the
-    budget the call was given, not the elapsed time (the provider chain enforces a slightly shorter wall clock).
+    The develop-step counterpart of format_fix_llm_failure(). The number is the budget the call was given, not the
+    elapsed time (the provider chain enforces a slightly shorter wall clock).
     """
     return f"develop_llm_timeout (budget {timeout}s): {exc}"
 
@@ -510,13 +468,7 @@ def is_billing_failure(detail: str | BaseException | None) -> bool:
 
 
 def is_configuration_failure(detail: str | BaseException | None) -> bool:
-    """Return True if the failure is a static configuration fault no retry can fix.
-
-    Accepts either a detail string or a raised exception, mirroring
-    ``is_billing_failure()``. The workflow retry loop uses this to stop
-    immediately rather than re-raising the identical error once per retry
-    attempt or fallback-model hop.
-    """
+    """Return True if the failure, a detail string or an exception, is a configuration fault no retry can fix."""
     if isinstance(detail, BaseException):
         return issubclass(classify_exception(detail), ConfigurationError)
     return classify_error(detail) is ConfigurationError

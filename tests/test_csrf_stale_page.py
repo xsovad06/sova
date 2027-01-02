@@ -1,13 +1,9 @@
 """Behavior of the CSRF fetch() wrapper (core/api.js) when the server rejects a stale page.
 
-A tab opened before a dashboard restart or deploy can lack the `sova_csrf` cookie, so
-every mutating call comes back 403 with `CSRF_REJECTED_DETAIL`. Callers surface that
-detail verbatim ("Failed to start agent: Missing or invalid CSRF token"), which reads
-as a server fault when the fix is a page reload. The wrapper rewrites that detail and
-offers a reload once per page.
-
-These tests run the real core scripts (`static/js/core/`) under node in a `vm` sandbox with a stubbed
-DOM, so they exercise the shipped wrapper rather than a copy of its logic.
+A tab opened before a dashboard restart can lack the `sova_csrf` cookie, so every mutating call answers 403 with
+`CSRF_REJECTED_DETAIL`. Callers show that detail as it is, and it reads as a server fault when the fix is a reload. The
+wrapper rewrites it and offers a reload once per page. The tests run the real core scripts under node in a `vm` sandbox
+with a stubbed DOM.
 """
 
 from __future__ import annotations

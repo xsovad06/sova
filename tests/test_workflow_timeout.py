@@ -28,13 +28,9 @@ from tests.core_helpers import DummyStep, _make_ctx
 
 
 class TestComplexityTierTimeouts:
-    """Test that complexity tier selects a per-tier base timeout.
+    """The complexity tier selects an explicit *_normal or *_complex base timeout.
 
-    _step_timeout() no longer multiplies a single base by a complexity
-    factor: it dispatches directly to an explicit *_normal or *_complex
-    field (see WorkflowEngine._step_timeout's docstring). The complexity
-    multiplier itself is untouched and still used by the wall-clock runaway
-    guard, but is no longer read here.
+    No multiplier is involved (see WorkflowEngine._step_timeout); only the wall-clock runaway guard still uses one.
     """
 
     @pytest.fixture
@@ -57,10 +53,8 @@ class TestComplexityTierTimeouts:
     def test_develop_step_timeout_not_clamped_by_agent_step_timeout(self, ctx: ExecutionContext) -> None:
         """develop.step_timeout_normal above agent.step_timeout_normal must be honoured.
 
-        Regression guard: this was min()'d against agent.step_timeout, so a
-        project that raised develop.step_timeout to 3000 still had develop
-        steps killed at agent.step_timeout's 1800s default with no indication
-        the configured value had been discarded.
+        It was once min()'d against agent.step_timeout, so develop steps were killed at the 1800s default with no sign
+        that the configured value had been discarded.
         """
         engine = WorkflowEngine(steps=[], ctx=ctx)
         ctx.complexity = None
@@ -198,19 +192,11 @@ class TestPartialWorkPreservation:
 
 @pytest.mark.usefixtures("reset_db_rows")
 class TestStepDeadlineRunawayInteraction:
-    """A step-deadline bail-out must not swallow the runaway guard's PAUSED
-    semantics when the step's deadline was itself capped by the run-wide
-    wall-clock guard (issue #977 review finding).
+    """A step-deadline bail-out must not swallow the runaway guard's PAUSED semantics.
 
-    Drives a real WorkflowEngine + DevelopStep so the fix loop's own budget
-    check (DevelopStep._check_loop_budget) participates for real: prior to
-    the fix, that check would bail out with a plain failed StepResult before
-    ever reaching the fix LLM, because it only compared step_time_remaining
-    against a worst-case cycle estimate without knowing whether the deadline
-    was runaway-capped. The regression this guards against is losing the
-    resumable PAUSED/"runaway" classification in favor of a terminal FAILED
-    one whenever the develop fix loop is what's running as the overall run
-    deadline approaches.
+    Drives a real WorkflowEngine and DevelopStep, so DevelopStep._check_loop_budget takes part: when the deadline was
+    capped by the run-wide guard, a plain failed StepResult would turn the resumable PAUSED "runaway" into a terminal
+    FAILED.
     """
 
     @pytest.fixture

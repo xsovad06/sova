@@ -1,10 +1,9 @@
 """Behavioural tests for `sova commands ...` (`sova.cli.commands.commands`), driven through `CliRunner`.
 
-Each test installs the real packaged commands and skills into a real temporary project and reads the result back
-from disk and from the command's own report. Nothing is patched: the project registry used by `sync` and
-`skills-sync` lives in the fake home that `tests/conftest.py` gives every test, and the Rich console writes to
-stderr, so a report is asserted on `result.stderr`. `backport` without `--dry-run` writes into the packaged
-canonical directory (this checkout), so it is exercised only through its refusals and its dry run.
+Each test installs the real packaged commands and skills into a temporary project and reads the result from disk and
+from the command's report. The project registry lives in the fake home of `tests/conftest.py`; the Rich console writes
+to stderr. `backport` without `--dry-run` writes into this checkout's canonical directory, so only its refusals and its
+dry run are exercised.
 """
 
 from __future__ import annotations

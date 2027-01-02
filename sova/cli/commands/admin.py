@@ -162,11 +162,8 @@ async def _cleanup(*, project_dir: Path | None, dry_run: bool, clean_logs: bool,
 
     resolved_dir = resolve_cli_project(project_dir)
 
-    # Worktree removal always goes through the issue-aware, safety-checked path:
-    # a worktree is only removed once its issue is confirmed closed, no agent
-    # PID is actively using it, and its working tree is clean. `--all` additionally
-    # deletes local branches for those closed issues (a more aggressive action
-    # than removing a worktree checkout, so it stays opt-in).
+    # A worktree is removed only once its issue is closed, no agent PID uses it and its working tree is clean. `--all`
+    # also deletes the local branches of those issues, which stays opt-in.
     gc = await cleanup_by_issue_state(project_dir=resolved_dir, dry_run=dry_run, include_branches=run_all)
     if dry_run:
         console.print(

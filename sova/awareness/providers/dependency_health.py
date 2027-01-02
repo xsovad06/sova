@@ -1,12 +1,8 @@
 """DependencyHealthProvider: surfaces high-urgency dependency findings to agent briefings.
 
-Reads each registered project's own dependency_health config and the cached
-scan snapshot (via sova.awareness.dependency_scan, same cache the dashboard page
-reads). Cache-only: this provider never triggers a scan itself, so a briefing
-never fans out to package registries. Only projects with
-dependency_health.enabled=True are considered.
-Follows the cross-project pattern from agent_runs.py: per-project timeout,
-bounded concurrency, failures isolated per project.
+Reads the cached scan snapshot (sova.awareness.dependency_scan) of each registered project with
+dependency_health.enabled=True, and never scans itself, so a briefing never fans out to package registries. Follows the
+cross-project pattern of agent_runs.py: per-project timeout, bounded concurrency, failures isolated.
 """
 
 from __future__ import annotations
@@ -87,10 +83,9 @@ async def _project_items(slug: str, project_dir: Path) -> list[AwarenessItem]:
     if not dh_cfg.enabled:
         return []
 
-    # cache_only: a cold-cache scan issues one registry request per package, which
-    # cannot finish inside _QUERY_TIMEOUT_SECONDS. Without this the briefing would
-    # start a scan, be cancelled at the timeout before anything is cached, and repeat
-    # that wasted work on every cycle. The dashboard page and POST /refresh own scanning.
+    # cache_only: a cold scan makes one registry request per package and cannot finish inside _QUERY_TIMEOUT_SECONDS, so
+    # it would be cancelled before anything is cached, on every cycle. The dashboard page and POST /refresh own
+    # scanning.
     snapshot = await dependency_scan.get_snapshot(
         project_dir,
         enabled=dh_cfg.enabled,

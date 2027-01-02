@@ -1,12 +1,8 @@
 """Tests that Dependabot's PRs can pass this repository's own checks.
 
-Every Dependabot PR used to fail three checks for reasons unrelated to the
-dependency it bumped: ``invariants/branch-naming.sh`` rejected its
-``dependabot/...`` branch, ``invariants/commit-format.sh`` rejected its default
-``build(deps): ...`` subject, and the Fork PR Safety Gate treated it as an
-outside contributor (its ``author_association`` is ``NONE``) and then crashed
-posting its comment. These tests pin each fix, plus the grouping config that
-keeps a week's bumps down to a few PRs.
+They used to fail on the branch name (``dependabot/...``), the commit subject (``build(deps): ...``) and the Fork PR
+Safety Gate, which took Dependabot for an outside contributor and then crashed posting its comment. Each fix is pinned,
+plus the grouping config that keeps a week's bumps to a few PRs.
 """
 
 from __future__ import annotations

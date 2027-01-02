@@ -1,9 +1,7 @@
-"""The Settings page on the phone (#1566): search and the settings checked most, then the section list; a section
-opens as its own view with a way back.
+"""The Settings page on the phone: search and the common settings, then the section list; a section is its own view.
 
-There is no browser here, so the markup is asserted on the rendered page and the layout contract on the shipped
-stylesheet; which view shows is `state.layoutView()` (tests/test_settings_page_js.py). The measured layout at 390,
-768 and 1440 px is checked by driving a real browser before merge.
+Markup is asserted on the rendered page, the layout contract on the stylesheet; which view shows is `state.layoutView()`
+(tests/test_settings_page_js.py). The measured layout at 390, 768 and 1440 px is checked in a real browser before merge.
 """
 
 from __future__ import annotations

@@ -1,15 +1,8 @@
-"""Export SOVA's canonical sova/commands/data/commands/ directory to the plugins/sova/ marketplace package.
+"""Export a subset of SOVA's canonical commands to the plugins/sova/ marketplace package (`make marketplace`).
 
-SOVA's `sova/commands/data/commands/` directory (28+ files) is the single source of truth for its
-distributable workflow commands. `plugins/sova/` is a subset of those commands,
-repackaged in the format the Claude AI Helpers Marketplace
-(https://github.com/openshift-eng/ai-helpers) expects (`## Name` / `## Synopsis` /
-`## Description` / `## Implementation` sections, plus `argument-hint` and `example`
-frontmatter fields instead of SOVA's `name` / `user-invocable`).
-
-This module mechanically derives the marketplace package from the canonical
-commands and from `pyproject.toml`, so it cannot drift the way independently
-hand-authored copies did (issue #324). Run it via `make marketplace`.
+The Claude AI Helpers Marketplace (https://github.com/openshift-eng/ai-helpers) expects its own sections and frontmatter
+fields, so the package is derived from the canonical commands instead of being edited by hand
+(docs/architecture/command-marketplace-plugin.md).
 """
 
 from __future__ import annotations
@@ -143,10 +136,8 @@ def _indented(block: str) -> Callable[[re.Match[str]], str]:
     return lambda match: "".join(f"{match.group('indent')}{line}\n" for line in block.splitlines())
 
 
-# Mechanical text substitutions applied to every canonical command body: SOVA template
-# variables (rendered by SOVA's own distribution system at install time, meaningless to a
-# standalone marketplace user) and SOVA-specific config file references are replaced with
-# generic, project-agnostic wording.
+# Applied to every canonical command body: SOVA template variables and SOVA-specific file references mean nothing to a
+# standalone marketplace user, so they become generic wording.
 _SUBSTITUTIONS: list[tuple[re.Pattern[str], _Replacement]] = [
     # The `sova pr` calls of /pr (issue #1337), each with the prose that names what only the subcommand does.
     (_call_line('sova pr check-text --body-file "$BODY_FILE" --issue "$ISSUE"'), _indented(_GENERIC_CHECK_TEXT)),
@@ -176,16 +167,9 @@ _SUBSTITUTIONS: list[tuple[re.Pattern[str], _Replacement]] = [
         re.compile(r"- \*\*`ERROR:`\*\*: a `gh` or network failure"),
         "- **A line starting `Unable to`**: a `gh` or network failure",
     ),
-    # The pipeline-scoped full-check reuse cache (`sova checks should-skip` /
-    # `sova checks record`, see sova.core.check_cache) is SOVA infrastructure:
-    # the `sova` CLI does not exist in a project that installed only this
-    # plugin, so the conditional block collapses back to a plain "run the
-    # check command" instruction. Must precede the {{ check_cmd }} entry
-    # below, which would otherwise substitute the prose placeholder into
-    # these patterns' own shell strings first. Rendering the block verbatim
-    # would leave a syntactically plausible bash script invoking a missing
-    # CLI with that prose as a quoted argument, which an agent following the
-    # "execute fenced bash blocks literally" contract would try to run.
+    # The full-check reuse cache (sova.core.check_cache) needs the `sova` CLI, which a plugin user does not have, so the
+    # block collapses to a plain "run the check command" (docs/architecture/check-reuse-marker.md). Must precede the
+    # {{ check_cmd }} entry below, which would put prose into these patterns' own shell strings.
     (
         re.compile(
             r"(?P<indent>[ \t]*)if sova checks should-skip \{\{\s*(?P<cmd>(?:fast_)?check_cmd)_q\s*\}\}; then\n"
@@ -225,11 +209,7 @@ _SUBSTITUTIONS: list[tuple[re.Pattern[str], _Replacement]] = [
         re.compile(r"fix and re-run the whole block above \(up to 3 attempts\)\.[^\n]*\n"),
         "fix and re-run (up to 3 attempts).\n",
     ),
-    # {{ arguments }} is the provider-neutral counterpart to Claude's own
-    # $ARGUMENTS token (see sova.commands.templates.build_variables()). A
-    # standalone marketplace user runs these as real Claude Code slash
-    # commands, so the literal $ARGUMENTS token is exactly what they need,
-    # same as SOVA's own .claude/commands/ install path.
+    # The provider-neutral form of Claude's own $ARGUMENTS token, which a plugin user's slash commands need literally.
     (re.compile(r"\{\{\s*arguments\s*\}\}"), "$ARGUMENTS"),
     (
         re.compile(r"\{\{\s*(?:fast_)?check_cmd\s*\}\}"),
@@ -243,18 +223,9 @@ _SUBSTITUTIONS: list[tuple[re.Pattern[str], _Replacement]] = [
         re.compile(r"\{\{\s*test_cmd\s*\}\}"),
         "the project's test command (see its Makefile, package.json scripts, or CI config)",
     ),
-    # Commands outside SELECTED_COMMANDS do not ship with the plugin, so an
-    # instruction naming one is a dead end for a standalone user. Rewrite each to
-    # describe the action instead. `/verify-local` needs no entry: the canonical
-    # text already guards it with "If the project has a `/verify-local` command"
-    # and "Skip if no `/verify-local` command exists".
-    #
-    # These match the provider-neutral "`name` workflow" cross-reference syntax
-    # (see sova.commands.templates.workflow_reference_re()), after
-    # _IN_PLUGIN_WORKFLOW_RE (applied in _apply_substitutions()) has already
-    # turned any reference to a bundled command (develop/spec/review/pr/debug/test)
-    # into a real `/name` slash reference; only out-of-plugin names reach these
-    # patterns still in the neutral form.
+    # Commands outside SELECTED_COMMANDS do not ship with the plugin, so each reference to one becomes a description of
+    # the action. `/verify-local` needs no entry: the canonical text already guards it. References to bundled commands
+    # are `/name` by now (_IN_PLUGIN_WORKFLOW_RE), so only the others still have the neutral "`name` workflow" form.
     (
         re.compile(r"Run the `find-task` workflow to pick the next issue"),
         "Select the next issue from the project's task source",
@@ -312,10 +283,7 @@ _SUBSTITUTIONS: list[tuple[re.Pattern[str], _Replacement]] = [
         re.compile(r"Run the `rearrange-commits` workflow"),
         "Reorganize the branch's commits into clean, logical units",
     ),
-    # A standalone plugin user has neither the `sova` CLI nor the importable
-    # sova package, so the SOVA-specific config lookups must become generic
-    # instructions. Four older patterns were dropped: #1096
-    # rewrote that prose, so they matched nothing and silently did nothing.
+    # A plugin user has neither the `sova` CLI nor the package, so SOVA's config lookups become generic instructions.
     (
         re.compile(
             r"Determine the task source by running `sova config` and reading the `task_source` row "
@@ -336,12 +304,10 @@ _SUBSTITUTIONS: list[tuple[re.Pattern[str], _Replacement]] = [
 
 
 def read_release_version() -> str:
-    """Return the newest released version in CHANGELOG.md, avoiding a hardcoded, drift-prone value.
+    """The newest released version in CHANGELOG.md.
 
-    pyproject.toml carries no version (setuptools-scm derives it from git tags, which a shallow
-    checkout lacks), so the plugin follows the committed CHANGELOG, whose newest section is the last
-    release (`make changelog RELEASE=X.Y.Z` adds one when a release is cut). Raises ValueError when
-    there is no released section rather than inventing a version.
+    pyproject.toml carries none: setuptools-scm derives it from git tags, which a shallow checkout lacks. Raises
+    ValueError when there is no released section instead of inventing a version.
     """
     text = _CHANGELOG_PATH.read_text(encoding="utf-8")
     match = _RELEASE_HEADING_RE.search(text)
@@ -350,13 +316,9 @@ def read_release_version() -> str:
     return match.group(1)
 
 
-# A bare cross-reference to one of this plugin's own bundled commands (the
-# provider-neutral `name` workflow syntax; see
-# sova.commands.templates.workflow_reference_re()) becomes a real `/name` slash
-# reference, since every SELECTED_COMMANDS entry ships inside this same
-# plugin. Applied before _SUBSTITUTIONS, which hand-rewrites references to
-# commands this plugin does NOT bundle. A leading "the " is swallowed too, so
-# "the `test` workflow" becomes `/test` rather than the redundant "the `/test`".
+# A "`name` workflow" reference to one of this plugin's own commands becomes a real `/name`. Applied before
+# _SUBSTITUTIONS, which rewrites references to commands the plugin does not bundle. A leading "the " is swallowed, so
+# the result is not "the `/test`".
 _IN_PLUGIN_WORKFLOW_RE = [
     (re.compile(rf"(?:the\s+)?{workflow_reference_re(name).pattern}"), f"`/{name}`") for name in SELECTED_COMMANDS
 ]

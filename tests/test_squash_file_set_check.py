@@ -1,16 +1,10 @@
-"""The squash recipes' bash file-set check catches a reset to the wrong base (issue #1251).
+"""The squash recipes' bash file-set check catches a reset to the wrong base.
 
-`address-pr`, `pr` and `rearrange-commits` each soft-reset a branch and recommit
-it. Resetting to `origin/$BASE` instead of the fork point, after the base moved,
-recommits the branch's old tree on top of the newer base: every file the base
-changed in between is silently reverted, while `git diff "$BACKUP"` stays empty
-because the tree itself is unchanged. Each recipe therefore carries the same
-file-set check, the bash counterpart of `sova/core/pr_diff_guard.py`'s
-`check_silent_revert()`. These tests extract that block from each canonical
-command and run it against a real repository, so a recipe edit that breaks the
-check fails here rather than in someone's project. The same holds for the
-recovery block each recipe runs when its verification fails: it must rescue
-uncommitted edits to a branch before its hard reset discards them.
+Resetting to `origin/$BASE` instead of the fork point, after the base moved, recommits the branch's old tree on top of
+the newer base: every file the base changed is silently reverted, while `git diff "$BACKUP"` stays empty. `address-pr`,
+`pr` and `rearrange-commits` therefore carry the bash counterpart of `sova/core/pr_diff_guard.py`'s
+`check_silent_revert()`. The tests extract that block from each canonical command and run it against a real repository,
+as they do with the recovery block, which must rescue uncommitted edits to a branch before its hard reset.
 """
 
 from __future__ import annotations

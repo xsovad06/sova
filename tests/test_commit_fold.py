@@ -32,10 +32,8 @@ def _base_repo_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
     _git_sync("init", "-q", "-b", BASE, cwd=cwd)
     _git_sync("config", "user.email", "test@example.com", cwd=cwd)
     _git_sync("config", "user.name", "Test User", cwd=cwd)
-    # Neutralize a developer's global git config: commit.gpgsign would make
-    # every `git commit` here try to sign (hang on a GPG prompt, or fail),
-    # and core.hooksPath would run this repository's own pre-commit hooks
-    # against these throwaway trees.
+    # A developer's global git config must not reach these repositories: commit.gpgsign would try to sign every commit,
+    # core.hooksPath would run this repository's own hooks.
     _git_sync("config", "commit.gpgsign", "false", cwd=cwd)
     _git_sync("config", "core.hooksPath", "/dev/null", cwd=cwd)
     (cwd / "base.txt").write_text("base\n", encoding="utf-8")
@@ -101,10 +99,8 @@ class TestFoldFixIntoBranch:
     async def test_never_folds_into_a_commit_already_on_the_base_branch(self, tmp_path: Path) -> None:
         """With no branch commit of its own, there is nothing to fold into.
 
-        HEAD is itself the base commit here, so falling back to HEAD would
-        target a commit on origin/main: autosquash cannot reach it (it sits
-        outside the merge-base..HEAD range) and would leave the ``fixup!``
-        commit on the branch.
+        HEAD is the base commit here. Autosquash cannot reach a commit outside merge-base..HEAD and would leave the
+        ``fixup!`` commit on the branch.
         """
         # Modify the base-branch file without any new branch commit: the only
         # commit that touched base.txt is the one already on origin/main.
@@ -127,12 +123,10 @@ class TestFoldFixIntoBranch:
 
     @pytest.mark.usefixtures("base_repo")
     async def test_marker_commit_surviving_a_clean_rebase_is_reported_as_not_folded(self, tmp_path: Path) -> None:
-        """A fixup! whose target is outside the rebase range is replayed as an
-        ordinary commit, so the rebase exits 0 while the marker survives.
+        """A fixup! whose target is outside the rebase range survives a rebase that exits 0.
 
-        The marker here is empty (created with --allow-empty, carrying no
-        real content), so the fold drops it outright rather than leaving an
-        unpushable "fixup! ..." subject on the branch.
+        The marker is empty here, so the fold drops it rather than leave an unpushable "fixup! ..." subject on the
+        branch.
         """
         base_sha = (await run("git", "rev-parse", "HEAD", cwd=tmp_path)).stdout.strip()
         await _commit_file(tmp_path, "a.py", "a\n", "feat(core): add a")
@@ -170,14 +164,10 @@ class TestFoldFixIntoBranch:
     async def test_our_fixup_folds_even_when_an_unrelated_empty_marker_survives_autosquash(
         self, tmp_path: Path
     ) -> None:
-        """Our own fixup commit must not be unwound just because a stray,
-        unrelated agent-authored marker also needed cleanup.
+        """Our own fixup commit must not be unwound because an unrelated agent-authored marker also needed cleanup.
 
-        The autosquash itself succeeds (our fixup for "add a" is squashed
-        correctly); a separate empty marker aimed at the base commit (outside
-        the rebase range) is replayed verbatim and then dropped by the
-        stranded-marker cleanup. The completed fold must still be reported
-        as folded, not reset back to a staged diff.
+        The autosquash squashes our fixup; the stray marker aims at the base commit, outside the rebase range, and is
+        dropped afterwards. The fold must still be reported as folded, not reset to a staged diff.
         """
         base_sha = (await run("git", "rev-parse", "HEAD", cwd=tmp_path)).stdout.strip()
         await _commit_file(tmp_path, "a.py", "a\n", "feat(core): add a")

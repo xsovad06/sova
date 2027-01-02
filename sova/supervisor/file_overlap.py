@@ -214,12 +214,8 @@ def check_file_overlap(
 ) -> list[OverlapResult]:
     """Compare candidate files against active branch file sets.
 
-    File-level comparison for exact matches. Directory-level (prefix)
-    comparison for area-label-derived predictions (paths ending with '/').
-
-    When threshold > 0, only report overlaps where the overlap ratio
-    (common files / union of candidate + branch files) meets or exceeds
-    the threshold.
+    Exact for files, by prefix for a predicted area (a path ending with '/'). With *threshold* above 0 an overlap is
+    reported only when common files / union of both sets reaches it.
     """
     if not candidate_files or not active_file_sets:
         return []

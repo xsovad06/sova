@@ -1,13 +1,10 @@
-"""Opt-in live pilot for the OpenAI-only pipeline (#1130). Never runs by default.
+"""Opt-in live pilot for the OpenAI-only pipeline. Never runs by default.
 
-It runs ``sova run <issue>`` against a designated, disposable test repository and records, per
-recorded step, the model Codex or LiteLLM reported, its tokens and ``CostRecord.cost_source``. One
-``sova run`` dispatches ONE role, chosen by the issue's state (a triaged issue gets the researcher), and
-never follows the handoff to the next: the reviewer and PR-handoff path are not covered here (the runbook
-lists that as open work). The run is made with Anthropic and Vertex credentials unset and a ``claude``
-shim first on PATH that records any launch, so a Claude attempt that fails before it records a cost still
-fails the pilot. It needs every one of these, and refuses the production SOVA and GWYM repositories
-whatever they say:
+It runs ``sova run <issue>`` against a disposable test repository and records, per step, the model Codex or LiteLLM
+reported, its tokens and ``CostRecord.cost_source``. One run dispatches ONE role, chosen by the issue's state, so the
+reviewer and PR-handoff path are not covered. Anthropic and Vertex credentials are unset and a ``claude`` shim first on
+PATH records any launch, so a Claude attempt that fails before it records a cost still fails the pilot. It needs every
+one of these, and refuses the production SOVA and GWYM repositories whatever they say:
 
     SOVA_LIVE_PILOT=1                     explicit opt-in
     SOVA_LIVE_PILOT_REPO=owner/name       the disposable test repository
@@ -19,9 +16,9 @@ whatever they say:
     SOVA_LIVE_PILOT_REPORT=/path/r.json   optional: where the report goes (default <project>/.claude/live-pilot-*.json)
     SOVA_LIVE_PILOT_FAILURE_ISSUE=8       optional: a second safe issue, enabling the unavailable-model failure case
 
-Export the OpenAI-only environment from docs/openai-only-runbook.md first: the pilot refuses to start a billable
-run unless ``llm.provider`` is ``openai``, ``agent.runtime`` is ``codex`` and no model field names a Claude model. The
-guard itself is tested on every run (``TestPilotRepoGuard``).
+Export the OpenAI-only environment from docs/openai-only-runbook.md first: the pilot refuses a billable run unless
+``llm.provider`` is ``openai``, ``agent.runtime`` is ``codex`` and no model field names a Claude model. The guard itself
+is tested on every run (``TestPilotRepoGuard``).
 """
 
 from __future__ import annotations
@@ -141,10 +138,9 @@ def database_refusal(url: str | None, explicit_db: str | None) -> str | None:
 def forbidden_model(model: object, allowed: frozenset[str] = frozenset()) -> bool:
     """True when *model* names Claude, Vertex or Gemini, or is a provider-prefixed ID that is not ``openai/``.
 
-    A Codex record carries the bare ID the CLI reported (``gpt-6.1-sol``), which can differ from, or be, the
-    unconfigured ``codex.model`` default, so a bare ID passes unless it names a forbidden provider. A
-    LiteLLM record carries its provider prefix, so only ``openai/`` passes. *allowed* lists exact IDs
-    (``codex.model``, when set) that pass whatever they look like.
+    A bare ID passes unless it names a forbidden provider: a Codex record carries the ID the CLI reported
+    (``gpt-6.1-sol``), which can differ from ``codex.model``. *allowed* lists exact IDs that pass whatever they look
+    like.
     """
     lowered = str(model).strip().lower()
     if not lowered:

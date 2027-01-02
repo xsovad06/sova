@@ -188,13 +188,10 @@ def test_runtime_adapter_is_abstract() -> None:
 
 
 def test_adapter_registry_keys_are_valid_agent_runtime_values() -> None:
-    """Every ADAPTERS key must be a real agent.runtime value, or it's unreachable dead code.
+    """Every ADAPTERS key must be a real agent.runtime value.
 
-    This is the inverse of the registry's own documented fallback (an
-    unrecognized agent.runtime falls back to ClaudeCodeAdapter silently):
-    nothing previously guarded the other direction, so a typo'd or stale key
-    in ADAPTERS would sit there forever with no config value ever able to
-    select it.
+    An unrecognized agent.runtime falls back to ClaudeCodeAdapter silently, so a misspelled or stale key would never be
+    selected and never noticed.
     """
     literal_values = set(get_args(AgentConfig.model_fields["runtime"].annotation))
     assert set(ADAPTERS) <= literal_values

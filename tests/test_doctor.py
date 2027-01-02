@@ -1,9 +1,6 @@
-"""Tests for sova.cli.commands.doctor: the Typer command and Rich-table rendering.
+"""Tests for sova.cli.commands.doctor: the Typer command, table rendering and exit codes.
 
-The sixteen `_check_*` functions themselves live in sova.utils.diagnostics and are
-tested in tests/test_diagnostics.py; this file only covers doctor.py's own glue
-(`_doctor()` calling `run_all_checks()` then `_render_results()`) and the table
-rendering/exit-code logic.
+The `_check_*` functions live in sova.utils.diagnostics and are tested in tests/test_diagnostics.py.
 """
 
 from __future__ import annotations

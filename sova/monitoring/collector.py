@@ -23,18 +23,10 @@ _MAX_SAMPLES = 4096
 
 
 class ResourceCollector:
-    """Collects resource metrics for a process tree by PID.
+    """Collects resource metrics for a process tree by PID, from ``start()`` to ``await stop()``.
 
-    Maintains rolling aggregates so that ``get_summary()`` covers the entire
-    monitoring period even when early samples are evicted from the bounded
-    deque (``_MAX_SAMPLES``).
-
-    Usage::
-
-        collector = ResourceCollector(pid=agent_process.pid)
-        collector.start()
-        # ... agent runs ...
-        summary = await collector.stop()
+    Keeps rolling aggregates, so ``get_summary()`` covers the whole period even when early samples are evicted from the
+    bounded deque (``_MAX_SAMPLES``).
     """
 
     def __init__(self, pid: int, interval: float = 5.0) -> None:
@@ -165,13 +157,10 @@ class ResourceCollector:
     def _tree_cpu_percent(self, procs: list[psutil.Process], now: float) -> float | None:
         """CPU percent of *procs* over the interval since the previous call, or None without a baseline.
 
-        psutil's convention: 100 is one full core and a tree on several cores exceeds it, the unit
-        ``cpu_percent(interval=None)`` summed over the tree reported before. Each process is keyed by
-        (pid, create_time) and counted once however often the tree lists it (a reparented descendant). A
-        process that exited, denies access, or is a zombie is skipped; one that exited between samples
-        drops out of the baseline, so the reading is the live remainder's. A process first seen this
-        sample has no baseline and contributes from the next one. None as well when no process was read
-        in both samples (every read denied, or a wholly new tree): an unmeasured interval is not idle.
+        100 is one full core, as in psutil, so a tree on several cores exceeds it. Each process is keyed by (pid,
+        create_time), so one the tree lists twice counts once. A process that exited, denies access or is a zombie drops
+        out of the baseline; one first seen now contributes from the next sample. None as well when no process was read
+        in both samples: an unmeasured interval is not idle.
         """
         current: dict[tuple[int, float], float] = {}
         for p in procs:
@@ -194,13 +183,9 @@ class ResourceCollector:
     def _take_sample(self, proc: psutil.Process) -> ResourceSample:
         """Take a single resource measurement of the process tree.
 
-        I/O values are **deltas since the previous sample**, computed per-PID.
-        This avoids incorrect (negative) totals when child processes die
-        between samples and their cumulative counters disappear from the tree.
-
-        CPU is the CPU time the whole tree used since the previous sample divided by the
-        time between them (see ``_tree_cpu_percent``); the first sample has no baseline and
-        reports ``None``.
+        I/O values are **deltas since the previous sample**, per PID: a child that dies in between takes its cumulative
+        counters with it, which would make a total negative. CPU is ``_tree_cpu_percent()``, ``None`` for the first
+        sample.
         """
         mem = proc.memory_info()
         rss = mem.rss

@@ -1,12 +1,8 @@
-"""Distributable templates must not name a personal GitHub account (issue #1251).
+"""Distributable templates must not name a personal GitHub account.
 
-Everything under `sova/commands/data/` is installed into other people's
-projects, where a maintainer's own account name is both a privacy leak and a
-wrong instruction (it tells an agent the board belongs to someone it does not).
-`health-audit.md` once named the board owner and the issue-filing account
-literally. The test scans the canonical tree only: the rendered copies
-(`.claude/commands/`, `.agents/skills/`, `plugins/sova/`) are regenerated from
-it and guarded by their own drift tests.
+Everything under `sova/commands/data/` is installed into other people's projects, where a maintainer's account name is a
+privacy leak and a wrong instruction. Only the canonical tree is scanned: the rendered copies have their own drift
+tests.
 """
 
 from __future__ import annotations

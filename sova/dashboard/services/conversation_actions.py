@@ -1,24 +1,18 @@
 """Conversation actions: the fixed registry of changes a feed conversation may propose and a user confirms.
 
-The conversation agent never executes a change. It proposes ``(kind, params, reason)``; ``propose_action()`` checks
-the proposal against ``KINDS`` (an unknown kind, a bad parameter or a target that does not exist in this project is a
-``ProposalRejected`` with the reason, and nothing is stored) and returns the preview that says exactly what would
-happen. ``confirm_action()`` is the only path that executes: it recomputes the preview first and executes only when
-its fingerprint equals the one the user's card showed; a changed preview executes nothing and is returned for the
-card to show instead. Every action runs through the existing service function with its own guards (duplicate,
-budget, suitability, the cleanup safety checks), and no kind has a force option or a bulk variant.
+The agent never executes a change. ``propose_action()`` checks ``(kind, params, reason)`` against ``KINDS`` and returns
+the preview that says exactly what would happen. ``confirm_action()`` is the only path that executes: it recomputes the
+preview and runs only when its fingerprint equals the one the user's card showed. Every action runs through the existing
+service function with its own guards, and no kind has a force option or a bulk variant (docs/security-guidelines.md,
+"Conversation Actions: the Agent Proposes, the User Confirms").
 
-The caller owns the proposal's storage and its one-confirm-one-execution compare-and-set (pending to executing),
-and passes ``project_dir``, the configured ``github_user`` and (when the dashboard knows one) the confirming user in
-an ``ActionContext``, never through an ambient contextvar or the working directory. The start, stop, resume,
-mark-step-done-and-resume and handoff kinds call ``sova.runs`` and ``handoff_store.execute_action()``, which
-resolve their agent pool from the request's project context, so the caller must confirm inside the request scoped to
-``ctx.project_dir`` (as every dashboard route already runs) and never from deferred work. Those kinds check that
-the request's project is ``ctx.project_dir`` before executing and fail otherwise, so a preview of one project never
-runs against another.
+The caller owns the proposal's storage and its one-confirm-one-execution compare-and-set, and passes ``project_dir`` and
+``github_user`` in an ``ActionContext``, never through an ambient context. The start, stop, resume and handoff kinds
+resolve their agent pool from the request's project, so confirm only inside a request scoped to ``ctx.project_dir``,
+never from deferred work. They check that first, so a preview of one project never runs against another.
 
-A reason that reaches the card (and the agent's next turn) is server-authored text only: an unexpected exception is
-logged with its traceback and reported as a fixed message, never as its own text.
+A reason that reaches the card or the agent is server-written text only: an unexpected exception is logged and reported
+as a fixed message.
 """
 
 from __future__ import annotations
@@ -127,13 +121,12 @@ class Preview:
 
 @dataclass(frozen=True)
 class ConfirmResult:
-    """How a confirm ended: ``executed``, ``changed`` (the preview moved, nothing ran), ``refused`` (the preview
-    is blocked, nothing ran) or ``failed`` (the service refused or failed while executing; ``reason`` says why).
+    """How a confirm ended: ``executed``, ``changed`` (the preview moved), ``refused`` (it is blocked) or ``failed``.
 
-    ``warning`` is set on an ``executed`` result that only partly succeeded (an issue filed but not added to the
-    board); the card shows it, and the Activity line names it. ``ran`` is False on a ``failed`` result that stopped
-    before the service was called (the preview could not be rebuilt), so the proposal may wait again; it is never
-    inferred from the preview."""
+    ``changed`` and ``refused`` ran nothing. ``warning`` marks an ``executed`` result that only partly succeeded (an
+    issue filed but not added to the board). ``ran`` is False on a ``failed`` one that stopped before the service was
+    called, so the proposal may wait again; it is never inferred from the preview.
+    """
 
     status: Literal["executed", "changed", "refused", "failed"]
     preview: Preview

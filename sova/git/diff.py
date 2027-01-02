@@ -97,10 +97,8 @@ def _unquote_c_path(quoted: str) -> str:
 def _new_side_path(header: str) -> str | None:
     """The path a ``+++`` header names, or ``None`` for ``+++ /dev/null`` (a deleted file).
 
-    Expects git's default ``b/`` prefix (``--dst-prefix=b/`` pins it against
-    ``diff.noprefix`` and ``diff.mnemonicPrefix``); a C-quoted path is decoded,
-    and the TAB git appends to a path with a space is dropped. Any other header
-    raises :class:`DiffParseError` rather than reading as a deleted file.
+    Expects the ``b/`` prefix, which ``--dst-prefix=b/`` pins against ``diff.noprefix`` and ``diff.mnemonicPrefix``. Any
+    other header raises :class:`DiffParseError` rather than reading as a deleted file.
     """
     rest = header[4:].rstrip("\t")
     if rest == "/dev/null":
@@ -115,13 +113,9 @@ def _new_side_path(header: str) -> str | None:
 def parse_added_lines(diff: str) -> dict[str, set[int]]:
     """Parse a unified diff and return the new-side line numbers each file adds.
 
-    Only ``+`` lines count, so a zero-context diff (``git diff -U0``) and a
-    full-context one give the same answer. A deleted file (``+++ /dev/null``)
-    is left out, and a renamed one is keyed by its new path. A file the diff
-    lists with no added line (a pure deletion hunk) maps to an empty set; a
-    mode-only or binary entry, which has no ``+++`` header, is not listed, and
-    neither is a combined (``diff --cc``) entry. Raises :class:`DiffParseError`
-    on a ``+++`` header without the ``b/`` prefix.
+    A deleted file is left out, a renamed one is keyed by its new path, and one with no added line maps to an empty set.
+    Mode-only, binary and combined (``diff --cc``) entries are not listed. Raises :class:`DiffParseError` on a ``+++``
+    header without the ``b/`` prefix.
     """
     result: dict[str, set[int]] = {}
     current_file: str | None = None
@@ -244,11 +238,10 @@ def _path_spellings(path: str) -> tuple[str, ...]:
 class PatchChanges:
     """How a PR's own patch changed between two of its commits (:func:`compare_pr_patches`).
 
-    ``files`` is every file whose patch against its merge base differs between the two commits, one the newer
-    commit deleted included. ``lines`` maps a file to the line numbers that differ: the new-side lines added (a
-    deletion marks the lines on both sides of it) and the old-side lines removed, so a finding citing removed code
-    by its old number is near too. ``line_count`` is the added plus removed lines between the two, or None when a
-    binary file or a submodule pointer changed, whose size no line count states.
+    ``files`` is every file whose patch against its merge base differs, one the newer commit deleted included. ``lines``
+    maps a file to the line numbers that differ, new-side and removed old-side ones, so a finding that cites removed
+    code by its old number is near too. ``line_count`` is the added plus removed lines, or None when a binary file or a
+    submodule pointer changed.
     """
 
     files: frozenset[str]
@@ -400,10 +393,10 @@ async def _moved_hunks(
 async def compare_pr_patches(cwd: Path, base_ref: str, old_sha: str, new_sha: str) -> PatchChanges | PatchUnreadable:
     """What changed in the PR's own patch from ``old_sha`` to ``new_sha``, each taken against its merge base.
 
-    A rebase onto a moved base with the same patch is no change; on the same merge base the line numbers count too,
-    so a block moved within its file is one. The changed lines come from the direct diff of
-    the two commits, limited to the files whose patch changed, so a moved base inside such a file can only add
-    lines, never hide one. Returns :class:`PatchUnreadable` when a commit is missing or git fails.
+    A rebase onto a moved base with the same patch is no change; on the same merge base a block moved within its file is
+    one. The changed lines come from the direct diff of the two commits, limited to the files whose patch changed, so a
+    moved base can only add lines, never hide one (docs/architecture/review-again-only-changes.md).
+    :class:`PatchUnreadable` when a commit is missing or git fails.
     """
     for sha in (old_sha, new_sha):
         if not sha or await _git_out(cwd, "cat-file", "-e", f"{sha}^{{commit}}") is None:

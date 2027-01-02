@@ -1,28 +1,24 @@
 """Operator tools: drive a running ``sova server`` or ``sova dashboard`` from MCP.
 
-The seven tools in ``sova.mcp.tools`` (six blocking command tools plus ``sova_read_project``) run
-in the MCP process, so they cannot see or steer the agents a running server already owns.
-The tools defined here are the other direction (a conversation turn gets only the three read tools and
-``sova_propose_action``, bound to its own conversation, beside the repository tools of ``sova.mcp.repo``): each is a
-thin loopback HTTP client of the server's own dashboard routes, so every check those routes make (CSRF, suitability,
-duplicate and budget guards) keeps applying.
-This module never imports ``sova.runs`` or ``invoke_command``: an in-process call would bypass the running
-server's agent pool and its in-memory duplicate state.
+Each tool is a thin loopback HTTP client of the server's own dashboard routes, so every check those routes make (CSRF,
+suitability, duplicate and budget guards) keeps applying. This module never imports ``sova.runs`` or ``invoke_command``:
+an in-process call would bypass the running server's agent pool and its in-memory duplicate state. A conversation turn
+gets only the three read tools and ``sova_propose_action``, bound to its own conversation, beside the repository tools
+of ``sova.mcp.repo``.
 
 Safety properties, all enforced before or around the request:
 
 * The server address comes from config and is refused unless it is loopback.
-* A single-project server must report that it serves the bound project before any call (global ones included), since
-  the configured port can belong to another project's server or to an unrelated local app.
-* Every request carries the dashboard's Origin plus a matching CSRF cookie and
-  header pair, the double-submit form ``sova.dashboard.security`` documents (names in ``sova.utils.origin``) as
-  accepted for a non-browser loopback client. No new token scheme.
-* A non-2xx response becomes a ``ToolError`` built from the server's ``detail``
-  field only: raw bodies, headers and tracebacks are never echoed.
-* A mutating call is sent at most once. The only fallback is to the second
-  configured port, and only when the connection was refused (nothing was sent). A timeout or dropped connection
-  after the request went out says the action may have been applied, so the model checks state before retrying.
-* The read tools share one overall deadline, so a slow server cannot hold them for several per-request reads.
+* A single-project server must report that it serves the bound project before any call: the configured port can belong
+  to another project's server or to an unrelated local app.
+* Every request carries the dashboard's Origin plus a matching CSRF cookie and header pair, the form
+  ``sova.dashboard.security`` accepts from a non-browser loopback client.
+* A non-2xx response becomes a ``ToolError`` built from the server's ``detail`` field only: raw bodies, headers and
+  tracebacks are never echoed.
+* A mutating call is sent at most once. The second configured port is tried only when nothing was sent: the connection
+  was refused, or the first endpoint serves another project. A timeout or dropped connection after the request went out
+  says the action may have been applied, so the model checks state before retrying.
+* The read tools share one overall deadline.
 """
 
 from __future__ import annotations
@@ -311,10 +307,10 @@ class OperatorClient:
     ) -> Any:
         """Call ``/api<path>`` and return the parsed JSON.
 
-        ``project_scoped`` routes act on one project, so on a multi-project server they go through the project's
-        ``/p/{slug}/api`` prefix; a global route keeps the bare ``/api`` path but still goes only to an endpoint
-        verified to serve the bound project. Only a refused connection, or an endpoint found to serve another
-        project (checked before anything mutating is sent), moves on to the next configured port.
+        ``project_scoped`` routes go through the project's ``/p/{slug}/api`` prefix on a multi-project server; a global
+        route keeps the bare ``/api`` path but goes only to an endpoint verified to serve the bound project. Only a
+        refused connection, or an endpoint found to serve another project (checked before anything mutating is sent),
+        moves on to the next configured port.
         """
         tried: list[str] = []
         skipped: list[str] = []
@@ -555,23 +551,13 @@ def register_operator_tools(
     read_only: bool = False,
     conversation_id: int | None = None,
 ) -> None:
-    """Register the nine operator tools on ``server``, or only the three read tools and the three repository tools
-    when *read_only* (plus ``sova_propose_action`` when *conversation_id* is given).
+    """Register the nine operator tools on ``server``, or only the read tools and repository tools when *read_only*.
 
-    Args:
-        server: The MCPServer to register tools on.
-        project_dir: If provided, tools act on this project and the ``project_dir`` parameter is checked against
-            it as the allowed root, as for the other SOVA tools.
-        transport: An httpx transport to use instead of a real socket (tests target the dashboard app with it).
-        read_only: Register only ``sova_status``, ``sova_pending``, ``sova_explain_issue`` and the repository tools
-            (``sova.mcp.repo``): the registration a conversation turn gets (``sova mcp serve --read-only``), so no
-            mutating tool exists to be called.
-        conversation_id: With *read_only*, also register ``sova_propose_action``, which stores a proposal on this
-            conversation and executes nothing. Bound here, never a tool argument, so a turn cannot reach another
-            conversation.
-
-    Raises:
-        ValueError: *conversation_id* without *read_only*, or not a positive id.
+    *project_dir* is the project the tools act on and the allowed root of their ``project_dir`` parameter. *transport*
+    replaces the real socket in tests. *read_only* is the registration a conversation turn gets
+    (``sova mcp serve --read-only``): no mutating tool exists to be called. *conversation_id* (with *read_only* only,
+    else ValueError) also registers ``sova_propose_action``, which stores a proposal and executes nothing. It is bound
+    here, never a tool argument, so a turn cannot reach another conversation.
     """
     if conversation_id is not None and (not read_only or conversation_id <= 0):
         raise ValueError("A conversation binding needs the read-only registration and a positive conversation id")

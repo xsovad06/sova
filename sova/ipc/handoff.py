@@ -1,10 +1,5 @@
 """Handoff protocol for inter-agent context passing.
 
-Agents are ephemeral: they spawn, work, write a handoff, and die.
-The handoff carries enough context for a fresh agent to pick up
-without re-reading the entire codebase.
-
-Two handoff types:
 - AgentHandoff: DB-backed, used by orchestrator/scheduler for history.
 - DashboardHandoff: file-based, used by dashboard for actionable UI panels.
 """
@@ -159,12 +154,9 @@ def _parse_present(path: Path) -> DashboardHandoff | None:
 def read_handoff_file(project_dir: Path, issue: str | None = None) -> DashboardHandoff | None:
     """Read a DashboardHandoff for a specific issue, or the most recent one. None when there is none.
 
-    With issue: reads handoff-{issue}.json directly.
-    Without issue: finds the most recently modified per-issue file,
-    falling back to the legacy handoff.json.
-
-    Raises :class:`UnreadableHandoffError` when that file is there but cannot be used. An unreadable legacy file
-    never counts for an issue: the runs without one share it, so it does not say whose handoff it was.
+    Without an issue, the legacy handoff.json is read only when there is no per-issue file. Raises
+    :class:`UnreadableHandoffError` when the file is there but cannot be used. An unreadable legacy file never counts
+    for an issue: the runs without one share it, so it does not say whose handoff it was.
     """
     cdir = _control_dir(project_dir)
     if not cdir.exists():
@@ -212,12 +204,10 @@ def handoff_findings(handoff: DashboardHandoff) -> list[dict]:
 def read_pr_handoff(
     project_dir: Path, pr_number: int, *, sources: Iterable[str] | None = None
 ) -> DashboardHandoff | None:
-    """The most recently written handoff file that names *pr_number* (and, with *sources*, that one of those
-    roles wrote), or None.
+    """The newest handoff file that names *pr_number*, written by one of *sources* when given, or None.
 
-    For a caller that knows the PR but not the issue (``sova finish-address``): a handoff for another PR, or one
-    naming no PR, is never read as this PR's. *sources* lets a reader of the reviewer's findings skip a newer
-    handoff another role wrote for the same PR (the developer's, after an address cycle) and keep looking.
+    For a caller that knows the PR but not the issue (``sova finish-address``). *sources* lets a reader of the
+    reviewer's findings skip a newer handoff the developer wrote for the same PR.
     """
     cdir = _control_dir(project_dir)
     if not cdir.exists():
@@ -239,13 +229,12 @@ def read_owned_handoff(
 ) -> tuple[DashboardHandoff, dict[str, Any]] | None:
     """Read the handoff *issue* owns, with the raw file contents that identify that version of it.
 
-    With an issue: its own file, or the legacy ``handoff.json`` when that names the issue, as
-    ``read_handoff_file()`` does. Without one: only the legacy ``handoff.json``, and only while it names no
-    issue and carries *pr_number*. Every PR-only handoff shares that one file, so a PR-only run for PR 7 must not
-    read, run and clear the handoff PR 9's run wrote. Unlike ``read_handoff_file(issue=None)`` this never falls
-    through to the newest per-issue file, so an issue-less run cannot act on, or clear, another issue's handoff.
-    The raw dict lets a caller clear exactly this version later and leave a replacement written in the meantime
-    pending.
+    With an issue: its own file, or the legacy ``handoff.json`` when that names the issue. Without one: only the legacy
+    file, and only while it names no issue and carries *pr_number*. Every PR-only handoff shares that one file, so a run
+    for PR 7 must not read, run and clear PR 9's. Unlike ``read_handoff_file(issue=None)`` this never falls through to
+    the newest per-issue file.
+
+    The raw dict lets a caller clear exactly this version later and leave a replacement written meanwhile pending.
     """
     cdir = _control_dir(project_dir)
     key = normalize_issue(issue)
@@ -320,13 +309,12 @@ def record_closing_summary(
 ) -> Path:
     """Merge a command's closing one-line ``summary`` into its handoff file, creating one when there is none.
 
-    The run history shows ``details.summary`` as the run's result, and ``details.merged`` (when given) says whether
-    an Integrate run merged. The file keeps everything else it holds (``next_actions``, ``status``, the reviewer's
-    findings), so a next action already there survives, unless *merged* is true: nothing is left to act on then, so
-    the handoff becomes ``completed`` with no next actions, unless the issue's file names another PR: that one
-    takes ``details.summary`` only, keeps its own top-level ``summary``, and a warning is logged. A keyed file may
-    start from the legacy ``handoff.json`` when ``is_handoff_of()`` this target. Raises
-    ``ClosingSummaryError`` for a bad argument or a file that belongs to another issue or PR.
+    The run history shows ``details.summary`` as the run's result; ``details.merged`` keeps *merged* when it is given.
+    The file keeps everything else it holds, so a next action already there survives, unless *merged* is true: nothing
+    is left to act on then, so the handoff becomes ``completed`` with no next actions. An issue's file that names
+    another PR takes ``details.summary`` only, whatever *merged* says. A keyed file may start from the legacy
+    ``handoff.json`` when ``is_handoff_of()`` this target. Raises ``ClosingSummaryError`` for a bad argument, a file
+    that belongs to another issue, or, without an issue, one that belongs to another PR.
     """
     issue = normalize_issue(issue)
     if issue and not _SAFE_ISSUE_RE.fullmatch(issue):
@@ -425,17 +413,13 @@ def _short_error(exc: Exception) -> str:
 def _read_json_object(path: Path) -> dict[str, Any] | None:
     """Parse *path* as a JSON object, or log it as unreadable and return None.
 
-    A file that is valid JSON but not an object (``[]``, ``"x"``, ``1``, ``null``) is
-    unreadable too: every consumer indexes the result by key, so returning it would
-    turn one corrupt file into an ``AttributeError`` for the whole poll.
+    JSON that is not an object is unreadable too: consumers index it by key, so one corrupt file would raise for the
+    whole poll. A file that vanished since the directory listing is not: it returns None without a warning (the
+    auto-handoff clears a handoff before it spawns the next agent), so callers that list unreadable paths check
+    ``path.exists()`` first.
 
-    A file that vanished between a directory listing and this read is not unreadable: the
-    auto-handoff clears a handoff before it spawns the next agent, so that race is normal.
-    It returns None without a warning, and callers that list unreadable paths check
-    ``path.exists()`` before reporting one.
-
-    A merged PR's handoff that still awaits action (an older version's closing summary kept the status) is returned
-    as ``completed`` with no next actions, for every reader alike; the file is not rewritten.
+    A merged PR's handoff that still awaits action (written by an older version) is returned as ``completed`` with no
+    next actions; the file is not rewritten.
     """
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -456,14 +440,9 @@ def _read_json_object(path: Path) -> dict[str, Any] | None:
 def read_handoff_json(path: Path) -> dict[str, Any] | None:
     """Read a handoff file as a plain dict, or return None (and log once per version) when unreadable.
 
-    This is the dashboard's reader and checks only that the file is a JSON object. It
-    deliberately does not validate ``DashboardHandoff``: the dashboard renders legacy shapes
-    too (an action keyed by ``action`` rather than ``id``, a file with no ``summary``).
-    ``_parse_handoff()`` is the pipeline's reader and also checks the schema, so a file this
-    function accepts can still be one the pipeline has warned about. A success here therefore
-    drops a warned-version entry only once the file has changed since it was recorded;
-    clearing the entry of the unchanged version would let the pipeline's next read warn again,
-    and in the combined server process the two readers alternate on every poll.
+    Checks only for a JSON object: the dashboard also renders legacy shapes that ``_parse_handoff()`` warns about. A
+    success here keeps the warned-version entry of an unchanged file, or the two readers would take turns warning again
+    (docs/handoff-protocol.md).
     """
     data = _read_json_object(path)
     if data is not None:

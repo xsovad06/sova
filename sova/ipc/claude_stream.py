@@ -1,16 +1,14 @@
 """Readable output lines from Claude Code ``stream-json`` events.
 
-Both consumers of the Claude CLI stream (the dashboard's agent output reader and
-``ClaudeCodeRuntime.parse_output()`` for pipeline runs) turn an event into display
-lines with ``claude_event_lines()``, so a tool call looks the same in both.
+The dashboard's agent output reader and ``ClaudeCodeRuntime.parse_output()`` both use ``claude_event_lines()``, so a
+tool call looks the same in both.
 
-A line's kind is told by its text alone: a tool call starts with ``[Name]`` and an errored tool result with
-``[tool error]``, and a text block is one row that may span several lines. A renderer that styles by prefix
-must treat agent prose that happens to start with ``[`` as text, so it matches these two forms only.
+A line's kind is told by its text alone: a tool call starts with ``[Name]``, an errored tool result with
+``[tool error]``, and a text block is one row that may span several lines. A renderer that styles by prefix must match
+these two forms only, since agent prose can start with ``[`` too.
 
-The real event shape nests blocks under ``message.content``: an ``assistant`` event
-carries ``text`` and ``tool_use`` blocks, and a ``user`` event carries the
-``tool_result`` blocks answering them.
+Blocks are nested under ``message.content``: ``text`` and ``tool_use`` in an ``assistant`` event, the ``tool_result``
+blocks answering them in a ``user`` event.
 """
 
 from __future__ import annotations

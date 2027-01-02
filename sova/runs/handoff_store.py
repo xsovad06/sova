@@ -1,10 +1,7 @@
-"""Handoff file management for the dashboard.
+"""Handoff file management for the dashboard: reads, archives and clears the handoffs agents write.
 
-Reads, archives, and clears the file-based handoff that agents write
-to `.claude/agent-control/handoff.json`. The dashboard polls this file
-to render action panels.
-
-Supports multi-project mode via project context or set_project_dir().
+They are files in `.claude/agent-control/`, which the dashboard polls to render action panels
+(docs/handoff-protocol.md). The project is the request's, else the one of set_project_dir().
 """
 
 from __future__ import annotations
@@ -120,16 +117,12 @@ def get_all_handoffs(
 ) -> list[dict]:
     """Return all active handoff files as dicts.
 
-    When *unreadable_out* is given, the path of every candidate that failed
-    to parse is appended to it, so a caller can surface those separately
-    (e.g. as a warning on the agents page) without a second file-read pass.
-    A candidate that vanished after the listing (archived or cleared mid-poll) is skipped,
-    not reported: it was not corrupt, it was handled.
+    *unreadable_out* collects the paths that failed to parse, so a caller can report them without a second read. One
+    that vanished after the listing was handled, not corrupt, and is skipped.
 
-    The dashboard renders any JSON object, legacy shapes included, so such a file is still
-    returned. *schema_invalid_out* collects the paths of the returned files that fail
-    ``DashboardHandoff`` validation: the supervisor and the auto-handoff read through the
-    pipeline reader, which skips them, so the page must not present them as healthy.
+    Any JSON object is returned, legacy shapes included. *schema_invalid_out* collects those that fail
+    ``DashboardHandoff`` validation: the supervisor and the auto-handoff skip them, so the page must not present them as
+    healthy.
     """
     cdir = _control_dir(project_dir)
     if not cdir.exists():
@@ -323,10 +316,9 @@ def archive_read_handoff(project_dir: Path | None, issue: str | None, *, expecte
 def write_handoff_if_absent(project_dir: Path, handoff: DashboardHandoff) -> bool:
     """Write *handoff* to its file only while no handoff file is there; True when this call wrote it.
 
-    For a caller that cleared a handoff, awaited something, and now puts a copy back: a handoff written for the
-    issue in the meantime is newer and must not be overwritten. The check and the write are one step: the content
-    goes to a temp file, which is hard-linked to the destination, and the link fails when the destination exists.
-    A reader sees no file or the complete one, never a partial write.
+    For a caller that cleared a handoff, awaited something and now puts a copy back: one written for the issue meanwhile
+    is newer. Check and write are one step: the content goes to a temp file, which is hard-linked to the destination,
+    and the link fails when that exists. A reader never sees a partial write.
     """
     cdir = _control_dir(project_dir)
     cdir.mkdir(parents=True, exist_ok=True)
@@ -363,10 +355,8 @@ def _remove_files(files: list[Path]) -> bool:
 def _same_version(data: dict | None, expected: dict) -> bool:
     """Whether the on-disk *data* is the handoff version *expected* was read from.
 
-    Every key the file holds must carry the same value in *expected*. Keys only *expected* has are ignored: a
-    reader may have annotated its copy (``age_seconds`` and the like) after the read, and that must not make the
-    version look replaced. A replacement written since the read differs in a key of its own (``created_at`` at
-    least), so it still fails the match.
+    Every key of the file must match. Keys only *expected* has are ignored, since a reader may have annotated its copy
+    (``age_seconds``); a real replacement differs in a key of its own (``created_at`` at least).
     """
     return data is not None and all(k in expected and expected[k] == v for k, v in data.items())
 
@@ -400,11 +390,10 @@ def clear_handoff(
 ) -> bool:
     """Archive and remove the handoff of one issue, or of one PR that has none; returns whether a file was removed.
 
-    An empty or ``None`` issue (or one that is only ``#`` and whitespace) with no *pr_number* clears nothing: a
-    caller whose issue did not resolve must not wipe every other issue's pending handoff. ``clear_all_handoffs()``
-    is the one way to clear everything. *pr_number* never clears a handoff that names an issue, and giving both
-    raises ``ValueError``. With *expected*, only a file whose contents still equal it is cleared; a target can have
-    two files, so a caller that read both (``get_target_handoffs()``) passes both.
+    An empty issue with no *pr_number* clears nothing: a caller whose issue did not resolve must not wipe every pending
+    handoff, and ``clear_all_handoffs()`` is the one way to do that. *pr_number* never clears a handoff that names an
+    issue, and giving both raises ``ValueError``. With *expected*, only a file whose contents still equal it is cleared;
+    a target can have two files, so pass both (docs/architecture/handoff-clear-needs-key.md).
     """
     key = normalize_issue(issue)
     if not key and pr_number is None:
@@ -559,12 +548,10 @@ def _refusal_codes() -> frozenset[str]:
 
 
 def _failure_outcome(result: dict) -> ActionResult:
-    """The outcome of an unsuccessful start: INVALID_INPUT for a command or argument start_command() rejects, REFUSED
-    for a known conflict code, FAILED for anything else.
+    """The outcome of an unsuccessful start: INVALID_INPUT, REFUSED for a known conflict code, FAILED for anything else.
 
-    REFUSED (HTTP 409) tells the client to retry later, so it is opt-in: an uncoded or unknown error (a broken run
-    record or spawn, a worktree that could not be resolved, an unsupported model) would fail again the same way.
-    INVALID_INPUT (HTTP 400) is the same refusal ``POST /agents/command`` answers with 400 for the same input.
+    REFUSED (HTTP 409) tells the client to retry later, so it is opt-in: an uncoded error would fail again the same way.
+    INVALID_INPUT (HTTP 400) is a command or argument start_command() rejects, as ``POST /agents/command`` answers it.
     """
     from sova.runs.lifecycle import COMMAND_INPUT_ERRORS
 
@@ -623,10 +610,9 @@ async def _execute_spec_action(action_id: str, issue: str) -> ActionResult | Non
 def _clear_executed_handoff(handoff: dict, versions: list[dict]) -> None:
     """Clear the handoff an action was started from, after the start succeeded.
 
-    A file-backed handoff is cleared by its own key: its issue, or the PR of a PR-only handoff, so no other
-    pending handoff is touched. *versions* are the handoffs of that key as they were read before the start: each of
-    its files goes only while it still holds one of them. A synthesized one has no file, and only its synthesis
-    cache is dropped. A failed clear is logged, not raised: the run is already underway.
+    By its own key (its issue, or the PR of a PR-only one), so no other pending handoff is touched. *versions* are the
+    handoffs of that key as read before the start: a file goes only while it still holds one of them. A synthesized
+    handoff has no file, only a cache. A failed clear is logged, since the run is already underway.
     """
     issue = normalize_issue(handoff.get("issue"))
     pr = handoff.get("pr_number")
@@ -725,15 +711,12 @@ def _in_flight_key(handoff: dict) -> tuple[str, str]:
 async def execute_action(action_id: str, issue: str | None = None) -> ActionResult:
     """Execute one action of a pending handoff and clear that handoff only once the start succeeded.
 
-    ``issue`` names the handoff's issue, or ``pr:N`` for the handoff that carries PR N. The two never mix: an
-    issue ref matches by issue only, and ``pr:N`` by PR only, so it also finds an issue-backed handoff for that PR
-    (the PR is the same work). A ``pr:`` ref whose number is not a plain integer matches nothing.
+    ``issue`` names the handoff's issue, or ``pr:N`` the handoff that carries PR N. The two never mix, but ``pr:N`` also
+    finds an issue-backed handoff for that PR, which is the same work. A ``pr:`` ref that is no plain integer matches
+    nothing.
 
     File-backed handoffs are searched first, then the synthesized (PR state) one, then the spec actions of an
-    awaiting_approval run. A refused or failed start leaves the handoff pending, so the same action can be retried:
-    REFUSED is a conflict with current state (no free slot, a start of the same handoff already in flight),
-    INVALID_INPUT a command name or argument outside what start_command() accepts, FAILED anything else (a broken
-    run record or spawn, an uncoded error).
+    awaiting_approval run. A refused or failed start leaves the handoff pending, so the action can be retried.
     """
     not_found = ActionResult(ActionOutcome.NOT_FOUND, detail=f"Action '{action_id}' not found in any handoff")
     ref = _parse_ref(issue)
@@ -776,12 +759,9 @@ async def execute_action(action_id: str, issue: str | None = None) -> ActionResu
 async def read_handoff(issue: str | None) -> HandoffResponse:
     """Read active handoff files, optionally filtered by issue, as ``GET /handoff`` returns them.
 
-    ``unreadable_handoffs`` lists the files that could not be parsed. ``schema_invalid_handoffs``
-    lists the files that parse as JSON objects, and are still returned in ``handoffs`` because the
-    dashboard renders legacy shapes, but fail ``DashboardHandoff`` validation: the supervisor and the
-    auto-handoff skip them, so they must not look healthy. Without ``issue`` both cover the whole
-    project; with ``issue`` they are narrowed to that issue's own file and the legacy shared
-    ``handoff.json``, so another issue's corrupt file is not reported as this one's.
+    ``schema_invalid_handoffs`` are still in ``handoffs``, because the dashboard renders legacy shapes, but the
+    supervisor and the auto-handoff skip them. With ``issue``, this list and ``unreadable_handoffs`` are narrowed to
+    that issue's own file and the legacy shared one, so another issue's corrupt file is not reported as this one's.
     """
     unreadable: list[str] = []
     schema_invalid: list[str] = []

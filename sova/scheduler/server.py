@@ -58,18 +58,14 @@ _PORT_PROBE_TIMEOUT_SECONDS = 1.0
 # The health payload's push report is bounded like the database probe beside it.
 _PUSH_REPORT_TIMEOUT_SECONDS = 2.0
 
-# /api/health reports "degraded" once the watch loop's last completed scan is
-# older than this multiple of the idle poll interval (the longest interval
-# the loop is expected to ever sleep between scans). Three, not one, so a
-# single slow or retried cycle is not reported as a stall.
+# /api/health reports "degraded" once the last completed scan is older than this many idle poll intervals, the longest
+# the loop sleeps. Three, so a single slow or retried cycle is not a stall.
 _STALE_SCAN_MULTIPLIER = 3
 
-# A single-project server whose scheduler is enabled reports "degraded" when its watch loop is absent this long
-# after ``_start_scheduler()``. The loop task creates ``WatchLoop`` on its first turn, so the window only has to
-# cover that gap; it keeps the very first health probes from flapping. Fixed rather than derived from the
-# never-scanned window (``_STALE_SCAN_MULTIPLIER * watch.interval_idle``): that one waits out a whole idle poll
-# interval, often minutes, while a loop that never got created is wrong within one event-loop turn, so tying the
-# two together would hide a missing loop for as long as the operator's idle interval.
+# A single-project server with its scheduler enabled reports "degraded" when the watch loop is absent this long after
+# ``_start_scheduler()``; the wait only keeps the first health probes from flapping. Not derived from
+# ``watch.interval_idle``: a loop that never got created is wrong within one event-loop turn, and tying the two would
+# hide it for minutes.
 _SCHEDULER_START_GRACE_SECONDS = 30.0
 
 
@@ -137,13 +133,9 @@ async def query_digest_stats(session: AsyncSession, cutoff: datetime) -> tuple[i
 
 
 class SOVAServer:
-    """Combined dashboard + scheduler daemon.
+    """Combined dashboard + scheduler daemon, started by ``sova server start``.
 
-    ``sova server start`` creates an instance and calls ``run()``,
-    which starts the FastAPI dashboard and, when ``multi_project`` is
-    ``False``, the single-project watch loop.  In multi-project mode
-    the watch loop is skipped (supervisor daemons are started by the
-    dashboard lifespan instead).
+    In multi-project mode there is no watch loop: the dashboard lifespan starts the supervisor daemons instead.
     """
 
     def __init__(
@@ -383,10 +375,9 @@ class SOVAServer:
     async def _probe_project_databases(self) -> dict[str, str]:
         """Hub only: probe every registered project's database, keyed by slug ("ok" or "unreachable").
 
-        A registered directory that no longer exists, or exists without a ``.claude/``, is "unreachable" without a
-        probe, since opening its database would create files there; each such slug is logged once per process.
-        Empty when no project is registered (and when the registry cannot be read, which ``registry_readable()``
-        reports separately).
+        A directory that no longer exists, or has no ``.claude/``, is "unreachable" without a probe, since opening its
+        database would create files there; each such slug is logged once per process. Empty when no project is
+        registered or the registry cannot be read (``registry_readable()``).
         """
         from sova.config.registry import list_projects
         from sova.db.health import check_db_health
@@ -427,14 +418,11 @@ class SOVAServer:
     async def _get_health_check(self) -> dict:
         """Get general health check status.
 
-        ``status`` is "degraded" when the watch loop has stalled, crashed or is missing (single-project, scheduler
-        enabled), or a database probe fails. On the hub ``databases`` carries one probe per registered project, and
-        ``database`` is "ok" only when every one of them is. A hub with no registered project has no database of
-        its own to probe, so it reports "ok" without opening one: the start directory (the home directory by
-        default) is not a project, and probing it would create a database there. A hub whose registry file exists
-        but cannot be read reports ``registry: "unreadable"`` and "degraded", since it cannot know its projects.
-        The hub also reports its background daemons, per project under ``projects`` and its own under
-        ``hub_daemons``, and is "degraded" while one of them is stalled.
+        "degraded" when the watch loop has stalled, crashed or is missing (single-project, scheduler enabled), a
+        database probe fails, a hub daemon is stalled (``projects``, ``hub_daemons``), or the hub's registry cannot be
+        read, since it then cannot know its projects. On the hub ``databases`` holds one probe per project and
+        ``database`` is "ok" only when every one is. A hub with no registered project reports "ok" without a probe: its
+        start directory is no project, and probing it would create a database there.
         """
         from sova.config.registry import registry_readable
 
@@ -482,14 +470,12 @@ class SOVAServer:
         return body
 
     async def _bounded_push_report(self) -> dict:
-        """``_push_report()`` off the event loop and bounded like the database probe, so a locked project database
-        (``load_config()`` may read it on a cache miss) never stalls the health endpoint a service manager polls.
+        """``_push_report()`` off the event loop and bounded, so a locked database never stalls the health endpoint.
 
-        A stalled worker thread cannot be cancelled, so at most one runs at a time: while it is still going, a
-        later poll waits on the same one (never starting another, which would fill the default executor) and, on a
-        timeout, answers the last report it has with ``"stale": true`` added, so a monitor can tell it from a fresh one
-        (a fresh report carries no ``stale`` key). An unexpected failure reports no project rather than failing the
-        probe."""
+        A stalled worker thread cannot be cancelled, so at most one runs at a time: a later poll waits on the same one
+        (another would fill the default executor) and, on a timeout, answers the last report with ``"stale": true``; a
+        fresh report carries no such key. An unexpected failure reports no project rather than failing the probe.
+        """
         task = self._push_report_task
         if task is None or task.done():
             task = asyncio.ensure_future(asyncio.to_thread(self._push_report))
@@ -509,12 +495,10 @@ class SOVAServer:
     def _push_report(self) -> dict:
         """Each project's ntfy delivery state (``sova.ipc.notifications.push_status``), never graded into ``status``.
 
-        One shape in both modes, ``{"projects": {name: entry}}``: the hub keys each registered project by slug,
-        skipping a directory without ``.claude/`` (``databases`` already reports it); a single-project server keys
-        its one project by directory name. A project whose config does not load is still reported, with
-        ``configured: null``, so an ongoing push outage stays visible. An unreadable registry reports no project
-        (``registry`` already says so). The config is read fresh, so ``configured`` follows a settings change
-        without a restart.
+        ``{"projects": {name: entry}}`` in both modes: keyed by slug on the hub, by directory name on a single-project
+        server. A directory without ``.claude/`` is skipped (``databases`` reports it). A project whose config does not
+        load is still reported, with ``configured: null``, so an ongoing push outage stays visible. The config is read
+        fresh, so ``configured`` follows a settings change without a restart.
         """
         from sova.config.registry import list_projects
         from sova.ipc.notifications import push_status
@@ -563,25 +547,13 @@ class SOVAServer:
     def _compute_health_status(self, *, daemon_stalled: bool = False) -> str:
         """Report "degraded" once the watch loop has died or its last scan has gone stale, or a hub daemon has stalled.
 
-        A dead loop (``_scheduler_dead()``) is "degraded" whatever its last scan said.
+        A loop that is mid-task reports "ok": ``WatchLoop.run()`` awaits the run inline, and a developer pipeline takes
+        far longer than ``watch.interval_idle``, so a frozen ``last_scan_at`` means busy, not wedged.
 
-        A loop that is mid-task reports "ok". ``WatchLoop.run()`` awaits
-        ``process_task()`` inline, and a developer pipeline routinely runs far
-        longer than ``watch.interval_idle``, so a frozen ``last_scan_at``
-        during a run means busy, not wedged.
-
-        A loop that has never completed a scan reports "ok" only within the
-        same staleness window applied below, counted from this process's own
-        start time: a loop that just started, or is disabled/not running in
-        this process, hasn't had a chance to scan yet. Past that window with
-        still no ``last_scan_at``, "ok" would hide a loop whose ``scan()``
-        has been failing (e.g. on a persistent ``AdapterError``) on every
-        attempt since startup and never getting far enough to record one.
-
-        An unusable ``last_scan_at`` reports "ok" too: both ``ValueError``
-        (an unparseable string) and ``TypeError`` (a non-string value, or a
-        naive timestamp reaching the subtraction) are caught, so a health
-        probe never turns into a 500.
+        One that has never completed a scan reports "ok" only within the staleness window (``_STALE_SCAN_MULTIPLIER``
+        times ``watch.interval_idle``), counted from the process start: past it, "ok" would hide a ``scan()`` that has
+        failed on every attempt. An unusable ``last_scan_at`` reports "ok" too, so a health probe never turns into a
+        500.
         """
         if daemon_stalled or self._scheduler_dead():
             return "degraded"
@@ -609,10 +581,9 @@ class SOVAServer:
     def _announce_ready(self) -> asyncio.Task[None] | None:
         """Hook the process into its service manager once the lifespan startup is complete.
 
-        Installs the SIGHUP log-reopen handler and, only when systemd configured a watchdog, starts the
-        task that pings it while the process is live (see ``_is_live``). Returns that task. ``READY=1`` is not sent
-        here: uvicorn binds its listening socket after the lifespan startup, so ``run()`` sends it from
-        ``_ReadyNotifyingServer`` once the port is actually accepting connections.
+        Installs the SIGHUP log-reopen handler and, when systemd configured a watchdog, starts and returns the task that
+        pings it (see ``_is_live``). ``READY=1`` is not sent here: uvicorn binds its socket after the lifespan startup,
+        so ``run()`` sends it from ``_ReadyNotifyingServer``.
         """
         if is_service_managed():
             service.install_sighup_handler(asyncio.get_running_loop())
@@ -624,11 +595,9 @@ class SOVAServer:
     async def _is_live(self) -> bool:
         """Process liveness for the watchdog: True whenever the event loop gets to run this coroutine.
 
-        Deliberately neither the ``/api/health`` predicate nor the database probe. The watch loop goes "degraded"
-        when a tracker outage or an expired token stalls its scans, and an unreachable database (a PostgreSQL
-        outage, a locked SQLite file) is just as external. A restart fixes none of them, so gating pings on
-        them would restart the server in a loop. Those states surface through ``/api/health``'s 503; the
-        watchdog exists to catch a wedged process, which stops answering here at all.
+        Deliberately neither the ``/api/health`` predicate nor the database probe: a tracker outage, an expired token or
+        an unreachable database is external and no restart fixes it, so gating pings on them would restart the server in
+        a loop. The watchdog exists to catch a wedged process, which never gets here.
         """
         return True
 
@@ -694,27 +663,20 @@ class SOVAServer:
         app = self.create_app()
         self._write_pid_file()
 
-        # Populate get_git_sha()'s cache here, in sync context, before the event
-        # loop exists: /api/health reads it from an async handler, and the probe
-        # is a blocking subprocess.run() with a 2s timeout. Warmed once up front
-        # it never runs on the loop; skipped, the first health request (often a
-        # liveness probe) would be the one that pays for it.
+        # Fill get_git_sha()'s cache before the event loop exists: the probe is a blocking subprocess with a 2s timeout,
+        # and /api/health reads it from an async handler.
         get_git_sha()
 
-        # Under a service manager only (it set a log env var): SIGHUP terminates a process by default, and
-        # the loop handler only exists between the lifespan's startup and shutdown, so a rotation landing
-        # outside it is dropped, not fatal. An interactive server keeps the default, so closing its
-        # terminal still stops it.
+        # Only under a service manager: SIGHUP ends a process by default, and the loop's handler exists only between the
+        # lifespan's startup and shutdown, so a log rotation outside it is ignored here. An interactive server keeps the
+        # default, so closing its terminal still stops it.
         managed = is_service_managed()
         if managed:
             service.ignore_sighup()
         try:
-            # access_log=False: this process runs indefinitely as a service, and the
-            # dashboard's own JS polling plus /api/scheduler/* and /api/health probes
-            # would otherwise write an access-log line per poll forever, growing
-            # journald/log files unbounded. Application logs (setup_logging's rotating
-            # file handler) are unaffected. log_config=None: uvicorn's own messages go through SOVA's readable
-            # console, which the lifespan sets up, not through a second format.
+            # access_log=False: this process runs as a service, and every dashboard poll and health probe would write a
+            # line forever. log_config=None: uvicorn's own messages go through SOVA's readable console, which the
+            # lifespan sets up.
             config = uvicorn.Config(
                 app, host=self.host, port=self.port, log_level="info", access_log=False, log_config=None
             )
@@ -768,15 +730,12 @@ def resolve_multi_mode(project: Path | None, multi: bool | None = None) -> bool:
 def _resolve_default_pid_path(project_dir: Path | None = None) -> Path:
     """Derive the default PID file path: the project's own when ``project_dir`` is given, else the global one.
 
-    A project with a ``.claude/`` keeps ``<project>/.claude/sova-server.pid``. One without it gets a file in
-    the global directory keyed by a hash of its path, so a single-project server never shares the
-    multi-project file and never creates a ``.claude/`` in a directory that is not a SOVA project (a start
-    from a subdirectory or a scratch directory). The key is the directory itself, not an ancestor:
-    ``load_config()`` and the database are keyed on the exact directory too, so ``proj/src`` and ``proj``
-    are different projects.
+    A project with a ``.claude/`` keeps the file in it. One without gets a file in the global directory keyed by a hash
+    of its path, so a single-project server never shares the multi-project file and never creates a ``.claude/`` in a
+    directory that is no SOVA project. The key is the exact directory, as for ``load_config()`` and the database:
+    ``proj/src`` and ``proj`` are different projects.
 
-    Pure: it creates nothing, so a read-only lookup (``status``, ``stop``) works when the global
-    directory is absent or ``HOME`` is read-only. ``SOVAServer._write_pid_file`` creates the directory.
+    Creates nothing, so ``status`` and ``stop`` work when the global directory is absent or ``HOME`` is read-only.
     """
     if project_dir is not None:
         claude_dir = project_dir / _PROJECT_STATE_DIR
@@ -827,10 +786,8 @@ def read_pid_file(
     except (ValueError, OSError):
         return None
 
-    # Reject non-positive PIDs: os.kill(0, ...) targets the caller's own
-    # process group and os.kill(-1, ...) targets every process the caller
-    # owns, so a corrupt PID file containing 0 or a negative value must
-    # never reach a signal call.
+    # os.kill(0, ...) targets the caller's own process group and os.kill(-1, ...) every process it owns, so a corrupt
+    # PID file holding 0 or a negative value must never reach a signal call.
     if pid <= 0:
         return None
 
@@ -854,12 +811,10 @@ def locate_running_server(
 ) -> tuple[bool, int | None]:
     """Find the live server's PID in the PID file for ``multi``, then (with ``fallback``) the other mode's.
 
-    Returns ``(mode, pid)`` where ``mode`` is the multi-project flag of the server that was found,
-    or ``multi`` itself when no PID file holds a live process. ``fallback`` is for a mode the caller
-    inferred rather than named: it covers a server started from another directory or with other
-    ``--project`` arguments. A destructive caller (``stop``, ``restart``) that named ``--project`` or
-    ``--multi/--no-multi`` passes ``fallback=False``, so it never reaches (and never stops) a server it did
-    not address. ``start`` always passes ``fallback=True``, since refusing to start stops nothing.
+    Returns ``(mode, pid)``; ``mode`` is the one the server was found in, or ``multi`` when none runs. ``fallback`` is
+    for a mode the caller inferred rather than named. A destructive caller (``stop``, ``restart``) that named
+    ``--project`` or ``--multi/--no-multi`` passes False, so it never stops a server it did not address. ``start``
+    always passes True, since refusing to start stops nothing.
     """
     for candidate in (multi, not multi) if fallback else (multi,):
         pid = read_pid_file(config, project_dir=pid_scope_dir(project_dir, candidate))
@@ -887,12 +842,8 @@ def _wait_for_pid_death(pid: int, timeout: float, poll_interval: float = _POLL_I
 class StopResult(str, Enum):
     """Outcome of a stop_server() attempt.
 
-    A plain bool cannot distinguish "nothing to stop" from "tried and
-    failed": both collapsed to False, so a process that hung after already
-    closing its listening socket (the #996 scenario) was reported as
-    "not running" by callers that fell back to a port probe to tell the
-    two apart. FAILED means the process may still be alive even though it
-    is no longer listening; callers must never treat it as NOT_RUNNING.
+    FAILED means the process may still be alive although it no longer listens: callers must never treat it as
+    NOT_RUNNING, which a bool could not tell apart.
     """
 
     STOPPED = "stopped"
@@ -905,16 +856,10 @@ def stop_server(
     *,
     project_dir: Path | None = None,
 ) -> StopResult:
-    """Stop the running server process, confirming it actually exits.
+    """Stop the running server process: SIGTERM, then SIGKILL after ``_SIGTERM_TIMEOUT_SECONDS``.
 
-    Sends SIGTERM and waits for the process to die. If it is still alive
-    after ``_SIGTERM_TIMEOUT_SECONDS``, escalates to SIGKILL and waits again.
-    The PID file is removed only once termination is confirmed.
-
-    Returns ``StopResult.STOPPED`` once termination is confirmed,
-    ``StopResult.NOT_RUNNING`` when there is no live PID to signal, and
-    ``StopResult.FAILED`` when a signal could not be delivered or the
-    process survived both SIGTERM and SIGKILL within their timeouts.
+    The PID file is removed only once termination is confirmed (``STOPPED``). ``NOT_RUNNING`` means there is no live PID
+    to signal, ``FAILED`` that a signal could not be delivered or the process survived both.
     """
     pid = read_pid_file(config, project_dir=project_dir)
     pid_path = _resolve_pid_path(config, project_dir)

@@ -1,15 +1,12 @@
-"""The machine-wide turn: one full check runs at a time per user account (issue #1749).
+"""The machine-wide turn: one full check runs at a time per user account (#1749).
 
-Two full test suites at once slow each other enough on a small machine to be killed at their timeout. Every
-full check a pipeline step runs therefore takes one kernel lock first (``fcntl.flock`` on
-``~/.config/sova/check-turn.lock``, beside the agent leases) and starts its own timeout only once it holds it.
+Two full test suites at once slow each other enough on a small machine to be killed at their timeout, so every full
+check takes one kernel lock first (``fcntl.flock`` on ``~/.config/sova/check-turn.lock``) and starts its own timeout
+only once it holds it (docs/testing-guidelines.md, "Running Tests").
 
-The kernel drops the lock when its holder exits, however it exits, so there is no stale lock to clean up. The
-file is never deleted: unlinking it would let two processes lock two different inodes. Python opens files
-close-on-exec, so no child inherits the lock and a leftover test process cannot keep the turn. Any waiter may win
-the next turn (there is no queue order); the caller's *max_wait* bounds the wait.
-
-The file's content describes the holder and is for display only: it never decides who holds the turn.
+The kernel drops the lock however its holder exits. Never delete the file: unlinking it would let two processes lock two
+different inodes. Python opens files close-on-exec, so a leftover test process cannot keep the turn. Its content
+describes the holder for display only and never decides who holds the turn.
 """
 
 from __future__ import annotations

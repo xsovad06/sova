@@ -1,14 +1,9 @@
 """Unified suitability classifier: tracker labels + local assessment + dependency graph.
 
-Single source of truth for whether an issue is fit for autonomous agent work.
-`DependencyGraph.get_ready_tasks()`, `queue_maintenance._discover_ready()`, and
-`check_human_involvement_gate()` all route through `assess_suitability()` so the
-three call sites agree on one classification instead of each re-deriving a
-slightly different subset of the exclusion rules.
-
-`rank_next_tasks()` orders the autonomous issues among them for the dashboard's
-"Up next" list, and `rank_and_count_next_tasks()` also counts the ones still
-waiting for a classification; both draw on the same candidate pool.
+The one answer to whether an issue is fit for autonomous agent work: the graph, the queue maintenance and the
+human-involvement gate all go through `assess_suitability()` (docs/architecture/suitability-one-classifier.md).
+`rank_next_tasks()` orders the autonomous ones for "Up next", and `rank_and_count_next_tasks()` also counts those that
+still need a classification, from the same candidates.
 """
 
 from __future__ import annotations
@@ -28,12 +23,8 @@ from sova.work.display import LANE_LABELS
 if TYPE_CHECKING:
     from sova.supervisor.dependency_graph import DependencyGraph
 
-# The three stored `task_assessments.suitability` values, pinned to their sole
-# writer (`sova/knowledge/assessments.py`, written by `sova assess set`/
-# `/find-task`) rather than duplicated as bare string literals: a rename on
-# that side would otherwise leave this module silently matching nothing, and
-# because every unmatched value falls through to `UNCLASSIFIED`, the failure
-# mode is fail-open (a local `human_only` record would stop blocking).
+# Pinned to their sole writer (`sova/knowledge/assessments.py`), never bare strings: after a rename there this module
+# would silently match nothing, and a local `human_only` record would stop blocking.
 _LOCAL_READY = SUITABILITY_SHORTHANDS["ready"]
 _LOCAL_INTERACTIVE = SUITABILITY_SHORTHANDS["interactive"]
 _LOCAL_HUMAN_ONLY = SUITABILITY_SHORTHANDS["human-only"]
@@ -75,12 +66,8 @@ class Suitability:
 def unsatisfied_dependencies(issue: int, graph: DependencyGraph | None) -> list[int] | None:
     """Return open non-epic dependency ids for `issue`, or None if dependency data is unavailable.
 
-    Epic dependencies are skipped: epics are tracking containers, not real
-    blockers. A dependency with no known task (missing reference) is treated
-    as blocking, matching the existing fail-closed `DependencyGraph` semantics.
-    The single implementation of this walk, shared by `assess_suitability()`
-    and `check_dependency_gate()` (`sova/supervisor/gates/dependency.py`), so
-    the epic-skip and missing-reference rules cannot drift between the two.
+    An epic is a tracking container, not a blocker; a missing reference blocks (fail-closed). The one walk shared by
+    `assess_suitability()` and `check_dependency_gate()`, so their rules cannot drift.
     """
     if graph is None or not graph.has_task(issue):
         return None
@@ -140,38 +127,16 @@ def assess_suitability(
 
     Precedence: epic > human > blocked > interactive > autonomous > unclassified.
 
-    `blocked` has two independent causes: an `agent:on-hold` label (a lead's
-    hold or the user's own unanswered question, which outranks `agent:ready`
-    and `agent:interactive-recommended` and is read even with
-    `consider_dependencies=False`) and an open dependency. Only the dependency
-    cause is live: it is derived from the graph, so it clears when the blocker
-    closes, whereas the label stays until a human removes it. A dependency is
-    a `## Dependencies` reference or a native tracker relationship; when the
-    graph could not read the latter (`relationships_unverified()`), the issue
-    is blocked with a `RELATIONSHIPS_UNVERIFIED` reason, never read as free.
-    An open native blocker in another repository (`external_blockers()`) blocks
-    it too, with a `CROSS_REPO_BLOCKER` reason naming it.
+    `blocked` has two causes. `agent:on-hold` outranks `agent:ready` and is read even with
+    `consider_dependencies=False`; it stays until a person removes it. An open dependency clears when the blocker
+    closes: a `## Dependencies` reference, a native tracker relationship, one the graph could not read (never read as
+    free), or a blocker in another repository.
 
-    A tracker label always wins over a conflicting `local_assessment` for
-    `agent:ready`/`agent:human-only`/`type: epic`: `agent:ready` clears a
-    conflicting local `human_only`/`interactive_recommended` record, and a
-    local `ready` record never overrides one of those three blocking labels.
-    The one exception is `agent:interactive-recommended`: since the
-    human-only check (label or local record) runs before the
-    interactive-recommended label is read, a local `human_only` record still
-    outranks that label and reports `mode="human"` with the local record as
-    the source, even though the label itself would also block. Both modes
-    block, so eligibility is unaffected either way; only the reported source
-    differs.
+    A tracker label wins over a conflicting `local_assessment`, in both directions. One exception changes only the
+    reported source: a local `human_only` record outranks `agent:interactive-recommended`, and both block.
 
-    `consider_dependencies=False` (the human-involvement gate's case: its
-    dependency counterpart is `check_dependency_gate`, and it has no graph of
-    its own) skips the dependency branch entirely rather than needing a
-    graph at all, so `graph` is irrelevant and never allocated or walked.
-    With `consider_dependencies=True` (the default), `graph=None`, or a graph
-    that doesn't contain `task`, means dependency data was supposed to
-    resolve and didn't, and fails closed to `blocked` rather than
-    `autonomous`.
+    `consider_dependencies=False` (the human-involvement gate) skips the dependencies, so `graph` is irrelevant.
+    Otherwise a missing graph, or one without `task`, fails closed to `blocked`, never to `autonomous`.
     """
     labels = task.labels
 
@@ -228,11 +193,10 @@ def suitability_payload(suitability: Suitability) -> dict:
 def issue_lane(task: Task, by_label: Suitability | None = None) -> SuitabilityMode | None:
     """The lane an open issue belongs in (`autonomous`, `interactive` or `human`), None for one that has none.
 
-    For placement and display only: it leaves dependencies out, so it never says an agent may start the issue.
-    An epic and a closed issue never have a lane. The human_only state is otherwise the human lane whatever the
-    labels say, on hold included, as on the board (`work_stage()`): a Jira status mapped to it sets no label. Any
-    other issue on hold or with no suitability label has none. A caller that already holds the task's
-    dependency-free classification passes it as `by_label`.
+    For display only: it leaves dependencies out, so it never says an agent may start the issue. An epic and a closed
+    issue have none. The human_only state is the human lane whatever the labels say, on hold included, since a Jira
+    status mapped to it sets no label. Any other issue on hold or without a suitability label has none. `by_label` is
+    the dependency-free classification a caller already holds.
     """
     if task.state == TaskState.DONE:
         return None
@@ -259,10 +223,9 @@ _NEXT_TASK_STATES: frozenset[TaskState] = frozenset({TaskState.TRIAGED, TaskStat
 class RankedTask:
     """One entry of the ranked "Up next" list.
 
-    `rank` is the 1-based position in the full ordering, so a limited result
-    still reports each entry's true place. `why` is the machine-readable
-    explanation: `priority:<level>`, `unblocks:<n>` (only when n > 0),
-    `phase:<n>` (only when the milestone parses) and `state:<state>`, in that order.
+    `rank` is the 1-based position in the full ordering, also in a limited result. `why` explains it:
+    `priority:<level>`, `unblocks:<n>` (only when n > 0), `phase:<n>` (only when the milestone parses) and
+    `state:<state>`, in that order.
     """
 
     task: Task
@@ -281,11 +244,9 @@ def _candidates(
 ) -> Iterator[tuple[int, Task, Suitability]]:
     """Yield `(issue id, task, suitability)` for every issue that could be picked up next.
 
-    The one candidate pool behind `rank_next_tasks()` and `rank_and_count_next_tasks()`,
-    so the ranking and the unclassified count cannot disagree about it: triaged or
-    researched, no running agent, no open PR, classified exactly as the graph node
-    is (no local assessment record). An id that does not parse as an issue number is
-    skipped because it can never be a graph node.
+    The one pool behind the ranking and the unclassified count, so they cannot disagree: triaged or researched, no
+    running agent, no open PR, classified as the graph node is (no local record). An id that is no issue number can
+    never be a node and is skipped.
     """
     for task in tasks:
         try:
@@ -300,10 +261,8 @@ def _candidates(
 def unblock_count(issue: int, graph: DependencyGraph) -> int:
     """Count the open, non-epic issues that transitively depend on `issue`.
 
-    Mirrors `unsatisfied_dependencies()`: an epic is a tracking container and a
-    DONE issue has nothing left to unblock, so neither is counted and the walk does
-    not continue through them. The visited set makes a dependency cycle terminate
-    and keeps `issue` itself out of its own count.
+    An epic is a container and a DONE issue has nothing left to unblock, so neither is counted and the walk stops there.
+    The visited set ends a dependency cycle.
     """
     seen = {issue}
     pending = deque([issue])
@@ -372,14 +331,10 @@ def rank_next_tasks(
 ) -> list[RankedTask]:
     """Order the issues an agent should pick up next. Pure and LLM-free.
 
-    Keeps `autonomous` issues in `_NEXT_TASK_STATES` with no running agent and no
-    open PR (`unclassified` is deliberately left out). Orders them by priority rank,
-    then most transitive dependents unblocked, then milestone phase (`UNPHASED`
-    last), then issue number. The issue number is unique, so the order is total and
-    does not depend on the input order.
+    Only `autonomous` issues of the candidate pool (`unclassified` is deliberately left out), by priority rank, then
+    most dependents unblocked, then milestone phase (`UNPHASED` last), then issue number, which makes the order total.
 
-    `limit=None` is unbounded; `0` is an empty result, not "no limit". A negative
-    `limit` is the caller's bug and is not validated here.
+    `limit=None` is unbounded; `0` is an empty result. A negative `limit` is the caller's bug.
     """
     return _rank_candidates(_candidates(tasks, graph, running, open_prs), graph, limit)
 
@@ -392,12 +347,10 @@ def rank_and_count_next_tasks(
     open_prs: Collection[int],
     limit: int | None = None,
 ) -> tuple[list[RankedTask], int]:
-    """`rank_next_tasks()` plus the count of candidates that no label has classified yet.
+    """`rank_next_tasks()` plus the count of candidates that no label has classified yet, from one classification pass.
 
-    Each candidate is classified once, so the ranking and the count come from one
-    `assess_suitability()` pass. An unclassified candidate joins the ranking as soon
-    as it gains `agent:ready`; backlog and needs-spec issues are outside the pool, so
-    they are not counted. `limit` truncates the ranking only, never the count.
+    An unclassified candidate joins the ranking once it gains `agent:ready`. `limit` truncates the ranking only, never
+    the count.
     """
     candidates = list(_candidates(tasks, graph, running, open_prs))
     return _rank_candidates(candidates, graph, limit), _count_unclassified(candidates)

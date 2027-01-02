@@ -59,10 +59,7 @@ _DEFAULT_SCOPE = "core"
 def _infer_scope(changed_files: list[str] | None, scopes: Collection[str]) -> str:
     """Infer a conventional-commit scope from the PR's changed paths.
 
-    Thin wrapper around :func:`~sova.core.steps.commit_convention.infer_scope_from_paths`
-    (shared with ``CommitStep``), kept here so existing call sites and tests can
-    keep importing ``_infer_scope`` from this module. *scopes* is required: no
-    project's scopes are a safe default.
+    *scopes* is required: no project's scopes are a safe default.
     """
     return infer_scope_from_paths(changed_files, scopes, preferred=_DEFAULT_SCOPE)
 
@@ -77,25 +74,12 @@ def _build_pr_title(
 ) -> str:
     """Build a PR title from the task title, avoiding double conventional prefixes.
 
-    For JIRA projects, prepends ``[PROJECT_KEY-NUMBER]`` so JIRA's GitHub
-    integration auto-links the PR to the ticket.
+    A JIRA title starts with ``[PROJECT_KEY-NUMBER]``, by which JIRA links the PR. A GitHub title gets its scope, and
+    its type when *task_title* has none, from *changed_files*. The issue number is deliberately not in it:
+    ``feat(#N): ...`` parses to an invalid scope that trips the ``/integrate-pr`` silent-revert gate.
 
-    For GitHub projects, the scope is inferred from *changed_files* against
-    *scopes* (see :func:`_infer_scope`; no scope restriction when
-    *scopes* is omitted) so the title is a valid ``type(scope): ...``
-    that ``invariants/commit-format.sh`` accepts. The issue number is
-    deliberately not in the title: it is linked via ``Closes #N`` in the
-    body, and a ``feat(#N): ...`` title parses to an invalid scope that
-    trips the ``/integrate-pr`` silent-revert gate. When *task_title* carries
-    no existing type prefix, the type is likewise inferred from
-    *changed_files* (a docs-only or tests-only change gets "docs"/"test"
-    when the project configures them) before falling back to the project's
-    default type.
-
-    The result is lowercased after the colon and trimmed to 72 characters,
-    the same rules :func:`is_valid_commit_line` applies to the LLM-proposed
-    title this builder is the fallback for, so a verbatim issue title well
-    over the limit cannot reach the PR just because the LLM call failed.
+    The result follows :func:`is_valid_commit_line`'s rules, so an over-long issue title cannot reach the PR when the
+    LLM call failed.
     """
     resolved_types = types or FALLBACK_COMMIT_TYPES
     match = match_type_prefix(task_title, resolved_types)
@@ -126,17 +110,11 @@ async def suggest_ldap_reviewers(
 ) -> None:
     """Suggest teammates of the PR author as reviewers via LDAP org data.
 
-    ``github_user`` is not necessarily the author's LDAP uid: the two
-    identifiers are frequently different (e.g. GitHub username vs. Kerberos
-    id). ``ldap_config.uid_mapping`` maps one to the other explicitly; when a
-    user has no mapping entry, ``github_user`` is used as the LDAP uid
-    directly (a best-effort assumption, not a guarantee), and a lookup miss
-    is logged distinguishably from a genuine directory miss so the identity
-    mismatch is diagnosable.
+    ``github_user`` is often not the author's LDAP uid (a Kerberos id, say), so ``ldap_config.uid_mapping`` maps one to
+    the other. Without an entry it is used as the uid, and a miss is then logged apart from a real directory miss.
 
-    Best-effort: any missing precondition (LDAP unavailable, no VPN, author
-    not found, no manager/teammates) is a silent no-op so PR creation is
-    never blocked on a directory lookup.
+    Best effort: any missing precondition (no LDAP, no VPN, no manager) is a silent no-op, so PR creation never waits on
+    a directory.
     """
     from sova.adapters.ldap_client import create_ldap_client
 
@@ -193,11 +171,7 @@ class CreatePRStep(BaseStep):
         ts = ctx.config.task_source
         is_freeform = ctx.config.commit.pr_title_format == "freeform" and not (ts and ts.is_jira)
         if is_freeform:
-            # A JIRA title always uses the bracketed "[KEY-N]" format
-            # regardless of pr_title_format (is_freeform is False for one),
-            # so this is reached only for a GitHub project that opted out of
-            # the conventional-commit title: no type(scope) prefix, no LLM
-            # candidate requested or validated against commit.types/.scopes.
+            # A GitHub project that opted out of the conventional title; a JIRA title never gets here.
             fallback_title = truncate(task_title.strip() or "update", max_length=MAX_LINE_LENGTH)
         else:
             fallback_title = _build_pr_title(
@@ -230,21 +204,9 @@ class CreatePRStep(BaseStep):
     async def _resolve_changed_files(ctx: ExecutionContext) -> list[str] | None:
         """Return the paths changed by this branch since it diverged from its base, for scope inference.
 
-        Uses the merge-base (three-dot) diff rather than a direct comparison
-        against the base branch's current tip, so a base branch that has
-        advanced since this branch diverged does not pull base-only changes
-        into the PR's own changed-path list. Diffs against the remote-tracking
-        ref (``origin/{base}``), not the local one, matching ``_generate_pr_body``
-        below and ``ConfidenceScoreStep``: a stale local base (this worktree's
-        branch was created before a later push to the base branch) would
-        otherwise mix the base's own commits into the scope inference input.
-
-        Only the GitHub title path infers a scope; JIRA titles use a bracketed
-        ticket key instead, so this skips the git call there. Returns None
-        when the diff could not be read, never an empty list that would claim
-        the branch changed nothing; the caller fails open (``_build_pr_title``
-        falls back to the default scope and type) rather than letting a git
-        failure abort PR creation.
+        The three-dot diff against ``origin/{base}``, so neither a base that moved on nor a stale local one adds its own
+        changes. A JIRA title has no scope, so that path skips the git call. None when the diff could not be read, never
+        an empty list that would claim the branch changed nothing; the caller then uses the default scope and type.
         """
         if ctx.config.task_source.is_jira:
             return []
@@ -360,14 +322,9 @@ class CreatePRStep(BaseStep):
     async def _generate_pr_body(
         self, ctx: ExecutionContext, task_title: str, fallback_title: str, *, request_title: bool = True
     ) -> tuple[str, str]:
-        # Two deliberately different ranges: the three-dot form is the merge-base
-        # diff (what this branch changed), but for "git log" it is the symmetric
-        # difference, which would also list the base branch's own new commits.
-        # Both use the remote-tracking ref, not the local one, matching
-        # RefreshPrBodyStep and ConfidenceScoreStep: a stale local base (this
-        # worktree created before a later push to the base branch) would
-        # otherwise pollute the body with the base's own commits since this
-        # branch's actual fork point.
+        # Two ranges on purpose: three dots give "git diff" the merge-base diff, but "git log" the symmetric difference,
+        # with the base's own new commits. Both use the remote-tracking ref, since a stale local base would add its
+        # commits.
         diff_range = f"origin/{ctx.base_branch}...HEAD"
         log_range = f"origin/{ctx.base_branch}..HEAD"
         log_result, diff_stat_result, diff_content_result = await asyncio.gather(
@@ -415,11 +372,10 @@ class CreatePRStep(BaseStep):
     async def _covering_title(ctx: ExecutionContext, title: str, *, enabled: bool) -> str:
         """Widen a conventional *title*'s scope to cover every file the PR deletes 50 or more lines from.
 
-        On a squash or merge the silent-revert guard judges the whole PR as one commit titled with the PR title, so
-        neither the path-count fallback scope nor the model's scope can be trusted to cover the deletions (#1650).
-        The deletions come from their own numstat, never the prompt diff, whose paths a ``diff.noPrefix`` setting,
-        path quoting or a size cap would hide from a parser. A freeform or Jira title, a numstat that fails, or a
-        checkout whose guard is absent or has another scope map (``runs_scope_guard()``) is left alone.
+        On a squash or merge the silent-revert guard judges the whole PR as one commit titled with the PR title, so the
+        inferred or proposed scope cannot be trusted to cover the deletions (#1650). They come from their own numstat,
+        never the prompt diff, whose paths a setting, quoting or the size cap could hide. A freeform or Jira title, a
+        failed numstat, or a checkout whose guard is absent or has another scope map is left alone.
         """
         if not enabled or ctx.config.task_source.is_jira or not runs_scope_guard(ctx.working_dir):
             return title

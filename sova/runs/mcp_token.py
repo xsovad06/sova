@@ -40,16 +40,7 @@ def _require_secret(secret: str) -> None:
 
 
 def generate_mcp_token(run_id: int, secret: str, expiry_hours: int = 24) -> str:
-    """Generate a run-scoped HMAC token for MCP authentication.
-
-    Args:
-        run_id: TaskRun ID to encode in the token
-        secret: HMAC secret key
-        expiry_hours: Token expiry in hours
-
-    Returns:
-        HMAC-signed token: {hex-encoded-payload}.{hex-signature}
-    """
+    """Generate a run-scoped HMAC token for MCP authentication: {hex-encoded-payload}.{hex-signature}."""
     _require_secret(secret)
     exp = datetime.now(timezone.utc) + timedelta(hours=expiry_hours)
     payload = json.dumps({"run_id": run_id, "exp": exp.isoformat()})
@@ -59,18 +50,7 @@ def generate_mcp_token(run_id: int, secret: str, expiry_hours: int = 24) -> str:
 
 
 def validate_mcp_token(token: str, secret: str) -> int:
-    """Validate an MCP token and extract the run_id claim.
-
-    Args:
-        token: HMAC-signed token
-        secret: HMAC secret key
-
-    Returns:
-        run_id from the token
-
-    Raises:
-        ValueError: Invalid token format, signature, or expired
-    """
+    """Validate an MCP token and return its run_id; a ValueError for a bad format, signature or expiry."""
     try:
         _require_secret(secret)
         payload_hex, sig = token.split(".")
@@ -112,12 +92,12 @@ def _read_stored_secret(secret_file: Path, *, warn: bool = True) -> str | None:
 def _store_secret(secret_file: Path, secret: str) -> str:
     """Persist *secret* atomically and return the secret the file holds afterwards.
 
-    Written to a private temp file in the same directory and moved into place, so a crash or a full disk
-    never leaves an empty or partial key behind. With no file yet, ``os.link`` creates it only if no other
-    process did first, and the winner's secret is returned, so two processes starting at once sign with one
-    key. A file that holds no usable key is replaced, and a filesystem without hard links gets a plain move.
-    A failed write raises ``OSError`` (after logging it): returning a key nothing remembers would sign tokens the
-    next call, which mints another key, rejects.
+    Written to a private temp file and moved into place, so a crash or a full disk never leaves an empty or partial key.
+    With no file yet, ``os.link`` creates it only if no other process did first, and the winner's secret is returned, so
+    two processes starting at once sign with one key. A file that holds no usable key is replaced, and a filesystem
+    without hard links gets a plain move.
+
+    A failed write raises ``OSError``: returning a key nothing remembers would sign tokens the next call rejects.
     """
     tmp_path: str | None = None
     try:
@@ -182,10 +162,9 @@ def _secret_repair_lock(secret_file: Path) -> Iterator[None]:
 def get_or_generate_secret(project_dir: Path | None) -> str:
     """Load or generate the MCP token secret for *project_dir*.
 
-    ``mcp.token_secret`` wins when set and at least ``MIN_SECRET_LENGTH`` characters; a shorter one is
-    ignored with a warning. Otherwise the secret persisted in ``.claude/mcp_secret`` (gitignored) is used,
-    so agent tokens survive a dashboard restart, and a missing, empty or short file gets a new secret.
-    Raises ``OSError`` when a new secret cannot be persisted.
+    ``mcp.token_secret`` wins when it has at least ``MIN_SECRET_LENGTH`` characters; a shorter one is ignored with a
+    warning. Otherwise the one in ``.claude/mcp_secret`` (gitignored) is used, so agent tokens survive a dashboard
+    restart, and a missing, empty or short file gets a new one. Raises ``OSError`` when that cannot be persisted.
     """
     cfg = load_config(project_dir)
     configured = cfg.mcp.token_secret

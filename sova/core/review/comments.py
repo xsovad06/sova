@@ -276,10 +276,9 @@ def _operator_declined(finding: dict) -> bool:
 def _format_declined_findings(findings: list[dict]) -> str:
     """The findings earlier address cycles declined, with SOVA's reason, as a prompt section ("" for none).
 
-    Each entry comes from ``ReviewerRole._load_settled_or_waiting_findings()``. Its text is a reviewer's finding and an
-    agent's reason, so it is quoted as untrusted. ``closes_issue`` decides the acceptance-criteria rule: a PR that
-    closes its issue still gets an unmet criterion reported, since merging would close the issue with it unmet. The
-    operator's own decline (:func:`_operator_declined`) stands for a criterion too.
+    Quoted as untrusted, since the texts are a reviewer's and an agent's. ``closes_issue`` decides the
+    acceptance-criteria rule: a PR that closes its issue still gets an unmet criterion reported. The operator's own
+    decline (:func:`_operator_declined`) stands for a criterion too.
     """
     if not findings:
         return ""
@@ -359,10 +358,9 @@ def _addressed_source_lines(findings: list[dict]) -> list[str]:
 def _format_addressed_findings(findings: list[dict] | None, *, rereview: bool = False) -> str:
     """Format addressed external findings into a prompt section.
 
-    *rereview* is the PR's actual re-review decision (a fix cycle ran), not whether findings were retained:
-    only then does the section say earlier rounds covered the rest of the diff. A re-review with no retained
-    findings still gets the instruction. An entry marked ``declined`` or ``waiting`` goes to its own section
-    (:func:`_format_earlier_decisions`), never among the fixes to verify.
+    *rereview* is the PR's actual re-review decision (a fix cycle ran), not whether findings were retained: only then
+    does the section say earlier rounds covered the rest of the diff. An entry marked ``declined`` or ``waiting`` goes
+    to its own section (:func:`_format_earlier_decisions`), never among the fixes to verify.
     """
     decided = _format_earlier_decisions(findings or [])
     findings = [f for f in findings or [] if not is_earlier_decision(f)]
@@ -485,11 +483,8 @@ def _build_criteria_prompt(
 ) -> str:
     """Build the criteria-only prompt run once over a diff that was split into several chunks.
 
-    A chunk prompt cannot judge a criterion that another chunk may meet, so a split diff would otherwise
-    never be checked for completeness while its ``Closes #N`` still closes the issue. This pass sees the issue
-    criteria, the full changed-file list, the head of every file's patch (*file_excerpts*) and what each
-    chunk's review reported, and what earlier address cycles declined or left for the operator
-    (*declined_findings*), and nothing else.
+    A chunk prompt cannot judge a criterion that another chunk may meet, so a split diff would never be checked for
+    completeness while its ``Closes #N`` still closes the issue (docs/architecture/pr-closes-its-issue.md).
     """
     file_list = "\n".join(f"- {f}" for f in files)
     notes: list[str] = []
@@ -579,16 +574,10 @@ def _build_review_prompt(
 ) -> str:
     """Build the LLM prompt for code review.
 
-    *rereview* is True when a fix cycle already ran on the PR, which adds the later-round instruction.
-
-    *whole_diff* is True only when *diff* is the whole PR diff, which adds the acceptance-criteria check. It
-    defaults to False so a caller passing one chunk or an incremental diff opts in explicitly: such a prompt
-    cannot tell whether a criterion is met elsewhere in the diff, and would raise false unmet criteria. A
-    split diff gets the check from :func:`_build_criteria_prompt` instead.
-
-    *part* describes *diff* when it is one part of a split diff.
-
-    *rules_block* is ``load_rules_block()``'s text, embedded unchanged so the caller can name it to the prompt guard.
+    *rereview* (a fix cycle already ran on the PR) adds the later-round instruction. *whole_diff* adds the
+    acceptance-criteria check and is opt-in: on one chunk or an incremental diff it would raise false unmet criteria.
+    *part* describes *diff* when it is one part of a split diff. *rules_block* is ``load_rules_block()``'s text,
+    embedded unchanged so the caller can name it to the prompt guard.
     """
     file_list = "\n".join(f"- {f}" for f in files)
 
@@ -811,14 +800,11 @@ EVIDENCE_PLACEHOLDER = "one line copied exactly from the diff"
 def verify_evidence(findings: list[ReviewFinding], shown: str, revise_at: int) -> list[ReviewFinding]:
     """Record a blocking finding whose quoted evidence is not in *shown* as advisory, not as a blocker.
 
-    *shown* is the whole prompt the review call was given. A reviewer that cites code it was never
-    shown is describing code that does not exist (a hallucinated function, a line from another
-    branch), and such a finding must not start a fix round. It stays in the review below *revise_at*,
-    labelled, so a human can still judge it. A finding with no evidence is left as it is: findings about
-    something missing have no line to quote. A quote of any length that is absent from *shown* counts as unsupported.
+    *shown* is the whole prompt of the review call. A reviewer that cites code it was never shown describes code that
+    does not exist, which must not start a fix round; it stays below *revise_at*, labelled, for a person to judge. A
+    finding with no evidence is left as it is, since something missing has no line to quote.
 
-    At ``revise_at`` 1 no severity is below the threshold, so the finding cannot be recorded as advisory:
-    it is dropped from the result (logged with its file and severity) rather than left to start a fix round.
+    At ``revise_at`` 1 no severity is below the threshold, so such a finding is dropped and logged.
     """
     # The output-format example carries the placeholder, so a model that echoes it must not pass the check.
     normalized_shown = _normalize_code(shown.replace(EVIDENCE_PLACEHOLDER, ""))
@@ -848,12 +834,12 @@ def lower_unchanged_findings(
 ) -> int:
     """Record a re-review's blocking finding on code unchanged since the previous round as advisory; returns how many.
 
-    Runs after :func:`verify_evidence`, in code rather than in the prompt, so a model that scores a finding higher
-    to pass the threshold is caught. A finding counts as on changed code when its file's patch changed and it sits
-    within ``NEAR_CHANGE_LINES`` of a changed line (any line of that file when it names none). It drops to
-    ``revise_at - 1``, labelled, the convention verify_evidence() uses. A finding at or above ``block_at``, an
-    exempt category, or a ``revise_at`` of 1 (no advisory severity) keeps its severity, and an unreadable
-    comparison lowers nothing.
+    Code, not prompt text, so a model that scores a finding higher to pass the threshold is caught; it runs after
+    :func:`verify_evidence`. Changed code is anything within ``NEAR_CHANGE_LINES`` of a changed line, or the whole
+    changed file when the finding names no line.
+
+    A finding at or above ``block_at``, an exempt category, or a ``revise_at`` of 1 keeps its severity, and an
+    unreadable comparison lowers nothing (docs/architecture/review-again-only-changes.md).
     """
     if isinstance(changes, PatchUnreadable):
         log.info("reviewer.unchanged_code_check_skipped", reason=changes.reason)
@@ -880,10 +866,8 @@ def lower_unchanged_findings(
 def _is_review_payload(data: dict) -> bool:
     """Whether a parsed single-reviewer response is a complete review rather than a lookalike object.
 
-    A review carries a ``findings`` list whose every entry is an object, plus a ``summary``. An error or
-    refusal rendered as JSON, ``{"summary": "reviewed"}`` and ``{"findings": null, ...}`` all fail this,
-    and so does a list holding a malformed entry: dropping that entry would turn a review that did not
-    happen into a clean one.
+    It needs a ``summary`` and a ``findings`` list of objects only. A malformed entry fails the whole response: dropping
+    it would turn a review that did not happen into a clean one.
     """
     findings = data.get("findings")
     return isinstance(findings, list) and all(isinstance(item, dict) for item in findings) and "summary" in data

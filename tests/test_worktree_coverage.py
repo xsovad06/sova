@@ -477,10 +477,8 @@ class TestEnsureWorktreeUsable:
     async def test_noncanonical_path_cleans_up_old_location_on_recreate(self, tmp_path: Path) -> None:
         """A worktree found via find_worktree_by_branch can live anywhere on disk.
 
-        Recreating always targets the canonical .claude/worktrees/<name> path,
-        so the non-canonical original must be explicitly cleaned up first
-        rather than silently orphaned (never reclaimed by
-        cleanup_stale_worktrees, which only scans the canonical directory).
+        Recreating always targets the canonical .claude/worktrees/<name>, so the original must be cleaned up first:
+        cleanup_stale_worktrees scans only the canonical directory and would never reclaim it.
         """
         project = tmp_path / "project"
         project.mkdir()
@@ -611,11 +609,8 @@ class TestEnsureWorktreeUsable:
 class TestResolveIssueWorktreeOSErrorHandling:
     """A filesystem probe failure inside _resolve_issue_worktree() must degrade to project_dir, never raise.
 
-    Regression coverage: the issue-id-based worktree reuse block had no
-    try/except around ``candidate.is_dir()`` or the ``ensure_worktree_usable()``
-    call, so a PermissionError there would propagate out of
-    ``_resolve_issue_worktree()`` and crash ``start_agent()``/``start_command()``
-    instead of degrading to ``project_dir``.
+    A PermissionError from ``candidate.is_dir()`` or ``ensure_worktree_usable()`` would crash ``start_agent()`` and
+    ``start_command()``.
     """
 
     async def test_candidate_is_dir_oserror_falls_through(self, tmp_path: Path) -> None:
@@ -676,14 +671,10 @@ class TestResolveIssueWorktreeOSErrorHandling:
 
 
 class TestEnsureWorktreeUsableRealWorktree:
-    """Integration-style tests against a real git repo and a real, git-linked worktree.
+    """A real git repo with a real, git-linked worktree, which mocks of ensure_worktree_usable() cannot stand in for.
 
-    Regression coverage for a bug where ensure_worktree_usable() mocked out at
-    the unit-test level hid the caller's real fallthrough behavior: a real,
-    still-checked-out worktree that ensure_worktree_usable() could not repair
-    used to make _resolve_issue_worktree() (sova/runs/context.py)
-    fall through to creating a brand-new worktree under a different identity
-    for a branch git already has checked out elsewhere, which git refuses.
+    When it could not repair a checked-out worktree, _resolve_issue_worktree() (sova/runs/context.py) used to create a
+    second one for the same branch, which git refuses.
     """
 
     async def _init_repo(self, project: Path) -> None:
@@ -701,11 +692,8 @@ class TestEnsureWorktreeUsableRealWorktree:
     async def test_resolver_falls_back_to_project_dir_without_conflicting_create(self, tmp_path: Path) -> None:
         """_resolve_issue_worktree must not attempt a conflicting create_worktree() call.
 
-        The branch is genuinely checked out at a real worktree whose
-        .claude/commands (critical) cannot be repopulated. The resolver must
-        fall back to project_dir directly rather than trying to create a
-        second worktree for the same already-checked-out branch under a
-        different identity, which git would refuse.
+        The branch is checked out at a real worktree whose .claude/commands cannot be repopulated, so the resolver must
+        fall back to project_dir: git would refuse a second worktree for the same branch.
         """
         project = tmp_path / "project"
         project.mkdir()
@@ -723,14 +711,8 @@ class TestEnsureWorktreeUsableRealWorktree:
     async def test_missing_git_file_recreates_worktree_not_walk_up_false_positive(self, tmp_path: Path) -> None:
         """A worktree whose ``.git`` file was deleted entirely must be recreated, not reused.
 
-        The canonical worktree location is nested directly under project_dir,
-        which has its own ``.git``. With no ``.git`` marker of its own left
-        behind, git's repository discovery would otherwise walk upward and
-        resolve to the *primary* checkout's repository, making a naive
-        ``git rev-parse --git-dir`` probe run from the worktree directory
-        report success even though the directory has no independent worktree
-        linkage. This must be caught before ensure_worktree_usable() reports
-        the directory as usable.
+        The worktree is nested under project_dir, so without its own ``.git`` git walks up to the *primary* checkout,
+        and ``git rev-parse --git-dir`` reports success although the directory has no worktree linkage.
         """
         project = tmp_path / "project"
         project.mkdir()
@@ -763,13 +745,9 @@ class TestEnsureWorktreeUsableRealWorktree:
 class TestEnsureClaudeArtifactsNeverOverwritesTracked:
     """A destination the worktree's branch tracks must survive an artifact sync.
 
-    ensure_claude_artifacts() exists to supply .claude/ content a worktree would
-    otherwise lack. It used to overwrite unconditionally via copytree's
-    dirs_exist_ok, which replaced a branch's committed .claude/rules/*.md with
-    the primary checkout's copy: the agent then committed that revert as its own
-    change (issue #1090, observed on PR #1085). The same overwrite propagated a
-    dirty primary checkout's .claude/commands/ into every worktree, where
-    RearrangeCommitsStep's gate read it as the agent's uncommitted work.
+    ensure_claude_artifacts() once replaced a branch's committed .claude/rules/*.md with the primary checkout's copy,
+    which the agent then committed as its own change. A dirty primary checkout spread to every worktree the same way,
+    where RearrangeCommitsStep's gate read it as uncommitted work.
     """
 
     @staticmethod
@@ -785,14 +763,10 @@ class TestEnsureClaudeArtifactsNeverOverwritesTracked:
         return repo
 
     def test_tracked_but_deleted_file_is_restored(self, tmp_path: Path) -> None:
-        """Tracking protects existing content, not a gap.
+        """Tracking protects existing content, not a gap: a tracked file missing from disk must be copied.
 
-        A destination the branch tracks but that is missing from disk has nothing
-        to preserve, so it must be copied. Skipping it leaves the gap permanent,
-        and ensure_worktree_usable() (issue #976) treats an unrepairable
-        .claude/commands as fatal and falls back to running the agent in the
-        primary checkout, which is precisely what both it and this function exist
-        to prevent.
+        Skipped, the gap is permanent, and ensure_worktree_usable() treats an unrepairable .claude/commands as fatal and
+        runs the agent in the primary checkout, which both functions exist to prevent.
         """
         project = tmp_path / "project"
         (project / ".claude" / "commands").mkdir(parents=True)

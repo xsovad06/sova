@@ -1,15 +1,8 @@
-"""Merge queue monitor: background loop that polls GitHub merge queues.
+"""Merge queue monitor: background loop that polls GitHub merge queues for the PRs in MergeQueueEntry records.
 
-Tracks PRs enqueued in merge queues via MergeQueueEntry DB records.
-When a PR merges, triggers post-merge cleanup (branch deletion, issue
-state transition, worktree removal). When a PR is ejected, emits a
-feed event and sends a desktop notification.
-
-Entry creation happens in two places:
-  1. agent_recovery.py: when recover_stale_runs detects a dead merge-role
-     agent with a PR still in the queue
-  2. sova/runs/lifecycle.py: when _wait_and_finalize detects a merge-role
-     agent exiting with a PR still in the queue
+A merged PR gets its post-merge cleanup (branch, issue state, worktree), an ejected one a feed event and a notification.
+The entries are created where a merge-role agent ended with its PR still in the queue: on its exit, and by the stale-run
+recovery (docs/architecture/merge-queue-monitor.md).
 """
 
 from __future__ import annotations

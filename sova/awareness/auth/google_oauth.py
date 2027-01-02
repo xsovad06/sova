@@ -200,20 +200,12 @@ def authenticate_google(
     credentials_path: Path | None = None,
     interactive: bool = True,
 ) -> Credentials:
-    """Authenticate with Google APIs and return a Credentials object.
+    """Authenticate with Google APIs: the existing token, a refreshed one, or the browser consent flow.
 
-    Checks for an existing token, refreshes if expired, or runs the
-    browser-based OAuth consent flow when no valid token is available.
-
-    Pass interactive=False from read-only credential checks (provider
-    health checks, `sova doctor`, the dashboard provider status panel):
-    the browser consent flow opens a local server and blocks until the
-    user authorizes, which must never happen behind a diagnostic call.
-    A FileNotFoundError is raised instead when no usable token exists.
-
-    Raises FileNotFoundError if the credentials JSON is missing, or if
-    no usable token exists and interactive is False.
-    Raises ValueError if a token path is outside allowed directories.
+    Pass interactive=False from a diagnostic call (provider health checks, `sova doctor`, the dashboard's status panel):
+    the consent flow opens a local server and blocks until the user authorizes. Without a usable token it then raises
+    FileNotFoundError, as a missing credentials JSON always does. Raises ValueError if a token path is outside allowed
+    directories.
     """
     if InstalledAppFlow is None:
         raise ImportError("Google auth libraries not installed. Install with: pip install sova[awareness]")

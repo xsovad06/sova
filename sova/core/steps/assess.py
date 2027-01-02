@@ -1,15 +1,10 @@
 """Step 2: Assess. Verify the issue is ready for development.
 
-Gate 3: The Developer agent refuses to pick up any issue not in
-"Researched" state. This prevents the old failure mode where the agent
-blindly started work on underspecified issues.
+Refuses an issue that is not in the "Researched" state, so no agent starts on an underspecified one.
 
-When an existing open PR is found for the issue, AssessStep adopts it into
-ctx.pr_number and ctx.branch_name so the developer pipeline can continue
-without creating a duplicate PR. This does NOT switch to the address-review
-pipeline variant; variant selection happens in DeveloperRole before any steps
-run, driven by --pr passed to the subprocess at spawn time. See
-_recover_last_pr_number() in agent_lifecycle for the primary routing path.
+An open PR of the issue is adopted into ctx.pr_number and ctx.branch_name, so no duplicate PR is made. That does NOT
+switch to the address-review pipeline: DeveloperRole picks the variant before any step runs, from the --pr given at
+spawn time.
 """
 
 from __future__ import annotations
@@ -43,11 +38,8 @@ class AssessStep(BaseStep):
                 if diverged is not None:
                     return diverged
             else:
-                # working_dir falls back to project_dir when no worktree is
-                # resolved (e.g. a resumed run whose worktree_path no longer
-                # exists on disk). Running the check there would compare
-                # origin/{branch} against the main checkout's HEAD instead of
-                # the actual feature branch, so skip rather than guess.
+                # working_dir falls back to project_dir without a worktree (a resumed run whose worktree is gone). The
+                # check would then compare the PR branch with the main checkout's HEAD, so skip it rather than guess.
                 log.warning(
                     "step.assess.divergence_check_skipped_no_worktree",
                     issue=ctx.issue_number,
@@ -138,14 +130,8 @@ class AssessStep(BaseStep):
     def _check_unenforceable_codex_budget(ctx: ExecutionContext) -> StepResult | None:
         """Fail fast when ``agent.runtime = "codex"`` cannot enforce a budget cap.
 
-        Mirrors ``CodexRuntime.spawn()``'s own refusal (sova/ipc/codex_runtime.py),
-        which otherwise only fires inside the first tool-using step, after
-        ``create_worktree``/``capture_baseline`` have already done their
-        setup work. ``agent.max_budget`` is Pydantic-validated ``gt=0``, so
-        every pipeline step passes a positive ``max_budget_usd`` and the
-        downstream refusal is unconditional whenever
-        ``codex.allow_unenforced_budget`` is unset; checking it here instead
-        lets the run fail before any worktree or TaskRun side effects.
+        ``CodexRuntime.spawn()`` refuses for the same reason, but only in the first tool-using step, after the worktree
+        and the baseline were set up. ``agent.max_budget`` is always positive, so that refusal is certain.
         """
         if ctx.config.agent.runtime != "codex" or ctx.config.codex.allow_unenforced_budget:
             return None
@@ -162,12 +148,8 @@ class AssessStep(BaseStep):
     async def _check_divergence(self, ctx: ExecutionContext) -> StepResult | None:
         """Fail fast when local HEAD has diverged from origin/{branch}.
 
-        Catches a branch a human (or another process) has also pushed to
-        before the pipeline spends up to the full step timeout developing on
-        top of it. Only a confirmed divergence fails the run; an absent
-        remote ref, a clean ancestor relationship, or a failed check
-        (shallow clone, git unreachable) are all no-ops: recovery is left
-        to a human or the supervisor, not guessed at here.
+        Somebody else pushed to the branch, so developing on top of it would waste the step. Only a confirmed divergence
+        fails the run; recovery is left to a person or the supervisor.
         """
         divergence = await check_branch_divergence(ctx.branch_name, cwd=ctx.working_dir)
         if divergence.status != DivergenceStatus.DIVERGED:

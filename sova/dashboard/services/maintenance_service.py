@@ -1,11 +1,8 @@
 """Once-a-day upkeep the server runs for each project from its periodic loop (``app._periodic_recovery_loop``).
 
-Two jobs, each at most once a day per project: the daily SQLite backup (``sova.db.backup.run_daily_backup``,
-whose last-run time is its newest backup file's mtime, so it survives a restart) and the three retention cleanups
-(agent output, activity feed events, resource samples), which also run at startup, so their 24-hour clock is kept
-in memory with a monotonic timer and a restart starts it over. A failure (a raised error, or a cleanup helper
-returning None) is logged, leaves the clock where it was, and is retried on the next pass; it never stops the loop
-or the other projects.
+The daily SQLite backup, whose last-run time is its newest file's mtime and so survives a restart, and the three
+retention cleanups, which also run at startup and keep their 24-hour clock in memory. A failure is logged, leaves the
+clock where it was and is retried on the next pass; it never stops the loop or the other projects.
 """
 
 from __future__ import annotations
@@ -39,14 +36,11 @@ def _key(project_dir: Path) -> str:
 
 
 async def run_retention_cleanups(project_dir: Path, config: ProjectConfig, *, seed_feed_counter: bool = False) -> bool:
-    """Prune old agent output, activity feed events and resource samples, in the order startup always ran them.
+    """Prune old agent output, activity feed events and resource samples; True when all three succeeded.
 
-    *seed_feed_counter* (startup only) seeds the feed's id counter between the feed prune and the resource prune,
-    the position ``init_counter`` always had there.
-
-    Each helper returns None when it failed (logged by the helper), and every one is still attempted. The 24-hour
-    clock advances only when all three succeeded, so a failed prune is retried on the next pass rather than a day
-    later. True when all three succeeded.
+    Every one is attempted, and the 24-hour clock advances only when none failed, so a failed prune is retried on the
+    next pass rather than a day later. *seed_feed_counter* (startup only) seeds the feed's id counter right after the
+    feed prune.
     """
     output = await cleanup_old_output(project_dir, config.output.retention_days)
     events = await get_feed_service().prune_old_events(

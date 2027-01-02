@@ -64,14 +64,9 @@ _STDERR_DRAIN_TIMEOUT_S = 5.0
 # How long an agent stopped by the server's shutdown gets to exit before it is killed.
 _SHUTDOWN_GRACE_S = 2.0
 
-# Upper bound on how long finalization waits for the output reader to finish
-# draining an already-exited process, used when the spawning runtime declared
-# no timeout of its own (AgentRuntime.stream_reader_drain_timeout() returned
-# None). Only applies to runtimes whose failures are reported through the
-# stream (see _drain_stream_reader). Derived from CodexConfig's own field
-# default rather than a second hardcoded literal, since Codex is currently
-# the only runtime that sets stream_reader_drain_timeout() and a config
-# default drifting from this fallback would be confusing to debug.
+# How long finalization waits for the output reader of an exited process when the runtime declared no timeout of its
+# own. Only for runtimes that report failures through the stream (see _drain_stream_reader); Codex's own config default,
+# since it is the only one today.
 _READER_DRAIN_TIMEOUT = CodexConfig.model_fields["reader_drain_timeout"].default
 
 # Runs whose exit this module already invalidated the Work caches for, with when (#1534). The status producer sees
@@ -358,10 +353,8 @@ async def _check_merge_queue_marker_file(agent: AgentState, run_id: int | None) 
 async def _wait_with_terminal_check(agent: AgentState) -> int:
     """Wait for process exit, killing the process if its DB record becomes terminal.
 
-    For direct-spawn pipeline runs, this is a safety net: if the process
-    hangs after finalizing the DB record, it gets killed. For Claude-based
-    spawns (reviewer, commands), it also catches the case where sova run
-    finalizes but the outer claude -p wrapper is stuck.
+    A safety net for a process that hangs after its run was finalized, such as an outer ``claude -p`` wrapper that is
+    stuck.
     """
     while True:
         try:
@@ -393,14 +386,9 @@ async def _wait_with_terminal_check(agent: AgentState) -> int:
 
 
 def _resolve_reader_drain_timeout(agent: AgentState) -> float:
-    """Return the drain timeout resolved at spawn time, or the module default.
+    """Return the drain timeout resolved at spawn time, or the module default when the runtime declared none.
 
-    ``agent.stream_reader_drain_timeout`` is set once, at spawn time, from
-    ``AgentRuntime.stream_reader_drain_timeout()`` (see sova/ipc/runtime.py):
-    never read here from config, so finalization never blocks the event loop
-    on a database load. ``None`` means the spawning runtime declared no tuning
-    of its own (every runtime except Codex today), so the module default
-    applies.
+    Never read from config here, so finalization does not block the event loop on a database load.
     """
     return agent.stream_reader_drain_timeout if agent.stream_reader_drain_timeout is not None else _READER_DRAIN_TIMEOUT
 
@@ -414,24 +402,17 @@ def _log_if_task_failed(task: asyncio.Task, run_id: int | None) -> None:
 async def _drain_stream_reader(agent: AgentState) -> None:
     """Wait for the output reader to finish consuming an exited process's output.
 
-    Runtimes such as Codex can report terminal failures in the JSONL stream.
-    The reader polls an output file and may still have lines to consume when
-    ``process.wait()`` returns. Triage also drains output so an unsuccessful
-    CLI exit can include the captured diagnostic in its run record.
+    Codex can report a terminal failure in its JSONL stream, and the reader polls the output file, so lines may still be
+    unread when ``process.wait()`` returns. Triage drains too, so a failed CLI exit can carry its diagnostic.
 
-    The reader is never cancelled here: it terminates on its own once the
-    process has exited and the output is drained, and cancelling it would
-    discard captured output. A drain that overruns the bound is logged and
-    finalization continues on the exit code alone.
+    Never cancels the reader: it ends by itself, and a cancel would discard captured output. A drain that overruns is
+    logged, and finalization goes on with the exit code alone.
     """
     task = agent.reader_task
     if task is None:
         return
     if task.done():
-        # The reader finished before we got here (e.g. it crashed before
-        # _wait_and_finalize reached this point). Still surface its
-        # exception: an already-completed task must not be treated as
-        # "nothing to check" just because there is nothing left to await.
+        # It may have crashed before we got here; its exception must still surface.
         _log_if_task_failed(task, agent.run_id)
         return
     timeout = _resolve_reader_drain_timeout(agent)
@@ -445,10 +426,9 @@ async def _drain_stream_reader(agent: AgentState) -> None:
 async def _persist_stderr_tail(agent: AgentState, run_id: int) -> None:
     """Store the stderr a run's engine never wrote, appended after the engine's own rows.
 
-    A run whose ``sova run`` process persists its own output has no dashboard writer, so a traceback or a failure
-    before the engine opened its writer (config load, import error) would otherwise survive only in memory. The
-    process has exited and the engine closed its writer, so a short-lived writer here is the only one active and its
-    rows land after the engine's in order.
+    A run whose ``sova run`` process persists its own output has no dashboard writer, so a failure before the engine
+    opened its writer (config load, import error) would survive only in memory. The engine's writer is closed by now, so
+    this short-lived one is the only one active.
     """
     if agent.output_writer is not None:
         return
@@ -469,26 +449,13 @@ async def _persist_stderr_tail(agent: AgentState, run_id: int) -> None:
 async def _announce_agent_finished(agent: AgentState, *, status_changed: bool, status: str) -> None:
     """Invalidate the source caches again, rebuild the work snapshots and tell connected dashboards an agent exited.
 
-    The source caches were already invalidated before the terminal status was written (``_wait_and_finalize``),
-    but a rebuild started in between could still read the run as active, or cache the task labels from before the
-    rollback ``_finalize_task_run()`` applies to a failed, interrupted or stopped run. So the queue and this run's
-    verdict are dropped again here, and ``hooks.work_items_changed()`` rebuilds the snapshots from what is now
-    stored. The PR list is not: the rollback changes task labels, not PRs, and refetching it again would cost a
-    second ``gh pr list`` and per-PR review reads for the same exit.
+    The caches were dropped before the terminal status was written, but a rebuild started in between could still read
+    the run as active, or the labels from before a rollback. The PR list is not dropped again: the rollback changes
+    labels, not PRs, and refetching it would cost another ``gh pr list`` and the review reads.
 
-    ``agent_finished`` is sent on every exit, including when the run had already
-    reached a terminal status on its own (a researcher writing awaiting_approval,
-    or the inner ``sova run`` finalizing first), since that is exactly when
-    ``status_changed`` is False and the Tasks list still needs to refresh.
-    ``graph_invalidated`` keeps its narrower contract: only a status this
-    finalization actually transitioned.
-
-    The ``agent_finished`` payload carries ``status``/``run_id``/``issue``/
-    ``pr_number``/``role`` so the client can fire a terminal-state browser
-    notification from this event: the periodic ``status_update`` broadcast is
-    built from ``get_all_agent_statuses()``, which only ever selects
-    non-terminal ``TaskRun`` rows, so a finished run never appears there with
-    its terminal status for the client to observe.
+    ``agent_finished`` is sent on every exit, also when the run was already terminal, which is exactly when the Tasks
+    list still needs to refresh. Its payload carries the outcome because the periodic ``status_update`` only ever lists
+    non-terminal runs. ``graph_invalidated`` is sent only for a status this finalization transitioned.
     """
     hooks.work_items_changed(agent.project_dir, agent.pr_number, prs=False)
     try:
@@ -524,13 +491,10 @@ def _exit_notification_kind(
 ) -> str:
     """The ntfy kind of the exit-time summary, keyed on the run's recorded status before the exit code.
 
-    The agent CLI exits 0 for an approval pause and 1 for a failed step, so the exit code alone misreports both.
-    Only outcomes the engine did not announce reach here (``_engine_already_announced``): an ``awaiting_approval``
-    whose pause notice was not delivered is NEEDS_HUMAN, since a person must act on it; a ``failed`` is every
-    other way a run ends up failed (crash, setup error, validation downgrade, a command writing its own status),
-    so it is FAILED. A recorded ``done`` is FINISHED only when this finalize wrote it (``status_changed``):
-    otherwise a command recorded it and already reported. A user stop is INFO: the user did it. The exit code
-    decides only when no status is recorded.
+    The agent CLI exits 0 for an approval pause and 1 for a failed step, so the exit code alone misreports both. Only
+    outcomes the engine did not announce reach here. An undelivered approval pause is NEEDS_HUMAN. ``done`` is FINISHED
+    only when this finalize wrote it, since a command that recorded it has already reported. A user stop is INFO. The
+    exit code decides only when no status is recorded.
     """
     from sova.ipc.notifications import NotificationKind
 
@@ -565,15 +529,11 @@ def _engine_already_announced(
 ) -> bool:
     """Whether the engine inside the agent process already announced this outcome, on every channel.
 
-    Only ntfy filters by kind, so an INFO exit summary still rang the desktop (and reached Slack, email and the
-    webhook) a second time for the same event (#1663). ``awaiting_approval`` is first written only by the engine's
-    approval pause, which notifies and then stores ``PAUSE_ANNOUNCED_KEY``; a worker that died between the two leaves
-    no marker, so the pause is announced here. The one other writer, a failed approval's rollback
-    (``approval._restore_awaiting_approval``), only puts back a run its claim took from ``awaiting_approval``, which
-    keeps the marker of the pause it restores. A ``failed`` or ``done`` carrying an announced marker (the
-    FailureRecord's; the run's ``FINISH_ANNOUNCED_KEY`` from the engine or ``APPROVAL_CLAIMED_KEY`` from a person's
-    approval) was already announced, whatever the role. A ``done`` this finalize wrote, and a validation downgrade,
-    change the outcome the engine saw, so they are always announced here.
+    Only ntfy filters by kind, so an INFO exit summary would still ring every other channel a second time (#1663). The
+    markers on the run decide: ``PAUSE_ANNOUNCED_KEY`` for an approval pause (a failed approval's rollback keeps the one
+    of the pause it restores), the FailureRecord's for ``failed``, ``FINISH_ANNOUNCED_KEY`` or ``APPROVAL_CLAIMED_KEY``
+    for ``done``. A ``done`` this finalize wrote, and a validation downgrade, change the outcome the engine saw, so they
+    are always announced here.
     """
     if outcome_downgraded:
         return False
@@ -587,10 +547,9 @@ def _engine_already_announced(
 async def _stop_on_shutdown(agent: AgentState) -> None:
     """End an agent that no later server could adopt.
 
-    Only lifespan shutdown cancels the finalize task. Under a service manager (systemd, launchd) the server is
-    restarted and a file-backed agent, which runs in its own session with its output in files, outlives it: leave
-    it for the next server to adopt (recover_stale_runs). An interactive server has no successor, so it stops its
-    agents like a pipe-backed one, whose pipes die with it anyway.
+    Only lifespan shutdown cancels the finalize task. Under a service manager the server is restarted, and a file-backed
+    agent outlives it, so leave it for the next server to adopt (recover_stale_runs). An interactive server has no
+    successor, so it stops its agents like a pipe-backed one, whose pipes die with it anyway.
     """
     from sova.utils.service_manager import agents_outlive_server
 
@@ -618,10 +577,8 @@ async def _recover_merge_result(agent: AgentState, status: str, exit_code: int) 
 
 async def _drain_exit_output(agent: AgentState) -> None:
     """Let the readers consume what the exited process printed, where its status depends on that output."""
-    # A runtime stream parser (e.g. Codex's) may report a terminal failure
-    # event (turn.failed/error) through the JSONL stream rather than through
-    # the exit code. The reader has to have consumed that event before it can
-    # be read here, so drain it first; see _drain_stream_reader.
+    # A stream parser may report a terminal failure through the JSONL stream rather than the exit code, so the reader
+    # has to have consumed it first.
     if agent.stream_parser is not None or agent.role == "triage":
         await _drain_stream_reader(agent)
     if agent.role == "triage" and agent.stderr_task is not None:
@@ -843,11 +800,8 @@ async def _wait_and_finalize(pa: ProjectAgents, agent: AgentState) -> None:
             CompletedAgent(run_id=run_id, issue=agent.issue, role=agent.role, status=status, cost=cost)
         )
 
-    # After the pop, so a client refetching on these events no longer sees the
-    # agent as running. The broadcast status comes from the DB, not the local
-    # exit-code-derived variable: a deliberate stop, an external signal, or a
-    # run that was already terminal before this finalize call (rejected,
-    # paused, awaiting_approval) all diverge from "done"/"failed" above.
+    # After the pop, so a client refetching on these events no longer sees the agent as running. The status comes from
+    # the DB: a stop, an external signal or an already terminal run all differ from the exit code's "done"/"failed".
     announced_status = await _get_task_run_status(run_id, agent.project_dir)
     if announced_status is None:
         announced_status = status

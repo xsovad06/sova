@@ -1,17 +1,9 @@
-"""Tests for step 4b of ``/integrate-pr``'s Update subroutine (issue #1313).
+"""Tests for step 4b of ``/integrate-pr``'s Update subroutine, `sova/git/scripts/dropped-file-check.sh`.
 
-A rebase conflict resolved by taking one side's whole file (``git checkout --ours
-requirements.txt``) leaves no conflict marker and no failing test: the file simply
-vanishes from the PR's diff, and a force-push publishes the loss. Step 4b compares
-the PR's file list and per-file changed-line counts, read from the backup ref step 2
-saved, against the rebased head.
-
-The check is the packaged script `sova/git/scripts/dropped-file-check.sh`, which
-`sova pr dropped-files` runs (issue #1337); these tests run it against real throwaway
-git repositories.
-Each scenario builds a base branch, a PR branch, a backup ref, a moved base and a
-real ``git rebase``, so the ``BASE...BACKUP`` and ``BASE...HEAD`` diffs under test are
-the ones the command computes.
+A rebase conflict resolved by taking one side's whole file leaves no conflict marker and no failing test: the file
+vanishes from the PR's diff, and a force-push publishes the loss. The check compares the PR's file list and changed-line
+counts before and after. Each scenario builds real branches, a backup ref and a real ``git rebase``, so the diffs under
+test are the ones the command computes.
 """
 
 from __future__ import annotations

@@ -1,9 +1,7 @@
 """Work board service: every issue in exactly one column, assembled from the sources the dashboard already has.
 
-``build_board()`` composes the work items (``get_work_items()``), the "Up next" ranking
-(``load_ranking_graph()`` + ``rank_graph_entries()``), the supervisor queue, the active runs and the
-dependency graph. The stage of each issue comes from ``sova.work.state.work_stage()``, the one place the stage
-rule lives, so the client keeps no stage table. The board reads and prunes; it never adds a queue entry.
+An issue's stage comes from ``sova.work.state.work_stage()``, the one place the rule lives, so the client keeps no stage
+table. The board reads and prunes; it never adds a queue entry (docs/architecture/work-board-stages.md).
 """
 
 from __future__ import annotations
@@ -233,11 +231,9 @@ def board_response(snapshot: Snapshot) -> dict:
 async def board_rebuilds_settled(project_dir: Path | None) -> None:
     """Wait for this project's board rebuilds in flight, for a write the board must show at once (hide, queue).
 
-    The writer calls ``refresh_board_snapshots()`` (or a service that does) and then this, outside any lock, so its
-    reload right after the request returns is answered from a board that read the write. Every other open Work tab
-    keeps answering from the previous board meanwhile, and hears ``work_items_changed`` once the rebuilt board
-    differs: no tab but the writer's waits on the tracker. The wait is bounded by ``WRITER_WAIT_SECONDS``: past it
-    the writer reloads the previous board, and its ``work_items_changed`` brings the rebuilt one when it lands.
+    Call it after ``refresh_board_snapshots()``, outside any lock, so the writer's reload is answered from a board that
+    read the write; every other tab hears ``work_items_changed`` later. Bounded by ``WRITER_WAIT_SECONDS``: past it the
+    writer reloads the previous board.
     """
     project_dir = _resolve_project(project_dir)
     target = str(project_dir)
@@ -256,10 +252,9 @@ async def board_rebuilds_settled(project_dir: Path | None) -> None:
 def refresh_work_snapshots(project_dir: Path) -> bool:
     """Rebuild this project's work-items snapshot and its recent board snapshots in the background.
 
-    Called after the sources they read were invalidated. A snapshot that was never built and is not building is
-    left to its first request; a first build in flight runs once more, since it may have read the old sources. A
-    change reaches the sockets as ``work_items_changed``. Returns whether any rebuild was requested, so a caller
-    whose change no snapshot will report can tell the sockets itself.
+    Called after the sources they read were invalidated. A snapshot that was never built is left to its first request; a
+    first build in flight runs once more, since it may have read the old sources. Returns whether any rebuild was
+    requested, so a caller whose change no snapshot will report can tell the sockets itself.
     """
     requested = False
     if peek_snapshot("work_items", project_dir) is not None or is_building("work_items", project_dir):
@@ -436,12 +431,10 @@ _ACTION_KEYS = ("id", "label", "style", "handler", "handler_args", "merge_blocke
 
 
 def _item_actions(item: dict) -> list[dict]:
-    """The work item's own actions for its state (sova.work.state.get_actions), primary first, as the drawer lists
-    them.
+    """The work item's own actions for its state (sova.work.state.get_actions), primary first.
 
-    Each keeps ``id, label, style, handler, handler_args`` and, on an Integrate action, ``merge_blockers`` (the
-    unmet merge conditions the page confirms before running it). An action carrying ``confirm`` (``title``,
-    ``message``, ``confirm_text``) asks that first: Address PR on a PR that waits for the user's decision.
+    An Integrate action may carry ``merge_blockers``, the unmet merge conditions the page confirms before running it.
+    One with ``confirm`` asks that first, such as Address PR on a PR that waits for the user's decision.
     """
     actions = [item.get("primary_action"), *(item.get("secondary_actions") or [])]
     return [
@@ -519,18 +512,12 @@ def _fallback_entry(
 def _spec_facts(
     number: int, task: Task | None, cfg: ProjectConfig | None, project_dir: Path, honours_model: bool
 ) -> tuple[dict, bool]:
-    """What a spec card says before Approve and start, ``{complexity, complexity_source, open_questions, unanswered,
-    develop_model}``, and whether every fact its source holds could be read.
+    """What a spec card says before Approve and start, and whether every fact its source holds could be read.
 
-    ``complexity`` is the issue's tier as the developer's AssessStep will read it (the same ``resolve_issue_tier()``
-    call: the spec's rating, else research's, else the keyword heuristic's, named by ``complexity_source``), and
-    ``develop_model`` the model its develop step then runs on
-    (``develop_model_for()``: ``model``, ``runs_as``, ``source``, ``why``). ``open_questions`` counts the spec's
-    Open Questions and ``unanswered`` those still without an answer (a blank one counts as none). A fact that cannot
-    be read is None, never 0, and a failure leaves only its own facts None: complexity, the develop model and the
-    question counts are each read on their own. An issue missing from the graph or a spec with no file is a fact
-    that is not there, not a failure. A None *cfg* (the config could not load) leaves only ``develop_model`` None
-    and counts as a failure.
+    ``complexity`` is the tier AssessStep will read (``resolve_issue_tier()``) and ``develop_model`` the model its
+    develop step then runs on. A fact that cannot be read is None, never 0, and fails alone: complexity, the model and
+    the question counts are each read on their own. An issue missing from the graph or a spec with no file is a fact
+    that is not there, not a failure; a None *cfg* is one.
     """
     from sova.core.issue_tier import resolve_issue_tier
     from sova.core.spec_utils import read_spec
@@ -779,11 +766,9 @@ def _parse_merged_at(raw: str | None) -> datetime | None:
 async def _done_today(project_dir: Path | None, now: datetime) -> list[dict] | None:
     """PRs merged since local midnight, newest first, one entry per issue a PR links; ``None`` when unavailable.
 
-    A PR that links no issue has an entry with no number. Every merge is listed, so ``_settle_done_today()``
-    decides per issue which entry stays. Each entry carries a private ``_pr_url``, and ``_closes`` (the PR's
-    closing references name the issue), that function removes. A PR merged at exactly midnight belongs to the
-    new day. The merged list is cached for ``_MERGED_CACHE_TTL`` seconds, so a failure is never cached as an
-    empty day.
+    A PR that links no issue has an entry with no number. Every merge is listed, and ``_settle_done_today()`` decides
+    which entry stays and removes the private ``_pr_url`` and ``_closes``. Cached for ``_MERGED_CACHE_TTL`` seconds, a
+    failure never as an empty day.
     """
     from sova.work.pr_state import closing_references, extract_all_linked_issues, extract_jira_key
 
@@ -868,23 +853,21 @@ def _settle_done_today(
 ) -> list[dict]:
     """Keep an issue in Done only when a merged PR finished it; one entry per issue, newest merge.
 
-    A PR that only does part of an issue ("Part of #N") merges while the issue stays open, often with its next
-    PR already open. Such an issue keeps its own column and the merged PR stays here as an entry with no number,
-    like a PR that links no issue; a PR demoted for several issues keeps one entry, and none when the same PR
-    also keeps a numbered entry for an issue it finished. An issue a run in *running_issues* owns has no
-    numbered entry (decided before that check, so a PR's merge never vanishes with it).
+    A PR that only does part of an issue ("Part of #N") merges while the issue stays open. That issue keeps its own
+    column, and the PR stays here as an entry with no number: one entry however many issues it was demoted for, and none
+    when it also finished one. An issue a run in *running_issues* owns has no numbered entry. Demotion is decided first,
+    so a demoted PR's merge never vanishes with that issue.
 
-    The checks run in this order. A work item whose PR is not one merged today is an open PR. An issue the
-    graph lists in a state the board does not put in ``done`` (``work_stage()``: on_qa counts as done) is
-    finished, whatever else links it. Any open PR in *open_prs* (every issue a PR links, from
-    ``board_exclusions()``) that is not one merged today then keeps the issue open (the PR list lags a merge by
-    up to its cache TTL, and that stale case is the one Done wins). Within ``_GRAPH_LAG_SECONDS`` of *now* the
-    cached graph (about ``GRAPH_CACHE_TTL``, plus the build time) can still show the issue open, so there a
-    merge counts as finishing it when GitHub's closing references name the issue, or when it is the work item's
-    own PR (the item lags the merge the same way, and a Jira issue has no closing references). Past the window
-    the graph is trusted again, so an issue reopened after a closing merge, or one the keyword never closed,
-    keeps its own column. Otherwise the graph state decides. An issue the graph lacks (opened after the graph
-    was cached) is judged by its work item's state the same way.
+    The checks, in this order:
+
+    1. A work item whose PR is not one merged today is an open PR.
+    2. An issue the graph lists in a state ``work_stage()`` puts in ``done`` is finished, whatever else links it.
+    3. Any open PR in *open_prs* that is not one merged today keeps the issue open (the PR list lags a merge).
+    4. Within ``_GRAPH_LAG_SECONDS`` of *now* the cached graph can still show the issue open, so a merge finishes it
+       when GitHub's closing references name it, or when it is the work item's own PR (a Jira issue has no closing
+       references).
+    5. Otherwise the graph's state decides, so a reopened issue keeps its own column. An issue the graph lacks is judged
+       by its work item's state.
     """
     merged_prs, closed_by_merge, recent_prs = _merged_today_index(done_today, now)
     items_by_issue = _items_by_issue(items)
@@ -1044,12 +1027,9 @@ async def _enrich_done_assignees(project_dir: Path | None, graph: DependencyGrap
 async def _queued_states(project_dir: Path | None, queue: list[int], graph: DependencyGraph) -> dict[int, TaskState]:
     """The tracker state of each queued issue there is evidence for: the graph's open state, else a lookup.
 
-    The graph may be the previous one, answered while a rebuild runs, so its DONE is not proof: an issue closed
-    and then reopened still reads DONE there, and pruning it would delete a live queue entry. A DONE issue, like
-    one the graph lacks, is therefore confirmed against the tracker, and a lookup that fails leaves its issue
-    out, so an outage or a stalled lookup (bounded by ``_QUEUE_LOOKUP_TIMEOUT``) reads as "unknown" and never as
-    "closed". A graph state other than DONE is used as is:
-    it only keeps the entry, which a stale graph cannot make wrong in a destructive way.
+    The graph may be the previous one, so its DONE is not proof: an issue closed and reopened still reads DONE there,
+    and pruning it would delete a live queue entry. Such an issue, like one the graph lacks, is confirmed against the
+    tracker. A lookup that fails or stalls leaves its issue out, so an outage reads as "unknown", never as "closed".
     """
     states: dict[int, TaskState] = {}
     unknown: list[int] = []
@@ -1092,10 +1072,8 @@ async def _prune_closed_queue(
 ) -> tuple[list[int], bool]:
     """Drop closed issues from the saved queue: the queue as it now stands, and whether the save failed.
 
-    Only an issue the tracker is known to have closed is removed. Saving happens only when something was
-    removed (``remove_from_task_queue()``), and nothing is ever added. When the save fails the returned queue
-    still leaves the closed issues out (the board hides them) but the flag is ``True``, so the board names
-    the unsaved prune in ``unavailable`` instead of presenting it as done.
+    Only an issue the tracker is known to have closed is removed, and nothing is ever added. After a failed save the
+    returned queue still leaves them out, and the board names the unsaved prune in ``unavailable``.
     """
     if not queue:
         return queue, False
@@ -1259,11 +1237,10 @@ def _label_choices(graph: DependencyGraph) -> list[str]:
 
 # Columns ---------------------------------------------------------------------
 
-# Where each stage's entries sit in the payload, which column shows them, and how a stage shown inside another
-# stage's column is drawn there. Needs you holds four more stages, so the board is five columns and fits a desktop
-# window without scrolling sideways: "In review" and "Interactive" as open sections under its cards (GROUP_SECTION; on
-# a phone, where the board shows one stage per screen, the page gives each a screen of its own), "Human only" and "Not
-# sorted" as collapsed groups (GROUP_COLLAPSED). Blocked issues have no column (they show in the chains).
+# Where each stage's entries sit in the payload, which column shows them, and how a stage inside another one's column is
+# drawn. Needs you holds four more stages, so the board is five columns and fits a desktop window: "In review" and
+# "Interactive" as open sections (GROUP_SECTION; a screen of their own on a phone), "Human only" and "Not sorted" as
+# collapsed groups. Blocked issues have no column and show in the chains.
 GROUP_SECTION = "section"
 GROUP_COLLAPSED = "collapsed"
 _STAGE_LAYOUT: dict[WorkStage, tuple[str, WorkStage | None, str | None]] = {
@@ -1305,11 +1282,9 @@ _STAGE_HELP: dict[WorkStage, str] = {
 def _columns(*, show_unsorted: bool) -> list[dict]:
     """Every stage in board order, with its label, color token, payload key and the column that shows it.
 
-    A stage whose ``column`` is another stage is drawn inside that column as its ``group`` says: an open
-    ``section`` under the column's own cards, or a ``collapsed`` group. A ``column`` of ``None`` means the board
-    has no column for it: always for ``blocked``, and for ``unsorted`` without *show_unsorted* (it has no card to
-    show). Its label and color stay in the list for the chains, which can still hold such an issue in the Mine view.
-    The page draws from this list and keeps no stage table of its own.
+    A stage whose ``column`` is another one is drawn inside that as its ``group`` says. ``None`` means no column: always
+    for ``blocked``, and for ``unsorted`` without *show_unsorted*; they stay in the list because the chains still need
+    their label and color. The page draws from this and keeps no stage table of its own.
     """
     columns = []
     for stage in WorkStage:
@@ -1489,11 +1464,9 @@ def _classify_queue_fallbacks(
 ) -> None:
     """Give each queued issue the work items lack the stage the graph's state puts it in, and its column.
 
-    The stage comes from ``work_stage()`` like every other issue, so a queued issue the graph shows in progress or
-    human-only lands in ``running`` or ``human`` instead of ``queued``. One whose mode is ``blocked`` stays in
-    ``queued`` unless its labels alone make it interactive or leave it unlabeled (``interactive``, ``unsorted``), since
-    the ``blocked`` stage has no column to show it in. An issue in the ``done`` stage has no column here
-    (``done_today`` is the only place a finished issue is shown).
+    One whose mode is ``blocked`` stays in ``queued``, since the ``blocked`` stage has no column, unless its labels
+    alone make it interactive or leave it unlabeled. An issue in the ``done`` stage has no column here: ``done_today``
+    is the only place a finished issue is shown.
     """
     for issue in queue:
         if issue in board.stage_of:
@@ -1573,12 +1546,10 @@ def _search_matches(number: int, task: Task, query: str, words: list[str]) -> in
 async def search_issues(project_dir: Path | None, query: str, limit: int = SEARCH_LIMIT) -> dict:
     """Open issues matching *query*, on the board or not: ``{"results": [entry, ...], "more": int}``.
 
-    Exact Jira keys and numbers (``1418`` or ``#1418``) rank first. A number also matches issues starting with those
-    digits. Words match titles holding every word, ignoring case. Newest first within each kind of match. Each entry
-    has the board entry's fields except ``stage`` (``start`` included, so the drawer can offer the run the issue's
-    state calls for, and ``None`` where the issue's ``mode`` withholds it), plus its relations, milestone and labels.
-    Reads the dependency graph the board uses, which lists every open issue, so a search makes no tracker call of its
-    own; a graph failure raises, like the board's.
+    Exact Jira keys and numbers rank first, then issues starting with those digits; words match titles holding every
+    one. Newest first within each kind. Each entry has the board entry's fields except ``stage``, plus its relations,
+    milestone and labels. Reads the board's dependency graph, so a search makes no tracker call; a graph failure raises,
+    like the board's.
     """
     q = query.strip().lstrip("#").strip().lower()
     if not q:
@@ -1626,20 +1597,13 @@ async def search_issues(project_dir: Path | None, query: str, limit: int = SEARC
 async def build_board(
     project_dir: Path | None, milestone: str = "", *, owner: str = "all", now: datetime | None = None
 ) -> dict:
-    """The Work board: ``{stages, columns, agents, api_health, milestones, people, label_choices, up_next, more_ready,
-    queued, queue_order, running, other_runs, review, needs, interactive, human, unsorted, blocked, done_today,
-    chains, other_blocked, hidden, unavailable}``.
+    """The Work board's payload (docs/api-contracts-guidelines.md, ``GET /api/work/board``).
 
-    Every entry carries ``depends_on`` and ``dependents`` (open, non-epic issue numbers), its ``milestone``, its
-    ``lane`` and its ``decisions`` (``_attach_decisions()``); work-item entries add ``mode``, ``pr`` and
-    ``last_run``. Running and needs entries carry the ``run_id`` their buttons act on.
+    Every issue is in one column (``work_stage()``). ``queue_order`` is the whole saved queue, so a card's Move up and
+    Move down read its place in the order the move acts on. ``milestone`` limits only the ranking behind ``up_next``.
 
-    ``queue_order`` is the whole saved queue (closed issues pruned), including a queued issue that sits in another
-    column, so a card's Move up and Move down read its place in the order the move acts on.
-
-    Every issue is in one column (``work_stage()``). ``milestone`` limits the ranking behind ``up_next`` only.
-    A dependency graph failure raises, since an empty board must not look like an idle project; the sources that
-    only enrich the board fail open, and the ones that did are named in ``unavailable``.
+    A dependency graph failure raises, since an empty board must not look like an idle project; the sources that only
+    enrich the board fail open and are named in ``unavailable``.
     """
     from sova.config.context import resolve_project_dir
     from sova.runs.pool import get_default_project_dir

@@ -52,10 +52,9 @@ _NTFY_RETRY_DELAYS_SECONDS = (1.0, 2.0)
 _NTFY_ATTEMPTS = len(_NTFY_RETRY_DELAYS_SECONDS) + 1
 _NTFY_ATTEMPT_TIMEOUT_SECONDS = 5.0
 _NTFY_WORST_CASE_SECONDS = _NTFY_ATTEMPTS * _NTFY_ATTEMPT_TIMEOUT_SECONDS + sum(_NTFY_RETRY_DELAYS_SECONDS)
-# What runs after the last attempt, in the same background task: the state-file write and the desktop banner. Each
-# is cut off at its own bound (the write's thread may outlive it, the drain only stops waiting), so the drain below
-# always has room for the worst-case sequence plus both. The flock inside the write gives up a little sooner than
-# the write's bound, so a stuck lock frees its thread too.
+# Bounds for what runs after the last attempt, in the same background task: the state-file write and the desktop banner.
+# They leave the drain below room for the worst-case sequence plus both. The flock gives up sooner than the write's
+# bound, so a stuck lock frees its thread too.
 _STATE_FILE_BUDGET_SECONDS = 1.0
 _STATE_LOCK_TIMEOUT_SECONDS = 0.8
 _STATE_LOCK_POLL_SECONDS = 0.02
@@ -264,12 +263,10 @@ def _push_state_dict(state: PushState) -> dict[str, Any]:
 
 
 def push_status(project_dir: Path, config: NotificationConfig | None) -> dict[str, Any]:
-    """The project's push delivery state for ``/api/health`` and the phone page: counters and timestamps only.
+    """The project's push delivery state for ``/api/health`` and the phone page, over every process's pushes.
 
-    Covers every process's pushes (the shared state file). ``configured`` is False when ntfy has no URL or topic,
-    and None when the caller could not load the project's config (*config* None).
-    Never graded: a phone-alert outage is reported, and is no reason for a service manager to restart the server.
-    Blocking file I/O: an event loop calls it through ``asyncio.to_thread``.
+    ``configured`` is None when the caller could not load the project's config. Never graded: a phone-alert outage is no
+    reason for a service manager to restart the server. Blocking file I/O: call it through ``asyncio.to_thread``.
     """
     return {
         "configured": bool(config.ntfy_url.strip() and config.ntfy_topic.strip()) if config is not None else None,
@@ -354,12 +351,10 @@ def _fire_and_forget(coro: Coroutine[Any, Any, object]) -> None:
 
 
 async def drain_notifications() -> bool:
-    """Wait for the queued sends of ``notify()`` to finish, so a process about to exit does not cancel them.
+    """Wait for the queued sends of ``notify()``, which ``asyncio.run()`` would cancel when it returns.
 
-    ``notify()`` only schedules its senders; ``asyncio.run()`` cancels whatever is still pending when it returns.
-    The wait is bounded by ``_DRAIN_TIMEOUT_SECONDS``, which covers an ntfy push's whole retry sequence
-    (``_NTFY_WORST_CASE_SECONDS``); ``asyncio.wait`` never cancels the sends themselves when that bound fires.
-    True when every queued send completed (or none was queued), False when the bound cut the wait short.
+    Bounded by ``_DRAIN_TIMEOUT_SECONDS``, which covers an ntfy push's whole retry sequence; the sends themselves are
+    never cancelled. False when the bound cut the wait short.
     """
     pending = {task for task in _background_tasks if not task.done()}
     if not pending:
@@ -385,17 +380,11 @@ def notify(
     run_id: int | None = None,
     project_dir: Path | None = None,
 ) -> bool:
-    """Send notifications as fire-and-forget background tasks; True when at least one channel was scheduled.
+    """Send notifications as fire-and-forget background tasks; False when no channel is enabled for this event.
 
-    This is the main entry point. It dispatches to desktop, Slack, email, webhook and ntfy
-    based on the config via asyncio.create_task(). The caller does not
-    await the notification delivery. Errors are logged but never raised.
-
-    Every call site names its ``kind`` (a guard test enforces it); ``issue``, ``pr_number`` and
-    ``run_id`` identify the item for the webhook payload and the ntfy click link. Only ntfy
-    filters by kind (``notification.ntfy_events``): the other channels receive every event.
-    ``project_dir`` scopes the ntfy token's keyring lookup (defaults to the active project). False means no
-    channel is enabled for this event: nobody was told.
+    Delivery errors are logged, never raised. Every call site names its ``kind`` (a guard test enforces it), and only
+    ntfy filters by it (``notification.ntfy_events``). ``issue``, ``pr_number`` and ``run_id`` identify the item for the
+    webhook payload and the ntfy click link; ``project_dir`` scopes the ntfy token's keyring lookup.
     """
     notification_kind = _coerce_kind(kind)
     url = build_item_url(config.link_base_url, run_id)
@@ -452,16 +441,12 @@ async def _deliver_ntfy(
     click_url: str,
     project_dir: Path | None,
 ) -> bool:
-    """Send one ntfy push with retries, record its final outcome, and fall back to the desktop channel on failure.
+    """Send one ntfy push with retries, record its outcome, and warn on the desktop when a run of failures starts.
 
-    A network error, a timeout, 429 or a 5xx answer is tried again after a short backoff; any other answer (a bad
-    token, a wrong topic) is final at once. Only the final outcome moves the project's push state.
-
-    The fallback uses the existing desktop channel, and only where it is configured (``notification.desktop``).
-    ``notify()`` has already put the event itself on the desktop then, so the fallback does not repeat it: it
-    sends one banner when a run of failures starts, saying the phone is not getting alerts. The count is the
-    project's shared one, so a run of failures spanning several agent processes still shows a single banner.
-    True when the push got through.
+    A network error, a timeout, 429 or a 5xx answer is tried again; any other answer is final. Only the final outcome
+    moves the project's push state, which its processes share, so failures across several agents still show a single
+    banner. The banner needs ``notification.desktop``, and ``notify()`` has then already put the event itself on the
+    desktop. True when the push got through.
     """
     outcome = SendOutcome.SKIPPED
     attempt = 0
@@ -603,12 +588,11 @@ async def _post_hook_outcome(
 ) -> SendOutcome:
     """POST `payload` to a webhook; SENT on a 2xx answer, RETRYABLE or REJECTED (logged by host only) otherwise.
 
-    The exception is not logged: httpx puts the full URL, secret included, in its message, and a
-    traceback's frames hold the headers (the credential). httpx's own request log line is reduced to
-    the host by `_HookUrlLogFilter`. `log_fields` adds safe context to the failure event.
+    The exception is not logged: httpx puts the full URL, secret included, in its message, and a traceback's frames hold
+    the headers (the credential). `log_fields` adds safe context instead.
 
-    `request_timeout` bounds the whole request end to end: httpx's own timeout applies per phase (connect, write,
-    each read), so a server trickling its answer could otherwise hold one attempt far longer.
+    `request_timeout` bounds the whole request: httpx's own timeout applies per phase, so a server trickling its answer
+    could hold one attempt far longer.
     """
     in_flight = _hook_request_in_flight.set(True)
     try:
@@ -712,10 +696,9 @@ async def send_ntfy_notification(
 ) -> SendOutcome:
     """Publish one JSON message to a self-hosted ntfy server, in one attempt (``_deliver_ntfy()`` retries).
 
-    SKIPPED when the URL or topic is empty. The bearer token is resolved here (keyring first),
-    sent only in the Authorization header, and never logged; a missing token sends no header.
-    A network error or non-2xx response is logged (host, status and error type only, like a webhook,
-    since `ntfy_url` may carry userinfo) and returned as RETRYABLE or REJECTED, never raised.
+    SKIPPED when the URL or topic is empty. The bearer token is sent only in the Authorization header and never logged.
+    A failure is logged by host, status and error type only, since `ntfy_url` may carry userinfo, and returned as
+    RETRYABLE or REJECTED, never raised.
     """
     base_url = config.ntfy_url.strip()
     topic = config.ntfy_topic.strip()

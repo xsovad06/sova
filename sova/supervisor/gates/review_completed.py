@@ -1,30 +1,16 @@
 """Review completed gate: blocks SPAWN_INTEGRATE when no review exists.
 
-Three-source check (defense in depth):
-  1. Issue labels: sova:approved only (zero API cost). sova:revise and
-     sova:block explicitly reject the PR and must not satisfy this gate.
-  2. GitHub review marker: a ``sova-review`` marker found via
-     resolve_verdict_for_pr(). Deliberately verdict-blind (see below).
-  3. PR review_decision: non-bot GitHub approval (from cached PR data)
+Any of three sources satisfies it: the sova:approved label (sova:revise and sova:block reject the PR and must not
+count), a ``sova-review`` marker on GitHub, or a non-bot GitHub approval.
 
-Additionally blocks regardless of the above when the PR has unresolved review
-threads (from any reviewer), or when thread resolution state could not be
-determined at all (unknown fails closed, same as unresolved): a stale
-"reviewed" signal must not authorize integration while open conversations
-remain, or might remain undetected.
+Unresolved review threads block regardless, and so does a thread state that could not be read: an old "reviewed" signal
+must not authorize integration while conversations are, or might be, open.
 
-Known residual gap: source 2 (``_has_review_marker()``) only checks that a
-review was posted, not what it concluded, so a "revise" or "block" marker
-still satisfies it even though source 1 rejects the matching label. Making
-source 2 verdict-aware was considered and deliberately deferred: it overlaps
-issue #991's next-action resolver work and was out of scope for the
-label-narrowing fix that introduced source 1's rejection rule (issue #993). A
-genuine human GitHub approval (source 3) posted after a rejecting label or
-marker still authorizes integration, since this gate only fails to satisfy on
-a rejection, it does not veto.
+Known residual gap: the marker source only checks that a review was posted, so a "revise" marker satisfies it although
+the label would not. Deliberately deferred to #991. A rejection is no veto either, so a person's approval after one
+still authorizes integration when no thread is open (docs/architecture/merge-gates-default-on.md).
 
-Only blocks supervisor autonomy; dashboard "Integrate" button remains available
-for human-initiated integration (explicit user choice).
+Only supervisor autonomy is blocked; the dashboard's "Integrate" button stays available.
 """
 
 from __future__ import annotations
@@ -96,12 +82,8 @@ def _has_sova_label(labels: list[str]) -> bool:
 def _unresolved_thread_count(pr_data: dict | None) -> int | None:
     """Return the unresolved review thread count from enriched PR data.
 
-    ``pr_data is None`` means no PR data was fetched at all (e.g. a transient
-    GraphQL failure in the best-effort enrichment step): this is a distinct,
-    pre-existing case from "fetched but unusable" and is treated as zero so
-    the gate falls through to its other review sources, matching prior
-    behavior. Only a ``pr_data`` dict whose thread keys are explicitly
-    ``None`` (fetch succeeded but data is unusable) is genuinely unknown.
+    No PR data at all (a failed enrichment) is zero, so the gate falls through to its other sources. Only a dict whose
+    thread keys are ``None`` is unknown: the fetch succeeded but its data is unusable.
     """
     if pr_data is None:
         return 0
@@ -118,13 +100,8 @@ async def _has_review_marker(
 ) -> bool:
     """Check if a SOVA review marker exists on GitHub for this issue/PR.
 
-    A ``sova-review`` marker is only ever posted once a review run finishes
-    and successfully posts to GitHub, so its presence alone is a completion
-    signal: there is no DB status distinction left to make here.
-
-    Deliberately verdict-blind: the marker's verdict (including "revise" or
-    "block") is not consulted here. See the module docstring's "Known residual
-    gap" note.
+    One is only posted once a review finished, so its presence is the completion signal. Deliberately blind to the
+    verdict: see the module docstring's "Known residual gap".
     """
     try:
         from sova.work.verdict import resolve_verdict_for_pr
@@ -139,14 +116,8 @@ async def _has_review_marker(
 def _has_human_approval(pr_data: dict | None) -> bool:
     """Check if a non-bot human approved the PR on GitHub.
 
-    CodeRabbit's approval alone is not sufficient. ``gh pr list --json
-    latestReviews`` (the source of ``pr_data["latest_reviews"]``) does not
-    return a ``type``/``__typename`` discriminator on the review author, so
-    bot detection mostly keys off the login (``is_bot_author()``: ``[bot]``
-    suffix or ``app/`` prefix, plus ``is_bot``/``type``/``__typename`` for a
-    caller that supplies a richer shape), and CodeRabbit's classic-bot login
-    has no suffix at all, hence the explicit ``DEFAULT_CODERABBIT_AUTHORS``
-    allowlist.
+    CodeRabbit's approval alone is not enough. ``gh pr list`` returns no author type, so bots are mostly told by their
+    login, and CodeRabbit's has no suffix, hence ``DEFAULT_CODERABBIT_AUTHORS``.
     """
     if pr_data is None:
         return False

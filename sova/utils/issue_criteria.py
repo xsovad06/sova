@@ -35,22 +35,12 @@ DEVELOP_PURPOSE = "requirements your change must meet (the reviewer checks each 
 def extract_issue_criteria_block(body: str, *, purpose: str = REVIEW_PURPOSE) -> str:
     """Build a prompt block with the issue's Acceptance Criteria and Out of Scope/Constraints sections.
 
-    Returns "" when the body has neither section. A spec can drift from the
-    issue, but the issue's own criteria never do, so every caller includes
-    the block whatever the spec's state. The instruction that the issue wins
-    on conflict stays in the heading, outside the delimited block, so no text
-    inside the block can restate or override it.
+    "" when the body has neither. The instruction that the issue wins over a drifted spec stands in the heading, outside
+    the quoted block, so no issue text can restate or override it. The sections are attacker-authorable on a public
+    tracker, so they go through ``quote_untrusted()``.
 
-    The sections are issue-body text, which on a public tracker is
-    attacker-authorable, so they are quoted with ``quote_untrusted()``: a
-    per-call nonce in both tags, stripped from the content, and backtick runs
-    collapsed so the content cannot break out of a code fence either.
-
-    Headings match case-insensitively and tolerate extra whitespace after
-    ``##``, the same tolerance ``compute_quality_score()`` applies, so a
-    heading triage already accepted (``## Acceptance criteria``) is not lost
-    here. *purpose* completes "read them as ..." in the header and says what
-    the reader should do with the criteria.
+    Headings match as loosely as in ``compute_quality_score()``, so a heading triage accepted is not lost here.
+    *purpose* completes "read them as ..." in the header.
     """
     if not body:
         return ""

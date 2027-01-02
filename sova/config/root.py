@@ -43,11 +43,10 @@ def _linked_worktree_root(directory: Path) -> Path | None:
 def resolve_config_root(start: Path) -> Path:
     """The checkout that owns *start*'s config: itself when it holds a config source, else the primary checkout.
 
-    A project installed inside a monorepo subtree keeps resolving to itself, and its copy in a linked worktree to the
-    same subtree of the primary checkout: a worktree's checkout of a tracked old config file is not a source. Cached,
-    since ``_resolve_primary_root`` shells out to git and config is loaded once per LLM call; bounded, since worktree
-    paths are ephemeral. A source created after the first lookup is picked up on the next
-    ``invalidate_config_cache()`` or restart.
+    A project in a monorepo subtree resolves to itself, and its copy in a linked worktree to the same subtree of the
+    primary checkout: a worktree's copy of a tracked old config file is not a source. Cached, since it shells out to git
+    and config is loaded once per LLM call; bounded, since worktree paths are ephemeral. A source created later is
+    picked up on the next ``invalidate_config_cache()`` or restart.
     """
     from sova.config.legacy_toml import has_legacy_config
 

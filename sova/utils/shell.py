@@ -29,11 +29,8 @@ _KILL_TIMEOUT_SECONDS = 5
 # a timed-out step wait noticeably longer.
 _TERM_GRACE_SECONDS = 2
 
-# Bounds the stdin write for long-lived spawns (write_stdin_and_close). A
-# stall here would mean the child is not reading stdin at all, since it
-# needs the prompt before it can produce any output; the timeout exists so
-# such a CLI build degrades to a logged warning instead of hanging the
-# spawn path forever.
+# Bounds the stdin write for long-lived spawns. A stall means the child reads no stdin at all, since it needs the prompt
+# before it can print anything; such a CLI build then costs a logged warning, not a spawn that hangs forever.
 _STDIN_WRITE_TIMEOUT_SECONDS = 30
 
 
@@ -62,10 +59,8 @@ class ShellResult:
     def is_network_unreachable(self) -> bool:
         """Check if the command failed because the network was unreachable.
 
-        Distinct from ``is_rate_limited``: a throttled call reached the API,
-        an unreachable one never left the machine. Both stderr and stdout are
-        scanned because ``gh`` writes its connection error to stderr while
-        some git porcelain reports transport failures on stdout.
+        Distinct from ``is_rate_limited``: a throttled call reached the API. Both streams are read, because ``gh``
+        writes its connection error to stderr and some git porcelain to stdout.
         """
         if self.success:
             return False
@@ -75,10 +70,8 @@ class ShellResult:
 def _signal_group(proc: asyncio.subprocess.Process, sig: signal.Signals) -> None:
     """Send ``sig`` to the process group ``proc`` leads; a group that is already gone is fine.
 
-    ``run()`` starts every child in its own session, so the child's pid is its
-    process group id and the group holds every descendant. A missing or
-    non-positive pid is never passed to ``killpg`` (pid 0 would signal our own
-    group): SIGKILL falls back to killing the child alone, SIGTERM is skipped.
+    ``run()`` starts every child in its own session, so the child's pid is its group id. A missing or non-positive pid
+    never reaches ``killpg``: pid 0 would signal our own group.
     """
     pid = proc.pid
     if pid is None or pid <= 0:
@@ -99,11 +92,9 @@ def _signal_group(proc: asyncio.subprocess.Process, sig: signal.Signals) -> None
 async def _kill_process_group(proc: asyncio.subprocess.Process, cmd: str, *, grace: float, event: str) -> None:
     """Terminate the whole process group of ``proc`` and reap the leader.
 
-    With a ``grace``, the group first gets SIGTERM and the leader that long to
-    exit. The group then always gets SIGKILL, even when the leader already
-    exited: the group id stays valid while any descendant lives (``make`` can
-    exit on SIGTERM while an xdist worker ignores it). The SIGKILL sits in a
-    ``finally`` so a cancellation during the grace wait cannot leave it unsent.
+    With a ``grace``, the group first gets SIGTERM and the leader that long to exit. SIGKILL follows even when the
+    leader exited: ``make`` can exit on SIGTERM while an xdist worker ignores it. It is in a ``finally``, so a
+    cancellation during the grace wait cannot leave it unsent.
     """
     try:
         if grace and proc.returncode is None:
@@ -175,14 +166,8 @@ async def run(
 ) -> ShellResult:
     """Run a command asynchronously and return the result.
 
-    Args:
-        *args: Command and arguments (no shell expansion).
-        cwd: Working directory.
-        timeout: Timeout in seconds (default 5 minutes).
-        capture: Whether to capture stdout/stderr.
-        env: Environment variables. None inherits parent env.
-        stdin: Optional string to pass as stdin to the process.
-        log_stderr: False keeps a failure's stderr out of the log, for a child that may echo a secret from *stdin*.
+    *args* get no shell expansion. *env* None inherits the parent's. *log_stderr* False keeps a failure's stderr out of
+    the log, for a child that may echo a secret from *stdin*.
     """
     log.debug("shell.run", cmd=args, cwd=str(cwd) if cwd else None)
 
@@ -238,23 +223,12 @@ async def run(
 async def write_stdin_and_close(proc: asyncio.subprocess.Process, data: str) -> None:
     """Write ``data`` to a long-lived subprocess's stdin, then close it (EOF).
 
-    For spawn paths that keep the process handle alive for streaming (unlike
-    ``run()``, which pipes stdin through ``communicate()`` in one shot).
-    Encodes as UTF-8 and awaits ``drain()`` (never a bare ``write()``, which
-    would truncate or hang on a prompt larger than the pipe buffer) under a
-    bounded timeout.
+    For spawn paths that keep the process for streaming. ``drain()`` is awaited under a timeout: a bare ``write()``
+    would truncate or hang on a prompt larger than the pipe buffer. A missing ``proc.stdin`` is a no-op.
 
-    A missing ``proc.stdin`` (inherited stdin, or a test double with none
-    configured) is a no-op. Delivery cannot be confirmed complete on a
-    broken pipe or a drain timeout: the child is killed and reaped (mirroring
-    ``run()``'s own timeout handling above) rather than left running on a
-    truncated prompt, and the failure is only logged, not raised, so the
-    caller's existing exit-code/stderr handling (the killed child now exits
-    non-zero) still produces the real diagnostic. Cancellation of the
-    awaiting task is different: the child is killed and reaped the same way,
-    but ``CancelledError`` is always re-raised (never swallowed), since the
-    caller has not yet received a process wrapper to track or clean it up
-    otherwise.
+    On a broken pipe or a timeout the child is killed and reaped, so it never runs on a truncated prompt, and the
+    failure is only logged: the caller's exit-code handling reports it. A cancellation does the same but is always
+    re-raised, since the caller has no process wrapper yet to clean up.
     """
     if proc.stdin is None:
         return

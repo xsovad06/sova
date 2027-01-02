@@ -125,12 +125,9 @@ class RefreshPrBodyStep(BaseStep):
         mismatch = self._issue_section_mismatch(current_body, ctx.issue_number) if ctx.has_issue else []
         if not mismatch:
             return None
-        # The existing section was written by /pr or create_pr for the
-        # PR's issue; the run's own issue is the value in
-        # doubt (the resolver can pick the wrong one of several closed
-        # issues). The fresh sections would be generated from that
-        # issue's title and criteria (PR #1351's "Scope gap against
-        # issue #12" landed in Review guidance), so keep the whole body.
+        # The run's issue is the one in doubt (the resolver can pick the wrong one of several closed issues), and the
+        # fresh sections would be written from it: PR #1351's "Scope gap against issue #12" landed in Review guidance.
+        # So keep the whole body.
         log.warning(
             "step.refresh_pr_body.issue_section_mismatch",
             pr=ctx.pr_number,
@@ -250,25 +247,14 @@ class RefreshPrBodyStep(BaseStep):
 
     @staticmethod
     async def _collect_diff(ctx: ExecutionContext) -> tuple[str, str, str] | None:
-        """Collect (commit_log, diff_stat, full_diff) for the refresh prompt.
+        """Collect (commit_log, diff_stat, full_diff) for the refresh prompt; ``None`` when any git call failed.
 
-        Returns ``None`` when any of the three git calls failed. The caller
-        then skips the whole refresh rather than ask the LLM to describe a
-        diff it cannot see: the model would still produce a confident
-        Summary/Review guidance/Test plan from the issue text alone, which
-        would overwrite a correct PR description with unfounded text, and
-        every round the failure persists repeats both the mistake and the
-        LLM call's cost.
+        The caller then skips the refresh: from the issue text alone the model would still write a confident description
+        and overwrite a correct one.
 
-        Two deliberately different ranges: the three-dot form is the
-        merge-base diff (what this branch changed), but for ``git log`` it
-        is the symmetric difference, which after an address-review round
-        would also list the base branch's own new commits. Both use the
-        remote-tracking ref, not the local one: the address-review
-        pipeline's own rebase step fetches and rebases onto origin/{base}
-        without ever moving the local ref, so a stale local base would make
-        a base branch that advanced after this PR's fork point pollute both
-        the diff and the commit log.
+        Two ranges on purpose: three dots give ``git diff`` the merge-base diff, but ``git log`` the symmetric
+        difference, with the base's own new commits. Both use the remote-tracking ref, since this pipeline's rebase
+        moves onto origin/{base} without ever moving the local one.
         """
         diff_range = f"origin/{ctx.base_branch}...HEAD"
         log_range = f"origin/{ctx.base_branch}..HEAD"
@@ -309,12 +295,9 @@ class RefreshPrBodyStep(BaseStep):
 
     @staticmethod
     async def _resolve_task(ctx: ExecutionContext) -> tuple[str, str]:
-        """Return (task_title, issue_body), re-fetched from the adapter.
+        """Return (task_title, issue_body), re-fetched from the adapter, since the issue may have been edited meanwhile.
 
-        Address-review rounds can span enough time that the issue was edited
-        since ``create_pr`` ran; a cached ``ctx.task`` would miss that. Falls
-        back to the cached task, then the branch name, on a fetch failure. The
-        closing ``## Issue`` section never depends on the result, so an
+        Falls back to the cached task, then the branch name. The ``## Issue`` section never depends on it, so an
         unresolved task only thins the prompt.
         """
         task = ctx.task
@@ -333,11 +316,8 @@ class RefreshPrBodyStep(BaseStep):
     async def validate_output(self, ctx: ExecutionContext) -> GateCheckResult:
         """Gate: a body this step wrote is the PR's body now.
 
-        A refresh the step skipped passes (advisory: a skipped refresh never blocks the address-review pipeline,
-        so execute() never returns success=False, and a failed write leaves nothing to confirm). Only a written
-        body is read back. A failed read is retried once, so one transient ``gh`` error does not pause a run whose
-        refresh succeeded; a read that still fails, or finds a different body, fails the gate rather than report
-        an update nobody confirmed.
+        A skipped refresh passes, since it never blocks the address-review pipeline. A failed read is retried once; one
+        that still fails, or finds another body, fails the gate rather than report an update nobody confirmed.
         """
         if self._written_body is None or not ctx.pr_number:
             return GateCheckResult(passed=True)

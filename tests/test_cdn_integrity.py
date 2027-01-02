@@ -1,14 +1,9 @@
 """Tests for ``invariants/cdn-integrity.sh``.
 
-Every remote script or stylesheet the dashboard loads must pin an exact version
-and carry ``integrity`` and ``crossorigin``. Without a hash a compromised CDN or
-package can run code in the dashboard (DOMPurify, its XSS sanitizer, is one of
-these files); with a hash but a floating version (``marked@15``) the next
-upstream release changes the bytes and the browser blocks the script.
-
-The last test runs the invariant on this repository's own templates. The
-Invariants CI job is not a required check, but this test suite is, so a
-regression fails the build either way.
+Every remote script or stylesheet must pin an exact version and carry ``integrity`` and ``crossorigin``. Without a hash
+a compromised CDN can run code in the dashboard (DOMPurify, its XSS sanitizer, is one of these files); with a hash but a
+floating version the next upstream release makes the browser block the script. The last test runs the invariant on this
+repository's own templates, since the Invariants CI job is not a required check and this suite is.
 """
 
 from __future__ import annotations

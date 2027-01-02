@@ -1,12 +1,7 @@
 """Tests for sova.runs.handoff.
 
-The handoff file functions (``write_handoff_file``, ``read_handoff_file``,
-``clear_handoff``) run for real against each test's ``tmp_path`` project
-directory, so every handoff side effect is asserted on the file itself: whether
-``.claude/agent-control/handoff-<issue>.json`` exists, what it contains, and
-what ``clear_handoff()`` copied into ``handoff-archive/``. Only genuinely
-external collaborators (agent spawning, GitHub verdict lookups, the host's
-memory reading, feed and desktop notifications) are replaced.
+The handoff file functions run for real against each test's ``tmp_path``, so every side effect is asserted on the file
+itself. Only external collaborators (agent spawning, GitHub verdicts, the memory reading, notifications) are replaced.
 """
 
 from __future__ import annotations
@@ -54,11 +49,8 @@ pytestmark = pytest.mark.usefixtures("reset_db_rows")
 def _isolate_host_and_github() -> Iterator[None]:
     """Keep the host's free memory and GitHub out of every auto-handoff decision.
 
-    The memory gate reads the real machine's available memory, and a "review"
-    action looks up the PR's verdict on GitHub. Neither belongs in a unit test:
-    a busy machine would block the handoff, and a reachable GitHub would answer
-    for an unrelated PR. A test that exercises either path patches it again
-    inside its own ``with`` block, which takes precedence over these defaults.
+    A busy machine would block the handoff, and a reachable GitHub would answer for an unrelated PR. A test of either
+    path patches it again in its own ``with`` block, which takes precedence.
     """
     with (
         patch("sova.runs.handoff.check_memory_pressure", return_value=(None, None)),
@@ -266,10 +258,9 @@ class TestAutoHandoffCircuitBreaker:
 
         # Agent should NOT be spawned
         mock_start.assert_not_awaited()
-        # No manual-only handoff is written anymore: resolve_next_action() resolves
-        # the over-budget PR to PR_REVIEW_EXHAUSTED with Integrate, and an unreadable
-        # history to a user hold, on its own, so the breaker only clears the stale
-        # handoff and reports why it stopped.
+        # No manual-only handoff is written: resolve_next_action() sends the over-budget PR to PR_REVIEW_EXHAUSTED with
+        # Integrate and an unreadable history to a user hold, so the breaker only clears the stale handoff and reports
+        # why it stopped.
         _assert_cleared(tmp_path, handoff)
         control_dir = tmp_path / ".claude" / "agent-control"
         assert sorted(p.name for p in control_dir.glob("handoff*.json")) == ["handoff-999.json"], (

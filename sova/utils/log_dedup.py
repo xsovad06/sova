@@ -1,11 +1,7 @@
 """In-process deduplication for noisy repeated log warnings.
 
-Long-running daemon processes (supervisor poll loop, dashboard) re-evaluate
-the same external input (issue bodies, PR reviews) on every cycle. Without
-dedup, a single persistently-flagged issue re-logs the same warning forever.
-``warn_once`` suppresses repeats of the same (event, key) pair within a TTL
-window, bounded by a max entry count so a long-uptime process cannot grow
-this state unboundedly.
+A daemon re-evaluates the same input on every cycle, so one flagged issue would log the same warning forever.
+``warn_once`` suppresses repeats of an (event, key) pair within a TTL window, with a bounded number of entries.
 """
 
 from __future__ import annotations

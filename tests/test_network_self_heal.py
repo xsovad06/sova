@@ -223,13 +223,10 @@ class TestGuards:
 
 
 class TestMultiProjectSlugResolution:
-    """`_periodic_recovery_loop` is not a request context, so the per-request
-    `get_project_slug()` contextvar `start_agent()` falls back to is never set
-    for a self-heal resume. In multi-project mode, every registered project is
-    swept in turn (`_collect_sweep_dirs(..., is_multi=True)`); without
-    resolving the slug explicitly from `project_dir`, every resume would land
-    on the unpopulated `_DEFAULT_SLUG` pool regardless of which project the
-    candidate actually came from.
+    """A self-heal resume must name its project's slug explicitly.
+
+    `_periodic_recovery_loop` is no request context, so `get_project_slug()` is never set there, and in multi-project
+    mode every resume would land on the unpopulated `_DEFAULT_SLUG` pool.
     """
 
     async def test_resume_targets_the_candidates_own_project_slug(

@@ -1,10 +1,7 @@
 """GitHub label service: audit a repository's labels against SOVA's required set and create the missing ones.
 
-Failures are returned as ``{"error": <fixed message>, ...}`` rather than raised, so the router can turn them
-into one HTTP answer without this module knowing about HTTP. ``gh`` stderr is only ever logged: every message in
-a result is one of a few fixed categories (not available, failed to list, failed to parse, permission denied,
-invalid color, failed to create), so nothing a tool printed reaches a client. A creation that fails for any label
-comes back with an ``errors`` list, which the router answers as a 502.
+Failures come back as ``{"error": <fixed message>, ...}``, a failed creation with an ``errors`` list, so the router
+turns them into one HTTP answer. ``gh`` stderr is only logged, so nothing a tool printed reaches a client.
 """
 
 from __future__ import annotations

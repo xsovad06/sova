@@ -168,20 +168,18 @@ def _validate_project_path(path: Path) -> Path:
     """Resolve and validate a project path is a real directory (no traversal)."""
     # resolve() IS the validation; is_dir() check follows
     resolved = path.resolve()  # NOSONAR
-    # loopback-only dashboard (architecture.md); disclosed only to the submitter
+    # The message goes only to the person who typed the path, on a dashboard bound to loopback.
     if not resolved.is_dir():  # NOSONAR
         raise ValueError(f"Not a directory: {resolved}")
     return resolved
 
 
 def register_project(path: Path, slug: str | None = None) -> str:
-    """Register a project. Returns the slug used.
+    """Register a project and return its slug, made from the directory name when None.
 
-    If slug is None, auto-generates from directory name. A slug already taken by a different
-    path gets a numeric suffix. Raises InvalidSlugError for a slug with no safe character, and
-    ValueError for a path that is not a directory. Raises ``SharedDatabaseError`` when the new entry
-    would make a second project while ``SOVA_DATABASE_URL`` is set; re-registering an already-registered
-    path stays a no-op.
+    A slug another path holds gets a numeric suffix. Raises InvalidSlugError for a slug with no safe character,
+    ValueError for a path that is not a directory, and ``SharedDatabaseError`` for a second project while
+    ``SOVA_DATABASE_URL`` is set. Re-registering a registered path is a no-op.
     """
     path = _validate_project_path(path)
 

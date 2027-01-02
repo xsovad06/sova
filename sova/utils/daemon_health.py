@@ -1,8 +1,7 @@
 """In-process record of which background daemons should run, and when each last completed a cycle.
 
-Process-local on purpose: it describes only the running process, and it stays readable while a project's database is
-down. The dashboard lifespan registers what it expects to run, each loop records its own cycles, and the hub's
-``/api/health`` reads ``snapshot()``. A single-project server's loops write here too, but nothing reports them.
+Process-local on purpose, so it stays readable while a project's database is down. The dashboard lifespan registers what
+it expects to run, and only the hub's ``/api/health`` reports it.
 
 A *project_dir* of ``None`` stands for the server itself: a daemon that exists once per process, not per project.
 """

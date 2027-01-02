@@ -191,14 +191,9 @@ class TestProjectRegistry:
 
 
 class TestHomeConfigIsolation:
-    """Regression test for the ``_isolate_home_config`` autouse fixture (issue #1184).
+    """Both home fallbacks resolve under the fake home of the ``_isolate_home_config`` autouse fixture.
 
-    Every other test in the suite already runs under that fixture, so the
-    no-project DB fallback and the project registry can never be observed
-    resolving under the real ``~/.config/sova`` from inside a normal test. This
-    class asserts the redirection directly: both call sites must resolve under
-    the fixture's fake home, not under the real one, so a future refactor of
-    the fixture can't silently stop covering one of them.
+    No other test can notice that the fixture stopped covering the no-project DB fallback or the project registry.
     """
 
     def test_registry_resolves_under_fake_home(self) -> None:
@@ -459,11 +454,9 @@ def _config_field_keys(model: type, prefix: str = "") -> list[tuple[str, str]]:
 def _unread_config_fields(model: type, source: str) -> list[str]:
     """The dotted keys of *model* with no reader in *source*.
 
-    A reader is an attribute access (``.name``, but not an assignment target ``cfg.name = 1``), a keyword argument
-    (``f(name=...)``, right after ``(`` or ``,``), the dotted key or the bare name as a string literal
-    (``"ci.max_wait"``, ``getattr(cfg, "notify_on_approval")``), but not as a dict key, which is a write. A local
-    assignment (``name = 1``) or a comparison of a bare name (``name == 1``) is not a read. A generic name read
-    anywhere passes, which is the accepted blind spot; a name read nowhere fails.
+    A reader is an attribute access (``.name``, not an assignment target), a keyword argument, or the dotted key or bare
+    name as a string literal, but not as a dict key, which is a write. A local assignment or a comparison of a bare name
+    is no read. A generic name read anywhere passes, the accepted blind spot.
     """
     unread = []
     for key, name in _config_field_keys(model):
@@ -583,11 +576,9 @@ class TestConfigGet:
     def test_get_keeps_a_skipped_setting_warning_off_stdout(self, tmp_path: Path) -> None:
         """A warning raised while loading config must not land on the stdout a script reads.
 
-        structlog's unconfigured default writes to stdout, and only `sova run` and the
-        dashboard call `setup_logging()`, so `Skipping setting ...: invalid JSON value`
-        used to be captured by `value=$(sova config get <key>)` alongside the value.
-        Run in a real subprocess: this suite's `configure_test_logging()` deliberately
-        binds structlog to stdout, so an in-process `CliRunner` cannot see the default.
+        structlog's unconfigured default writes to stdout, and only `sova run` and the dashboard call `setup_logging()`,
+        so `value=$(sova config get <key>)` used to capture the warning too. A real subprocess, since
+        `configure_test_logging()` binds structlog to stdout and an in-process `CliRunner` cannot see the default.
         """
         claude_dir = tmp_path / ".claude"
         claude_dir.mkdir()
@@ -652,14 +643,11 @@ class TestRoleRuntimeModel:
 
 
 class TestCommitConfigTypeScopeValidation:
-    """commit.types/commit.scopes entry validation (issue #1311).
+    """commit.types/commit.scopes entry validation.
 
-    A configured type must match commit_convention._LINE_RE's own type
-    group exactly, or an accepted config value could never validate a real
-    commit line. Scopes are deliberately looser: _LINE_RE's scope group
-    ("[^)]+") already accepts hyphens/underscores, so the config validator
-    must too, or a project with a real hyphenated/underscored convention
-    (api-gateway, health_score) could never configure it.
+    A type must match commit_convention._LINE_RE's type group exactly, or no commit line could ever validate. Scopes are
+    looser on purpose, as that regex's scope group is: real conventions have hyphens and underscores (api-gateway,
+    health_score).
     """
 
     def test_hyphenated_type_is_still_rejected(self) -> None:

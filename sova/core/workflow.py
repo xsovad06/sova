@@ -1,15 +1,4 @@
-"""Workflow engine: drives the state machine for a single task.
-
-The WorkflowEngine coordinates step execution, gate checks, retries,
-and DB persistence. It is the heart of the orchestrator.
-
-Key responsibilities:
-- Create/update TaskRun records in the database
-- Record StepExecution for every step
-- Record FailureRecord on failures (gate check or exception)
-- Enforce budget limits
-- Track total cost across all steps
-"""
+"""Workflow engine: runs a task's steps with their gate checks and retries, enforces the limits, and records it all."""
 
 from __future__ import annotations
 
@@ -73,19 +62,13 @@ from sova.utils.logging import get_logger
 log = get_logger(component="workflow")
 
 
-# Delegation alias: sova.llm.errors owns both the pattern table and the typed
-# isinstance dispatch. The exception form is forward-looking: steps stringify
-# exceptions into StepResult.error before this ever runs, so the pattern table
-# stays the classifier that actually fires today.
+# sova.llm.errors owns the pattern table and the typed dispatch. Only the table ever matches here: steps stringify their
+# exceptions into StepResult.error.
 _is_billing_failure = is_billing_failure
 _is_configuration_failure = is_configuration_failure
 
-# Prefix sova.llm.client raises a plain RuntimeError with when
-# runaway.max_llm_calls is already exhausted at the invocation boundary (see
-# _check_runaway_call_limit), matching _check_runaway_guard's own message
-# format. Detected here the same way billing failures are: by the time a step
-# raises through to WorkflowEngine, the exception has already been
-# stringified into StepResult.error.
+# What sova.llm.client's RuntimeError starts with when runaway.max_llm_calls is used up (_check_runaway_call_limit).
+# Matched as text, because steps stringify exceptions into StepResult.error.
 _RUNAWAY_GUARD_PREFIX = "Runaway guard:"
 
 
@@ -125,10 +108,7 @@ class StepRecord:
     duration_ms: int = 0
     retries: int = 0
     step_exec_id: int | None = None
-    # Cumulative attempts at this step across every pass through
-    # _execute_with_retries' outer fallback-switch loop, not just the current
-    # model's inner retry loop. The record is reused across fallback switches,
-    # so this persists where `retries` (reset per model) does not.
+    # Attempts at this step across every fallback switch, where `retries` starts again for each model.
     total_attempts: int = 0
 
 
@@ -184,10 +164,8 @@ class WorkflowEngine:
             return await self._run()
 
     async def _run(self) -> WorkflowResult:
-        # Set once, never re-stamped: the wall-clock guard must not be resettable
-        # by re-entering run() on the same engine. The conditional is also what
-        # lets a test preset the start to simulate an already-long-running pipeline
-        # (time.monotonic() cannot be patched globally without breaking asyncio).
+        # Set once, never re-stamped, so re-entering run() cannot reset the wall-clock guard, and so a test can preset
+        # the start to simulate a long-running pipeline.
         if not self._run_started_at:
             self._run_started_at = time.monotonic()
             self._ctx.check_wait_seconds = 0.0
@@ -362,31 +340,16 @@ class WorkflowEngine:
         )
 
     async def _check_runaway_guard(self, step: BaseStep, result: WorkflowResult) -> bool:
-        """Cost-independent runaway guard: wall-clock, step-count, and LLM call-count limits.
+        """Cost-independent runaway guard (wall clock, step count, LLM call count); True when it paused the run.
 
-        Backstops the dollar-based budget checks (is_budget_exceeded,
-        _check_per_issue_budget), which go blind against a provider that
-        always reports cost_usd=0 (docs/model-selection-risk-assessment.md,
-        R6). Each limit set to 0 disables that check. Returns True if the
-        pipeline was paused and should abort.
+        Backs up the dollar budgets, which are blind to a provider that always reports cost_usd=0
+        (docs/model-selection-risk-assessment.md, R6). A limit of 0 disables that check.
 
-        The LLM call count (sova.llm.client.get_call_count) is the limit that
-        actually catches retry/fix loops burning calls inside a single step's
-        execute() (MonitorCIStep's CI-fix loop, AddressReviewStep's consensus
-        loop) without ever incrementing steps_completed: invisible to the
-        step-count guard alone. Wall clock is scaled by task complexity (via
-        sova.llm.complexity.complexity_multiplier, which _step_timeout no
-        longer applies) so a legitimate EPIC run isn't paused by a limit sized
-        for the default tier. ``steps_completed`` is
-        bounded by ``len(self._steps)`` within a single run (retries produce one
-        record, and the engine never loops), so ``max_run_steps`` is a ceiling
-        for future longer pipelines rather than an active guard on today's
-        16-step developer pipeline.
+        Only the call count catches a fix loop burning calls inside one step's execute(). The wall clock is scaled by
+        complexity, so an epic run is not paused by a limit sized for the default tier. ``max_run_steps`` cannot trip
+        while it is above the pipeline's length: a run completes at most ``len(self._steps)`` steps.
 
-        A single ``failure_type="runaway_guard"`` is recorded for every trip
-        (mirroring the single "budget_exceeded" type), with the specific
-        dimension and its value carried in the message so downstream
-        consumers (dashboard filters, retry classification) only need to match
+        Every trip is recorded as ``failure_type="runaway_guard"`` with the dimension in the message, so consumers match
         one value.
         """
         from sova.llm.client import get_call_count
@@ -415,13 +378,8 @@ class WorkflowEngine:
     async def _pause_run(self, step_name: str, failure_type: str, message: str, result: WorkflowResult) -> None:
         """Pause the run: record a failure, close output, and persist state.
 
-        Shared by three trip points that must all produce the same PAUSED +
-        failure_type="runaway_guard" contract: the pre-step check above, a
-        step aborted mid-execution by the wall-clock deadline
-        (``_run_step_with_timeout``), and step-attempt-limit exhaustion
-        (``_try_step_with_retries``). Without a single helper, the latter two
-        would fall through to ``_handle_step_failure``'s generic FAILED +
-        "exception" path, which is indistinguishable from an ordinary bug.
+        Shared by the three runaway trip points (before a step, mid-step on the wall clock, out of attempts), which must
+        all end PAUSED: as a generic FAILED they would look like an ordinary bug.
         """
         log.warning("workflow.runaway_guard", message=message, step=step_name)
         result.final_status = TaskStatus.PAUSED
@@ -433,14 +391,10 @@ class WorkflowEngine:
         await self._sync_task_run_context()
 
     async def _pause_for_runaway(self, step: BaseStep, record: StepRecord, result: WorkflowResult) -> None:
-        """Pause the run for a runaway trip discovered inside the retry loop.
+        """Pause the run for a runaway trip inside the retry loop, which ``_check_runaway_guard`` cannot see.
 
-        Covers the two trip points ``_check_runaway_guard`` cannot see because
-        they fire mid-attempt rather than between steps: a step aborted by the
-        wall-clock deadline (``record.result.runaway_triggered``) and
-        step-attempt-limit exhaustion (``runaway.max_step_attempts``). Both
-        paths set ``record.status = "runaway"`` and stash the message on
-        ``record.result.error`` before returning here.
+        Either the wall clock aborted the step or it ran out of attempts (``runaway.max_step_attempts``). Both left
+        their message in ``record.result.error``.
         """
         message = (record.result.error if record.result else None) or f"Runaway guard tripped in step '{step.name}'"
         await self._pause_run(step.name, "runaway_guard", message, result)
@@ -448,14 +402,10 @@ class WorkflowEngine:
     async def _handle_step_approval(self, step: BaseStep, record: StepRecord, result: WorkflowResult) -> None:
         """Handle a step requesting human approval: pause pipeline, notify.
 
-        Two handoff patterns exist for steps that pause for approval:
-        (A) Step calls write_step_handoff(ctx, HandoffSpec(..., awaiting_approval=True)) and writes its own
-            handoff file. Return StepResult with awaiting_approval=True but no
-            handoff_actions: the engine only sets DB status.
-        (B) Step returns StepResult(awaiting_approval=True, handoff_actions=[...]) and lets
-            the engine write the handoff file via _write_approval_handoff below.
-        SpecStep uses pattern (A); generic approval steps use pattern (B). In both, the
-        notification below is the pause's only one, on every channel.
+        (A) The step writes its own handoff file (write_step_handoff with awaiting_approval=True) and returns no
+        handoff_actions, as SpecStep does: the engine only sets the DB status. (B) The step returns handoff_actions, and
+        the engine writes the file (_write_approval_handoff). In both, the notification below is the pause's only one,
+        on every channel.
         """
         result.final_status = TaskStatus.AWAITING_APPROVAL
         await self._write_output(f"AWAITING APPROVAL: {record.result.summary}")
@@ -520,12 +470,10 @@ class WorkflowEngine:
     async def _record_announced(self, key: str, undelivered_event: str) -> None:
         """Store *key* (``FINISH_ANNOUNCED_KEY`` or ``PAUSE_ANNOUNCED_KEY``) on the run once its notice was sent.
 
-        The dashboard's exit summary reads it to skip announcing the same finish or pause again (#1663). Written
-        only after ``notify()`` returned, so a crash between the status write and the notice costs a duplicate,
-        never an outcome announced by nobody. The queued sends are awaited first, because ``asyncio.run()`` cancels
-        a send still pending when the process exits: a send the wait did not see through leaves no marker (and logs
-        *undelivered_event*), so the dashboard announces it. Best effort: a failed write leaves no marker, which
-        also errs toward a duplicate.
+        The dashboard's exit summary reads it to skip the same announcement (#1663). Written only after the queued sends
+        finished, because ``asyncio.run()`` cancels one still pending at exit: a send that was not seen through leaves
+        no marker, so the dashboard announces it. Every failure errs toward a duplicate, never toward an outcome nobody
+        announced.
         """
         if not await drain_notifications():
             log.warning(undelivered_event, run_id=self._task_run_id)
@@ -541,10 +489,8 @@ class WorkflowEngine:
     async def _execute_with_retries(self, step: BaseStep) -> StepRecord:
         """Execute a step, retrying on failure up to max_retries.
 
-        When all retries are exhausted with a billing/rate-limit failure,
-        advances to the next model in the run's fallback chain (the role's own
-        fallbacks when set, else ``agent.fallback_models``) and resets the
-        retry counter.
+        When the retries end in a billing or rate-limit failure, the next model of the run's fallback chain gets a fresh
+        set.
         """
         record = StepRecord(step_name=step.name, status="pending")
         fallback_chain = self._ctx.fallback_chain
@@ -576,15 +522,8 @@ class WorkflowEngine:
     async def _try_step_with_retries(self, step: BaseStep, record: StepRecord) -> str:
         """Run the step retry loop for the current model.
 
-        Returns:
-            "done" if step succeeded, "failed" for non-billing failure,
-            "billing_exhausted" if all retries failed with billing errors,
-            "runaway" if a runaway guard tripped (attempt limit or a
-            wall-clock/call-count deadline caught mid-attempt); never retried.
-            A static configuration failure (_handle_step_failure_result's
-            "non_retryable") is also never retried and is reported as
-            "failed" here, the same terminal outcome a non-billing failure
-            reaches after exhausting its retries, just without spending them.
+        Returns "done", "failed", "billing_exhausted" (only billing errors were left) or "runaway" (an attempt limit or
+        a deadline caught mid-attempt). A "non_retryable" attempt ends the loop at once and reads as "failed" here.
         """
         attempts = 0
         max_attempts = step.max_retries + 1
@@ -592,12 +531,8 @@ class WorkflowEngine:
         last_was_billing = False
 
         while attempts < max_attempts:
-            # Incremented here (per attempt, cumulative across every fallback
-            # switch via _execute_with_retries' outer loop reusing `record`),
-            # not in the outer loop: each billing_exhausted advance resets
-            # `attempts` to 0 for the new model, so without a counter that
-            # survives model switches a long fallback chain could retry a
-            # single step an unbounded number of times. 0 disables the cap.
+            # Counted per attempt and across every fallback switch: `attempts` starts at 0 again for each model, so a
+            # long fallback chain could otherwise retry one step without bound. 0 disables the cap.
             if max_total_attempts and record.total_attempts >= max_total_attempts:
                 message = f"Runaway guard: step '{step.name}' exceeded {max_total_attempts} attempts"
                 log.warning(
@@ -606,11 +541,7 @@ class WorkflowEngine:
                     total_attempts=record.total_attempts,
                     limit=max_total_attempts,
                 )
-                # Routed as a runaway trip (PAUSED), not a generic failure
-                # (FAILED): an attempt-limit exhaustion is the runaway guard's
-                # own contract, not an ordinary step bug, and must be
-                # resumable the same way the pre-step wall-clock/call-count
-                # checks are.
+                # A runaway trip, so the run is PAUSED and can be resumed, not FAILED like an ordinary step bug.
                 record.result = StepResult(success=False, summary=message, error=message)
                 record.status = "runaway"
                 return "runaway"
@@ -630,10 +561,7 @@ class WorkflowEngine:
                 log.info("workflow.step.done", step=step.name, duration_ms=record.duration_ms)
                 return "done"
             if attempt_result == "non_retryable":
-                # Never retried and never counted toward last_was_billing: a
-                # static configuration fault stays identical on every
-                # attempt, so retrying (or walking agent.fallback_models via
-                # "billing_exhausted") would only re-raise it for no benefit.
+                # A static configuration fault is the same on every attempt and for every fallback model.
                 record.status = "failed"
                 return "failed"
             if attempt_result in ("failed", "billing_exhausted"):
@@ -650,15 +578,9 @@ class WorkflowEngine:
     async def _execute_single_attempt(self, step: BaseStep, record: StepRecord, attempt: int) -> str:
         """Execute a single attempt of a step.
 
-        Returns:
-            "done" if succeeded, "failed" for non-billing failure,
-            "billing_exhausted" for billing failure with fallbacks available,
-            "non_retryable" for a static configuration failure (never
-            retried, never a fallback-model hop),
-            "runaway" if the runaway guard tripped mid-attempt (wall-clock
-            deadline expiry, or an LLM call rejected at the invocation
-            boundary once runaway.max_llm_calls was already reached),
-            "continue" to retry with same model.
+        Returns "done", "failed", "billing_exhausted" (a billing failure with fallbacks left), "non_retryable" (a static
+        configuration failure), "runaway" (the wall clock expired, or an LLM call was refused over
+        runaway.max_llm_calls) or "continue" to retry with the same model.
         """
         step_exec_id = await self._prepare_step_execution(step, record, attempt)
         if step_exec_id is None:
@@ -693,13 +615,13 @@ class WorkflowEngine:
     async def _reconcile_unbilled_codex_spawns(self, *, persisted: bool = True) -> None:
         """Record, from its rollout file, the spend of a Codex spawn this attempt started but never billed.
 
-        A spawn the step timeout or a cancelled retry stopped before its terminal event is dead once the attempt
-        is over, so it is reconciled now; otherwise a run that goes on to finish never would (issue #1395). When
-        the step's own transaction failed (*persisted* False) the in-memory billed set cannot be trusted, so every
-        started spawn is reconciled: the locked read skips one whose flag did commit. Bounded and logged, never
-        raising. The recovered dollars join ``ctx.cost_usd`` before the reconcile commits them to the run total
-        (``_reconcile()``). A session this run's stream already billed is passed as ``counted``: its dollars are
-        in ``ctx.cost_usd`` already, so only its rolled-back record is rewritten.
+        Such a spawn (stopped by the step timeout or a cancelled retry) is dead once the attempt is over, and a run that
+        goes on to finish would never reconcile it later. When the step's own transaction failed (*persisted* False) the
+        in-memory billed set cannot be trusted, so every started spawn is reconciled. Never raises.
+
+        The recovered dollars join ``ctx.cost_usd`` before the reconcile commits them to the run total. A session this
+        run's stream already billed is passed as ``counted``: only its rolled-back record is rewritten
+        (docs/architecture/codex-recovered-spend.md).
         """
         if self._task_run_id is None:
             return
@@ -790,10 +712,7 @@ class WorkflowEngine:
         self._ctx.step_deadline_is_runaway = runaway_deadline
         self._ctx.current_step = step.name
         self._ctx.step_started_at = time.monotonic()
-        # Reset before every attempt (not just every step): a prior attempt's
-        # AgentRuntime report must never leak into this attempt's CostRecord,
-        # and a step that never dispatches to a runtime at all must not keep
-        # reading a value a completely different, earlier step's runtime set.
+        # Before every attempt, not just every step, so an earlier report never reaches this attempt's CostRecord.
         self._ctx.runtime_model = None
         self._ctx.runtime_model_reason = None
         self._ctx.provider_model = None
@@ -814,11 +733,8 @@ class WorkflowEngine:
         except TimeoutError:
             partial_work = await self._preserve_partial_work_on_timeout(step.name)
             if runaway_deadline:
-                # The scaled runaway.max_run_wall_clock_seconds deadline, not
-                # the step's own configured timeout, was the binding
-                # constraint: _check_runaway_guard only checks between steps,
-                # so a long-running attempt could otherwise keep going past
-                # the deadline until its own (longer) timeout fired.
+                # The run's wall-clock deadline ended the step, not its own timeout: _check_runaway_guard looks only
+                # between steps.
                 message = (
                     f"Runaway guard: wall clock exceeded during step '{step.name}' "
                     f"(step aborted after {timeout_seconds}s of remaining budget)"
@@ -847,15 +763,10 @@ class WorkflowEngine:
                 summary=f"Exception in {step.name}",
                 error=str(exc),
             )
-        # The step's spend is the context delta whenever its result carries less: the synthetic
-        # timeout and exception results above, a step that records its calls through
-        # ctx.add_usage() and returns no cost of its own (CommitStep's subject, CreatePRStep's and
-        # RefreshPrBodyStep's body; issue #1396), and a partial result that leaves out a priced
-        # failed fix attempt the context already recorded. _update_step_execution only writes a CostRecord
-        # when there is cost, token usage, or a runtime-reported model, and a record with tokens
-        # but no cost would read as a priced $0 call.
-        # Recovered dollars a late reconcile added during this attempt are not its spend: the reconcile already
-        # wrote their CostRecord and added them to the run total.
+        # The step's spend is the context delta whenever its result carries less: a timeout or an exception, a step that
+        # records its calls only through ctx.add_usage(), or a partial result that leaves out a failed fix attempt. A
+        # record with tokens but no cost would read as a priced $0 call. Recovered dollars a late reconcile added
+        # meanwhile are not this step's: they have their own CostRecord and are in the run total.
         result.usage = self._ctx.usage_snapshot() - usage_before
         step_cost = self._ctx.cost_usd - cost_before - (self._ctx.recovered_cost_usd - recovered_before)
         if step_cost > result.cost_usd:
@@ -890,23 +801,13 @@ class WorkflowEngine:
             return "runaway"
         if step_result.non_retryable:
             return "non_retryable"
-        # DevelopStep's inner check loop appends a target project's own raw
-        # check output after this separator (sova/core/steps/develop.py's
-        # _with_check_output_tail()). That text is not an LLM invocation
-        # failure, but its substring-matching classifiers don't know that:
-        # a failing pytest node id like "test_rate_limit_patterns" or an
-        # assertion like "assert 429 == 200" would otherwise misclassify an
-        # ordinary check failure as billing/rate-limit exhaustion and divert
-        # it into the (expensive) fallback-model walk instead of a normal
-        # retry. Classify only the reason paragraph that precedes the tail.
+        # DevelopStep appends the project's own check output after this separator (develop.py,
+        # _with_check_output_tail()). A failing test named "test_rate_limit_patterns" in it would read as a billing
+        # failure and start the expensive fallback-model walk, so only the text before it is classified.
         detail = (step_result.error or "").split("\n\nLast check output", 1)[0]
         if _is_configuration_failure(detail):
-            # A static, operator-fixable configuration fact (e.g. a runtime
-            # that cannot enforce a budget cap and has no explicit opt-in).
-            # No retry or fallback-model hop changes it, so this must not
-            # retry (step.max_retries) or walk agent.fallback_models the way
-            # a billing failure does: both would just re-raise the identical
-            # error once more for no benefit.
+            # Neither a retry nor another model changes a static configuration fact, such as a runtime that cannot
+            # enforce a budget cap (docs/error-handling-guidelines.md).
             return "non_retryable"
         is_billing = _is_billing_failure(detail)
         if is_billing and self._has_fallback_models():
@@ -973,18 +874,10 @@ class WorkflowEngine:
         return "done"
 
     def _has_fallback_models(self) -> bool:
-        """Check if there are remaining fallback models to try.
+        """Check if there are remaining fallback models to try; False unless ``llm.engine_owned_fallback`` is set.
 
-        Returns False unless ``llm.engine_owned_fallback`` is set: the fallback
-        chain is owned by sova/llm/client.py, and letting the engine advance too
-        would nest a second chain walk inside every client-owned one. Flipping
-        the flag on restores the legacy engine-driven advance as a rollback path.
-
-        Note: with the flag off (default), a client-owned fallback that recovers
-        mid-step never updates ``ctx.resolved_model`` (see the comment on that
-        field in sova/core/context.py and docs/model-selection-architecture.md
-        Q5). This method's False return is unrelated to and does not fix that
-        gap, it only concerns the engine's own retry-then-advance path.
+        sova/llm/client.py owns the fallback chain, and an engine that advanced too would walk a second chain inside
+        every one of its walks. The flag restores the engine-driven advance as a rollback path.
         """
         if not self._ctx.config.llm.engine_owned_fallback:
             return False
@@ -1007,37 +900,14 @@ class WorkflowEngine:
     def _step_timeout(self, step_name: str) -> int:
         """Return the hard timeout in seconds for a given step.
 
-        monitor_ci gets ci.max_wait + a 120s grace period, unaffected by
-        complexity tier: no per-tier base and no multiplier, unlike every
-        other step below (behavior change from the old flat-multiplier
-        scheme, where monitor_ci was scaled like everything else).
+        monitor_ci gets ci.max_wait plus 120s of grace. Every other step has a "normal" and a "complex" base
+        (sova.llm.complexity.tier_timeout) and no multiplier: one base scaled by tier gives trivial tasks too long or
+        complex ones too little.
 
-        develop and all other steps select between an explicit "normal" and
-        "complex" base timeout per sova.llm.complexity.ComplexityTier, via the
-        shared sova.llm.complexity.tier_timeout dispatch: TRIVIAL/SIMPLE/MODERATE
-        (and unset/unknown complexity) use the normal-tier base, COMPLEX/EPIC use
-        the complex-tier base. This is the step's outer hard timeout only;
-        DevelopStep's own /develop invocation is capped by the flat legacy
-        develop.step_timeout, not this per-tier base, and shortened to leave one
-        worst-case fix cycle of the remaining deadline, so the widened
-        complex-tier headroom reaches the inner check/fix loop rather than being
-        consumable entirely by the LLM call itself. No
-        multiplier is applied on top of the selected base. That scheme
-        (sova.llm.complexity.complexity_multiplier) is still used by the
-        wall-clock runaway guard (_check_runaway_guard, _effective_step_timeout)
-        but is no longer read here, since a single base tuned for "normal"
-        issues can't serve both TRIVIAL and COMPLEX tasks well under
-        multiplication alone: raising the base over-times TRIVIAL tasks,
-        lowering it under-times COMPLEX ones.
-
-        develop.step_timeout_normal/_complex are authoritative, deliberately
-        NOT clamped by agent.step_timeout_normal/_complex: the step-specific
-        knob is the more specific setting and must win. Taking min() of the
-        two would silently discard any develop timeout raised above the
-        agent default, reintroducing the exact bug fixed by removing that
-        clamp (a project that raised develop.step_timeout to 3000 still had
-        develop steps killed at agent.step_timeout's 1800s default with no
-        indication the configured value was being ignored).
+        develop.step_timeout_normal/_complex win over agent.step_timeout_*: never clamp them with min(), which would
+        silently discard a develop timeout raised above the agent default (docs/performance-guidelines.md).
+        DevelopStep's own /develop call is capped by develop.step_timeout and leaves room for one fix cycle, so the
+        longer complex base benefits the fix loop.
         """
         from sova.llm.complexity import tier_timeout
 
@@ -1053,10 +923,9 @@ class WorkflowEngine:
 
             return step_timeout(self._ctx, agent_timeout)
         if step_name == "address_sonarcloud_findings":
-            # Three phases in one step: wait for SonarCloud's analysis, one agent
-            # fix, then a full monitor_ci watch of the pushed fix. Batched with the
-            # external findings, the fix can take three agent calls: the combined
-            # pass, then one per source if it fails.
+            # One step waits for SonarCloud's analysis, lets an agent fix, then watches CI on the pushed fix. Batched
+            # with the external findings it can take three agent calls: the combined pass, then one per source if that
+            # fails.
             from sova.core.steps.address_external_findings import batches_into_sonarcloud
 
             agent_calls = 3 if batches_into_sonarcloud(self._ctx) else 1
@@ -1085,17 +954,9 @@ class WorkflowEngine:
     def _effective_step_timeout(self, step_name: str) -> tuple[int, bool]:
         """Return ``(timeout_seconds, capped_by_runaway)`` for the active attempt.
 
-        ``_check_runaway_guard`` only checks the scaled wall-clock deadline
-        between steps, so a step whose own ``_step_timeout`` is longer than
-        what remains of that deadline could otherwise keep running past it.
-        Caps the step's timeout to whatever remains of
-        ``runaway.max_run_wall_clock_seconds`` (scaled by complexity, same as
-        the pre-step guard), so a step never runs past the deadline just
-        because its own timeout is longer. ``capped_by_runaway`` is True when
-        the runaway deadline (not the step's own timeout) is the binding
-        constraint, so the caller can attribute a subsequent TimeoutError to
-        the runaway guard's PAUSED path rather than the generic
-        FAILED/step_hard_timeout path.
+        ``_check_runaway_guard`` looks only between steps, so the timeout is capped to what remains of
+        ``runaway.max_run_wall_clock_seconds`` (scaled by complexity). ``capped_by_runaway`` tells the caller to pause
+        the run on a TimeoutError instead of failing it.
         """
         step_timeout = self._step_timeout(step_name)
         runaway = self._ctx.config.runaway
@@ -1141,17 +1002,11 @@ class WorkflowEngine:
     # DB persistence
 
     async def _check_per_issue_budget(self, result: WorkflowResult) -> None:
-        """Check if the per-issue budget has been exceeded by prior runs.
+        """Abort the run before its first step when the issue's earlier runs already cost more than max_issue_budget.
 
-        Queries all TaskRuns for this issue and sums their cost. If the total
-        exceeds max_issue_budget, sets result.error and result.final_status to
-        abort the pipeline before any steps execute.
-
-        Skipped when ``self._ctx.budget_override`` is True (budget override
-        explicitly confirmed via the dashboard modal or ``--budget-override``
-        CLI flag). The generic ``force`` flag does NOT skip this check on its
-        own, so callers that pass ``force=True`` for unrelated reasons (e.g.
-        ``resume_from_approval``) still get the hard stop when over budget.
+        Skipped only by ``self._ctx.budget_override`` (the dashboard's modal or ``--budget-override``). The generic
+        ``force`` does NOT skip it, so a caller that forces for another reason (``resume_from_approval``) still gets the
+        hard stop.
         """
         if self._ctx.budget_override:
             return
@@ -1212,13 +1067,8 @@ class WorkflowEngine:
     async def _adopt_task_run(self) -> None:
         """Adopt an existing TaskRun created by the dashboard.
 
-        Clears the "agent" sentinel and preserves "running" status so the
-        dashboard correctly reflects that steps are executing. Preserves the
-        PID field (the dashboard uses the subprocess PID for process management).
-
-        Raises RuntimeError if the TaskRun does not exist in the DB,
-        which surfaces DB path mismatches instead of silently proceeding
-        with no step tracking.
+        Clears the "agent" sentinel but keeps the "running" status and the PID, which the dashboard manages the process
+        by. A missing TaskRun raises RuntimeError: that shows a database path mismatch instead of running on untracked.
         """
         async with await get_session(self._ctx.project_dir) as session, session.begin():
             task_run = await session.get(TaskRun, self._task_run_id)
@@ -1411,13 +1261,8 @@ class WorkflowEngine:
 
     @staticmethod
     def _usage_has_tokens(usage: TokenUsage) -> bool:
-        # Usage-aware, not dollar-aware: a runtime that reports real token
-        # usage at zero dollar cost (e.g. Codex, which has no SOVA pricing
-        # table) would otherwise never get a CostRecord at all, leaving its
-        # spend and model entirely unattributed. Includes the cache
-        # dimensions: a step served entirely from cache (input_tokens/
-        # output_tokens both 0) still used real tokens and must not be
-        # silently dropped.
+        # By usage, not dollars: Codex reports real tokens at zero cost and would never get a CostRecord. The cache
+        # counts too, since a step served entirely from cache has no input or output tokens.
         return (
             usage.input_tokens > 0
             or usage.output_tokens > 0
@@ -1437,11 +1282,8 @@ class WorkflowEngine:
         model_selection_reason: str | None,
         usage: TokenUsage,
     ) -> CostRecord:
-        # cache_write_tokens/reasoning_tokens stay int internally (always
-        # summable), but a step whose only usage came from a source that
-        # never reports the figure at all (a Codex-only step for cache
-        # writes; any non-Codex step for reasoning tokens) must persist NULL,
-        # not a fabricated 0 confirmed-zero reading.
+        # The counters are always summable ints, but a figure no call reported must be stored as NULL, not as a
+        # confirmed 0.
         cache_write_tokens = usage.cache_write_tokens if usage.cache_write_reported_calls > 0 else None
         reasoning_tokens = usage.reasoning_tokens if usage.reasoning_reported_calls > 0 else None
         num_turns = usage.turns if usage.turns_reported_calls > 0 else None
@@ -1491,14 +1333,9 @@ class WorkflowEngine:
                 total_usage = result.usage or TokenUsage()
                 provider_usage = total_usage
                 provider_cost = result.cost_usd
-                # runtime_usage is every model-ignoring runtime dispatch in
-                # this attempt (Codex), accumulated by add_usage() from results
-                # _dispatch_to_runtime tagged. It gets its own CostRecord, even
-                # with no tokens (a dispatch killed before its terminal event),
-                # so an unknown cost is recorded rather than dropped as free,
-                # and is subtracted from the step delta, so Codex's tokens
-                # never land in a record labelled with a provider call's Claude
-                # model, whatever order the step made its calls in (Issue #1128).
+                # What a runtime that ignores the model (Codex) used gets its own CostRecord, even without tokens, so an
+                # unknown cost is recorded and not dropped as free. Subtracted from the step delta, so its tokens never
+                # land in a record with the provider's model (#1128).
                 runtime_usage = self._ctx.runtime_usage
                 if runtime_usage is not None:
                     session.add(
@@ -1517,11 +1354,8 @@ class WorkflowEngine:
                     provider_usage = total_usage - runtime_usage if result.usage is not None else TokenUsage()
                     provider_cost = max(result.cost_usd - self._ctx.runtime_cost_usd, Decimal("0"))
 
-                # Spend a step routed to a model other than resolved_model
-                # (the fix loops' task-type route) gets a record per model
-                # that ran, subtracted from the provider share, so a cheap
-                # routed attempt and the dev-model attempt that escalated
-                # past it are never merged under one model id (issue #780).
+                # Spend routed to another model than resolved_model (the fix loops' route) gets a record per model that
+                # ran, subtracted from the provider share.
                 for routed in self._ctx.routed_spend.values():
                     session.add(
                         self._build_cost_record(

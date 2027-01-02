@@ -2341,10 +2341,8 @@ class TestTriageLabelApplication:
     @pytest.mark.parametrize(
         ("suitability", "label"),
         [
-            # Round-4 finding: the conservatism guard only applied on the opted-out
-            # branch, so a verdict that resolved to a real label (not opted out)
-            # stripped every other exclusive label unconditionally, including one
-            # strictly more conservative than itself.
+            # The guard covers every verdict, not only an opted-out one: one that resolves to a real label must not
+            # strip a more conservative exclusive label.
             pytest.param("ready", "agent:ready", id="ready"),
             # `needs_spec` is not one of the three mutually exclusive keys, so it
             # has no entry in `_CONSERVATISM_RANK`; it must default to rank 0
@@ -2371,10 +2369,8 @@ class TestTriageLabelApplication:
     async def test_apply_suitability_label_opted_out_outcome_strips_less_conservative_stale_label(self) -> None:
         """An opted-out outcome must still clear a less conservative stale label.
 
-        `triage.labels = {"interactive": ""}` means "don't label interactive
-        outcomes", not "an interactive verdict can never correct a stale
-        agent:ready". Only a *more* conservative stale label (human_only) is
-        protected from an opted-out outcome.
+        `triage.labels = {"interactive": ""}` means "don't label interactive outcomes", not "never correct a stale
+        agent:ready". Only a *more* conservative stale label is protected.
         """
         from sova.config.models import TriageConfig
         from sova.roles.triage import TriageRole
@@ -2578,12 +2574,8 @@ class TestQualityGateIntegration:
     async def test_enrichment_write_survives_add_label_failure(self, tmp_path: Path) -> None:
         """A failed add_label must not discard a successful, deferred enrichment write.
 
-        Round-4 finding: `defer_write` skips the quality gate's own
-        `edit_body()` so `execute()`'s later append is the only write, but
-        `apply_suitability_label()` ran before that append and deliberately
-        propagates an `add_label` failure, so a transient `gh` error (rate
-        limit) discarded the whole enrichment. The enrichment write must now
-        happen before the label write.
+        With `defer_write`, `execute()`'s append is the only write of the enriched body, and `apply_suitability_label()`
+        propagates an `add_label` failure: the enrichment has to be written first.
         """
         from unittest.mock import AsyncMock, patch
 
@@ -2952,13 +2944,7 @@ class TestAssessAndEnrich:
 
 
 class TestTriageFenceStripping:
-    """Fenced LLM output must still parse through both of triage.py's own parse paths.
-
-    triage.py delegates to the shared ``strip_code_fences()`` helper, which also
-    strips surrounding whitespace; ``json.loads`` is indifferent to that, so what
-    these tests pin is that the wiring accepts the same fenced shapes the old
-    local stripper did.
-    """
+    """Fenced LLM output must still parse through both of triage.py's own parse paths (``strip_code_fences()``)."""
 
     @pytest.mark.parametrize("method", ["_parse_llm_assessment", "_parse_llm_assessment_strict"])
     def test_unparseable_fenced_text_is_rejected_not_raised(self, method: str) -> None:

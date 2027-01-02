@@ -1,13 +1,10 @@
-"""Templates hold markup and the data a page needs; page logic lives in `static/js/pages/<page>/` (#1278).
+"""Templates hold markup and the data a page needs; page logic lives in `static/js/pages/<page>/`.
 
-A page's script is ES modules under `static/js/pages/<page>/`, started by `index.js` from one
-`<script type="module" src=...>` tag. Server values reach it through one `<script type="application/json"
-id="page-data">` block written with `|tojson` and read with `readPageData()` (`core/page.js`), never Jinja
-interpolated into JavaScript. A module's functions are not globals, so markup never names a handler inline: it uses
-`data-action` (the shared dispatcher, `components/actions.js`).
-
-Every template under `templates/` is checked, partials and subfolders included, keyed by its path relative to it.
-There is no allow-list: the last remaining pages moved in #1278.
+A page's ES modules are started by `index.js` from one `<script type="module" src=...>` tag. Server values reach them
+through one `<script type="application/json" id="page-data">` block written with `|tojson` and read with
+`readPageData()`, never Jinja interpolated into JavaScript. A module's functions are not globals, so markup uses
+`data-action` (`components/actions.js`), never an inline handler. Every template under `templates/` is checked, partials
+included, with no allow-list.
 """
 
 from __future__ import annotations

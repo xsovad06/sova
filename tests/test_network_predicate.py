@@ -1,10 +1,7 @@
 """Tests for the shared network-outage predicate.
 
-The positive cases are the verbatim ``TaskRun.error_message`` values recorded
-during a real 20-minute home-internet outage on 2026-10-01 (Gwym project runs
-1610-1613, plus the dashboard's own queue-fetch failure from the same window).
-Keeping them byte-exact is the point: a reworded pattern table that no longer
-matches the text SOVA actually persists would silently stop detecting outages.
+The positive cases are the verbatim ``TaskRun.error_message`` values of a real 20-minute home-internet outage. Keep them
+byte-exact: a pattern table that no longer matches the text SOVA persists would silently stop detecting outages.
 """
 
 from __future__ import annotations
@@ -15,10 +12,8 @@ from sova.utils.shell import ShellResult
 
 class TestFalsePositiveGuards:
     def test_errno_matching_is_word_bounded(self) -> None:
-        # Both halves of one trap, kept as a pair so neither can regress alone:
-        # Python's FileNotFoundError lowercases to "fil-enotfound-error", so a
-        # plain substring test on the errno code reports a missing CLI binary as
-        # an outage, while the real Claude CLI message parenthesizes the code.
+        # Two halves of one trap: FileNotFoundError lowercases to "fil-enotfound-error", so a substring test reports a
+        # missing CLI binary as an outage, while the real Claude CLI message has the code in parentheses.
         assert looks_like_network_outage("FileNotFoundError: [Errno 2] No such file") is False
         assert looks_like_network_outage("API Error: check your internet or DNS (ENOTFOUND)") is True
 

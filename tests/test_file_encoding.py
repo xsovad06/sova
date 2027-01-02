@@ -1,10 +1,7 @@
-"""Tests for ``invariants/file-encoding.sh``.
+"""Tests for ``invariants/file-encoding.sh``: code under ``sova/`` must pass ``encoding=`` explicitly.
 
-``Path.read_text()``/``Path.write_text()`` with no ``encoding=`` argument uses
-the platform's default encoding, not UTF-8. Code under ``sova/`` must pass
-``encoding=`` explicitly. The default mode checks only lines a branch adds;
-``--all`` checks every tracked file. ``--all`` over this repository itself runs
-in ``make lint`` and CI's invariants job (``make lint-tree``), not here.
+The default mode checks only lines a branch adds, ``--all`` every tracked file. ``--all`` over this repository itself
+runs in ``make lint`` and CI's invariants job, not here.
 """
 
 from __future__ import annotations

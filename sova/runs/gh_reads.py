@@ -1,12 +1,8 @@
 """Read-only probes of a run's PR (through ``gh``) and worktree (through ``git``).
 
-A ``gh`` read uses the project's ``github_user`` token when ``_resolve_project_gh_env`` can resolve it, and
-otherwise inherits the ambient environment (and its ``gh`` login). The ``git`` read takes no credentials.
-
-``lifecycle`` captures a PR's or worktree's head before a run starts (``_capture_pr_head_sha``,
-``_capture_worktree_head_sha``) and ``outcome`` reads the PR again when the run exits (``_fetch_pr_fields``), so
-both sides of the comparison resolve the repo the same way. Kept out of ``db`` (run persistence) so that module
-holds no network calls.
+A ``gh`` read uses the project's ``github_user`` token when it can be resolved, else the ambient login. ``lifecycle``
+reads a head before a run starts and ``outcome`` reads the PR again when it exits, so both sides of that comparison
+resolve the repo the same way. Kept out of ``db``, so that module holds no network calls.
 """
 
 from __future__ import annotations
@@ -49,17 +45,11 @@ async def _fetch_pr_fields(
 ) -> tuple[str | None, bool]:
     """Fetch PR fields via gh CLI with standard timeout and error handling.
 
-    Returns ``(value, network_blocked)``: the stripped stdout on success, else
-    None plus whether the call failed because the network was unreachable.
-    Callers need that second value to tell "verified: nothing happened" apart
-    from "could not verify", which during an outage is the difference between
-    blaming the agent and reporting the outage.
+    Returns ``(value, network_blocked)``: without the second, a caller could not tell "verified: nothing happened" from
+    "could not verify", and would blame the agent for an outage.
 
-    ``gh`` runs with the project's ``github_user`` token when ``_resolve_project_gh_env`` resolves one (a
-    ``--multi`` hub's own login may not see this project's repo). With no account configured, or when the token
-    lookup fails, the resolver answers None and ``gh`` inherits the ambient environment and its login.
-    *cwd* (default *project_dir*) is where ``gh`` resolves the repo; *warn_event* names a warning logged with
-    the cause when the read fails, for a caller whose failure is not otherwise reported.
+    *cwd* (default *project_dir*) is where ``gh`` resolves the repo. *warn_event* names a warning logged when the read
+    fails, for a caller that does not report it otherwise.
     """
     from sova.utils.shell import run as run_shell
 
@@ -123,10 +113,8 @@ async def _capture_pr_head_sha(pr_number: int, project_dir: Path) -> str | None:
 async def _capture_worktree_head_sha(worktree_dir: Path) -> str | None:
     """Capture the resolved worktree's local HEAD before a command run starts, when no PR head was captured.
 
-    The command start calls it whenever ``pre_run_sha`` is still unset: the run has no PR number (a
-    ``rearrange-commits`` invoked without one), or it has one but the PR head read failed
-    (``_capture_pr_head_sha`` returned None). Either way ``_check_pr_diff_guard()`` then has a local baseline.
-    Returns None on any error.
+    That is a run without a PR number (``rearrange-commits``), or one whose PR head could not be read:
+    ``_check_pr_diff_guard()`` then still has a local baseline. None on any error.
     """
     from sova.utils.shell import run as run_shell
 

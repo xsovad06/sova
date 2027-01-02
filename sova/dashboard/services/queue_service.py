@@ -74,15 +74,11 @@ def _milestone_badge(milestone: str) -> str:
 
 
 _QUEUE_CACHE_TTL = 120  # seconds
-# Caches only the adapter's sorted task list (the GitHub/Jira round trip). The
-# local enrichment (last_run from the DB, spec_status from spec files) is
-# rebuilt on every call: baking it into the cached entry hid a just-finished
-# run's status (e.g. awaiting_approval) for up to the full TTL (#1149).
+# The adapter's sorted task list only (the tracker round trip). last_run and spec_status are read on every call: cached
+# with it, they hid a just-finished run's status for the whole TTL (#1149).
 _queue_cache: dict[str, tuple[float, list[Task]]] = {}
-# Per-key generation counter, bumped on every invalidation and never reset.
-# A fetch in flight when invalidation fires can still land afterward; it
-# compares its captured generation before caching so it can't resurrect the
-# pre-invalidation result and undo the invalidation for the rest of the TTL.
+# Bumped on every invalidation and never reset. A fetch in flight compares its captured generation before caching, so it
+# cannot bring the invalidated result back for the rest of the TTL.
 _queue_cache_generation: dict[str, int] = {}
 
 
@@ -102,10 +98,8 @@ class _TaskRead:
 def invalidate_queue_cache(project_dir: Path) -> None:
     """Drop the cached task list for a project so the next call refetches it.
 
-    Called when an agent finishes, since an agent often changes the labels the
-    queue's states come from. Cache keys are whatever path the caller passed
-    (or "" when none), while agents carry a resolved path, so entries are
-    matched by resolved path and the "" single-project entry is always dropped.
+    Cache keys are the path as the caller passed it (or ""), while agents carry a resolved one, so entries are matched
+    by resolved path, and the "" single-project entry is always dropped.
     """
     target = project_dir.resolve()
     keys = set(_queue_cache) | set(_queue_cache_generation)
@@ -128,14 +122,9 @@ async def get_priority_queue(
 ) -> list[dict]:
     """Fetch open issues and return a priority-sorted queue.
 
-    Uses the GitHub adapter via the project's SOVA config.
-    Returns a list of dicts with: priority, issue, title, state, action, labels, url, last_run.
-    The adapter's task list is cached for 120 seconds per project to reduce API
-    calls; last_run and spec_status are local reads, refreshed on every call.
-    ``open_prs`` is an open-PR fetch the caller already started (``None`` result: it failed); without
-    it the queue reads the cached open-PR list itself, and only when a run carries a PR number.
-    ``cfg`` is the config the caller already loaded; without it the queue loads its own, and only when
-    a run carries a PR number.
+    The adapter's task list is cached for 120 seconds per project; last_run and spec_status are local reads, refreshed
+    on every call. ``open_prs`` is an open-PR fetch the caller already started (a ``None`` result means it failed),
+    ``cfg`` a config it already loaded; without them the queue reads its own, and only when a run carries a PR number.
     """
     actionable = await _get_actionable_tasks(project_dir)
     if not actionable:
@@ -297,14 +286,9 @@ async def _read_actionable_tasks(project_dir: Path | None) -> _TaskRead:
 
 
 async def _enrich_spec_status(queue: list[dict], project_dir: Path | None) -> None:
-    """Add spec_status and resolve action for RESEARCHED issues.
+    """Add spec_status to every item, and resolve the action of RESEARCHED ones by it.
 
-    Reads spec files to determine approval state. Updates the action
-    field so RESEARCHED issues with an approved spec show "develop"
-    while those with a draft spec show "review_spec".
-
-    Runs synchronous file I/O via asyncio.to_thread to avoid blocking
-    the event loop.
+    An approved spec means "develop", a draft "review_spec". The file reads run in a worker thread.
     """
     import asyncio
 
@@ -346,13 +330,11 @@ async def _get_last_runs_by_issue(
 ) -> dict[str, dict] | None:
     """Get the most recent TaskRun for each issue number, or None when the run history cannot be read.
 
-    Uses a subquery to find max(id) per issue, avoiding loading all rows: the reduction to each issue's latest
-    run happens in the query, so no bound can swap an issue's newest run for a stale one. ``issues`` bounds the read
-    to those issues (the queue's own), so it grows with the queue rather than with the whole run history; it is
-    bound in chunks of ``_ISSUE_SCOPE_CHUNK`` so a large queue stays under SQLite's bound-variable cap.
-    Also collects the PR numbers of ALL the issue's runs (reviewer runs often lack it) as
-    ``pr_candidates``: the run's own first, then the rest highest first. ``pr_number`` is the first
-    of them until ``_drop_closed_pr_numbers()`` skips the ones the open-PR list proves closed.
+    max(id) per issue is taken in the query, so no bound can swap an issue's newest run for a stale one. ``issues``
+    bounds the read to the queue's own, in chunks of ``_ISSUE_SCOPE_CHUNK`` to stay under SQLite's bound-variable cap.
+
+    ``pr_candidates`` are the PR numbers of ALL the issue's runs, since reviewer runs often lack one: the run's own
+    first, then the rest highest first. ``_drop_closed_pr_numbers()`` skips the closed ones.
     """
     try:
         from sqlalchemy import func, select
@@ -436,11 +418,9 @@ async def _drop_closed_pr_numbers(
 ) -> None:
     """Point each run's ``pr_number`` at its first candidate the open-PR list does not prove closed.
 
-    Settled from the cached open-PR list; ``confirm_open_pr_numbers()`` looks up only a PR newer than
-    that list. When the open state is unknown (failed fetch, truncated list, no repo) every run keeps
-    its own PR or the issue's highest one, as before. A run left with no PR gets ``closed_pr_number``, its
-    first candidate, so a run that never had a PR stays distinguishable. Removes ``pr_candidates`` from every
-    run. Only the newest ``_MAX_PR_CANDIDATES_PER_ISSUE`` candidates of each (queued) issue are considered.
+    ``confirm_open_pr_numbers()`` looks up only a PR newer than the cached list. When the open state is unknown every
+    run keeps what it has. A run left with no PR gets ``closed_pr_number``, so one that never had a PR stays
+    distinguishable. Removes ``pr_candidates`` from every run.
     """
     candidates_by_issue = {
         issue: run.pop("pr_candidates", [])[:_MAX_PR_CANDIDATES_PER_ISSUE] for issue, run in last_runs.items()

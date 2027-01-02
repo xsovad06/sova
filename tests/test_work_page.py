@@ -1,10 +1,10 @@
-"""The Work page (#1470) and the action state behind its buttons (#1146). Covers the page route and the /agents
-redirect, the board columns coming from GET /api/work/board with no state-to-column table in the page, the fields
-the cards and drawer read, the board refreshing only from the shared socket, Start falling back to the queue when no
-slot is free, the server's list of running actions (rebase in the background, the Stop answer for a run the
-dashboard did not start), and the core helper (core/action-state.js) that shows an action's running state and result
-on its card. The page modules run under node against stubs: there is no browser in the test suite, so the look of
-the page was checked by hand against the mockup.
+"""The Work page and the action state behind its buttons.
+
+Covers the page route and the /agents redirect, the board columns coming from GET /api/work/board with no
+state-to-column table in the page, the board refreshing only from the shared socket, Start falling back to the queue
+when no slot is free, the server's list of running actions, and the helper that shows an action's state on its card
+(core/action-state.js). The page modules run under node against stubs, so the look of the page was checked by hand
+against the mockup.
 """
 
 from __future__ import annotations

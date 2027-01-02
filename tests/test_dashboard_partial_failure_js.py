@@ -1,9 +1,8 @@
-"""Behavior of the two dashboard callers of a partially failed batch (#1212), run under node.
+"""Behavior of the two dashboard callers of a partially failed batch, run under node.
 
-``POST /agents/planner/create-issues`` and ``POST /supervisor/plan/approve`` answer a partial failure with a 502
-whose ``detail`` is ``{message, results}``. These tests run the shipped JavaScript (``plan-card.js`` as an ES
-module with its sibling modules stubbed, and ``_approvalFailure()`` cut out of ``pages/supervisor/plan.js``) against a
-fake DOM and fetch, so they check what the page does, not how its source is written.
+``POST /agents/planner/create-issues`` and ``POST /supervisor/plan/approve`` answer a partial failure with a 502 whose
+``detail`` is ``{message, results}``. The tests run the shipped JavaScript against a fake DOM and fetch, so they check
+what the page does, not how its source is written.
 """
 
 from __future__ import annotations

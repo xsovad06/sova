@@ -16,11 +16,8 @@ from httpx import AsyncClient
 
 from tests.conftest import csrf_request_headers as _csrf_request_headers
 
-# Uses the shared per-worker in-memory DB, emptied before each test
-# (see ``tests/conftest.py:reset_db_rows``). A test here that leaves a
-# background task touching the DB when its event loop closes (the real
-# ``start_agent()`` calls in ``TestDuplicateAgentPrevention``) can invalidate the
-# shared connection; the next test's sweep recreates the schema.
+# The shared in-memory DB, emptied before each test (tests/conftest.py:reset_db_rows). A background task that still
+# touches it when the test's event loop closes can lose the connection; the next sweep recreates the schema.
 pytestmark = pytest.mark.usefixtures("reset_db_rows")
 
 
@@ -1458,10 +1455,8 @@ class TestAvailableModelsAPI:
         stale_dir.mkdir()
         fresh_dir.mkdir()
 
-        # time.monotonic()'s reference point is undefined (CPython docs) and
-        # can be small on a freshly started process/container, so a literal
-        # 0.0 is not reliably "long ago": it must be relative to the clock
-        # actually in use, or this flakes on exactly that kind of runner.
+        # time.monotonic()'s reference point is undefined and can be small in a fresh container, so 0.0 is not reliably
+        # "long ago": the stamp must be relative to the clock in use.
         stale_timestamp = time.monotonic() - (model_catalog._PRUNE_STALE_AFTER_SECONDS * 2)
         stale_key = str(stale_dir.resolve())
         model_catalog._models_cache[stale_key] = (stale_timestamp, {"fake": "entry"})

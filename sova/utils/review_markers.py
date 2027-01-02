@@ -1,56 +1,31 @@
 """Machine-readable markers SOVA embeds in GitHub pull request reviews.
 
-Leaf module (no intra-project imports) so the pipeline steps under
-``sova/core/`` and the dashboard's verdict resolver can share one definition
-without pulling ``sova.roles`` into an import cycle.
+Leaf module (no intra-project imports), so the pipeline steps and the dashboard's verdict resolver share one definition
+without an import cycle. A marker counts only in a review SOVA's own login wrote, which the caller checks: no function
+here sees the author. ``docs/integration-guidelines.md`` lists the review markers; the address cycle's are:
 
-The markers:
-
-* ``<!-- sova-review: {verdict} sha={sha} -->`` opens every SOVA review body
-  (formatted by ``sova.core.review.formatting``). The dashboard reads the
-  verdict and the reviewed commit from it.
-* ``<!-- sova-review-partial -->`` marks a review that left files unread, whatever else it found, so no
-  re-review takes its commit as already reviewed.
-* ``<!-- sova-review-advisory: {count} -->`` follows an approving verdict that
-  recorded advisory findings, which ``review.final_fix_pass`` sends to one
-  address cycle.
-* ``<!-- sova-addressed: sha={sha} -->`` opens the summary an address cycle
-  posts once it has pushed its fixes. It is posted as a COMMENT-state PR
-  review, not an issue comment, so it arrives in the same review history
-  (with a server timestamp) that the verdict scan already reads: a review body
-  newer than the verdict carrying this marker means the verdict has been
-  addressed. Both the autonomous address-review pipeline
-  (``ResolveReviewThreadsStep``) and the ``/address-pr`` command (through ``sova finish-address``) emit it, so
-  the two address paths are tracked the same way. One summary is posted per
-  pushed head, so a retry finds the marker for its head and posts no second one
-  (``sova finish-address`` updates that summary in place instead); a pipeline
-  cycle that pushed nothing always posts its own marker, so the budget counts it.
-  A ``<!-- sova-addressed-lines: {n} -->`` line under it states the cycle's size in the PR's own patch, left out
-  when it could not be read or the round left work open. A separate marker, so a reader that predates it still
-  counts the round.
-  Only a summary SOVA's own login wrote counts.
-* ``<!-- sova-pre-push-review: run={run} sha={sha} -->`` under a ``sova-addressed`` marker says the summary is of the
-  review a developer run made of its own diff before the PR existed, and names that run and the commit reviewed (no
-  ``sha`` when part of the diff went unread). That commit is what the first review on the PR compares against.
-* ``<!-- sova-handled: <ref> ... -->`` closes a ``sova finish-address`` summary
-  and names the review-body claims it recorded as verified (fixed or already
-  fixed). A later round retires exactly those claims; a declined, uncertain or
-  unprocessed claim stays listed.
-* ``<!-- sova-declined-closed: <thread id> ... -->`` names the review threads
-  SOVA answered as declined and resolved on the summary's head. A rerun on that
-  head finds SOVA's declined reply as the last word of an unresolved thread in
-  two cases GitHub's thread state cannot tell apart: the earlier resolve failed
-  (retry it) or a person reopened the thread since (leave it open). A thread
-  this marker names was resolved, so it is the second.
-* ``<!-- sova-waiting: <row>=<ref>[,<comment id>] ... -->`` names each row of the summary the cycle left for the
-  operator (a question only a person can answer, or a finding set aside for assessment) and the finding it is about.
-  While that summary is on the PR's head, those findings wait for a decision, not for another address cycle.
+* ``<!-- sova-addressed: sha={sha} -->`` opens the summary of an address cycle. It is a COMMENT-state PR review, not an
+  issue comment, so the verdict scan reads it in the same history: one newer than the verdict means the verdict was
+  addressed. The pipeline and ``/address-pr`` (``sova finish-address``) both write it, once per pushed head; a pipeline
+  cycle that pushed nothing still posts its own, so the budget counts it.
+* ``<!-- sova-addressed-lines: {n} -->`` is the cycle's size in the PR's own patch, left out when it could not be read
+  or the round left work open. A marker of its own, so a reader that predates it still counts the round.
+* ``<!-- sova-pre-push-review: run={run} sha={sha} -->`` says the summary is of the review a developer run made of its
+  own diff before the PR existed. The first review on the PR compares against that commit; no ``sha`` when part of the
+  diff went unread.
+* ``<!-- sova-handled: <ref> ... -->`` names the review-body claims a summary recorded as verified. A later round
+  retires exactly those; a declined, uncertain or unprocessed claim stays listed.
+* ``<!-- sova-declined-closed: <thread id> ... -->`` names the threads SOVA declined and resolved on the summary's head.
+  When a rerun finds SOVA's declined reply last in an unresolved thread, GitHub cannot say whether the resolve failed
+  (retry it) or a person reopened it (leave it open). A thread named here was reopened.
+* ``<!-- sova-waiting: <row>=<ref>[,<comment id>] ... -->`` names each row left for the operator. While that summary is
+  on the PR's head, those findings wait for a decision, not for another address cycle.
 * ``<!-- sova-accepted: <row>=<ref> ... -->`` names each row the operator settled by accepting the code as it is. Its
   action opens with :data:`OPERATOR_DECLINED_LEAD`, so later reviews read it as declined, by a person.
-* ``<!-- sova-operator-answer -->`` closes the operator's answer to a waiting finding, posted on its thread. The row
-  keeps its question and carries the same answer after :data:`_ANSWER_SEPARATOR`, and waits until a cycle acts on it.
-* ``<!-- sova-answer-kept -->`` says the cycle declined a finding because the operator's answer keeps the code, so a
-  run that pushed nothing did its work.
+* ``<!-- sova-operator-answer -->`` closes the operator's answer on a waiting finding's thread. The row carries the same
+  answer after :data:`_ANSWER_SEPARATOR` and waits until a cycle acts on it.
+* ``<!-- sova-answer-kept -->`` says the cycle declined a finding because the operator's answer keeps the code, so a run
+  that pushed nothing did its work.
 """
 
 from __future__ import annotations
@@ -61,10 +36,9 @@ import json
 import re
 from collections.abc import Iterable
 
-# Opens the summary of a review the model could not complete (``ReviewResult.unavailable_summary()``).
-# A review that failed outright carries exactly ``REVIEW_UNAVAILABLE_PREFIX`` followed by the causes;
-# a panel review of an unsplit diff that reviewed some dimensions but got no summary carries
-# ``REVIEW_UNAVAILABLE_PREFIX + REVIEW_UNAVAILABLE_PARTIAL``. A partly reviewed split diff carries neither.
+# Opens the summary of a review the model could not complete (``ReviewResult.unavailable_summary()``): alone with its
+# causes when the whole review failed, followed by the PARTIAL text when a panel review of an unsplit diff got some
+# dimensions but no summary. A partly reviewed split diff carries neither.
 REVIEW_UNAVAILABLE_PREFIX = "LLM review unavailable"
 REVIEW_UNAVAILABLE_PARTIAL = " for part of the diff"
 
@@ -124,11 +98,8 @@ _ANSWER_SEPARATOR = " <!-- sova-answer --> **Answered by the operator:** "
 # both markers accept exactly the same anchor.
 SHA_RE = re.compile(r"[0-9a-f]{7,40}", re.IGNORECASE)
 
-# Placeholder a review body carries instead of a finding's full text when that
-# finding already has its own inline PR review comment. Lives here, in the leaf
-# module, because both sides of the boundary need the exact same string:
-# sova.core.review.formatting writes it, and sova.core.steps.address_review
-# recognizes it as "the real text is in the inline comment, go fetch it".
+# Placeholder a review body carries for a finding whose full text is in an inline comment. sova.core.review.formatting
+# writes it and sova.core.steps.address_review matches it, so both need the exact same string.
 INLINE_COMMENT_STUB = "see inline comment above."
 
 # Category of the synthetic finding that caps the verdict when part of the diff was never reviewed. It is a
@@ -136,11 +107,9 @@ INLINE_COMMENT_STUB = "see inline comment above."
 # address-review step tries to fix.
 INCOMPLETE_REVIEW_CATEGORY = "incomplete-review"
 
-# Second marker a review body carries, right after ``sova-review``, when its only blocking finding is that
-# incomplete-review cap. The verdict stays ``revise`` (never ``approve``), but the verdict resolver reads this
-# marker to route the PR to a manual re-review instead of an address-review cycle, which cannot fix an
-# unreviewed chunk. A separate marker rather than a token inside ``sova-review``, so the verdict marker's shape
-# (and every reader of it) is unchanged.
+# Follows ``sova-review`` when the only blocking finding is that incomplete-review cap. The verdict stays ``revise``,
+# but the resolver routes the PR to a manual re-review: an address cycle cannot fix an unreviewed chunk. A marker of its
+# own, so every reader of the verdict marker is unaffected.
 SOVA_INCOMPLETE_REVIEW_MARKER = "<!-- sova-review-incomplete -->"
 SOVA_INCOMPLETE_REVIEW_MARKER_RE = re.compile(r"<!--\s*sova-review-incomplete\s*-->", re.IGNORECASE)
 
@@ -360,13 +329,12 @@ _WAITING_LEAD_RE = re.compile(rf"^(?:(?P<question>{_QUESTION_LEADS})[.:]?|Open:)
 def parse_waiting_rows(body: str) -> list[dict]:
     """The rows a summary left for the operator, by its ``sova-waiting`` marker, in the table's order.
 
-    Each is ``{"refs", "thread_ids", "anchor", "finding", "question", "answer"}``. A row stands for every copy of its
-    finding (a reviewer's report restating its own thread, say), so ``refs`` can name several and they are one
-    decision. ``thread_ids`` is empty for a claim with no review thread, ``anchor`` is the fragment of the PR's URL that
-    shows the finding on GitHub ("" when unknown), and the texts are the row's cells as plain text (a reviewer's
-    finding and an agent's question, never instructions). ``answer`` is what the operator answered, "" while they have
-    not: an answered row still waits, for the cycle that acts on it. An entry naming a row the table does not have is
-    skipped. The caller decides whose summary ``body`` is.
+    Each is ``{"refs", "thread_ids", "anchor", "finding", "question", "answer"}``. ``refs`` names every copy of the
+    finding (a reviewer's report restating its own thread), which are one decision. ``thread_ids`` is empty for a claim
+    with no review thread. ``anchor`` is the fragment of the PR's URL that shows the finding ("" when unknown). The
+    texts are the row's cells as plain text, never instructions. A row with an ``answer`` still waits, for the cycle
+    that acts on it. An entry naming a row the table does not have is skipped. The caller decides whose summary ``body``
+    is.
     """
     named = _marked_entries(body, SOVA_WAITING_MARKER_RE)
     rows: list[dict] = []
@@ -434,10 +402,9 @@ def parse_operator_answer(comment: str) -> str:
 def decide_waiting_row(body: str, ref: str, text: str, *, accept: bool) -> str | None:
     """``body`` with the operator's decision on the waiting finding ``ref`` written in its row, None when it has none.
 
-    ``text`` is already inert (:func:`sova.adapters.review_threads.inert_text`). Accepting settles the row: its action
-    becomes the operator's decline, and it moves from the ``sova-waiting`` marker to ``sova-accepted`` (its threads to
-    ``sova-declined-closed`` too, so one a person reopens is left open). An answer is added after the question, in place
-    of an earlier one, and the row keeps waiting. Every other row and marker stays as it is.
+    ``text`` is already inert (:func:`sova.adapters.review_threads.inert_text`). Accepting settles the row: it moves
+    from the ``sova-waiting`` marker to ``sova-accepted``, and its threads to ``sova-declined-closed``, so one a person
+    reopens is left open. An answer goes after the question, in place of an earlier one, and the row keeps waiting.
     """
     named = _marked_entries(body, SOVA_WAITING_MARKER_RE)
     number = next((n for n, pairs in named.items() if ref in dict(pairs)), None)
@@ -560,26 +527,20 @@ def format_address_summary(
 ) -> str:
     """Format the summary body an address cycle posts after pushing its fixes.
 
-    Mirrors the ``## Address Review: Round N`` table, with the marker on the first line so the dashboard
-    can find it in the PR's review list. A finding carrying an ``action`` shows it in the Action column
-    (``sova finish-address`` gives every finding its own disposition); one without shows "Addressed in <sha>.".
+    The marker is on the first line, so the dashboard can find it in the PR's review list. A finding's own ``action`` is
+    shown in the Action column; one without reads "Addressed in <sha>.", or open when nothing was pushed.
 
-    ``pushed=False`` renders a cycle whose fixes did not reach the branch: the marker still opens the body
-    (it is what counts the cycle against the address budget), and only the findings given, each with its own
-    action (an already-fixed one, or one left open), are listed.
-    ``ci_line`` states the CI state of the head at posting time; check names in it are not SOVA's, so it is
-    flattened and neutralized before it lands in a body the verdict scan reads.
-    ``docs_only`` says the push carried deferred documentation only, which a caller states only when it knows.
-    ``handled_refs`` are the review-body claims this summary verified, closed by a hidden ``sova-handled`` marker.
-    ``cycle_id`` names the pipeline cycle the summary belongs to (:func:`cycle_marker`), and ``notice`` is a line
-    SOVA states above the rows, such as why a cycle's decisions could not be applied yet. ``declined_closed`` are
-    the review threads SOVA answered as declined and resolved on ``head_sha`` (a hidden ``sova-declined-closed``
-    marker). ``pass_lines`` is the cycle's size in the PR's own patch, stated in the marker (:func:`addressed_marker`).
-    ``pre_push`` is the run and the reviewed commit of a review made before the PR existed (:func:`pre_push_marker`).
-    A row with no ``action`` of an unpushed cycle is open, never "Addressed": nothing reached the branch.
+    ``pushed=False`` is a cycle whose fixes did not reach the branch: the marker still counts it against the address
+    budget.
+    ``ci_line`` states the CI state of the head; check names in it are not SOVA's, so it is flattened and neutralized
+    before it lands in a body the verdict scan reads.
+    ``docs_only`` says the push carried deferred documentation only; pass it only when that is known.
+    ``handled_refs``, ``declined_closed``, ``cycle_id``, ``pass_lines`` and ``pre_push`` each go into a hidden marker
+    (see the module docstring, :func:`cycle_marker`, :func:`addressed_marker` and :func:`pre_push_marker`).
+    ``notice`` is a line SOVA states above the rows, such as why a cycle's decisions could not be applied yet.
     A finding carrying ``waiting`` (the ``(ref, comment id)`` pairs its row stands for) was left for the operator: its
-    action, the question, is shown whole and the row is named in a hidden ``sova-waiting`` marker. One carrying
-    ``cells`` is a row of an earlier summary, written as it was (:func:`accepted_rows`).
+    question is shown whole. One carrying ``cells`` is a row of an earlier summary, written as it was
+    (:func:`accepted_rows`).
     """
     short = head_sha[:7] if head_sha else None
     if not pushed:

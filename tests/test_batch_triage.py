@@ -170,10 +170,7 @@ class TestAssessTasksBatch:
     async def test_batch_failure_preserves_short_circuited_interactive_verdict(self, tmp_path: Path) -> None:
         """A Batch-API failure must not hand a sticky interactive/human_only task back to the LLM.
 
-        Before the fix, invoke_batch() raising fell back to
-        _sequential_fallback(tasks, ctx) with the FULL task list, discarding
-        the heuristic short-circuit and letting the LLM re-decide (and
-        potentially erase) an already-resolved agent:interactive-recommended
+        The fallback once got the full task list, which let the LLM decide again, and possibly erase, a resolved
         verdict.
         """
         role = TriageRole()

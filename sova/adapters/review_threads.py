@@ -1,15 +1,13 @@
 """Review findings, thread replies, the address summary and bot-review dismissal, shared by every address path.
 
-The one implementation behind ``sova finish-address`` (what ``/address-pr`` calls) and the address-review
-pipeline's ``ResolveReviewThreadsStep`` and ``ResolveExternalReviewsStep``. Every helper takes explicit
-arguments (repo, PR, head SHA, thread ids, findings) and never an ``ExecutionContext``, so a CLI call and a
-pipeline step reach GitHub through exactly the same code.
+The one implementation behind ``sova finish-address`` and the address-review pipeline's steps. Every helper takes
+explicit arguments, never an ``ExecutionContext``, so both reach GitHub through the same code
+(docs/architecture/address-one-reply-module.md).
 
-Reviewer text is untrusted data. It is parsed into findings and shown back only as a short, neutralized
-excerpt, and it never authorizes a write: replies and resolutions follow a verified disposition, and dismissal
-follows the pipeline's own policy (every bot review, narrowed by ``--allow-dismiss`` in the command), passing CI
-on the verified head, and every finding of that review verified. A reply marker, and a ``sova-addressed``
-summary marker, counts only when SOVA's own login wrote it. Human formal reviews are never dismissed.
+Reviewer text is untrusted data: shown back only as a short, neutralized excerpt, and it never authorizes a write.
+Replies and resolutions follow a verified disposition. Dismissal needs the pipeline's own policy or ``--allow-dismiss``,
+passing CI on the verified head and every finding of that review verified. A reply or summary marker counts only when
+SOVA's own login wrote it. Human formal reviews are never dismissed.
 """
 
 from __future__ import annotations
@@ -161,14 +159,11 @@ _CODERABBIT_PROMPT_OPEN_RE = re.compile(
 _DETAILS_TAG_RE = re.compile(r"<(/?)details\b[^>]*>", re.IGNORECASE)
 _INVISIBLE_RE = re.compile("[\u200b-\u200d\u2060\ufeff]")
 _FINDING_ID_RE = re.compile(r"[\w-]{1,64}")
-# A comment that only asks a bot to act (``/fs-review``, ``@coderabbitai review``, ``Review bot: yes RA-1``). A
-# mention of a person (``@alice this breaks``, ``@abbott``, ``@robotics-lead``) is not one: only an app account
-# (``[bot]``), a login ending in ``-bot``/``_bot``, or a known review bot, followed by a short command of a few
-# words, so ``@coderabbitai the retry loop leaks a handle when ...`` stays a claim. A slash command counts only
-# under a known command name (a review trigger such as ``/fs-review`` or ``/review-bot``, or a CI or merge-bot
-# verb), with a few arguments at most, so a claim that opens with a path or an endpoint (``/tmp is never
-# cleaned``, ``/health returns 500``) stays; only the provider's own ``Review bot: yes|no`` syntax counts,
-# never prose such as ``Note about the bot: it crashes``.
+# A comment that only asks a bot to act (``/fs-review``, ``@coderabbitai review``, ``Review bot: yes RA-1``). Only an
+# app account, a login ending in ``-bot``/``_bot`` or a known review bot followed by a few words counts, so
+# ``@alice this breaks`` and ``@coderabbitai the retry loop leaks a handle`` stay claims. A slash command needs a known
+# name and a few arguments at most, so a claim that opens with a path (``/tmp is never cleaned``) stays. Only the syntax
+# ``Review bot: yes|no`` counts, never prose about a bot.
 _SLASH_COMMANDS = (
     r"(?:[a-z]{1,12}-)?review(?:-[a-z]{1,12})?|retest|ok-to-test|recheck|rerun|retry|rebase|lgtm|approve"
     r"|hold|unhold|assign|unassign|cc|help|coderabbit|gemini|sourcery|fullsend|platex"
@@ -217,19 +212,16 @@ _MARKDOWN_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 class ReviewFinding:
     """One reviewer claim: an unresolved review thread, or one item of a review body (a summary-only finding).
 
-    ``ref`` is stable across calls: ``thread:<node id>``, ``review:<id>`` for a body read as one claim, or
-    ``review:<id>#<n>`` for its n-th list item; a PR conversation comment's claim is ``comment:<id>#<provider
-    id>`` or ``comment:<id>#<n>``, and a reviewer handoff entry GitHub does not show is ``handoff:<digest>``.
-    ``review_id`` is the formal review the claim belongs to, which is what the dismissal gate groups by.
-    ``duplicate_of`` names an earlier finding making the same claim, and ``ambiguous`` marks a summary entry
-    that could restate more than one thread, so it stays visible for assessment. ``github_id`` is the GitHub
-    comment or review id the text was read from, ``provider_id`` the reviewer's own stable finding id, and
-    ``author_association`` GitHub's relation of the author to the repository (``OWNER``, ``MEMBER``, ...).
-    ``reply`` is a thread's latest comment when its own reviewer wrote it as a follow-up (why it was reopened).
-    ``followup_digest`` is a digest of a thread's last comment when anyone but SOVA wrote it after the opening
-    one (:func:`followup_fingerprint`): only the digest, so another participant's text never rides into a prompt.
-    ``operator_answer`` is what the operator decided when an address cycle left this finding for them, read only from
-    what SOVA's own login wrote (:func:`_operator_answer`).
+    ``ref`` is stable across calls: ``thread:<node id>``; ``review:<id>`` for a body read as one claim,
+    ``review:<id>#<n>`` for its n-th list item; ``comment:<id>#<provider id>`` or ``comment:<id>#<n>`` for a PR
+    conversation comment; ``handoff:<digest>`` for a reviewer handoff entry GitHub does not show.
+
+    ``review_id`` is the formal review the claim belongs to, by which the dismissal gate groups. ``duplicate_of`` names
+    an earlier finding making the same claim. ``ambiguous`` marks a summary entry that could restate more than one
+    thread, or cites one it does not restate. ``provider_id`` is the reviewer's own stable finding id. ``reply`` is a
+    thread's latest comment when its own reviewer followed up. ``followup_digest`` is a digest of the thread's last
+    comment when anyone but SOVA wrote it after the opening one, else empty: only a digest, so another participant's
+    text never rides into a prompt. ``operator_answer`` is read only from what SOVA's own login wrote.
     """
 
     ref: str
@@ -266,12 +258,10 @@ class ReviewFinding:
 class ReviewSnapshot:
     """What a PR's reviewers have said right now: the open findings, every thread by id, and the raw reviews.
 
-    ``retired`` holds the body claims an earlier round's summary verified (:func:`summary_claims`), and
-    ``sova_login`` the account SOVA writes as, the only author whose reply or summary marker counts.
-    ``unreadable`` names the source that could not be read in full (``reviews``, ``threads`` or ``comments``):
-    such a snapshot holds no findings and is never a short list standing in for the whole. ``head_sha`` is the
-    commit the snapshot was read for, whose own summary retires nothing (:func:`_handled_refs`), and
-    ``handoff_items`` the raw handoff entry behind each ``handoff:`` finding :func:`merge_handoff` added.
+    ``unreadable`` names the source that could not be read in full: such a snapshot holds no findings, and is never a
+    short list standing in for the whole. ``retired`` holds the body claims an earlier round's summary verified.
+    ``sova_login`` is the account SOVA writes as, whose markers alone count. ``head_sha`` is the commit the snapshot was
+    read for, whose own summary retires nothing.
     """
 
     findings: list[ReviewFinding]
@@ -345,11 +335,9 @@ def _last_comment(thread: dict) -> dict:
 def _is_sova_reply(thread: dict, sova_login: str, *markers: str) -> bool:
     """True when the thread's last comment carries one of ``markers`` and SOVA's own login wrote it.
 
-    With no ``markers`` only :data:`REPLY_MARKER` (a fix reply) counts, so a caller asking "did SOVA state a fix
-    here?" can never read a declined reply as one; a caller that wants any SOVA reply passes
-    :data:`_ANY_SOVA_REPLY`. The marker is visible in SOVA's source, so anyone who can comment can paste it: only
-    its author makes it SOVA's. An unknown ``sova_login`` recognizes no reply, which costs a repeated reply or a
-    kept review, never a resolution or a dismissal resting on someone else's words.
+    With no ``markers`` only :data:`REPLY_MARKER` counts, so a declined reply is never read as a fix. Anyone who can
+    comment can paste a marker: only its author makes it SOVA's. An unknown ``sova_login`` recognizes none, which costs
+    a repeated reply, never a resolution or a dismissal on someone else's words.
     """
     last = _last_comment(thread)
     body = str(last.get("body") or "")
@@ -420,10 +408,8 @@ def thread_already_replied(
 ) -> bool:
     """True when the thread's last comment is a SOVA reply, left by an earlier attempt that did not resolve it.
 
-    With ``head_sha``, only a reply naming that head counts: a reply an earlier round left for another commit
-    does not explain this one, so the thread gets a new reply before it is resolved. With ``marker``, only a reply
-    of that kind counts: a declined reply never stands in for a fix reply, nor the other way round. Without it,
-    either kind does.
+    With ``head_sha``, only a reply naming that head counts: one for another commit does not explain this one. With
+    ``marker``, only a reply of that kind: a declined reply never stands in for a fix reply, nor the other way round.
     """
     if not _is_sova_reply(thread, sova_login, *((marker,) if marker else _ANY_SOVA_REPLY)):
         return False
@@ -525,11 +511,9 @@ def _is_acknowledgement(text: str) -> bool:
 def _reopened(thread: dict, sova_login: str) -> bool:
     """True for a resolved thread whose reviewer followed up with a new claim: the concern is back.
 
-    GitHub's thread gives no resolution time, so the order of a reply and the resolution cannot be read. A reply
-    that only thanks or confirms (the reviewer's "thanks" before the author resolved it, or a bot's "Thanks for
-    the fix!" after SOVA's resolution) is no evidence the concern is back and leaves the thread closed. Only the
-    thread's own reviewer reopens it, and only with a reply that is itself a claim (:func:`_reviewer_reply`). A
-    reviewer who resolved the thread themselves, or a SOVA reply (of either kind) as the last word, leaves it closed.
+    GitHub gives no resolution time, so whether the reply came before or after cannot be read. Only the thread's own
+    reviewer reopens it, and only with a reply that is itself a claim (:func:`_reviewer_reply`), never with thanks or a
+    confirmation. A thread its reviewer resolved, or with a SOVA reply as the last word, stays closed.
     """
     if not thread.get("isResolved") or is_sova_comment(thread, sova_login):
         return False
@@ -578,10 +562,10 @@ def _thread_finding(thread: dict, sova_login: str) -> ReviewFinding:
 def _last_word_digest(thread: dict, sova_login: str) -> str:
     """A digest of the thread's last comment when anyone but SOVA wrote it after the opening comment, else "".
 
-    A thread lists only its first and last comment, so a reviewer's pushback followed by anyone else's comment,
-    or a pushback from another participant, is visible only as a new last comment: any such comment changes the
-    digest (its id is part of it), an acknowledgement included, since it can hide an objection posted before it. The
-    operator's answer is one too, though SOVA's login posts it: the finding it decides must be assessed again.
+    A thread lists only its first and last comment, so a pushback behind a later comment, or from another participant,
+    shows only as a new last one. Any such comment changes the digest, an acknowledgement included, since it can hide an
+    objection. The operator's answer counts too, though SOVA's login posts it: the finding it decides must be assessed
+    again.
     """
     if _is_sova_reply(thread, sova_login, *_ANY_SOVA_REPLY):
         return ""
@@ -651,11 +635,9 @@ def _is_pointer(text: str) -> bool:
 def _generic_summary_items(body: str, *, lists_only: bool = False) -> list[str]:
     """Split a review body into its claims: each list item and prose paragraph, or the whole body with no list.
 
-    The reader for any reviewer without a provider-specific one, so an unfamiliar reviewer's body is never
-    dropped: a paragraph is a claim of its own unless it only leads into a list (it ends with a colon) or only
-    points at the inline comments, with or without a list next to it. ``lists_only`` reads the list items alone,
-    for a format whose every finding is one. Collapsed ``<details>`` blocks and HTML comments are presentation,
-    not claims.
+    For any reviewer without a reader of their own, so an unfamiliar one's body is never dropped. A paragraph is a claim
+    unless it only leads into a list (it ends with a colon) or only points at the inline comments. ``lists_only`` reads
+    list items alone. ``<details>`` blocks and HTML comments are presentation, not claims.
     """
     text = _DETAILS_RE.sub("", _HTML_COMMENT_RE.sub("", body)).strip()
     if not text:
@@ -788,14 +770,12 @@ def _drop_prompt_blocks(body: str) -> str:
 def _coderabbit_architecture_items(body: str) -> list[tuple[str, str]]:
     """CodeRabbit's architecture rows as (claim, ""), each led by its ``[severity]`` when the row names one.
 
-    The rest of the body (walkthrough, summaries, the collapsed nitpicks its inline threads mirror) is no claim.
-    Read from the raw body, since the rows sit inside ``<details>`` blocks the generic reader drops. A row whose
-    end marker is missing (a truncated body) is skipped, so it never takes in the content after it. The "Prompt
-    to fix all issues" block (a ``<details>`` whose summary names a prompt) repeats the rows above it, so a copy
-    is not another finding: it is removed first, to its closing tag or the end of a truncated body. Only that
-    block goes, never the rest of the body, so a row after it is still read. The claim is stripped of markup again
-    after unescaping, since an escaped comment or tag in a row would otherwise come back as a literal hidden marker;
-    both passes remove only a comment or a known HTML tag, so an escaped comparison or a generic type stays readable.
+    Nothing else in that body is a claim. Read from the raw body, since the rows sit inside ``<details>`` blocks the
+    generic reader drops. A row without its end marker (a truncated body) is skipped, so it never takes in what follows.
+    The "Prompt to fix all issues" block repeats the rows, so it alone is removed first.
+
+    The claim is stripped of markup again after unescaping, since an escaped comment would come back as a hidden marker.
+    Both passes remove only comments and known HTML tags, so an escaped comparison stays readable.
     """
     body = _drop_prompt_blocks(body)
     items: list[tuple[str, str]] = []
@@ -1006,16 +986,13 @@ def _comment_refs(comment_id: int, items: list[tuple[str, str]]) -> list[str]:
 
 
 def _linked_comments(reviews: Iterable[dict], comments: Iterable[dict]) -> tuple[dict[int, dict], set[int]]:
-    """Each conversation comment a review links to on this PR, mapped to the review that owns it, and the
-    ``id()`` of every review that links one.
+    """Each conversation comment a review links to on this PR, mapped to its owning review, and the linking reviews.
 
-    The owner is the latest CHANGES_REQUESTED review linking the comment, else the latest review linking it: a
-    later COMMENTED review pointing at the same report never takes its findings out of an active change
-    request's dismissal gate. Every linking review, not only the owner, is a pointer whose own body is read
-    as one (:func:`_is_link_pointer`). A link to another PR's comment or to any other URL is ignored: only a
-    comment this PR holds, at the same pull request URL, is the one the review points at, and only when the
-    review's author wrote that comment: a link to someone else's comment (a person's review citing a bot's
-    report, or anyone attaching a review to that report) neither takes the review's claims nor the report's.
+    The second value holds the ``id()`` of each review that links one. The owner is the latest CHANGES_REQUESTED review
+    linking the comment, else the latest one linking it: a later COMMENTED review pointing at the same report never
+    takes its findings out of a change request's dismissal gate. Every linking review is a pointer whose own body is
+    read as one (:func:`_is_link_pointer`). Only a comment on this PR written by the review's own author counts: a link
+    to someone else's takes over neither's claims.
     """
     by_id = {c["id"]: c for c in comments if isinstance(c.get("id"), int)}
     links: dict[int, dict] = {}
@@ -1060,11 +1037,10 @@ def summary_claims(
 ) -> tuple[list[ReviewFinding], list[ReviewFinding]]:
     """The review-body and PR conversation comment claims of a PR as (active, retired).
 
-    A body claim cannot be resolved like a thread, so it retires once an earlier round's summary, posted by
-    SOVA's own login on another commit, recorded it as verified (fixed or already fixed) in its ``sova-handled``
-    marker. A declined, uncertain or unprocessed claim stays active round after round, and so does every claim
-    of a still-active CHANGES_REQUESTED review, which its dismissal gate needs. A comment a review links to
-    (Fullsend's report) belongs to that review, whose own body is then only the pointer.
+    A body claim cannot be resolved like a thread, so it retires once an earlier round's summary, by SOVA's own login on
+    another commit, named it in its ``sova-handled`` marker. Every other claim stays active round after round, and so
+    does every claim of a still-active CHANGES_REQUESTED review, which its dismissal gate needs. A comment a review
+    links to belongs to that review.
     """
     comments = list(comments)  # read twice below: a one-shot iterable must not lose its claims
     handled = _handled_refs(reviews, head_sha, sova_login)
@@ -1113,12 +1089,10 @@ def _cited_threads(finding: ReviewFinding, threads: Iterable[ReviewFinding]) -> 
 
 
 def _linked_threads(finding: ReviewFinding, threads: Iterable[ReviewFinding]) -> list[ReviewFinding]:
-    """The threads a summary entry names by a stable identity: a link to the thread's comment, else the
-    reviewer's own finding id (Fullsend's report and its inline comments share one).
+    """The threads a summary entry names by a link to the thread's comment, else by the reviewer's own finding id.
 
-    A link counts only when the entry is the thread's reviewer's own, or restates the thread's whole claim: a
-    distinct claim that only cites a thread for context ("same pattern as #discussion_r1, but bar.py also
-    leaks") is not that thread and stays a claim of its own (marked ``ambiguous`` by the caller).
+    A link counts only when the entry is the thread's reviewer's own, or restates the thread's whole claim: one that
+    only cites a thread for context ("same pattern as #discussion_r1, but bar.py also leaks") is a claim of its own.
     """
     threads = [t for t in threads if t.kind == "thread"]
     author = _bare_login(finding.author)
@@ -1226,14 +1200,13 @@ def build_findings(
     head_sha: str | None = None,
     comments: Iterable[dict] = (),
 ) -> list[ReviewFinding]:
-    """The open findings of a PR: every unresolved thread (outdated included, and a resolved one its reviewer
-    reopened with a reply), every active review-body claim and every active PR conversation comment claim.
+    """The open findings of a PR: unresolved threads, review-body claims and PR conversation comment claims.
 
-    A claim repeated across reviews, comments or rounds keeps its own entry, marked ``duplicate_of`` the first
-    one with the same file, line and full wording, or the inline thread a summary entry restates (named by a
-    link or the reviewer's own finding id first, then by its text). A near match is left unmarked, and a
-    summary entry that could restate several threads, or cites one it does not restate, is marked
-    ``ambiguous``: both stay visible for verification. Retired claims are left out (:func:`summary_claims`).
+    Outdated threads count, and so does a resolved one its reviewer reopened with a reply. A repeated claim keeps its
+    own entry, marked ``duplicate_of`` the first one with the same file, line and full wording, or the inline thread a
+    summary entry restates. A near match is left unmarked, and an entry that could restate several threads, or cites one
+    it does not restate, is ``ambiguous``: both stay visible for verification. Retired claims are left out
+    (:func:`summary_claims`).
     """
     return _collect(threads, reviews, comments, sova_login=sova_login, head_sha=head_sha)[0]
 
@@ -1301,14 +1274,13 @@ async def read_review_snapshot(
 ) -> ReviewSnapshot:
     """Read a PR's reviews, threads and conversation comments (every page) into the one list of its findings.
 
-    The single collector behind every address path: ``sova finish-address --list``, the ``/address-pr``
-    command and the address-review pipeline. A source that cannot be read in full is named in ``unreadable``
-    and the snapshot holds no findings, so a caller never acts on part of the feedback. The reviews are read
-    first, so every review a dismissal could act on had its inline threads submitted before the thread read,
-    and the comments last, so a comment a review links to exists by then. ``head_sha`` is the commit this round
-    verifies, whose own summary retires no claim. Only a failed read is an unreadable source: any other
-    exception (a parsing bug) propagates, so it is reported as the internal error it is, never as a GitHub
-    hiccup worth retrying.
+    The single collector behind every address path. A source that cannot be read in full is named in ``unreadable`` and
+    the snapshot holds no findings, so a caller never acts on part of the feedback. The reviews come first, so every
+    review a dismissal could act on had its threads submitted before the thread read, and the comments last, so one a
+    review links to exists by then.
+
+    Only a failed read is an unreadable source: any other exception (a parsing bug) propagates, and is never reported as
+    a GitHub hiccup worth retrying.
     """
     from sova.adapters import external_reviews
 
@@ -1395,13 +1367,10 @@ def handoff_finding(item: dict, ref: str) -> ReviewFinding:
 def merge_handoff(snapshot: ReviewSnapshot, items: Iterable[object]) -> list[ReviewFinding]:
     """Add the reviewer handoff's entries that GitHub does not show to ``snapshot.findings``; return them.
 
-    The handoff supplements GitHub and never replaces or hides it: every GitHub finding stays. An entry GitHub
-    shows (open, resolved or retired) is GitHub's to report, so a handoff never revives a claim a resolution or
-    an earlier round closed. An entry GitHub never shows retires only once SOVA's own summary on another commit
-    than ``snapshot.head_sha`` recorded its ref as verified (``sova-handled``), like a review-body claim: a
-    declined, needs-input or unreached entry stays listed on every later read. With ``snapshot.head_sha``
-    unknown no summary can be told for an earlier round's, so none retires an entry: a nonempty handoff never
-    loses items to a guess. The same entry twice is one.
+    The handoff supplements GitHub and never hides or revives anything: an entry GitHub shows, resolved or retired
+    included, is GitHub's to report. One it never shows retires like a review-body claim, once SOVA's summary on another
+    commit than ``snapshot.head_sha`` recorded its ref as verified. With that head unknown none retires, so a handoff
+    never loses items to a guess.
     """
     entries = [item for item in items if isinstance(item, dict)]
     if not entries or not snapshot.complete:
@@ -1614,10 +1583,9 @@ def inert_text(text: str) -> str:
 def format_thread_reply(head_sha: str, *, status: str = "fixed", text: str = "") -> str:
     """The public reply for a verified or declined thread, or the question a needs-input decision asks on one.
 
-    A declined reply opens with "Declined" and carries :data:`DECLINED_MARKER` instead of :data:`REPLY_MARKER`, so it
-    is never read as evidence of a fix. Its reason is required: the caller writes no declined reply without one, and
-    no question without its text. A question names no commit, so a later cycle can tell it asked the same one.
-    The full evidence stays in the run record.
+    A declined reply carries :data:`DECLINED_MARKER` instead of :data:`REPLY_MARKER`, so it is never read as evidence of
+    a fix; the caller writes none without a reason. A question names no commit, so a later cycle can tell it asked the
+    same one.
     """
     short = head_sha[:7]
     if status == "needs_input":
@@ -1657,17 +1625,13 @@ async def reply_and_resolve(
 ) -> list[ThreadWrite]:
     """Reply to and resolve each (thread id, reply body[, reply marker]) whose thread is still open.
 
-    The marker (:data:`REPLY_MARKER` when omitted, or :data:`DECLINED_MARKER`) is the kind of reply the body is, stated
-    by the caller rather than read back from the body, so a retry recognizes only an earlier reply of that kind. A
-    question (:data:`NEEDS_INPUT_MARKER`) is posted and its thread left unresolved (:func:`_ask_on_thread`).
+    The caller states the marker (default :data:`REPLY_MARKER`), so a retry recognizes only an earlier reply of that
+    kind. A question (:data:`NEEDS_INPUT_MARKER`) is posted and its thread left open.
 
-    A thread already resolved (unless its reviewer reopened it with a new claim, :func:`_reopened`), or absent,
-    is skipped. A thread whose last comment already is a SOVA reply (by
-    ``sova_login``) for ``head_sha`` gets only the resolution, unless it is a declined thread an earlier call
-    already resolved on ``head_sha`` (``settled``): a person reopened it since, so it is left open
-    (:attr:`ThreadWrite.reopened`) rather than closed again without a new decision. A failed reply leaves the
-    thread open rather than closed with no explanation, and one thread's failure, even a raised one, never stops
-    the rest or loses the record of what was already written.
+    A thread already resolved (unless :func:`_reopened`) or absent is skipped. One whose last comment already is a SOVA
+    reply for ``head_sha`` gets only the resolution, unless an earlier call resolved it as declined on that head
+    (``settled``): a person reopened it since, so it stays open. A failed reply leaves the thread open rather than
+    closed with no explanation, and one thread's failure never stops the rest or loses the record of what was written.
     """
     out: list[ThreadWrite] = []
     for thread_id, body, *kind in replies:
@@ -1795,21 +1759,15 @@ async def post_address_summary(
 ) -> str:
     """Post the ``sova-addressed`` summary as a COMMENT review. Returns posted, already_posted or failed.
 
-    The round is one more than the summaries SOVA's own login (``sova_login``) already posted on the PR; a marker
-    anyone else pasted counts for nothing. With ``skip_if_on_head``, such a summary already anchored to
-    ``head_sha`` means this head's summary is on the PR, so it is not posted again (one summary, and one counted
-    round, per verified head); a failed lookup then fails too, since posting blind could post it twice. Without
-    ``skip_if_on_head`` a failed lookup only costs the round number. ``prior_reviews`` are the REST reviews the
-    caller already read in full. ``handled_refs`` are the review-body claims this summary verified. A post the
-    egress filter blocked counts as failed. Never raises.
+    The round is one more than the summaries SOVA's own login already posted; a marker anyone else pasted counts for
+    nothing. With ``skip_if_on_head``, a summary already on ``head_sha`` is not posted again, and neither is one that
+    carries ``round_ctx.cycle_id`` (a retry or a resume). In both cases a failed lookup fails too, since posting blind
+    could post it twice; otherwise it only costs the round number. A post the egress filter blocked counts as failed.
+    Never raises.
 
-    ``round_ctx`` supplies ``pushed`` and ``docs_only`` (what the round's push carried, as in
-    :func:`format_address_summary`) and ``cycle_id``, the pipeline cycle the summary belongs to; the default is a
-    pushed round with no cycle. SOVA's summary already carrying ``cycle_id`` means this cycle's summary is on the PR
-    (a retry or a resume whose earlier attempt posted it), so it is not posted again, and a failed lookup fails too.
-    ``notice`` is a line stated above the rows (:func:`format_address_summary`),
-    ``declined_closed`` the threads SOVA resolved as declined on ``head_sha``, and ``round_ctx.pass_lines`` the
-    round's size in the marker.
+    ``prior_reviews`` are the REST reviews the caller already read in full, ``handled_refs`` the review-body claims this
+    summary verified, ``notice`` a line above the rows, and ``declined_closed`` the threads SOVA resolved as declined on
+    ``head_sha``. ``round_ctx`` says what the round's push carried (:class:`RoundContext`).
     """
     round_ctx = round_ctx if round_ctx is not None else RoundContext()
     cycle_id = round_ctx.cycle_id
@@ -1921,12 +1879,9 @@ def claim_fingerprint(finding: ReviewFinding) -> str:
 def followup_fingerprint(finding: ReviewFinding) -> str:
     """A short digest of a thread's follow-up, or "" when there is none.
 
-    A thread read from GitHub carries the digest of its last comment by anyone but SOVA (``followup_digest``,
-    :func:`_last_word_digest`), so a pushback hidden behind a later comment, or one from another participant,
-    still changes it. A finding built without one falls back to its own-reviewer ``reply``, where a follow-up that
-    only thanks or confirms (:func:`_is_acknowledgement`) counts as none. It is kept apart from
-    :func:`claim_fingerprint` because SOVA's own reply, once posted, hides the follow-up it answered (a thread lists
-    only its first and last comment): a missing follow-up is never read as a change.
+    ``followup_digest`` when the thread was read from GitHub (:func:`_last_word_digest`), else its own reviewer's
+    ``reply``, where thanks count as none. Kept apart from :func:`claim_fingerprint`, because SOVA's own reply, once
+    posted, hides the follow-up it answered: a missing follow-up is never read as a change.
     """
     if finding.followup_digest:
         return finding.followup_digest
@@ -1995,12 +1950,9 @@ def claim_pending_reason(
 ) -> str:
     """Why a decision on ``finding`` cannot be applied against this read (it stays open), or "" when it holds.
 
-    The one rule both routes share (the pipeline's :func:`verify_decisions` and ``sova finish-address``): a
-    verified decision must cite a file, test or commit (:func:`evidence_names_artifact`), a ``fixed`` decision whose
-    evidence names a file outside a test id must name one the cycle changed (``cycle_files``, deleted files
-    included; None when that could not be read, which skips the rule), a decision with no claim
-    fingerprint is never applied, and a claim edited since (:func:`claim_fingerprint`) or a thread followed up
-    since (:func:`followup_fingerprint`) is re-assessed.
+    The one rule both routes share. A verified decision must cite a file, test or commit. A ``fixed`` one whose evidence
+    names a file outside a test id must name one the cycle changed (``cycle_files``; None skips the rule). A decision
+    with no claim fingerprint is never applied, and a claim edited or a thread followed up since is re-assessed.
     """
     if status in VERIFIED_STATUSES and not evidence_names_artifact(evidence):
         return "the decision cites no file, test or commit as evidence: re-assess"
@@ -2034,10 +1986,9 @@ def check_listed_claims(
 ) -> tuple[list[Disposition], dict[str, str]]:
     """``sova finish-address``'s dispositions still valid against this read, and why each other one is pending.
 
-    ``listed`` holds each ref's fingerprints as the agent's last ``--list`` showed them (what it decided on): a
-    disposition whose ref that listing did not name, whose claim was edited or whose thread was followed up since,
-    or whose verified status cites no artifact, stays open (:func:`claim_pending_reason`), as in the pipeline.
-    A ref the read does not know is left to :func:`unknown_refs`.
+    ``listed`` holds each ref's fingerprints as the agent's last ``--list`` showed them, what it decided on. A ref that
+    listing did not name stays open, as does one :func:`claim_pending_reason` rejects. A ref the read does not know is
+    left to :func:`unknown_refs`.
     """
     known = _known_claims(snapshot)
     valid: list[Disposition] = []
@@ -2138,10 +2089,9 @@ def _names_path(text: str, path: str) -> bool:
 def _drift_spares(d: dict, finding: ReviewFinding, drift: TreeDrift | None) -> bool:
     """True when the code a later step changed cannot bear on this decision, so the decision still holds.
 
-    The decision rests on the finding's own file and on every changed path its claim, evidence or reason names; a
-    ``fixed`` decision also rests on every file the cycle's fix changed. It holds only when none of those is among
-    the paths the later step changed. A verified decision with no file to rest on (no finding path, and evidence
-    naming no file) never holds, nor does any decision when the changed paths, or a fix's own files, are unknown.
+    It rests on the finding's own file, on every changed path its claim, evidence or reason names and, for ``fixed``, on
+    every file the cycle's fix changed; none of those may be among the paths the later step changed. A verified decision
+    with no file to rest on never holds, nor does any when those paths are unknown.
     """
     if drift is None or not drift.later:
         return False
@@ -2169,10 +2119,9 @@ def _decision_pending_reason(
 ) -> str:
     """Why one recorded decision cannot be applied now (it stays open for re-assessment), or "" when it holds.
 
-    A malformed record (:func:`_malformed_decision_reason`) is logged as a warning; it still never closes anything.
-    ``tree_changes`` maps a tree a later step produced to that step's name, so a decision a commit hook, an autofix
-    or a pre-push fix invalidated says which step changed the code. ``tree_drift`` maps a checked tree to what that
-    later step changed (:class:`TreeDrift`): a decision whose files it left alone still holds (:func:`_drift_spares`).
+    A malformed record is logged and never closes anything. ``tree_changes`` maps a tree a later step produced to that
+    step's name, so the reason says which step changed the code. ``tree_drift`` maps a checked tree to what that step
+    changed: a decision whose files it left alone still holds (:func:`_drift_spares`).
     """
     malformed = _malformed_decision_reason(d)
     if malformed:
@@ -2216,17 +2165,14 @@ def verify_decisions(
 ) -> tuple[list[Disposition], dict[str, str]]:
     """The recorded decisions still valid against a fresh read, and why each of the others is pending.
 
-    A decision holds only while the checked-out commit is the PR's head (``head_sha``, read fresh) and its tree is
-    the one the agent checked (the decision's ``checked_tree``): a force-push, a person's push, or a later step
-    that changed the code (a hook fix, an autofix) since the decision invalidates it, and an unreadable local head
-    invalidates every decision. A claim whose fingerprint (:func:`claim_fingerprint`) changed was edited after it
-    was assessed, a thread whose reviewer followed up since (:func:`followup_fingerprint`) was answered after it,
-    and ``fixed`` with no change pushed is no fix: all stay open for re-assessment, as does a malformed record
-    (:func:`_decision_pending_reason`, which names the step that changed the code when ``tree_changes`` records
-    it). A later step's change invalidates only the decisions whose files it touched: ``tree_drift`` lists what it
-    changed per checked tree, and without an entry every decision on another tree is invalidated. A decision
-    naming a ref the fresh read no longer knows is dropped. ``cycle_files`` are the files the cycle changed
-    (:func:`claim_pending_reason`). Never raises.
+    A decision holds only while the checked-out commit is the PR's head and its tree is the one the agent checked: a
+    force-push, a person's push or a later step that changed the code invalidates it, and an unreadable local head
+    invalidates all. A later step's change counts only against the decisions whose files it touched (``tree_drift``);
+    without an entry, against every decision on another tree.
+
+    Also pending are an edited claim, a thread followed up since, ``fixed`` with no change pushed, and a malformed
+    record. A decision on a ref the fresh read no longer knows is dropped. Never raises
+    (docs/architecture/address-verified-finding-decision.md).
     """
     decisions = [d for d in decisions if isinstance(d, dict) and d.get("ref")]
     reason = _head_pending_reason(head_sha, local_head, local_tree)
@@ -2268,11 +2214,9 @@ def verify_decisions(
 def head_summary_handled_refs(reviews: Iterable[dict], head_sha: str, sova_login: str) -> set[str]:
     """The claim refs SOVA's newest summary on ``head_sha`` recorded as verified at that commit.
 
-    The pipeline's dismissal gate reads them for the summary-only claims a decision verified, since a claim of a
-    still-active review never retires and its verification lives only in that summary's ``sova-handled`` marker.
-    Several summaries can name one head (each cycle that pushed nothing posts its own round), and only the newest
-    (by ``submitted_at``, then list order) counts: a claim an earlier cycle verified but a later one declined or
-    left pending is not verified.
+    For the pipeline's dismissal gate: a claim of a still-active review never retires, so its verification lives only in
+    that summary's ``sova-handled`` marker. Several summaries can name one head, and only the newest counts: a claim a
+    later cycle declined or left pending is not verified.
     """
     ours = [
         (str(review.get("submitted_at") or ""), index, str(review.get("body") or ""))
@@ -2360,11 +2304,9 @@ def verified_for_dismissal(
 ) -> set[str]:
     """The refs that count as verified for dismissal, with each summary entry following the finding it restates.
 
-    A summary entry that repeats another finding (``duplicate_of``) or restates one inline thread, open or
-    resolved (:func:`_restated_thread`, Platex's summary of its inline items), is verified exactly when that
-    finding is, and is blocked with it. ``blocked`` refs (a failed reply or resolve, a thread still open) never
-    count, nor does an entry restating one, even from another review; an entry's own declined or needs-input
-    decision (``unverified``) is never lifted by its thread.
+    An entry that repeats another finding or restates one inline thread is verified exactly when that one is, and is
+    blocked with it. ``blocked`` refs (a failed write, a thread still open) never count, and an entry's own declined or
+    needs-input decision (``unverified``) is never lifted by its thread.
     """
     findings = list(findings)
     blocked_refs = set(blocked)
@@ -2491,14 +2433,12 @@ _WAITING_KINDS = frozenset({"needs_input", "needs_assessment"})
 class RoundContext:
     """How one ``apply_dispositions()`` call's summary relates to the PR's address rounds.
 
-    ``amend_round`` (a rerun on the new head a CI fix pushed) moves the round's summary to this head, and
-    ``new_round`` (a cycle that pushed nothing) posts a new round even on a head an earlier summary names.
-    ``cycle_id`` names the pipeline cycle: SOVA's summary carrying it is this cycle's, rewritten rather than posted
-    again however the call was retried or resumed. ``pushed`` and ``docs_only`` state what the round's push
-    carried, and ``pending`` says why a finding with no valid decision is open (``assessment`` names the pending
-    refs set aside for an operator, as against a decision that no longer holds). ``reply_on_closed=False`` writes
-    nothing to a thread that is already resolved (the pipeline's rule: a thread a person resolved is recorded as
-    already resolved, never replied to). The defaults are a ``sova finish-address`` call's.
+    ``amend_round`` (a rerun on the new head a CI fix pushed) moves the round's summary to this head; ``new_round`` (a
+    cycle that pushed nothing) posts a new one even on a head an earlier summary names. ``cycle_id`` names the pipeline
+    cycle, whose summary is rewritten, never posted again. ``pushed`` and ``docs_only`` say what the round's push
+    carried. ``pending`` says why a finding with no valid decision is open, and ``assessment`` which of those were set
+    aside for an operator. ``reply_on_closed=False`` writes nothing to a thread that is already resolved (the pipeline's
+    rule). The defaults are a ``sova finish-address`` call's.
     """
 
     amend_round: bool = False
@@ -2621,11 +2561,10 @@ def _record_finding(
 ) -> str:
     """Record one finding as handled, remaining or failed in ``outcome``; return its summary action.
 
-    A finding with no disposition is open: ``pending`` says why (a stale decision, an author not trusted) and
-    ``pending_kind`` which of those it is, and with none it is unprocessed work. Each remaining item carries its
-    ``kind`` (one of :data:`OPEN_KINDS`), so no caller reads it back from the wording of its reason.
-    ``declined_closed`` marks a declined finding whose thread SOVA answered and resolved (or a summary entry
-    restating it): it is handled as declined, never as fixed.
+    Without a disposition it is open: ``pending`` says why and ``pending_kind`` which kind, and with neither it is
+    unprocessed work. Each remaining item carries its ``kind`` (one of :data:`OPEN_KINDS`), so no caller reads it back
+    from the wording. ``declined_closed`` marks a declined finding whose thread SOVA answered and resolved: handled as
+    declined, never as fixed.
     """
     if disposition is None:
         return _record_undecided(outcome, finding, pending, pending_kind)
@@ -2785,11 +2724,10 @@ def _record_open(
 ) -> tuple[list[dict], set[str], set[str]]:
     """Record every open finding; return the summary rows, the blocked refs and the verified body claims.
 
-    A duplicate gets its own summary row only when its outcome differs from the original's, and follows the
-    nearest pending reason down its chain of originals when it has none of its own. A declined thread this call
-    answered and resolved is handled as declined, and so is a declined entry repeating it or one SOVA closed as
-    declined earlier (``declined``), whatever order the snapshot lists them in (:func:`_closed_declined_refs`).
-    The findings left for the operator are named on the outcome and on their rows (:func:`_note_waiting`).
+    A duplicate gets its own row only when its outcome differs from the original's, and follows the nearest pending
+    reason down its chain of originals. A declined thread this call resolved is handled as declined, and so is an entry
+    repeating it or one SOVA closed as declined earlier, in whatever order the snapshot lists them
+    (:func:`_closed_declined_refs`).
     """
     declined = declined or _DeclinedThreads()
     findings = list(findings)
@@ -2942,11 +2880,10 @@ def _inherit_declined(
 ) -> None:
     """Give an open summary claim with no decision of its own the declined decision of the closed thread it restates.
 
-    A summary claim follows its thread through ``duplicate_of`` only while the thread is open: once SOVA closed the
-    thread as declined, a rerun on the same head still records the claim as declined, never as unprocessed. The
-    restored decision then passes down ``findings``' duplicate chains, as :func:`effective_dispositions` would pass
-    it: an entry duplicating such a claim inherits it too. A claim or thread whose decision no longer holds
-    (``pending``) inherits nothing and passes nothing on, and an explicit decision on the way stops the walk.
+    ``duplicate_of`` links the two only while the thread is open. Once SOVA closed it as declined, a rerun on the same
+    head must still record the claim as declined, never as unprocessed. The decision then passes down the duplicate
+    chains, as in :func:`effective_dispositions`. A claim or thread whose decision no longer holds passes nothing on,
+    and an explicit decision on the way stops the walk.
     """
     by_ref = {d.ref: d for d in dispositions}
     restored: dict[str, Disposition] = {}
@@ -2994,21 +2931,15 @@ async def apply_dispositions(
     dismissal: DismissalRequest | None = None,
     round_ctx: RoundContext | None = None,
 ) -> FinishOutcome:
-    """Reply to and resolve verified threads, ask what only a person can answer, post the summary, and dismiss what the
-    operator authorized.
+    """Reply to and resolve verified threads, ask what only a person can answer, post the summary, and dismiss.
 
-    The caller has already rejected a stale or unknown disposition. A finding with no disposition stays open
-    and is listed as remaining work. Replies, resolutions and the summary never depend on the CI state; only
-    ``dismissal`` does, and it waits for its ``still_passing()`` and ``still_head()`` to confirm, after those writes,
-    that a passing CI still is what the base branch asks for and that the PR has not moved off ``head_sha``. A
-    duplicate gets its own summary row only when its outcome differs from the original's, and a summary entry
-    repeating a finding whose write failed stays open with it. The summary is one per verified head: a rerun on
-    the same head (a retry, or one that adds dispositions) rewrites that summary with every row instead of
-    posting a second round marker, and ``round_ctx.amend_round`` (a rerun on the new head a CI fix pushed) moves
-    the round's summary to this head (:func:`_publish_summary`).
+    The caller has already rejected a stale or unknown disposition; a finding without one stays open as remaining work.
+    Only ``dismissal`` depends on CI, and it confirms after the writes that CI still passes and the PR has not moved off
+    ``head_sha``. An entry repeating a finding whose write failed stays open with it.
 
-    The address-review pipeline passes the rest of ``round_ctx`` (:class:`RoundContext`): why a finding with no
-    valid decision is open, what its push carried, and whether a cycle that pushed nothing is a new round.
+    One summary per verified head: a rerun on the same head rewrites it with every row instead of posting a second round
+    marker, and ``round_ctx.amend_round`` moves the round's summary to this head (:func:`_publish_summary`). The
+    address-review pipeline passes the rest of ``round_ctx`` (:class:`RoundContext`).
     """
     if round_ctx is None:
         round_ctx = RoundContext()
@@ -3103,22 +3034,18 @@ async def _publish_summary(
 ) -> str:
     """Post this round's summary, or rewrite the one SOVA already posted for it. Returns posted, updated or failed.
 
-    One summary per verified head: SOVA's summary already on ``head_sha`` is rewritten with this call's rows.
-    With ``round_ctx.amend_round`` and none on the head yet, SOVA's latest summary (this round's, posted
-    before a CI fix moved the head) is rewritten and re-anchored to ``head_sha`` instead of posting another
-    marker, which ``pipeline.max_address_review_cycles`` would count as another round. A rewritten summary
-    keeps its round number and the claims it verified before, unless this call gave one of them a declined or
-    needs-input decision or left it pending (a decision that no longer holds); one re-anchored to another head
-    keeps only those the fresh read still retires. The snapshot read every review page (or the call stopped before
-    any write), so the lookup never rests on a partial list.
+    Which one is rewritten, in this order:
 
-    SOVA's summary carrying ``round_ctx.cycle_id`` is this cycle's own (an earlier attempt posted it, perhaps before a
-    write failed or the run died): it is rewritten and re-anchored to ``head_sha``, whatever else the call says, so a
-    retried or resumed cycle never posts a second marker. Otherwise ``round_ctx.new_round`` (a cycle that pushed
-    nothing) posts a round of its own even on a head an earlier cycle's summary names.
+    1. The one carrying ``round_ctx.cycle_id``, this cycle's own, so a retried or resumed cycle never posts a second
+       marker.
+    2. With ``round_ctx.new_round`` (a cycle that pushed nothing), none: it posts a round of its own.
+    3. The one already on ``head_sha``.
+    4. With ``round_ctx.amend_round``, SOVA's latest, which is re-anchored to ``head_sha``: another marker would count
+       as another round against ``pipeline.max_address_review_cycles``.
 
-    ``declined_closed`` (the threads SOVA resolved as declined on ``head_sha``, this call or earlier) rides in the
-    summary's ``sova-declined-closed`` marker, so a later rerun on this head respects a person reopening one.
+    A rewritten summary keeps its round number and the claims it verified before, unless this call declined one or left
+    it pending; one re-anchored to another head keeps only those the fresh read still retires. ``declined_closed`` goes
+    into the ``sova-declined-closed`` marker, so a later rerun on this head respects a person reopening one.
     """
     pushed, docs_only, new_round = round_ctx.pushed, round_ctx.docs_only, round_ctx.new_round
     ours = [r for r in snapshot.reviews if _is_sova_summary(r, snapshot.sova_login) and isinstance(r.get("id"), int)]
@@ -3199,10 +3126,10 @@ async def _closed_action(
 ) -> str:
     """Record one closed finding's disposition and return its summary action.
 
-    ``thread`` is the resolved thread to reply on (its last word is not a SOVA fix reply), else ``None``; a reply
-    that lands adds the ref to ``replied``. With ``reply_on_closed=False`` such a thread (one a person resolved) is
-    only recorded as already resolved: nothing is written to it. ``declined_closed`` marks a thread SOVA closed as
-    declined, or a claim restating one: a declined decision on it is handled as declined, and nothing is written.
+    ``thread`` is the resolved thread to reply on (its last word is not a SOVA fix reply), else ``None``; a reply that
+    lands adds the ref to ``replied``. ``reply_on_closed=False`` writes nothing and records it as already resolved.
+    ``declined_closed`` marks a thread SOVA closed as declined, or a claim restating one: a declined decision on it is
+    handled as declined.
     """
     note = "reported in an earlier round" if earlier_round else "thread already resolved"
     entry = {"ref": d.ref, "status": d.status, "evidence": d.evidence, "note": note}
@@ -3249,13 +3176,10 @@ async def _record_closed(
 ) -> tuple[list[dict], set[str]]:
     """Record the dispositions of findings that are no longer open; return their summary rows and the replied refs.
 
-    A thread resolved by an earlier run or a person, or a body claim an earlier round's summary verified. A
-    verified decision on a resolved thread whose last word is not a SOVA fix reply gets the one short reply (never
-    a re-resolve), so the fix is stated on the thread and the thread counts as verified for dismissal; until that
-    reply lands, a thread someone else closed does not. A declined decision on a thread SOVA closed as declined
-    (``declined``), or on a claim restating one, is handled as declined; any other declined or needs-input decision
-    is remaining work wherever the finding stands. ``reply_on_closed=False`` (the pipeline) writes nothing to a
-    resolved thread.
+    A verified decision on a resolved thread whose last word is not a SOVA fix reply gets the one short reply, never a
+    re-resolve: until it lands, a thread someone else closed does not count as verified for dismissal. A declined
+    decision on a thread SOVA closed as declined is handled as declined; any other declined or needs-input decision is
+    remaining work. ``reply_on_closed=False`` (the pipeline) writes nothing to a resolved thread.
     """
     declined = declined or _DeclinedThreads()
     open_refs = {f.ref for f in snapshot.findings}
@@ -3300,12 +3224,11 @@ async def dismiss_verified_reviews(
 ) -> DismissOutcome:
     """Dismiss the authorized bot reviews whose every finding, open or resolved, is verified.
 
-    An open finding needs a verified disposition. A resolved thread still belongs to its review: it is verified
-    only by a SOVA reply on it or its reviewer's own resolution (:func:`resolved_thread_evidence`), or by the
-    reply this call just posted on it (``replied``), never by a disposition alone; a thread a person closed with
-    no SOVA reply keeps the review, and so does any declined or needs-input decision. A summary entry follows the
-    finding it restates (:func:`verified_for_dismissal`), and every ``failed_refs`` finding keeps its review, as does
-    a ``pending`` one (a decision that no longer holds), which inherits no disposition from the finding it repeats.
+    An open finding needs a verified disposition. A resolved thread is verified only by a SOVA reply on it, its
+    reviewer's own resolution or the reply this call just posted (``replied``), never by a disposition alone: one a
+    person closed with no SOVA reply keeps the review, and so does any declined or needs-input decision. A summary entry
+    follows the finding it restates (:func:`verified_for_dismissal`). Every ``failed_refs`` finding keeps its review, as
+    does a ``pending`` one, which inherits no disposition from the finding it repeats.
     """
     effective = effective_dispositions(snapshot.findings, dispositions, pending)
     verified = {ref for ref, d in effective.items() if d.verified}

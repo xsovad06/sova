@@ -1,33 +1,22 @@
-"""Ratchet guard for six dashboard design-drift patterns (#1053).
+"""Ratchet guard for six dashboard design-drift patterns.
 
-Each pattern below is a hand-rolled copy of something the shared components now provide: a native `title=`
-tooltip (use `data-tooltip`), an arbitrary tiny font size, a raw stat card, a hex color literal (use a
-Catppuccin token or `sovaColor()`), a hand-written `fixed inset-0` modal shell (use the shared modal,
-`sovaModalOpen()`), and a browser-native `confirm()`, `alert()` or `prompt()` (use `sovaConfirm()` or
-`showToast()`). The migration issues (#1055, #1056, #1224) move templates onto the components; this guard makes
-sure the counts only shrink. #1224 brought the last two to zero, so their baselines are empty: any match fails.
+Each pattern is a hand-rolled copy of something the shared components provide: a native `title=` tooltip (use
+`data-tooltip`), an arbitrary tiny font size, a raw stat card, a hex color literal (a Catppuccin token or
+`sovaColor()`), a `fixed inset-0` modal shell (`sovaModalOpen()`), and a browser-native `confirm()`, `alert()` or
+`prompt()` (`sovaConfirm()`, `showToast()`).
 
-How the ratchet works:
-- `BASELINE` holds a count per pattern and file. A file over its baseline fails with the file, the pattern
-  and the line numbers. A file under its baseline fails too, telling the author to lower the baseline, so
-  freed headroom cannot be reused for a new violation. A file missing from `BASELINE` has a baseline of 0.
-- `ALLOWLIST` exempts a (pattern, file) pair outright, with a reason. Only a file that emits the component
-  markup belongs there; a file that merely has legacy markup, or that mixes a color table with other code,
-  does not. `EXEMPT_BLOCKS` exempts one delimited block of a file (the `SOVA_COLORS` fallback table in
-  `js/core/colors.js`) so a hex literal anywhere else in that file still counts.
-- Only first-party `.html` templates and `.js` files are scanned. Minified or vendored files (`*.min.js`,
-  `d3.min.js`) and the minified Tailwind bundle are skipped; `style.css` is a stylesheet and is not scanned.
+- `BASELINE` holds a count per pattern and file, 0 for a file it does not name. A file over it fails; one under it fails
+  too, until the author lowers the baseline, so freed headroom cannot hide a new violation.
+- `ALLOWLIST` exempts a (pattern, file) pair with a reason, only for a file that emits the component markup.
+  `EXEMPT_BLOCKS` exempts one delimited block of a file.
+- Only first-party `.html` templates and `.js` files are scanned, not minified or vendored ones or `style.css`.
 
-Detection is regex based and the false-positive handling is documented on each pattern below. Files are read
-as UTF-8 and the file list is sorted, so line endings, locale and directory order cannot change a count.
-For the `title_attr` pattern only, Jinja statements, expressions and comments are blanked out of `.html` files
-before matching (newlines are kept, so reported line numbers stay right): a macro keyword argument such as
-`card_header(title="x")` is not markup, though an `attrs={"title": x}` argument renders one and is matched on the
-raw text (`_RAW_PATTERNS`). The other patterns match the raw text, so a violation written
-inside a Jinja tag (`{% set c = '#f38ba8' %}`, `value_class='text-2xl font-bold'`) still counts.
+For `title_attr` only, Jinja tags are blanked out of `.html` files before matching: a macro argument such as
+`card_header(title="x")` is not markup. An `attrs={"title": x}` argument renders some and is matched on the raw text
+(`_RAW_PATTERNS`), as every other pattern is, so a violation inside a Jinja tag still counts.
 
-To re-seed after a deliberate scanner change, run `python3 -m tests.test_dashboard_design_drift_guard` and paste
-the output into `BASELINE`.
+To re-seed after a deliberate scanner change, run `python3 -m tests.test_dashboard_design_drift_guard` and paste the
+output into `BASELINE`.
 """
 
 from __future__ import annotations
@@ -44,14 +33,10 @@ SCAN_SUFFIXES = (".html", ".js")
 
 # Pattern name -> compiled regex. Each is matched per file after Jinja blocks are blanked out of templates.
 PATTERNS: dict[str, re.Pattern[str]] = {
-    # A native tooltip, in either form. The markup `title=` attribute: preceded by whitespace (so `data-title=`
-    # and `aria-label=` do not match, and neither does `<title>` or an object key `title:`), followed by a quote,
-    # an escaped quote (a JS string holding markup) or a `${` interpolation, the form JS template strings use.
-    # The DOM property assignment `el.title = x`: `document.title =` (the page title), `el.dataset.title =`
-    # (a data-title attribute) and a comparison (`el.title === x`) do not match.
-    # `el.title += x` counts as well, and so do `el['title'] = x`, `el.setAttribute('title', x)` and
-    # `Object.assign(el, {title: x})` (or the shorthand `{title}`). A component's `attrs` option carrying a `title`
-    # key is matched on the raw text, Jinja included: see _RAW_PATTERNS.
+    # A native tooltip: the markup `title=` attribute, preceded by whitespace (so not `data-title=`, `<title>` or an
+    # object key) and followed by a quote, an escaped quote or a `${`; or the DOM forms `el.title =`, `el.title +=`,
+    # `el['title'] =`, `setAttribute('title', x)` and `Object.assign(el, {title: x})`. `document.title =`,
+    # `el.dataset.title =` and a comparison do not match. An `attrs` option with a `title` key: see _RAW_PATTERNS.
     "title_attr": re.compile(
         r"(?<=\s)title=(?:[\"'\\]|\$\{)"
         r"|(?<!document)(?<!dataset)\.title\s*\+?=(?!=)"
@@ -70,11 +55,9 @@ PATTERNS: dict[str, re.Pattern[str]] = {
     "hex_color": re.compile(r"(?<![\w&])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b"),
     # The hand-written modal overlay shell. #1224 owns the modal component; this only counts the shells.
     "modal_shell": re.compile(r"\b(?:fixed inset-0|inset-0 fixed)\b"),
-    # A browser-native dialog call: bare, on a global object (`window.`, `globalThis.`, `self.`, `top.`,
-    # `parent.`, `opener.`, each also with `?.`), or by bracket access (`window['confirm'](`), with optional
-    # whitespace before the `(`. The lookbehind skips a method of the same name on another object
-    # (`flow.confirm(`) and longer names (`sovaConfirm(`). Because whitespace is allowed before the `(`, prose
-    # such as "prompt (optional)" in a template trips it: reword the prose.
+    # A browser-native dialog call: bare, on a global object (also with `?.`) or by bracket access, with optional
+    # whitespace before the `(`. The lookbehind skips a method on another object (`flow.confirm(`) and longer names
+    # (`sovaConfirm(`). Prose such as "prompt (optional)" in a template trips it: reword the prose.
     "native_dialog": re.compile(
         r"(?<![\w.$])(?:(?:window|globalThis|self|top|parent|opener)\s*(?:(?:\?\.|\.)\s*(?:confirm|alert|prompt)"
         r"|\[\s*[\"'`](?:confirm|alert|prompt)[\"'`]\s*\])|(?:confirm|alert|prompt))\s*\("
@@ -102,16 +85,12 @@ EXEMPT_BLOCKS: dict[tuple[str, str], tuple[str, str, str]] = {
     ),
 }
 
-# pattern -> spans blanked before that pattern is matched, so only the span is exempt and the rest of its line and
-# file still counts. A page heading's opening tag (`<h1 class="text-2xl font-bold">Fleet</h1>`) and the markdown
-# renderer's heading-class literal (`token.depth === 1 ? 'text-xl font-bold ...'` in core/markdown.js) share the stat
-# number's classes. Only a heading whose content is literal words is exempt: one holding an expression, a JS
-# concatenation or nothing for a script to fill (`<h3 class="text-2xl font-bold">{{ total }}</h3>`), or one carrying a
-# `sova-stat` class, is a stat value written as a heading, and still counts.
-# A heading must close at its own level, and a `Loading...` placeholder a script replaces is not literal words.
-# The renderer literal is exempt only while it holds classes and no markup.
-# For `title_attr`, an `<iframe>` or `<svg>` opening tag is blanked: its `title` is the accessible name, not a
-# tooltip.
+# pattern -> spans blanked before that pattern is matched; the rest of the line still counts. A page heading's opening
+# tag and the markdown renderer's heading-class literal (core/markdown.js) share the stat number's classes. Only a
+# heading whose content is literal words and that closes at its own level is exempt: one with an expression, a JS
+# concatenation, nothing, a `Loading...` placeholder or a `sova-stat` class is a stat value. The renderer literal is
+# exempt only while it holds classes and no markup. For `title_attr`, an `<iframe>` or `<svg>` title is the accessible
+# name, not a tooltip.
 _EXEMPT_SPANS: dict[str, re.Pattern[str]] = {
     "title_attr": re.compile(r"<(?:iframe|svg)\b[^>]*>"),
     "raw_stat_card": re.compile(
@@ -120,10 +99,8 @@ _EXEMPT_SPANS: dict[str, re.Pattern[str]] = {
     ),
 }
 
-# pattern -> a further regex matched on the text before Jinja is blanked, so a match inside a Jinja tag counts.
-# A component's `attrs` option with a `title` key (`btn("Go", attrs={"title": t})`,
-# `sovaBtn('Go', {attrs: {title: t}})`) renders a native `title=` attribute; `data-title` and `aria-label` keys do
-# not match.
+# pattern -> a further regex matched before Jinja is blanked, so a match inside a Jinja tag counts: a component's
+# `attrs` option with a `title` key renders a native `title=` attribute.
 _RAW_PATTERNS: dict[str, re.Pattern[str]] = {
     "title_attr": re.compile(r"\battrs\s*[:=]\s*\{[^{}]*?(?<=[{,\s])[\"']?title[\"']?\s*:"),
 }

@@ -1,14 +1,14 @@
 """Resolve a managed project's conventional-commit types and scopes.
 
-SOVA's own lists apply only to the SOVA repository; the ``commit.types`` and ``commit.scopes`` field defaults are
-neutral, so for any other project a key no layer sets is resolved per project. The resolution order is:
+SOVA's own lists apply only to the SOVA repository; for any other project a ``commit.types`` or ``commit.scopes`` key no
+layer sets is resolved here, each list on its own:
 
 1. SOVA's own lists, only when the project is the SOVA repository.
 2. The ``Valid types:`` / ``Valid scopes:`` line in the project's AGENTS.md, then CLAUDE.md.
 3. The ``type(scope):`` subjects in recent ``git log``.
 
-Each list resolves independently. This module never reads or writes the settings database: the loader
-decides which keys are unset and persists the result (``sova/config/loader.py``).
+This module never reads or writes the settings database: the loader decides which keys are unset and persists the
+result.
 """
 
 from __future__ import annotations
@@ -36,11 +36,9 @@ from sova.utils.shell import ShellResult, run_sync
 
 log = get_logger(component="config.commit_lists")
 
-# Where a resolved list came from. "unresolved" means git history could not be read and nothing
-# else supplied the list: the value is the fallback, but nobody looked at the project's own history.
-# "empty" means the history was read but holds too little to derive from (no commits, or fewer than
-# MIN_CONVENTIONAL_SUBJECTS conventional ones): also the fallback, but a guess made with no evidence, so it is
-# never persisted and the list keeps resolving until there is enough history to derive from.
+# Where a resolved list came from. Two values are the fallback without evidence, so the list keeps resolving:
+# "unresolved" (git history could not be read) and "empty" (it was read but holds no commits, or fewer than
+# MIN_CONVENTIONAL_SUBJECTS conventional ones). The loader stores only "docs" and "git" lists.
 Kind = Literal["types", "scopes"]
 Source = Literal["sova", "docs", "git", "fallback", "empty", "unresolved"]
 
@@ -168,12 +166,10 @@ def _has_git_ancestor(project_dir: Path) -> bool:
 def _git_subjects(project_dir: Path) -> list[str] | None:
     """The last commit subjects, or None when git history could not be read (an empty history is ``[]``).
 
-    Git finds the enclosing repository itself, so a project in a subdirectory of a repository (a monorepo
-    package) reads the whole history; a directory with no ``.git`` above it is unresolved without running git.
-    "No repository" and "no commits" are told apart by exit status (``rev-parse``), never by git's localized
-    stderr text. An enclosing repository that tracks nothing under the project directory (a dotfiles repository
-    in ``$HOME``, one that ignores the directory) is not the project's history: unresolved. Commits by a bot
-    (author ending ``[bot]``: Dependabot, Renovate) are left out, as they are not the project's own convention.
+    Git finds the enclosing repository, so a monorepo package reads the whole history; a repository that tracks nothing
+    under the project directory (a dotfiles repository in ``$HOME``) is not the project's history: None. "No repository"
+    and "no commits" are told apart by exit status, never by git's localized stderr. Commits by a bot (author ending
+    ``[bot]``) are left out: they are not the project's own convention.
     """
     if not _has_git_ancestor(project_dir):
         return None
@@ -228,10 +224,9 @@ def _conventional_matches(subjects: list[str]) -> list[tuple[str, str | None]]:
 def derive_from_subjects(subjects: list[str]) -> dict[Kind, list[str]]:
     """Types and scopes used by the ``type(scope):`` subjects, most frequent first.
 
-    A trailing ``(#N)`` is ignored, a revert is skipped, and a scope must appear at least
-    ``MIN_SCOPE_OCCURRENCES`` times so a typo is not adopted. Scopes are ranked by their use outside
-    chore, build and ci subjects first, so a dependency-bump scope (``chore(deps)``) never leads the list:
-    the first scope is the fallback for a change no path places.
+    A trailing ``(#N)`` is ignored, a revert is skipped, and a scope must appear at least ``MIN_SCOPE_OCCURRENCES``
+    times, so a typo is not adopted. Scopes are ranked by their use outside chore, build and ci first, so
+    ``chore(deps)`` never leads the list: the first scope is the fallback for a change no path places.
     """
     types: Counter[str] = Counter()
     scopes: Counter[str] = Counter()
@@ -284,12 +279,10 @@ def resolve_commit_lists(project_dir: Path, kinds: tuple[Kind, ...] = ("types", 
     return resolved
 
 
-# `load_config()` resolves an unset list on every uncached load, and the git call is synchronous, so the
-# result is kept for a while per project. The entry carries the docs' mtimes, so an edited AGENTS.md or CLAUDE.md
-# is seen at once; new commits are seen after the TTL, or at once through `clear_resolution_cache()`
-# (`invalidate_config_cache()` calls it). `persist_commit_lists()` and `sova doctor` never use it. The key is
-# `(project_dir, kinds)` and the stamp is compared, so an edited doc replaces its entry instead of adding one.
-# `load_config()` adds `docs_stamp()` to its own cache fingerprint, so the config cache sees an edit too.
+# `load_config()` resolves an unset list on every uncached load and the git call is synchronous, so the result is kept
+# per project. The stamp holds the docs' mtimes: an edited AGENTS.md or CLAUDE.md is seen at once, new commits after the
+# TTL or through `clear_resolution_cache()`. `persist_commit_lists()` and `sova doctor` never use it. `load_config()`
+# adds `docs_stamp()` to its own fingerprint, so the config cache sees an edit too.
 _RESOLUTION_TTL_S = 60.0
 _resolution_cache: dict[
     tuple[str, tuple[Kind, ...]], tuple[float, tuple[int | None, ...], dict[Kind, ResolvedList]]

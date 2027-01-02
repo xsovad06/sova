@@ -47,17 +47,12 @@ class UpdateResult:
     updated: int = 0
     skipped: int = 0
     conflicts: list[str] = field(default_factory=list)
-    # A manifest-tracked path whose source entry is gone entirely (see
-    # ``_update_files()``): either a file-less entry dropped on any sync that
-    # passes ``canonical_names``, or, under ``prune_stale``, a file deleted
-    # because its on-disk content still matched the last-installed hash.
+    # Manifest entries whose source is gone: dropped because the file is gone too, or, under ``prune_stale``, deleted
+    # because the file was still as installed (see ``_update_files()``).
     removed: list[str] = field(default_factory=list)
     updated_files: list[str] = field(default_factory=list)
-    # True when ``.sova-manifest.json`` itself was rewritten. A manifest repair
-    # (adopting an already-canonical file, or refreshing a stale recorded hash)
-    # counts as ``skipped`` and writes no command file, yet still dirties the
-    # target's working tree, so an event reporting only ``updated``/``files``
-    # would read as a pure no-op (issue #1139).
+    # True when ``.sova-manifest.json`` itself was rewritten. A manifest repair counts as ``skipped`` and writes no
+    # command file, yet it dirties the target's working tree.
     manifest_written: bool = False
 
 
@@ -68,17 +63,11 @@ class DiffResult:
     changed: list[str] = field(default_factory=list)
     new: list[str] = field(default_factory=list)
     removed: list[str] = field(default_factory=list)
-    # Rendered canonical content for every entry in `changed`/`new`, keyed by
-    # filename. Populated as a byproduct of the hash comparison this function
-    # already performs, so callers that need the content for display (e.g. the
-    # settings review modal) don't have to read and render the file a second
-    # time.
+    # Rendered canonical content of every `changed`/`new` entry by filename, so a caller that displays it (the settings
+    # review modal) need not render it again.
     rendered: dict[str, str] = field(default_factory=dict)
-    # Every filename whose rendered hash was compared with the manifest and
-    # matched. A source file that could not be read is skipped and appears in
-    # none of `changed`/`new`/`unchanged`, so "absent from changed and new"
-    # alone cannot tell "matches" from "was never compared"; a caller that
-    # must have positive evidence of a match checks this list.
+    # Filenames compared and found matching. An unreadable source is in none of the lists, so a caller that needs
+    # positive evidence of a match reads this one.
     unchanged: list[str] = field(default_factory=list)
 
 
@@ -123,11 +112,8 @@ class ListResult:
 def _log_install(event: str, target_dir: Path, result: InstallResult) -> None:
     """Log one structured event naming every file an install wrote.
 
-    ``result.skipped`` here is always an upfront exclusion count (an install
-    never examines-then-skips a file the way an update does), so it is
-    reported as ``filtered`` to stay directly comparable with
-    ``_log_update()``'s ``filtered`` field, and ``skipped`` is a literal 0
-    since that population doesn't exist on the install side.
+    An install's ``result.skipped`` counts only files excluded upfront, so it is reported as ``filtered``, comparable
+    with ``_log_update()``'s field.
     """
     log.info(
         event,
@@ -142,12 +128,8 @@ def _log_install(event: str, target_dir: Path, result: InstallResult) -> None:
 def _log_update(event: str, target_dir: Path, result: UpdateResult, *, filtered: int = 0) -> None:
     """Log one structured event naming every file an update wrote, conflicted on, or pruned.
 
-    ``result.skipped`` conflates two different populations for commands: files
-    excluded upfront by the runtime adapter or ``include_autonomous`` (never
-    examined), and files ``_update_files()`` examined but found unchanged or
-    adopted as managed. ``filtered`` carries the former as its own field so a
-    log line can distinguish "excluded before inspection" from "inspected and
-    found current" instead of folding both into one ``skipped`` count.
+    ``result.skipped`` mixes files never examined (excluded by the runtime adapter or ``include_autonomous``) with files
+    found current; ``filtered`` reports the first group on its own.
     """
     log.info(
         event,
@@ -164,14 +146,9 @@ def _log_update(event: str, target_dir: Path, result: UpdateResult, *, filtered:
 
 
 def _render_workflow_references(content: str, workflow_names: list[str] | None) -> str:
-    """Rewrite a `name` workflow cross-reference back to Claude's `/name` slash syntax.
+    """Rewrite a `name` workflow cross-reference back to Claude's `/name` slash syntax, in prose lines only.
 
-    ``workflow_names`` is ``None`` for every non-command target (guidelines,
-    skills): only the commands_dir() render path needs this, since Claude's
-    actual slash-command mechanics belong there, not baked into a generic
-    helper every caller pays for. Scoped to prose lines the same way the
-    Codex-side equivalent is (``sova.commands.skill_render``), so a reference
-    inside a shell fence is left untouched.
+    ``workflow_names`` is ``None`` for guidelines and skills, which need no slash syntax.
     """
     if not workflow_names:
         return content
@@ -185,20 +162,10 @@ def _render_workflow_references(content: str, workflow_names: list[str] | None) 
 
 
 def _write_rendered(target_dir: Path, target_path: Path, rendered: str) -> None:
-    """Write *rendered* into *target_dir* at *target_path*, never through a symlink.
+    """Write *rendered* to *target_path* inside *target_dir*, replacing a symlink instead of writing through it.
 
-    ``Path.write_text`` follows symlinks, so an installed entry that is a symlink
-    sent the render to the link's target instead of into the target directory.
-    Projects do symlink commands to share them (see ``_copy2_skip_identical`` in
-    ``sova/git/worktree.py``, which documents a command "kept in sync across
-    projects via a symlink into ``~/.claude/commands``"), and those shared files
-    were silently overwritten by any install or sync, with the symlink left in
-    place pointing at corrupted content and the manifest recording success.
-
-    Unlinking first guarantees the write lands inside the target directory. The
-    entry becomes a regular file, so the sharing is undone rather than honoured;
-    that is logged, since the alternative is destroying a file the caller never
-    named. Issue #1094.
+    Projects symlink commands to share them, and a write through the link would overwrite the shared file. The entry
+    becomes a regular file, which is logged (docs/architecture/command-sync-no-symlink-writes.md).
     """
     if target_path.is_symlink():
         try:
@@ -208,31 +175,20 @@ def _write_rendered(target_dir: Path, target_path: Path, rendered: str) -> None:
         log.warning("commands.symlink_replaced", path=str(target_path), pointed_at=str(resolved))
         target_path.unlink()
 
-    # Enforce the containment this function exists to guarantee, rather than
-    # leaving it as an assumption about the callers. Checked after the unlink so
-    # the literal destination is validated, not a symlink's target. A filename
-    # here is always a single path component from a directory listing, so a
-    # violation means a collector was changed to emit a traversal; that is a
-    # programming error and must fail loudly rather than skip the file and leave
-    # the manifest recording a hash for something never written. Mirrors the
-    # is_relative_to guard in _copy_worktree_files (sova/git/worktree.py).
+    # Checked after the unlink, so the destination itself is validated and not a symlink's target. A violation means a
+    # collector emits a traversal: that must fail loudly, or the manifest would record a hash for something never
+    # written.
     base = target_dir.resolve()
     destination = target_path.resolve()
     if destination != base and not destination.is_relative_to(base):
         log.error("commands.write.path_traversal", path=str(target_path), base=str(base))
         raise ValueError(f"refusing to write outside {base}: {target_path}")
 
-    # Write through the validated path rather than the original argument, so the
-    # check above and the use below are the same variable.
+    # Write through the validated path, so the check above and the use below are the same variable.
     #
     # NOSONAR: S2083 flags this as path traversal because `rendered` (the command
-    # body) is tainted, not the destination. Sonar's own flow names `rendered` as
-    # the malicious value, and it reaches this call as file *content*, never as a
-    # path segment. The destination is a single path component from a directory
-    # listing, joined to an operator-chosen target directory and checked against
-    # it by is_relative_to() immediately above, so writing tainted payload bytes
-    # to it cannot traverse paths. Same reasoning and same rule as the marker in
-    # sova/utils/mcp_config.py.
+    # body) is tainted, not the destination: it reaches this call as file *content*, never as a path segment. Same rule
+    # as the marker in sova/utils/mcp_config.py.
     destination.write_text(rendered, encoding="utf-8")  # NOSONAR
 
 
@@ -246,12 +202,8 @@ def _install_files(
 ) -> InstallResult:
     """Render and install source files into a target directory with manifest tracking.
 
-    ``result``, when given, is mutated in place and also returned, so a
-    caller can hold a reference to it before calling and still see every file
-    written so far if this function raises partway through the loop (e.g. a
-    non-UTF-8 canonical source, or a path-traversal write). Without this, a
-    caller's own exception handling would lose the very "what already
-    happened" information it needs to log accurately.
+    ``result``, when given, is mutated in place, so the caller still sees every file written so far if this raises
+    partway (a non-UTF-8 source, a path traversal).
     """
     if result is None:
         result = InstallResult()
@@ -292,15 +244,9 @@ def _log_overwrite(target_dir: Path, filename: str, old_hash: str | None, new_ha
 def _manifest_key_inside(target_dir: Path, filename: str) -> bool:
     """Whether manifest key *filename* names a path inside *target_dir*.
 
-    ``.sova-manifest.json`` lives in directories projects commit to git, so a
-    cloned repository controls its keys. The retired-entry passes in
-    ``_update_files()`` stat and unlink ``target_dir / filename`` for keys no
-    canonical source vouches for, and a key such as ``../../some/file`` with
-    that file's hash would otherwise delete a file outside the managed
-    directory. A key is accepted only when it is relative, has no ``..``
-    component, and its parent directory resolves inside ``target_dir``. The
-    final component is not resolved, so a symlinked entry is judged by where
-    it sits, not by where it points (unlinking it removes only the link).
+    A cloned repository controls the keys of its committed ``.sova-manifest.json``, and ``_update_files()`` unlinks
+    retired ones: a key such as ``../../some/file`` would delete a file elsewhere. The final component is not resolved,
+    so a symlinked entry is judged by where it sits (unlinking it removes only the link).
     """
     key = Path(filename)
     if not filename or key.is_absolute() or ".." in key.parts:
@@ -328,46 +274,19 @@ def _update_files(
 ) -> UpdateResult:
     """Incrementally update installed files with conflict detection.
 
-    ``result``, when given, is mutated in place and also returned, so a
-    caller can hold a reference to it before calling and still see every
-    file updated, conflicted, or pruned so far if this function raises
-    partway through the loop (e.g. a non-UTF-8 canonical source, or a
-    path-traversal write). Without this, a caller's own exception handling
-    would lose the very "what already happened" information it needs to log
-    accurately.
+    ``result``, when given, is mutated in place, so the caller still sees what was done so far if this raises partway.
 
-    ``filenames``, when not ``None``, restricts the update to that explicit
-    subset of ``source_files`` (an empty list means "update nothing").
+    ``filenames``, when not ``None``, restricts the update to that subset (an empty list updates nothing).
 
-    ``prune_stale``, only honored when ``filenames`` is ``None`` (a
-    caller-restricted subset is never the full canonical set, so it must
-    never be read as "everything else is gone"), additionally removes any
-    manifest entry absent from ``source_files`` entirely. This covers a
-    source renamed or retired out from under an existing install (e.g. a
-    standalone skill losing its ``sova-`` prefix, issue #1136): without it,
-    the old installed path survives forever alongside the new one, since the
-    main loop above only ever touches filenames it was actually given. Only
-    a ``managed`` entry whose on-disk content still matches the recorded
-    hash is removed unconditionally; a locally-modified managed entry is
-    reported via ``result.conflicts`` instead (same list the main loop above
-    already uses for "needs a human") unless ``force=True``, in which case
-    the explicit override is read as the user asking for the retired copy
-    to go regardless of the local edit. An unmanaged entry is never touched
-    at all, so project-owned content can't be silently deleted no matter
-    what ``force`` is. ``prune_force``, when not ``None``, replaces ``force``
-    for that one decision, so a caller can force-overwrite current files
-    while still only reporting a locally-modified retired one.
+    ``prune_stale``, ignored when ``filenames`` is given (a subset says nothing about the rest), also removes every
+    managed manifest entry absent from ``source_files``. A locally modified one is reported in ``result.conflicts`` and
+    removed only with ``force``, or with ``prune_force``, which replaces ``force`` for this decision when not ``None``.
+    An unmanaged entry is never touched.
 
-    ``canonical_names``, when given, is the caller's complete, un-narrowed
-    set of canonical names (``source_files`` may already be narrowed by
-    ``include_autonomous`` and ``filenames``, so it cannot stand in for it).
-    It replaces the names of ``source_files`` as the prune set, and also
-    enables a drop pass on every non-empty sync, selective ones included: a
-    managed entry absent from ``canonical_names`` whose file is also gone
-    from ``target_dir`` is removed from the manifest. That pass deletes no
-    file, so it needs no ``prune_stale`` opt-in (issue #1350). Both passes
-    skip a manifest key that does not name a path inside ``target_dir`` (see
-    ``_manifest_key_inside()``).
+    ``canonical_names`` is the caller's complete set of canonical names, since ``source_files`` may already be narrowed.
+    It replaces ``source_files`` as the prune set and, on every non-empty sync, drops a managed entry that is neither in
+    it nor on disk; that deletes no file, so it needs no ``prune_stale``. Both passes skip a key outside ``target_dir``
+    (see ``_manifest_key_inside()``).
     """
     if result is None:
         result = UpdateResult()
@@ -410,28 +329,20 @@ def _update_files(
         manifest_entry = working.commands.get(filename)
 
         if manifest_entry is None:
-            # No manifest entry means SOVA never installed this filename here,
-            # which includes the "no manifest at all yet" case (a target
-            # directory that pre-dates SOVA managing it, e.g. a hand-authored
-            # tree a runtime adapter mirrors into, or whose manifest was
-            # deleted/corrupted after a prior install).
+            # SOVA never installed this filename here, or the manifest was lost after an install.
             if target_path.is_file():
                 local_text = read_text_or_none(target_path)
                 installed_hash = file_hash(local_text) if local_text is not None else None
                 if installed_hash == new_hash:
-                    # Content already matches canonical: this is recovery after a
-                    # missing manifest entry, not unmanaged content. Adopt it as
-                    # managed rather than reporting a conflict that --force would
-                    # be needed to clear, since --force here would also overwrite
-                    # the genuinely divergent, unmanaged case just below.
+                    # Already canonical: recovery after a missing manifest entry. Adopt it instead of reporting a
+                    # conflict that only --force could clear, since --force would also overwrite the divergent case just
+                    # below.
                     working.commands[filename] = ManifestEntry(hash=new_hash, managed=True)
                     manifest_dirty = True
                     result.skipped += 1
                     continue
-                # Genuinely divergent (or unreadable) pre-existing content is
-                # therefore unmanaged content, not a stale install, and must not
-                # be silently overwritten; only a genuinely missing path is safe
-                # to write without asking.
+                # Divergent or unreadable content is the project's own, not a stale install: never overwrite it without
+                # --force.
                 if not force:
                     result.conflicts.append(filename)
                     continue
@@ -445,15 +356,9 @@ def _update_files(
             continue
 
         if not force and manifest_entry.hash == new_hash:
-            # Canonical hasn't changed since the manifest was last written, and this
-            # isn't a forced (explicitly selected) sync: nothing to update, and
-            # nothing to repair (the manifest already reflects canonical). Checked
-            # before touching the local file at all, so a 'Sync All' (force=False)
-            # only reads/hashes local files whose canonical source actually changed,
-            # matching the pre-repair fast path. A forced sync (the review-modal's
-            # selective restore of a locally-modified or locally-deleted file) still
-            # needs to check local drift even when canonical is unchanged, since
-            # force means "restore this file" regardless of whether canonical moved.
+            # Canonical hasn't changed since the manifest was written. Checked before the local file is touched, so a
+            # 'Sync All' reads only files whose source changed. A forced sync goes on: it restores a locally edited or
+            # deleted file even when canonical is unchanged.
             result.skipped += 1
             continue
 
@@ -462,11 +367,8 @@ def _update_files(
         installed_hash = file_hash(local_text) if local_text is not None else None
 
         if installed_hash == new_hash:
-            # Local file already matches the new canonical content (e.g. the user
-            # applied the upstream change by hand, or there's no local drift for
-            # this forced sync to restore): nothing to write, but repair the stale
-            # manifest hash so a future non-force sync doesn't derive a false
-            # conflict from it.
+            # The local file already matches canonical, so only a stale manifest hash needs repair: a later non-force
+            # sync would derive a false conflict from it.
             if working.records_hashes and manifest_entry.hash != new_hash:
                 working.commands[filename] = ManifestEntry(hash=new_hash, managed=True)
                 manifest_dirty = True
@@ -514,10 +416,8 @@ def _update_files(
             local_text = read_text_or_none(target_path)
             local_hash = file_hash(local_text) if local_text is not None else None
             if (local_hash is None or local_hash != entry.hash) and not delete_edited:
-                # An explicit --force is the user asking for the retired copy to go even
-                # though it was locally modified; without it, a locally-modified retired
-                # entry is reported exactly like any other conflict above, rather than
-                # being silently kept forever with no way to clear it.
+                # Reported like any other conflict, so a locally modified retired copy is not kept forever with no way
+                # to clear it: an explicit --force deletes it.
                 result.conflicts.append(filename)
                 continue
             try:
@@ -567,11 +467,9 @@ def canonical_command_names(canonical_dir: Path, adapter: RuntimeAdapter | None 
 def render_canonical_command(canonical_dir: Path, filename: str, cfg: ProjectConfig) -> str:
     """One canonical command rendered exactly as an install or sync writes it into ``.claude/commands/``.
 
-    The same two passes as :func:`_install_files` (workflow references back to
-    Claude's slash syntax, then the project's template variables), so a recipe
-    inlined into a prompt matches, byte for byte, the copy a sync would install.
-    Raises ``FileNotFoundError`` when ``canonical_dir`` has no such file, and
-    ``OSError`` or ``UnicodeDecodeError`` when it cannot be read.
+    The same two passes as :func:`_install_files`, so a recipe inlined into a prompt matches an installed copy byte for
+    byte. Raises ``FileNotFoundError`` when ``canonical_dir`` has no such file, and ``OSError`` or
+    ``UnicodeDecodeError`` when it cannot be read.
     """
     source_path = canonical_dir / filename
     if not source_path.is_file():
@@ -632,21 +530,12 @@ def update_commands(
 ) -> UpdateResult:
     """Update installed commands incrementally.
 
-    ``filenames``, when not ``None``, restricts the update to that explicit
-    subset of discovered commands (an empty list means "update nothing").
-    ``adapter``, when given, additionally restricts the update to commands
-    whose frontmatter ``runtimes`` list (if any) names that adapter's runtime.
+    ``filenames`` restricts the update to that subset (an empty list updates nothing), and ``adapter`` to commands its
+    runtime supports. ``prune_stale`` and ``prune_force`` are ``_update_files()``'s; only a full sync should prune.
 
-    Every sync drops a managed manifest entry that is gone from both the
-    canonical set and the project. ``prune_stale`` additionally deletes a
-    retired command whose content still matches its recorded hash (see
-    ``_update_files()``); only a full sync should opt in. Both use the
-    runtime-supported commands before the ``include_autonomous`` filter, so
-    a sync without autonomous commands never prunes installed ones, and both
-    are disabled when no discovered command is supported by ``adapter`` (a
-    missing source, or one whose commands all target another runtime), so
-    that never reads as "everything was retired". ``prune_force`` is passed
-    through to ``_update_files()``.
+    Pruning and the manifest drop compare with the runtime-supported commands before the ``include_autonomous`` filter,
+    so a sync without autonomous commands never prunes installed ones. Both are off when no command is supported (a
+    missing source): that must not read as "everything was retired".
     """
     commands = discover(canonical_dir)
     supports = _runtime_filter(adapter)
@@ -707,11 +596,8 @@ def _diff_files(
 
         content = read_text_or_none(source_path)
         if content is None:
-            # An unreadable canonical file (corrupted install, bad checkout, a
-            # non-UTF-8 edit) must not abort the whole diff. Skip it: it's
-            # already in canonical_names, so it won't be misreported as
-            # "removed" either. It simply doesn't appear as changed/new until
-            # it becomes readable again.
+            # One unreadable canonical file must not abort the whole diff. It is already in canonical_names, so it is
+            # not misreported as "removed" either.
             log.warning("commands.diff.unreadable_canonical_file", filename=filename)
             continue
 
@@ -782,10 +668,7 @@ def _reverse_diff_files(
         if not canonical_removed:
             raw_canonical = read_text_or_none(canonical_path)
             if raw_canonical is None:
-                # An unreadable canonical file degrades the same way a removed
-                # one does: there's nothing to diff it against, so treat it as
-                # "removed" rather than letting the exception abort the whole
-                # reverse diff.
+                # Nothing to diff against, so it counts as removed instead of aborting the whole reverse diff.
                 log.warning("commands.reverse_diff.unreadable_canonical_file", filename=filename)
                 canonical_removed = True
             else:
@@ -828,12 +711,8 @@ def diff_commands(
 ) -> DiffResult:
     """Show what changed between canonical source and installed commands.
 
-    ``adapter``, when given, restricts the comparison to commands whose
-    frontmatter ``runtimes`` list (if any) names that adapter's runtime,
-    matching the same restriction ``update_commands()``/``install_commands()``
-    apply. Without it, a command installed only for a different runtime (e.g.
-    Codex-only) would be reported as "new" against a Claude Code target it
-    was never meant to reach.
+    ``adapter`` restricts the comparison to commands its runtime supports, as an install or update does: a Codex-only
+    command would otherwise read as "new" for a Claude Code target.
     """
     commands = discover(canonical_dir)
     supports = _runtime_filter(adapter)
@@ -921,10 +800,7 @@ def update_guidelines(
 ) -> UpdateResult:
     """Update installed guidelines incrementally.
 
-    ``filenames``, when not ``None``, restricts the update to that explicit
-    subset of collected guidelines (an empty list means "update nothing").
-    Retired guidelines are dropped or pruned as ``update_commands()``
-    describes; an empty ``guidelines_dir`` returns before either runs.
+    ``filenames`` and pruning work as in ``update_commands()``; an empty ``guidelines_dir`` returns before either.
     """
     files = _collect_guidelines(guidelines_dir)
     if not files:
@@ -952,12 +828,7 @@ def update_guidelines(
 def _collect_skills(skills_dir: Path) -> list[tuple[str, Path]]:
     """Collect SKILL.md files from subdirectories of a skills directory.
 
-    No prefixing: a runtime that needs a collision-safe target (e.g.
-    Codex's ``.agents/skills/``, which pre-existing hand-authored content
-    under plain names already occupies) handles that upstream of this
-    function, in ``materialize_combined_skill_sources()``, which bakes the
-    prefix directly into the scratch directory it hands this one (issue
-    #1136).
+    No prefixing here: ``materialize_combined_skill_sources()`` has done it for a runtime that needs it.
     """
     if not skills_dir.is_dir():
         return []
@@ -997,21 +868,11 @@ def update_skills(
 ) -> UpdateResult:
     """Update installed skills incrementally.
 
-    ``prune_stale`` removes any manifest entry absent from ``skills_dir``
-    entirely (see ``_update_files()``), so the caller is responsible for
-    guaranteeing ``skills_dir`` is a trustworthy, *complete* enumeration of
-    everything that should exist at ``target_dir`` before opting in:
-    whatever name is missing from it is read as "retired" and deleted,
-    with no way for this function to tell "genuinely retired" apart from
-    "the caller's own source enumeration silently came up short." It
-    defaults to off, and only ``sova.agents.sync.sync_runtime_skills()``
-    opts in today. A runtime-support filter narrowing ``skills_dir`` is an
-    intended, desirable prune trigger there (a command that stops
-    supporting the runtime should be removed); an enumeration that fails
-    open to an empty or partial view because its own source directory is
-    missing or unreadable is not, which is exactly why that caller only
-    passes ``prune_stale=True`` after confirming its canonical commands
-    directory actually resolved (see its own docstring, issue #1136).
+    ``prune_stale`` deletes every managed skill absent from ``skills_dir`` (a locally modified one is kept and reported
+    as a conflict without ``force``, see ``_update_files()``), so opt in only when ``skills_dir`` is known to be
+    complete: this function cannot tell a retired skill from an enumeration that came up short.
+    ``sova.agents.sync.sync_runtime_skills()``, the one caller that opts in, first confirms that its canonical commands
+    directory resolved.
     """
     files = _collect_skills(skills_dir)
     if not files:
@@ -1040,15 +901,10 @@ def reverse_diff_skills(skills_dir: Path, target_dir: Path, cfg: ProjectConfig) 
 
 
 def find_skill_debris(target_dir: Path) -> dict[str, list[str]]:
-    """Leftover sibling files inside a SOVA-managed skill directory, keyed by skill name.
+    """Leftover files beside ``SKILL.md`` in a SOVA-managed skill directory, keyed by skill name.
 
-    A skill installs exactly one file, ``SKILL.md`` (see ``_collect_skills()``);
-    anything else sitting alongside it is content orphaned by a prior on-disk
-    layout (e.g. a three-file ``README.md``/``design-standards.md`` shape
-    folded into a single ``SKILL.md``, issue #1136) that neither the manifest
-    nor any installer ever cleans up on its own. Scoped to manifest-tracked
-    (``managed: true``) skill directories only, so project-owned content
-    sharing the same parent directory is never reported.
+    A skill installs only ``SKILL.md``; anything else is left from an older layout, and no installer removes it.
+    Unmanaged skill directories are never reported.
     """
     manifest = read_manifest(target_dir)
     if manifest is None:

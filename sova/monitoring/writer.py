@@ -86,18 +86,13 @@ class ResourceWriter:
 
         insert_task = asyncio.ensure_future(self._insert(records))
         try:
-            # Shielded: cancellation must never abandon an in-flight transaction.
-            # An agent exit cancels this task, and a connection dropped between
-            # INSERT and COMMIT keeps SQLite's write lock forever, which bricks
-            # the whole project database for every other writer.
+            # Shielded: an agent exit cancels this task, and a connection dropped between INSERT and COMMIT keeps
+            # SQLite's write lock forever, which blocks every other writer of the project.
             await asyncio.shield(insert_task)
         except asyncio.CancelledError:
-            # Two different cancellations reach here and need opposite handling.
-            # If our own task was cancelled (an agent exiting), the shielded
-            # insert keeps running to completion, so re-buffering would
-            # duplicate the rows it is about to commit. If the insert itself
-            # was cancelled before writing, nothing landed and the samples must
-            # be kept. task.cancelling() tells the two apart.
+            # Our own task was cancelled (an agent exiting): the shielded insert runs to completion, so re-buffering
+            # would duplicate its rows. The insert itself was cancelled: nothing was written and the samples must be
+            # kept. task.cancelling() tells the two apart.
             task = asyncio.current_task()
             if task is None or task.cancelling() == 0:
                 self._buffer = samples_to_flush + self._buffer

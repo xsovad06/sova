@@ -1,12 +1,8 @@
-"""The checked-in tailwind.min.css must be exactly what `make css` builds from today's templates (#1388).
+"""The checked-in tailwind.min.css must be exactly what `make css` builds from today's templates.
 
-The bundle is rebuilt by hand, so a template class added without `make css` renders unstyled with no
-error anywhere. This runs the Makefile's own `css` recipe into a temporary file (`TAILWIND_OUT`), so the
-test and `make css` cannot build different bundles, and compares byte for byte (modulo trailing
-whitespace). It needs node, and npx fetches the package on a cold cache, so locally it skips when node is
-missing or npx cannot run the build at all; a build that runs and differs fails. In CI (`CI` is 1, true or yes)
-a missing node, or a build that fails or times out, fails too, so the check can never turn into a silent
-skip there. `make test-ci` selects every marker, `slow` included, so CI runs it.
+A template class added without `make css` renders unstyled with no error anywhere. This runs the Makefile's own `css`
+recipe into a temporary file (`TAILWIND_OUT`) and compares byte for byte, modulo trailing whitespace. Locally it skips
+when node is missing or npx cannot run the build; in CI both fail, so the check can never turn into a silent skip there.
 """
 
 from __future__ import annotations
