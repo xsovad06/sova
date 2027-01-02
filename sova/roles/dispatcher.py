@@ -124,13 +124,7 @@ async def dispatch(
     role_name: str | None = None,
     config: RolesConfig | None = None,
 ) -> tuple[AgentRole, RoleResult]:
-    """Dispatch a task to the appropriate role and execute it.
-
-    If role_name is provided, uses that role explicitly.
-    Otherwise, auto-selects the role based on the task's tracker state.
-
-    Returns the role used and its execution result.
-    """
+    """Dispatch a task to *role_name*, else the role its tracker state picks; returns the role and its result."""
     if role_name:
         role = await get_role_async(role_name, config=config)
     elif ctx.has_issue:

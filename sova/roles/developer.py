@@ -1,11 +1,7 @@
 """Developer role: implement features and fixes via TDD workflow.
 
-Enforces Gate 3: only picks up RESEARCHED or IN_PROGRESS issues.
-Uses the full developer step pipeline via the WorkflowEngine.
-
-Two pipeline variants:
-- Development pipeline: full TDD cycle, ends with handoff to Reviewer
-- Address-review pipeline: fix review findings, ends with handoff to user
+Enforces Gate 3: only picks up RESEARCHED or IN_PROGRESS issues. Two pipelines: development, which ends with a handoff
+to the Reviewer, and address-review, which fixes review findings.
 """
 
 from __future__ import annotations
@@ -90,10 +86,9 @@ class DeveloperRole(AgentRole):
             )
             start_fresh_after_closed_pr(ctx, ctx.pr_number)
         if ctx.pr_number:
-            # Gate 3 guards starting development, not addressing an open PR's review:
-            # a PR opened outside the pipeline, or one only "Part of" its issue, leaves
-            # the issue triaged, and the gate would refuse the run before it read the PR.
-            # A narrower check still refuses an issue a human closed off from agents.
+            # Gate 3 guards starting development, not addressing an open PR's review: a PR opened outside the pipeline,
+            # or one only "Part of" its issue, leaves the issue triaged. A narrower check still refuses an issue a human
+            # closed off from agents.
             if ctx.has_issue and not ctx.force:
                 task = await ctx.adapter.get_task(ctx.issue_number)
                 if (reason := _address_review_blocked_by(task)) is not None:
@@ -218,10 +213,8 @@ class DeveloperRole(AgentRole):
     async def _discover_address_review_context(self, ctx: ExecutionContext) -> None:
         """Self-discover branch_name and worktree_dir when missing.
 
-        The auto-handoff chain (developer -> reviewer -> developer) may not
-        propagate branch_name, leaving the address-review pipeline unable to
-        find the feature branch. Look it up from the PR's headRefName and
-        check for an existing worktree.
+        The auto-handoff chain may not carry branch_name, so it is looked up from the PR's headRefName, and an existing
+        worktree is checked for.
         """
         if not ctx.branch_name and ctx.pr_number:
             try:
