@@ -23,17 +23,11 @@ async def check_ownership_gate(
     known_pr_info: PRInfo | None = None,
     compare_assignees: bool = True,
 ) -> tuple[BlockReason | None, int | None]:
-    """Check if issue/PR is owned by the configured github_user.
+    """Check if issue/PR is owned by the configured github_user, as (block_reason, discovered_pr_number).
 
-    For development actions, checks issue assignee.
-    For review actions (integrate), checks PR author instead (handles teammate takeover).
-    *compare_assignees* is ``assignees_are_logins(config.task_source.type)``: False on a Jira project, whose
-    assignee is not a GitHub login, so only the PR author is compared there (as on the dashboard).
-    Fail-open on API errors (log warning and proceed).
-
-    Returns (block_reason, discovered_pr_number). The PR number is populated when
-    the gate checks a PR (integrate) and can be reused by execute_decision
-    to avoid a duplicate API call.
+    A development action checks the issue's assignee, an integrate the PR's author. *compare_assignees* is False on a
+    Jira project, whose assignee is not a GitHub login. Fails open on API errors. The PR number saves execute_decision a
+    second lookup.
     """
     result = await check_ownership(
         issue,

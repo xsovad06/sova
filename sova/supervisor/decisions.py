@@ -1,9 +1,8 @@
 """What the supervisor decided: the pending approval plan, planner health and the persisted decision log.
 
-The plan store and the planner health counters are in-memory and per process: the daemon writes them each poll cycle
-and the dashboard reads them, both in the server process. Plans are keyed by project slug (``resolve_project_slug()``),
-health by project directory. The decision log reads ``SupervisorDecision`` rows. The dashboard's ``supervisor_service``
-keeps the approval execution, the task queue and the CI budget payload.
+The plan store and the health counters are in-memory and per process: the daemon writes them and the dashboard reads
+them, both in the server process. Plans are keyed by project slug, health by project directory. The decision log reads
+``SupervisorDecision`` rows.
 """
 
 from __future__ import annotations
@@ -175,11 +174,8 @@ def _empty_planner_health() -> dict:
 def record_planner_outcome(project_dir: Path, event_type: str) -> object | None:
     """Record a planner success/failure outcome in memory for the dashboard health widget.
 
-    Returns the run's token for a failure that starts a run of failures (the project's first, or the first since a
-    success), else None.
-
-    Ephemeral, like ``_pending_plan``: rebuilt from scratch on daemon restart
-    since this is a diagnostic counter, not authoritative state.
+    Returns the run's token for a failure that starts a run of failures, else None. Only a diagnostic counter, so a
+    restart starts it over.
     """
     key = project_dir.resolve()
     health = _planner_health.setdefault(key, _empty_planner_health())

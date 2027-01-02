@@ -1,9 +1,7 @@
 """Connectivity gate: blocks when the network is unreachable.
 
-Complements the pre-spawn check in ``agent_validation.check_network_connectivity``:
-this one stops the supervisor *deciding* to spawn, so an outage produces no
-decisions, no feed noise and no wasted slots, rather than a decision that the
-spawn path then rejects.
+``agent_validation.check_network_connectivity`` rejects a spawn; this stops the supervisor *deciding* on one, so an
+outage produces no decisions and no feed noise.
 """
 
 from __future__ import annotations

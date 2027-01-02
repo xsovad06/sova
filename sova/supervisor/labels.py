@@ -1,13 +1,7 @@
 """Label helpers shared by `dependency_graph.py` and `suitability.py`.
 
-Kept in a separate leaf module (no imports of either) so that `dependency_graph`
-can import the classifier in `suitability.py` and vice versa without a circular
-import: both of those modules import from here instead of from each other for
-these pure, graph-independent helpers.
-
-Priority parsing is not here: it lives in `sova.adapters.priority.Priority`
-(a leaf module shared by both trackers), reached via `Priority.from_labels()`
-or the already-parsed `task.priority`.
+A leaf module, so those two can import each other's helpers without a cycle. Priority parsing is in
+`sova.adapters.priority`.
 """
 
 from __future__ import annotations
@@ -67,11 +61,8 @@ def labels_replaced_by(label: str) -> list[str]:
     return [other for other in EXCLUSIVE_LABELS if other != name] if name in EXCLUSIVE_LABELS else []
 
 
-# Any of these pipeline-state labels mean the issue has moved past the point
-# where a local suitability record applies, mirroring how a tracker label is
-# stripped by `set_state()` on every real transition. Checked alongside
-# `agent:ready` so the local-record fallback self-clears instead of needing
-# `sova assess clear` to be remembered.
+# Pipeline-state labels that mean the issue has moved past the point where a local suitability record applies, so that
+# the record needs no `sova assess clear`.
 _PAST_PRE_DEVELOPMENT_LABELS = frozenset(
     {"agent:triaged", "agent:researched", "agent:in-progress", "agent:in-review", "agent:on-qa"}
 )
@@ -86,19 +77,9 @@ def is_past_pre_development(labels: list[str]) -> bool:
 def local_assessment_applies(labels: list[str]) -> bool:
     """Return True if a local `task_assessments` record could still change this issue's classification.
 
-    False once any tracker label already determines the outcome on its own:
-    `agent:ready`, `agent:human-only`, `agent:interactive-recommended`,
-    `agent:on-hold`, `type: epic`, or any pipeline-state label past pre-development
-    (`agent:triaged`, `agent:researched`, ...). Shared by
-    `check_human_involvement_gate()` (to skip the DB lookup entirely when a
-    label already decides the verdict) and `queue_maintenance._discover_ready()`
-    /`_prune_unsuitable()` (to discard a stale local record for an issue a
-    human has already moved past pre-development), so the three consumers
-    cannot apply the same record under different conditions. On GitHub,
-    `TaskState.RESEARCHED` is derived solely from the `agent:researched`
-    label, so this is False for essentially every RESEARCHED issue there;
-    it stays meaningful for a tracker (e.g. Jira) whose state is not itself
-    label-derived.
+    False once any tracker label decides on its own. Shared by the human-involvement gate and the queue maintenance, so
+    they cannot apply the same record under different conditions. On GitHub RESEARCHED comes from a label, so this is
+    False for every such issue there; it matters for a tracker whose state is no label (Jira).
     """
     return (
         not is_ready(labels)

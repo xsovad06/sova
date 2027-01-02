@@ -108,10 +108,9 @@ _ACTION_TO_COMMAND: dict[ProgressionAction, str] = {
     ProgressionAction.SPAWN_ADDRESS_PR: "address-pr",
 }
 
-# Map resolve_next_action()'s Resolution.action_id to a ProgressionAction and the SupervisorConfig flag gating it: the
-# resolver decides what the action would be, config whether the supervisor may take it. Every action_id is mapped, so
-# only a None one (agent running, merged, draft, CI running, findings left for the operator) parks a PR at
-# CHECKPOINT_NEEDED.
+# resolve_next_action()'s action_id to the ProgressionAction and the SupervisorConfig flag gating it: the resolver
+# decides what the action would be, config whether the supervisor may take it. Every action_id is mapped, so only a None
+# one (agent running, merged, draft, CI running, findings left for the operator) parks a PR at CHECKPOINT_NEEDED.
 _ACTION_ID_TO_PROGRESSION: dict[str, tuple[ProgressionAction, str]] = {
     "integrate": (ProgressionAction.SPAWN_INTEGRATE, "auto_integrate"),
     "address_review": (ProgressionAction.SPAWN_ADDRESS_REVIEW, "auto_address_review"),
@@ -251,10 +250,8 @@ class TaskProgressionEngine:
         pair is not in the plan's approved list are converted to WAIT.
         Deterministic gates still hard-block regardless of the plan.
         """
-        # Checked before the rate limit gate and, more importantly, before
-        # build_dependency_graph() below: with the network down every API call
-        # in that build fails, so an unchecked cycle spends its whole budget
-        # discovering what one in-memory read already knows.
+        # Before the rate limit gate and above all before build_dependency_graph(): with the network down every call in
+        # that build fails.
         global_connectivity = check_connectivity_gate(self._config.network_guard)
         if global_connectivity is not None:
             log.info("evaluate_all.skipped_network_unreachable", detail=global_connectivity.detail)
@@ -364,21 +361,11 @@ class TaskProgressionEngine:
     async def _check_decision_staleness(
         self, task_ids: list[int], graph: DependencyGraph, evaluated_issues: set[int]
     ) -> list[int]:
-        """Flag issues that were in this cycle's scope but never got a decision.
+        """Flag issues that were in this cycle's scope but never got a decision. Diagnostic only: logs and a feed event.
 
-        Every issue this cycle's ``task_ids`` loop actually reaches gets a fresh
-        SupervisorDecision row regardless of gate outcome (self-heal: the next poll
-        re-checks and proceeds once a stale ``already_running`` false-positive clears).
-        ``task_ids`` (not ``graph.nodes``) is the correct universe to compare against:
-        ``task_queue`` is an intentionally exclusive filter (capacity limits, planner
-        deprioritization), so an open issue that simply isn't queued this cycle is
-        working as designed, not stalled: comparing against every graph node would
-        flag the entire backlog beyond ``max_queue_size`` as "dropped out" forever.
-        An issue that *was* in ``task_ids`` but is missing from *evaluated_issues* has
-        silently fallen out of the scan itself (e.g. a mid-loop rate-limit break or a
-        graph-cache gap), which self-heal cannot catch since it never gets a fresh
-        WAIT to correct. This is diagnostic only: it never blocks or alters
-        progression, only logs and emits a feed event.
+        Compared with ``task_ids``, not ``graph.nodes``: the task queue leaves issues out on purpose, so comparing every
+        node would flag the whole backlog as "dropped out" forever. An issue in scope without a decision fell out of the
+        scan itself (a rate-limit break mid-loop, a graph-cache gap), which no later WAIT corrects.
         """
         threshold = timedelta(seconds=self._config.supervisor.decision_staleness_threshold_seconds)
         now = datetime.now(timezone.utc)
@@ -446,19 +433,12 @@ class TaskProgressionEngine:
         return bool(approved_issues and actionable and approved_issues.isdisjoint(actionable))
 
     def apply_plan(self, decisions: list[ProgressionDecision], plan: PlanResult) -> list[ProgressionDecision]:
-        """Convert actionable decisions the plan did not approve into WAIT.
+        """Convert actionable decisions the plan did not approve into WAIT; it may only subtract, never unblock.
 
-        The plan may only subtract. It can never unblock a deterministic gate,
-        so a decision that is already WAIT or blocked stays that way.
-
-        One exception keeps the two layers from vetoing each other into a
-        standstill: if the plan approved some actions but *none* of them name a
-        decision produced this cycle, the plan is describing work the engine is
-        not offering (it is not told the candidate list on older call paths).
-        Filtering on that basis would drop every ready action and the fleet
-        would idle indefinitely, so the deterministic decisions stand instead.
-        An empty ``plan.actions`` is different: that is the planner explicitly
-        holding the fleet, and it is honoured.
+        One exception: when the plan approved actions but *none* names an issue offered this cycle, it describes work
+        the engine does not offer. Filtering by it would drop every ready action and idle the fleet indefinitely, so the
+        deterministic decisions stand. An empty ``plan.actions`` is different: the planner holds the fleet on purpose,
+        which is honoured.
         """
         approved_set = {(a.action, a.issue) for a in plan.actions}
         actionable = [d for d in decisions if d.action not in NON_ACTIONABLE_ACTIONS]
@@ -699,10 +679,9 @@ class TaskProgressionEngine:
     async def stuck_reset_blockers(self, issue_number: int) -> list[str]:
         """Why one issue may not be reset as stuck, empty when it may.
 
-        A stuck issue is in progress on the tracker with no agent running or being started for it and no open PR.
-        An unreadable tracker state or PR lookup is a blocker too, so a failed read never permits a reset. The PR
-        lookup uses the adapter's repository and user, else the configured ``github_repo`` and ``github_user`` (a
-        Jira-backed project); with neither repository the reset is refused, since an open PR cannot be ruled out.
+        A stuck issue is in progress on the tracker with no agent running or being started for it and no open PR. An
+        unreadable state or PR lookup is a blocker too, so a failed read never permits a reset, and so is a project with
+        no repository to look for an open PR in.
         """
         try:
             state = await self._adapter.get_state(str(issue_number))
@@ -736,10 +715,9 @@ class TaskProgressionEngine:
     async def reset_stuck_issue(self, issue_number: int, *, emit_feed: bool = True) -> dict:
         """Reset one stuck in-progress issue through the stale reset, refusing when ``stuck_reset_blockers`` names any.
 
-        Returns ``{"refused": True, "reason"}`` for a refusal, else the stale reset's own result. ``emit_feed=False``
-        leaves out the reset's own Activity line, for a caller that emits its own. The stale reset re-checks for a
-        live agent (failing closed) immediately before it moves the issue, so an agent started after the blocker
-        check is never rolled back underneath.
+        Returns ``{"refused": True, "reason"}`` for a refusal, else the stale reset's own result. That re-checks for a
+        live agent, failing closed, right before it moves the issue, so an agent started meanwhile is never rolled back
+        underneath. ``emit_feed=False`` is for a caller that emits its own Activity line.
         """
         blockers = await self.stuck_reset_blockers(issue_number)
         if blockers:
@@ -814,16 +792,9 @@ class TaskProgressionEngine:
     async def _execute_repair_to_in_review(self, issue_number: int, pr_number: int | None) -> dict:
         """Execute a REPAIR_TO_IN_REVIEW decision: transition forward instead of rolling back.
 
-        Companion to ``_execute_stale_reset``: an IN_PROGRESS issue with no
-        live agent but an already-open PR must not be reset (that would
-        discard finished work and spawn a duplicate developer run). Instead
-        it is carried forward to IN_REVIEW so subsequent cycles evaluate it
-        via the normal ``_refine_in_review_action`` path.
-
-        Both conditions the decision was based on (issue still IN_PROGRESS,
-        no live agent) are rechecked immediately before the transition: the
-        decision may be stale by the time it executes, e.g. a manual
-        ``/agents/start`` request racing in between and spawning an agent.
+        An IN_PROGRESS issue with no live agent but an open PR must not be reset, which would discard finished work and
+        spawn a duplicate developer run. Both conditions are rechecked right before the transition, since a manual start
+        may have raced in between.
         """
         from sova.work.feed import FeedEventSeverity, emit_safe
 
@@ -876,18 +847,10 @@ class TaskProgressionEngine:
             return {"issue": node_id, "title": title, "closed": False}
 
     async def auto_close_epics(self, graph: DependencyGraph | None = None) -> list[dict]:
-        """Auto-close epic issues when all child issues are DONE.
+        """Auto-close epic issues when all child issues are DONE; returns a list of {issue, title, closed}.
 
-        Returns a list of closed epic info dicts: {issue, title, closed}.
-        Fail-open: returns [] on graph build failure.
-
-        Epics are tracking containers (type: epic label) that should be closed
-        when all their children (issues that list the epic in Dependencies) are done.
-        Epics with no children are never auto-closed (manual tracking container).
-        Manually closed epics are not reopened if children become un-done.
-
-        When ``graph`` is provided (e.g. from a prior ``evaluate_all`` call),
-        it is reused to avoid a redundant ``list_tasks`` API call.
+        An epic without children is never closed, and a manually closed one is not reopened. ``graph``, from a prior
+        ``evaluate_all`` call, saves a ``list_tasks``. Fails open: [] when the graph build fails.
         """
 
         if graph is None:
@@ -1329,15 +1292,10 @@ class TaskProgressionEngine:
             return None
 
     async def _refine_in_review_action(self, issue: int) -> tuple[ProgressionAction, PRInfo | None]:
-        """Refine the IN_REVIEW placeholder into a specific action via resolve_next_action().
+        """Refine the IN_REVIEW placeholder into a specific action via resolve_next_action(), as (action, pr_info).
 
-        Returns (action, pr_info). Both the verdict and the facts are assembled
-        through the same shared helpers the dashboard uses
-        (resolve_sova_verdict() then build_pr_facts()), so the supervisor and
-        dashboard cannot disagree about what a PR should do next. The resolver
-        decides *what* the action would be; the existing
-        auto_integrate/auto_address_review/auto_rebase config flags decide
-        whether the supervisor may actually take it.
+        Verdict and facts come from the helpers the dashboard uses, so the two cannot disagree about a PR. The resolver
+        decides *what* the action would be, the auto_* flags whether the supervisor may take it.
         """
         pr_info = await self._find_pr_for_issue(issue)
         if pr_info is None:
@@ -1363,11 +1321,8 @@ class TaskProgressionEngine:
             enriched_pr,
             verdict_data,
             external_reviews_enabled=self._config.external_reviews.enabled,
-            # Threading the cap is what bounds the supervisor's own
-            # SPAWN_ADDRESS_REVIEW/SPAWN_ADDRESS_PR loop now that the dedicated
-            # circuit-breaker gate is gone: left at its 0 default the
-            # review_budget_exhausted rule reads as "unlimited" and the
-            # supervisor would re-spawn address cycles forever.
+            # This cap bounds the supervisor's own address loop: its default of 0 reads as "unlimited", and address
+            # cycles would be re-spawned forever.
             max_address_cycles=self._config.pipeline.max_address_review_cycles,
             # The same owner rule and login source (config) the gate and dashboard use;
             # empty turns it off with respect_ownership.

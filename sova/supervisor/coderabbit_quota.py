@@ -1,11 +1,8 @@
 """CodeRabbit rate-limit quota tracking service.
 
-Tracks CodeRabbit review events to enforce per-hour quota limits.
-Queries GitHub API for review history and caches locally in the DB.
-Consumed by the dashboard (Work header tile) and the loop that posts review requests (``review_requests.py``).
-
-CodeRabbit's real limit depends on the repository's GitHub star count, so the effective
-limit is derived here, where the star count cached by ``sync_from_github()`` is available.
+Reads the review history from GitHub, caches it in the DB and enforces the per-hour limit, for the Work header tile and
+the loop that posts review requests (``review_requests.py``). CodeRabbit's real limit depends on the repository's star
+count, so the effective one is derived here from the count ``sync_from_github()`` cached.
 """
 
 from __future__ import annotations
@@ -295,12 +292,11 @@ def start_background_sync(
     project_slug: str = "",
     github_user: str = "",
 ) -> bool:
-    """Start a non-forced sync for *repo* without waiting for it, unless one is running or just failed.
+    """Start a non-forced sync for *repo* unless one runs or just failed, without waiting; True when started.
 
-    No sync starts within ``_SYNC_RETRY_BACKOFF`` of the last attempt, or while GitHub is rate limited, so a
-    failing sync (which caches nothing and so stays stale) is not retried on every request. The caller answers
-    from the stored count at once. Returns True when a sync was started. The task opens its
-    own session in *project_dir*, which the request that started it will have closed by then.
+    None starts within ``_SYNC_RETRY_BACKOFF`` of the last attempt or while GitHub is rate limited: a failing sync
+    caches nothing, so it would be retried on every request. The task opens its own session in *project_dir*, since the
+    request that started it has closed its own by then.
     """
     from sova.supervisor.github_quota import get_github_quota_tracker
 

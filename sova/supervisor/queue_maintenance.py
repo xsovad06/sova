@@ -1,11 +1,6 @@
-"""Deterministic queue maintenance for the supervisor daemon.
+"""Deterministic queue maintenance for the supervisor daemon: prune done issues, append ready ones, persist.
 
-Runs once per poll cycle (after quota sync, before progression) to:
-1. Remove done/deleted issues from the queue
-2. Discover ready issues (RESEARCHED state) and append them
-3. Persist the updated queue to SOVA project settings (stored in the project database)
-
-The LLM planner may further prune or reorder after this step.
+Runs once per poll cycle, after the quota sync and before progression. The LLM planner may further prune or reorder.
 """
 
 from __future__ import annotations
@@ -58,43 +53,18 @@ async def maintain_queue(
     session_factory: async_sessionmaker | None = None,
     project_slug: str = "",
 ) -> QueueMaintenanceResult:
-    """Run deterministic queue maintenance: prune done, discover ready, persist.
+    """Run deterministic queue maintenance: prune done, discover ready, persist. Never writes a partial queue.
 
-    Skips the entire pass and returns unchanged if GitHub API calls fail
-    (rate limiting, network errors). Never writes a partial queue.
+    A failed ``list_tasks()`` leaves the queue unchanged, and so does an empty answer while the queue is not empty (a
+    query filter issue, a transient backend problem). A failed dependency graph build does not: new issues are then
+    judged by their labels alone. The connectivity and rate-limit gates run first, in `evaluate_all()`'s order.
 
-    Includes an empty-list guard: if the adapter returns [] but the queue
-    is non-empty, the queue is returned unchanged (prevents data loss when
-    the API succeeds but returns an empty result due to query filter issues
-    or transient backend problems). A rate limit or outage already known is
-    caught by the gates below, before any adapter call; one that surfaces
-    while `adapter.list_tasks()` runs is caught by the broad handler around
-    that call (any exception, not only `AdapterError`), which skips the pass.
+    `session_factory` and `project_slug` resolve the local `task_assessments` fallback, as in
+    `check_human_involvement_gate()`. They are passed in, since a test's project_dir rarely has a real database.
 
-    Runs the same rate-limit and connectivity gates `ProgressionEngine.evaluate_all()`
-    checks before its own `build_dependency_graph()` call, in the same order
-    (connectivity first: with the network down every API call below fails, so
-    checking it first costs one in-memory read rather than a wasted round
-    trip once rate-limit state is also stale). Both run before any adapter
-    call. `network_guard` is optional (omitted by most tests, logged at
-    debug when absent) since an unset guard never blocks.
-
-    `session_factory`/`project_slug`, when given, resolve each RESEARCHED
-    candidate's local `task_assessments` fallback (see
-    `check_human_involvement_gate()`), the same way that gate receives them,
-    rather than deriving a factory from `project_dir` here: a project_dir
-    passed in tests rarely points at a real initialized database. Only
-    resolved for ids where `local_assessment_applies()` says a label hasn't
-    already decided the verdict (the same predicate the gate uses), and in a
-    single batched query (`get_latest_assessments()`) rather than one per id.
-
-    Re-checks suitability for already-queued entries too, not just new
-    candidates (see `_prune_unsuitable`): an entry that drifts unsuitable
-    after being queued (a label added, a local record written) must not sit
-    there forever, re-blocked by the gate on every poll cycle while occupying
-    a slot `_discover_ready` can no longer fill. A dependency-blocked entry is
-    deliberately exempt: that is `check_dependency_gate`'s job to withhold and
-    report, not this re-check's job to evict.
+    Queued entries are re-checked too (`_prune_unsuitable`): one that became unsuitable would otherwise be blocked by
+    the gate on every cycle while holding a slot. A dependency-blocked entry is exempt: withholding it is
+    `check_dependency_gate`'s job.
     """
     previous = tuple(config.task_queue)
 
@@ -142,31 +112,16 @@ async def maintain_queue(
     candidate_ids = _ready_candidate_ids(pruned, task_map)
     remaining = _remaining_capacity(config.max_queue_size, len(pruned))
 
-    # Already-queued issues `_prune_unsuitable` will re-check (every state
-    # except `_AGENT_IN_FLIGHT_STATES`, mirroring its own scope): these must be
-    # re-checked too, not just newly discovered candidates, so capacity freed
-    # by pruning an entry that drifted unsuitable is available this same cycle
-    # rather than the next one. Not scoped to RESEARCHED: an epic or
-    # interactive-recommended entry typically sits in BACKLOG/TRIAGED, where
-    # it would otherwise never be re-checked.
+    # Queued issues are re-checked in the same pass as new candidates, so the capacity a prune frees is usable this
+    # cycle. Not only RESEARCHED ones: an epic or interactive-recommended entry usually sits in BACKLOG or TRIAGED.
     prune_recheck_ids = [i for i in pruned if task_map.get(i) not in _AGENT_IN_FLIGHT_STATES]
 
-    # The dependency graph has to come from `build_dependency_graph()`, not from
-    # `tasks` above: `adapter.list_tasks()` defaults to open issues only, so a
-    # dependency that is closed *because it is done* would be absent and
-    # `assess_suitability` would fail closed on it, permanently withholding every
-    # issue that has ever listed a dependency. `build_dependency_graph()` fetches
-    # `state="all"` and resolves out-of-page references individually, and is cached
-    # per repo for 180s, so the supervisor's own later build in this same poll
-    # cycle reuses this one rather than paying for a second fetch.
+    # From `build_dependency_graph()`, never from `tasks`: that lists open issues only, so a dependency that is closed
+    # *because it is done* would be missing and hold its issue forever. Cached per repo, so the supervisor's later build
+    # in this cycle reuses it.
     #
-    # Built lazily: skipped outright when dependency gating is disabled
-    # (`supervisor.respect_dependencies=False`; this is the exclusive-filter
-    # counterpart to that switch gating `check_dependency_gate`, so it must
-    # honour the same config or the switch stops doing what it says), or when
-    # there is no discovery candidate to classify against it. `_prune_unsuitable`
-    # never considers dependencies (see its own docstring), so a re-check-only
-    # pass never needs the graph.
+    # Skipped when `supervisor.respect_dependencies` is off, or that switch would not do what it says, and when there is
+    # no candidate to classify: `_prune_unsuitable` never considers dependencies.
     graph: DependencyGraph | None = None
     if config.respect_dependencies and remaining != 0 and candidate_ids:
         try:
@@ -175,13 +130,8 @@ async def maintain_queue(
             log.warning("queue_maintenance.graph_build_failed", exc_info=True)
             graph = None
 
-    # Local assessments are resolved for the union of discovery candidates
-    # (only when there is capacity to add them, including capacity a prune
-    # could free this same cycle) and already-queued entries `_prune_unsuitable`
-    # will re-check (always, since pruning is not capacity-gated), and only for
-    # ids whose labels don't already decide the verdict (`local_assessment_applies`):
-    # a candidate carrying a pipeline-state label like `agent:researched` can
-    # never have its local record applied, so querying for it is wasted work.
+    # For new candidates (only while there is, or a prune could free, capacity) and for every queued entry to be
+    # re-checked, and only where no label decides already: a record that cannot apply is not worth a query.
     discovery_ids = candidate_ids if (remaining != 0 or prune_recheck_ids) else []
     assessment_ids = sorted(
         {
@@ -292,25 +242,9 @@ async def _resolve_local_assessments(
 ) -> dict[int, str]:
     """Fetch the latest local `task_assessments` record for each id in `candidate_ids`, if any.
 
-    Without this, the queue auto-fill disagreed with `check_human_involvement_gate()`:
-    an issue with a local `human_only`/`interactive_recommended` record (set via
-    `sova assess set`, used for tickets that never receive a tracker label) would
-    be classified `unclassified` here, get queued, and then be blocked forever by
-    the gate, permanently occupying a queue slot. `maintain_queue()` only ever
-    passes ids where `local_assessment_applies()` is True, so this never fetches
-    a record no caller can use.
-
-    One batched query (`get_latest_assessments()`) rather than one per id: this
-    runs on every supervisor poll cycle (every ~2 minutes), and a backlog of
-    tens of RESEARCHED issues previously meant tens of round trips to fetch at
-    most a handful of rows.
-
-    No `session_factory` (passed by the caller, mirroring the gate's own
-    parameter rather than deriving one from `project_dir` here) means no local
-    fallback data is available, same as the gate's own "no factory" case.
-    Fails open on a store read error too, matching the gate's own
-    local-record fallback: an unreadable local store must not withhold an
-    issue that was never gated on it.
+    Without it an issue with a local `human_only` record would be queued as `unclassified` and then blocked by the gate
+    forever, holding a slot. One batched query, since this runs on every poll cycle. Without a `session_factory`, or on
+    a read error, there is no local data and the queue fills on labels alone.
     """
     if not candidate_ids or session_factory is None:
         return {}
@@ -334,19 +268,9 @@ def _prune_unsuitable(
 ) -> list[int]:
     """Remove already-queued issues `assess_suitability` would no longer admit.
 
-    Scoped to skip issues in `_AGENT_IN_FLIGHT_STATES`: an issue an agent is
-    already developing must never be pulled out of the queue just because its
-    suitability drifted mid-flight. Every other state (including BACKLOG and
-    TRIAGED, where an epic or interactive-recommended entry typically sits,
-    since epics rarely reach RESEARCHED) is re-checked, or an issue that gains
-    `type: epic`/`agent:interactive-recommended`/`agent:on-hold` or a local human_only/interactive
-    record after being queued would sit there forever, re-blocked by the
-    human-involvement gate on every poll cycle while still occupying a
-    `max_queue_size` slot `_discover_ready` can no longer fill.
-
-    `task_objects`/`graph`/`local_assessments` missing data for a given id
-    fails open exactly like `_discover_ready`: no task object means no
-    suitability data at all, so the id is kept.
+    Issues in `_AGENT_IN_FLIGHT_STATES` are skipped: one an agent is developing must never be pulled because its
+    suitability drifted. Every other state is re-checked, or an issue that gained a blocking label or record would hold
+    its slot forever. An id without a task object is kept (fail open).
     """
     result: list[int] = []
     for issue_id in queue:
@@ -387,36 +311,15 @@ def _discover_ready(
     graph: DependencyGraph | None = None,
     local_assessments: dict[int, str] | None = None,
 ) -> tuple[int, ...]:
-    """Find issues in RESEARCHED state not already in the queue.
+    """Find issues in RESEARCHED state not already in the queue, by priority and then by issue number.
 
-    Sorts by priority (blocker > critical > high > medium > low > undefined),
-    then by issue number (lowest first) as a tie-breaker.
+    Only `autonomous` and `unclassified` ones qualify. Every exclusion is logged once per issue and mode, so a dropped
+    issue is never silently missing.
 
-    Issues classified `epic`, `human`, `interactive`, or `blocked` by
-    `assess_suitability` are excluded; only `autonomous`/`unclassified` issues
-    qualify. Every exclusion is logged (deduped per issue/mode) with its
-    mode/reasons so a dropped issue is never silently missing from the queue.
-    Without `task_objects`, no suitability data is available at all, so an
-    issue is included on state alone (unchanged from prior behavior). Without
-    `graph` (its build failed, or was skipped because
-    `supervisor.respect_dependencies` is False), or for an issue the graph
-    does not contain, labels are still honoured but dependencies are not: a
-    missing graph must not fail closed and silently stop the queue filling.
-    `local_assessments`, when given, maps issue id to its latest local
-    `task_assessments` record, consulted only when no suitability label is
-    present (mirrors `check_human_involvement_gate()`'s own fallback) and
-    discarded per issue when `local_assessment_applies(task.labels)` is False
-    (a pipeline-state label like `agent:researched` means a human has moved
-    the issue past the point where a stale local record should still apply,
-    exactly as it does for the gate): this check runs here too, not only in
-    the caller, so a precomputed map containing an inapplicable record for a
-    given issue is still handled correctly.
-
-    An unresolvable dependency reference (the graph contains the issue but
-    not its blocker) fails closed here exactly as it does in
-    `DependencyGraph.get_ready_tasks()`, so the two consumers agree on every
-    issue rather than the queue silently re-admitting one the graph API still
-    reports as `blocked`.
+    Without `task_objects` an issue is included on state alone. Without `graph`, or for an issue it lacks, labels count
+    but dependencies do not: a missing graph must not stop the queue filling. A dependency the graph cannot resolve
+    fails closed, as in `DependencyGraph.get_ready_tasks()`. A local record counts only when
+    `local_assessment_applies()`, checked here too, so a map with a stale record is still handled.
     """
     existing = set(current_queue)
     capacity = _remaining_capacity(max_queue_size, len(current_queue))

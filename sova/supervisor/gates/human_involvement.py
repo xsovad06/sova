@@ -13,21 +13,14 @@ from sova.utils.logging import get_logger
 
 log = get_logger(component="supervisor.gates.human_involvement")
 
-# The only candidates where a local suitability record may block: everything
-# before a PR exists. Once a candidate reaches address-review, integrate, or
-# any repair/reset action, a local record (which nothing ever clears) must
-# never be able to block finishing work a human already started.
+# The only candidates a local suitability record may block: everything before a PR exists. Nothing ever clears such a
+# record, so it must never stop work a person already started from being finished.
 _PRE_DEVELOPMENT_CANDIDATES = frozenset({"spawn_triage", "spawn_researcher", "spawn_developer"})
 
 
-# The modes this gate ever blocks on. `blocked` is present only because this
-# gate classifies with `consider_dependencies=False`, so the one thing that can
-# produce it here is the `agent:on-hold` label. Dependency blocking stays
-# `check_dependency_gate`'s job, config-gated by `supervisor.respect_dependencies`,
-# and never reaches this gate. `autonomous`/`unclassified` never block. Kept
-# explicit (rather than inferred from `_BLOCKS`' keys) so a mode that becomes
-# blocking in the future cannot silently fall through `_BLOCKS.get()`'s `None`
-# default into "allow".
+# The modes this gate blocks on. `blocked` can only come from the `agent:on-hold` label here, since the gate classifies
+# with `consider_dependencies=False`; dependency blocking is `check_dependency_gate`'s job. Explicit, so a mode that
+# becomes blocking later cannot fall through `_BLOCKS.get()`'s `None` into "allow".
 _BLOCKING_MODES: frozenset[SuitabilityMode] = frozenset(
     {SuitabilityMode.EPIC, SuitabilityMode.HUMAN, SuitabilityMode.BLOCKED, SuitabilityMode.INTERACTIVE}
 )
@@ -72,54 +65,27 @@ async def check_human_involvement_gate(
 ) -> BlockReason | None:
     """Block issues classified `epic`, `human`, `blocked` or `interactive` by `assess_suitability`.
 
-    human-only is a hard block (defense-in-depth alongside state-based HUMAN_ONLY).
-    `agent:on-hold` is the only source of `blocked` here, and like human-only it is
-    unscoped by `candidate`: a hold added after a PR exists still stops the next spawn.
-    interactive-recommended blocks autonomous scheduling; manual dashboard starts
-    bypass the progression engine entirely. An epic is a tracking container that
-    no role should ever be spawned on; like human-only, this block is
-    deliberately unscoped by `candidate` (it applies to every pipeline stage,
-    including address-review/integrate), so an issue that acquires `type: epic`
-    after a PR already exists stays blocked until the label is removed.
+    human-only, `agent:on-hold` and an epic are deliberately not scoped by `candidate`: a label added after a PR exists
+    stops every later stage too. interactive-recommended stops only autonomous scheduling, since a manual start bypasses
+    the progression engine.
 
-    `issue` accepts a Jira-style string id (e.g. `"PROJ-42"`) as well as a
-    GitHub-style int, matching `Task.id`'s `str` type; only the numeric-only
-    GitHub case ever reaches a `DependencyGraph`, and this gate never builds
-    one (`consider_dependencies=False` below).
+    `consider_dependencies=False` on purpose: `blocked` outranks `interactive`, so a real graph would report an
+    interactive issue with an open dependency as `blocked`. Holding on a dependency is `check_dependency_gate`'s job,
+    with a setting of its own; here only `agent:on-hold` gives `blocked`
+    (docs/architecture/suitability-one-classifier.md).
 
-    Classification runs with `consider_dependencies=False`, never the caller's
-    real dependency graph: `blocked` outranks `interactive` in the classifier's
-    precedence, so feeding a real graph in would silently downgrade an
-    interactive-recommended issue that also has an open dependency to `blocked`
-    and stop this gate blocking it at all (a hold label is read regardless, so
-    a held issue is blocked on the hold). Dependency blocking is
-    `check_dependency_gate`'s job, and is config-gated separately.
+    Without a suitability label the local `task_assessments` record decides, for tickets that never get one. A label
+    always wins over it, in both directions. Unlike a label it never clears itself, so it counts only for the
+    pre-development *candidate*s, and not once a pipeline-state label says the issue has moved on
+    (docs/architecture/suitability-local-record.md).
 
-    When neither suitability label is present, falls back to the local
-    `task_assessments` record (`sova assess set`), used for unassigned tickets
-    that never receive a tracker label. A label always wins over the local
-    record when both exist, in both directions: a `ready` label clears any
-    conflicting local `human_only`/`interactive_recommended` record, and vice
-    versa a local `ready` record never overrides a blocking label.
-
-    Unlike a tracker label, the local record never self-clears, so the
-    fallback is scoped to pre-development candidates
-    (`spawn_triage`/`spawn_researcher`/`spawn_developer`, passed as
-    `candidate`): a record can gate *starting* work but can never block an
-    already-started PR from being reviewed, addressed, or integrated. Any
-    later pipeline-state label (`agent:triaged`, `agent:researched`,
-    `agent:in-progress`, `agent:in-review`, `agent:on-qa`) short-circuits the
-    fallback the same way `agent:ready` does, as additional defense in depth.
+    `issue` may be a Jira-style string id: this gate never builds a `DependencyGraph`, which takes numbers only.
     """
     task = Task(id=str(issue), title="", labels=labels)
 
     local_assessment: str | None = None
-    # Guarded by the same labels `assess_suitability()` would use to decide
-    # the verdict without ever consulting the local record: when one of them
-    # is already present, the DB lookup's result can never change the
-    # outcome, so skip the session open and query entirely. `local_assessment_applies()`
-    # is the same shared predicate `queue_maintenance` uses, so the two
-    # consumers cannot apply a stale local record under different conditions.
+    # When a label already decides, the record could not change the outcome, so skip the query. The predicate is shared
+    # with `queue_maintenance`, so the two cannot apply a stale record under different conditions.
     if session_factory is not None and candidate in _PRE_DEVELOPMENT_CANDIDATES and local_assessment_applies(labels):
         try:
             async with session_factory() as session:

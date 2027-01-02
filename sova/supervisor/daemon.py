@@ -46,11 +46,8 @@ class SupervisorDaemon:
     def reload_config(self, config: ProjectConfig, *, wake: bool = True) -> None:
         """Hot-reload config (called by settings router after a config update).
 
-        ``wake=False`` updates the snapshot without waking an in-progress
-        sleep. Used by the queue-mutating endpoints so a dashboard edit lands
-        on the next natural poll cycle instead of triggering an immediate
-        one, since ``_poll_once()`` already reloads config fresh every cycle, so
-        the edit is picked up regardless.
+        ``wake=False`` does not wake an in-progress sleep: a queue edit lands on the next natural cycle, which reloads
+        the config anyway, instead of triggering one at once.
         """
         self._config = config
         if wake:
@@ -148,15 +145,10 @@ class SupervisorDaemon:
     async def _poll_once(self) -> dict:
         """Single ordered poll: quota -> progression -> health.
 
-        Reloads config fresh at cycle entry (DB overrides included, e.g. the
-        supervisor task queue edited from the dashboard) and snapshots it
-        onto self._config, so the loop's sleep interval, get_status(), and
-        every phase of this cycle agree on exactly one config source. A
-        mid-poll reload_config() call still cannot mix old and new settings
-        within one cycle since the local `cfg` below is fixed for the rest
-        of this method. A failed reload (invalid value, locked DB) falls back
-        to the previous snapshot and continues the cycle rather than
-        crashing the daemon loop or counting as a poll failure.
+        Reloads the config at cycle entry, stores it on ``self._config`` (which the loop's sleep interval and
+        get_status() read) and keeps it in the local `cfg`, so every phase of the cycle agrees on one source even when
+        reload_config() is called meanwhile. A failed reload (an invalid value, a locked DB) goes on with the previous
+        config rather than crash the loop or count as a poll failure.
         """
         from sova.adapters import create_adapter
 
@@ -207,13 +199,9 @@ class SupervisorDaemon:
     async def _poll_progression(self, adapter: TaskAdapter, cfg: ProjectConfig) -> tuple[dict, object]:
         """Run the task progression engine and log decisions.
 
-        Returns (result_dict, engine) so the caller can reuse the engine's
-        cached dependency graph for subsequent phases (e.g. epic close).
-
-        When ``require_approval`` is True the actionable decisions are stored in
-        the pending plan (visible on the supervisor dashboard) and execution is
-        deferred until the user approves them via the UI.  When False the
-        existing auto-execute behaviour is preserved.
+        Returns (result_dict, engine), so later phases reuse the engine's cached dependency graph. With
+        ``require_approval`` the actionable decisions go into the pending plan and wait for the user; otherwise they
+        execute.
         """
         try:
             from sova.supervisor.progression import NON_ACTIONABLE_ACTIONS, ProgressionAction, TaskProgressionEngine
@@ -225,10 +213,8 @@ class SupervisorDaemon:
                 project_dir=self._project_dir,
                 session_factory=self._session_factory,
             )
-            # Evaluate first, then plan. The planner can only approve or hold
-            # what the engine actually offers, so it has to be told the
-            # candidate list; planning blind made it approve work that was not
-            # on the table, and every offered action was then filtered away.
+            # Evaluate first: the planner can only approve or hold what the engine offers, so it has to be told the
+            # candidates. Planning blind made it approve work that was not on the table.
             decisions = await engine.evaluate_all()
 
             if cfg.supervisor.llm_planning:

@@ -1,9 +1,7 @@
 """Supervisor-level auto-rebase for PRs with merge conflicts.
 
-Uses the existing rebase_with_conflict_resolution infrastructure to resolve
-conflicts via LLM. Creates a TaskRun for dashboard visibility, validates via
-pre-push hook, and pushes with --force-with-lease on success. On failure,
-writes a manual-only DashboardHandoff for human intervention.
+Resolves conflicts with the LLM, runs the pre-push hook and pushes with --force-with-lease, under a TaskRun so the
+dashboard shows it. A failure writes a manual-only DashboardHandoff.
 """
 
 from __future__ import annotations
@@ -82,13 +80,7 @@ def running_rebase_stale_after(cfg: Any) -> timedelta:
 
 @dataclass
 class RebaseOperations:
-    """The collaborators attempt_auto_rebase() calls through.
-
-    Tests construct one instance with mocked attributes instead of patching
-    each module-level function individually (issue #1209): the orchestration
-    logic in this module only ever needs to know the shape of these calls,
-    not which concrete function backs them.
-    """
+    """The collaborators attempt_auto_rebase() calls through, so a test mocks one instance instead of every function."""
 
     load_config: Callable[..., Any]
     get_pr_info: Callable[..., Any]
@@ -109,12 +101,8 @@ class RebaseOperations:
     write_manual_handoff: Callable[..., Any]
 
 
-# Serializes attempt_auto_rebase() calls for the same PR across callers (the
-# dashboard's trigger_rebase endpoint and the progression daemon's
-# SPAWN_REBASE path both call it directly, with no other coordination), so
-# two concurrent calls can't both pass the worktree-reuse checks and race in
-# _run_rebase_and_push. Never cleared: entries are one tiny Lock per PR ever
-# rebased, matching the identity-keyed tracker pattern in github_quota.py.
+# One lock per PR: the dashboard's trigger_rebase endpoint and the progression daemon both call attempt_auto_rebase()
+# directly, and two calls could both pass the worktree checks and race. Never cleared, since an entry is tiny.
 _rebase_locks: dict[int, asyncio.Lock] = {}
 
 
@@ -177,11 +165,8 @@ async def attempt_auto_rebase(
     head_sha = pr_info["head_sha"]
     base_branch = pr_info.get("base_branch") or cfg.base_branch
 
-    # Finalization and worktree cleanup happen inside this lock (in
-    # _run_locked_rebase's own try/except/finally), not after it: releasing
-    # the lock before a failed or cancelled run finishes cleaning up its
-    # dedicated worktree would let a waiting same-PR call reuse that worktree
-    # while the first call is still tearing it down.
+    # Finalization and worktree cleanup stay inside the lock: a waiting call for the same PR would otherwise reuse the
+    # worktree while this one is still tearing it down.
     async with _get_rebase_lock(pr_number):
         return await _run_locked_rebase(
             issue_number=issue_number,
@@ -337,11 +322,8 @@ async def _resolve_rebase_worktree(
         log.debug("auto_rebase.branch_worktree_lookup_failed", branch=branch, exc_info=True)
 
     if existing_wt is not None and existing_wt.resolve() == project_dir.resolve():
-        # The branch is checked out in the main project checkout itself, not a
-        # dedicated worktree. create_worktree() would fail the same way this
-        # PR fixes (git refuses a second checkout of the same branch), and
-        # reusing project_dir directly would risk the main checkout the way
-        # /address-pr's own worktree-safety rule warns against. Skip cleanly.
+        # The branch is checked out in the main checkout. git refuses a second checkout, and reusing project_dir would
+        # put the main checkout at risk, so skip.
         log.info("auto_rebase.branch_in_main_worktree", issue=issue_number, pr=pr_number)
         reason = f"Branch {branch} is checked out in the main project checkout; auto-rebase does not reuse it"
         await ops.finalize_run(task_run.id, "failed", reason, head_sha, session_factory, attempted=False)
@@ -403,10 +385,8 @@ async def _resolve_rebase_worktree(
         return {"status": "skipped", "pr_number": pr_number, "reason": reason}
 
     if not await _worktree_is_clean(existing_wt, ops):
-        # rebase_with_conflict_resolution() stashes and pops uncommitted
-        # changes around the rebase; reusing a dirty worktree risks stranding
-        # the developer's in-progress edits in the repo-wide stash if the
-        # pop ever fails. Fail closed rather than risk that.
+        # The rebase stashes and pops uncommitted changes, and a failed pop would strand the developer's edits in the
+        # repo-wide stash. Fail closed.
         log.warning("auto_rebase.worktree_dirty_or_unknown", issue=issue_number, pr=pr_number, path=str(existing_wt))
         reason = f"Branch {branch} worktree has uncommitted changes or its status could not be verified"
         await ops.finalize_run(task_run.id, "failed", reason, head_sha, session_factory, attempted=False)
@@ -543,14 +523,11 @@ async def _get_pr_info(
 ) -> dict[str, Any] | None:
     """Fetch PR number, branch, and HEAD SHA for an issue, or for *pr_number* when the caller names the PR.
 
-    A named PR is read directly, with no lifecycle lookup or search, and gives None when it is not open.
-    The PR recorded on the issue's lifecycle wins while it is open, so a rebase works even when the
-    search cannot recognize the PR (a Jira key in the branch name). Otherwise the PR is searched for.
+    A named PR is read directly and gives None when it is not open. Otherwise the PR recorded on the issue's lifecycle
+    wins while it is open, since a search may not recognize it (a Jira key in the branch name), then the search.
 
-    Returns None only for a confirmed empty search. Raises PRLookupError when the search or a
-    `gh pr view` call fails or returns an unusable result, so a failed lookup is never reported as
-    "no PR found". A database error while reading the lifecycle is logged and the search still runs,
-    but an empty search then raises too, because the lifecycle's PR could not be checked.
+    None only for a confirmed empty search; a failed lookup raises PRLookupError. A database error on the lifecycle is
+    logged and the search still runs, but an empty one then raises too, because the recorded PR could not be checked.
     """
     if pr_number is not None:
         return await _open_pr_facts(pr_number, repo, github_user)
@@ -644,16 +621,9 @@ async def _already_attempted(
 ) -> bool:
     """Check if we already attempted a rebase for this PR at this HEAD SHA.
 
-    Ignores safety skips (busy worktree, dirty-or-unreadable worktree, a
-    failed safety check, a rival run already in progress, or the branch
-    sitting in the main checkout): those are transient conditions that can
-    clear before the next poll, and counting them as an attempt would strand
-    the PR until a new commit changes head_sha, since none of them ever ran
-    the actual rebase.
-    A dashboard click may also retry a failed run, while automated callers
-    retain the failed attempt as a guard against repeated retries. A run still
-    ``running`` has no ``head_sha`` yet and is not an attempt here;
-    `_find_running_rival()` handles it.
+    Safety skips (a busy or dirty worktree, a rival run, the branch in the main checkout) do not count: they can clear
+    before the next poll, and counting them would strand the PR until a new commit. A dashboard click may retry a failed
+    run; for automated callers it stays a guard. A run still ``running`` is left to `_find_running_rival()`.
     """
     async with session_factory() as session:
         stmt = select(TaskRun).where(TaskRun.role == ROLE_SUPERVISOR_REBASE, TaskRun.pr_number == pr_number)

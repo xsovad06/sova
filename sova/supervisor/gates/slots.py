@@ -36,15 +36,9 @@ async def check_slot_gate(
     session_factory: async_sessionmaker,
     max_concurrent: int,
 ) -> BlockReason | None:
-    """Check agent slot availability against max_concurrent.
+    """Check agent slot availability against max_concurrent (must be > 0).
 
-    Args:
-        session_factory: Database session factory.
-        max_concurrent: Maximum number of concurrent agents (must be > 0).
-
-    Returns:
-        BlockReason if slots are full, None otherwise. Fails open on invalid config,
-        errors, or an unavailable count (an unknown occupancy never blocks).
+    Fails open on an invalid config or an unavailable count: an unknown occupancy never blocks.
     """
     if max_concurrent <= 0:
         log.warning("slot_gate.invalid_max_concurrent", value=max_concurrent)
