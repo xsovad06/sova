@@ -2,119 +2,90 @@
   "version": 1,
   "commands": {
     "address-pr.md": {
-      "hash": "1decd196ddb335ea",
       "managed": true
     },
     "after-merge.md": {
-      "hash": "d1edb0b19e73bb39",
       "managed": true
     },
     "agent-readiness.md": {
-      "hash": "09c8f5553539f60f",
       "managed": true
     },
     "audit-instructions.md": {
-      "hash": "2291054e515db717",
       "managed": true
     },
     "debug.md": {
-      "hash": "8b828a61c75d0510",
       "managed": true
     },
     "decisions.md": {
-      "hash": "f94c0363968049b0",
       "managed": true
     },
     "develop-explain.md": {
-      "hash": "0a5cc173a95bbb8b",
       "managed": true
     },
     "develop-full.md": {
-      "hash": "20cc5e2f73a679cb",
       "managed": true
     },
     "develop.md": {
-      "hash": "17e01ed69fd80afd",
       "managed": true
     },
     "extract-knowledge.md": {
-      "hash": "b02b65b78306723f",
       "managed": true
     },
     "find-task.md": {
-      "hash": "5c8129c394acc7d1",
       "managed": true
     },
     "health-audit.md": {
-      "hash": "c1a96f1e28565481",
       "managed": true
     },
     "ingest-review.md": {
-      "hash": "4acd4562490ac47c",
       "managed": true
     },
     "integrate-pr.md": {
-      "hash": "7df8292be81eadff",
       "managed": true
     },
     "issue.md": {
-      "hash": "216682536018452f",
       "managed": true
     },
     "new-feature.md": {
-      "hash": "780538244653297b",
       "managed": true
     },
     "optimize-knowledge.md": {
-      "hash": "e29ee623320f7ce7",
       "managed": true
     },
     "pr.md": {
-      "hash": "92077d1b6f70c467",
       "managed": true
     },
     "rearrange-commits.md": {
-      "hash": "c09e1e5c31231062",
       "managed": true
     },
     "research.md": {
-      "hash": "7f8344fe5cd288fe",
       "managed": true
     },
     "review-full.md": {
-      "hash": "d6baa96df4181153",
       "managed": true
     },
     "review-pr.md": {
-      "hash": "aa5db2dec62a4442",
       "managed": true
     },
     "review.md": {
-      "hash": "c798e6962ac1cc20",
       "managed": true
     },
     "simplify.md": {
-      "hash": "754f715c0d437a03",
       "managed": true
     },
     "spec.md": {
-      "hash": "de030e0f9e04f7d7",
       "managed": true
     },
     "standup.md": {
-      "hash": "740a09c851cf93e5",
       "managed": true
     },
     "status.md": {
-      "hash": "27a28d592ecc9ac6",
       "managed": true
     },
     "test.md": {
-      "hash": "f22c47379b42e999",
       "managed": true
     },
     "update-docs.md": {
-      "hash": "8f403a3ce217493e",
       "managed": true
     }
   }

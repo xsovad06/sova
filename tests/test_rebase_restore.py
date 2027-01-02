@@ -13,6 +13,9 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from structlog.testing import capture_logs
 
+from sova.commands.manifest import MANIFEST_FILENAME
+from sova.commands.self_render import RENDERED_SUBDIR, render_self
+from sova.commands.skill_render import render_self_skills
 from sova.git import rebase as rebase_module
 from sova.git.rebase import RebaseFailure, RebaseResult, rebase_with_conflict_resolution
 from sova.llm.models import LLMResult
@@ -21,11 +24,17 @@ from tests.conftest import InvariantRepo
 
 
 @pytest.fixture
-def repo(invariant_repo: InvariantRepo, monkeypatch: pytest.MonkeyPatch) -> InvariantRepo:
-    """A branch with one commit and with staged, unstaged and untracked work on top."""
+def invariant_repo(invariant_repo: InvariantRepo, monkeypatch: pytest.MonkeyPatch) -> InvariantRepo:
+    """The shared repository, its git identity and config exported: the rebase runs git with this process's own."""
     for key, value in invariant_repo.env.items():
         if key.startswith("GIT_"):
             monkeypatch.setenv(key, value)
+    return invariant_repo
+
+
+@pytest.fixture
+def repo(invariant_repo: InvariantRepo) -> InvariantRepo:
+    """A branch with one commit and with staged, unstaged and untracked work on top."""
     invariant_repo.write("shared.py", "".join(f"line {i}\n" for i in range(20)))
     invariant_repo.write("feature.py", "v0\n")
     invariant_repo.land_on_main("feat(docs): add files")
@@ -163,6 +172,51 @@ async def test_a_file_marked_with_intent_to_add_does_not_stop_the_rebase(repo: I
     assert (repo.dir / "shared.py").read_text(encoding="utf-8").endswith("mine\n")
     assert _work(repo)[0] == ["M  feature.py", " M shared.py", "?? notes/new.py"]
     _assert_nothing_left_behind(repo)
+
+
+def _command(name: str, *edited: int) -> str:
+    """A command recipe of eight paragraphs, far enough apart that edits to two of them merge."""
+    body = "".join(f"Paragraph {number}{' as edited' if number in edited else ''}.\n\n" for number in range(8))
+    return f"---\nname: {name}\ndescription: The {name} command\n---\n\n{body}"
+
+
+@pytest.mark.parametrize("on_branch", ["alpha", "beta"], ids=["the-same-command", "its-neighbour"])
+async def test_two_branches_that_edit_commands_leave_nothing_to_merge_in_the_manifests(
+    invariant_repo: InvariantRepo, on_branch: str
+) -> None:
+    """A hash of the copy would differ on each side and fit neither merged text, so the manifests hold none (#1883)."""
+    repo = invariant_repo
+
+    def render() -> dict[str, str]:
+        """What `make commands-render skills-render` writes, by path."""
+        render_self(root=repo.dir)
+        render_self_skills(root=repo.dir)
+        files = [path for folder in (RENDERED_SUBDIR, ".agents/skills") for path in (repo.dir / folder).rglob("*")]
+        return {str(path.relative_to(repo.dir)): path.read_text(encoding="utf-8") for path in files if path.is_file()}
+
+    (repo.dir / "skills").mkdir()
+    for name in ("alpha", "beta"):
+        repo.write(f"commands/{name}.md", _command(name))
+    assert {f"{RENDERED_SUBDIR}/{MANIFEST_FILENAME}", f".agents/skills/{MANIFEST_FILENAME}"} <= render().keys()
+    repo.land_on_main("feat(docs): add commands")
+    repo.write("commands/alpha.md", _command("alpha", 1))
+    base = {"commands/alpha.md": _command("alpha", 1), **render()}
+    repo.git("checkout", "-q", "--", ".")
+    repo.start_branch()
+    repo.write(f"commands/{on_branch}.md", _command(on_branch, 6))
+    render()
+    repo.commit("feat(docs): edit a command")
+    repo.move_base(base)
+
+    with patch.object(rebase_module, "_resolve_conflicts_with_llm", AsyncMock()) as resolver:
+        result = await _rebase(repo)
+
+    assert (result.success, result.conflicts_resolved) == (True, 0), result.error
+    resolver.assert_not_called()
+    merged = _command("alpha", 1, 6) if on_branch == "alpha" else _command("beta", 6)
+    assert (repo.dir / f"commands/{on_branch}.md").read_text(encoding="utf-8") == merged
+    render()
+    assert repo.git("status", "--porcelain") == "", "a fresh render changes what the rebase left"
 
 
 def _on_git(trigger: Callable[[tuple[str, ...]], bool], action: Callable[[], None]) -> AbstractContextManager[object]:

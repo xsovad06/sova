@@ -467,7 +467,7 @@ def _update_files(
             # this forced sync to restore): nothing to write, but repair the stale
             # manifest hash so a future non-force sync doesn't derive a false
             # conflict from it.
-            if manifest_entry.hash != new_hash:
+            if working.records_hashes and manifest_entry.hash != new_hash:
                 working.commands[filename] = ManifestEntry(hash=new_hash, managed=True)
                 manifest_dirty = True
             result.skipped += 1
@@ -475,7 +475,7 @@ def _update_files(
 
         if not force:
             # An existing file that can't be verified against the manifest (unreadable
-            # encoding, permission error) must be treated as a conflict, not silently
+            # encoding, permission error, no recorded hash) must be treated as a conflict, not silently
             # overwritten: only a genuinely missing file falls through to a clean write.
             if file_exists and (installed_hash is None or installed_hash != manifest_entry.hash):
                 result.conflicts.append(filename)
@@ -513,7 +513,7 @@ def _update_files(
                 continue
             local_text = read_text_or_none(target_path)
             local_hash = file_hash(local_text) if local_text is not None else None
-            if local_hash != entry.hash and not delete_edited:
+            if (local_hash is None or local_hash != entry.hash) and not delete_edited:
                 # An explicit --force is the user asking for the retired copy to go even
                 # though it was locally modified; without it, a locally-modified retired
                 # entry is reported exactly like any other conflict above, rather than
@@ -675,6 +675,14 @@ def update_commands(
     return result
 
 
+def _installed_hash(entry: ManifestEntry, path: Path) -> str | None:
+    """The hash of what SOVA last installed at *path*: the recorded one, or the file's own when none is recorded."""
+    if entry.hash is not None:
+        return entry.hash
+    content = read_text_or_none(path)
+    return file_hash(content) if content is not None else None
+
+
 def _diff_files(
     source_files: list[tuple[str, Path]],
     target_dir: Path,
@@ -715,7 +723,7 @@ def _diff_files(
         if entry is None:
             result.new.append(filename)
             result.rendered[filename] = rendered
-        elif entry.hash != new_hash:
+        elif _installed_hash(entry, target_dir / filename) != new_hash:
             result.changed.append(filename)
             result.rendered[filename] = rendered
         else:
@@ -784,6 +792,8 @@ def _reverse_diff_files(
                 raw_canonical = _render_workflow_references(raw_canonical, workflow_names)
                 canonical_content = render_command(raw_canonical, variables)
                 canonical_hash = file_hash(canonical_content)
+                if entry.hash is None and local_hash == canonical_hash:
+                    continue
                 upstream_also_changed = canonical_hash != entry.hash
 
         result.modified.append(

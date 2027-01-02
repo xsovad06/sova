@@ -28,7 +28,7 @@ from typing import Callable, Union
 
 from sova.commands.catalog import CommandEntry, discover, get_canonical_dir, get_skills_dir, parse_frontmatter
 from sova.commands.distribution import InstallResult, install_skills
-from sova.commands.manifest import Manifest, file_hash, read_manifest
+from sova.commands.manifest import Manifest, drop_hashes, file_hash, read_manifest
 from sova.commands.self_render import repo_root, self_config
 from sova.commands.templates import build_variables, dedash_prose, split_fenced_lines, workflow_reference_re
 from sova.config.models import ProjectConfig
@@ -773,6 +773,7 @@ def render_self_skills(root: Path | None = None, target_dir: Path | None = None)
         # SKILL_NAME_PREFIX into each command-derived entry's directory name above,
         # and deliberately left every standalone skill's directory name bare.
         result = install_skills(scratch, target, self_config())
+    drop_hashes(target)
 
     log.info("skills.self_rendered", target=str(target), installed=result.installed)
     return result
