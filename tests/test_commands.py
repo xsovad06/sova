@@ -38,6 +38,7 @@ from sova.commands.manifest import (
     Manifest,
     ManifestEntry,
     create_manifest,
+    drop_hashes,
     file_hash,
     read_manifest,
     update_manifest,
@@ -304,6 +305,26 @@ class TestManifest:
         assert manifest is not None
         assert manifest.commands["develop.md"].hash == "new_hash"
 
+    @pytest.mark.parametrize("with_hashes", [True, False])
+    def test_reading_and_writing_keeps_the_layout(self, target_dir: Path, with_hashes: bool) -> None:
+        """A sync must not add hashes to a manifest that holds none, nor take them from an installed project's."""
+        create_manifest(target_dir, {"develop.md": "a_hash", "standup.md": "b_hash"})
+        if not with_hashes:
+            drop_hashes(target_dir)
+        before = (target_dir / MANIFEST_FILENAME).read_text(encoding="utf-8")
+        manifest = read_manifest(target_dir)
+        assert manifest is not None
+        assert manifest.commands["develop.md"] == ManifestEntry(hash="a_hash" if with_hashes else None, managed=True)
+
+        write_manifest(target_dir, manifest)
+
+        assert (target_dir / MANIFEST_FILENAME).read_text(encoding="utf-8") == before
+        assert ("hash" in before) is with_hashes
+
+    def test_dropping_the_hashes_of_a_missing_manifest_raises(self, target_dir: Path) -> None:
+        with pytest.raises(OSError, match="manifest"):
+            drop_hashes(target_dir)
+
     def test_frontmatter_re_pinned(self) -> None:
         m = _FRONTMATTER_RE.match("---\nname: foo\ndescription: bar\n---\nBody content")
         assert m is not None
@@ -444,6 +465,65 @@ class TestDistribution:
         assert "security.md" not in diff.new
         assert "security.md" not in diff.removed
         assert "security.md" not in diff.unchanged, "a skipped file was never compared, so it cannot count as a match"
+
+
+class TestManifestWithoutHashes:
+    """This repository's own manifests hold names only (#1883), so the file itself says whether it is current.
+
+    Nothing then tells a local edit from an old copy, so a sync reports a file that differs and never overwrites it.
+    """
+
+    @pytest.mark.parametrize(
+        ("state", "diff", "reverse_diff", "synced"),
+        [
+            pytest.param("current", "unchanged", [], "skipped", id="current"),
+            pytest.param("edited", "changed", ["modified"], "conflict", id="edited-or-old"),
+            pytest.param("deleted", "changed", ["deleted"], "updated", id="deleted"),
+            pytest.param("retired", "removed", ["modified"], "conflict", id="source-retired"),
+        ],
+    )
+    def test_a_file_is_judged_by_its_content(
+        self, canonical_dir: Path, target_dir: Path, state: str, diff: str, reverse_diff: list[str], synced: str
+    ) -> None:
+        cfg = ProjectConfig()
+        install_commands(canonical_dir, target_dir, cfg)
+        drop_hashes(target_dir)
+        copy = target_dir / "develop.md"
+        rendered = copy.read_text(encoding="utf-8")
+        if state == "edited":
+            copy.write_text("Mine.\n", encoding="utf-8")
+        elif state == "deleted":
+            copy.unlink()
+        elif state == "retired":
+            (canonical_dir / "develop.md").unlink()
+        names_only = (target_dir / MANIFEST_FILENAME).read_text(encoding="utf-8")
+
+        found = diff_commands(canonical_dir, target_dir, cfg)
+        assert [name for name in ("unchanged", "changed", "removed") if "develop.md" in getattr(found, name)] == [diff]
+        local = reverse_diff_commands(canonical_dir, target_dir, cfg)
+        listed = {"modified": [entry.filename for entry in local.modified], "deleted": local.deleted}
+        assert [name for name, files in listed.items() if "develop.md" in files] == reverse_diff
+
+        result = update_commands(canonical_dir, target_dir, cfg, prune_stale=True)
+
+        assert ("develop.md" in result.conflicts) is (synced == "conflict")
+        assert ("develop.md" in result.updated_files) is (synced == "updated")
+        assert result.manifest_written is (synced == "updated")
+        assert copy.read_text(encoding="utf-8") == ("Mine.\n" if state == "edited" else rendered)
+        assert (target_dir / MANIFEST_FILENAME).read_text(encoding="utf-8") == names_only
+
+    def test_an_unreadable_retired_file_is_kept(self, canonical_dir: Path, target_dir: Path) -> None:
+        """Its content is as unknown as the hash, and two unknowns are no proof that nobody edited it."""
+        cfg = ProjectConfig()
+        install_commands(canonical_dir, target_dir, cfg)
+        drop_hashes(target_dir)
+        (canonical_dir / "develop.md").unlink()
+        (target_dir / "develop.md").write_bytes(b"\xff\xfe not utf-8")
+
+        result = update_commands(canonical_dir, target_dir, cfg, prune_stale=True)
+
+        assert (result.conflicts, result.removed) == (["develop.md"], [])
+        assert (target_dir / "develop.md").exists()
 
 
 class TestUpdateFilenamesAllowList:

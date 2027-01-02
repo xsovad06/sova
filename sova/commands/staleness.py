@@ -44,7 +44,7 @@ SAFETY_CRITICAL_COMMANDS = frozenset({"address-pr", "pr", "rearrange-commits", "
 class StaleReason(StrEnum):
     """Why a copy cannot be trusted as current."""
 
-    # Its manifest hash differs from the rendered canonical: synced from an older SOVA.
+    # Its manifest hash, or the copy itself where none is recorded, differs from the rendered canonical.
     OUTDATED = "outdated"
     # It has no manifest entry: no record that the project ever received the current recipe.
     UNVERIFIED = "unverified"
@@ -60,8 +60,8 @@ class StaleCopy:
     ``customized`` is True when the file differs from the content its manifest
     records, so the project edited it after the sync; running SOVA's current
     recipe in its place then also sets that edit aside, which the caller says.
-    A copy with no manifest entry has nothing to compare against and is never
-    reported as customized.
+    A copy with no manifest entry, or whose entry records no hash, has nothing
+    to compare against and is never reported as customized.
     """
 
     reason: StaleReason
@@ -75,36 +75,13 @@ def find_stale_command(
     *,
     run_dir: Path | None = None,
 ) -> StaleCopy | None:
-    """Return why ``command``'s copy cannot be trusted as current, or None.
+    """Why ``command``'s copy cannot be trusted; None when it is current, not installed or not safety-critical.
 
-    Only a safety-critical command that is actually installed is judged:
-    without an installed copy in ``project_dir``, ``_resolve_command_prompt()``
-    inlines SOVA's current recipe instead of sending a slash command, so no
-    installed copy executes. An installed copy is stale when its manifest hash
-    differs from the rendered canonical (synced from an older version), or when
-    it has no manifest entry at all (no record that the project ever received
-    the current recipe). A local edit on top of a current copy is not stale:
-    the manifest still matches canonical, so the project's customization is
-    respected.
-
-    ``run_dir`` is the worktree the command will run in, when that is not
-    ``project_dir``. Claude Code resolves the slash command from the worktree,
-    and ``ensure_claude_artifacts()`` never overwrites a copy the branch tracks,
-    so a project that commits ``.claude/commands/`` runs the branch's own copy,
-    which can predate a fix the primary checkout already has. The copy and
-    manifest are then read from ``run_dir``, while config still comes from
-    ``project_dir``: a worktree carries no ``sova.db`` of its own.
-
-    A branch that edits ``BRANCH_TEMPLATE_DIR/<command>.md`` re-renders its own
-    copy, which then differs from the primary checkout's canonical. Running
-    SOVA's recipe in its place would drop the branch's own fix, so that copy is
-    current when it matches the render of the branch's tracked template and the
-    base has not changed the template since the fork point, which both
-    ``origin/<base_branch>`` and the primary's canonical template must confirm
-    (the remote-tracking ref is never fetched, so it can lag); see
-    :func:`_matches_branch_template`.
-
-    Raises on an unreadable install or config; the caller treats that as stale.
+    The hash its manifest records is compared, so a local edit on a current copy passes. Where none is recorded
+    (SOVA's own checkout) the copy itself is, so a local edit is stale. ``run_dir`` is the worktree the command will
+    run in: the copy is read there and the config in ``project_dir``, and a branch's render of its own template
+    passes while the base left that template alone. Raises on an unreadable install or config: treat it as stale.
+    Full entry: docs/architecture/command-stale-copy-replaced.md.
     """
     if command not in SAFETY_CRITICAL_COMMANDS:
         return None
@@ -184,7 +161,7 @@ def _is_customized(commands_dir: Path, filename: str) -> bool:
     """Whether the copy differs from the content its manifest entry records (a local edit after the sync)."""
     manifest = read_manifest(commands_dir)
     entry = manifest.commands.get(filename) if manifest is not None else None
-    if entry is None:
+    if entry is None or entry.hash is None:
         return False
     content = read_text_or_none(commands_dir / filename)
     return content is not None and file_hash(content) != entry.hash
@@ -207,8 +184,8 @@ def _matches_branch_template(
 ) -> bool:
     """Whether the branch's copy of ``filename`` renders from a template the branch carries and the base left alone.
 
-    Both must hold: the copy's manifest hash matches the render of the branch's
-    tracked template (same rendering as the primary comparison), and the base
+    Both must hold: the copy matches the render of the branch's tracked
+    template (the same comparison as with the primary's canonical), and the base
     has not changed that template since the fork point, which
     :func:`_base_left_template_alone` proves against both ``origin/<base_branch>``
     and ``canonical_template``. A base change means the copy is behind and a

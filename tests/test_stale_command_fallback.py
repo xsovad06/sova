@@ -30,7 +30,7 @@ from sova.agents.claude_code import ClaudeCodeAdapter
 from sova.commands import recipes
 from sova.commands.catalog import get_canonical_dir
 from sova.commands.distribution import diff_commands, install_commands, update_commands
-from sova.commands.manifest import ManifestEntry, file_hash, read_manifest, write_manifest
+from sova.commands.manifest import ManifestEntry, drop_hashes, file_hash, read_manifest, write_manifest
 from sova.commands.recipes import RecipeUnavailable, catalog_names, followed_recipes, follows_safety_critical_recipe
 from sova.commands.staleness import (
     BRANCH_TEMPLATE_DIR,
@@ -88,6 +88,15 @@ class TestFindStaleCommand:
 
         assert find_stale_command(project, "integrate-pr", cfg) == StaleCopy(StaleReason.UNVERIFIED, customized=False)
 
+    def test_without_a_recorded_hash_the_copy_itself_is_compared(self, project: Path, cfg: ProjectConfig) -> None:
+        """An old copy and a local edit then look the same, so neither runs and none is called customized."""
+        drop_hashes(_commands_dir(project))
+        assert find_stale_command(project, "address-pr", cfg) is None
+
+        (_commands_dir(project) / "address-pr.md").write_text("old or edited recipe\n", encoding="utf-8")
+
+        assert find_stale_command(project, "address-pr", cfg) == StaleCopy(StaleReason.OUTDATED, customized=False)
+
 
 class TestBranchCopyStaleness:
     """A slash command resolves from the worktree, so its copy is judged there.
@@ -124,12 +133,14 @@ def _commit_all(repo: Path, message: str) -> None:
     _git(repo, "commit", "-q", "-m", message)
 
 
-def _sova_checkout(root: Path, cfg: ProjectConfig) -> Path:
+def _sova_checkout(root: Path, cfg: ProjectConfig, *, with_hashes: bool = True) -> Path:
     """A SOVA-shaped branch: tracked templates plus the copies rendered from them, forked from `origin/<base>`."""
     wt = root / "sova-worktree"
     templates = wt / BRANCH_TEMPLATE_DIR
     shutil.copytree(get_canonical_dir(), templates)
     install_commands(templates, _commands_dir(wt), cfg, adapter=ClaudeCodeAdapter())
+    if not with_hashes:
+        drop_hashes(_commands_dir(wt))
     _git(wt, "init", "-q", "-b", cfg.base_branch)
     _git(wt, "config", "user.name", "test")
     _git(wt, "config", "user.email", "test@example.com")
@@ -145,7 +156,7 @@ def _edit_branch_template(wt: Path, cfg: ProjectConfig, *filenames: str) -> None
     for filename in filenames:
         template = wt / BRANCH_TEMPLATE_DIR / filename
         template.write_text(template.read_text(encoding="utf-8") + "\nBranch fix.\n", encoding="utf-8")
-    update_commands(wt / BRANCH_TEMPLATE_DIR, _commands_dir(wt), cfg, adapter=ClaudeCodeAdapter())
+    update_commands(wt / BRANCH_TEMPLATE_DIR, _commands_dir(wt), cfg, adapter=ClaudeCodeAdapter(), force=True)
     _commit_all(wt, "branch template fix")
 
 
@@ -182,9 +193,12 @@ class TestBranchTemplateExemption:
 
         assert stale is not None
 
-    def test_base_ref_follows_the_configured_base_branch(self, tmp_path: Path, project: Path) -> None:
+    @pytest.mark.parametrize("with_hashes", [True, False])
+    def test_base_ref_follows_the_configured_base_branch(
+        self, tmp_path: Path, project: Path, with_hashes: bool
+    ) -> None:
         develop = ProjectConfig(base_branch="develop")
-        wt = _sova_checkout(tmp_path, develop)
+        wt = _sova_checkout(tmp_path, develop, with_hashes=with_hashes)
         _edit_branch_template(wt, develop, "address-pr.md")
         assert find_stale_command(project, "address-pr", develop, run_dir=wt) is None
 

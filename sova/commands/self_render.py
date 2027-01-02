@@ -32,6 +32,7 @@ from pathlib import Path
 
 from sova.commands.catalog import get_canonical_dir
 from sova.commands.distribution import InstallResult, UpdateResult, install_commands
+from sova.commands.manifest import drop_hashes
 from sova.commands.tech_guidance import GUIDANCE_SUBDIR, sync_tech_guidance
 from sova.config.models import ProjectConfig
 from sova.utils.logging import get_logger
@@ -105,6 +106,7 @@ def render_self(root: Path | None = None, target_dir: Path | None = None) -> Ins
     target = target_dir if target_dir is not None else base / RENDERED_SUBDIR
 
     result = install_commands(canonical, target, self_config())
+    drop_hashes(target)
     log.info("commands.self_rendered", target=str(target), installed=result.installed)
     return result
 
@@ -118,6 +120,7 @@ def render_self_guidance(root: Path | None = None) -> UpdateResult:
     result = sync_tech_guidance(base, self_config().model_copy(update={"project_type": SELF_PROJECT_TYPE}), force=True)
     if result is None:
         raise OSError(f"Could not read the technology guidance under {base}")
+    drop_hashes(base / GUIDANCE_SUBDIR)
     return result
 
 

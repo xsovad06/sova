@@ -22,9 +22,9 @@ MANIFEST_VERSION = 1
 
 @dataclass
 class ManifestEntry:
-    """A single command entry in the manifest."""
+    """A single command entry in the manifest. ``hash`` is None when the manifest records none."""
 
-    hash: str
+    hash: str | None
     managed: bool = True
 
 
@@ -34,6 +34,7 @@ class Manifest:
 
     version: int = MANIFEST_VERSION
     commands: dict[str, ManifestEntry] = field(default_factory=dict)
+    records_hashes: bool = True  # False for a manifest that lists names only (see drop_hashes())
 
 
 def create_manifest(target_dir: Path, entries: dict[str, str]) -> None:
@@ -62,11 +63,25 @@ def read_manifest(target_dir: Path) -> Manifest | None:
     manifest = Manifest(version=data.get("version", MANIFEST_VERSION))
     for name, entry_data in data.get("commands", {}).items():
         manifest.commands[name] = ManifestEntry(
-            hash=entry_data.get("hash", ""),
+            hash=entry_data.get("hash"),
             managed=entry_data.get("managed", True),
         )
+    manifest.records_hashes = not manifest.commands or any(e.hash is not None for e in manifest.commands.values())
 
     return manifest
+
+
+def drop_hashes(target_dir: Path) -> None:
+    """Reduce the manifest in *target_dir* to its names, for a checked-in tree whose tests compare every file.
+
+    A hash of the file beside it changes with every edit, so two branches that edit one command conflict on it even
+    where the command itself merges, and neither side's hash fits the merged file.
+    """
+    manifest = read_manifest(target_dir)
+    if manifest is None:
+        raise OSError(f"No readable manifest in {target_dir}")
+    manifest.records_hashes = False
+    write_manifest(target_dir, manifest)
 
 
 def update_manifest(target_dir: Path, filename: str, content_hash: str) -> None:
@@ -86,7 +101,7 @@ def file_hash(content: str) -> str:
 
 
 def write_manifest(target_dir: Path, manifest: Manifest) -> None:
-    """Write a full ``Manifest`` object to disk in one shot.
+    """Write a full ``Manifest`` object to disk in one shot, without hashes when it does not record them.
 
     Public so a caller updating several entries in a loop (e.g.
     ``_update_files`` in ``sova.commands.distribution``) can mutate a single
@@ -96,7 +111,10 @@ def write_manifest(target_dir: Path, manifest: Manifest) -> None:
     """
     data = {
         "version": manifest.version,
-        "commands": {name: {"hash": e.hash, "managed": e.managed} for name, e in manifest.commands.items()},
+        "commands": {
+            name: {"hash": e.hash, "managed": e.managed} if manifest.records_hashes else {"managed": e.managed}
+            for name, e in manifest.commands.items()
+        },
     }
     manifest_path = target_dir / MANIFEST_FILENAME
     manifest_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
