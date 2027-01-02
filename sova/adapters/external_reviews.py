@@ -33,13 +33,8 @@ _CHECK_NAMES: dict[str, str] = {
     "coderabbit": "CodeRabbit",
 }
 
-# Shared by both prompt builders below so the two can never describe the commit
-# scope rule differently. Worded project-neutrally: this module builds a prompt
-# for an agent working inside whatever project SOVA is installed into, which
-# may have no invariants/commit-format.sh (or any file by that name) and no
-# sova/git or sova/utils directories of its own, so naming this repository's
-# own scope list or examples here would point the agent at conventions that
-# don't exist in its actual target project.
+# Shared by both prompt builders below, and worded without this repository's own scopes or files: the agent works in
+# whatever project SOVA is installed into.
 _COMMIT_SCOPE_GUIDANCE = (
     "<scope> must match this repository's own commit-scope convention: follow any "
     "commitlint config, pre-push hook, or contributor guide it ships, and otherwise "
@@ -206,12 +201,8 @@ async def fetch_sonarcloud_issues(
 class CoverageReport:
     """Coverage analysis results from SonarCloud for a PR.
 
-    Attributes:
-        coverage_pct: Coverage on new code, or ``None`` when SonarCloud sent no figure (nothing to cover) or one
-            that cannot be read: unknown, never 0%.
-        required_pct: Quality gate threshold percentage (configurable via
-            ``sonarcloud.coverage_threshold`` in SOVA config, default 80.0).
-        findings: File/line-level uncovered-code issues from SonarCloud API.
+    ``coverage_pct`` (on new code) is ``None`` when SonarCloud sent no usable figure: unknown, never 0%.
+    ``required_pct`` is ``sonarcloud.coverage_threshold``.
     """
 
     coverage_pct: Decimal | None
@@ -252,10 +243,8 @@ async def fetch_sonarcloud_coverage_issues(
 ) -> CoverageReport | None:
     """Fetch coverage-specific data from SonarCloud for a PR.
 
-    Queries the measures API for coverage metrics and the issues API for
-    uncovered-line findings. Returns ``None`` when SonarCloud is not
-    configured or unreachable. A report whose ``coverage_pct`` is ``None``
-    means SonarCloud answered without a usable figure.
+    ``None`` when SonarCloud is not configured or unreachable; a report without a ``coverage_pct`` means it answered
+    without a usable figure.
     """
     if not project_key:
         return None
@@ -363,10 +352,9 @@ def format_coverage_findings_for_prompt(report: CoverageReport, *, test_cmd: str
     return "".join(lines)
 
 
-# ``lastComment`` reads a thread's last few comments: the last is its last word, and the two before it let a SOVA
-# declined reply followed by a reviewer's acknowledgement still be read as SOVA's decline (review_threads). Every
-# other reader takes only the last node. GitHub returns only the comments a thread has, so the window adds bodies
-# only to threads with replies; it is kept at three to bound the page size of 100 threads.
+# The last three comments of a thread: the last is its last word, and the two before it show a SOVA declined reply that
+# a reviewer then acknowledged (review_threads). Every other reader takes only the last node. Kept at three to bound the
+# page size of 100 threads.
 _REVIEW_THREADS_QUERY = """
 query($owner: String!, $name: String!, $pr: Int!, $cursor: String) {
   repository(owner: $owner, name: $name) {
@@ -496,11 +484,8 @@ class _ThreadsResult:
 _DEFAULT_CODERABBIT_AUTHORS = frozenset({"coderabbitai", "coderabbitai[bot]", "coderabbit[bot]"})
 DEFAULT_CODERABBIT_AUTHORS = _DEFAULT_CODERABBIT_AUTHORS
 
-# Across 123 CodeRabbit findings on this repository's PRs a condensed comment ran
-# to a median of about 900 characters and a 95th percentile of about 2300, so
-# this cap only fires on an outlier. It replaces a raw 500-character slice that
-# cut the title off 42% of those findings, because the raw comment leads with
-# badge markup and a collapsed log of the scripts CodeRabbit ran.
+# A condensed comment stays well below this, so the cap fires only on an outlier. Never slice the raw comment instead:
+# it leads with badges and a log of the scripts CodeRabbit ran, so the title would be cut off.
 _CODERABBIT_MESSAGE_LIMIT = 4000
 
 # Collapsed sections holding CodeRabbit's own working rather than the finding:
@@ -580,11 +565,8 @@ def _render_details(inner: str) -> str:
 def _condense_details(text: str) -> str:
     """Replace each top-level ``<details>`` block in *text* with its rendering.
 
-    Tracks nesting depth rather than matching with one regex, since a kept block
-    can hold another. Tags are found on the code-masked copy, so one inside a
-    code fence or an inline code span is content, not structure (a suggested diff
-    of an HTML template, a tag quoted in backticks).
-    An unclosed block is left verbatim.
+    Counts nesting depth, since a kept block can hold another. Tags are found on the code-masked copy, so one inside a
+    code fence or span is content. An unclosed block is left verbatim.
     """
     out: list[str] = []
     depth = 0
@@ -609,12 +591,9 @@ def _condense_details(text: str) -> str:
 def condense_coderabbit_comment(body: str) -> str:
     """Reduce a CodeRabbit review comment to the text an agent needs to fix it.
 
-    Drops the collapsed noise sections (``_CODERABBIT_NOISE_SUMMARIES``), HTML
-    comments and badge images, and unwraps the remaining collapsed sections
-    (a suggested fix, a committable suggestion) into plain labelled text. Code
-    fences and inline code spans are left untouched, so a suggested diff of a
-    file that itself holds HTML comments keeps them. Plain markdown, as a human
-    writes it, passes through unchanged apart from blank-line runs outside code.
+    Drops the noise sections (``_CODERABBIT_NOISE_SUMMARIES``), HTML comments and badges, and unwraps the other
+    collapsed sections into labelled text. Code is left untouched, so a suggested diff of a file with HTML comments
+    keeps them. A person's plain markdown passes through unchanged, apart from blank-line runs.
     """
     text = _sub_outside_code(_condense_details(body), _MARKUP_RE)
     return _collapse_blank_runs(text).strip()
@@ -635,12 +614,9 @@ _CODERABBIT_RATING_FIELD_RE = re.compile(
 def parse_coderabbit_severity(condensed: str) -> str | None:
     """CodeRabbit's rating from the header line of a condensed comment, or None when it has none.
 
-    Only the first non-empty line is read, split into fields on CodeRabbit's separators
-    (``·`` now, ``|`` in the older format), so a rating word in the finding text or a code
-    fence is never taken as the rating. Code on that line (a fence opener's info string, an
-    inline code span) is blanked before splitting, so a rating quoted in code is not read either.
-    A masked copy whose line count differs from the input (which ``_mask_code()`` promises never to
-    produce) reads as unrated, so the caller's MAJOR fallback applies instead of the fetch failing.
+    Only the first non-empty line is read, with its code blanked, so a rating word in the finding or in code is never
+    taken for it. The fields are separated by ``·``, in the older format by ``|``. A masked copy with another line count
+    reads as unrated, so the caller's MAJOR fallback applies instead of the fetch failing.
     """
     lines = condensed.split("\n")
     masked = _mask_code(condensed).split("\n")
@@ -795,10 +771,9 @@ def _guard_hit(finding: ExternalFinding, security: SecurityConfig) -> ScanResult
 def withheld_findings(findings: list[ExternalFinding], *, security: SecurityConfig) -> list[ExternalFinding]:
     """The findings :func:`format_findings_for_prompt` replaces with a withheld placeholder.
 
-    ``dispatch_prompt()`` runs the fail-closed ``guard_prompt()`` over the whole prompt, so one review comment
-    that quotes an injection phrase (CodeRabbit explaining an injection bug, for example) would otherwise fail
-    the step for every finding, on every retry. A withheld finding never reaches the agent: its thread must
-    stay open for a person.
+    ``dispatch_prompt()`` guards the whole prompt and fails closed, so one comment that quotes an injection phrase would
+    fail the step for every finding, on every retry. A withheld finding never reaches the agent, so its thread must stay
+    open for a person.
     """
     return [f for f in findings if _guard_hit(f, security) is not None]
 

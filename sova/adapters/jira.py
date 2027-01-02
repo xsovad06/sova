@@ -117,13 +117,8 @@ def _starts_with_marker(parts: list[str], start: int) -> bool:
 def _coerce_text(value: object) -> str:
     """Return ``value`` if it is a string, else ``""``.
 
-    ADF is untrusted input from an external system: a ``text`` or ``attrs.text``
-    field can be ``null`` (or any other non-string JSON value) despite the key
-    being present, which ``dict.get(key, default)`` does not catch since the
-    default only applies when the key is missing. An unguarded ``None`` here
-    does not fail at the eventual ``"".join(parts)`` as it first appears: the
-    very next node's ``end_line()`` call reads ``parts[-1].endswith("\\n")`` and
-    raises ``AttributeError`` on ``None`` before ``join`` is ever reached.
+    ADF is untrusted: a ``text`` field can be present and ``null``, which ``dict.get(key, default)`` does not catch, and
+    the next node's ``end_line()`` would raise on it.
     """
     return value if isinstance(value, str) else ""
 
@@ -152,10 +147,8 @@ def _lost_connection_as_adapter_error(action: str) -> Iterator[None]:
 def _is_exact_identity_match(query: str, result: dict) -> bool:
     """Check whether a Jira ``/user/search`` result is an exact identity match for ``query``.
 
-    ``/user/search`` matches on a prefix basis, so this narrows a possibly broad
-    candidate list down to results that exactly equal the query (case-insensitive)
-    on email, email local-part, or display name, closing off collisions where the
-    query is a substring of an unrelated user's identity.
+    That search matches prefixes, so only an equal email, email local-part or display name (case-insensitive) counts,
+    never an unrelated user whose identity contains the query.
     """
     query_norm = query.strip().lower()
     if not query_norm:
@@ -231,12 +224,10 @@ class JiraAdapter(TaskAdapter):
         priority_mapping: dict[str, str] | None = None,
         pr_forge: TaskAdapter | None = None,
     ) -> None:
-        # pr_forge is the GitHub adapter for the repository holding this project's pull requests: Jira tracks
-        # the issues, but reviews, PR comments and reviewers live on GitHub. None when github_repo names no
-        # GitHub repository (a GitLab project), which leaves PR writes with nowhere to go.
-        # jql_filter is appended verbatim to queries: callers own validation.
-        # component is sanitized; jql_filter is not because it may contain
-        # operators, functions, and nested clauses that sanitization would break.
+        # pr_forge is the GitHub adapter for this project's pull requests: Jira tracks the issues, but reviews and PR
+        # comments live on GitHub. None when github_repo is no GitHub repository, which leaves PR writes nowhere to go.
+        # jql_filter goes into queries verbatim, so callers own its validation: sanitizing it would break operators and
+        # nested clauses. component is sanitized.
         super().__init__(repo="", github_user="")
         self.base_url = base_url.rstrip("/")
         self.email = email
@@ -282,15 +273,8 @@ class JiraAdapter(TaskAdapter):
     def _label_lock(self, issue_key: str) -> asyncio.Lock:
         """Per-issue lock serializing this instance's ``_set_state_label`` calls.
 
-        ``_set_state_label`` computes its remove/add ops from a GET snapshot
-        of the current labels. Two concurrent calls that both read the same
-        stale state label each queue a remove for it and an add for their own
-        new label; Jira applies both PUTs against its live state, so the
-        second call's removal becomes a no-op and both new state labels
-        survive. Serializing on this lock makes the second call's read see
-        the first call's already-applied write, closing that window for calls
-        made through this adapter instance (not across processes or other
-        Jira clients).
+        Two calls that read the same stale state label would both queue its removal and add their own, and both new
+        labels would survive. Covers this adapter instance only, not other processes or Jira clients.
         """
         return self._label_locks.setdefault(issue_key, asyncio.Lock())
 
@@ -441,17 +425,9 @@ class JiraAdapter(TaskAdapter):
     async def transition_state(self, task_id: str, new_state: TaskState) -> None:
         """Move the issue to *new_state* on both tracks SOVA reads state from.
 
-        The ``agent:*`` label is SOVA's own state record and is independent of
-        Jira's workflow status: several ``TaskState`` values (``TRIAGED``,
-        ``RESEARCHED``, ``NEEDS_SPEC``, ``HUMAN_ONLY``) have no corresponding
-        Jira status by design, so ``_trigger_transition`` legitimately finds no
-        match for them and returns ``False``. Gating the label update on that
-        result meant those states could never be recorded at all: the
-        researcher-approves-spec handoff silently left the issue's label at
-        its previous state, and the next Gate 3 check on the developer read
-        the stale label and refused a legitimately-ready issue. The label
-        update is therefore always attempted, and the Jira status transition
-        is a best-effort addition layered on top when a matching status exists.
+        The ``agent:*`` label is SOVA's own record, and several states (``TRIAGED``, ``RESEARCHED``, ``NEEDS_SPEC``,
+        ``HUMAN_ONLY``) have no Jira status by design. So the label is always updated and the Jira transition is best
+        effort: gating the label on it would never record those states, and the next state gate would read the old one.
         """
         issue_key = self._resolve_key(task_id)
 
@@ -536,18 +512,10 @@ class JiraAdapter(TaskAdapter):
     async def _resolve_account_id(self, query: str) -> str | None:
         """Resolve a Jira Cloud accountId from a username, display name, or email.
 
-        Jira Cloud's REST API v3 identifies users by ``accountId`` only (the
-        legacy ``name`` field was removed as part of the GDPR-driven user
-        privacy API migration), so the assignee field must be set via a
-        resolved accountId rather than the raw identifier passed in.
+        The REST API v3 knows users by ``accountId`` only. ``/user/search`` matches prefixes, so several candidates are
+        requested and only an exact match counts, rather than assign the first one.
 
-        ``/user/search`` matches on a prefix basis, so a partial or colliding
-        query can return an unrelated user. Requesting multiple candidates and
-        keeping only exact matches (against email local-part, full email, or
-        display name) rejects an ambiguous result instead of silently
-        assigning the first prefix match.
-
-        None means the search found no single match; a search that failed raises.
+        None means no single match; a search that failed raises.
         """
         response = await self._http.get("/user/search", params={"query": query, "maxResults": _MAX_USER_SEARCH_RESULTS})
         if response.status_code != 200:
@@ -808,13 +776,10 @@ class JiraAdapter(TaskAdapter):
     async def _priority_name_for(self, issue_key: str, level: Priority) -> str:
         """The name for ``level`` among the priorities the issue's project allows; never an invented one.
 
-        The allowed names come from the issue's edit metadata (``GET /issue/{key}/editmeta``), which applies the
-        project's priority scheme. The global ``GET /priority`` list spans every scheme, so a name picked from it
-        can be one this project rejects (``High`` where the scheme offers only its alias ``Major``). Several
-        names can map to one level (Highest and Critical, Major and High): the name spelled like the level wins,
-        else the first the issue allows. An issue whose edit screen has no priority field, or whose scheme has no
-        name for the level, raises ``PriorityUnavailableError``. ``UNDEFINED`` has no Jira equivalent, since an
-        unrecognized name also resolves to it.
+        Read from the issue's edit metadata, which applies the project's scheme: the global ``GET /priority`` list spans
+        every scheme, so a name from it can be rejected. The name spelled like the level wins over an alias (Major for
+        High). No priority field, or no name for the level, raises ``PriorityUnavailableError``. ``UNDEFINED`` has no
+        Jira equivalent.
         """
         resp = await self._http.get(f"{self._issue_path(issue_key)}/editmeta")
         if resp.status_code != 200:
@@ -845,10 +810,9 @@ class JiraAdapter(TaskAdapter):
     async def _create_priority_name(self, issue_type: str, level: Priority) -> str | None:
         """The priority name to send when creating an ``issue_type`` issue at ``level``, or None to omit the field.
 
-        The allowed names come from the project's create metadata for that issue type, so the name is one its
-        priority scheme accepts; an invented one would make Jira reject the whole create with a 400. A create
-        screen without a priority field, a scheme with no name for the level, or unreadable metadata all omit
-        the field (logged), leaving Jira's default priority: ticket creation must still succeed.
+        From the project's create metadata for that type, since Jira answers a name its scheme does not have with a 400
+        for the whole create. No priority field, no name for the level or unreadable metadata omits the field (logged):
+        the ticket must still be created.
         """
         if level is Priority.UNDEFINED:
             return None
@@ -1025,10 +989,8 @@ class JiraAdapter(TaskAdapter):
     async def get_tasks_by_keys(self, keys: Iterable[str]) -> list[Task]:
         """Fetch the issues with these keys in one bulk request, regardless of the queue's JQL filter.
 
-        Keys are trimmed, upper-cased and deduplicated, and a malformed one is dropped before the request.
-        At most ``MAX_BULK_FETCH_KEYS`` keys are fetched: the caller bounds the batch. A key Jira cannot find,
-        or one the user cannot see, is simply absent from the result. A failed request raises
-        ``AdapterError``, so a failure is never mistaken for "no such issue".
+        A malformed key is dropped, at most ``MAX_BULK_FETCH_KEYS`` are fetched, and one Jira cannot find or show is
+        absent from the result. A failed request raises ``AdapterError``, so it is never mistaken for "no such issue".
         """
         wanted = list(dict.fromkeys(k.strip().upper() for k in keys))
         valid = [k for k in wanted if self._ISSUE_KEY_RE.match(k)][:MAX_BULK_FETCH_KEYS]
@@ -1068,13 +1030,8 @@ class JiraAdapter(TaskAdapter):
     def _extract_text(description: dict | None, issue_key: str = "") -> str:
         """Flatten an ADF document to plain text.
 
-        Walks the node tree recursively: ADF nests list content several levels
-        deep (``bulletList`` -> ``listItem`` -> ``paragraph`` -> ``text``), so a
-        single-level scan silently drops every list, which on a bullet-heavy
-        ticket is most of the body.
-
-        ``issue_key`` is used only to identify the ticket in the depth-cap
-        warning, so an operator seeing one can tell which ticket lost content.
+        Recursive, because ADF nests list content several levels deep and a single-level scan would drop every list.
+        ``issue_key`` only names the ticket in the depth-cap warning.
         """
         if not description:
             return ""
@@ -1084,10 +1041,7 @@ class JiraAdapter(TaskAdapter):
         def end_line() -> None:
             """Terminate the current line, collapsing a run of blank lines.
 
-            A block node whose last child was itself a block has already had a
-            newline emitted on its behalf, so appending unconditionally would
-            leave a stray blank line after every nested list and multi-paragraph
-            list item.
+            A nested block has already ended its own line, so a second newline would leave a stray blank one.
             """
             if parts and parts[-1].endswith("\n"):
                 return
@@ -1284,14 +1238,8 @@ class JiraAdapter(TaskAdapter):
                 log.info("transition.triggered", issue=issue_key, transition=transition_name)
                 return True
 
-        # Several TaskState values (TRIAGED, RESEARCHED, NEEDS_SPEC, HUMAN_ONLY)
-        # have no entry in _DEFAULT_TRANSITIONS by design: they are SOVA label
-        # states with no Jira workflow status counterpart, so finding no match
-        # for them is the expected, correct outcome, not a misconfiguration.
-        # Logging that at warning would page on every such transition on every
-        # Jira project. It is only a genuine warning-worthy miss when the
-        # target had real candidates (a default list or an explicit config
-        # override) and none of them matched what the board actually offers.
+        # Several SOVA states (TRIAGED, RESEARCHED, ...) have no Jira status by design, so no match is normal for them.
+        # It is worth a warning only when the target had candidates and the board offers none of them.
         has_candidates = bool(_DEFAULT_TRANSITIONS.get(target_state)) or bool(config_name)
         log_fn = log.warning if has_candidates else log.info
         log_fn(

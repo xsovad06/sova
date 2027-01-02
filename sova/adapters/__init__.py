@@ -18,13 +18,10 @@ log = get_logger(component="adapters")
 
 
 def create_adapter(config: ProjectConfig, *, require_configured_github_auth: bool = False) -> TaskAdapter:
-    """Create a task adapter from project configuration.
+    """Create a task adapter from project configuration, by ``config.task_source.type``.
 
-    The adapter type is determined by ``config.task_source.type``. GitHub
-    verification can require the configured account's token on every request.
-
-    Raises:
-        ValueError: If the adapter type is unknown or required config is missing.
+    *require_configured_github_auth* makes GitHub verification demand the configured account's token on every request.
+    Raises ValueError for an unknown type or missing required config.
     """
     adapter_type = config.task_source.type
 
@@ -87,10 +84,9 @@ def _github_adapter(config: ProjectConfig, *, require_configured_auth: bool = Fa
     )
 
 
-# owner/repo, the only github_repo form gh accepts for --repo without a host; a GitLab URL is
-# not one. ASCII only and matched in full, so a trailing newline or a non-ASCII name is rejected up front
-# instead of by gh. A bare GitLab "group/project" has the same shape and cannot be told apart: the config
-# has no forge field, so it is taken for GitHub and fails at gh.
+# owner/repo, the only github_repo form gh accepts for --repo without a host. ASCII only and matched in full, so a
+# trailing newline is rejected here instead of by gh. A bare GitLab "group/project" has the same shape and fails at gh:
+# the config has no forge field to tell them apart.
 _GITHUB_REPO_RE = re.compile(r"[\w.-]+/[\w.-]+", re.ASCII)
 
 

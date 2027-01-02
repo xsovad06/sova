@@ -1,13 +1,7 @@
-"""SOVA-owned GitHub label taxonomy.
+"""SOVA-owned GitHub label taxonomy: the one list of labels this project creates and expects on a repo.
 
-Single source of truth for the type/area/agent/sova labels this project
-creates and expects on a repo's issue tracker. Shared by the dashboard
-settings page (which reports which of these are missing) and
-``sova.adapters.github``'s label auto-create retry, so that retry's
-allowlist of labels it is permitted to mint can never drift from what the
-settings page itself considers "required". Leaf module: no intra-sova
-imports, so the adapter layer can depend on it without pulling in the
-dashboard.
+The settings page reports which are missing, and ``sova.adapters.github`` builds ``_AUTO_CREATABLE_LABELS`` (what its
+not-found retry may create) from the same list, so the two cannot drift. Leaf module: no intra-sova imports.
 """
 
 from __future__ import annotations

@@ -58,11 +58,8 @@ class Priority(StrEnum):
     def from_labels(cls, labels: list[str]) -> Priority:
         """Parse the priority level out of a list of tracker labels.
 
-        Recognises 'priority: <level>' and the compact 'priority:<level>'
-        alias, case- and whitespace-insensitive. Multiple priority labels
-        (e.g. a human mislabeling) resolve to the single most urgent match
-        rather than raising or returning more than one. An absent or
-        unrecognized priority label resolves to UNDEFINED.
+        'priority: <level>' and the compact 'priority:<level>', ignoring case and spaces. The most urgent of several
+        wins. None, or an unrecognized one, is UNDEFINED.
         """
         matches = []
         for label in labels:
@@ -91,14 +88,9 @@ class Priority(StrEnum):
     def lookup_jira(cls, jira_priority_name: str | None, overrides: Mapping[str, str] | None = None) -> Priority | None:
         """Map a Jira priority name to a level, or None when the name is unrecognized.
 
-        Jira's priority scheme is configurable per instance, so the built-in
-        table covers the common defaults plus customized schemes
-        ('P1 - Critical', 'Critical (migrated)', MoSCoW). ``overrides`` (the
-        operator's ``task_source.jira_priority_mapping``, Jira name to level
-        value) is checked first and wins over the built-in table. Matching is
-        case-insensitive and trimmed, and a 'P<n> - ' prefix and ' (migrated)'
-        suffix are stripped. A None or empty name is "no priority set", not
-        unrecognized, so it resolves to UNDEFINED.
+        Jira's scheme is configurable, so the built-in table also covers customized names ('P1 - Critical', 'Critical
+        (migrated)', MoSCoW), and ``overrides`` (``task_source.jira_priority_mapping``) wins over it. An empty name is
+        "no priority set", which is UNDEFINED.
         """
         raw = (jira_priority_name or "").strip().lower()
         if not raw:
@@ -116,12 +108,8 @@ class Priority(StrEnum):
     def has_label(cls, labels: list[str]) -> bool:
         """Return True if any label in the list looks like a priority label.
 
-        Used to decide whether a default 'priority: undefined' label needs
-        to be added on issue creation; checks the 'priority:' prefix alone
-        (not whether the value is recognized) so an issue is never given a
-        second priority label alongside an existing, unrecognized one. A
-        bare prefix with no value after it does not count: there is nothing
-        there to treat as an existing priority.
+        Decides whether a new issue needs the default 'priority: undefined'. Only the prefix is checked, so an issue
+        with an unrecognized value never gets a second priority label; a bare prefix does not count.
         """
         normalized = [label.strip().lower() for label in labels]
         return any(n.startswith(_LABEL_PREFIX) and n.removeprefix(_LABEL_PREFIX).strip() for n in normalized)
