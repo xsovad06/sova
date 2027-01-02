@@ -42,17 +42,9 @@ def recommend_capacity(
 ) -> CapacityRecommendation:
     """Compute a capacity recommendation from historical resource summaries.
 
-    Args:
-        summaries: List of dicts with keys: avg_cpu_percent, peak_cpu_percent,
-            peak_memory_rss_bytes.
-        current_max: Current max_parallel_agents setting.
-        cpu_count: Number of logical CPUs.
-        total_memory_bytes: Total system memory in bytes.
-        current_cpu_percent: Current system CPU usage.
-        current_memory_percent: Current system memory usage.
-        cross_project_cpu_percent: CPU used by other SOVA instances.
-        safety_margin: Fraction of capacity to reserve (0.0-0.5).
-        latest_summary_time: Timestamp of the most recent summary (for staleness).
+    *summaries* are dicts with avg_cpu_percent, peak_cpu_percent and peak_memory_rss_bytes. *cross_project_cpu_percent*
+    is the CPU used by other SOVA instances, *safety_margin* the fraction of capacity to reserve (0.0-0.5),
+    *latest_summary_time* tells how stale the data is.
     """
     if len(summaries) < _MIN_SUMMARIES:
         return CapacityRecommendation(

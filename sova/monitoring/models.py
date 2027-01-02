@@ -10,10 +10,8 @@ from dataclasses import dataclass
 class ResourceSample:
     """A single point-in-time resource measurement for a process tree.
 
-    I/O values are per-interval deltas (computed per-PID in ResourceCollector).
-    ``cpu_percent`` is the CPU time the whole process tree used over the last
-    sampling interval (100 is one full core, so a multi-core tree exceeds it), or
-    ``None`` for the first sample of a collector, which has no baseline yet.
+    I/O values are per-interval deltas. ``cpu_percent`` is the CPU time of the whole tree over the last interval (100 is
+    one full core), or ``None`` for a collector's first sample, which has no baseline.
     """
 
     timestamp: float
@@ -30,10 +28,7 @@ class ResourceSample:
 class ResourceSummary:
     """Aggregated summary computed from a series of ResourceSamples.
 
-    When constructed via ``from_samples``, only the in-memory sample window
-    is considered.  ``ResourceCollector.get_summary()`` uses rolling aggregates
-    that cover the entire monitoring period even when early samples have been
-    evicted from the bounded deque.
+    ``from_samples`` sees only the in-memory window; ``ResourceCollector.get_summary()`` covers the whole period.
     """
 
     sample_count: int

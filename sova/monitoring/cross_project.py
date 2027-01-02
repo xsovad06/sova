@@ -1,9 +1,7 @@
 """Cross-project metrics sharing via file-based JSON snapshots.
 
-Each dashboard periodically writes a JSON snapshot of its resource usage to
-``~/.sova/metrics/{slug}.json``.  A reader aggregates all snapshots, filtering
-stale entries.  This enables the resource widget to show machine-wide resource
-usage across all running SOVA dashboards.
+Each dashboard writes its resource usage to ``~/.sova/metrics/{slug}.json``; a reader adds them up, without stale ones,
+so the resource widget shows machine-wide usage.
 """
 
 from __future__ import annotations
@@ -99,11 +97,9 @@ class MetricsSnapshotWriter:
         while True:
             await asyncio.sleep(_WRITE_INTERVAL)
             try:
-                # Collect metrics on the event loop thread: get_system_metrics()
-                # reads pa.agents (shared dict modified only from the event loop
-                # thread). Running it in an executor thread would race with
-                # concurrent dict mutations (agent start/stop) and raise
-                # RuntimeError: dictionary changed size during iteration.
+                # On the event loop thread: get_system_metrics() reads the agent pool's dict, which only that thread
+                # changes. In an executor it would race with an agent start or stop ("dictionary changed size during
+                # iteration").
                 data = self._collect_metrics()
                 if data is not None:
                     # Only the disk I/O is offloaded, no shared state accessed.
@@ -167,13 +163,7 @@ def read_cross_project_metrics(
     *,
     metrics_dir: Path | None = None,
 ) -> dict:
-    """Read and aggregate metrics from all running SOVA dashboards.
-
-    Returns a dict with:
-      - ``this_project``: metrics for the current project (or None)
-      - ``other_projects``: list of metrics from other projects
-      - ``machine_totals``: aggregated machine-wide totals
-    """
+    """Read all running dashboards' metrics: ``this_project`` (or None), ``other_projects``, ``machine_totals``."""
     mdir = metrics_dir or _DEFAULT_METRICS_DIR
     current_slug = _slugify(current_project_dir)
     now = time.time()
@@ -241,10 +231,9 @@ def _idle_project_limit(slug: str, path: Path) -> int | None:
 def read_hub_metrics(current_slug: str) -> dict:
     """The same answer as ``read_cross_project_metrics()``, for a multi-project hub, from its in-memory agent pools.
 
-    Lists every registered project whose directory exists and that has a pool or a config that loads (as the hub's
-    startup does), with "0 agents" for one whose pool has not been created this session. *current_slug* is
-    ``this_project`` (None when that project is skipped); the rest are ``other_projects``. No snapshot file is read,
-    so a single-project dashboard running beside the hub is not listed.
+    Lists every registered project whose directory exists and that has a pool or a loadable config, with "0 agents" for
+    one whose pool has not been created this session. *current_slug* is ``this_project`` (None when that project is
+    skipped). No snapshot file is read, so a single-project dashboard running beside the hub is not listed.
     """
     pools = list_all_pools()
     kept: list[tuple[str, Path, list[dict], int]] = []
