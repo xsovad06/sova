@@ -39,9 +39,7 @@ TEST_COUNT=$(git ls-files -z '*test_*.py' '*_test.py' | xargs -0 grep -HcE '^[[:
 Search documentation files for count references and compare:
 
 ```bash
-for f in README.md CLAUDE.md AGENTS.md docs/*.md .claude/rules/*.md; do
-  [ -f "$f" ] && grep -niE '(tests|services|routers|templates|steps|commands|pages|modules|models|subcommands)[[:space:]]*:?[[:space:]]*[0-9][0-9,]*\+?|[0-9][0-9,]*\+?[[:space:]]*(tests|services|routers|templates|steps|commands|pages|modules|models|subcommands)' "$f"
-done
+grep -rniE --include='*.md' --exclude-dir=node_modules '(tests|services|routers|templates|steps|commands|pages|modules|models|subcommands)[[:space:]]*:?[[:space:]]*[0-9][0-9,]*\+?|[0-9][0-9,]*\+?[[:space:]]*(tests|services|routers|templates|steps|commands|pages|modules|models|subcommands)' README.md CLAUDE.md AGENTS.md docs .claude/rules 2>/dev/null
 ```
 
 Also check the project's vision or roadmap doc, if AGENTS.md or README.md links one and it lives outside the paths above.
