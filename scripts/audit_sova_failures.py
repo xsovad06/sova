@@ -1,20 +1,9 @@
 #!/usr/bin/env python3
-"""Audit SOVA project failure patterns to diagnose 44.2% failure rate.
+"""Audit a SOVA project's failures: rates by status, step, error cluster, timeout, budget and gate check.
 
-This script performs a comprehensive analysis of:
-1. Overall failure rate broken down by status
-2. Failure rate before/after timeout fix (#687, #699)
-3. Top failure patterns by step name
-4. Top error message clusters
-5. Timeout-related failure analysis
-6. Budget-related failure analysis
-7. Gate check failure analysis
-8. Configuration recommendations
+Compares the rate before and after ``--cutoff-date`` and ends with configuration recommendations.
 
-Usage:
-    python scripts/audit_sova_failures.py
-    python scripts/audit_sova_failures.py --detailed
-    python scripts/audit_sova_failures.py --cutoff-date 2026-08-19
+Usage: python scripts/audit_sova_failures.py [--detailed] [--cutoff-date 2026-08-19]
 """
 
 import argparse

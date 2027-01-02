@@ -1,26 +1,17 @@
 #!/usr/bin/env python3
 """Generate CHANGELOG.md and the next release version from conventional commits.
 
-Two subcommands:
+- ``next-version`` prints the version the commits since the latest ``vX.Y.Z`` tag call for: a breaking change bumps
+  major (before 1.0: minor, since 0.x makes no compatibility promise), a ``feat`` minor, anything else patch. With no
+  tag yet it is 0.1.0. To release under another number, pass it to ``changelog --release`` and tag that.
+- ``changelog`` writes one section per tag, newest first, with later commits under "Unreleased" or ``--release X.Y.Z``.
+  Only ``feat``, ``fix`` and breaking changes are listed, since the rest does not change what a user installs. A subject
+  that carries no information (``issue 314``, ``developer-<n>``, a pre-push fixup) is dropped, a repeated entry is
+  listed once, and one wrapped in a second prefix (``feat(#167): fix(x): ...``) is classified by the inner one. A
+  released section is dated by its tag. Between the release commit and its tag, a plain ``make changelog`` keeps the
+  pending release heading the file has; regenerate once the tag exists.
 
-- ``next-version`` prints the version the commits since the latest ``vX.Y.Z`` tag call for: a breaking
-  change (``type!:`` or a ``BREAKING CHANGE:`` footer) bumps major, a ``feat`` bumps minor, anything else
-  bumps patch. Before 1.0 a breaking change bumps minor instead, since 0.x makes no compatibility promise.
-  With no tag yet, the first release is 0.1.0. The maintainer may still release under another number:
-  pass it to ``changelog --release``, and tag that.
-- ``changelog`` writes CHANGELOG.md: one section per tag, newest first, with the commits after the latest
-  tag under "Unreleased" (or under ``--release X.Y.Z`` when cutting that release, which must be newer
-  than the latest tag). Only ``feat`` and ``fix`` commits are listed, plus any breaking change, since the
-  rest (docs, tests, chores, CI, refactors) does not change what a user installs. A subject that carries
-  no information (``issue 314``, an agent's ``developer-<n>`` placeholder, a pre-push fixup) is dropped,
-  a repeated entry is listed once, and a subject wrapped in a second prefix (``feat(#167): fix(x): ...``)
-  is classified by the inner one. A released section is dated by its tag (an annotated tag's own date).
-  Between the release commit and its tag (the release procedure tags after the CHANGELOG commit lands),
-  a plain ``make changelog`` keeps the pending release heading the file already has, rather than turning
-  it back into "Unreleased"; regenerate once the tag exists to date the section by it.
-
-The commit conventions this relies on are enforced by invariants/commit-format.sh. Standard library only.
-Exit codes: 0 success, 1 error (no commits to release, git failure), 2 usage error.
+Standard library only. Exit codes: 0 success, 1 error (no commits to release, git failure), 2 usage error.
 """
 
 from __future__ import annotations
@@ -37,11 +28,9 @@ INITIAL_VERSION = (0, 1, 0)
 SECTIONS = (("feat", "Features"), ("fix", "Fixes"))
 BREAKING_HEADING = "Breaking Changes"
 _TAG_RE = re.compile(r"v(\d+)\.(\d+)\.(\d+)")
-# The conventional commit types; a nested prefix is only recognized for one of these, so a subject like
-# `feat(dashboard): supervisor: show x` stays a feature instead of becoming type `supervisor`.
-# It is also only unwrapped under an issue-reference scope (`feat(#167): fix(x): ...`) or a scopeless outer type
-# in front of a scoped inner one (`feat: feat(core): ...`), and never under `revert`, so a description that merely
-# starts with a type word (`fix(ci): test: retry flaky job`) keeps its own type.
+# A nested prefix is recognized only for one of these types, and unwrapped only under an issue-reference scope
+# (`feat(#167): fix(x): ...`) or a scopeless outer type before a scoped inner one (`feat: feat(core): ...`), never under
+# `revert`. So `feat(dashboard): supervisor: show x` stays a feature and `fix(ci): test: retry flaky job` a fix.
 _TYPES = frozenset({"feat", "fix", "docs", "chore", "ci", "refactor", "test", "perf", "build", "style", "revert"})
 _SUBJECT_RE = re.compile(r"(?P<type>[a-z]+)(?:\((?P<scope>[^)]+)\))?(?P<bang>!)?: (?P<description>.+)")
 _ISSUE_SCOPE_RE = re.compile(r"#\d+")
